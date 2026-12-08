@@ -1,8 +1,0 @@
-[package]
-name = "plugin-provider-openai"
-version = "0.1.0"
-edition = "2021"
-[dependencies]
-miumiu-contracts = { path = "../miumiu-contracts" }
-anyhow = "1"
-rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }

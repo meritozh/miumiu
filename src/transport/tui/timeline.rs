@@ -1,1 +1,331 @@
-pub(crate) use crate::transport::timeline::*;
+use std::collections::HashMap;
+
+use crate::runtime::conversation::{
+    ConversationDisposition, ConversationItemContent, ConversationItemRecord, ConversationStatus,
+    ConversationTurnRecord, NoticeLevel, ToolCategory, CONVERSATION_SCHEMA_VERSION,
+};
+use crate::runtime::run::RunKind;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TimelineBlockKind {
+    Message { role: MessageRole, text: String },
+    Activity { items: Vec<ConversationItemRecord> },
+    Command { command: String, output: String, exit_code: Option<i64> },
+    Workflow { name: String, output: serde_json::Value },
+    Notice { level: NoticeLevel, text: String },
+    TurnError { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TimelineBlock {
+    pub(crate) key: String,
+    pub(crate) status: ConversationStatus,
+    pub(crate) kind: TimelineBlockKind,
+}
+
+impl TimelineBlock {
+    pub(crate) fn is_operational(&self) -> bool {
+        matches!(
+            self.kind,
+            TimelineBlockKind::Activity { .. }
+                | TimelineBlockKind::Command { .. }
+                | TimelineBlockKind::Workflow { .. }
+        )
+    }
+
+    pub(crate) fn is_reasoning_only(&self) -> bool {
+        matches!(
+            &self.kind,
+            TimelineBlockKind::Activity { items }
+                if items.iter().all(|i| matches!(i.content, ConversationItemContent::Reasoning { .. }))
+        )
+    }
+
+    pub(crate) fn is_collapsible(&self) -> bool {
+        match &self.kind {
+            TimelineBlockKind::Message { .. } | TimelineBlockKind::TurnError { .. } => false,
+            TimelineBlockKind::Notice { text, .. } => text.lines().count() > 1,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn default_expanded(&self, thinking_visible: bool) -> bool {
+        match &self.kind {
+            TimelineBlockKind::Message { .. }
+            | TimelineBlockKind::TurnError { .. }
+            | TimelineBlockKind::Command { .. }
+            | TimelineBlockKind::Workflow { .. } => true,
+            TimelineBlockKind::Notice { .. } => self.status != ConversationStatus::Completed,
+            TimelineBlockKind::Activity { .. } => {
+                self.status != ConversationStatus::Completed
+                    || (thinking_visible && self.is_reasoning_only())
+            }
+        }
+    }
+
+    pub(crate) fn expanded(
+        &self,
+        overrides: &HashMap<String, bool>,
+        all_operational_expanded: bool,
+        thinking_visible: bool,
+    ) -> bool {
+        overrides.get(&self.key).copied().unwrap_or_else(|| {
+            (all_operational_expanded && self.is_operational())
+                || self.default_expanded(thinking_visible)
+        })
+    }
+
+    pub(crate) fn summary(&self) -> String {
+        match &self.kind {
+            TimelineBlockKind::Message { role, .. } => match role {
+                MessageRole::User => "You".into(),
+                MessageRole::Assistant => "Assistant".into(),
+            },
+            TimelineBlockKind::Activity { items } => activity_summary(items),
+            TimelineBlockKind::Command { command, exit_code, .. } => match exit_code {
+                Some(code) => format!("Ran `{command}` · exit {code}"),
+                None if self.status == ConversationStatus::Running => format!("Running `{command}`"),
+                None => format!("Ran `{command}`"),
+            },
+            TimelineBlockKind::Workflow { name, .. } => match self.status {
+                ConversationStatus::Running => format!("Running workflow `{name}`"),
+                ConversationStatus::Completed => format!("Ran workflow `{name}`"),
+                ConversationStatus::Failed => format!("Workflow `{name}` failed"),
+                ConversationStatus::Cancelled => format!("Workflow `{name}` cancelled"),
+                ConversationStatus::Interrupted => format!("Workflow `{name}` interrupted"),
+            },
+            TimelineBlockKind::Notice { text, .. } => {
+                text.lines().next().unwrap_or_default().trim().to_string()
+            }
+            TimelineBlockKind::TurnError { text } => text.clone(),
+        }
+    }
+}
+
+pub(crate) fn build_timeline(turns: &[ConversationTurnRecord]) -> Vec<TimelineBlock> {
+    let mut blocks = Vec::new();
+    for turn in turns
+        .iter()
+        .filter(|turn| turn.disposition == ConversationDisposition::Visible)
+    {
+        let mut items: Vec<_> = turn.items.iter().collect();
+        items.sort_by_key(|item| item.sequence);
+        let mut activity_group = Vec::new();
+        let mut has_failed_item = false;
+
+        for item in items {
+            let completed_activity = item.status == ConversationStatus::Completed
+                && matches!(
+                    item.content,
+                    ConversationItemContent::Reasoning { .. } | ConversationItemContent::ToolCall { .. }
+                );
+            if completed_activity {
+                activity_group.push(item.clone());
+                continue;
+            }
+            flush_activity_group(turn, &mut activity_group, &mut blocks);
+            has_failed_item |= !matches!(
+                item.status,
+                ConversationStatus::Running | ConversationStatus::Completed
+            );
+            if let Some(block) = item_block(turn, item) {
+                blocks.push(block);
+            }
+        }
+        flush_activity_group(turn, &mut activity_group, &mut blocks);
+
+        if let Some(error) = turn
+            .error
+            .as_ref()
+            .filter(|_| !has_failed_item && turn.status != ConversationStatus::Completed)
+        {
+            blocks.push(TimelineBlock {
+                key: format!("turn:{}:error", turn.run_id),
+                status: turn.status,
+                kind: TimelineBlockKind::TurnError { text: error.clone() },
+            });
+        }
+    }
+    blocks
+}
+
+pub(crate) fn notice_turn(
+    session_id: &str,
+    text: impl Into<String>,
+    level: NoticeLevel,
+) -> ConversationTurnRecord {
+    let now = now_u64();
+    let run_id = format!("local-{}", uuid::Uuid::new_v4());
+    ConversationTurnRecord {
+        schema_version: CONVERSATION_SCHEMA_VERSION,
+        session_id: session_id.to_string(),
+        run_id: run_id.clone(),
+        run_kind: RunKind::Task,
+        status: ConversationStatus::Completed,
+        disposition: ConversationDisposition::Visible,
+        started_at_ts: now,
+        completed_at_ts: Some(now),
+        elapsed_ms: Some(0),
+        error: None,
+        items: vec![ConversationItemRecord {
+            source: None,
+            item_id: format!("{run_id}:notice"),
+            sequence: 0,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: now,
+            completed_at_ts: Some(now),
+            content: ConversationItemContent::Notice { level, text: text.into() },
+        }],
+    }
+}
+
+fn flush_activity_group(
+    turn: &ConversationTurnRecord,
+    items: &mut Vec<ConversationItemRecord>,
+    blocks: &mut Vec<TimelineBlock>,
+) {
+    if !items.is_empty() {
+        let first = &items[0].item_id;
+        blocks.push(TimelineBlock {
+            key: format!("group:{}:{first}", turn.run_id),
+            status: ConversationStatus::Completed,
+            kind: TimelineBlockKind::Activity { items: std::mem::take(items) },
+        });
+    }
+}
+
+fn item_block(turn: &ConversationTurnRecord, item: &ConversationItemRecord) -> Option<TimelineBlock> {
+    let kind = match &item.content {
+        ConversationItemContent::UserMessage { text, .. } => {
+            TimelineBlockKind::Message { role: MessageRole::User, text: text.clone() }
+        }
+        ConversationItemContent::AssistantMessage { text } => {
+            if text.is_empty() && item.status == ConversationStatus::Completed {
+                return None;
+            }
+            TimelineBlockKind::Message { role: MessageRole::Assistant, text: text.clone() }
+        }
+        ConversationItemContent::Reasoning { .. } | ConversationItemContent::ToolCall { .. } => {
+            TimelineBlockKind::Activity { items: vec![item.clone()] }
+        }
+        ConversationItemContent::Command { command, output, exit_code } => {
+            TimelineBlockKind::Command { command: command.clone(), output: output.clone(), exit_code: *exit_code }
+        }
+        ConversationItemContent::Workflow { name, output } => {
+            TimelineBlockKind::Workflow { name: name.clone(), output: output.clone() }
+        }
+        ConversationItemContent::Notice { level, text } => {
+            TimelineBlockKind::Notice { level: *level, text: text.clone() }
+        }
+    };
+    let prefix = if matches!(kind, TimelineBlockKind::Activity { .. }) { "group" } else { "item" };
+    Some(TimelineBlock {
+        key: format!("{prefix}:{}:{}", turn.run_id, item.item_id),
+        status: item.status,
+        kind,
+    })
+}
+
+fn activity_summary(items: &[ConversationItemRecord]) -> String {
+    let mut reasoning_ms = 0_u64;
+    let mut has_reasoning = false;
+    let mut counts = [0_usize; 6];
+    for item in items {
+        match &item.content {
+            ConversationItemContent::Reasoning { .. } => {
+                has_reasoning = true;
+                reasoning_ms = reasoning_ms.saturating_add(
+                    item.completed_at_ts.unwrap_or_else(now_u64).saturating_sub(item.started_at_ts),
+                );
+            }
+            ConversationItemContent::ToolCall { category, .. } => {
+                let idx = match category {
+                    ToolCategory::Explore => 0,
+                    ToolCategory::Change => 1,
+                    ToolCategory::Web => 2,
+                    ToolCategory::Command => 3,
+                    ToolCategory::Delegate => 4,
+                    ToolCategory::Other => 5,
+                };
+                counts[idx] += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut summaries = Vec::new();
+    if has_reasoning || reasoning_ms > 0 {
+        let secs = reasoning_ms / 1_000;
+        summaries.push(if secs > 0 { format!("Thought for {secs}s") } else { "Thought".into() });
+    }
+    for (idx, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let s = if count == 1 { "" } else { "s" };
+        summaries.push(match idx {
+            0 => format!("Explored {count} file{s}"),
+            1 => format!("Changed {count} file{s}"),
+            2 if count == 1 => "Searched the web".into(),
+            2 => format!("Searched the web {count} times"),
+            3 => format!("Ran {count} command{s}"),
+            4 => format!("Ran {count} subagent{s}"),
+            _ => format!("Used {count} tool{s}"),
+        });
+    }
+    if summaries.is_empty() { "Activity".into() } else { summaries.join(" · ") }
+}
+
+fn now_u64() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, sequence: u64, status: ConversationStatus, content: ConversationItemContent) -> ConversationItemRecord {
+        ConversationItemRecord {
+            source: None,
+            item_id: id.into(),
+            sequence,
+            revision: 1,
+            status,
+            started_at_ts: 1_000,
+            completed_at_ts: Some(9_000),
+            content,
+        }
+    }
+
+    #[test]
+    fn groups_activity_keeps_active_expanded_and_preserves_key() {
+        let mut turn = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
+        turn.status = ConversationStatus::Completed;
+        turn.items.extend([
+            item("reason", 1, ConversationStatus::Completed, ConversationItemContent::Reasoning { text: "hmm".into() }),
+            item("read", 2, ConversationStatus::Completed, ConversationItemContent::ToolCall {
+                tool_call_id: "call".into(), tool_name: "read".into(), category: ToolCategory::Explore, summary: "Read Cargo.toml".into(),
+            }),
+            item("answer", 3, ConversationStatus::Completed, ConversationItemContent::AssistantMessage { text: "done".into() }),
+        ]);
+        let blocks = build_timeline(&[turn]);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].summary(), "Thought for 8s · Explored 1 file");
+        assert!(matches!(blocks[2].kind, TimelineBlockKind::Message { role: MessageRole::Assistant, .. }));
+
+        let mut active = ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello");
+        active.items.push(item("tool", 1, ConversationStatus::Running, ConversationItemContent::ToolCall {
+            tool_call_id: "call".into(), tool_name: "read".into(), category: ToolCategory::Explore, summary: "Reading".into(),
+        }));
+        let active_blocks = build_timeline(&[active.clone()]);
+        assert!(active_blocks[1].default_expanded(false));
+        active.items[1].status = ConversationStatus::Completed;
+        assert_eq!(active_blocks[1].key, build_timeline(&[active])[1].key);
+    }
+}

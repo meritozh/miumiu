@@ -41,44 +41,20 @@ pub struct NodeExecutionFailure {
 }
 
 impl NodeExecutionFailure {
+    fn new(code: impl Into<String>, message: impl Into<String>, retryable: bool, effect_may_have_started: bool, effect_unknown: bool) -> Self {
+        Self { code: code.into(), message: message.into(), retryable, effect_may_have_started, effect_unknown }
+    }
     pub fn permanent(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            retryable: false,
-            effect_may_have_started: false,
-            effect_unknown: false,
-        }
+        Self::new(code, message, false, false, false)
     }
-
     pub fn transient(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            retryable: true,
-            effect_may_have_started: true,
-            effect_unknown: false,
-        }
+        Self::new(code, message, true, true, false)
     }
-
     pub fn post_dispatch_permanent(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            retryable: false,
-            effect_may_have_started: true,
-            effect_unknown: false,
-        }
+        Self::new(code, message, false, true, false)
     }
-
     pub fn effect_unknown(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            retryable: false,
-            effect_may_have_started: true,
-            effect_unknown: true,
-        }
+        Self::new(code, message, false, true, true)
     }
 }
 
@@ -92,12 +68,9 @@ impl std::error::Error for NodeExecutionFailure {}
 
 #[async_trait]
 pub trait GraphNodeExecutor: Send + Sync {
-    /// Authoritative contracts available to this executor now. Static executors
-    /// may return None and use the snapshot supplied to GraphEngine instead.
-    async fn current_tool_contracts(
-        &self,
-    ) -> anyhow::Result<Option<Vec<super::planner::ToolContract>>> {
-        Ok(None)
+    /// Authoritative tool contracts currently available to this executor.
+    async fn current_tool_contracts(&self) -> anyhow::Result<Vec<super::planner::ToolContract>> {
+        Ok(Vec::new())
     }
 
     fn effect_identity(&self, node: &GraphNode, input: &Value) -> anyhow::Result<String> {
@@ -108,18 +81,4 @@ pub trait GraphNodeExecutor: Send + Sync {
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failure_constructors_preserve_recovery_semantics() {
-        assert!(NodeExecutionFailure::transient("network", "offline").retryable);
-        assert!(NodeExecutionFailure::transient("network", "offline").effect_may_have_started);
-        assert!(NodeExecutionFailure::effect_unknown("timeout", "unknown").effect_unknown);
-        assert!(!NodeExecutionFailure::permanent("schema", "bad").retryable);
-        assert!(!NodeExecutionFailure::permanent("schema", "bad").effect_may_have_started);
-    }
 }

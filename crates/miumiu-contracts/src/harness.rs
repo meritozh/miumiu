@@ -2,14 +2,6 @@
 use crate::llm::RouteConfig;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct DelegateGrant {
-    pub profile: String,
-    pub task: String,
-    #[serde(default)]
-    pub fork: bool,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -54,8 +46,6 @@ pub const BUILTIN: &str = "builtin";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessSelection {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delegate: Option<DelegateGrant>,
     pub fixed: Option<String>,
     pub preference: Option<String>,
     pub read_only: bool,
@@ -179,10 +169,4 @@ pub enum ExternalOutcome {
     NeedsReconciliation {
         reason: String,
     },
-}
-
-pub enum ExternalObservation {
-    Active,
-    Finished(ExternalOutcome),
-    Unknown,
 }

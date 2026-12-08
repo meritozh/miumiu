@@ -9,5 +9,5 @@ pub mod graph;
 pub mod memory_record;
 pub mod metrics;
 pub mod run;
+pub mod session_pool;
 pub mod store;
-pub mod task_broker;

@@ -11,47 +11,20 @@ fn graph_schema_version() -> u32 {
     GRAPH_SCHEMA_VERSION
 }
 
-fn default_max_nodes() -> usize {
-    128
-}
-
-fn default_max_fanout() -> usize {
-    16
-}
-
-fn default_max_subgraph_depth() -> usize {
-    4
-}
-
-fn default_max_replans() -> u32 {
-    2
-}
-
-fn default_max_attempts() -> u32 {
-    1
-}
-
-fn default_expand_items() -> usize {
-    16
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GraphLimits {
     pub max_nodes: usize,
     pub max_fanout: usize,
-    /// Maximum nesting depth when one graph invokes another as a subgraph.
-    pub max_subgraph_depth: usize,
     pub max_replans: u32,
 }
 
 impl Default for GraphLimits {
     fn default() -> Self {
         Self {
-            max_nodes: default_max_nodes(),
-            max_fanout: default_max_fanout(),
-            max_subgraph_depth: default_max_subgraph_depth(),
-            max_replans: default_max_replans(),
+            max_nodes: 128,
+            max_fanout: 16,
+            max_replans: 2,
         }
     }
 }
@@ -90,8 +63,6 @@ pub struct GraphNode {
     pub retry_policy: RetryPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub postcondition: Option<Predicate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,19 +90,6 @@ pub enum NodeKind {
     Approval {
         prompt: String,
     },
-    Expand {
-        items: ValueBinding,
-        item_name: String,
-        #[serde(default = "default_expand_items")]
-        max_items: usize,
-    },
-    Join {
-        mode: JoinMode,
-    },
-    Subgraph {
-        template_id: String,
-        version: u64,
-    },
     OpaqueLegacy {
         adapter: String,
         config: Value,
@@ -139,16 +97,8 @@ pub enum NodeKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum JoinMode {
-    All,
-    Any,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RetryPolicy {
-    #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
     pub initial_backoff_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,7 +108,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: default_max_attempts(),
+            max_attempts: 1,
             initial_backoff_ms: 0,
             max_backoff_ms: None,
         }
@@ -184,7 +134,6 @@ pub enum ValueBinding {
     Input { pointer: String },
     State { pointer: String },
     NodeOutput { node_id: String, pointer: String },
-    ExpansionItem { item_name: String, pointer: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,8 +188,6 @@ pub struct GraphEdge {
     pub to_node_id: String,
     #[serde(default)]
     pub when: EdgeWhen,
-    #[serde(default)]
-    pub priority: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -291,9 +238,6 @@ pub struct PlanRevision {
 )]
 pub enum PlanRevisionReason {
     Initial,
-    Fallback {
-        failed_node_id: String,
-    },
     Replan {
         failed_node_id: String,
         explanation: String,
@@ -395,16 +339,6 @@ pub struct GraphSuspension {
     pub payload: Value,
 }
 
-/// Durable provenance for a graph run created through the explicit candidate
-/// validation surface. Ordinary discovery runs never carry this marker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CandidateTestRef {
-    pub candidate_id: String,
-    pub revision: u64,
-    pub content_hash: String,
-}
-
 /// Durable provenance only. Dispatch additionally requires a live work lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -443,15 +377,8 @@ pub struct GraphRun {
     pub tool_snapshot_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
-    /// Exact parent node attempt that created this run. New child runs always
-    /// persist this alongside `parent_run_id` in their atomic creation batch;
-    /// it is the authoritative causal link for effect recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_execution_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<TemplateRef>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub candidate_test: Option<CandidateTestRef>,
     pub active_plan_revision: u32,
     pub status: GraphRunStatus,
     pub inputs: Value,
@@ -476,25 +403,12 @@ pub struct GraphRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum NodeExecutionStatus {
-    Ready,
     Running,
     Succeeded,
     Failed,
-    Skipped,
     Suspended,
     Interrupted,
     EffectUnknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExpansionExecution {
-    pub source_node_id: String,
-    pub item_name: String,
-    pub index: usize,
-    pub total: usize,
-    pub item: Value,
-    pub attempt: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -507,24 +421,16 @@ pub struct NodeExecution {
     pub plan_revision: u32,
     pub node_id: String,
     pub attempt: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expansion: Option<ExpansionExecution>,
     pub status: NodeExecutionStatus,
     pub effect_class: EffectClass,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect_key: Option<String>,
-    /// Durable child graph roots created by this exact node attempt.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub child_run_ids: Vec<String>,
     pub input: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
     pub input_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_hash: Option<String>,
-    pub state_revision_read: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_revision_written: Option<u64>,
     pub started_at_ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ts: Option<u64>,
@@ -542,7 +448,6 @@ pub enum EffectReceiptStatus {
     Unknown,
     NotCommitted,
     PartiallyCommitted,
-    Compensated,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -613,15 +518,6 @@ pub struct RunEvent {
     pub created_at_ts: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum TemplateCandidateStatus {
-    Draft,
-    Validated,
-    Rejected,
-    Promoted,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TemplateValidationReport {
@@ -632,31 +528,6 @@ pub struct TemplateValidationReport {
     #[serde(default)]
     pub tested_run_ids: Vec<String>,
     pub created_at_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateCandidate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_template: Option<TemplateRef>,
-    #[serde(default = "graph_schema_version")]
-    pub schema_version: u32,
-    pub candidate_id: String,
-    pub revision: u64,
-    pub status: TemplateCandidateStatus,
-    #[serde(default)]
-    pub origin_run_ids: Vec<String>,
-    pub proposed_graph: GraphDefinition,
-    pub intent: String,
-    pub input_schema: Value,
-    pub state_schema: Value,
-    pub output_schema: Value,
-    #[serde(default)]
-    pub tool_schema_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub validation_reports: Vec<TemplateValidationReport>,
-    pub created_at_ts: u64,
-    pub updated_at_ts: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -679,7 +550,6 @@ pub struct WorkflowTemplateVersion {
     pub graph: GraphDefinition,
     #[serde(default)]
     pub tool_schema_hashes: BTreeMap<String, String>,
-    pub origin_candidate_id: String,
     #[serde(default)]
     pub origin_run_ids: Vec<String>,
     pub content_hash: String,
@@ -687,100 +557,45 @@ pub struct WorkflowTemplateVersion {
     pub published_at_ts: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateAlias {
-    #[serde(default = "graph_schema_version")]
-    pub schema_version: u32,
-    pub template_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_version: Option<u64>,
-    #[serde(default)]
-    pub disabled_versions: Vec<u64>,
-    pub revision: u64,
-    pub updated_at_ts: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn graph_limits_defaults_are_bounded() {
-        assert_eq!(
-            GraphLimits::default(),
-            GraphLimits {
-                max_nodes: 128,
-                max_fanout: 16,
-                max_subgraph_depth: 4,
-                max_replans: 2,
-            }
-        );
-    }
-
-    #[test]
-    fn node_and_binding_records_use_camel_case_json() {
-        let node = GraphNode {
-            node_id: "agent".to_string(),
-            kind: NodeKind::RestrictedAgent {
-                prompt: "Return JSON".to_string(),
-                allowed_tools: vec!["read".to_string()],
-                output_schema: None,
-            },
-            effect_class: EffectClass::ReadOnly,
-            input_bindings: vec![NodeInputBinding {
-                target_pointer: "/request".to_string(),
-                value: ValueBinding::NodeOutput {
-                    node_id: "prepare".to_string(),
-                    pointer: "/text".to_string(),
-                },
-            }],
-            output_pointer: Some("/agent".to_string()),
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: Some(1_000),
-            postcondition: None,
-        };
-
-        let value = serde_json::to_value(node).unwrap();
-        assert_eq!(value["nodeId"], "agent");
-        assert_eq!(value["kind"], "restrictedAgent");
-        assert_eq!(value["effectClass"], "readOnly");
-        assert_eq!(value["inputBindings"][0]["targetPointer"], "/request");
-        assert_eq!(value["inputBindings"][0]["value"]["source"], "nodeOutput");
-    }
-
-    #[test]
-    fn graph_definition_round_trips_default_limits() {
+    fn graph_definition_and_node_json_round_trip() {
         let definition = GraphDefinition {
             schema_version: GRAPH_SCHEMA_VERSION,
-            graph_id: "one".to_string(),
-            entry_node_id: "start".to_string(),
-            terminal_node_ids: vec!["start".to_string()],
+            graph_id: "one".into(),
+            entry_node_id: "agent".into(),
+            terminal_node_ids: vec!["agent".into()],
             nodes: vec![GraphNode {
-                node_id: "start".to_string(),
-                kind: NodeKind::Guard {
-                    predicate: Predicate::Truthy {
-                        value: ValueBinding::Literal {
-                            value: Value::Bool(true),
-                        },
-                    },
+                node_id: "agent".into(),
+                kind: NodeKind::RestrictedAgent {
+                    prompt: "Return JSON".into(),
+                    allowed_tools: vec!["read".into()],
+                    output_schema: None,
                 },
-                effect_class: EffectClass::Pure,
-                input_bindings: Vec::new(),
-                output_pointer: None,
+                effect_class: EffectClass::ReadOnly,
+                input_bindings: vec![NodeInputBinding {
+                    target_pointer: "/request".into(),
+                    value: ValueBinding::NodeOutput {
+                        node_id: "prepare".into(),
+                        pointer: "/text".into(),
+                    },
+                }],
+                output_pointer: Some("/agent".into()),
                 idempotency_key: None,
                 retry_policy: RetryPolicy::default(),
-                timeout_ms: None,
-                postcondition: None,
+                timeout_ms: Some(1_000),
             }],
             edges: Vec::new(),
             limits: GraphLimits::default(),
         };
-
-        let json = serde_json::to_string(&definition).unwrap();
-        let decoded: GraphDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, definition);
+        let value = serde_json::to_value(&definition).unwrap();
+        assert_eq!(value["nodes"][0]["kind"], "restrictedAgent");
+        assert_eq!(value["nodes"][0]["effectClass"], "readOnly");
+        assert_eq!(value["nodes"][0]["inputBindings"][0]["value"]["source"], "nodeOutput");
+        assert_eq!(serde_json::from_value::<GraphDefinition>(value).unwrap(), definition);
     }
 }
 

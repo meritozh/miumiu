@@ -113,23 +113,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anndists"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8396b473aa0bceed68fb32462505387ea39fa47c7029417e0a49f10592b036"
-dependencies = [
- "anyhow",
- "cfg-if",
- "cpu-time",
- "env_logger",
- "lazy_static",
- "log",
- "num-traits",
- "num_cpus",
- "rayon",
-]
-
-[[package]]
 name = "annotate-snippets"
 version = "0.12.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -464,12 +447,6 @@ name = "base62"
 version = "2.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a3a647dce9631f152a99ec16cfc09267ae55fe280d5dc288964027d458076323"
-
-[[package]]
-name = "base64"
-version = "0.21.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
 
 [[package]]
 name = "base64"
@@ -1118,16 +1095,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "417bef24afe1460300965a25ff4a24b8b45ad011948302ec221e8a0a81eb2c79"
 
 [[package]]
-name = "cpu-time"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1443,37 +1410,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
-name = "defmt"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2953bfe4f93bbd20cc71198842756f77d161884c99ebbabc41d80231ded88d1"
-dependencies = [
- "bitflags 1.3.2",
- "defmt-macros",
-]
-
-[[package]]
-name = "defmt-macros"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad9c72e7ca2137e0dc3813245a0d282fd6daad32fd800af018306a9169b5fe8"
-dependencies = [
- "defmt-parser",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "defmt-parser"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e"
-dependencies = [
- "thiserror 2.0.19",
-]
-
-[[package]]
 name = "deltae"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1759,18 +1695,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "869b0adbda23651a9c5c0c3d270aac9fcb52e8622a8f2b17e57802d7791962f2"
 
 [[package]]
-name = "enum-as-inner"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e6a265c649f3f5979b601d26f1d05ada116434c87741c9493cb56218f76cbc"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "enum_dispatch"
 version = "0.3.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1788,20 +1712,6 @@ version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "900d271a03799a1ee8d1ca9b19893b48ca674a9284fefcfb85f05e74ed314217"
 dependencies = [
- "log",
- "regex",
-]
-
-[[package]]
-name = "env_logger"
-version = "0.11.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de671bd27a75a797dc9ae289ba1e77276e75e2026408aab65185384e2d5cd3f6"
-dependencies = [
- "anstream",
- "anstyle",
- "env_filter",
- "jiff",
  "log",
 ]
 
@@ -2391,7 +2301,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.19",
- "windows 0.62.2",
+ "windows",
 ]
 
 [[package]]
@@ -2505,8 +2415,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -2537,12 +2445,6 @@ name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
-
-[[package]]
-name = "hermit-abi"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "hex"
@@ -2589,31 +2491,6 @@ name = "hmac-sha1-compact"
 version = "1.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5286b48a73829e3541cd9f533359c01150f7879e2716796eda0631ad5fe7e668"
-
-[[package]]
-name = "hnsw_rs"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43a5258f079b97bf2e8311ff9579e903c899dcbac0d9a138d62e9a066778bd07"
-dependencies = [
- "anndists",
- "anyhow",
- "bincode",
- "cfg-if",
- "cpu-time",
- "env_logger",
- "hashbrown 0.15.5",
- "indexmap",
- "lazy_static",
- "log",
- "mmap-rs",
- "num-traits",
- "num_cpus",
- "parking_lot",
- "rand 0.9.5",
- "rayon",
- "serde",
-]
 
 [[package]]
 name = "html5ever"
@@ -3121,42 +2998,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
-name = "jiff"
-version = "0.2.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "668b7183bd07af9a4885f5c35b0cc5c83c4607a913c16b7e17291832910d2dcc"
-dependencies = [
- "defmt",
- "jiff-core",
- "jiff-static",
- "log",
- "portable-atomic",
- "portable-atomic-util",
- "serde_core",
-]
-
-[[package]]
-name = "jiff-core"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7feca88439efe53da3754500c1851dedf3cb36c524dd5cf8225cc0794de95d09"
-dependencies = [
- "defmt",
-]
-
-[[package]]
-name = "jiff-static"
-version = "0.2.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a69dcb3a21cfb32ce1cd056169337ca284af0766dd766e7878819b251a49204"
-dependencies = [
- "jiff-core",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "jiff-tzdb"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3512,15 +3353,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mach2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d640282b302c0bb0a2a8e0233ead9035e3bed871f0b7e81fe4a1ec829765db44"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "markdown"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3689,7 +3521,6 @@ dependencies = [
  "http",
  "jsonschema",
  "libc",
- "miumiu-bundle",
  "miumiu-contracts",
  "miumiu-core",
  "miumiu-native",
@@ -3702,38 +3533,7 @@ dependencies = [
  "nsh-engine",
  "nsh-platform-macos",
  "nsh-testing",
- "nucleus-core",
- "plugin-agents",
  "plugin-config",
- "plugin-context",
- "plugin-extensions",
- "plugin-graph",
- "plugin-llm",
- "plugin-loop",
- "plugin-mcp",
- "plugin-memory",
- "plugin-metrics",
- "plugin-prompts",
- "plugin-provider-anthropic",
- "plugin-provider-codex",
- "plugin-provider-custom",
- "plugin-provider-deepseek",
- "plugin-provider-openai",
- "plugin-provider-openrouter",
- "plugin-provider-zai",
- "plugin-provider-zai-anthropic",
- "plugin-runs",
- "plugin-sandbox",
- "plugin-sessions",
- "plugin-shell",
- "plugin-skills",
- "plugin-store",
- "plugin-tasks",
- "plugin-trace",
- "plugin-web",
- "plugin-workflow",
- "plugin-working-context",
- "plugin-workspace",
  "predicates",
  "pulldown-cmark",
  "ratatui",
@@ -3762,16 +3562,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miumiu-bundle"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "nucleus-core",
- "tokio",
-]
-
-[[package]]
 name = "miumiu-contracts"
 version = "0.1.0"
 dependencies = [
@@ -3782,7 +3572,6 @@ dependencies = [
  "libc",
  "miumiu-core",
  "mmdb",
- "nucleus-core",
  "serde",
  "serde_json",
  "thiserror 2.0.19",
@@ -3821,129 +3610,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "mmap-rs"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ecce9d566cb9234ae3db9e249c8b55665feaaf32b0859ff1e27e310d2beb3d8"
-dependencies = [
- "bitflags 2.13.1",
- "combine",
- "libc",
- "mach2",
- "nix 0.30.1",
- "sysctl",
- "thiserror 2.0.19",
- "widestring",
- "windows 0.48.0",
-]
-
-[[package]]
 name = "mmdb"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.21.7",
  "blake3",
  "fjall",
- "mmdb-blob",
- "mmdb-catalog",
- "mmdb-core",
- "mmdb-graph",
- "mmdb-query",
- "mmdb-storage",
- "mmdb-vector",
- "parking_lot",
- "serde",
- "serde_json",
- "smallvec",
- "tempfile",
- "ulid",
-]
-
-[[package]]
-name = "mmdb-blob"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "fjall",
- "mmdb-core",
  "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "mmdb-catalog"
-version = "0.1.0"
-dependencies = [
- "mmdb-core",
-]
-
-[[package]]
-name = "mmdb-core"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "serde",
- "serde_json",
- "smallvec",
- "thiserror 1.0.69",
- "ulid",
-]
-
-[[package]]
-name = "mmdb-graph"
-version = "0.1.0"
-dependencies = [
- "fjall",
- "mmdb-core",
- "mmdb-storage",
- "serde",
- "serde_json",
- "smallvec",
- "tempfile",
- "ulid",
-]
-
-[[package]]
-name = "mmdb-query"
-version = "0.1.0"
-dependencies = [
- "mmdb-core",
-]
-
-[[package]]
-name = "mmdb-storage"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "fjall",
- "mmdb-core",
- "parking_lot",
- "serde_json",
- "thiserror 1.0.69",
- "tracing",
- "ulid",
-]
-
-[[package]]
-name = "mmdb-vector"
-version = "0.1.0"
-dependencies = [
- "dashmap",
- "fjall",
- "hnsw_rs",
- "mmdb-core",
- "mmdb-storage",
- "parking_lot",
- "roaring",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 1.0.69",
- "tracing",
+ "thiserror 2.0.19",
  "ulid",
 ]
 
@@ -4299,7 +3976,7 @@ dependencies = [
  "tokio",
  "ureq",
  "wgpu",
- "windows 0.62.2",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -4489,19 +4166,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nucleus-core"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "futures",
- "serde",
- "serde_json",
- "thiserror 2.0.19",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4605,16 +4269,6 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
  "libm",
-]
-
-[[package]]
-name = "num_cpus"
-version = "1.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
-dependencies = [
- "hermit-abi",
- "libc",
 ]
 
 [[package]]
@@ -5225,7 +4879,7 @@ dependencies = [
  "simdutf8",
  "thiserror 2.0.19",
  "tracing",
- "windows 0.62.2",
+ "windows",
 ]
 
 [[package]]
@@ -5754,410 +5408,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plugin-agents"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "miumiu-contracts",
- "nucleus-core",
- "serde",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "plugin-config"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "base64 0.22.1",
  "dirs",
  "miumiu-contracts",
  "miumiu-core",
- "nucleus-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.19",
- "tracing",
-]
-
-[[package]]
-name = "plugin-context"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "mmdb",
- "rig-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "plugin-extensions"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miumiu-contracts",
- "plugin-skills",
- "reqwest 0.12.28",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "plugin-graph"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miumiu-contracts",
- "miumiu-core",
- "mmdb",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.19",
-]
-
-[[package]]
-name = "plugin-llm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "miumiu-contracts",
- "plugin-config",
- "rig-core",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "plugin-loop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "miumiu-contracts",
- "nucleus-core",
-]
-
-[[package]]
-name = "plugin-mcp"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "http",
- "miumiu-contracts",
- "reqwest 0.13.4",
- "rmcp",
- "serde",
- "serde_json",
- "sse-stream",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "plugin-memory"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "miumiu-contracts",
- "miumiu-core",
- "mmdb",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "plugin-metrics"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "miumiu-contracts",
- "nucleus-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "plugin-prompts"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "miumiu-core",
- "serde_json",
-]
-
-[[package]]
-name = "plugin-provider-anthropic"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-codex"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "plugin-config",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-custom"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "futures",
- "miumiu-contracts",
- "mockito",
- "plugin-llm",
- "reqwest 0.12.28",
- "rig-core",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "plugin-provider-deepseek"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-openai"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-openrouter"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-zai"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-provider-zai-anthropic"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "rig-core",
-]
-
-[[package]]
-name = "plugin-runs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "blake3",
- "chrono",
- "miumiu-contracts",
- "miumiu-core",
- "mmdb",
- "nucleus-core",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "plugin-sandbox"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "libc",
- "miumiu-contracts",
- "nucleus-core",
- "tempfile",
- "uuid",
-]
-
-[[package]]
-name = "plugin-sessions"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "miumiu-contracts",
- "miumiu-core",
- "mmdb",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "plugin-shell"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "libc",
- "miumiu-contracts",
- "miumiu-core",
- "nix 0.30.1",
- "nucleus-core",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "plugin-skills"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "miumiu-contracts",
- "miumiu-core",
- "serde",
- "serde_json",
- "serde_yaml",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "plugin-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "miumiu-contracts",
- "mmdb",
- "nucleus-core",
-]
-
-[[package]]
-name = "plugin-tasks"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "miumiu-contracts",
- "nucleus-core",
- "serde",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "plugin-tools"
-version = "0.1.0"
-dependencies = [
- "miumiu-contracts",
-]
-
-[[package]]
-name = "plugin-trace"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "miumiu-contracts",
- "nucleus-core",
- "tracing",
-]
-
-[[package]]
-name = "plugin-web"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "miumiu-contracts",
- "miumiu-core",
- "nucleus-core",
- "reqwest 0.12.28",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "plugin-workflow"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "miumiu-contracts",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "plugin-working-context"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miumiu-contracts",
- "mmdb",
- "plugin-context",
- "plugin-trace",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "plugin-workspace"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "glob",
- "miumiu-contracts",
- "miumiu-core",
- "nucleus-core",
- "plugin-sandbox",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -6389,7 +5651,7 @@ dependencies = [
  "nix 0.31.3",
  "tokio",
  "tracing",
- "windows 0.62.2",
+ "windows",
 ]
 
 [[package]]
@@ -7292,16 +6554,6 @@ dependencies = [
  "quote",
  "serde_json",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "roaring"
-version = "0.10.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19e8d2cfa184d94d0726d650a9f4a1be7f9b76ac9fdb954219878dc00c1c1e7b"
-dependencies = [
- "bytemuck",
- "byteorder",
 ]
 
 [[package]]
@@ -8710,20 +7962,6 @@ dependencies = [
  "serde",
  "serde_derive",
  "thiserror 2.0.19",
- "walkdir",
-]
-
-[[package]]
-name = "sysctl"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01198a2debb237c62b6826ec7081082d951f46dbb64b0e8c7649a452230d1dfc"
-dependencies = [
- "bitflags 2.13.1",
- "byteorder",
- "enum-as-inner",
- "libc",
- "thiserror 1.0.69",
  "walkdir",
 ]
 
@@ -10205,7 +9443,7 @@ dependencies = [
  "web-sys",
  "wgpu-naga-bridge",
  "wgpu-types",
- "windows 0.62.2",
+ "windows",
  "windows-core",
  "windows-result",
 ]
@@ -10233,12 +9471,6 @@ dependencies = [
  "raw-window-handle",
  "web-sys",
 ]
-
-[[package]]
-name = "widestring"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "winapi"
@@ -10270,15 +9502,6 @@ name = "winapi-x86_64-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
-
-[[package]]
-name = "windows"
-version = "0.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e686886bc078bc1b0b600cac0147aadb815089b6e4da64016cbd754b6342700f"
-dependencies = [
- "windows-targets 0.48.5",
-]
 
 [[package]]
 name = "windows"
@@ -10398,7 +9621,7 @@ version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
- "windows-targets 0.52.6",
+ "windows-targets",
 ]
 
 [[package]]
@@ -10412,33 +9635,18 @@ dependencies = [
 
 [[package]]
 name = "windows-targets"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a2fa6e2155d7247be68c096456083145c183cbbbc2764150dda45a87197940c"
-dependencies = [
- "windows_aarch64_gnullvm 0.48.5",
- "windows_aarch64_msvc 0.48.5",
- "windows_i686_gnu 0.48.5",
- "windows_i686_msvc 0.48.5",
- "windows_x86_64_gnu 0.48.5",
- "windows_x86_64_gnullvm 0.48.5",
- "windows_x86_64_msvc 0.48.5",
-]
-
-[[package]]
-name = "windows-targets"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
 dependencies = [
- "windows_aarch64_gnullvm 0.52.6",
- "windows_aarch64_msvc 0.52.6",
- "windows_i686_gnu 0.52.6",
+ "windows_aarch64_gnullvm",
+ "windows_aarch64_msvc",
+ "windows_i686_gnu",
  "windows_i686_gnullvm",
- "windows_i686_msvc 0.52.6",
- "windows_x86_64_gnu 0.52.6",
- "windows_x86_64_gnullvm 0.52.6",
- "windows_x86_64_msvc 0.52.6",
+ "windows_i686_msvc",
+ "windows_x86_64_gnu",
+ "windows_x86_64_gnullvm",
+ "windows_x86_64_msvc",
 ]
 
 [[package]]
@@ -10452,33 +9660,15 @@ dependencies = [
 
 [[package]]
 name = "windows_aarch64_gnullvm"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b38e32f0abccf9987a4e3079dfb67dcd799fb61361e53e2882c3cbaf0d905d8"
-
-[[package]]
-name = "windows_aarch64_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
 
 [[package]]
 name = "windows_aarch64_msvc"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc35310971f3b2dbbf3f0690a219f40e2d9afcf64f9ab7cc1be722937c26b4bc"
-
-[[package]]
-name = "windows_aarch64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
-
-[[package]]
-name = "windows_i686_gnu"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a75915e7def60c94dcef72200b9a8e58e5091744960da64ec734a6c6e9b3743e"
 
 [[package]]
 name = "windows_i686_gnu"
@@ -10494,21 +9684,9 @@ checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
 
 [[package]]
 name = "windows_i686_msvc"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f55c233f70c4b27f66c523580f78f1004e8b5a8b659e05a4eb49d4166cca406"
-
-[[package]]
-name = "windows_i686_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
-
-[[package]]
-name = "windows_x86_64_gnu"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53d40abd2583d23e4718fddf1ebec84dbff8381c07cae67ff7768bbf19c6718e"
 
 [[package]]
 name = "windows_x86_64_gnu"
@@ -10518,21 +9696,9 @@ checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
 
 [[package]]
 name = "windows_x86_64_gnullvm"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b7b52767868a23d5bab768e390dc5f5c55825b6d30b86c844ff2dc7414044cc"
-
-[[package]]
-name = "windows_x86_64_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
-
-[[package]]
-name = "windows_x86_64_msvc"
-version = "0.48.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed94fce61571a4006852b7389a063ab983c02eb1bb37b47f8272ce92d06d9538"
 
 [[package]]
 name = "windows_x86_64_msvc"

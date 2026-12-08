@@ -1,6 +1,7 @@
+//! Active turn coordinator tracking streaming fragments, tool calls, and step inputs.
 use super::*;
 use crate::agent::types::AgentEvent;
-use crate::runtime::conversation::{ConversationProjector, ConversationStatus};
+use crate::runtime::conversation::ConversationProjector;
 use crate::runtime::run::RunKind;
 use anyhow::Context as _;
 use rig_core::completion::Message;
@@ -22,6 +23,7 @@ struct TurnState {
     projector: ConversationProjector,
     terminal: Option<ConversationEvent>,
     active_message: Option<String>,
+    next_fragment: u64,
     model_draft: bool,
     last_message: Option<String>,
     tool_dispatched: bool,
@@ -31,11 +33,6 @@ struct TurnState {
 }
 
 impl ContextTurn {
-    pub(crate) fn staged_input_bindings(&self) -> Vec<serde_json::Value> {
-        let batch = self.step_inputs.lock().unwrap_or_else(|e| e.into_inner());
-        batch.as_ref().map(|b|b.rows().map(|row|serde_json::json!({"sequence":row.receipt.sequence,"kind":row.receipt.kind,
-            "message_id":row.receipt.message_id,"request_id":row.receipt.request_id,"content_digest":row.admission.content_digest})).collect()).unwrap_or_default()
-    }
     pub(crate) fn stage_step_inputs(
         &self,
         step: u64,
@@ -57,9 +54,7 @@ impl ContextTurn {
         )?;
         let mut n = 0;
         for row in batch.rows() {
-            history.push(Message::user(crate::llm::types::content_parts_text(
-                &row.model,
-            )));
+            history.push(Message::user(crate::llm::types::content_parts_text(&row.model)));
             if WindowBudget::cost(history, system, tools)? > budget.input_tokens {
                 history.pop();
                 break;
@@ -71,12 +66,24 @@ impl ContextTurn {
         Ok(())
     }
 
-    pub(crate) fn step_input_bindings(&self) -> Vec<serde_json::Value> {
-        let staged = self.step_inputs.lock().unwrap_or_else(|e| e.into_inner());
-        staged.iter().flat_map(|batch|batch.rows()).map(|row|serde_json::json!({
-            "message_id":row.receipt.message_id,"request_id":row.receipt.request_id,"sequence":row.receipt.sequence,
-            "content_digest":row.admission.content_digest
-        })).collect()
+    pub(crate) fn step_input_bindings(&self, compact: bool) -> Vec<Value> {
+        let batch = self.step_inputs.lock().unwrap_or_else(|e| e.into_inner());
+        batch
+            .iter()
+            .flat_map(|b| b.rows())
+            .map(|row| {
+                let mut v = serde_json::json!({
+                    "sequence": row.receipt.sequence,
+                    "message_id": row.receipt.message_id,
+                    "request_id": row.receipt.request_id,
+                    "content_digest": row.admission.content_digest,
+                });
+                if !compact {
+                    v["kind"] = serde_json::json!(row.receipt.kind);
+                }
+                v
+            })
+            .collect()
     }
 
     pub(crate) fn take_step_input_mutations(
@@ -89,13 +96,14 @@ impl ContextTurn {
             .map(|b| b.mutations(&self.run))
             .unwrap_or(Ok(vec![]))
     }
+
     pub(crate) async fn project_step_inputs(&self) -> anyhow::Result<()> {
-        let batch = self
+        let Some(batch) = self
             .step_inputs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some(batch) = batch else {
+            .take()
+        else {
             return Ok(());
         };
         let mut state = self.state.lock().await;
@@ -107,22 +115,15 @@ impl ContextTurn {
             };
             let payload = crate::harness::inbox::Projection::new(&self.run, &input, &row.canonical);
             let (receipt, at) = self.coordinator.write_step_input(&payload).await?;
-            state.last_sequence = receipt
-                .history_sequence
-                .context("input projection lacks sequence")?;
+            state.last_sequence = receipt.history_sequence.context("input projection lacks sequence")?;
             state.last_source = Some(receipt.pin.clone());
-            crate::tools::types::merge_context_sources(
-                &mut state.context_sources,
-                [receipt.pin.clone()],
-            )?;
+            crate::tools::types::merge_context_sources(&mut state.context_sources, [receipt.pin.clone()])?;
             if let Some(event) =
                 state
                     .projector
                     .apply_step_input(payload.event_id(), payload.text, receipt.pin, at)
             {
-                self.coordinator
-                    .runtime
-                    .cache_conversation_turn(state.projector.turn())?;
+                self.coordinator.runtime.cache_conversation_turn(state.projector.turn())?;
                 if let Some(events) = &self.events {
                     let _ = events.send(event);
                 }
@@ -132,10 +133,7 @@ impl ContextTurn {
     }
 
     pub(crate) fn native_attempt(&self) -> Option<crate::harness::native::NativeAttempt> {
-        self.attempt
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.attempt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub(super) fn new(
@@ -163,6 +161,7 @@ impl ContextTurn {
                 projector: ConversationProjector::new(turn),
                 terminal: None,
                 active_message: None,
+                next_fragment: 0,
                 model_draft: false,
                 last_message: None,
                 tool_dispatched: false,
@@ -173,20 +172,9 @@ impl ContextTurn {
         })
     }
 
-    /// Returns only after the original event and its runtime projection are
-    /// durable. Broadcast subscribers are presentation consumers.
+    /// Returns only after the original event and its runtime projection are durable.
     pub async fn emit(&self, event: AgentEvent) -> anyhow::Result<()> {
-        self.emit_with_sources(event, Vec::new()).await
-    }
-
-    pub(crate) async fn emit_with_sources(
-        &self,
-        event: AgentEvent,
-        sources: Vec<RecordPin>,
-    ) -> anyhow::Result<()> {
-        self.emit_receipt_with_sources(event, sources)
-            .await
-            .map(|_| ())
+        self.record_event(event, Vec::new(), None).await.map(|_| ())
     }
 
     pub(crate) async fn emit_receipt_with_sources(
@@ -211,10 +199,7 @@ impl ContextTurn {
         let mut state = self.state.lock().await;
         anyhow::ensure!(
             state.model_draft
-                && matches!(
-                    event,
-                    AgentEvent::TextDelta { .. } | AgentEvent::Reasoning { .. }
-                ),
+                && matches!(event, AgentEvent::TextDelta { .. } | AgentEvent::Reasoning { .. }),
             "unknown model draft"
         );
         for update in state.projector.apply_agent_event(event) {
@@ -228,8 +213,7 @@ impl ContextTurn {
     pub(crate) async fn interrupt_draft(&self) -> anyhow::Result<()> {
         let mut state = self.state.lock().await;
         if state.model_draft {
-            self.close_message(&mut state, MessageStatus::Interrupted, Value::Null)
-                .await?;
+            self.close_message(&mut state, MessageStatus::Interrupted, Value::Null).await?;
         }
         Ok(())
     }
@@ -243,64 +227,46 @@ impl ContextTurn {
         let mut state = self.state.lock().await;
         let mut known_sources = state.context_sources.clone();
         crate::tools::types::merge_context_sources(&mut known_sources, sources.iter().cloned())?;
+        let mut fragment_added = false;
         let (event_id, kind) = match &event {
             AgentEvent::HarnessDraft { .. } => {
                 anyhow::bail!("a live harness preview has no history record")
             }
             AgentEvent::TurnStart { .. } => {
-                self.close_message(&mut state, MessageStatus::Interrupted, Value::Null)
-                    .await?;
+                self.close_message(&mut state, MessageStatus::Interrupted, Value::Null).await?;
                 state.model_draft = draft_id.is_some();
                 let id = draft_id.unwrap_or_else(|| {
                     format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::new())
                 });
                 state.active_message = Some(id.clone());
-                (
-                    format!("{id}:start"),
-                    HistoryKind::AssistantStarted { message_id: id },
-                )
+                state.next_fragment = 0;
+                (format!("{id}:start"), HistoryKind::AssistantStarted { message_id: id })
             }
             AgentEvent::TextDelta { .. } | AgentEvent::Reasoning { .. } => {
-                let id = if let Some(id) = &state.active_message {
-                    id.clone()
-                } else {
-                    let id = format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::new());
-                    self.coordinator
-                        .append(
-                            &self.run,
-                            format!("{id}:start"),
-                            HistoryKind::AssistantStarted {
-                                message_id: id.clone(),
-                            },
-                            Value::Null,
-                        )
-                        .await?;
-                    state.active_message = Some(id.clone());
-                    id
+                let id = match &state.active_message {
+                    Some(id) => id.clone(),
+                    None => {
+                        let id = format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::new());
+                        self.coordinator
+                            .append(
+                                &self.run,
+                                format!("{id}:start"),
+                                HistoryKind::AssistantStarted { message_id: id.clone() },
+                                Value::Null,
+                            )
+                            .await?;
+                        state.active_message = Some(id.clone());
+                        state.next_fragment = 0;
+                        id
+                    }
                 };
-                let session = self.run.thread_id.clone();
-                let message = id.clone();
-                let progress = self
-                    .coordinator
-                    .call(
-                        self.coordinator.access(Some(&self.run), Actor::System),
-                        move |store| store.message_state(&session, &message),
-                    )
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("assistant stream is missing"))?;
+                fragment_added = true;
                 (
-                    format!("{id}:fragment:{}", progress.next_fragment),
-                    HistoryKind::AssistantFragment {
-                        message_id: id,
-                        ordinal: progress.next_fragment,
-                    },
+                    format!("{id}:fragment:{}", state.next_fragment),
+                    HistoryKind::AssistantFragment { message_id: id, ordinal: state.next_fragment },
                 )
             }
-            AgentEvent::ToolStart {
-                tool_call_id,
-                tool_name,
-                ..
-            } => {
+            AgentEvent::ToolStart { tool_call_id, tool_name, .. } => {
                 state.tool_dispatched = true;
                 (
                     format!("{}:tool:{tool_call_id}:call", self.run.run_id),
@@ -311,11 +277,7 @@ impl ContextTurn {
                     },
                 )
             }
-            AgentEvent::ToolEnd {
-                tool_call_id,
-                outcome,
-                ..
-            } => (
+            AgentEvent::ToolEnd { tool_call_id, outcome, .. } => (
                 format!("{}:tool:{tool_call_id}:result", self.run.run_id),
                 HistoryKind::ToolResult {
                     call_id: tool_call_id.clone(),
@@ -324,12 +286,8 @@ impl ContextTurn {
                         crate::tools::types::ToolOutcome::RejectedBeforeDispatch => {
                             ToolOutcome::RejectedBeforeDispatch
                         }
-                        crate::tools::types::ToolOutcome::FailedNoEffect => {
-                            ToolOutcome::FailedNoEffect
-                        }
-                        crate::tools::types::ToolOutcome::EffectUnknown => {
-                            ToolOutcome::EffectUnknown
-                        }
+                        crate::tools::types::ToolOutcome::FailedNoEffect => ToolOutcome::FailedNoEffect,
+                        crate::tools::types::ToolOutcome::EffectUnknown => ToolOutcome::EffectUnknown,
                     },
                 },
             ),
@@ -364,14 +322,11 @@ impl ContextTurn {
         };
         let (receipt, occurred_at_ms) = self
             .coordinator
-            .append_timed(
-                &self.run,
-                event_id,
-                kind,
-                serde_json::to_value(&event)?,
-                dependencies,
-            )
+            .append_timed(&self.run, event_id, kind, serde_json::to_value(&event)?, dependencies)
             .await?;
+        if fragment_added {
+            state.next_fragment += 1;
+        }
         state.context_sources = known_sources;
         state.last_sequence = receipt.history_sequence.expect("history receipt sequence");
         let source = receipt.pin;
@@ -386,7 +341,7 @@ impl ContextTurn {
             } => {
                 self.coordinator
                     .runtime
-                    .record_tool_call_start_with_memory_exposure(
+                    .record_tool_call_start(
                         &self.run.thread_id,
                         &self.run.run_id,
                         tool_call_id,
@@ -394,27 +349,17 @@ impl ContextTurn {
                         arguments,
                         *effect_contract,
                         memory_exposure.clone(),
+                        true,
                     )
                     .await?;
             }
-            AgentEvent::ToolEnd {
-                tool_call_id,
-                result,
-                outcome,
-                error,
-                ..
-            } => {
+            AgentEvent::ToolEnd { tool_call_id, result, outcome, error, .. } => {
                 self.coordinator
                     .runtime
                     .record_tool_call_end(tool_call_id, result, *outcome, error.as_deref())
                     .await?;
             }
-            AgentEvent::Progress {
-                epoch,
-                model_iterations,
-                compacted_messages,
-                usage,
-            } => {
+            AgentEvent::Progress { epoch, model_iterations, compacted_messages, usage } => {
                 crate::runtime::run::RunEngine::new(self.coordinator.runtime.clone())
                     .record_agent_progress(
                         &self.run.run_id,
@@ -429,9 +374,7 @@ impl ContextTurn {
         let milestone = match &event {
             AgentEvent::Done { .. } => Some(miumiu_contracts::working_context::Milestone::Finished),
             AgentEvent::Error { .. } => Some(miumiu_contracts::working_context::Milestone::Failed),
-            AgentEvent::Progress { .. } => {
-                Some(miumiu_contracts::working_context::Milestone::Progress)
-            }
+            AgentEvent::Progress { .. } => Some(miumiu_contracts::working_context::Milestone::Progress),
             AgentEvent::ToolEnd { outcome, .. } => {
                 use crate::tools::types::ToolOutcome as O;
                 use miumiu_contracts::working_context::Milestone as M;
@@ -454,13 +397,12 @@ impl ContextTurn {
             )
         });
         let message_id = state.active_message.clone();
-        let updates =
-            state
-                .projector
-                .apply_saved_event_at(event, source.clone(), message_id, occurred_at_ms);
+        let updates = state
+            .projector
+            .apply_saved_event_at(event, source.clone(), message_id, occurred_at_ms);
         let mut running = state.projector.turn().clone();
-        if running.status != ConversationStatus::Running {
-            running.status = ConversationStatus::Running;
+        if running.status != crate::runtime::conversation::ConversationStatus::Running {
+            running.status = crate::runtime::conversation::ConversationStatus::Running;
             running.completed_at_ts = None;
             running.elapsed_ms = None;
             running.error = None;
@@ -486,100 +428,84 @@ impl ContextTurn {
         status: MessageStatus,
         mut payload: Value,
     ) -> anyhow::Result<()> {
-        if let Some(id) = state.active_message.clone() {
-            if state.model_draft {
-                if !payload.is_object() {
-                    payload = serde_json::json!({});
-                }
-                payload["model_draft"] = Value::Bool(true);
-                if status != MessageStatus::Completed {
-                    // Partial text is optional after a crash. A live stop can
-                    // retain a bounded part, with the interrupted status.
-                    let mut remaining = 8192usize;
-                    let mut partial = Vec::new();
-                    let prefix = format!("{id}:");
-                    use crate::runtime::conversation::ConversationItemContent as I;
-                    for item in state
-                        .projector
-                        .turn()
-                        .items
-                        .iter()
-                        .filter(|i| i.item_id.starts_with(&prefix))
-                    {
-                        let (text, reasoning) = match &item.content {
-                            I::AssistantMessage { text } => (text, false),
-                            I::Reasoning { text } => (text, true),
-                            _ => continue,
-                        };
-                        let retained: String = text.chars().take(remaining).collect();
-                        if retained.is_empty() {
-                            break;
-                        }
-                        remaining -= retained.chars().count();
-                        partial.push(if reasoning {
-                            AgentEvent::Reasoning { delta: retained }
-                        } else {
-                            AgentEvent::TextDelta { delta: retained }
-                        });
-                    }
-                    payload["partial"] = serde_json::to_value(partial)?;
-                }
+        let Some(id) = state.active_message.clone() else { return Ok(()) };
+        if state.model_draft {
+            if !payload.is_object() {
+                payload = serde_json::json!({});
             }
-            // Completion may have committed even when its acknowledgement was
-            // lost. Adopt that exact record before handling a later error event.
-            self.coordinator.recover_pending().await?;
-            let event_id = format!("{id}:terminal");
-            let operation = operation_id(&event_id);
-            let receipt = self
-                .coordinator
-                .call(
-                    self.coordinator.access(Some(&self.run), Actor::System),
-                    move |store| store.operation_receipt(operation),
-                )
-                .await?;
-            let receipt = match receipt {
-                Some(receipt) => receipt,
-                None => {
-                    self.coordinator
-                        .append_with_sources(
-                            &self.run,
-                            event_id,
-                            HistoryKind::AssistantTerminal {
-                                message_id: id.clone(),
-                                status,
-                            },
-                            payload,
-                            state.context_sources.clone(),
-                        )
-                        .await?
-                }
-            };
-            if state.model_draft {
-                let status = match status {
-                    MessageStatus::Completed => ConversationStatus::Completed,
-                    MessageStatus::Interrupted => ConversationStatus::Interrupted,
-                    MessageStatus::Failed => ConversationStatus::Failed,
-                };
-                let updates = state.projector.settle_draft(
-                    status,
-                    receipt.pin.clone(),
-                    chrono::Utc::now().timestamp_millis().max(0) as u64,
-                );
-                self.coordinator
-                    .runtime
-                    .cache_conversation_turn(state.projector.turn())?;
-                for update in updates {
-                    if let Some(tx) = &self.events {
-                        let _ = tx.send(update);
+            payload["model_draft"] = Value::Bool(true);
+            if status != MessageStatus::Completed {
+                let mut remaining = 8192usize;
+                let mut partial = Vec::new();
+                let prefix = format!("{id}:");
+                use crate::runtime::conversation::ConversationItemContent as I;
+                for item in state
+                    .projector
+                    .turn()
+                    .items
+                    .iter()
+                    .filter(|i| i.item_id.starts_with(&prefix))
+                {
+                    let (text, reasoning) = match &item.content {
+                        I::AssistantMessage { text } => (text, false),
+                        I::Reasoning { text } => (text, true),
+                        _ => continue,
+                    };
+                    let retained: String = text.chars().take(remaining).collect();
+                    if retained.is_empty() {
+                        break;
                     }
+                    remaining -= retained.chars().count();
+                    partial.push(if reasoning {
+                        AgentEvent::Reasoning { delta: retained }
+                    } else {
+                        AgentEvent::TextDelta { delta: retained }
+                    });
                 }
-                state.model_draft = false;
+                payload["partial"] = serde_json::to_value(partial)?;
             }
-            state.last_source = Some(receipt.pin);
-            state.last_sequence = receipt.history_sequence.expect("history receipt sequence");
-            state.last_message = Some(id);
-            state.active_message = None;
         }
+        let event_id = format!("{id}:terminal");
+        let operation = operation_id(&event_id);
+        let receipt = self
+            .coordinator
+            .call(self.coordinator.access(Some(&self.run), Actor::System), move |store| {
+                store.operation_receipt(operation)
+            })
+            .await?;
+        let receipt = match receipt {
+            Some(receipt) => receipt,
+            None => {
+                self.coordinator
+                    .append_with_sources(
+                        &self.run,
+                        event_id,
+                        HistoryKind::AssistantTerminal { message_id: id.clone(), status },
+                        payload,
+                        state.context_sources.clone(),
+                    )
+                    .await?
+            }
+        };
+        if state.model_draft {
+            let updates = state.projector.settle_draft(
+                recovery::message_to_conversation_status(status),
+                receipt.pin.clone(),
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            );
+            self.coordinator.runtime.cache_conversation_turn(state.projector.turn())?;
+            for update in updates {
+                if let Some(tx) = &self.events {
+                    let _ = tx.send(update);
+                }
+            }
+            state.model_draft = false;
+        }
+        state.last_source = Some(receipt.pin);
+        state.last_sequence = receipt.history_sequence.expect("history receipt sequence");
+        state.last_message = Some(id);
+        state.active_message = None;
+        state.next_fragment = 0;
         Ok(())
     }
 
@@ -597,7 +523,7 @@ impl ContextTurn {
         self.close_message(
             &mut state,
             MessageStatus::Completed,
-            serde_json::json!({ "message": message, "tool_receipt_ids":call_ids, "actual_usage":usage }),
+            serde_json::json!({ "message": message, "tool_receipt_ids": call_ids, "actual_usage": usage }),
         )
         .await
     }
@@ -631,18 +557,15 @@ impl ContextTurn {
         let pins = self.context_sources().await;
         let available = self
             .coordinator
-            .call(
-                self.coordinator.access(Some(&self.run), Actor::System),
-                move |store| {
-                    pins.into_iter()
-                        .filter_map(|pin| match store.read_payload(&pin, 0, 1) {
-                            Ok(_) => Some(Ok(pin)),
-                            Err(ContextError::Unavailable(_)) => None,
-                            Err(error) => Some(Err(error)),
-                        })
-                        .collect::<ContextResult<Vec<_>>>()
-                },
-            )
+            .call(self.coordinator.access(Some(&self.run), Actor::System), move |store| {
+                pins.into_iter()
+                    .filter_map(|pin| match store.read_payload(&pin, 0, 1) {
+                        Ok(_) => Some(Ok(pin)),
+                        Err(ContextError::Unavailable(_)) => None,
+                        Err(error) => Some(Err(error)),
+                    })
+                    .collect::<ContextResult<Vec<_>>>()
+            })
             .await?;
         self.state.lock().await.context_sources = available;
         Ok(())
@@ -656,21 +579,20 @@ impl ContextTurn {
     pub async fn has_dispatched_tools(&self) -> bool {
         self.state.lock().await.tool_dispatched
     }
+
     pub async fn last_source(&self) -> Option<RecordPin> {
         self.state.lock().await.last_source.clone()
     }
+
     pub(crate) async fn recovery_boundary(&self, epoch: u64) -> anyhow::Result<WriteReceipt> {
         let mut state = self.state.lock().await;
         let receipt = self
             .coordinator
             .append(
                 &self.run,
-                format!(
-                    "{}:recovery:{epoch}:{}",
-                    self.run.run_id, state.last_sequence
-                ),
+                format!("{}:recovery:{epoch}:{}", self.run.run_id, state.last_sequence),
                 HistoryKind::Notice,
-                serde_json::json!({"recovery_boundary":true,"availability_epoch":epoch}),
+                serde_json::json!({"recovery_boundary": true, "availability_epoch": epoch}),
             )
             .await?;
         state.last_source = Some(receipt.pin.clone());
@@ -693,7 +615,7 @@ impl ContextCoordinator {
                 &input.run,
                 input.event_id(),
                 HistoryKind::Notice,
-                serde_json::json!({"step_input":input}),
+                serde_json::json!({"step_input": input}),
                 Vec::new(),
             )
             .await?;

@@ -1,5 +1,8 @@
 pub mod agent_loop;
+mod builtin;
 pub mod convert;
+#[cfg(feature = "provider-custom")]
+mod custom;
 pub mod helpers;
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
@@ -26,14 +29,6 @@ pub trait LlmAdapter: Send + Sync {
         params: AgentRunParams,
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput>;
-}
-
-pub type LlmAdapterRegistry = plugin_llm::adapter::LlmAdapterRegistry<dyn LlmAdapter>;
-pub type LlmAdapterRegistration = plugin_llm::adapter::LlmAdapterRegistration<dyn LlmAdapter>;
-impl plugin_llm::adapter::AdapterIdentity for dyn LlmAdapter {
-    fn provider_id(&self) -> ProviderId {
-        self.provider()
-    }
 }
 #[async_trait]
 impl<P> LlmAdapter for P
@@ -78,7 +73,7 @@ where
                 routed.route.reasoning_effort,
             );
         }
-        let span = plugin_trace::model_run_span(
+        let span = model_run_span(
             P::ID.as_route_name(),
             &routed.route.model,
             params.run_context.as_ref().map(|r| r.run_id.as_str()),
@@ -88,6 +83,15 @@ where
             .instrument(span)
             .await
     }
+}
+
+fn model_run_span(
+    provider_id: &str,
+    model_id: &str,
+    run_id: Option<&str>,
+    session_id: Option<&str>,
+) -> tracing::Span {
+    tracing::info_span!("model.run", provider_id, model_id, run_id, session_id)
 }
 /// One compiled provider registration. The same table feeds the Nucleus
 /// source, the bundle's mount list, and standalone router construction.
@@ -107,7 +111,7 @@ macro_rules! provider_table {
             $(
                 #[cfg(feature = $feature)]
                 ProviderSpec {
-                    id: <$adapter as plugin_llm::ProviderModel>::ID,
+                    id: <$adapter as miumiu_contracts::model::ProviderModel>::ID,
                     name: concat!("miumiu.provider.", $name),
                     adapter: || Arc::new($adapter),
                 },
@@ -116,76 +120,38 @@ macro_rules! provider_table {
         pub const COMPILED_PROVIDERS: &[ProviderId] = &[
             $(
                 #[cfg(feature = $feature)]
-                <$adapter as plugin_llm::ProviderModel>::ID,
+                <$adapter as miumiu_contracts::model::ProviderModel>::ID,
             )+
         ];
     }
 }
 
 provider_table!(
-    (
-        "provider-codex",
-        "codex",
-        plugin_provider_codex,
-        CodexAdapter
-    ),
+    ("provider-codex", "codex", builtin, CodexAdapter),
     (
         "provider-anthropic",
         "anthropic",
-        plugin_provider_anthropic,
+        builtin,
         AnthropicAdapter
     ),
-    (
-        "provider-openai",
-        "openai",
-        plugin_provider_openai,
-        OpenAiAdapter
-    ),
+    ("provider-openai", "openai", builtin, OpenAiAdapter),
     (
         "provider-openrouter",
         "openrouter",
-        plugin_provider_openrouter,
+        builtin,
         OpenRouterAdapter
     ),
-    (
-        "provider-deepseek",
-        "deepseek",
-        plugin_provider_deepseek,
-        DeepSeekAdapter
-    ),
-    ("provider-zai", "zai", plugin_provider_zai, ZAiAdapter),
+    ("provider-deepseek", "deepseek", builtin, DeepSeekAdapter),
+    ("provider-zai", "zai", builtin, ZAiAdapter),
     (
         "provider-zai-anthropic",
         "zai-anthropic",
-        plugin_provider_zai_anthropic,
+        builtin,
         ZAiAnthropicAdapter
     ),
-    (
-        "provider-custom",
-        "custom",
-        plugin_provider_custom,
-        CustomAdapter
-    ),
+    ("provider-custom", "custom", custom, CustomAdapter),
 );
 
 pub fn builtin_adapters() -> Vec<Arc<dyn LlmAdapter>> {
     PROVIDERS.iter().map(|spec| (spec.adapter)()).collect()
-}
-
-#[cfg(all(test, feature = "provider-openrouter"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_registration_cannot_remove_replacement() {
-        let registry = LlmAdapterRegistry::new();
-        let old = registry.register(Arc::new(OpenRouterAdapter)).unwrap();
-        let replacement = registry.replace(Arc::new(OpenRouterAdapter));
-
-        drop(old);
-        assert!(registry.contains(ProviderId::OpenRouter));
-
-        drop(replacement);
-        assert!(!registry.contains(ProviderId::OpenRouter));
-    }
 }

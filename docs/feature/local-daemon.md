@@ -20,11 +20,11 @@ Daemon (required, one per data root)
 Runtime facade
         |
         v
-Nucleus App
-  |-- host plugins
-  |-- provider plugins
-  |-- feature plugins
-  `-- lifecycle effects
+Composition root (`src/composition/`)
+  |-- config & storage services
+  |-- provider / model router & registry
+  |-- toolset & sandbox features
+  `-- lifecycle teardown stack
         |
         v
 Domain runtimes
@@ -37,12 +37,10 @@ Domain runtimes
   `-- Memory / Skills / MCP / Workflow
 ```
 
-Nucleus owns service activation, effect registrations and shutdown order. The
-daemon passes its selected catalog to `miumiu-bundle::boot`. Each catalog entry
-supplies both a mount name and its factory. Boot validates the configuration
-before opening storage and waits for teardown if mounting or resolving a
-required service fails. After mounting, the daemon resolves typed services from
-the app and reconciles unfinished work.
+`src/composition/` builds and validates services directly via typed Rust
+constructors before opening runtime storage, and runs reverse-order teardown
+if startup fails or when shutting down. After startup, the daemon resolves typed
+services from the composition bundle and reconciles unfinished work.
 
 [`Runtime`](../../src/runtime/chat_runtime.rs) is a narrow facade over the mounted
 services. Optional bundle capabilities are accessed through methods that return
@@ -156,10 +154,7 @@ digest, and feature list. Before sending any control-plane credentials, local
 clients challenge `GET /health` with a fresh `x-miumiu-health-nonce` and verify
 the daemon's keyed `x-miumiu-identity-proof` against the per-install `0600`
 capability, API version, and data root, with HTTP redirects disabled. Unverified
-listeners never receive credentials; local clients stop and replace an
-unverified listener at most once only when `miumiu.pid`, `/health`, and OS
-process inspection confirm it is an outdated same-user `miumiu` or
-`miumiu-desktop service start --foreground` daemon for the same data root. Endpoints
+listeners are refused without sending credentials. Endpoints
 for unavailable optional capabilities
 return `feature_unavailable` rather than constructing hidden fallback services.
 `POST /chat/{session_id}/cancel` explicitly cancels the matching active request; SSE disconnect alone does not. `/chat` accepts a stable `messageId` with separate canonical and model inputs plus validated local `attachments` (`<= 32 MiB`). First admission streams SSE; an identical retry returns the original Run and durable receipt as JSON, and a changed payload conflicts. Clients can also edit and resubmit (`POST /v1/sessions/{session_id}/history` with `TruncateFrom`) or durably fork (`POST /v1/sessions/{session_id}/fork`).
@@ -167,8 +162,7 @@ return `feature_unavailable` rather than constructing hidden fallback services.
 The versioned client control plane starts with `GET /v1/bootstrap`, which returns the daemon identity, data root, active Feature Profile, routes (`chatRoute` including optional `reasoningEffort`), tools, `projects`, `sessions`, tasks, extensions, and metrics. Project management (`GET/POST /v1/projects`, `PATCH/DELETE /v1/projects/{project_id}`), session metadata (`PATCH /v1/sessions/{session_id}`), model routing (`POST /v1/models/chat-route`), workspace browsing (`GET /v1/workspace/files`), and desktop/provider settings (`GET/POST /v1/settings` returning masked API keys and `appearance`) expose state consistently across clients. `GET /v1/events` multiplexes conversation, project/session updates, task, and sub-agent updates with sequence numbers. A lagging or reconnected client receives a resync signal and reloads its session snapshot from `GET /v1/sessions/{session_id}`. Every non-health daemon request requires the per-install 0600 local capability. Client-control, chat, graph, and workflow routes also require the matching API-version header; the optional bearer token remains an additional policy layer.
 
 Session snapshots return bounded pages of turns and items through `nextCursor`.
-Clients merge those pages before presenting the transcript and retain the current
-cursor when retrying a rate-limited page according to `Retry-After`. Large fields carry
+Clients merge those pages before presenting the transcript. Large fields carry
 previews with original source references; `/history` and `/source` retain access
 to the complete bytes. SSE text preserves blank lines and leading whitespace.
 

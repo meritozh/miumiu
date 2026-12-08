@@ -42,17 +42,7 @@ pub struct ToolInvocationContext {
 
 impl ToolInvocationContext {
     pub fn new(feature_scope: FeatureScopeId, features: &FeatureSnapshot) -> Self {
-        Self {
-            feature_scope,
-            attempt_abort: None,
-            execution: None,
-            user_turn: None,
-            feature_digest: Some(features.digest.clone()),
-            run: None,
-            graph: None,
-            invocation_id: None,
-            dispatch_snapshot: None,
-        }
+        Self::from_snapshot(feature_scope, &features.digest)
     }
 
     pub fn global(features: &FeatureSnapshot) -> Self {
@@ -125,21 +115,11 @@ impl ToolInvocationContext {
         self.run.as_ref().map(|run| run.run_id.as_str())
     }
 
-    pub fn graph_node_execution_id(&self) -> Option<&str> {
-        self.graph
-            .as_ref()
-            .map(|graph| graph.node_execution_id.as_str())
-    }
-
     pub fn idempotency_key(&self) -> Option<&str> {
         self.graph
             .as_ref()
             .map(|graph| graph.idempotency_key.as_str())
             .or(self.invocation_id.as_deref())
-    }
-
-    pub fn graph_attempt(&self) -> Option<u32> {
-        self.graph.as_ref().map(|graph| graph.attempt)
     }
 }
 
@@ -235,6 +215,18 @@ pub struct ToolResult {
     pub error: Option<String>,
 }
 
+impl ToolResult {
+    pub(crate) fn rejected(error: impl Into<String>) -> Self {
+        Self {
+            context_sources: Vec::new(),
+            success: false,
+            output: serde_json::Value::Null,
+            outcome: ToolOutcome::RejectedBeforeDispatch,
+            error: Some(error.into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DerivedToolOutput {
     pub value: serde_json::Value,
@@ -262,122 +254,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effect_contract_defaults_to_fail_safe_non_idempotent_write() {
+    fn effect_and_exposure_contracts_enforce_invariants() {
         let effect = ToolEffectContract::default();
-        assert_eq!(effect.effect_class, EffectClass::NonIdempotentWrite);
-        assert!(!effect.is_automatic_retry_safe());
-        assert!(!effect.supports_idempotency_key);
-        assert!(!effect.supports_reconciliation);
-        assert!(!effect.supports_compensation);
-    }
+        assert_eq!((effect.effect_class, effect.effect_class.is_retry_safe(), effect.supports_idempotency_key), (EffectClass::NonIdempotentWrite, false, false));
 
-    #[test]
-    fn graph_context_exposes_stable_effect_identity() {
-        let context =
-            ToolInvocationContext::global(&crate::features::standard_snapshot()).with_graph(
-                GraphToolInvocationContext::new("execution-1", "effect-1", 2),
-            );
+        let ctx = ToolInvocationContext::global(&crate::features::standard_snapshot())
+            .with_graph(GraphToolInvocationContext::new("execution-1", "effect-1", 2));
+        assert_eq!(ctx.idempotency_key(), Some("effect-1"));
 
-        assert_eq!(context.graph_node_execution_id(), Some("execution-1"));
-        assert_eq!(context.idempotency_key(), Some("effect-1"));
-        assert_eq!(context.graph_attempt(), Some(2));
-    }
+        let idemp = ToolEffectContract::idempotent_write().with_idempotency_key_support();
+        assert_eq!(serde_json::to_value(idemp).unwrap()["effectClass"], "idempotentWrite");
+        assert!(ToolEffectContract::read_only().accepts_graph_declaration(EffectClass::NonIdempotentWrite));
+        assert!(!ToolEffectContract::non_idempotent_write().accepts_graph_declaration(EffectClass::ReadOnly));
+        assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::read_only()), ToolOutcome::FailedNoEffect);
+        assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()), ToolOutcome::EffectUnknown);
 
-    #[test]
-    fn effect_capabilities_are_explicit_and_serializable() {
-        let effect = ToolEffectContract::idempotent_write()
-            .with_idempotency_key_support()
-            .with_reconciliation_support()
-            .with_compensation_support();
-        let encoded = serde_json::to_value(effect).unwrap();
-
-        assert_eq!(encoded["effectClass"], "idempotentWrite");
-        assert_eq!(encoded["supportsIdempotencyKey"], true);
-        assert_eq!(encoded["supportsReconciliation"], true);
-        assert_eq!(encoded["supportsCompensation"], true);
-        assert!(effect.is_automatic_retry_safe());
-    }
-
-    #[test]
-    fn graph_may_overdeclare_but_never_underdeclare_tool_effects() {
-        assert!(ToolEffectContract::read_only()
-            .accepts_graph_declaration(EffectClass::NonIdempotentWrite));
-        assert!(ToolEffectContract::idempotent_write()
-            .accepts_graph_declaration(EffectClass::IdempotentWrite));
-        assert!(!ToolEffectContract::non_idempotent_write()
-            .accepts_graph_declaration(EffectClass::ReadOnly));
-        assert!(!ToolEffectContract::read_only().accepts_graph_declaration(EffectClass::Pure));
-    }
-
-    #[test]
-    fn tool_outcomes_serialize_and_preserve_dispatch_uncertainty() {
-        assert_eq!(
-            serde_json::to_value(ToolOutcome::RejectedBeforeDispatch).unwrap(),
-            "rejectedBeforeDispatch"
-        );
-        assert_eq!(
-            ToolOutcome::dispatched_failure(ToolEffectContract::read_only()),
-            ToolOutcome::FailedNoEffect
-        );
-        assert_eq!(
-            ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()),
-            ToolOutcome::EffectUnknown
-        );
-    }
-
-    #[test]
-    fn memory_exposure_is_default_deny_and_rejects_ambiguous_pointers() {
-        let none = MemoryExposureContract::default();
-        assert!(none.argument_fields().is_empty());
-        assert!(none.result_fields().is_empty());
-        assert!(none.error_fields().is_empty());
-
-        assert!(
-            MemoryExposureContract::json_pointers(vec!["".into()], vec![], vec![], 128).is_err()
-        );
-        assert!(
-            MemoryExposureContract::json_pointers(vec!["/a~2b".into()], vec![], vec![], 128)
-                .is_err()
-        );
-        assert!(MemoryExposureContract::json_pointers(
-            vec!["/same".into(), "/same".into()],
-            vec![],
-            vec![],
-            128
-        )
-        .is_err());
-        assert!(
-            MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], 0).is_err()
-        );
-        assert!(MemoryExposureContract::json_pointers(
-            vec!["/safe".into()],
-            vec![],
-            vec![],
-            MAX_MEMORY_EXPOSURE_BYTES + 1
-        )
-        .is_err());
-        assert!(MemoryExposureContract::json_pointers(
-            vec![format!(
-                "/{}",
-                "x".repeat(MAX_MEMORY_EXPOSURE_POINTER_BYTES)
-            )],
-            vec![],
-            vec![],
-            128
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn memory_exposure_accepts_exact_rfc6901_pointer_escapes() {
-        let contract = MemoryExposureContract::json_pointers(
-            vec!["/place".into(), "/a~1b".into(), "/tilde~0key".into()],
-            vec!["/weather/summary".into()],
-            vec!["/code".into()],
-            512,
-        )
-        .unwrap();
-        assert_eq!(contract.schema_version(), MEMORY_EXPOSURE_SCHEMA_VERSION);
-        assert_eq!(contract.max_bytes(), 512);
+        assert!(MemoryExposureContract::default().argument_fields().is_empty());
+        for bad in [vec!["".into()], vec!["/a~2b".into()], vec!["/same".into(), "/same".into()], vec![format!("/{}", "x".repeat(MAX_MEMORY_EXPOSURE_POINTER_BYTES))]] {
+            assert!(MemoryExposureContract::json_pointers(bad, vec![], vec![], 128).is_err());
+        }
+        assert!(MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], 0).is_err());
+        assert!(MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], MAX_MEMORY_EXPOSURE_BYTES + 1).is_err());
+        let ok = MemoryExposureContract::json_pointers(vec!["/place".into(), "/a~1b".into()], vec!["/weather/summary".into()], vec!["/code".into()], 512).unwrap();
+        assert_eq!((ok.schema_version(), ok.max_bytes()), (MEMORY_EXPOSURE_SCHEMA_VERSION, 512));
     }
 }

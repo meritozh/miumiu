@@ -1,32 +1,10 @@
 //! A personal goal binds a reviewed plan to a Work. All actual execution,
 //! pause, input consumption and delivery still belong to that Work.
-use super::{contracts::*, model::WorkState, *};
-use mmdb::context::RecordPin;
-use serde::{Deserialize, Serialize};
+use super::{model::*, *};
 use std::collections::BTreeSet;
 
-pub use miumiu_contracts::work::{GoalPlan, GoalPlanInput, GoalSchedule, MissedTrigger};
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlanReview {
-    Pending,
-    Approved,
-    ChangesRequested,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalState {
-    pub session: String,
-    pub review: PlanReview,
-    pub review_source: Option<RecordPin>,
-    pub rounds_used: u64,
-    pub max_rounds: u64,
-    #[serde(default)]
-    pub eligible_since_ms: u64,
-    pub next_trigger_ms: Option<u64>,
-    pub last_trigger_ms: Option<u64>,
-    pub waiting_for_trigger: bool,
-}
+pub use super::model::{GoalState, GoalTodo, PlanReview, SessionGoal};
+pub use miumiu_contracts::work::GoalPlan;
 impl GoalState {
     pub(super) fn pending(plan: &GoalPlan, old: Option<&Self>) -> Self {
         let previous = old.and_then(|s| s.last_trigger_ms);
@@ -66,39 +44,10 @@ impl WorkState {
             && g.review_source.is_some()
             && g.waiting_for_trigger
             && g.rounds_used < g.max_rounds
-            && self.outcome.is_none()
-            && self.pause.is_none()
-            && self.recovery.is_empty()
-            && self.attention.is_none()
-            && self.active_run.is_none()
-            && self.current_delivery.is_none())
+            && self.can_run_base())
         .then_some(g.next_trigger_ms)
         .flatten()
     }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GoalTodo {
-    pub requirement: String,
-    pub text: WorkText,
-    pub delivered: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionGoal {
-    pub work_id: miumiu_core::WorkId,
-    pub revision: u64,
-    pub state: GoalState,
-    pub work_phase: WorkPhase,
-    pub goal: WorkText,
-    pub completion: CompletionPolicy,
-    pub plan: WorkText,
-    pub schedule: Option<GoalSchedule>,
-    pub todo: Vec<GoalTodo>,
-}
-pub(super) fn session_prefix(session: &str) -> String {
-    format!(
-        "goals/session/{}/",
-        blake3::hash(session.as_bytes()).to_hex()
-    )
 }
 impl WorkRuntime {
     pub fn session_goals(
@@ -106,58 +55,79 @@ impl WorkRuntime {
         session: &str,
         after: Option<&str>,
         limit: usize,
-        features: &miumiu_core::FeatureSnapshot,
     ) -> WorkResult<Page<SessionGoal>> {
-        let page = self
-            .engine
-            .store
-            .index_page(&session_prefix(session), after, limit.min(32))?;
-        let mut items = Vec::new();
-        for work in page.items {
-            let state = work.personal_goal.clone().ok_or(WorkError::NotFound)?;
-            let spec = self.engine.store.spec(work.work_id, work.spec_revision)?;
-            let goal = spec
-                .definition
-                .personal_goal
-                .as_ref()
-                .ok_or(WorkError::NotFound)?;
-            let detail = self.detail(work.work_id, features)?;
-            if detail.view.revision != work.revision {
-                continue;
-            }
-            let delivered: BTreeSet<_> = detail
-                .delivery
-                .iter()
-                .filter(|d| d.spec_revision == work.spec_revision)
-                .flat_map(|d| d.artifacts.iter().map(|a| a.requirement.as_str()))
-                .collect();
-            let todo = spec
-                .definition
-                .requirements
-                .iter()
-                .zip(detail.requirements)
-                .map(|(r, text)| GoalTodo {
-                    requirement: r.key.clone(),
-                    text,
-                    delivered: delivered.contains(r.key.as_str()),
-                })
-                .collect();
-            items.push(SessionGoal {
-                work_id: work.work_id,
-                revision: work.revision,
-                state,
-                work_phase: work.phase(),
-                goal: detail.goal,
-                completion: spec.definition.completion,
-                schedule: goal.schedule.clone(),
-                plan: self.text_preview(work.work_id, &goal.plan, 4096)?,
-                todo,
-            });
+        let limit = if limit == 0 {
+            DEFAULT_PAGE_SIZE
+        } else {
+            limit
         }
-        Ok(Page {
-            items,
-            next: page.next,
-        })
+        .min(32);
+        let mut cursor = after.map(str::to_owned);
+        let mut items = Vec::new();
+        loop {
+            let page = self.store.list(cursor.as_deref(), 32)?;
+            for work in page.items {
+                let Some(state) = work.personal_goal.clone() else {
+                    continue;
+                };
+                if state.session != session {
+                    continue;
+                }
+                let spec = self.store.spec(work.work_id, work.spec_revision)?;
+                let Some(goal) = spec.definition.personal_goal.as_ref() else {
+                    continue;
+                };
+                let delivery = work
+                    .current_delivery
+                    .map(|number| {
+                        self.store.require::<Delivery>(&super::store::numbered(
+                            work.work_id,
+                            "delivery",
+                            number,
+                        ))
+                    })
+                    .transpose()?;
+                if self.store.work(work.work_id)?.revision != work.revision {
+                    continue;
+                }
+                let delivered: BTreeSet<_> = delivery
+                    .iter()
+                    .filter(|d| d.spec_revision == work.spec_revision)
+                    .flat_map(|d| d.artifacts.iter().map(|a| a.requirement.as_str()))
+                    .collect();
+                let todo = spec
+                    .definition
+                    .requirements
+                    .iter()
+                    .map(|r| GoalTodo {
+                        requirement: r.key.clone(),
+                        text: r.description.clone(),
+                        delivered: delivered.contains(r.key.as_str()),
+                    })
+                    .collect();
+                items.push(SessionGoal {
+                    work_id: work.work_id,
+                    revision: work.revision,
+                    state,
+                    work_phase: work.phase(),
+                    goal: spec.definition.goal,
+                    completion: spec.definition.completion,
+                    schedule: goal.schedule.clone(),
+                    plan: goal.plan.clone(),
+                    todo,
+                });
+                if items.len() >= limit {
+                    return Ok(Page {
+                        items,
+                        next: page.next,
+                    });
+                }
+            }
+            if page.next.is_none() {
+                return Ok(Page { items, next: None });
+            }
+            cursor = page.next;
+        }
     }
 
     /// A trigger and its cursor advancement share the normal Work transaction.
@@ -168,16 +138,16 @@ impl WorkRuntime {
         after: Option<&str>,
         running_since_ms: u64,
     ) -> WorkResult<Option<String>> {
-        let now = super::engine::now_ms();
-        let page = self.engine.store.index_page("goals/due/", after, 32)?;
+        let now = super::runtime::now_ms();
+        let page = self.store.list(after, 32)?;
         for work in page.items {
             let Some(due) = work.scheduled_at() else {
                 continue;
             };
             if due > now {
-                return Ok(None);
+                continue;
             }
-            let spec = self.engine.store.spec(work.work_id, work.spec_revision)?;
+            let spec = self.store.spec(work.work_id, work.spec_revision)?;
             if spec
                 .definition
                 .mandate
@@ -187,13 +157,14 @@ impl WorkRuntime {
             {
                 continue;
             }
-            let Some(grant) = work
+            if work
                 .personal_goal
                 .as_ref()
-                .and_then(|g| g.review_source.clone())
-            else {
+                .and_then(|g| g.review_source.as_ref())
+                .is_none()
+            {
                 continue;
-            };
+            }
             let schedule = spec
                 .definition
                 .personal_goal
@@ -205,18 +176,14 @@ impl WorkRuntime {
                 "goal/{}/{}/{occurrence}",
                 work.work_id, work.spec_revision
             ));
-            let user = UserAuthority::from_local_input(grant, features.clone());
-            let result = self.engine.command(
-                &user,
-                WorkCommand {
-                    operation_id,
-                    work_id: work.work_id,
-                    expected_revision: work.revision,
-                    action: UserAction::DeliverScheduled {
-                        due_ms: due,
-                        observed_at_ms: now,
-                        running_since_ms,
-                    },
+            let result = self.internal(
+                work.work_id,
+                work.revision,
+                operation_id,
+                InternalAction::DeliverScheduled {
+                    due_ms: due,
+                    observed_at_ms: now,
+                    running_since_ms,
                 },
             );
             match result {

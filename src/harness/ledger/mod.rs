@@ -1,32 +1,361 @@
-//! The dispatch commit is the last durable boundary before driver I/O. The
-//! run head serializes all facts for that run, including control and replay.
-//! A receipt found after a lost commit acknowledgement requires a durable read.
-mod child;
-mod control;
-mod effects;
-mod leases;
-mod metrics;
-pub use metrics::{FirstEventLatency, HarnessCounters, HarnessMetrics};
-mod model;
-pub use leases::LeaseConflict;
+//! The dispatch commit is the last durable boundary before driver I/O. The run head
+//! serializes all facts for that run, while attempt state is persisted once under `attempt/{id}`.
 mod recovery;
-mod types;
-pub use types::*;
 
+use super::{drivers::NativeBinding, routing, RoutingDecision};
 use anyhow::{bail, ensure, Context, Result};
 use miumiu_core::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub use miumiu_contracts::agent_event::AttemptKey;
 
 const NS: &str = "runtime.harness_attempts_v1";
 const VERSION: u32 = 1;
 const MAX_FACT_BYTES: usize = 2 * 1024 * 1024;
+const LEASE_GATE: &str = "meta/lease_revision";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptPhase {
+    Dispatching,
+    Running,
+    Stopping,
+    NeedsReconciliation,
+    Settled,
+    Failed,
+    Cancelled,
+}
+
+impl AttemptPhase {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Settled | Self::Failed | Self::Cancelled)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Spend {
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+}
+
+impl Spend {
+    pub(crate) fn zero() -> Self {
+        Self {
+            calls: Some(0),
+            tokens: Some(0),
+        }
+    }
+
+    pub(crate) fn add(&mut self, calls: Option<u64>, tokens: Option<u64>) {
+        self.calls = self.calls.zip(calls).and_then(|(a, b)| a.checked_add(b));
+        self.tokens = self.tokens.zip(tokens).and_then(|(a, b)| a.checked_add(b));
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptScope {
+    pub run: Option<RunContext>,
+    pub external_driver: bool,
+    pub checkout_revision: Option<String>,
+    pub host: String,
+    pub read_only: bool,
+    pub approve_writes: bool,
+    pub tools: Option<BTreeSet<String>>,
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+    pub deadline_ms: Option<i64>,
+    pub prior: Spend,
+    pub explicit_workspace: bool,
+    pub work_root: Option<PathBuf>,
+    pub work_mutation: bool,
+    pub(crate) work_budget: crate::work::WorkBudget,
+    pub(crate) work_usage_at_dispatch: Option<crate::work::WorkUsage>,
+    pub external_exclusion: Option<String>,
+    pub disclose_history: bool,
+    pub disclose_preferences: bool,
+    pub preferences_digest: Option<String>,
+    pub sources: Vec<mmdb::context::RecordPin>,
+    pub epoch: u64,
+    pub workspace: Option<PathBuf>,
+    pub work: Option<miumiu_core::WorkBinding>,
+    pub spec_revision: Option<u64>,
+    pub control_revision: Option<u64>,
+    pub input_digest: Option<String>,
+    pub context_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptReport {
+    pub projection: Option<String>,
+    pub error: Option<String>,
+    pub artifact: Option<ArtifactRef>,
+    pub answer: Option<String>,
+    pub usage: Option<crate::agent::types::TokenUsage>,
+    pub model_calls: Option<u64>,
+    pub terminal: Option<crate::agent::types::AgentEvent>,
+    pub sources: Option<Vec<mmdb::context::RecordPin>>,
+    pub(crate) work_proposal: Option<crate::work::ReportDraft>,
+    pub not_started: bool,
+    pub observed: bool,
+    pub observed_result: Option<Box<AttemptReport>>,
+    pub previous_phase: Option<AttemptPhase>,
+    pub action_id: Option<String>,
+    pub source: Option<mmdb::context::RecordPin>,
+    pub reconciliation: Option<ReconciliationNote>,
+}
+
+impl AttemptReport {
+    pub(crate) fn error(msg: impl Into<String>) -> Self {
+        Self { error: Some(msg.into()), ..Default::default() }
+    }
+
+    pub(crate) fn external_error(
+        msg: impl Into<String>,
+        observed: bool,
+        usage: Option<crate::agent::types::TokenUsage>,
+    ) -> Self {
+        Self {
+            projection: Some("external".into()),
+            error: Some(msg.into()),
+            observed,
+            usage,
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReconciliationNote {
+    pub actor: String,
+    pub evidence: String,
+    pub resolved_actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptRecord {
+    pub schema_version: u32,
+    pub key: AttemptKey,
+    pub session_id: String,
+    pub previous: Option<AttemptKey>,
+    pub work: Option<miumiu_core::WorkBinding>,
+    pub work_report_applicable: Option<bool>,
+    pub phase: AttemptPhase,
+    pub decision: RoutingDecision,
+    pub scope: AttemptScope,
+    pub native: Option<NativeBinding>,
+    #[serde(default)]
+    pub acknowledged: bool,
+    pub control_revision: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub report: Option<AttemptReport>,
+    pub artifacts: Vec<ArtifactRef>,
+    pub pending_actions: Vec<String>,
+    #[serde(default)]
+    pub completed_effects: u64,
+    #[serde(default)]
+    pub recent_effects: Vec<EffectReceipt>,
+    pub approvals: Vec<Approval>,
+    pub handoff: Option<Handoff>,
+    pub stop_requested: bool,
+    #[serde(default)]
+    pub(crate) model_calls: u64,
+    #[serde(default = "default_model_tokens")]
+    pub(crate) model_tokens: Option<u64>,
+    #[serde(default)]
+    pub(crate) open_model_requests: u64,
+}
+
+fn default_model_tokens() -> Option<u64> {
+    Some(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handoff {
+    #[serde(default)]
+    pub profile_revision: Option<String>,
+    pub profile_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRef {
+    pub key: AttemptKey,
+    pub id: String,
+    pub revision: u64,
+    pub digest: String,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunSnapshot {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub session_id: String,
+    pub parent_run_id: Option<String>,
+    pub current: Option<AttemptRecord>,
+    pub blocked: Option<RoutingDecision>,
+    pub last_cursor: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredRunHead {
+    schema_version: u32,
+    run_id: String,
+    session_id: String,
+    parent_run_id: Option<String>,
+    current_key: Option<AttemptKey>,
+    blocked: Option<RoutingDecision>,
+    last_cursor: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttemptEvent {
+    pub schema_version: u32,
+    pub kind: String,
+    pub session_id: String,
+    pub run_id: String,
+    pub key: Option<AttemptKey>,
+    pub source_event_id: Option<String>,
+    pub cursor: u64,
+    pub at_ms: i64,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPhase {
+    Pending,
+    Approved,
+    Denied,
+    Released,
+    Invalidated,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Approval {
+    pub approval_id: String,
+    pub action_digest: String,
+    pub description: String,
+    pub expires_at_ms: i64,
+    pub phase: ApprovalPhase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlCommand {
+    pub command_id: String,
+    pub control_revision: u64,
+    pub action: ControlAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlAction {
+    Cancel,
+    Approve { approval_id: String, action_digest: String },
+    Deny { approval_id: String, action_digest: String },
+    Handoff { profile_id: String, reason: String },
+    Reconcile { outcome: AttemptPhase, evidence: String, actor: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlStatus {
+    Accepted,
+    AlreadyResolved,
+    StaleFence,
+    ScopeChanged,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlReceipt {
+    pub command_id: String,
+    pub key: AttemptKey,
+    pub status: ControlStatus,
+    pub control_revision: u64,
+    pub phase: AttemptPhase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectReceipt {
+    pub action_id: String,
+    pub outcome: String,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}: conflicting attempt {owner:?}")]
+pub struct LeaseConflict {
+    pub owner: AttemptKey,
+    pub reason: &'static str,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Lease {
+    pub key: AttemptKey,
+    session_id: String,
+    read_only: bool,
+    workspace: Option<PathBuf>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Action {
+    digest: String,
+    result: Option<Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordedCommand {
+    digest: String,
+    receipt: ControlReceipt,
+}
 
 #[derive(Clone)]
 pub struct AttemptLedger {
     state: Arc<StateStore>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl AttemptRecord {
+    fn note_effect(&mut self, id: &str, outcome: &str) -> Result<()> {
+        self.completed_effects = self
+            .completed_effects
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("action receipt count exhausted"))?;
+        if self.recent_effects.len() == 32 {
+            self.recent_effects.remove(0);
+        }
+        self.recent_effects.push(EffectReceipt {
+            action_id: id.into(),
+            outcome: outcome.into(),
+            at_ms: now(),
+        });
+        Ok(())
+    }
+
+    fn invalidate_approvals(&mut self) {
+        for approval in &mut self.approvals {
+            if matches!(approval.phase, ApprovalPhase::Pending | ApprovalPhase::Approved) {
+                approval.phase = ApprovalPhase::Invalidated;
+            }
+        }
+    }
+}
+
+pub(crate) fn usage_tokens(usage: &crate::agent::types::TokenUsage) -> Option<u64> {
+    let parts = usage.input_tokens.checked_add(usage.output_tokens)?;
+    Some(parts.max(usage.total_tokens))
 }
 
 fn hash(text: &str) -> String {
@@ -35,11 +364,12 @@ fn hash(text: &str) -> String {
 
 fn digest(value: &impl Serialize) -> Result<String> {
     let bytes = serde_json::to_vec(value)?;
-    ensure!(
-        bytes.len() <= MAX_FACT_BYTES,
-        "harness fact exceeds size limit"
-    );
+    ensure!(bytes.len() <= MAX_FACT_BYTES, "harness fact exceeds size limit");
     Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn same_json(a: &impl Serialize, b: &impl Serialize) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
 }
 
 fn bounded_id(id: &str) -> Result<()> {
@@ -50,16 +380,9 @@ fn bounded_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn external_work_meter(scope: &Value, decision: &Value) -> bool {
-    scope
-        .get("external_driver")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
-            decision
-                .get("selected")
-                .and_then(Value::as_str)
-                .is_some_and(|id| matches!(id, "codex" | "claude-code"))
-        })
+fn external_work_meter(scope: &AttemptScope, decision: &RoutingDecision) -> bool {
+    scope.external_driver
+        || decision.selected.as_deref().is_some_and(|id| matches!(id, "codex" | "claude-code"))
 }
 
 fn now() -> i64 {
@@ -77,6 +400,16 @@ fn put(key: String, fact: &impl Serialize, revision: u64) -> Result<NamespacedSt
     ))
 }
 
+fn del(key: String, revision: u64) -> NamespacedStateMutation {
+    NamespacedStateMutation::new(
+        NS,
+        StateMutation::Delete {
+            key: key.into_bytes(),
+            expected_revision: Some(revision),
+        },
+    )
+}
+
 fn get<T: DeserializeOwned>(state: &StateStore, key: &str) -> Result<Option<(T, u64)>> {
     state
         .get(NS, key)?
@@ -87,36 +420,38 @@ fn get<T: DeserializeOwned>(state: &StateStore, key: &str) -> Result<Option<(T, 
 fn head_key(run: &str) -> String {
     format!("run/{}", hash(run))
 }
-
 fn attempt_key(key: &AttemptKey) -> String {
     format!("attempt/{}", hash(&key.attempt_id))
 }
-
 fn event_prefix(run: &str) -> String {
     format!("event/{}/", hash(run))
+}
+fn action_key(key: &AttemptKey, action_id: &str) -> String {
+    format!("action/{}/{}", hash(&key.attempt_id), hash(action_id))
 }
 
 struct Transaction<'a> {
     ledger: &'a AttemptLedger,
-    run: RunSnapshot,
-    revision: u64,
-    metrics: Option<HarnessCounters>,
+    head: StoredRunHead,
+    head_rev: u64,
+    attempt: Option<(AttemptRecord, u64)>,
+    attempt_dirty: bool,
     writes: Vec<NamespacedStateMutation>,
 }
 
 impl Transaction<'_> {
+    fn current_record(&self) -> Option<&AttemptRecord> {
+        self.attempt.as_ref().map(|(a, _)| a)
+    }
+
     fn current(&self, key: &AttemptKey) -> Result<&AttemptRecord> {
-        self.run
-            .current
-            .as_ref()
-            .filter(|a| a.key == *key)
-            .context("stale_fence")
+        self.current_record().filter(|a| a.key == *key).context("stale_fence")
     }
 
     fn current_mut(&mut self, key: &AttemptKey) -> Result<&mut AttemptRecord> {
-        self.run
-            .current
+        self.attempt
             .as_mut()
+            .map(|(a, _)| a)
             .filter(|a| a.key == *key)
             .context("stale_fence")
     }
@@ -128,11 +463,7 @@ impl Transaction<'_> {
         source: Option<&str>,
         payload: Value,
     ) -> Result<AttemptEvent> {
-        let cursor = self
-            .run
-            .last_cursor
-            .checked_add(1)
-            .context("event cursor exhausted")?;
+        let cursor = self.head.last_cursor.checked_add(1).context("event cursor exhausted")?;
         let event = AttemptEvent {
             schema_version: VERSION,
             kind: kind.into(),
@@ -140,34 +471,91 @@ impl Transaction<'_> {
             source_event_id: source.map(str::to_owned),
             cursor,
             at_ms: now(),
-            run_id: self.run.run_id.clone(),
-            session_id: self.run.session_id.clone(),
+            run_id: self.head.run_id.clone(),
+            session_id: self.head.session_id.clone(),
             payload,
         };
-        self.writes.push(put(
-            format!("{}{cursor:020}", event_prefix(&self.run.run_id)),
-            &event,
-            0,
-        )?);
-        self.count_event(&event);
-        self.run.last_cursor = cursor;
+        self.writes
+            .push(put(format!("{}{cursor:020}", event_prefix(&self.head.run_id)), &event, 0)?);
+        self.head.last_cursor = cursor;
         Ok(event)
     }
 
-    // Keep the immutable fence's last state separately after the run changes owners.
     fn save_attempt(&mut self) -> Result<()> {
-        let a = self.run.current.as_mut().context("attempt missing")?;
+        let (a, _) = self.attempt.as_mut().context("attempt missing")?;
         a.updated_at_ms = now();
-        let key = attempt_key(&a.key);
-        let revision = self.ledger.state.get(NS, &key)?.map_or(0, |r| r.revision);
-        self.writes.push(put(key, a, revision)?);
+        self.attempt_dirty = true;
+        Ok(())
+    }
+
+    fn acquire_lease(&mut self, key: &AttemptKey, scope: &AttemptScope) -> Result<()> {
+        let next = Lease {
+            key: key.clone(),
+            session_id: self.head.session_id.clone(),
+            read_only: scope.read_only,
+            workspace: scope
+                .workspace
+                .as_ref()
+                .map(|p| -> Result<PathBuf> {
+                    let path = Path::new(p).canonicalize().context("workspace unavailable at dispatch")?;
+                    ensure!(path.is_dir(), "workspace is not a directory");
+                    Ok(path)
+                })
+                .transpose()?,
+        };
+        let revision = self.ledger.state.get(NS, LEASE_GATE)?.map_or(0, |r| r.revision);
+        let mut after = None;
+        loop {
+            let page = self.ledger.state.scan_page_after(NS, "open/", after.as_deref(), 32, 128)?;
+            for item in page.entries {
+                let active: Lease = serde_json::from_value(item.value)?;
+                if self.current_record().is_some_and(|a| {
+                    a.key == active.key && a.phase.is_terminal() && a.handoff.is_some()
+                }) {
+                    self.writes.push(NamespacedStateMutation::new(
+                        NS,
+                        StateMutation::Delete { key: item.key, expected_revision: Some(item.revision) },
+                    ));
+                    continue;
+                }
+                let reason = if active.session_id == next.session_id {
+                    Some("session_busy")
+                } else if (!next.read_only || !active.read_only)
+                    && next.workspace.as_ref().zip(active.workspace.as_ref()).is_some_and(|(a, b)| a.starts_with(b) || b.starts_with(a))
+                {
+                    Some("workspace_busy")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return Err(LeaseConflict { owner: active.key, reason }.into());
+                }
+            }
+            after = page.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        self.writes.push(put(LEASE_GATE.into(), &Value::Null, revision)?);
+        self.writes.push(put(format!("open/{}", key.attempt_id), &next, 0)?);
+        Ok(())
+    }
+
+    fn release_lease(&mut self, key: &AttemptKey) -> Result<()> {
+        let open = format!("open/{}", key.attempt_id);
+        let row = self.ledger.state.get(NS, &open)?.context("open attempt index missing")?;
+        self.writes.push(del(open, row.revision));
         Ok(())
     }
 }
 
 impl AttemptLedger {
     pub fn new(state: Arc<StateStore>) -> Self {
-        Self { state }
+        Self { state, notify: Arc::new(tokio::sync::Notify::new()) }
+    }
+
+    pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.notify.notified()
     }
 
     fn transaction<T>(
@@ -179,16 +567,12 @@ impl AttemptLedger {
         bounded_id(run_id)?;
         let key = head_key(run_id);
         for _ in 0..32 {
-            let (run, revision) = match get::<RunSnapshot>(&self.state, &key)? {
+            let (head, head_rev) = match get::<StoredRunHead>(&self.state, &key)? {
                 Some((head, revision)) => {
-                    ensure!(
-                        head.schema_version == VERSION && head.run_id == run_id,
-                        "unsupported harness run"
-                    );
+                    ensure!(head.schema_version == VERSION && head.run_id == run_id, "unsupported harness run");
                     if let Some(seed) = seed {
                         ensure!(
-                            head.session_id == seed.thread_id
-                                && head.parent_run_id == seed.parent_run_id,
+                            head.session_id == seed.thread_id && head.parent_run_id == seed.parent_run_id,
                             "run identity conflict"
                         );
                     }
@@ -197,12 +581,12 @@ impl AttemptLedger {
                 None => {
                     let seed = seed.context("harness run not found")?;
                     (
-                        RunSnapshot {
+                        StoredRunHead {
                             schema_version: VERSION,
                             run_id: run_id.into(),
                             session_id: seed.thread_id.clone(),
                             parent_run_id: seed.parent_run_id.clone(),
-                            current: None,
+                            current_key: None,
                             blocked: None,
                             last_cursor: 0,
                         },
@@ -210,20 +594,21 @@ impl AttemptLedger {
                     )
                 }
             };
-            let mut tx = Transaction {
-                ledger: self,
-                run,
-                revision,
-                metrics: None,
-                writes: Vec::new(),
+            let attempt = match &head.current_key {
+                Some(k) => Some(get::<AttemptRecord>(&self.state, &attempt_key(k))?.context("attempt record missing")?),
+                None => None,
             };
+            let mut tx = Transaction { ledger: self, head, head_rev, attempt, attempt_dirty: false, writes: Vec::new() };
             let value = op(&mut tx)?;
+            if tx.attempt_dirty {
+                let (a, rev) = tx.attempt.as_ref().context("attempt missing")?;
+                tx.writes.push(put(attempt_key(&a.key), a, *rev)?);
+            }
             if tx.writes.is_empty() {
                 self.state.confirm_durable()?;
                 return Ok(value);
             }
-            tx.flush_metrics()?;
-            tx.writes.push(put(key.clone(), &tx.run, tx.revision)?);
+            tx.writes.push(put(key.clone(), &tx.head, tx.head_rev)?);
             match self.state.apply_namespaced(tx.writes) {
                 Ok(()) => return Ok(value),
                 Err(mmdb::core::Error::StateRevisionConflict { namespace, .. })
@@ -239,13 +624,20 @@ impl AttemptLedger {
     }
 
     pub fn snapshot(&self, run_id: &str) -> Result<Option<RunSnapshot>> {
-        let head = get::<RunSnapshot>(&self.state, &head_key(run_id))?.map(|(v, _)| v);
-        ensure!(
-            head.as_ref()
-                .is_none_or(|h| h.schema_version == VERSION && h.run_id == run_id),
-            "unsupported harness run"
-        );
-        Ok(head)
+        let Some((head, _)) = get::<StoredRunHead>(&self.state, &head_key(run_id))? else {
+            return Ok(None);
+        };
+        ensure!(head.schema_version == VERSION && head.run_id == run_id, "unsupported harness run");
+        let current = head.current_key.as_ref().map(|k| self.attempt(k)).transpose()?.flatten();
+        Ok(Some(RunSnapshot {
+            schema_version: head.schema_version,
+            run_id: head.run_id,
+            session_id: head.session_id,
+            parent_run_id: head.parent_run_id,
+            current,
+            blocked: head.blocked,
+            last_cursor: head.last_cursor,
+        }))
     }
 
     pub fn current(&self, run_id: &str) -> Result<Option<AttemptRecord>> {
@@ -255,27 +647,19 @@ impl AttemptLedger {
     pub fn attempt(&self, key: &AttemptKey) -> Result<Option<AttemptRecord>> {
         let record = get::<AttemptRecord>(&self.state, &attempt_key(key))?.map(|(v, _)| v);
         ensure!(
-            record
-                .as_ref()
-                .is_none_or(|a| a.schema_version == VERSION && a.key == *key),
+            record.as_ref().is_none_or(|a| a.schema_version == VERSION && a.key == *key),
             "attempt identity conflict"
         );
         Ok(record)
     }
 
-    pub fn blocked(&self, run: &RunContext, decision: Value) -> Result<()> {
+    pub fn blocked(&self, run: &RunContext, decision: RoutingDecision) -> Result<()> {
         digest(&decision)?;
         self.transaction(&run.run_id, Some(run), |tx| {
-            ensure!(
-                tx.run
-                    .current
-                    .as_ref()
-                    .is_none_or(|a| a.phase.is_terminal()),
-                "attempt already active"
-            );
-            if tx.run.blocked.as_ref() != Some(&decision) {
-                tx.run.blocked = Some(decision.clone());
-                tx.event(None, "routing_blocked", None, decision.clone())?;
+            ensure!(tx.current_record().is_none_or(|a| a.phase.is_terminal()), "attempt already active");
+            if tx.head.blocked.as_ref().is_none_or(|b| !same_json(b, &decision)) {
+                tx.head.blocked = Some(decision.clone());
+                tx.event(None, "routing_blocked", None, serde_json::to_value(&decision)?)?;
             }
             Ok(())
         })
@@ -285,59 +669,43 @@ impl AttemptLedger {
         &self,
         run: &RunContext,
         expected: Option<&AttemptKey>,
-        decision: Value,
-        scope: Value,
+        decision: RoutingDecision,
+        scope: AttemptScope,
     ) -> Result<AttemptRecord> {
         digest(&decision)?;
         digest(&scope)?;
         self.transaction(&run.run_id, Some(run), |tx| {
-            if let Some(guard) = super::profiles::dispatch_guard(&self.state, &decision)? {
+            if let Some(guard) = routing::dispatch_guard(&self.state, &decision)? {
                 tx.writes.push(guard);
             }
-            let prior = tx.run.current.as_ref();
+            let prior = tx.current_record();
             ensure!(prior.map(|a| &a.key) == expected, "stale_fence");
-            ensure!(
-                prior.is_none_or(|a| a.phase.is_terminal()),
-                "attempt is not at a verified handoff boundary"
-            );
+            ensure!(prior.is_none_or(|a| a.phase.is_terminal()), "attempt is not at a verified handoff boundary");
             if let Some(prior) = prior {
                 ensure!(
-                    prior
-                        .handoff
-                        .as_ref()
-                        .is_some_and(|h| decision.get("selected").and_then(Value::as_str)
-                            == Some(&h.profile_id)),
+                    prior.handoff.as_ref().is_some_and(|h| decision.selected.as_deref() == Some(&h.profile_id)),
                     "previous attempt has no authorized handoff to target"
                 );
-                let outbox = format!("projection/{}", prior.key.attempt_id);
+            }
+            let outbox = prior.map(|p| format!("projection/{}", p.key.attempt_id));
+            let fence = prior.map_or(0, |a| a.key.fence).checked_add(1).context("fence exhausted")?;
+            if let Some(outbox) = outbox {
                 if let Some(row) = self.state.get(NS, &outbox)? {
-                    // Retire the previous output and issue its successor's
-                    // dispatch fence in the same durable commit.
-                    tx.writes.push(NamespacedStateMutation::new(
-                        NS,
-                        StateMutation::Delete {
-                            key: outbox.into_bytes(),
-                            expected_revision: Some(row.revision),
-                        },
-                    ));
+                    tx.writes.push(del(outbox, row.revision));
                 }
             }
-            let fence = prior
-                .map_or(0, |a| a.key.fence)
-                .checked_add(1)
-                .context("fence exhausted")?;
             if let Some(binding) = run.work {
-                tx.writes.push(crate::work::harness_dispatch_guard(
-                    &self.state,
-                    binding,
-                    &run.run_id,
-                )?);
+                #[cfg(feature = "feature-work")]
+                tx.writes.push(crate::work::harness_dispatch_guard(&self.state, binding, &run.run_id)?);
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = binding;
+                    bail!("work feature unavailable");
+                }
             }
+            #[cfg(feature = "feature-work")]
             if let Some(work) = run.work.filter(|_| external_work_meter(&scope, &decision)) {
-                tx.writes.push(crate::work::reserve_harness_usage(
-                    &self.state,
-                    work.work_id,
-                )?);
+                tx.writes.push(crate::work::reserve_harness_usage(&self.state, work.work_id)?);
             }
             let key = AttemptKey {
                 run_id: run.run_id.clone(),
@@ -368,48 +736,37 @@ impl AttemptLedger {
                 approvals: Vec::new(),
                 handoff: None,
                 stop_requested: false,
+                model_calls: 0,
+                model_tokens: Some(0),
+                open_model_requests: 0,
             };
-            leases::acquire(tx, &key, &scope)?;
-            tx.run.current = Some(attempt.clone());
-            tx.run.blocked = None;
-            tx.save_attempt()?;
-            tx.event(
-                Some(&key),
-                "dispatch_intent",
-                None,
-                json!({"decision": decision}),
-            )?;
+            tx.acquire_lease(&key, &scope)?;
+            tx.attempt = Some((attempt.clone(), 0));
+            tx.attempt_dirty = true;
+            tx.head.current_key = Some(key.clone());
+            tx.head.blocked = None;
+            tx.event(Some(&key), "dispatch_intent", None, json!({ "decision": decision }))?;
             Ok(attempt)
         })
     }
 
-    pub fn accepted(&self, key: &AttemptKey, native: Option<Value>) -> Result<AttemptRecord> {
+    pub fn accepted(&self, key: &AttemptKey, native: Option<NativeBinding>) -> Result<AttemptRecord> {
         digest(&native)?;
         self.transaction(&key.run_id, None, |tx| {
             let a = tx.current_mut(key)?;
-            ensure!(
-                a.native.is_none() || native.is_none() || a.native == native,
-                "native identity conflict"
-            );
+            ensure!(a.native.is_none() || native.is_none() || a.native == native, "native identity conflict");
             let changed = !a.acknowledged || (a.native.is_none() && native.is_some());
             ensure!(
-                matches!(
-                    a.phase,
-                    AttemptPhase::Dispatching | AttemptPhase::Running | AttemptPhase::Stopping
-                ),
+                matches!(a.phase, AttemptPhase::Dispatching | AttemptPhase::Running | AttemptPhase::Stopping),
                 "attempt no longer accepts acknowledgements"
             );
             if changed {
-                let first = (!a.acknowledged).then_some(a.created_at_ms);
                 a.acknowledged = true;
                 if a.native.is_none() {
                     a.native = native.clone();
                 }
                 if a.phase == AttemptPhase::Dispatching {
                     a.phase = AttemptPhase::Running;
-                }
-                if let Some(started) = first {
-                    tx.count_first_event(now(), started);
                 }
                 tx.save_attempt()?;
                 tx.event(Some(key), "driver_accepted", None, Value::Null)?;
@@ -418,8 +775,75 @@ impl AttemptLedger {
         })
     }
 
-    /// Retrying the same stable source event reuses its original host cursor.
-    /// Conflicts and late events are retained as diagnostics and cannot settle a run.
+    pub(crate) fn model_intent(
+        &self,
+        key: &AttemptKey,
+        id: &str,
+        binding: Value,
+        claims: Vec<NamespacedStateMutation>,
+    ) -> Result<()> {
+        bounded_id(id)?;
+        digest(&binding)?;
+        ensure!(
+            claims.iter().all(|m| m.namespace() == "runtime.harness_inbox_v1"),
+            "invalid model intent participant"
+        );
+        let name = format!("model/{}/{}", hash(&key.attempt_id), hash(id));
+        self.transaction(&key.run_id, None, |tx| {
+            let cur = tx.current(key)?;
+            ensure!(cur.phase == AttemptPhase::Running && cur.pending_actions.is_empty(), "model admission closed");
+            ensure!(self.state.get(NS, &name)?.is_none(), "model request already dispatched");
+            if let Some(work_binding) = cur.work {
+                #[cfg(feature = "feature-work")]
+                tx.writes.push(crate::work::harness_dispatch_guard(&self.state, work_binding, &key.run_id)?);
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = work_binding;
+                    bail!("work feature unavailable");
+                }
+            }
+            let a = tx.current_mut(key)?;
+            a.model_calls = a.model_calls.saturating_add(1);
+            a.open_model_requests = a.open_model_requests.saturating_add(1);
+            tx.save_attempt()?;
+            tx.writes.extend(claims.iter().cloned());
+            let event = tx.event(Some(key), "model_request_intent", Some(id), binding.clone())?;
+            tx.writes.push(put(name.clone(), &event.cursor, 0)?);
+            Ok(())
+        })
+    }
+
+    pub fn record_model_response(
+        &self,
+        key: &AttemptKey,
+        source_event_id: &str,
+        request_id: &str,
+        message_digest: &str,
+        source: Option<&mmdb::context::RecordPin>,
+        actual_usage: Option<&crate::agent::types::TokenUsage>,
+    ) -> Result<AttemptEvent> {
+        bounded_id(source_event_id)?;
+        bounded_id(request_id)?;
+        let payload = json!({
+            "request_id": request_id,
+            "message_digest": message_digest,
+            "source": source,
+            "actual_usage": actual_usage,
+        });
+        digest(&payload)?;
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            ensure!(!a.phase.is_terminal(), "attempt closed");
+            a.open_model_requests = a.open_model_requests.checked_sub(1).context("model response has no matching intent")?;
+            a.model_tokens = a
+                .model_tokens
+                .zip(actual_usage.and_then(usage_tokens))
+                .and_then(|(cur, delta)| cur.checked_add(delta));
+            tx.save_attempt()?;
+            tx.event(Some(key), "model_response", Some(source_event_id), payload.clone())
+        })
+    }
+
     pub fn record_event(
         &self,
         key: &AttemptKey,
@@ -429,40 +853,11 @@ impl AttemptLedger {
     ) -> Result<AttemptEvent> {
         bounded_id(source_event_id)?;
         bounded_id(kind)?;
-        let sum = digest(&(kind, &payload))?;
-        let dedup_key = format!("source/{}/{}", hash(&key.attempt_id), hash(source_event_id));
-        let (event, conflict) = self.transaction(&key.run_id, None, |tx| {
-            ensure!(self.attempt(key)?.is_some(), "unknown attempt identity");
-            if let Some(((prior, stored), _)) =
-                get::<(String, AttemptEvent)>(&self.state, &dedup_key)?
-            {
-                if prior == sum {
-                    return Ok((stored, false));
-                }
-                let diagnostic = tx.event(
-                    Some(key),
-                    "source_event_conflict",
-                    None,
-                    json!({"source_event_id":source_event_id,"received_digest":sum}),
-                )?;
-                return Ok((diagnostic, true));
-            }
-            let event = if tx.current(key).is_ok_and(|a| !a.phase.is_terminal()) {
-                tx.event(Some(key), kind, Some(source_event_id), payload.clone())?
-            } else {
-                tx.event(
-                    Some(key),
-                    "late_driver_event",
-                    Some(source_event_id),
-                    json!({"kind":kind,"payload":payload}),
-                )?
-            };
-            tx.writes
-                .push(put(dedup_key.clone(), &(sum.clone(), event.clone()), 0)?);
-            Ok((event, false))
-        })?;
-        ensure!(!conflict, "source_event_conflict");
-        Ok(event)
+        digest(&payload)?;
+        self.transaction(&key.run_id, None, |tx| {
+            ensure!(tx.current(key).is_ok_and(|a| !a.phase.is_terminal()), "attempt closed");
+            tx.event(Some(key), kind, Some(source_event_id), payload.clone())
+        })
     }
 
     pub fn events(&self, run_id: &str, after: u64, limit: usize) -> Result<Vec<AttemptEvent>> {
@@ -473,12 +868,439 @@ impl AttemptLedger {
             .into_iter()
             .map(|row| {
                 let event: AttemptEvent = serde_json::from_value(row.value)?;
-                ensure!(
-                    event.schema_version == VERSION && event.run_id == run_id,
-                    "unsupported attempt event"
-                );
+                ensure!(event.schema_version == VERSION && event.run_id == run_id, "unsupported attempt event");
                 Ok(event)
             })
             .collect()
+    }
+
+    pub fn request_approval(
+        &self,
+        key: &AttemptKey,
+        id: &str,
+        digest: &str,
+        description: &str,
+        expires_at_ms: i64,
+    ) -> Result<()> {
+        bounded_id(id)?;
+        bounded_id(digest)?;
+        ensure!(description.len() <= 8192 && !description.trim().is_empty(), "missing approval description");
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            if let Some(old) = a.approvals.iter().find(|g| g.approval_id == id) {
+                ensure!(
+                    old.action_digest == digest && old.description == description && old.expires_at_ms == expires_at_ms,
+                    "approval parameters changed"
+                );
+                return Ok(());
+            }
+            ensure!(a.phase == AttemptPhase::Running && now() < expires_at_ms, "approval admission closed");
+            ensure!(a.approvals.len() < 256, "attempt approval limit reached");
+            let approval = Approval {
+                approval_id: id.into(),
+                action_digest: digest.into(),
+                description: description.into(),
+                expires_at_ms,
+                phase: ApprovalPhase::Pending,
+            };
+            a.approvals.push(approval.clone());
+            tx.save_attempt()?;
+            tx.event(Some(key), "approval_requested", None, serde_json::to_value(approval)?)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn invalidate_approval(&self, key: &AttemptKey, id: &str, digest: &str, reason: &str) -> Result<()> {
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            let approval = a.approvals.iter_mut().find(|v| v.approval_id == id).context("unknown approval")?;
+            ensure!(approval.action_digest == digest, "approval digest conflict");
+            if !matches!(approval.phase, ApprovalPhase::Pending | ApprovalPhase::Approved) {
+                return Ok(());
+            }
+            approval.phase = ApprovalPhase::Invalidated;
+            tx.save_attempt()?;
+            tx.event(Some(key), "approval_invalidated", None, json!({ "approval_id": id, "reason": reason }))?;
+            Ok(())
+        })
+    }
+
+    pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            let approval = a.approvals.iter_mut().find(|g| g.approval_id == id).context("unknown approval")?;
+            ensure!(
+                approval.phase == ApprovalPhase::Approved && approval.action_digest == digest && now() < approval.expires_at_ms,
+                "approval expired or unavailable"
+            );
+            approval.phase = ApprovalPhase::Released;
+            Self::start_action(tx, key, id, digest)
+        })
+    }
+
+    pub fn control(&self, key: &AttemptKey, command: &ControlCommand) -> Result<ControlReceipt> {
+        self.control_preflight(key, command, None)
+    }
+
+    pub(crate) fn control_preflight(
+        &self,
+        key: &AttemptKey,
+        command: &ControlCommand,
+        handoff: Option<(u64, Option<String>)>,
+    ) -> Result<ControlReceipt> {
+        bounded_id(&command.command_id)?;
+        let sum = digest(&(key, command))?;
+        let name = format!("cmd/{}/{}", hash(&key.run_id), hash(&command.command_id));
+        let receipt = self.transaction(&key.run_id, None, |tx| {
+            if let Some((record, _)) = get::<RecordedCommand>(&self.state, &name)? {
+                ensure!(record.digest == sum, "idempotency_conflict");
+                return Ok(record.receipt);
+            }
+            let current = tx.current_record().context("attempt missing")?;
+            let status = if current.key != *key {
+                ControlStatus::StaleFence
+            } else if current.control_revision != command.control_revision {
+                ControlStatus::ScopeChanged
+            } else if matches!(command.action, ControlAction::Handoff { .. }) {
+                match &handoff {
+                    Some((cursor, _)) if *cursor != tx.head.last_cursor => ControlStatus::ScopeChanged,
+                    Some((_, Some(revision))) => self.apply_control(tx, key, &command.action, Some(revision))?,
+                    _ => ControlStatus::Blocked,
+                }
+            } else {
+                self.apply_control(tx, key, &command.action, None)?
+            };
+            if status == ControlStatus::Accepted {
+                let a = tx.current_mut(key)?;
+                a.control_revision = a.control_revision.checked_add(1).context("control revision exhausted")?;
+                tx.save_attempt()?;
+            }
+            let a = tx.current_record().context("attempt missing")?;
+            let receipt = ControlReceipt {
+                command_id: command.command_id.clone(),
+                key: key.clone(),
+                status,
+                control_revision: a.control_revision,
+                phase: a.phase,
+            };
+            tx.writes.push(put(name.clone(), &RecordedCommand { digest: sum.clone(), receipt: receipt.clone() }, 0)?);
+            tx.event(Some(key), "control_receipt", None, json!({ "action": command.action, "receipt": receipt }))?;
+            Ok(receipt)
+        })?;
+        if receipt.status == ControlStatus::Accepted {
+            self.notify.notify_waiters();
+        }
+        Ok(receipt)
+    }
+
+    fn apply_control(
+        &self,
+        tx: &mut Transaction<'_>,
+        key: &AttemptKey,
+        action: &ControlAction,
+        target_revision: Option<&str>,
+    ) -> Result<ControlStatus> {
+        let a = tx.current_mut(key)?;
+        match action {
+            ControlAction::Cancel => {
+                if a.phase.is_terminal() && a.handoff.take().is_some() {
+                    tx.release_lease(key)?;
+                    return Ok(ControlStatus::Accepted);
+                }
+                if (a.phase.is_terminal() || a.phase == AttemptPhase::Stopping) && a.handoff.is_none() {
+                    return Ok(ControlStatus::AlreadyResolved);
+                }
+                a.handoff = None;
+                if a.phase != AttemptPhase::NeedsReconciliation {
+                    a.phase = AttemptPhase::Stopping;
+                }
+                a.stop_requested = true;
+                a.invalidate_approvals();
+            }
+            ControlAction::Handoff { profile_id, reason } => {
+                bounded_id(profile_id)?;
+                ensure!(!reason.trim().is_empty() && reason.len() <= 4096, "handoff reason missing or too long");
+                if !matches!(a.phase, AttemptPhase::Dispatching | AttemptPhase::Running) || !a.pending_actions.is_empty() {
+                    return Ok(ControlStatus::Blocked);
+                }
+                a.handoff = Some(Handoff {
+                    profile_revision: target_revision.map(str::to_owned),
+                    profile_id: profile_id.clone(),
+                    reason: reason.clone(),
+                });
+                if !a.phase.is_terminal() {
+                    a.phase = AttemptPhase::Stopping;
+                    a.stop_requested = true;
+                    a.invalidate_approvals();
+                }
+            }
+            ControlAction::Approve { approval_id, action_digest } | ControlAction::Deny { approval_id, action_digest } => {
+                if a.phase != AttemptPhase::Running {
+                    return Ok(ControlStatus::Blocked);
+                }
+                let Some(g) = a.approvals.iter_mut().find(|g| g.approval_id == *approval_id) else {
+                    return Ok(ControlStatus::ScopeChanged);
+                };
+                if g.action_digest != *action_digest || now() >= g.expires_at_ms {
+                    return Ok(ControlStatus::ScopeChanged);
+                }
+                if g.phase != ApprovalPhase::Pending {
+                    return Ok(ControlStatus::AlreadyResolved);
+                }
+                g.phase = if matches!(action, ControlAction::Approve { .. }) {
+                    ApprovalPhase::Approved
+                } else {
+                    ApprovalPhase::Denied
+                };
+            }
+            ControlAction::Reconcile { outcome, evidence, actor } => {
+                bounded_id(actor)?;
+                ensure!(!evidence.trim().is_empty() && evidence.len() <= 8192, "missing or oversized reconciliation evidence");
+                ensure!(outcome.is_terminal(), "reconciliation must attest a terminal outcome");
+                if a.phase != AttemptPhase::NeedsReconciliation {
+                    return Ok(ControlStatus::Blocked);
+                }
+                let mut report = a.report.clone().unwrap_or_default();
+                if *outcome == AttemptPhase::Settled {
+                    let Some(pin) = report.artifact.clone().or_else(|| a.artifacts.iter().find(|p| p.id == "answer").cloned()) else {
+                        return Ok(ControlStatus::Blocked);
+                    };
+                    if pin.key != *key
+                        || self.read_artifact(&pin)?.trim().is_empty()
+                        || (a.work.is_some() && report.work_proposal.is_none())
+                    {
+                        return Ok(ControlStatus::Blocked);
+                    }
+                    report.artifact = Some(pin);
+                    report.projection = Some("external".into());
+                }
+                let action_ids = std::mem::take(&mut a.pending_actions);
+                for id in &action_ids {
+                    a.note_effect(id, "reconciled")?;
+                }
+                report.reconciliation = Some(ReconciliationNote {
+                    actor: actor.clone(),
+                    evidence: evidence.clone(),
+                    resolved_actions: action_ids.clone(),
+                });
+                for id in &action_ids {
+                    let name = action_key(key, id);
+                    let (mut entry, revision) = get::<Action>(&self.state, &name)?.context("pending action disappeared")?;
+                    entry.result = Some(json!({ "reconciliation_evidence": evidence, "actor": actor }));
+                    tx.writes.push(put(name, &entry, revision)?);
+                }
+                Self::transition_finish(tx, key, *outcome, report)?;
+            }
+        }
+        Ok(ControlStatus::Accepted)
+    }
+
+    pub fn action_started(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+        bounded_id(id)?;
+        bounded_id(digest)?;
+        self.transaction(&key.run_id, None, |tx| Self::start_action(tx, key, id, digest))
+    }
+
+    fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+        let name = action_key(key, id);
+        ensure!(tx.ledger.state.get(NS, &name)?.is_none(), "action already dispatched");
+        if let Some(work) = tx.current(key)?.work {
+            #[cfg(feature = "feature-work")]
+            tx.writes.push(crate::work::harness_dispatch_guard(&tx.ledger.state, work, &key.run_id)?);
+            #[cfg(not(feature = "feature-work"))]
+            {
+                let _ = work;
+                bail!("work feature unavailable");
+            }
+        }
+        let a = tx.current_mut(key)?;
+        ensure!(a.phase == AttemptPhase::Running, "action admission closed");
+        ensure!(a.pending_actions.len() < 256, "too many outstanding actions");
+        a.pending_actions.push(id.into());
+        tx.writes.push(put(name, &Action { digest: digest.into(), result: None }, 0)?);
+        tx.save_attempt()?;
+        tx.event(Some(key), "action_intent", None, json!({ "id": id, "digest": digest }))?;
+        Ok(())
+    }
+
+    pub fn action_finished(&self, key: &AttemptKey, id: &str, receipt: Value) -> Result<()> {
+        ensure!(!receipt.is_null(), "missing action receipt");
+        digest(&receipt)?;
+        self.transaction(&key.run_id, None, |tx| {
+            let name = action_key(key, id);
+            let (mut action, rev) = get::<Action>(&self.state, &name)?.context("action was not dispatched")?;
+            if let Some(result) = &action.result {
+                ensure!(*result == receipt, "action receipt conflict");
+                return Ok(());
+            }
+            let a = tx.current_mut(key)?;
+            ensure!(a.pending_actions.iter().any(|p| p == id), "action is not pending");
+            a.pending_actions.retain(|p| p != id);
+            a.note_effect(id, receipt.get("outcome").and_then(Value::as_str).unwrap_or("confirmed"))?;
+            action.result = Some(receipt.clone());
+            tx.writes.push(put(name, &action, rev)?);
+            tx.save_attempt()?;
+            tx.event(Some(key), "action_receipt", None, json!({ "id": id, "receipt": receipt }))?;
+            Ok(())
+        })
+    }
+
+    pub fn artifact(&self, key: &AttemptKey, id: &str, content: &str) -> Result<ArtifactRef> {
+        bounded_id(id)?;
+        ensure!(content.len() <= MAX_FACT_BYTES, "artifact exceeds size limit");
+        let pin = ArtifactRef {
+            key: key.clone(),
+            id: id.into(),
+            revision: 1,
+            digest: hash(content),
+            bytes: content.len(),
+        };
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current(key)?;
+            if let Some(existing) = a.artifacts.iter().find(|f| f.id == id) {
+                ensure!(existing == &pin, "artifact revision conflict");
+                return Ok(existing.clone());
+            }
+            ensure!(!a.phase.is_terminal() && a.artifacts.len() < 64, "artifact admission closed");
+            let name = format!("blob/{}", pin.digest);
+            if self.state.get(NS, &name)?.is_none() {
+                tx.writes.push(put(name, &content, 0)?);
+            }
+            tx.current_mut(key)?.artifacts.push(pin.clone());
+            tx.save_attempt()?;
+            tx.event(Some(key), "artifact_committed", None, serde_json::to_value(&pin)?)?;
+            Ok(pin.clone())
+        })
+    }
+
+    pub fn read_artifact(&self, pin: &ArtifactRef) -> Result<String> {
+        let a = self.attempt(&pin.key)?.context("artifact attempt missing")?;
+        ensure!(a.artifacts.contains(pin), "artifact revision unavailable");
+        let (text, _) = get::<String>(&self.state, &format!("blob/{}", pin.digest))?.context("artifact content unavailable")?;
+        ensure!(text.len() == pin.bytes && hash(&text) == pin.digest, "artifact content digest mismatch");
+        Ok(text)
+    }
+
+    pub fn finish(&self, key: &AttemptKey, phase: AttemptPhase, report: AttemptReport) -> Result<AttemptRecord> {
+        ensure!(phase.is_terminal() || phase == AttemptPhase::NeedsReconciliation, "invalid finish phase");
+        digest(&report)?;
+        let result = self.transaction(&key.run_id, None, |tx| {
+            let Ok(prior) = tx.current(key) else {
+                return Ok(None);
+            };
+            let is_same = ((prior.phase == phase || (prior.phase == AttemptPhase::NeedsReconciliation && !prior.pending_actions.is_empty()))
+                && prior.report.as_ref().is_some_and(|r| same_json(r, &report)))
+                || (phase == AttemptPhase::Settled
+                    && prior.phase == AttemptPhase::Cancelled
+                    && prior.report.as_ref().and_then(|r| r.observed_result.as_deref()).is_some_and(|r| same_json(r, &report)));
+            if is_same {
+                return Ok(Some(prior.clone()));
+            }
+            if prior.phase.is_terminal() {
+                return Ok(None);
+            }
+            let next_phase = if !prior.pending_actions.is_empty() {
+                AttemptPhase::NeedsReconciliation
+            } else {
+                phase
+            };
+            if next_phase == AttemptPhase::Settled {
+                ensure!(
+                    prior.acknowledged || prior.phase == AttemptPhase::Running || prior.native.is_some(),
+                    "missing driver acknowledgement"
+                );
+            }
+            let (final_phase, outcome) = if next_phase == AttemptPhase::Settled && prior.stop_requested && prior.handoff.is_none() {
+                let error = "execution completed after cancellation";
+                (
+                    AttemptPhase::Cancelled,
+                    AttemptReport {
+                        error: Some(error.into()),
+                        usage: report.usage.clone(),
+                        model_calls: report.model_calls,
+                        projection: report.projection.clone(),
+                        terminal: Some(crate::agent::types::AgentEvent::Error { message: error.into() }),
+                        observed_result: Some(Box::new(report.clone())),
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (next_phase, report.clone())
+            };
+            Self::transition_finish(tx, key, final_phase, outcome)?;
+            tx.save_attempt()?;
+            Ok(Some(tx.current(key)?.clone()))
+        })?;
+        result.context("stale_fence")
+    }
+
+    fn transition_finish(
+        tx: &mut Transaction<'_>,
+        key: &AttemptKey,
+        phase: AttemptPhase,
+        report: AttemptReport,
+    ) -> Result<()> {
+        #[cfg_attr(not(feature = "feature-work"), allow(unused_mut))]
+        let mut applicable = None;
+        if phase.is_terminal() {
+            let (work, meter_external) = {
+                let cur = tx.current(key)?;
+                (cur.work, external_work_meter(&cur.scope, &cur.decision))
+            };
+            if let Some(binding) = work {
+                #[cfg(feature = "feature-work")]
+                {
+                    let (guard, current) = crate::work::harness_result_guard(&tx.ledger.state, binding, &key.run_id)?;
+                    tx.writes.push(guard);
+                    applicable = Some(current);
+                    if meter_external {
+                        tx.writes.push(crate::work::settle_harness_usage(&tx.ledger.state, binding.work_id, &report)?);
+                    }
+                }
+                #[cfg(not(feature = "feature-work"))]
+                {
+                    let _ = (binding, meter_external);
+                    bail!("work feature unavailable");
+                }
+            }
+        }
+        let handoff_none = tx.current(key)?.handoff.is_none();
+        {
+            let a = tx.current_mut(key)?;
+            a.work_report_applicable = applicable;
+            a.phase = phase;
+            a.report = Some(report);
+            a.invalidate_approvals();
+        }
+        if phase.is_terminal() {
+            if handoff_none {
+                tx.release_lease(key)?;
+            }
+            if phase == AttemptPhase::Settled {
+                let name = format!("last_success/{}", hash(&tx.head.session_id));
+                let rev = tx.ledger.state.get(NS, &name)?.map_or(0, |r| r.revision);
+                tx.writes.push(put(name, key, rev)?);
+            }
+        }
+        let summary = {
+            let cur = tx.current(key)?;
+            json!({ "phase": phase, "artifacts": cur.artifacts, "pending_actions": cur.pending_actions })
+        };
+        let event = tx.event(Some(key), "attempt_outcome", None, summary)?;
+        if phase.is_terminal() {
+            tx.writes.push(put(format!("projection/{}", key.attempt_id), &(key, event.cursor), 0)?);
+        }
+        Ok(())
+    }
+
+    pub fn recent_success(&self, session_id: &str) -> Result<Option<AttemptRecord>> {
+        match get::<AttemptKey>(&self.state, &format!("last_success/{}", hash(session_id)))? {
+            Some((key, _)) => {
+                let record = self.attempt(&key)?.context("successful attempt missing")?;
+                ensure!(record.session_id == session_id && record.phase == AttemptPhase::Settled, "invalid success index");
+                Ok(Some(record))
+            }
+            None => Ok(None),
+        }
     }
 }

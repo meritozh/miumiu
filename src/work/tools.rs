@@ -48,8 +48,6 @@ impl WorkTools {
     fn owned(&self, pin: &RecordPin) -> WorkResult<ContentRecord> {
         self.runtime.context.owned(self.work(), pin)
     }
-    /// Single-write tools can prove a bad source had no effect up to the
-    /// first write. Errors from the save itself retain their normal outcome.
     fn save_derived(
         &self,
         identity: String,
@@ -64,7 +62,15 @@ impl WorkTools {
                 ))
             })?;
         }
-        Ok(self.save(identity, kind, body, sources)?)
+        Ok(self.runtime.context.save(SaveContent {
+            identity,
+            work_id: Some(self.work()),
+            binding: self.input.run.work,
+            run_id: Some(self.input.run.run_id.clone()),
+            kind,
+            body,
+            sources,
+        })?)
     }
     fn save(
         &self,
@@ -85,6 +91,13 @@ impl WorkTools {
             body,
             sources,
         })
+    }
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        work: impl FnOnce(Arc<Self>) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let me = self.clone();
+        self.runtime.blocking(move || work(me)).await
     }
 }
 
@@ -184,16 +197,6 @@ pub(crate) fn assemble(
                 json!({"text":{"type":"string"},"sources":{"type":"array","items":pin_schema()}}),
                 vec!["text", "sources"],
             ),
-            (
-                "relate",
-                json!({"from":pin_schema(),"to":pin_schema(),"name":{"type":"string"},"text":{"type":"string"},"sources":{"type":"array","items":pin_schema()}}),
-                vec!["from", "to", "name", "text", "sources"],
-            ),
-            (
-                "relations",
-                json!({"pin":pin_schema(),"after":{"type":["string","null"]},"limit":{"type":"integer"}}),
-                vec!["pin", "after", "limit"],
-            ),
         ] {
             let mut properties = fields.as_object().unwrap().clone();
             properties.insert("command".into(), json!({"type":"string","enum":[command]}));
@@ -201,22 +204,15 @@ pub(crate) fn assemble(
             required.push("command");
             variants.push(json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}));
         }
-        let context = tool("context", "Read only this work's saved inputs, sources, notes and artifacts. recall lists a bounded page with a continuation cursor. Save sourced inferences with save_note; relate connects two saved note objects. Read returns exact paged payload bytes as UTF-8 text. Use original pins returned inside work results. The outer tool-envelope source identifies only the transcript.", KNOWLEDGE_MEMORY,
+        let context = tool("context", "Read only this work's saved inputs, sources, notes and artifacts. recall lists a bounded page with a continuation cursor. Save sourced inferences with save_note. Read returns exact paged payload bytes as UTF-8 text. Use original pins returned inside work results. The outer tool-envelope source identifies only the transcript.", KNOWLEDGE_MEMORY,
             json!({"type":"object","properties":{"request":{"anyOf":variants}},"required":["request"],"additionalProperties":false}),
             ToolEffectContract::idempotent_write().with_idempotency_key_support(), Arc::new(ContextTools(owner.clone())));
         tools.push(ExecutionTool::context(
             context,
-            [
-                "read",
-                "inspect",
-                "recall",
-                "save_note",
-                "relate",
-                "relations",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            ["read", "inspect", "recall", "save_note"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         )?);
     }
     anyhow::ensure!(
@@ -229,7 +225,7 @@ pub(crate) fn assemble(
     tools.extend(super::graphs::tools(runtime, input, &spec.mandate, &tools));
     let report_schema = json!({"type":"object","properties":{
         "body":{"type":"string"}, "processed_inputs":{"type":"array","items":{"type":"integer"}},
-        "artifacts":{"type":"array","items":{"type":"object","properties":{"requirement":{"type":"string"},"artifact":pin_schema(),"evidence":{"type":"array","items":pin_schema()}},"required":["requirement","artifact","evidence"],"additionalProperties":false}},
+        "artifacts":{"type":"array","items":artifact_schema()},
         "new_sources":{"type":"array","items":pin_schema()}, "next":{"type":"string","enum":["deliver","continue"]}, "next_action":{"type":["string","null"]}
     },"required":["body","processed_inputs","artifacts","new_sources","next","next_action"],"additionalProperties":false});
     tools.push(ExecutionTool::work(tool("work_report", "Durably report this round and end execution. Deliver only with saved artifact pins satisfying every requirement. Sources must be original pins returned inside tool results, not the outer tool-envelope transcript source. Use next=deliver when the result is ready, including under human_review: delivery makes it available for human acceptance. Continue needs concrete new progress and a next action. No tools or final summary follow a successful report.", ORCHESTRATION_WORK,
@@ -302,7 +298,7 @@ impl ToolHandler for PinnedRead {
         let path = path
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path"))?;
-        let (mut value, location, body, truncated) = if path == "." || path.is_empty() {
+        let (value, location, body, truncated) = if path == "." || path.is_empty() {
             anyhow::ensure!(page.offset == 0, "use an after cursor for a listing");
             let result = self
                 .checkout
@@ -343,10 +339,10 @@ impl ToolHandler for PinnedRead {
             let truncated = page.offset != 0 || !result["next_offset"].is_null();
             (result, location, text, truncated)
         };
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        let record = runtime
-            .blocking(move || {
+        let mut value = value;
+        let record = self
+            .owner
+            .run(move |owner| {
                 Ok(owner.save(
                     identity,
                     ContentKind::Source {
@@ -389,17 +385,15 @@ impl ToolHandler for ReadSource {
             std::path::Path::new(path).is_absolute(),
             "use an absolute path inside an authorized source directory"
         );
-        let resolved = self
+        let (sandbox, resolved) = self
             .sandboxes
             .iter()
-            .find_map(|s| s.jail(path).ok())
+            .find_map(|s| s.jail(path).ok().map(|resolved| (s.clone(), resolved)))
             .ok_or_else(|| anyhow::anyhow!("file is outside authorized source directories"))?;
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 use std::io::Read;
-                let file = open_source(&resolved)?;
+                let file = sandbox.open_regular(&resolved)?;
                 anyhow::ensure!(file.metadata()?.is_file(), "source is not a regular file");
                 let mut bytes = Vec::new();
                 file.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -423,7 +417,7 @@ impl ToolHandler for ReadSource {
                     text.clone(),
                     vec![],
                 )?;
-                Ok::<_, anyhow::Error>(source_output(record, &text))
+                Ok(source_output(record, &text))
             })
             .await
     }
@@ -464,12 +458,10 @@ impl ToolHandler for WebSource {
                 .into(),
             truncated: result["truncated"].as_bool().unwrap_or(false),
         };
-        let owner = self.owner.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 let record = owner.save(identity, kind, body.clone(), vec![])?;
-                Ok::<_, anyhow::Error>(source_output(record, &body))
+                Ok(source_output(record, &body))
             })
             .await
     }
@@ -520,11 +512,8 @@ impl ToolHandler for ArtifactTool {
             !input.sources.is_empty() && input.title.len() <= 512,
             "artifact needs sources and a bounded title"
         );
-        let owner = self.0.clone();
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
-                let body = input.body;
+        self.0
+            .run(move |owner| {
                 let record = owner.save_derived(
                     identity,
                     ContentKind::Artifact {
@@ -532,20 +521,10 @@ impl ToolHandler for ArtifactTool {
                         version: input.version,
                         title: input.title,
                     },
-                    body.clone(),
+                    input.body,
                     input.sources,
                 )?;
-                let mut value = serde_json::to_value(&record)?;
-                if owner.input.environment_id.is_none() {
-                    match owner
-                        .runtime
-                        .local_artifact(owner.work(), &record, body.as_bytes())
-                    {
-                        Ok(path) => value["local_artifact"] = json!(path),
-                        Err(e) => value["local_copy_error"] = json!(e.to_string()),
-                    }
-                }
-                Ok::<_, anyhow::Error>(value)
+                Ok(serde_json::to_value(&record)?)
             })
             .await
     }
@@ -584,11 +563,9 @@ impl ToolHandler for ReportTool {
         // Saving the report text is a durable effect. Reject contradictory
         // artifact mappings before writing the first record for this invocation.
         super::transition::report_requirement_keys(&input.artifacts).map_err(NoToolEffect::new)?;
-        let owner = self.owner.clone();
         let decision = self.decision;
-        let runtime = owner.runtime.clone();
-        runtime
-            .blocking(move || {
+        self.owner
+            .run(move |owner| {
                 let binding = owner.input.run.work.expect("work binding");
                 let sources = (|| -> anyhow::Result<BTreeSet<RecordPin>> {
                     let mut sources = input.new_sources.iter().cloned().collect::<BTreeSet<_>>();
@@ -618,34 +595,15 @@ impl ToolHandler for ReportTool {
                 })()
                 .map_err(NoToolEffect::new)?;
                 let next = if decision {
-                    anyhow::ensure!(
-                        input.next.is_none() && input.choices.len() <= 8,
-                        "invalid decision report"
-                    );
-                    let question = owner
-                        .save(
-                            format!("{identity}/question"),
-                            ContentKind::Report,
-                            input
-                                .question
-                                .ok_or_else(|| anyhow::anyhow!("question is required"))?,
-                            sources.iter().cloned().collect(),
-                        )?
-                        .pin;
-                    let mut choices = Vec::new();
-                    for (i, choice) in input.choices.into_iter().enumerate() {
-                        choices.push(
-                            owner
-                                .save(
-                                    format!("{identity}/choice/{i}"),
-                                    ContentKind::Report,
-                                    choice,
-                                    vec![question.clone()],
-                                )?
-                                .pin,
-                        );
+                    let question = input
+                        .question
+                        .ok_or_else(|| anyhow::anyhow!("question is required"))?;
+                    anyhow::ensure!(input.next.is_none(), "next is not used for a decision");
+                    ReportNext::NeedDecision {
+                        question,
+                        choices: input.choices,
+                        child: None,
                     }
-                    ReportNext::NeedDecision { question, choices, child:None }
                 } else {
                     anyhow::ensure!(
                         input.question.is_none() && input.choices.is_empty(),
@@ -654,16 +612,9 @@ impl ToolHandler for ReportTool {
                     match input.next.as_deref() {
                         Some("deliver") => ReportNext::Deliver,
                         Some("continue") => ReportNext::Continue {
-                            next_action: owner
-                                .save(
-                                    format!("{identity}/next"),
-                                    ContentKind::Report,
-                                    input.next_action.ok_or_else(|| {
-                                        anyhow::anyhow!("next_action is required")
-                                    })?,
-                                    sources.iter().cloned().collect(),
-                                )?
-                                .pin,
+                            next_action: input
+                                .next_action
+                                .ok_or_else(|| anyhow::anyhow!("next_action is required"))?,
                         },
                         _ => anyhow::bail!("next must be deliver or continue"),
                     }
@@ -679,19 +630,17 @@ impl ToolHandler for ReportTool {
                 let run_id = owner.input.run.run_id.clone();
                 let round: ExecutionRound = owner
                     .runtime
-                    .engine
                     .store
-                    .require::<ExecutionRound>(&round_key(binding.work_id, &run_id))?
-                    .value;
+                    .require(&round_key(binding.work_id, &run_id))?;
                 // The report is tied to the original round; a concurrent user
                 // update may only make it historical, never silently rebind it.
                 anyhow::ensure!(round.binding == binding, "report round identity changed");
-                let state = owner.runtime.engine.store.work(binding.work_id)?;
-                let receipt = owner.runtime.engine.internal(InternalCommand {
-                    operation_id: operation(&identity),
-                    work_id: binding.work_id,
-                    expected_revision: state.revision,
-                    action: InternalAction::Report {
+                let state = owner.runtime.store.work(binding.work_id)?;
+                let receipt = owner.runtime.internal(
+                    binding.work_id,
+                    state.revision,
+                    operation(&identity),
+                    InternalAction::Report {
                         binding,
                         run_id,
                         proposal: ReportDraft {
@@ -702,7 +651,7 @@ impl ToolHandler for ReportTool {
                             next,
                         },
                     },
-                })?;
+                )?;
                 owner.runtime.wake.notify_one();
                 Ok::<_, anyhow::Error>(json!({"receipt":receipt,"execution_ended":true}))
             })
@@ -730,18 +679,6 @@ enum ContextCommand {
         text: String,
         sources: Vec<RecordPin>,
     },
-    Relate {
-        from: RecordPin,
-        to: RecordPin,
-        name: String,
-        text: String,
-        sources: Vec<RecordPin>,
-    },
-    Relations {
-        pin: RecordPin,
-        after: Option<String>,
-        limit: usize,
-    },
 }
 #[async_trait::async_trait]
 impl ToolHandler for ContextTools {
@@ -759,41 +696,41 @@ impl ToolHandler for ContextTools {
     ) -> anyhow::Result<DerivedToolOutput> {
         let identity = self.0.identity(invocation)?;
         let command: ContextCommand = serde_json::from_value(input["request"].clone())?;
-        let owner = self.0.clone();
-        let runtime = owner.runtime.clone();
-        runtime.blocking(move || {
-            let mut dependencies = Vec::new();
-            let value = match command {
-                ContextCommand::Read { pin, offset, limit } => {
-                    let page = owner.runtime.context.read(owner.work(), &pin, offset, limit)?;
-                    dependencies.push(pin);
-                    json!({"text":String::from_utf8_lossy(&page.bytes),"next_offset":page.next_offset,"total_bytes":page.total_bytes,"offset":offset})
-                },
-                ContextCommand::Inspect { pin } => { let record = owner.owned(&pin)?; dependencies.push(pin); serde_json::to_value(record)? },
-                ContextCommand::Recall { after, limit } => {
-                    let page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
-                    dependencies.extend(page.items.iter().map(|r| r.pin.clone())); serde_json::to_value(page)?
-                },
-                ContextCommand::SaveNote { text, sources } => {
-                    anyhow::ensure!(!sources.is_empty() && text.len() <= 60 * 1024, "a bounded note needs exact sources");
-                    let record = owner.save_derived(identity, ContentKind::Note, text, sources)?;
-                    dependencies.push(record.pin.clone()); serde_json::to_value(record)?
-                },
-                ContextCommand::Relate { from, to, name, text, mut sources } => {
-                    anyhow::ensure!(name.len() <= 128 && text.len() <= 60 * 1024, "relation exceeds bound");
-                    sources.push(from.clone()); sources.push(to.clone()); sources.sort(); sources.dedup();
-                    let record = owner.save_derived(identity, ContentKind::Relation { from, to, name }, text, sources)?;
-                    dependencies.push(record.pin.clone()); serde_json::to_value(record)?
-                },
-                ContextCommand::Relations { pin, after, limit } => {
-                    owner.owned(&pin)?;
-                    let mut page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
-                    page.items.retain(|r| matches!(&r.kind, ContentKind::Relation { from, to, .. } if from == &pin || to == &pin));
-                    dependencies.extend(page.items.iter().map(|r| r.pin.clone())); serde_json::to_value(page)?
-                },
-            };
-            Ok::<_, anyhow::Error>(DerivedToolOutput { value, sources: dependencies })
-        }).await
+        self.0
+            .run(move |owner| {
+                let mut dependencies = Vec::new();
+                let value = match command {
+                    ContextCommand::Read { pin, offset, limit } => {
+                        let page = owner.runtime.context.read(owner.work(), &pin, offset, limit)?;
+                        dependencies.push(pin);
+                        json!({"text":String::from_utf8_lossy(&page.bytes),"next_offset":page.next_offset,"total_bytes":page.total_bytes,"offset":offset})
+                    }
+                    ContextCommand::Inspect { pin } => {
+                        let record = owner.owned(&pin)?;
+                        dependencies.push(pin);
+                        serde_json::to_value(record)?
+                    }
+                    ContextCommand::Recall { after, limit } => {
+                        let page = owner.runtime.context.list(owner.work(), after.as_deref(), limit)?;
+                        dependencies.extend(page.items.iter().map(|r| r.pin.clone()));
+                        serde_json::to_value(page)?
+                    }
+                    ContextCommand::SaveNote { text, sources } => {
+                        anyhow::ensure!(
+                            !sources.is_empty() && text.len() <= 60 * 1024,
+                            "a bounded note needs exact sources"
+                        );
+                        let record = owner.save_derived(identity, ContentKind::Note, text, sources)?;
+                        dependencies.push(record.pin.clone());
+                        serde_json::to_value(record)?
+                    }
+                };
+                Ok(DerivedToolOutput {
+                    value,
+                    sources: dependencies,
+                })
+            })
+            .await
     }
 }
 
@@ -802,47 +739,6 @@ pub(super) fn pin_schema() -> Value {
 }
 fn artifact_schema() -> Value {
     json!({"type":"object","properties":{"requirement":{"type":"string"},"artifact":pin_schema(),"evidence":{"type":"array","items":pin_schema()}},"required":["requirement","artifact","evidence"],"additionalProperties":false})
-}
-
-/// Open the canonical authorized path one component at a time. Keeping each
-/// directory descriptor prevents a symlink swap between jail and open from
-/// redirecting the read outside the granted source tree.
-fn open_source(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    };
-    if !path.is_absolute() {
-        return Err(std::io::Error::other("source path must be absolute"));
-    }
-    let components = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(v) => Some(v),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut handle = std::fs::File::open("/")?;
-    for (index, component) in components.iter().enumerate() {
-        let name = std::ffi::CString::new(component.as_bytes()).map_err(std::io::Error::other)?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | if index + 1 < components.len() {
-                libc::O_DIRECTORY
-            } else {
-                0
-            };
-        // SAFETY: both descriptors and the nul-terminated name stay alive for
-        // openat. Each successful descriptor has exactly one File owner.
-        let fd = unsafe { libc::openat(handle.as_raw_fd(), name.as_ptr(), flags) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        handle = unsafe { std::fs::File::from_raw_fd(fd) };
-    }
-    Ok(handle)
 }
 
 #[cfg(test)]
@@ -858,9 +754,9 @@ mod source_boundary_tests {
         std::fs::write(outside.path().join("source.txt"), "outside").unwrap();
         let sandbox = Sandbox::new(root.path().to_path_buf(), SandboxLimits::default()).unwrap();
         let resolved = sandbox.jail("docs/source.txt").unwrap();
-        assert!(open_source(&resolved).is_ok());
+        assert!(sandbox.open_regular(&resolved).is_ok());
         std::fs::rename(&inside, root.path().join("previous")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &inside).unwrap();
-        assert!(open_source(&resolved).is_err());
+        assert!(sandbox.open_regular(&resolved).is_err());
     }
 }

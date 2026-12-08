@@ -2,7 +2,7 @@
 use super::{ContextCoordinator, ContextTurn};
 use crate::features::FeatureScopeId;
 use crate::runtime::chat_requests::HumanInputReceipt;
-use crate::runtime::run::RunContext;
+use crate::runtime::run::{RunContext, RunKind};
 use mmdb::context::RecordPin;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -80,11 +80,7 @@ impl UserTurnHandle {
         self.lifetime.strong_count() > 0 && !self.aborted.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn validate(
-        &self,
-        scope: FeatureScopeId,
-        run: Option<&RunContext>,
-    ) -> anyhow::Result<()> {
+    pub(crate) async fn validate(&self, scope: FeatureScopeId, run: Option<&RunContext>) -> anyhow::Result<()> {
         anyhow::ensure!(self.is_live(), "human turn ended or was cancelled");
         let run = run.ok_or_else(|| anyhow::anyhow!("human turn needs its root Run"))?;
         anyhow::ensure!(
@@ -92,58 +88,30 @@ impl UserTurnHandle {
                 && run.run_id == self.run.run_id
                 && run.thread_id == self.run.thread_id
                 && run.feature_digest == self.run.feature_digest
-                && run.kind == crate::runtime::run::RunKind::Chat
+                && run.kind == RunKind::Chat
                 && run.parent_run_id.is_none()
                 && run.work.is_none(),
             "human turn scope mismatch"
         );
-        let coordinator = self
-            .coordinator
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("context closed"))?;
-        anyhow::ensure!(
-            coordinator.availability_epoch().await? == self.epoch,
-            "human context changed"
-        );
+        let coordinator = self.coordinator.upgrade().ok_or_else(|| anyhow::anyhow!("context closed"))?;
+        anyhow::ensure!(coordinator.availability_epoch().await? == self.epoch, "human context changed");
         anyhow::ensure!(
             coordinator.dialogue_revision(&self.run.thread_id)? == self.dialogue_revision,
             "conversation was cleared or undone"
         );
-        coordinator
-            .read_payload(self.original.clone(), 0, 4)
-            .await?;
+        coordinator.read_payload(self.original.clone(), 0, 4).await?;
         anyhow::ensure!(self.is_live(), "human turn ended or was cancelled");
         Ok(())
     }
 
-    pub(crate) fn scope(&self) -> FeatureScopeId {
-        self.scope
-    }
-    pub(crate) fn features(&self) -> &crate::features::FeatureSnapshot {
-        &self.features
-    }
-    pub(crate) fn session_id(&self) -> &str {
-        &self.run.thread_id
-    }
-    pub(crate) fn message_id(&self) -> &str {
-        &self.message_id
-    }
-    pub(crate) fn run(&self) -> &RunContext {
-        &self.run
-    }
-    pub(crate) fn original(&self) -> &RecordPin {
-        &self.original
-    }
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-    pub(crate) fn dialogue_revision(&self) -> u64 {
-        self.dialogue_revision
-    }
-    pub(crate) fn epoch(&self) -> u64 {
-        self.epoch
-    }
-    pub(crate) fn presentation_boundary(&self) -> u64 {
-        self.presentation_boundary
-    }
+    pub(crate) fn scope(&self) -> FeatureScopeId { self.scope }
+    pub(crate) fn features(&self) -> &crate::features::FeatureSnapshot { &self.features }
+    pub(crate) fn session_id(&self) -> &str { &self.run.thread_id }
+    pub(crate) fn message_id(&self) -> &str { &self.message_id }
+    pub(crate) fn run(&self) -> &RunContext { &self.run }
+    pub(crate) fn original(&self) -> &RecordPin { &self.original }
+    pub(crate) fn text(&self) -> &str { &self.text }
+    pub(crate) fn dialogue_revision(&self) -> u64 { self.dialogue_revision }
+    pub(crate) fn epoch(&self) -> u64 { self.epoch }
+    pub(crate) fn presentation_boundary(&self) -> u64 { self.presentation_boundary }
 }

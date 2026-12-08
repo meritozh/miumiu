@@ -1,4 +1,4 @@
-//! Durable conversation records, session events and resident lifecycle.
+//! Durable conversation records and session events.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -6,12 +6,6 @@ use crate::llm::TokenUsage;
 use miumiu_core::RunKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-pub trait Resident: Send + Sync {
-    fn active(&self) -> bool;
-    fn last_active_seconds(&self) -> u64;
-    fn cancel(&self);
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -281,7 +275,7 @@ fn decode_file_target(raw: &str) -> Option<String> {
     (!decoded.is_empty()).then_some(decoded)
 }
 
-fn confine_existing_to_canonical_root(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
+fn confine_path(candidate: &Path, canonical_root: &Path, must_exist: bool) -> Option<PathBuf> {
     if candidate.as_os_str().is_empty() {
         return None;
     }
@@ -290,25 +284,11 @@ fn confine_existing_to_canonical_root(candidate: &Path, canonical_root: &Path) -
     } else {
         canonical_root.join(candidate)
     };
-    let canonical = std::fs::canonicalize(&combined).ok()?;
-    (canonical != canonical_root && canonical.starts_with(canonical_root)).then_some(canonical)
-}
-
-fn confine_to_canonical_root(candidate: &Path, canonical_root: &Path) -> Option<PathBuf> {
-    if candidate.as_os_str().is_empty() {
-        return None;
+    if let Ok(canonical) = std::fs::canonicalize(&combined) {
+        return (canonical != canonical_root && canonical.starts_with(canonical_root))
+            .then_some(canonical);
     }
-    if let Some(existing) = confine_existing_to_canonical_root(candidate, canonical_root) {
-        return Some(existing);
-    }
-    let combined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        canonical_root.join(candidate)
-    };
-    // If the entry itself exists (including a dangling symlink or the root directory),
-    // `confine_existing_to_canonical_root` already rejected it.
-    if std::fs::symlink_metadata(&combined).is_ok() {
+    if must_exist || std::fs::symlink_metadata(&combined).is_ok() {
         return None;
     }
     let mut trailing = Vec::new();
@@ -317,8 +297,7 @@ fn confine_to_canonical_root(candidate: &Path, canonical_root: &Path) -> Option<
         if let Ok(canon) = std::fs::canonicalize(cursor) {
             break canon;
         }
-        let name = cursor.file_name()?;
-        trailing.push(name.to_os_string());
+        trailing.push(cursor.file_name()?.to_os_string());
         cursor = cursor.parent()?;
     };
     if !canonical_ancestor.starts_with(canonical_root) {
@@ -348,20 +327,7 @@ pub fn confine_existing_to_workspace(candidate: &Path, workspace_root: &Path) ->
     if !canonical_root.is_dir() {
         return None;
     }
-    confine_existing_to_canonical_root(candidate, &canonical_root)
-}
-
-/// Resolves an existing or not-yet-created path inside `workspace_root`, rejecting
-/// any path or symlink whose resolved ancestor escapes `workspace_root`.
-pub fn confine_to_workspace(candidate: &Path, workspace_root: &Path) -> Option<PathBuf> {
-    if candidate.as_os_str().is_empty() || workspace_root.as_os_str().is_empty() {
-        return None;
-    }
-    let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
-    if !canonical_root.is_dir() {
-        return None;
-    }
-    confine_to_canonical_root(candidate, &canonical_root)
+    confine_path(candidate, &canonical_root, true)
 }
 
 fn extract_markdown_targets(text: &str) -> Vec<(String, bool)> {
@@ -430,7 +396,7 @@ fn push_artifact_candidate(
         return;
     };
     let candidate = Path::new(&decoded);
-    let Some(canonical) = confine_to_canonical_root(candidate, canonical_workspace_root) else {
+    let Some(canonical) = confine_path(candidate, canonical_workspace_root, false) else {
         return;
     };
     let exists = canonical.is_file();
@@ -529,18 +495,7 @@ pub fn extract_turn_artifacts(
                     if cleaned.ends_with('.') || cleaned.is_empty() {
                         continue;
                     }
-                    let cleaned = cleaned.trim_end_matches('.');
-                    let ext_ok = Path::new(cleaned)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|ext| {
-                            matches!(
-                                ext.to_ascii_lowercase().as_str(),
-                                "pdf" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
-                                    | "md" | "txt" | "csv" | "json" | "html"
-                            )
-                        });
-                    if ext_ok {
+                    if mime_type_for_path(Path::new(cleaned)).0.is_some() {
                         push_artifact_candidate(
                             cleaned,
                             &canonical_root,
@@ -613,102 +568,79 @@ impl ConversationEvent {
             | Self::TurnCompleted { run_id, .. } => run_id,
         }
     }
-
-    pub fn is_boundary(&self) -> bool {
-        !matches!(self, Self::ItemDelta { .. })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn item(seq: u64, content: ConversationItemContent) -> ConversationItemRecord {
+        ConversationItemRecord {
+            source: None,
+            item_id: format!("r1:{seq}"),
+            sequence: seq,
+            revision: 1,
+            status: ConversationStatus::Completed,
+            started_at_ts: 10,
+            completed_at_ts: Some(12),
+            content,
+        }
+    }
+
+    fn tool_write(seq: u64, summary: String) -> ConversationItemRecord {
+        item(
+            seq,
+            ConversationItemContent::ToolCall {
+                tool_call_id: format!("c{seq}"),
+                tool_name: "write".into(),
+                category: ToolCategory::Change,
+                summary,
+            },
+        )
+    }
+
+    fn assistant_msg(seq: u64, text: String) -> ConversationItemRecord {
+        item(seq, ConversationItemContent::AssistantMessage { text })
+    }
+
     #[test]
     fn extract_turn_artifacts_collects_markdown_tool_and_prose_files_without_dups() {
         let dir = std::env::temp_dir().join(format!("miumiu-artifacts-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let pdf = dir.join("A week in Paris.pdf");
-        let img = dir.join("paris-map.png");
-        let report = dir.join("notes.md");
-        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
-        std::fs::write(&img, b"png").unwrap();
-        std::fs::write(&report, b"# Notes").unwrap();
+        std::fs::write(dir.join("A week in Paris.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("paris-map.png"), b"png").unwrap();
+        std::fs::write(dir.join("notes.md"), b"# Notes").unwrap();
 
         let mut turn = ConversationTurnRecord::new("s1", "r1", RunKind::Chat, "Plan trip");
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:1".into(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 10,
-            completed_at_ts: Some(12),
-            content: ConversationItemContent::ToolCall {
-                tool_call_id: "c1".into(),
-                tool_name: "write".into(),
-                category: ToolCategory::Change,
-                summary: "Wrote notes.md (7 chars)".into(),
-            },
-        });
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:2".into(),
-            sequence: 2,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 12,
-            completed_at_ts: Some(15),
-            content: ConversationItemContent::AssistantMessage {
-                text: concat!(
-                    "Open [A week in Paris.pdf](file://A%20week%20in%20Paris.pdf) and ",
-                    "ignore [site](https://example.com/a.pdf). ",
-                    "![Map](paris-map.png) and `notes.md` and missing.pdf."
-                )
-                .into(),
-            },
-        });
+        turn.items.push(tool_write(1, "Wrote notes.md (7 chars)".into()));
+        turn.items.push(assistant_msg(
+            2,
+            "Open [A week in Paris.pdf](file://A%20week%20in%20Paris.pdf) and ignore [site](https://example.com/a.pdf). ![Map](paris-map.png) and `notes.md` and missing.pdf.".into(),
+        ));
 
         let artifacts = extract_turn_artifacts(&turn, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(artifacts.len(), 3);
-
-        assert_eq!(artifacts[0].name, "notes.md");
-        assert_eq!(artifacts[0].kind, "file");
-        assert_eq!(artifacts[0].mime_type.as_deref(), Some("text/markdown"));
-        assert!(artifacts[0].exists);
-
-        assert_eq!(artifacts[1].name, "A week in Paris.pdf");
-        assert_eq!(artifacts[1].kind, "file");
-        assert_eq!(artifacts[1].mime_type.as_deref(), Some("application/pdf"));
-        assert!(!artifacts[1].is_image);
-        assert!(artifacts[1].exists);
-
-        assert_eq!(artifacts[2].name, "paris-map.png");
-        assert_eq!(artifacts[2].kind, "image");
-        assert_eq!(artifacts[2].mime_type.as_deref(), Some("image/png"));
-        assert!(artifacts[2].is_image);
-        assert!(artifacts[2].exists);
+        assert_eq!((&artifacts[0].name, &artifacts[0].kind, artifacts[0].mime_type.as_deref(), artifacts[0].exists), (&"notes.md".into(), &"file".into(), Some("text/markdown"), true));
+        assert_eq!((&artifacts[1].name, &artifacts[1].kind, artifacts[1].mime_type.as_deref(), artifacts[1].is_image), (&"A week in Paris.pdf".into(), &"file".into(), Some("application/pdf"), false));
+        assert_eq!((&artifacts[2].name, &artifacts[2].kind, artifacts[2].mime_type.as_deref(), artifacts[2].is_image), (&"paris-map.png".into(), &"image".into(), Some("image/png"), true));
     }
 
     #[test]
     fn extract_turn_artifacts_and_confinement_reject_paths_outside_workspace() {
         let base = std::env::temp_dir().join(format!("miumiu-confine-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        let outside = base.join("outside");
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
         let inside_png = ws.join("inside.png");
-        let outside_png = outside.join("secret.png");
-        let outside_svg = outside.join("secret.svg");
-        let outside_txt = outside.join("secret.txt");
+        let (outside_png, outside_svg, outside_txt) = (outside.join("secret.png"), outside.join("secret.svg"), outside.join("secret.txt"));
         std::fs::write(&inside_png, b"png").unwrap();
         std::fs::write(&outside_png, b"secret-png").unwrap();
         std::fs::write(&outside_svg, b"<svg/>").unwrap();
         std::fs::write(&outside_txt, b"secret-text").unwrap();
-
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&outside_png, ws.join("link-file.png")).unwrap();
@@ -716,177 +648,67 @@ mod tests {
         }
 
         let mut turn = ConversationTurnRecord::new("s1", "r1", RunKind::Chat, "Check files");
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:1".into(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 10,
-            completed_at_ts: Some(12),
-            content: ConversationItemContent::ToolCall {
-                tool_call_id: "c1".into(),
-                tool_name: "write".into(),
-                category: ToolCategory::Change,
-                summary: format!("Wrote {} (11 chars)", outside_txt.display()),
-            },
-        });
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:2".into(),
-            sequence: 2,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 12,
-            completed_at_ts: Some(15),
-            content: ConversationItemContent::AssistantMessage {
-                text: format!(
-                    concat!(
-                        "![Inside](inside.png) ",
-                        "![OutsideAbs]({}) ",
-                        "![OutsideSvg]({}) ",
-                        "![OutsideFileUri](FILE://{}) ",
-                        "![MissingOutside](/definitely-outside-missing.png) ",
-                        "[Traversal](../outside/secret.txt) ",
-                        "`{}` ",
-                        "![SymFile](link-file.png) ",
-                        "[SymDir](link-dir/secret.txt)"
-                    ),
-                    outside_png.display(),
-                    outside_svg.display(),
-                    outside_png.display(),
-                    outside_txt.display(),
-                ),
-            },
-        });
+        turn.items.push(tool_write(1, format!("Wrote {} (11 chars)", outside_txt.display())));
+        turn.items.push(assistant_msg(
+            2,
+            format!(
+                "![Inside](inside.png) ![OutsideAbs]({}) ![OutsideSvg]({}) ![OutsideFileUri](FILE://{}) ![MissingOutside](/definitely-outside-missing.png) [Traversal](../outside/secret.txt) `{}` ![SymFile](link-file.png) [SymDir](link-dir/secret.txt)",
+                outside_png.display(), outside_svg.display(), outside_png.display(), outside_txt.display(),
+            ),
+        ));
 
         let artifacts = extract_turn_artifacts(&turn, &ws);
         assert_eq!(artifacts.len(), 1);
         assert_eq!(artifacts[0].name, "inside.png");
-
         assert!(confine_existing_to_workspace(Path::new("inside.png"), &ws).is_some());
         assert!(confine_existing_to_workspace(&inside_png, &ws).is_some());
         assert!(confine_existing_to_workspace(&ws, &ws).is_none());
         assert!(confine_existing_to_workspace(&outside_png, &ws).is_none());
         assert!(confine_existing_to_workspace(Path::new("../outside/secret.png"), &ws).is_none());
         assert!(confine_existing_to_workspace(Path::new("missing.png"), &ws).is_none());
-        assert!(confine_to_workspace(Path::new("new-inside.png"), &ws).is_some());
-        assert!(confine_to_workspace(Path::new("../outside/new.png"), &ws).is_none());
         #[cfg(unix)]
         {
             assert!(confine_existing_to_workspace(Path::new("link-file.png"), &ws).is_none());
             assert!(confine_existing_to_workspace(Path::new("link-dir/secret.txt"), &ws).is_none());
-            assert!(confine_to_workspace(Path::new("link-dir/new.txt"), &ws).is_none());
         }
-
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn conversation_records_deserialize_without_new_optional_fields() {
         let legacy_json = serde_json::json!({
-            "schemaVersion": 1,
-            "sessionId": "s1",
-            "runId": "r1",
-            "runKind": "chat",
-            "status": "completed",
-            "disposition": "visible",
-            "startedAtTs": 100,
-            "completedAtTs": 110,
-            "error": null,
+            "schemaVersion": 1, "sessionId": "s1", "runId": "r1", "runKind": "chat",
+            "status": "completed", "disposition": "visible", "startedAtTs": 100,
+            "completedAtTs": 110, "error": null,
             "items": [{
-                "itemId": "r1:0",
-                "sequence": 0,
-                "revision": 1,
-                "status": "completed",
-                "startedAtTs": 100,
-                "completedAtTs": 100,
-                "content": {
-                    "type": "user_message",
-                    "text": "hello"
-                }
+                "itemId": "r1:0", "sequence": 0, "revision": 1, "status": "completed",
+                "startedAtTs": 100, "completedAtTs": 100,
+                "content": { "type": "user_message", "text": "hello" }
             }]
         });
         let turn: ConversationTurnRecord = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(turn.elapsed_ms, None);
-        match &turn.items[0].content {
-            ConversationItemContent::UserMessage { text, attachments } => {
-                assert_eq!(text, "hello");
-                assert!(attachments.is_empty());
-            }
-            other => panic!("unexpected content: {other:?}"),
-        }
+        assert!(matches!(&turn.items[0].content, ConversationItemContent::UserMessage { text, attachments } if text == "hello" && attachments.is_empty()));
     }
 
     #[test]
     fn decode_file_target_and_extract_artifacts_handle_multibyte_utf8_boundaries() {
-        assert_eq!(
-            decode_file_target("中文图片.png").as_deref(),
-            Some("中文图片.png")
-        );
-        assert_eq!(
-            decode_file_target("ab中文图片.png").as_deref(),
-            Some("ab中文图片.png")
-        );
-        assert_eq!(
-            decode_file_target("file://中文图片.png").as_deref(),
-            Some("中文图片.png")
-        );
-        assert_eq!(
-            decode_file_target("FILE://中文图片.png").as_deref(),
-            Some("中文图片.png")
-        );
-
+        for raw in ["中文图片.png", "ab中文图片.png", "file://中文图片.png", "FILE://中文图片.png"] {
+            assert_eq!(decode_file_target(raw).as_deref(), Some(raw.trim_start_matches("file://").trim_start_matches("FILE://")));
+        }
         let base = std::env::temp_dir().join(format!("miumiu-utf8-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let ws = base.join("ws");
-        let outside = base.join("outside");
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-
-        let zh_img = ws.join("中文图片.png");
-        let ab_zh_img = ws.join("ab中文图片.png");
-        let zh_doc = ws.join("行程说明.md");
         let outside_zh = outside.join("中文外部.png");
-        std::fs::write(&zh_img, b"png").unwrap();
-        std::fs::write(&ab_zh_img, b"png").unwrap();
-        std::fs::write(&zh_doc, b"# notes").unwrap();
-        std::fs::write(&outside_zh, b"secret").unwrap();
-
+        for (p, b) in [(ws.join("中文图片.png"), &b"png"[..]), (ws.join("ab中文图片.png"), b"png"), (ws.join("行程说明.md"), b"# notes"), (outside_zh.clone(), b"secret")] {
+            std::fs::write(p, b).unwrap();
+        }
         let mut turn = ConversationTurnRecord::new("s1", "r1", RunKind::Chat, "查看中文文件");
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:1".into(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 10,
-            completed_at_ts: Some(12),
-            content: ConversationItemContent::ToolCall {
-                tool_call_id: "c1".into(),
-                tool_name: "write".into(),
-                category: ToolCategory::Change,
-                summary: "Wrote 行程说明.md (7 chars)".into(),
-            },
-        });
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "r1:2".into(),
-            sequence: 2,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 12,
-            completed_at_ts: Some(15),
-            content: ConversationItemContent::AssistantMessage {
-                text: format!(
-                    "![图](中文图片.png) [连接](FILE://中文图片.png) `ab中文图片.png` ![外部](../outside/中文外部.png) {}",
-                    outside_zh.display()
-                ),
-            },
-        });
-
-        let artifacts = extract_turn_artifacts(&turn, &ws);
-        let names: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+        turn.items.push(tool_write(1, "Wrote 行程说明.md (7 chars)".into()));
+        turn.items.push(assistant_msg(2, format!("![图](中文图片.png) [连接](FILE://中文图片.png) `ab中文图片.png` ![外部](../outside/中文外部.png) {}", outside_zh.display())));
+        let names: Vec<_> = extract_turn_artifacts(&turn, &ws).into_iter().map(|a| a.name).collect();
         assert_eq!(names, vec!["行程说明.md", "中文图片.png", "ab中文图片.png"]);
         let _ = std::fs::remove_dir_all(&base);
     }

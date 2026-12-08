@@ -12,29 +12,24 @@ impl AttemptLedger {
     /// Legacy cleanup defers both uncertain attempts and terminal facts whose
     /// host projection is still pending. An old run without a head is untouched.
     pub(crate) fn preserve_run(state: &StateStore, id: &str) -> Result<bool> {
-        let Some((head, _)) = get::<RunSnapshot>(state, &head_key(id))? else {
+        let Some((head, _)) = get::<StoredRunHead>(state, &head_key(id))? else {
             return Ok(false);
         };
-        ensure!(
-            head.schema_version == VERSION && head.run_id == id,
-            "unsupported harness run"
-        );
-        let Some(a) = head.current else {
+        ensure!(head.schema_version == VERSION && head.run_id == id, "unsupported harness run");
+        let Some(ref k) = head.current_key else {
             return Ok(false);
         };
-        Ok(!a.phase.is_terminal()
-            || state
-                .get(NS, format!("projection/{}", a.key.attempt_id))?
-                .is_some())
+        let Some((a, _)) = get::<AttemptRecord>(state, &attempt_key(k))? else {
+            return Ok(false);
+        };
+        Ok(!a.phase.is_terminal() || state.get(NS, format!("projection/{}", a.key.attempt_id))?.is_some())
     }
 
     fn index<T: DeserializeOwned>(&self, prefix: &str) -> Result<Vec<T>> {
         let mut rows = Vec::new();
         let mut after = None;
         loop {
-            let page = self
-                .state
-                .scan_page_after(NS, prefix, after.as_deref(), 64, 256)?;
+            let page = self.state.scan_page_after(NS, prefix, after.as_deref(), 64, 256)?;
             for entry in page.entries {
                 rows.push(serde_json::from_value(entry.value)?);
             }
@@ -47,69 +42,35 @@ impl AttemptLedger {
 
     pub fn unresolved(&self) -> Result<Vec<AttemptRecord>> {
         let active = self
-            .index::<super::leases::Lease>("open/")?
+            .index::<Lease>("open/")?
             .into_iter()
             .map(|lease| {
-                let key = lease.key;
-                let record = self.attempt(&key)?.context("unresolved attempt missing")?;
-                ensure!(
-                    !record.phase.is_terminal() || record.handoff.is_some(),
-                    "invalid unresolved attempt index"
-                );
+                let record = self.attempt(&lease.key)?.context("unresolved attempt missing")?;
+                ensure!(!record.phase.is_terminal() || record.handoff.is_some(), "invalid unresolved attempt index");
                 Ok(record)
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(active
-            .into_iter()
-            .filter(|a| !a.phase.is_terminal())
-            .collect())
+        Ok(active.into_iter().filter(|a| !a.phase.is_terminal()).collect())
     }
 
-    /// Runs before legacy Run/Work cleanup and before dispatch admission.
-    /// No crash window with committed dispatch intent is evidence of non-delivery.
     pub fn recover(&self) -> Result<Vec<AttemptRecord>> {
-        self.unresolved()?.into_iter().map(|a|{
-            if a.phase==AttemptPhase::NeedsReconciliation {return Ok(a);}
-            self.finish(&a.key,AttemptPhase::NeedsReconciliation,json!({"error":"daemon restarted after dispatch intent","previous_phase":a.phase}))
-        }).collect()
-    }
-
-    pub fn acknowledged_reconnect(
-        &self,
-        key: &AttemptKey,
-        native: &Value,
-    ) -> Result<AttemptRecord> {
-        self.transaction(&key.run_id, None, |tx| {
-            let a = tx.current_mut(key)?;
-            ensure!(
-                !native.is_null() && a.native.as_ref() == Some(native),
-                "unverified native locator"
-            );
-            if matches!(a.phase, AttemptPhase::Running | AttemptPhase::Stopping) {
-                return Ok(a.clone());
-            }
-            ensure!(
-                a.phase == AttemptPhase::NeedsReconciliation,
-                "attempt is no longer reconnectable"
-            );
-            // Re-observing the original execution does not reopen the action
-            // gate following a cancel or a handoff request.
-            let stopped = a
-                .report
-                .as_ref()
-                .and_then(|r| r.get("previous_phase"))
-                .is_some_and(|p| p == "stopping")
-                || a.handoff.is_some()
-                || a.stop_requested;
-            a.phase = if stopped {
-                AttemptPhase::Stopping
-            } else {
-                AttemptPhase::Running
-            };
-            tx.save_attempt()?;
-            tx.event(Some(key), "reconnected", None, Value::Null)?;
-            Ok(tx.current(key)?.clone())
-        })
+        self.unresolved()?
+            .into_iter()
+            .map(|a| {
+                if a.phase == AttemptPhase::NeedsReconciliation {
+                    return Ok(a);
+                }
+                self.finish(
+                    &a.key,
+                    AttemptPhase::NeedsReconciliation,
+                    AttemptReport {
+                        error: Some("daemon restarted after dispatch intent".into()),
+                        previous_phase: Some(a.phase),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
     }
 
     pub fn pending_projections(&self) -> Result<Vec<AttemptRecord>> {
@@ -125,25 +86,16 @@ impl AttemptLedger {
 
     pub fn ack_projection(&self, key: &AttemptKey) -> Result<()> {
         ensure!(
-            !self
-                .current(&key.run_id)?
-                .is_some_and(|a| a.key == *key && a.handoff.is_some()),
+            !self.current(&key.run_id)?.is_some_and(|a| a.key == *key && a.handoff.is_some()),
             "handoff pending"
         );
         let name = format!("projection/{}", key.attempt_id);
-        let Some(((expected, _cursor), revision)) = get::<(AttemptKey, u64)>(&self.state, &name)?
-        else {
+        let Some(((expected, _cursor), revision)) = get::<(AttemptKey, u64)>(&self.state, &name)? else {
             self.state.confirm_durable()?;
             return Ok(());
         };
         ensure!(expected == *key, "wrong projection owner");
-        match self.state.apply(
-            NS,
-            vec![StateMutation::Delete {
-                key: name.into_bytes(),
-                expected_revision: Some(revision),
-            }],
-        ) {
+        match self.state.apply(NS, vec![StateMutation::Delete { key: name.into_bytes(), expected_revision: Some(revision) }]) {
             Ok(()) => Ok(()),
             Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
                 self.state.confirm_durable()?;
@@ -153,9 +105,6 @@ impl AttemptLedger {
         }
     }
 
-    /// Project only a fenced, committed external result. Every native event
-    /// identifier is derived from the immutable attempt, so recovery can
-    /// repeat this after any of the individual cross-store commits.
     pub(crate) async fn project_external(
         &self,
         ctx: &ContextCoordinator,
@@ -167,58 +116,38 @@ impl AttemptLedger {
             key.run_id == run.run_id
                 && a.handoff.is_none()
                 && a.session_id == run.thread_id
-                && self.current(&key.run_id)?.is_some_and(|v| v.key == *key
-                    && v.phase == a.phase
-                    && v.handoff.is_none()
-                    && v.phase.is_terminal()),
+                && self.current(&key.run_id)?.is_some_and(|v| {
+                    v.key == *key && v.phase == a.phase && v.handoff.is_none() && v.phase.is_terminal()
+                }),
             "uncommitted attempt projection"
         );
-        let prior = ctx
-            .runtime
-            .get_conversation_turn(&run.thread_id, &run.run_id)
-            .await?
-            .context("original turn is unavailable")?;
-        ensure!(
-            prior.disposition == ConversationDisposition::Visible,
-            "original turn withdrawn"
-        );
+        let prior = ctx.runtime.get_conversation_turn(&run.thread_id, &run.run_id).await?.context("original turn is unavailable")?;
+        ensure!(prior.disposition == ConversationDisposition::Visible, "original turn withdrawn");
         let report = a.report.as_ref().context("terminal report missing")?;
-        let mut sources: Vec<RecordPin> = match a.scope.get("sources") {
-            Some(v) => serde_json::from_value(v.clone())?,
-            None => Vec::new(),
-        };
+        let mut sources: Vec<RecordPin> = a.scope.sources.clone();
         if let Some(pin) = prior.items.first().and_then(|item| item.source.clone()) {
             if !sources.contains(&pin) {
                 sources.push(pin);
             }
         }
         let prefix = format!("{}:harness:{}", key.run_id, key.attempt_id);
-        let reply = if let Some(value) = report.get("artifact").filter(|v| !v.is_null()) {
-            let pin: ArtifactRef = serde_json::from_value(value.clone())?;
+        let reply = if let Some(pin) = &report.artifact {
             ensure!(pin.key == *key, "report references a different attempt");
-            Some(self.read_artifact(&pin)?)
+            Some(self.read_artifact(pin)?)
         } else {
-            report
-                .get("answer")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+            report.answer.clone()
         };
         if let Some(answer) = reply {
             let msg_id = format!("{prefix}:assistant");
             ctx.append_with_sources(
                 run,
                 format!("{msg_id}:start"),
-                HistoryKind::AssistantStarted {
-                    message_id: msg_id.clone(),
-                },
+                HistoryKind::AssistantStarted { message_id: msg_id.clone() },
                 serde_json::to_value(AgentEvent::TurnStart { turn: 1 })?,
                 sources.clone(),
             )
             .await?;
-            // Native UI projections read bounded records. Preserve UTF-8
-            // boundaries and deterministic fragment ordinals for long reports.
-            let mut start = 0;
-            let mut ordinal = 0;
+            let (mut start, mut ordinal) = (0, 0);
             while start < answer.len() {
                 let mut end = (start + 16 * 1024).min(answer.len());
                 while !answer.is_char_boundary(end) {
@@ -227,13 +156,8 @@ impl AttemptLedger {
                 ctx.append_with_sources(
                     run,
                     format!("{msg_id}:fragment:{ordinal}"),
-                    HistoryKind::AssistantFragment {
-                        message_id: msg_id.clone(),
-                        ordinal,
-                    },
-                    serde_json::to_value(AgentEvent::TextDelta {
-                        delta: answer[start..end].into(),
-                    })?,
+                    HistoryKind::AssistantFragment { message_id: msg_id.clone(), ordinal },
+                    serde_json::to_value(AgentEvent::TextDelta { delta: answer[start..end].into() })?,
                     sources.clone(),
                 )
                 .await?;
@@ -243,44 +167,20 @@ impl AttemptLedger {
             ctx.append_with_sources(
                 run,
                 format!("{msg_id}:terminal"),
-                HistoryKind::AssistantTerminal {
-                    message_id: msg_id,
-                    status: MessageStatus::Completed,
-                },
-                json!({"message":rig_core::completion::Message::assistant(answer)}),
+                HistoryKind::AssistantTerminal { message_id: msg_id, status: MessageStatus::Completed },
+                json!({ "message": rig_core::completion::Message::assistant(answer) }),
                 sources.clone(),
             )
             .await?;
         }
-        let error = report.get("error").and_then(Value::as_str);
         let event = if a.phase == AttemptPhase::Settled {
-            let usage = report
-                .get("usage")
-                .filter(|v| !v.is_null())
-                .map(|v| serde_json::from_value(v.clone()))
-                .transpose()?;
-            AgentEvent::Done {
-                stop_reason: crate::llm::types::StopReason::Stop,
-                usage,
-            }
+            AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: report.usage.clone() }
         } else {
-            AgentEvent::Error {
-                message: error.unwrap_or("execution stopped").into(),
-            }
+            AgentEvent::Error { message: report.error.clone().unwrap_or_else(|| "execution stopped".into()) }
         };
-        ctx.append_with_sources(
-            run,
-            format!("{prefix}:terminal"),
-            HistoryKind::Notice,
-            serde_json::to_value(event)?,
-            sources,
-        )
-        .await?;
-        let mut turn = ctx
-            .runtime
-            .get_conversation_turn(&run.thread_id, &run.run_id)
-            .await?
-            .context("turn projection missing")?;
+        ctx.append_with_sources(run, format!("{prefix}:terminal"), HistoryKind::Notice, serde_json::to_value(event)?, sources)
+            .await?;
+        let mut turn = ctx.runtime.get_conversation_turn(&run.thread_id, &run.run_id).await?.context("turn projection missing")?;
         finish_turn(&mut turn, a);
         Ok(turn)
     }
@@ -290,45 +190,32 @@ impl AttemptLedger {
         store: &RuntimeStore,
         runs: &RunEngine,
         context: &ContextCoordinator,
-        work_driver: Option<&crate::work::driver::WorkDriver>,
+        #[cfg(feature = "feature-work")] work_driver: Option<&crate::work::driver::WorkDriver>,
+        #[cfg(not(feature = "feature-work"))] _work_driver: Option<&()>,
         key: &AttemptKey,
     ) -> Result<()> {
         let current = self.current(&key.run_id)?.context("attempt missing")?;
-        ensure!(
-            current.key == *key && current.phase.is_terminal(),
-            "attempt is not settled"
-        );
-        if self
-            .state
-            .get(NS, format!("projection/{}", key.attempt_id))?
-            .is_none()
-        {
+        ensure!(current.key == *key && current.phase.is_terminal(), "attempt is not settled");
+        if self.state.get(NS, format!("projection/{}", key.attempt_id))?.is_none() {
             return Ok(());
         }
         self.replay_one(store, runs, context, &current).await?;
+        #[cfg(feature = "feature-work")]
         if current.work.is_some() {
-            work_driver
-                .context("Work owner unavailable; projection remains pending")?
-                .reconcile_attempt(&current)
-                .await?;
+            work_driver.context("Work owner unavailable; projection remains pending")?.reconcile_attempt(&current).await?;
         }
+        #[cfg(not(feature = "feature-work"))]
+        ensure!(current.work.is_none(), "Work owner unavailable; projection remains pending");
         Ok(())
     }
 
-    pub(crate) async fn replay_projections(
-        &self,
-        store: &RuntimeStore,
-        runs: &RunEngine,
-        ctx: &ContextCoordinator,
-    ) -> Result<()> {
+    pub(crate) async fn replay_projections(&self, store: &RuntimeStore, runs: &RunEngine, ctx: &ContextCoordinator) -> Result<()> {
         for a in self.pending_projections()? {
             if a.handoff.is_some() {
                 continue;
             }
-            // Failure for one run must retain its exact outbox receipt without
-            // preventing observation of unrelated sessions or works.
             if let Err(error) = self.replay_one(store, runs, ctx, &a).await {
-                tracing::warn!(attempt_id=%a.key.attempt_id,error=%error,"harness projection remains pending");
+                tracing::warn!(attempt_id=%a.key.attempt_id, error=%error, "harness projection remains pending");
             }
         }
         Ok(())
@@ -344,40 +231,22 @@ impl AttemptLedger {
         let key = &a.key;
         ensure!(a.handoff.is_none(), "handoff pending");
         ensure!(
-            self.current(&key.run_id)?
-                .is_some_and(|v| v.key == *key && v.phase == a.phase),
+            self.current(&key.run_id)?.is_some_and(|v| v.key == *key && v.phase == a.phase),
             "stale projection"
         );
-        let record = runs
-            .get_run(&key.run_id)?
-            .context("harness run record missing")?;
+        let record = runs.get_run(&key.run_id)?.context("harness run record missing")?;
         let run = run_context(&record);
         let report = a.report.as_ref().context("missing outcome")?;
-        let projection = report.get("projection").and_then(Value::as_str);
+        let projection = report.projection.as_deref();
         if projection == Some("builtin") {
-            // ContextTurn::emit writes this exact identifier, empty dependencies
-            // and event payload. Appending again recovers its original receipt.
-            if let Some(payload) = report.get("terminal").filter(|v| !v.is_null()) {
-                let event: AgentEvent = serde_json::from_value(payload.clone())?;
-                ensure!(
-                    matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }),
-                    "invalid native terminal event"
-                );
-                ctx.append(
-                    &run,
-                    format!("{}:terminal", run.run_id),
-                    HistoryKind::Notice,
-                    payload.clone(),
-                )
-                .await?;
+            if let Some(event) = &report.terminal {
+                ensure!(matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }), "invalid native terminal event");
+                ctx.append(&run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
             }
         }
         let turn = if projection == Some("external") {
             Some(self.project_external(ctx, &run, a).await?)
-        } else if let Some(mut turn) = store
-            .cached_conversation_turn(&run.thread_id, &run.run_id)
-            .await?
-        {
+        } else if let Some(mut turn) = store.cached_conversation_turn(&run.thread_id, &run.run_id).await? {
             finish_turn(&mut turn, a);
             Some(turn)
         } else {
@@ -386,14 +255,7 @@ impl AttemptLedger {
         if let Some(turn) = turn {
             store.cache_conversation_turn(&turn)?;
         }
-        runs.project_harness_outcome(
-            &run.run_id,
-            run_status(a.phase)?,
-            terminal_ts(a),
-            report.get("error").and_then(Value::as_str),
-        )
-        .await?;
-        // Work settlement must first revalidate its own report and bound inputs.
+        runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;
         if run.work.is_none() {
             self.ack_projection(key)?;
         }
@@ -438,12 +300,7 @@ fn finish_turn(turn: &mut ConversationTurnRecord, a: &AttemptRecord) {
     let at = terminal_ts(a);
     turn.status = status;
     turn.completed_at_ts = Some(at);
-    turn.error = a
-        .report
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    turn.error = a.report.as_ref().and_then(|r| r.error.clone());
     for item in &mut turn.items {
         if item.status == ConversationStatus::Running {
             item.status = status;

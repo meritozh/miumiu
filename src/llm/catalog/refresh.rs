@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::llm::types::{
-    Capabilities, Cost, Modalities, Modality, ModelInfo, ModelLimit, ModelStatus, ProviderId,
+    Capabilities, Cost, Modalities, Modality, ModelInfo, ModelLimit, ProviderId,
 };
 use crate::memory::paths::RuntimePaths;
 
@@ -165,103 +165,91 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
     Ok(entries)
 }
 
-fn transform_model(provider: ProviderId, raw: &serde_json::Value) -> Result<ModelInfo> {
-    let id = raw
-        .get("id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing model id"))?
-        .to_string();
-    let name = raw
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&id)
-        .to_string();
-    let family = raw
-        .get("family")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let limit_raw = raw
-        .get("limit")
-        .ok_or_else(|| anyhow::anyhow!("missing limit"))?;
-    let context = limit_raw
-        .get("context")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| anyhow::anyhow!("missing limit.context"))? as u32;
-    let output = limit_raw
-        .get("output")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(|| anyhow::anyhow!("missing limit.output"))? as u32;
-    let input = limit_raw
-        .get("input")
-        .and_then(|v| v.as_u64())
-        .map(|v| v as u32);
-
-    let modalities_raw = raw
-        .get("modalities")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    let parse_modalities = |key: &str| -> Vec<Modality> {
-        modalities_raw
-            .get(key)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| item.as_str().and_then(parse_modality))
-                    .collect()
-            })
-            .unwrap_or_else(|| vec![Modality::Text])
-    };
-
-    let cost = raw.get("cost").and_then(|c| c.as_object()).map(|c| Cost {
-        input: c.get("input").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        output: c.get("output").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        cache_read: c.get("cache_read").and_then(|v| v.as_f64()).unwrap_or(0.0),
-        cache_write: c.get("cache_write").and_then(|v| v.as_f64()).unwrap_or(0.0),
-    });
-
-    Ok(ModelInfo {
-        id,
-        provider,
-        name,
-        family,
-        limit: ModelLimit {
-            context,
-            output,
-            input,
-        },
-        capabilities: Capabilities {
-            tools: raw
-                .get("tool_call")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            reasoning: raw
-                .get("reasoning")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            attachment: raw
-                .get("attachment")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
-            modalities: Modalities {
-                input: parse_modalities("input"),
-                output: parse_modalities("output"),
-            },
-        },
-        cost,
-        status: ModelStatus::Active,
-    })
+#[derive(serde::Deserialize)]
+struct RawModelsDevModel {
+    id: String,
+    name: Option<String>,
+    family: Option<String>,
+    limit: RawLimit,
+    #[serde(default)]
+    modalities: RawModalities,
+    #[serde(default)]
+    tool_call: bool,
+    #[serde(default)]
+    reasoning: bool,
+    #[serde(default)]
+    attachment: bool,
+    cost: Option<RawCost>,
 }
 
-fn parse_modality(s: &str) -> Option<Modality> {
-    Some(match s {
-        "text" => Modality::Text,
-        "image" => Modality::Image,
-        "audio" => Modality::Audio,
-        "video" => Modality::Video,
-        "pdf" => Modality::Pdf,
-        _ => return None,
+#[derive(serde::Deserialize)]
+struct RawLimit {
+    context: u32,
+    output: u32,
+    input: Option<u32>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct RawModalities {
+    #[serde(default)]
+    input: Option<Vec<String>>,
+    #[serde(default)]
+    output: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(default)]
+struct RawCost {
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+}
+
+impl Default for RawCost {
+    fn default() -> Self {
+        Self { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 }
+    }
+}
+
+fn parse_modalities(values: Option<Vec<String>>) -> Vec<Modality> {
+    values
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|s| serde_json::from_value(serde_json::Value::String(s)).ok())
+                .collect()
+        })
+        .unwrap_or_else(|| vec![Modality::Text])
+}
+
+fn transform_model(provider: ProviderId, raw: &serde_json::Value) -> Result<ModelInfo> {
+    let raw: RawModelsDevModel = serde_json::from_value(raw.clone())?;
+    Ok(ModelInfo {
+        name: raw.name.unwrap_or_else(|| raw.id.clone()),
+        id: raw.id,
+        provider,
+        family: raw.family,
+        limit: ModelLimit {
+            context: raw.limit.context,
+            output: raw.limit.output,
+            input: raw.limit.input,
+        },
+        capabilities: Capabilities {
+            tools: raw.tool_call,
+            reasoning: raw.reasoning,
+            attachment: raw.attachment,
+            modalities: Modalities {
+                input: parse_modalities(raw.modalities.input),
+                output: parse_modalities(raw.modalities.output),
+            },
+        },
+        cost: raw.cost.map(|c| Cost {
+            input: c.input,
+            output: c.output,
+            cache_read: c.cache_read,
+            cache_write: c.cache_write,
+        }),
     })
 }
 
@@ -313,30 +301,25 @@ fn diff_against_existing(path: &str, next: &[ModelInfo]) -> Result<RefreshSummar
     Ok(summary)
 }
 
-fn atomic_write(path: &str, entries: &[ModelInfo]) -> Result<()> {
-    let json = serde_json::to_string_pretty(entries).context("catalog serialize failed")?;
+fn atomic_write_bytes(path: &str, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent).ok();
     }
     let tmp_path = format!("{path}.tmp");
-    std::fs::write(&tmp_path, json.as_bytes())
-        .with_context(|| format!("failed to write {tmp_path}"))?;
+    std::fs::write(&tmp_path, bytes).with_context(|| format!("failed to write {tmp_path}"))?;
     std::fs::rename(&tmp_path, path)
         .with_context(|| format!("failed to rename {tmp_path} to {path}"))?;
     Ok(())
 }
 
+fn atomic_write(path: &str, entries: &[ModelInfo]) -> Result<()> {
+    let json = serde_json::to_string_pretty(entries).context("catalog serialize failed")?;
+    atomic_write_bytes(path, json.as_bytes())
+}
+
 /// Rewrite the user catalog file from the bundled seed.
 pub fn reset(paths: &RuntimePaths) -> Result<()> {
-    if let Some(parent) = Path::new(&paths.catalog).parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let tmp_path = format!("{}.tmp", paths.catalog);
-    std::fs::write(&tmp_path, super::BUNDLED_SEED.as_bytes())
-        .with_context(|| format!("failed to write {tmp_path}"))?;
-    std::fs::rename(&tmp_path, &paths.catalog)
-        .with_context(|| format!("failed to rename {tmp_path} to {}", paths.catalog))?;
-    Ok(())
+    atomic_write_bytes(&paths.catalog, super::BUNDLED_SEED.as_bytes())
 }
 
 #[cfg(test)]
@@ -344,109 +327,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transform_handles_minimal_model() {
+    fn transform_handles_minimal_model_and_clones_zai() {
         let raw = serde_json::json!({
-            "anthropic": {
-                "models": {
-                    "claude-test": {
-                        "id": "claude-test",
-                        "name": "Claude Test",
-                        "limit": { "context": 100000, "output": 4096 },
-                        "modalities": { "input": ["text", "image"], "output": ["text"] },
-                        "tool_call": true,
-                        "reasoning": false,
-                        "attachment": true,
-                        "cost": { "input": 1.0, "output": 5.0 }
-                    }
-                }
-            }
+            "anthropic": { "models": { "claude-test": {
+                "id": "claude-test", "name": "Claude Test",
+                "limit": { "context": 100000, "output": 4096 },
+                "modalities": { "input": ["text", "image"], "output": ["text"] },
+                "tool_call": true, "reasoning": false, "attachment": true,
+                "cost": { "input": 1.0, "output": 5.0 }
+            }}},
+            "zai": { "models": { "glm-4.6": {
+                "id": "glm-4.6", "name": "GLM 4.6",
+                "limit": { "context": 128000, "output": 8192 },
+                "modalities": { "input": ["text"], "output": ["text"] }, "tool_call": true
+            }}}
         });
         let entries = transform(&raw).unwrap();
-        assert_eq!(entries.len(), 1);
-        let m = &entries[0];
-        assert_eq!(m.id, "claude-test");
-        assert_eq!(m.provider, ProviderId::Anthropic);
-        assert_eq!(m.limit.context, 100000);
-        assert!(m.capabilities.tools);
-        assert_eq!(m.capabilities.modalities.input.len(), 2);
-        assert_eq!(m.cost.as_ref().unwrap().input, 1.0);
-    }
-
-    #[test]
-    fn transform_clones_zai_to_anthropic_compat() {
-        let raw = serde_json::json!({
-            "zai": {
-                "models": {
-                    "glm-4.6": {
-                        "id": "glm-4.6",
-                        "name": "GLM 4.6",
-                        "limit": { "context": 128000, "output": 8192 },
-                        "modalities": { "input": ["text"], "output": ["text"] },
-                        "tool_call": true
-                    }
-                }
-            }
-        });
-        let entries = transform(&raw).unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
+        let a = entries.iter().find(|e| e.provider == ProviderId::Anthropic).unwrap();
+        assert_eq!((a.id.as_str(), a.limit.context, a.capabilities.tools, a.capabilities.modalities.input.len()), ("claude-test", 100000, true, 2));
+        assert_eq!(a.cost.as_ref().unwrap().input, 1.0);
         assert!(entries.iter().any(|e| e.provider == ProviderId::ZAi));
-        assert!(entries
-            .iter()
-            .any(|e| e.provider == ProviderId::ZAiAnthropic));
+        assert!(entries.iter().any(|e| e.provider == ProviderId::ZAiAnthropic));
     }
 
     #[test]
-    fn diff_handles_missing_prev_file() {
+    fn diff_handles_missing_and_changes() {
         let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("nope.json");
-        let entries = vec![tiny_model("a"), tiny_model("b")];
-        let summary = diff_against_existing(path.to_str().unwrap(), &entries).unwrap();
-        assert_eq!(summary.added.len(), 2);
-        assert!(summary.removed.is_empty());
-        assert!(summary.updated.is_empty());
-    }
-
-    #[test]
-    fn diff_detects_add_update_remove() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("c.json");
-        let prev = vec![
-            tiny_model("keep"),
-            tiny_model("remove"),
-            tiny_model("update"),
-        ];
-        std::fs::write(&path, serde_json::to_string(&prev).unwrap()).unwrap();
-        let mut updated = tiny_model("update");
-        updated.limit.context = 999999;
-        let next = vec![tiny_model("keep"), updated, tiny_model("added")];
-        let summary = diff_against_existing(path.to_str().unwrap(), &next).unwrap();
-        assert_eq!(summary.added, vec!["anthropic/added"]);
-        assert_eq!(summary.removed, vec!["anthropic/remove"]);
-        assert_eq!(summary.updated, vec!["anthropic/update"]);
-    }
-
-    fn tiny_model(id: &str) -> ModelInfo {
-        ModelInfo {
-            id: id.to_string(),
-            provider: ProviderId::Anthropic,
-            name: id.to_string(),
-            family: None,
-            limit: ModelLimit {
-                context: 1000,
-                output: 100,
-                input: None,
-            },
-            capabilities: Capabilities {
-                tools: false,
-                reasoning: false,
-                attachment: false,
-                modalities: Modalities {
-                    input: vec![Modality::Text],
-                    output: vec![Modality::Text],
-                },
-            },
+        let tiny = |id: &str| ModelInfo {
+            id: id.to_string(), provider: ProviderId::Anthropic, name: id.to_string(), family: None,
+            limit: ModelLimit { context: 1000, output: 100, input: None },
+            capabilities: Capabilities { tools: false, reasoning: false, attachment: false,
+                modalities: Modalities { input: vec![Modality::Text], output: vec![Modality::Text] } },
             cost: None,
-            status: ModelStatus::Active,
-        }
+        };
+        let missing = tmp.path().join("nope.json");
+        let summary = diff_against_existing(missing.to_str().unwrap(), &[tiny("a"), tiny("b")]).unwrap();
+        assert_eq!((summary.added.len(), summary.removed.is_empty()), (2, true));
+
+        let path = tmp.path().join("c.json");
+        std::fs::write(&path, serde_json::to_string(&[tiny("keep"), tiny("remove"), tiny("update")]).unwrap()).unwrap();
+        let mut updated = tiny("update");
+        updated.limit.context = 999999;
+        let summary = diff_against_existing(path.to_str().unwrap(), &[tiny("keep"), updated, tiny("added")]).unwrap();
+        assert_eq!((&summary.added[..], &summary.removed[..], &summary.updated[..]), (&["anthropic/added".into()][..], &["anthropic/remove".into()][..], &["anthropic/update".into()][..]));
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use mmdb::native_memory::{
+pub use mmdb::native_memory::{
     ClaimDomain, EntityKind, EvidenceClass, RecordState, RelationKind, Scope, TemporalFacts,
     TerminalTurnStatus,
 };
@@ -22,125 +22,34 @@ const MAX_REFERENCES_PER_CHANGE: usize = 64;
 const MAX_FINDING_PINS: usize = 64;
 pub const SENSITIVE_ITEM_WITHHELD: &str = "[sensitive item withheld]";
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EvidenceToken(String);
+macro_rules! memory_token {
+    ($name:ident, $prefix:literal) => {
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(String);
 
-impl EvidenceToken {
-    pub fn for_index(index: usize) -> Self {
-        Self(format!("e{index}"))
-    }
+        impl $name {
+            pub fn for_index(index: usize) -> Self {
+                Self(format!(concat!($prefix, "{}"), index))
+            }
 
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct CandidateToken(String);
-
-impl CandidateToken {
-    pub fn for_index(index: usize) -> Self {
-        Self(format!("c{index}"))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct DraftToken(String);
-
-impl DraftToken {
-    pub fn for_index(index: usize) -> Self {
-        Self(format!("d{index}"))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RelatedEndpointToken(String);
-
-impl RelatedEndpointToken {
-    pub fn for_index(index: usize) -> Self {
-        Self(format!("x{index}"))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct DreamTemporalFacts {
-    pub observed_at_ms: i64,
-    pub source_at_ms: Option<i64>,
-    pub valid_from_ms: Option<i64>,
-    pub valid_to_ms: Option<i64>,
-}
-
-impl From<TemporalFacts> for DreamTemporalFacts {
-    fn from(value: TemporalFacts) -> Self {
-        Self {
-            observed_at_ms: value.observed_at_ms,
-            source_at_ms: value.source_at_ms,
-            valid_from_ms: value.valid_from_ms,
-            valid_to_ms: value.valid_to_ms,
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
         }
-    }
+    };
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamTerminalStatus {
-    Completed,
-    Failed,
-    Cancelled,
-    Interrupted,
-}
-
-impl From<TerminalTurnStatus> for DreamTerminalStatus {
-    fn from(value: TerminalTurnStatus) -> Self {
-        match value {
-            TerminalTurnStatus::Completed => Self::Completed,
-            TerminalTurnStatus::Failed => Self::Failed,
-            TerminalTurnStatus::Cancelled => Self::Cancelled,
-            TerminalTurnStatus::Interrupted => Self::Interrupted,
-        }
-    }
-}
+memory_token!(EvidenceToken, "e");
+memory_token!(CandidateToken, "c");
+memory_token!(DraftToken, "d");
+memory_token!(RelatedEndpointToken, "x");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DreamEvidenceLifecycle {
     Direct,
-    TerminalTurn { status: DreamTerminalStatus },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamRecordState {
-    Active,
-    Retracted,
-    Superseded,
-    Unsupported,
-    Purged,
-}
-
-impl From<RecordState> for DreamRecordState {
-    fn from(value: RecordState) -> Self {
-        match value {
-            RecordState::Active => Self::Active,
-            RecordState::Retracted => Self::Retracted,
-            RecordState::Superseded => Self::Superseded,
-            RecordState::Unsupported => Self::Unsupported,
-            RecordState::Purged => Self::Purged,
-        }
-    }
+    TerminalTurn { status: TerminalTurnStatus },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +64,7 @@ pub enum DreamExistingEndpoint {
 pub struct DreamCandidateRelation {
     pub from: DreamExistingEndpoint,
     pub to: DreamExistingEndpoint,
-    pub kind: DreamRelationKind,
+    pub kind: RelationKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +88,7 @@ enum CreatedDraftKind {
 pub struct DreamEvidence {
     pub token: EvidenceToken,
     pub class: EvidenceClass,
-    pub temporal: DreamTemporalFacts,
+    pub temporal: TemporalFacts,
     pub lifecycle: DreamEvidenceLifecycle,
     pub text: String,
 }
@@ -189,8 +98,8 @@ pub struct DreamEvidence {
 pub struct DreamCandidate {
     pub token: CandidateToken,
     pub kind: CandidateKind,
-    pub temporal: DreamTemporalFacts,
-    pub state: DreamRecordState,
+    pub temporal: TemporalFacts,
+    pub state: RecordState,
     pub evidence_class: Option<EvidenceClass>,
     pub lifecycle: Option<DreamEvidenceLifecycle>,
     pub relation: Option<DreamCandidateRelation>,
@@ -304,90 +213,6 @@ impl DreamInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamClaimDomain {
-    UserProfile,
-    UserPreference,
-    UserNote,
-    ExternalFact,
-    WorkspaceFact,
-    SessionContext,
-    ArtifactContent,
-    SystemFact,
-    AssistantCommitment,
-}
-
-impl From<DreamClaimDomain> for ClaimDomain {
-    fn from(value: DreamClaimDomain) -> Self {
-        match value {
-            DreamClaimDomain::UserProfile => Self::UserProfile,
-            DreamClaimDomain::UserPreference => Self::UserPreference,
-            DreamClaimDomain::UserNote => Self::UserNote,
-            DreamClaimDomain::ExternalFact => Self::ExternalFact,
-            DreamClaimDomain::WorkspaceFact => Self::WorkspaceFact,
-            DreamClaimDomain::SessionContext => Self::SessionContext,
-            DreamClaimDomain::ArtifactContent => Self::ArtifactContent,
-            DreamClaimDomain::SystemFact => Self::SystemFact,
-            DreamClaimDomain::AssistantCommitment => Self::AssistantCommitment,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamEntityKind {
-    Person,
-    Organization,
-    Place,
-    Work,
-    Concept,
-    Artifact,
-    Event,
-    Other,
-}
-
-impl From<DreamEntityKind> for EntityKind {
-    fn from(value: DreamEntityKind) -> Self {
-        match value {
-            DreamEntityKind::Person => Self::Person,
-            DreamEntityKind::Organization => Self::Organization,
-            DreamEntityKind::Place => Self::Place,
-            DreamEntityKind::Work => Self::Work,
-            DreamEntityKind::Concept => Self::Concept,
-            DreamEntityKind::Artifact => Self::Artifact,
-            DreamEntityKind::Event => Self::Event,
-            DreamEntityKind::Other => Self::Other,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DreamRelationKind {
-    Supports,
-    Contradicts,
-    Supersedes,
-    About,
-    RefersTo,
-    DerivedFrom,
-    CanonicalizesTo,
-}
-
-impl From<DreamRelationKind> for RelationKind {
-    fn from(value: DreamRelationKind) -> Self {
-        match value {
-            DreamRelationKind::Supports => Self::Supports,
-            DreamRelationKind::Contradicts => Self::Contradicts,
-            DreamRelationKind::Supersedes => Self::Supersedes,
-            DreamRelationKind::About => Self::About,
-            DreamRelationKind::RefersTo => Self::RefersTo,
-            DreamRelationKind::DerivedFrom => Self::DerivedFrom,
-            DreamRelationKind::CanonicalizesTo => Self::CanonicalizesTo,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DreamEndpoint {
@@ -400,13 +225,13 @@ pub enum DreamEndpoint {
 pub enum DreamChange {
     CreateClaim {
         draft: DraftToken,
-        domain: DreamClaimDomain,
+        domain: ClaimDomain,
         proposition: String,
         evidence: Vec<EvidenceToken>,
     },
     CreateEntity {
         draft: DraftToken,
-        kind: DreamEntityKind,
+        kind: EntityKind,
         canonical_name: String,
         aliases: Vec<String>,
         evidence: Vec<EvidenceToken>,
@@ -415,7 +240,7 @@ pub enum DreamChange {
         draft: DraftToken,
         from: DreamEndpoint,
         to: DreamEndpoint,
-        kind: DreamRelationKind,
+        kind: RelationKind,
         evidence: Vec<EvidenceToken>,
         qualifier: Option<String>,
     },
@@ -802,21 +627,14 @@ fn secret_shaped_token(token: &str) -> bool {
 }
 
 pub fn label_looks_sensitive(label: &str) -> bool {
-    let unescaped = label.replace("~1", "/").replace("~0", "~");
-    let normalized = unescaped
+    let normalized = label
+        .replace("~1", "/")
+        .replace("~0", "~")
         .to_ascii_lowercase()
         .replace(['/', '~', '_', '-'], "");
-    [
-        "secret",
-        "password",
-        "token",
-        "authorization",
-        "credential",
-        "apikey",
-        "private",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
+    ["secret", "password", "token", "authorization", "credential", "apikey", "private"]
+        .iter()
+        .any(|marker| normalized.contains(marker))
 }
 
 pub fn provider_safe_text(text: &str) -> String {

@@ -15,7 +15,6 @@ use crate::runtime::graph::model::{
     GRAPH_SCHEMA_VERSION,
 };
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use crate::workflow::WorkflowStep;
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
 use tokio_util::sync::CancellationToken;
@@ -77,12 +76,7 @@ impl ToolHandler for DelegateToolHandler {
             } else {
                 None
             },
-            parent_execution_id: context
-                .graph
-                .as_ref()
-                .map(|graph| graph.node_execution_id.clone()),
             template: None,
-            candidate_test: None,
             graph,
             inputs: json!({"task": task, "label": label}),
         };
@@ -90,12 +84,7 @@ impl ToolHandler for DelegateToolHandler {
         let child = match graph_engine.create_run(request).await {
             Ok(child) => child,
             Err(error) => {
-                self.sub_agents.record_finish(
-                    &agent_id,
-                    SubAgentStatus::Failed,
-                    Some(error.to_string()),
-                );
-                handle.consume();
+                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
                 return Err(error);
             }
         };
@@ -110,7 +99,7 @@ impl ToolHandler for DelegateToolHandler {
                 graph_engine.cancel(&child_run_id).await
             }
         };
-        let response = match result {
+        match result {
             Ok(run) if run.status == GraphRunStatus::Completed => {
                 let output = run
                     .state
@@ -119,13 +108,12 @@ impl ToolHandler for DelegateToolHandler {
                     .unwrap_or("(no output)")
                     .to_string();
                 self.sub_agents.record_text(&agent_id, &output);
-                self.sub_agents
-                    .record_finish(&agent_id, SubAgentStatus::Done, None);
-                json!({
+                handle.finish(SubAgentStatus::Done, None);
+                Ok(json!({
                     "status": "ok",
                     "output": output,
                     "childRunId": run.run_id,
-                })
+                }))
             }
             Ok(run) => {
                 let error = run
@@ -136,24 +124,14 @@ impl ToolHandler for DelegateToolHandler {
                 } else {
                     SubAgentStatus::Failed
                 };
-                self.sub_agents
-                    .record_finish(&agent_id, status, Some(error.clone()));
-                handle.consume();
+                handle.finish(status, Some(error.clone()));
                 anyhow::bail!("delegated child run {} failed: {error}", run.run_id);
             }
             Err(error) => {
-                self.sub_agents.record_finish(
-                    &agent_id,
-                    SubAgentStatus::Failed,
-                    Some(error.to_string()),
-                );
-                handle.consume();
-                return Err(error);
+                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
+                Err(error)
             }
-        };
-
-        handle.consume();
-        Ok(response)
+        }
     }
 }
 
@@ -172,10 +150,7 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             kind: NodeKind::OpaqueLegacy {
                 adapter: "agent".to_string(),
                 config: json!({
-                    "step": WorkflowStep::Agent {
-                        id: Some("delegate".to_string()),
-                        prompt: task.to_string(),
-                    },
+                    "prompt": task,
                     "systemPrompt": format!(
                         "{system_prompt}\n\nYou are a focused sub-agent working on one task. \
                          Complete it and return the final result. Do not delegate."
@@ -188,7 +163,6 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             idempotency_key: None,
             retry_policy: RetryPolicy::default(),
             timeout_ms: None,
-            postcondition: None,
         }],
         edges: Vec::new(),
         limits,

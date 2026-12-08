@@ -7,18 +7,14 @@ cd "$root"
 
 suites=("$@")
 if (( ${#suites[@]} == 0 )); then
-  suites=(mmdb nucleus-core workspace minimal research)
+  suites=(mmdb workspace minimal research)
 fi
 
 for suite in "${suites[@]}"; do
   case "$suite" in
     mmdb)
       echo "=== mmdb ==="
-      cargo test --locked --offline -p mmdb -p mmdb-core -p mmdb-storage -p mmdb-vector -p mmdb-graph -p mmdb-blob -p mmdb-catalog -p mmdb-query
-      ;;
-    nucleus-core)
-      echo "=== nucleus-core ==="
-      cargo test --locked --offline -p nucleus-core
+      cargo test --locked --offline -p mmdb
       ;;
     workspace)
       echo "=== workspace ==="
@@ -33,7 +29,7 @@ for suite in "${suites[@]}"; do
       cargo test --locked --offline --no-default-features --features "bundle-$suite" --lib composition::bundle::tests
       ;;
     *)
-      echo "Unknown suite: $suite (use mmdb, nucleus-core, workspace, desktop, minimal, research)" >&2
+      echo "Unknown suite: $suite (use mmdb, workspace, desktop, minimal, research)" >&2
       exit 2
       ;;
   esac

@@ -1,12 +1,18 @@
-use super::{contracts::*, model::*};
+use super::model::*;
+#[cfg(feature = "feature-work")]
 use miumiu_core::WorkId;
+#[cfg(feature = "feature-work")]
 use mmdb::native_memory::OperationId;
-use mmdb::{StateMutation, StatePage, StateStore};
+#[cfg(feature = "feature-work")]
+use mmdb::{StateMutation, StatePage};
+use mmdb::StateStore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+#[cfg(feature = "feature-work")]
 use std::sync::Arc;
 
 pub(crate) const NAMESPACE: &str = "runtime.work_v1";
 const SCHEMA_KEY: &str = "meta/schema";
+#[cfg(feature = "feature-work")]
 const CURSOR_KEY: &str = "meta/change_cursor";
 
 #[derive(Serialize, Deserialize)]
@@ -19,122 +25,53 @@ struct StoreHeader {
 /// This must also run when the selected profile or binary disables execution.
 /// It never creates headers, repairs indices, or initializes notifications.
 pub(crate) fn validate_existing_storage(state: &StateStore) -> WorkResult<()> {
-    let header = state
-        .get(NAMESPACE, SCHEMA_KEY)
-        .map_err(WorkError::Storage)?;
-    if let Some(entry) = &header {
-        check_work_header(&entry.value)?;
-        let stored: StoreHeader = decode(entry.value.clone())?;
+    if let Some(entry) = state.get(NAMESPACE, SCHEMA_KEY).map_err(WorkError::Storage)? {
+        let version = entry
+            .value
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| WorkError::Corrupt("invalid work header version".into()))?;
+        if version != SCHEMA_VERSION {
+            return Err(WorkError::UnsupportedSchema(version));
+        }
+        let stored: StoreHeader = decode(entry.value)?;
         if stored.owner.is_empty() {
             return Err(WorkError::Corrupt("empty work owner".into()));
         }
-    } else {
-        require_empty_namespace(state, NAMESPACE, "missing work schema header")?;
-    }
-    if super::inbox::WorkInbox::validate_existing(state)? && header.is_none() {
-        return Err(WorkError::Corrupt(
-            "inbox exists without work schema header".into(),
-        ));
-    }
-    Ok(())
-}
-
-// WorkState rows keep their original schema. The header fences older writers
-// before the first coding intake or environment record becomes visible.
-const CODING_STORE_VERSION: u64 = 2;
-const GRAPH_STORE_VERSION: u64 = 3;
-const RESTART_STORE_VERSION: u64 = 4;
-const PERSONAL_AGENT_STORE_VERSION: u64 = 5;
-
-/// The graph creation batch owns this fence. A B1 daemon must fail startup
-/// before either the recoverer or the work driver can interpret the child.
-pub(crate) fn graph_format_fence(
-    state: &StateStore,
-) -> WorkResult<Option<mmdb::NamespacedStateMutation>> {
-    let row = state
-        .get(NAMESPACE, SCHEMA_KEY)
+    } else if state
+        .scan_page_after(NAMESPACE, "", None, 1, 1)
         .map_err(WorkError::Storage)?
-        .ok_or_else(|| WorkError::Corrupt("missing work header".into()))?;
-    check_work_header(&row.value)?;
-    let mut header: StoreHeader = decode(row.value)?;
-    if header.version >= GRAPH_STORE_VERSION {
-        return Ok(None);
-    }
-    header.version = GRAPH_STORE_VERSION;
-    Ok(Some(mmdb::NamespacedStateMutation::new(
-        NAMESPACE,
-        put(SCHEMA_KEY.into(), &header, row.revision)?,
-    )))
-}
-fn check_work_header(value: &serde_json::Value) -> WorkResult<()> {
-    match value.get("version").and_then(|v| v.as_u64()) {
-        Some(
-            SCHEMA_VERSION
-            | CODING_STORE_VERSION
-            | GRAPH_STORE_VERSION
-            | RESTART_STORE_VERSION
-            | PERSONAL_AGENT_STORE_VERSION,
-        ) => Ok(()),
-        _ => check_schema_version(value, SCHEMA_VERSION, "work header"),
-    }
-}
-
-pub(super) fn check_schema_version(
-    value: &serde_json::Value,
-    expected: u64,
-    kind: &str,
-) -> WorkResult<()> {
-    let version = value
-        .get("version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| WorkError::Corrupt(format!("invalid {kind} version")))?;
-    if version != expected {
-        return Err(WorkError::UnsupportedSchema(version));
+        .examined
+        != 0
+    {
+        return Err(WorkError::Corrupt("missing work schema header".into()));
     }
     Ok(())
 }
 
-pub(super) fn require_empty_namespace(
-    state: &StateStore,
-    namespace: &str,
-    reason: &str,
-) -> WorkResult<()> {
-    let page = state
-        .scan_page_after(namespace, "", None, 1, 1)
-        .map_err(WorkError::Storage)?;
-    // A tombstone is evidence of an existing namespace too. Do not recreate a
-    // deleted header just because the first bounded page has no live rows.
-    if page.examined != 0 {
-        return Err(WorkError::Corrupt(reason.into()));
-    }
-    Ok(())
-}
-
+#[cfg(feature = "feature-work")]
 #[derive(Serialize, Deserialize)]
 struct OperationRecord {
     digest: String,
     receipt: WorkReceipt,
 }
 
-#[derive(Serialize, Deserialize)]
-struct IndexEntry {
-    work_id: WorkId,
-    revision: u64,
-}
-
+#[cfg(feature = "feature-work")]
 pub(crate) enum CommitResult {
     Committed(WorkReceipt),
     CursorConflict,
     OperationConflict,
 }
 
+#[cfg(feature = "feature-work")]
+#[derive(Clone)]
 pub(crate) struct WorkStore {
     pub(super) state: Arc<StateStore>,
-    pub(super) inbox: super::inbox::WorkInbox,
     #[cfg(test)]
-    pub fail_commit_ack: std::sync::atomic::AtomicBool,
+    pub fail_commit_ack: Arc<std::sync::atomic::AtomicBool>,
 }
 
+#[cfg(feature = "feature-work")]
 impl WorkStore {
     pub fn open(state: Arc<StateStore>, owner: &str) -> WorkResult<Self> {
         validate_existing_storage(&state)?;
@@ -161,195 +98,61 @@ impl WorkStore {
                 .ok_or_else(|| WorkError::Corrupt("missing schema header".into()))?
                 .value,
         )?;
-        if !matches!(
-            stored.version,
-            SCHEMA_VERSION
-                | CODING_STORE_VERSION
-                | GRAPH_STORE_VERSION
-                | RESTART_STORE_VERSION
-                | PERSONAL_AGENT_STORE_VERSION
-        ) {
+        if stored.version != SCHEMA_VERSION {
             return Err(WorkError::UnsupportedSchema(stored.version));
         }
         if stored.owner != owner {
             return Err(WorkError::Unauthorized);
         }
-        let store = Self {
-            inbox: super::inbox::WorkInbox::open(state.clone())?,
+        Ok(Self {
             state,
             #[cfg(test)]
-            fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
-        };
-        store.upgrade_dispatch_indices()?;
-        store.inbox.initialize(&store)?;
-        Ok(store)
+            fail_commit_ack: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
     }
 
-    pub(super) fn persist_intent(
-        &self,
-        ns: &str,
-        writes: Vec<StateMutation>,
-        coding: bool,
-    ) -> WorkResult<()> {
-        let mut writes: Vec<_> = writes
+    pub(super) fn persist_intent(&self, ns: &str, writes: Vec<StateMutation>) -> WorkResult<()> {
+        let writes: Vec<_> = writes
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(ns, m))
             .collect();
-        if coding {
-            let header: Stored<StoreHeader> = self.require(SCHEMA_KEY)?;
-            if header.value.version == SCHEMA_VERSION {
-                let mut upgraded = header.value;
-                upgraded.version = CODING_STORE_VERSION;
-                writes.push(mmdb::NamespacedStateMutation::new(
-                    NAMESPACE,
-                    put(SCHEMA_KEY.into(), &upgraded, header.revision)?,
-                ));
-            }
-        }
         self.state
             .apply_namespaced(writes)
             .map_err(WorkError::Storage)
     }
 
-    pub(super) fn change_cursor(&self) -> WorkResult<u64> {
-        Ok(self.get::<u64>(CURSOR_KEY)?.map_or(0, |v| v.value))
-    }
-
-    pub(super) fn operation_receipt(
-        &self,
-        operation: OperationId,
-    ) -> WorkResult<Option<WorkReceipt>> {
-        let receipt = self.get::<OperationRecord>(&operation_key(operation))?;
-        self.state
-            .confirm_durable()
-            .map_err(|_| WorkError::CommitUnknown { operation })?;
-        Ok(receipt.map(|r| r.value.receipt))
-    }
-
-    fn upgrade_dispatch_indices(&self) -> WorkResult<()> {
-        if self
-            .state
-            .get(NAMESPACE, "meta/dispatch_indices_v2")
-            .map_err(WorkError::Storage)?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let mut after = None;
-        loop {
-            let page = self
-                .state
-                .scan_page_after(NAMESPACE, "work/", after.as_deref(), 50, 200)
-                .map_err(WorkError::Storage)?;
-            let mut mutations = Vec::new();
-            for entry in page.entries {
-                let key = String::from_utf8(entry.key)
-                    .map_err(|_| WorkError::Corrupt("invalid work key".into()))?;
-                if key.ends_with("/current") {
-                    let work: WorkState = decode(entry.value)?;
-                    for key in index_keys(&work)
-                        .into_iter()
-                        .filter(|k| k.starts_with("active/") || k.starts_with("priority/"))
-                    {
-                        let value = serde_json::to_value(IndexEntry {
-                            work_id: work.work_id,
-                            revision: work.revision,
-                        })?;
-                        if let Some(existing) = self
-                            .state
-                            .get(NAMESPACE, &key)
-                            .map_err(WorkError::Storage)?
-                        {
-                            if existing.value != value || existing.revision != 1 {
-                                return Err(WorkError::Corrupt(
-                                    "dispatch index changed during migration".into(),
-                                ));
-                            }
-                        } else {
-                            mutations.push(StateMutation::Put {
-                                key: key.into_bytes(),
-                                value,
-                                expected_revision: Some(0),
-                            });
-                        }
-                    }
-                } else if key.contains("/input/") {
-                    let input: WorkInput = decode(entry.value)?;
-                    if input.status == InputStatus::Pending {
-                        let work_id = key
-                            .split('/')
-                            .nth(1)
-                            .ok_or_else(|| WorkError::Corrupt("invalid input key".into()))?;
-                        mutations.push(StateMutation::Put {
-                            key: format!(
-                                "pending_input/{work_id}/{:020}/{:020}",
-                                input.cycle_no, input.sequence
-                            )
-                            .into_bytes(),
-                            value: serde_json::to_value(input)?,
-                            expected_revision: None,
-                        });
-                    }
-                }
-            }
-            if !mutations.is_empty() {
-                self.state
-                    .apply(NAMESPACE, mutations)
-                    .map_err(WorkError::Storage)?;
-            }
-            after = page.next_after;
-            if after.is_none() {
-                break;
-            }
-        }
-        self.state
-            .apply(
-                NAMESPACE,
-                vec![StateMutation::Put {
-                    key: b"meta/dispatch_indices_v2".to_vec(),
-                    value: serde_json::Value::Bool(true),
-                    // Startup owns the store exclusively. A previous marker
-                    // may have been withdrawn while retaining its tombstone.
-                    expected_revision: None,
-                }],
-            )
-            .map_err(WorkError::Storage)
-    }
-
-    pub fn get<T: DeserializeOwned>(&self, key: &str) -> WorkResult<Option<Stored<T>>> {
+    pub fn get_rev<T: DeserializeOwned>(&self, key: &str) -> WorkResult<Option<(T, u64)>> {
         self.state
             .get(NAMESPACE, key)
             .map_err(WorkError::Storage)?
-            .map(|entry| {
-                Ok(Stored {
-                    value: decode(entry.value)?,
-                    revision: entry.revision,
-                })
-            })
+            .map(|entry| Ok((decode(entry.value)?, entry.revision)))
             .transpose()
     }
 
-    pub fn require<T: DeserializeOwned>(&self, key: &str) -> WorkResult<Stored<T>> {
+    pub fn get<T: DeserializeOwned>(&self, key: &str) -> WorkResult<Option<T>> {
+        Ok(self.get_rev(key)?.map(|(v, _)| v))
+    }
+
+    pub fn require<T: DeserializeOwned>(&self, key: &str) -> WorkResult<T> {
         self.get(key)?.ok_or(WorkError::NotFound)
     }
 
     pub fn work(&self, id: WorkId) -> WorkResult<WorkState> {
-        let stored: Stored<WorkState> = self.require(&work_key(id))?;
-        if stored.value.schema_version != SCHEMA_VERSION {
-            return Err(WorkError::UnsupportedSchema(stored.value.schema_version));
+        let (work, revision): (WorkState, u64) =
+            self.get_rev(&work_key(id))?.ok_or(WorkError::NotFound)?;
+        if work.schema_version != SCHEMA_VERSION {
+            return Err(WorkError::UnsupportedSchema(work.schema_version));
         }
-        if stored.value.work_id != id || stored.value.revision != stored.revision {
+        if work.work_id != id || work.revision != revision {
             return Err(WorkError::Corrupt(
                 "work identity or revision mismatch".into(),
             ));
         }
-        Ok(stored.value)
+        Ok(work)
     }
 
     pub fn spec(&self, id: WorkId, revision: u64) -> WorkResult<WorkSpec> {
-        let spec: WorkSpec = self
-            .require::<WorkSpec>(&numbered(id, "spec", revision))?
-            .value;
+        let spec: WorkSpec = self.require(&numbered(id, "spec", revision))?;
         if spec.revision != revision {
             return Err(WorkError::Corrupt("spec revision mismatch".into()));
         }
@@ -360,7 +163,7 @@ impl WorkStore {
         let Some(stored) = self.get::<OperationRecord>(&operation_key(operation))? else {
             return Ok(None);
         };
-        if stored.value.digest != digest {
+        if stored.digest != digest {
             return Err(WorkError::IdempotencyConflict);
         }
         // A prior commit may have made the receipt visible but failed its
@@ -368,7 +171,38 @@ impl WorkStore {
         self.state
             .confirm_durable()
             .map_err(|_| WorkError::CommitUnknown { operation })?;
-        Ok(Some(stored.value.receipt))
+        Ok(Some(stored.receipt))
+    }
+
+    pub(super) fn mark_external_write(&self, id: WorkId, cycle_no: u64) -> WorkResult<()> {
+        self.state
+            .apply(
+                NAMESPACE,
+                vec![StateMutation::Put {
+                    key: format!("work/{id}/external_write/{cycle_no:020}").into_bytes(),
+                    value: serde_json::Value::Bool(true),
+                    expected_revision: None,
+                }],
+            )
+            .map_err(WorkError::Storage)
+    }
+
+    pub(super) fn has_external_write(&self, id: WorkId, cycle_no: u64) -> WorkResult<bool> {
+        Ok(self
+            .state
+            .get(NAMESPACE, format!("work/{id}/external_write/{cycle_no:020}"))
+            .map_err(WorkError::Storage)?
+            .is_some())
+    }
+
+    pub(super) fn receipt(&self, operation: OperationId) -> WorkResult<Option<WorkReceipt>> {
+        let Some(stored) = self.get::<OperationRecord>(&operation_key(operation))? else {
+            return Ok(None);
+        };
+        self.state
+            .confirm_durable()
+            .map_err(|_| WorkError::CommitUnknown { operation })?;
+        Ok(Some(stored.receipt))
     }
 
     pub fn commit(
@@ -379,10 +213,10 @@ impl WorkStore {
         digest: &str,
         reservation: Option<&crate::runtime::run::ReservedRunCommit>,
     ) -> WorkResult<CommitResult> {
-        let cursor = self.get::<u64>(CURSOR_KEY)?;
+        let cursor: Option<(u64, u64)> = self.get_rev(CURSOR_KEY)?;
         let next_cursor = cursor
             .as_ref()
-            .map_or(0, |c| c.value)
+            .map_or(0, |(c, _)| *c)
             .checked_add(1)
             .ok_or(WorkError::LimitExceeded)?;
         let mut indexed = change.state.clone();
@@ -390,9 +224,6 @@ impl WorkStore {
             && previous.is_none_or(|p| !p.can_run() || p.answer_priority != indexed.answer_priority)
         {
             indexed.queue_cursor = next_cursor;
-            // Preexisting ready entries come first. A wall-clock adjustment
-            // cannot reorder the new entries, even across daemon restarts.
-            indexed.queue_sort_group = u64::MAX;
         }
         let work = &indexed;
         let receipt = WorkReceipt {
@@ -442,7 +273,7 @@ impl WorkStore {
             put(
                 CURSOR_KEY.into(),
                 &next_cursor,
-                cursor.map_or(0, |c| c.revision),
+                cursor.map_or(0, |(_, rev)| rev),
             )?,
             // A harness dispatch fences this marker in the same batch as its
             // intent. Work revisions are domain revisions; an unchanged CAS
@@ -457,70 +288,12 @@ impl WorkStore {
         ];
         for record in &change.records {
             mutations.push(record_mutation(work.work_id, record)?);
-            if let RecordChange::Input(input) = record {
-                let key = format!(
-                    "pending_input/{}/{:020}/{:020}",
-                    work.work_id, input.value.cycle_no, input.value.sequence
-                )
-                .into_bytes();
-                mutations.push(if input.value.status == InputStatus::Pending {
-                    StateMutation::Put {
-                        key,
-                        value: serde_json::to_value(&input.value)?,
-                        expected_revision: None,
-                    }
-                } else {
-                    StateMutation::Delete {
-                        key,
-                        expected_revision: None,
-                    }
-                });
-            }
-        }
-        if let Some(previous) = previous {
-            for key in index_keys(previous) {
-                mutations.push(StateMutation::Delete {
-                    key: key.into_bytes(),
-                    expected_revision: Some(1),
-                });
-            }
-        }
-        for key in index_keys(work) {
-            mutations.push(put(
-                key,
-                &IndexEntry {
-                    work_id: work.work_id,
-                    revision: work.revision,
-                },
-                0,
-            )?);
         }
         let mut mutations: Vec<_> = mutations
             .into_iter()
             .map(|m| mmdb::NamespacedStateMutation::new(NAMESPACE, m))
             .collect();
-        let min_version = if work.personal_goal.is_some() || change.records.iter().any(|r|matches!(r, RecordChange::Spec(s) if !s.definition.harness.is_default())) { PERSONAL_AGENT_STORE_VERSION } else if work.conditional_restart || work.queue_cursor != 0 {
-            RESTART_STORE_VERSION
-        } else if change.records.iter().any(|record| {
-            matches!(record, RecordChange::Spec(spec) if super::CodingProject::from_resources(&spec.definition.mandate.resources).is_some())
-        }) {
-            CODING_STORE_VERSION
-        } else {
-            SCHEMA_VERSION
-        };
-        if min_version > SCHEMA_VERSION {
-            let stored: Stored<StoreHeader> = self.require(SCHEMA_KEY)?;
-            if stored.value.version < min_version {
-                let mut header = stored.value;
-                header.version = min_version;
-                mutations.push(mmdb::NamespacedStateMutation::new(
-                    NAMESPACE,
-                    put(SCHEMA_KEY.into(), &header, stored.revision)?,
-                ));
-            }
-        }
         mutations.extend(change.child_checkpoint.iter().cloned());
-        mutations.extend(self.inbox.prepare_change(self, previous, change)?);
         let result = match reservation {
             Some(reservation) => reservation.apply_with(&self.state, mutations),
             None => self.state.apply_namespaced(mutations),
@@ -534,7 +307,6 @@ impl WorkStore {
                 {
                     return Err(WorkError::CommitUnknown { operation });
                 }
-                self.inbox.wake();
                 Ok(CommitResult::Committed(receipt))
             }
             Err(mmdb::core::Error::StateRevisionConflict {
@@ -543,11 +315,7 @@ impl WorkStore {
                 actual,
                 namespace,
             }) => {
-                if namespace == super::inbox::NS {
-                    // Reading can race with a work transition. Rebuild only
-                    // the projection writes; the work CAS still comes first.
-                    Ok(CommitResult::CursorConflict)
-                } else if namespace != NAMESPACE {
+                if namespace != NAMESPACE {
                     Err(WorkError::Invalid("run or session reservation conflict"))
                 } else if key == operation_key(operation).as_bytes() {
                     Ok(CommitResult::OperationConflict)
@@ -594,12 +362,38 @@ impl WorkStore {
         Ok(Page { items, next })
     }
 
+    fn all_works(&self) -> WorkResult<Vec<WorkState>> {
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let scanned = self.scan("works/", after.as_deref(), 256)?;
+            let next_after = cursor_text(scanned.next_after)?;
+            for entry in scanned.entries {
+                out.push(decode::<WorkState>(entry.value)?);
+            }
+            if next_after.is_none() {
+                return Ok(out);
+            }
+            after = next_after;
+        }
+    }
+
     pub fn list(&self, after: Option<&str>, limit: usize) -> WorkResult<Page<WorkState>> {
-        self.index_page("list/all/", after, limit)
+        self.sorted_work_page("list/all/", after, limit, |w| {
+            Some(format!(
+                "list/all/{:020}/{:020}/{}",
+                u64::MAX - w.updated_at_ms,
+                w.revision,
+                w.work_id
+            ))
+        })
     }
 
     pub fn ready(&self, after: Option<&str>, limit: usize) -> WorkResult<Page<WorkState>> {
-        self.index_page("ready/", after, limit)
+        self.sorted_work_page("ready/", after, limit, |w| {
+            w.can_run()
+                .then(|| format!("ready/{:020}/{:020}/{}", w.queue_cursor, w.revision, w.work_id))
+        })
     }
 
     pub(super) fn unfinished(
@@ -607,56 +401,40 @@ impl WorkStore {
         after: Option<&str>,
         limit: usize,
     ) -> WorkResult<Page<WorkState>> {
-        self.index_page("active/", after, limit)
-    }
-    pub(super) fn ordinary_ready(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<WorkState>> {
-        self.index_page("ordinary/", after, limit)
-    }
-    pub(super) fn priority_ready(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<WorkState>> {
-        self.index_page("priority/", after, limit)
+        let mut page = self.list(after, limit)?;
+        page.items.retain(|w| w.active_run.is_some());
+        Ok(page)
     }
 
-    pub(super) fn index_page(
+    fn sorted_work_page(
         &self,
         prefix: &str,
         after: Option<&str>,
         limit: usize,
+        key_of: impl Fn(&WorkState) -> Option<String>,
     ) -> WorkResult<Page<WorkState>> {
-        let limit = page_size(limit)?;
-        // The scan itself is bounded even if every indexed work changes while
-        // this page is being read. Consumers merge by work revision.
-        let scanned = self.scan(prefix, after, limit + 1)?;
-        let entries = scanned.entries;
-        let more = entries.len() > limit;
-        let selected = &entries[..entries.len().min(limit)];
-        let next = if more {
-            selected
-                .last()
-                .map(|e| {
-                    String::from_utf8(e.key.clone())
-                        .map_err(|_| WorkError::Corrupt("non-text index key".into()))
-                })
-                .transpose()?
-        } else {
-            cursor_text(scanned.next_after)?
-        };
-        let mut items = Vec::new();
-        for entry in selected {
-            let index: IndexEntry = decode(entry.value.clone())?;
-            let work = self.work(index.work_id)?;
-            if work.revision == index.revision {
-                items.push(work);
-            }
+        if after.is_some_and(|a| !a.starts_with(prefix) || a.len() > 512) {
+            return Err(WorkError::Invalid("cursor belongs to another query"));
         }
-        Ok(Page { items, next })
+        let limit = page_size(limit)?;
+        let mut rows = self
+            .all_works()?
+            .into_iter()
+            .filter_map(|w| {
+                let key = key_of(&w)?;
+                after.is_none_or(|a| key.as_str() > a).then_some((key, w))
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = more
+            .then(|| rows.last().map(|(k, _)| k.clone()))
+            .flatten();
+        Ok(Page {
+            items: rows.into_iter().map(|(_, w)| w).collect(),
+            next,
+        })
     }
 
     fn scan(&self, prefix: &str, after: Option<&str>, limit: usize) -> WorkResult<StatePage> {
@@ -675,6 +453,7 @@ impl WorkStore {
     }
 }
 
+#[cfg(feature = "feature-work")]
 fn cursor_text(cursor: Option<Vec<u8>>) -> WorkResult<Option<String>> {
     cursor
         .map(|bytes| {
@@ -683,91 +462,54 @@ fn cursor_text(cursor: Option<Vec<u8>>) -> WorkResult<Option<String>> {
         .transpose()
 }
 
+#[cfg(feature = "feature-work")]
 fn record_mutation(id: WorkId, record: &RecordChange) -> WorkResult<StateMutation> {
+    let put_child = |key: String, value: &serde_json::Value| -> WorkResult<StateMutation> {
+        if serde_json::to_vec(value)?.len() > MAX_COMMAND_BYTES {
+            return Err(WorkError::LimitExceeded);
+        }
+        Ok(StateMutation::Put {
+            key: key.into_bytes(),
+            value: value.clone(),
+            expected_revision: None,
+        })
+    };
     match record {
-        RecordChange::Spec(v) => put(numbered(id, "spec", v.revision), v, 0),
-        RecordChange::Cycle(v) => put(numbered(id, "cycle", v.value.number), &v.value, v.revision),
-        RecordChange::Input(v) => put(
-            numbered(id, "input", v.value.sequence),
-            &v.value,
-            v.revision,
-        ),
-        RecordChange::Attention(v) => {
-            put(numbered(id, "attention", v.value.id), &v.value, v.revision)
-        }
-        RecordChange::Assignment(v) => put(
+        RecordChange::Spec(v) => put_child(numbered(id, "spec", v.revision), &serde_json::to_value(v)?),
+        RecordChange::Cycle(v) => put_child(numbered(id, "cycle", v.number), &serde_json::to_value(v)?),
+        RecordChange::Input(v) => put_child(numbered(id, "input", v.sequence), &serde_json::to_value(v)?),
+        RecordChange::Attention(v) => put_child(numbered(id, "attention", v.id), &serde_json::to_value(v)?),
+        RecordChange::Assignment(v) => put_child(
             format!("work/{id}/assignment/{}", v.binding.assignment_id),
-            v,
-            0,
+            &serde_json::to_value(v)?,
         ),
-        RecordChange::Round(v) => put(round_key(id, &v.value.run_id), &v.value, v.revision),
-        RecordChange::Report(v) => put(report_key(id, &v.run_id), v, 0),
-        RecordChange::Delivery(v) => put(numbered(id, "delivery", v.version), v, 0),
-        RecordChange::ProgressEvidence(v) => put(evidence_key(id, v.cycle_no, &v.source)?, v, 0),
+        RecordChange::Round(v) => put_child(round_key(id, &v.run_id), &serde_json::to_value(v)?),
+        RecordChange::Report(v) => put_child(report_key(id, &v.run_id), &serde_json::to_value(v)?),
+        RecordChange::Delivery(v) => put_child(numbered(id, "delivery", v.version), &serde_json::to_value(v)?),
+        RecordChange::ProgressEvidence(v) => put_child(
+            evidence_key(id, v.cycle_no, &v.source)?,
+            &serde_json::to_value(v)?,
+        ),
     }
 }
 
-fn index_keys(work: &WorkState) -> Vec<String> {
-    let suffix = format!(
-        "{:020}/{:020}/{}",
-        u64::MAX - work.updated_at_ms,
-        work.revision,
-        work.work_id
-    );
-    let mut keys = vec![format!("list/all/{suffix}")];
-    if let Some(g) = &work.personal_goal {
-        keys.push(format!(
-            "{}{suffix}",
-            super::goal::session_prefix(&g.session)
-        ));
-    }
-    if let Some(due) = work.scheduled_at() {
-        keys.push(format!("goals/due/{due:020}/{suffix}"));
-    }
-    if work.active_run.is_some() {
-        keys.push(format!("active/{suffix}"));
-    }
-    if work.attention.is_some() && work.outcome.is_none() {
-        keys.push(format!("attention/{suffix}"));
-    }
-    if work.can_run() {
-        // Entering the class fixes its FIFO position. The revision suffix
-        // keeps the per-transition index CAS independent of prior keys.
-        let group = if work.queue_cursor == 0 {
-            work.updated_at_ms
-        } else {
-            work.queue_sort_group
-        };
-        let key = if work.queue_cursor == 0 {
-            format!("{group:020}/{:020}/{}", work.revision, work.work_id)
-        } else {
-            format!(
-                "{group:020}/{:020}/{:020}/{}",
-                work.queue_cursor, work.revision, work.work_id
-            )
-        };
-        keys.push(format!("ready/{key}"));
-        if work.answer_priority {
-            keys.push(format!("priority/{key}"));
-        } else if work.queue_cursor != 0 {
-            keys.push(format!("ordinary/{key}"));
-        }
-    }
-    keys
-}
-
+#[cfg(feature = "feature-work")]
 pub(crate) fn work_key(id: WorkId) -> String {
-    format!("work/{id}/current")
+    format!("works/{id}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn numbered(id: WorkId, kind: &str, number: u64) -> String {
     format!("work/{id}/{kind}/{number:020}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn round_key(id: WorkId, run: &str) -> String {
     format!("work/{id}/round/{run}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn report_key(id: WorkId, run: &str) -> String {
     format!("work/{id}/report/{run}")
 }
+#[cfg(feature = "feature-work")]
 pub(crate) fn evidence_key(
     id: WorkId,
     cycle: u64,
@@ -776,10 +518,12 @@ pub(crate) fn evidence_key(
     let digest = blake3::hash(&serde_json::to_vec(pin)?).to_hex();
     Ok(format!("work/{id}/evidence/{cycle:020}/{digest}"))
 }
+#[cfg(feature = "feature-work")]
 fn operation_key(id: OperationId) -> String {
     format!("operation/{id}")
 }
 
+#[cfg(feature = "feature-work")]
 fn put<T: Serialize>(key: String, value: &T, expected_revision: u64) -> WorkResult<StateMutation> {
     let value = serde_json::to_value(value)?;
     if serde_json::to_vec(&value)?.len() > MAX_COMMAND_BYTES {
@@ -796,6 +540,7 @@ fn decode<T: DeserializeOwned>(value: serde_json::Value) -> WorkResult<T> {
     serde_json::from_value(value).map_err(|e| WorkError::Corrupt(e.to_string()))
 }
 
+#[cfg(feature = "feature-work")]
 fn page_size(limit: usize) -> WorkResult<usize> {
     match limit {
         0 => Ok(DEFAULT_PAGE_SIZE),
@@ -804,17 +549,18 @@ fn page_size(limit: usize) -> WorkResult<usize> {
     }
 }
 
+#[cfg(feature = "feature-work")]
 pub(super) fn harness_guard_key(id: WorkId) -> String {
     format!("dispatch_guard/{id}")
 }
 
-/// Read the fence before examining authority. Any Work change between these
-/// reads and the caller's commit invalidates its compare-and-swap.
-pub(crate) fn harness_dispatch_guard(
+#[cfg(feature = "feature-work")]
+fn harness_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
     run_id: &str,
-) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+    active_only: bool,
+) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
     let id = binding.work_id;
     let key = harness_guard_key(id);
     let revision = state.get(NAMESPACE, &key)?.map_or(0, |row| row.revision);
@@ -830,73 +576,20 @@ pub(crate) fn harness_dispatch_guard(
             .ok_or(WorkError::NotFound)?
             .value,
     )?;
-    // The active segment is created together with the unique claim. A
-    // reservation alone (which already has a RunID) must never be dispatched.
-    let active = state
-        .get(NAMESPACE, super::usage::segment_key(id, run_id))?
-        .ok_or(WorkError::StaleExecution)?;
-    let active: super::usage::ActiveSegment = serde_json::from_value(active.value)?;
-    anyhow::ensure!(
-        work.binding() == Some(binding)
-            && work.active_run.as_deref() == Some(run_id)
-            && round.binding == binding
-            && round.run_id == run_id
-            && work.spec_revision == round.spec_revision
-            && work.control_revision == round.control_revision
-            && work.pause.is_none()
-            && work.outcome.is_none()
-            && work.recovery.is_empty()
-            && !work.execution_sealed
-            && !work.stop_requested
-            && active.run_id == run_id
-            && active.elapsed_ms.is_none()
-            && matches!(round.status, RoundStatus::Reserved | RoundStatus::Delivered),
-        WorkError::StaleExecution
-    );
-    Ok(mmdb::NamespacedStateMutation::new(
-        NAMESPACE,
-        StateMutation::Put {
-            key: key.into_bytes(),
-            value: serde_json::Value::Null,
-            expected_revision: Some(revision),
-        },
-    ))
-}
-
-/// A result remains evidence even after Work changes. Capture whether it is
-/// eligible to propose delivery and fence that observation in the same commit
-/// as the attempt outcome. The Work domain validates again before publishing.
-pub(crate) fn harness_result_guard(
-    state: &StateStore,
-    binding: miumiu_core::WorkBinding,
-    run_id: &str,
-) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
-    let id = binding.work_id;
-    let key = harness_guard_key(id);
-    let revision = state.get(NAMESPACE, &key)?.map_or(0, |r| r.revision);
-    let work: WorkState = serde_json::from_value(
-        state
-            .get(NAMESPACE, work_key(id))?
-            .ok_or(WorkError::NotFound)?
-            .value,
-    )?;
-    let round: ExecutionRound = serde_json::from_value(
-        state
-            .get(NAMESPACE, round_key(id, run_id))?
-            .ok_or(WorkError::NotFound)?
-            .value,
-    )?;
-    let applicable = work.binding() == Some(binding)
-        && work.active_run.as_deref() == Some(run_id)
-        && round.binding == binding
+    let base_ok = round.binding == binding
         && round.run_id == run_id
-        && work.spec_revision == round.spec_revision
-        && work.control_revision == round.control_revision
-        && work.pause.is_none()
-        && work.outcome.is_none()
-        && work.recovery.is_empty()
-        && !work.stop_requested
-        && matches!(round.status, RoundStatus::Delivered);
+        && work.is_round_current(binding, run_id, round.spec_revision, round.control_revision);
+    let ok = if active_only {
+        let usage = state
+            .get(NAMESPACE, super::usage::usage_key(id))?
+            .and_then(|row| serde_json::from_value::<super::usage::WorkUsage>(row.value).ok());
+        base_ok
+            && !work.execution_sealed
+            && usage.is_some_and(|u| u.active_run.as_deref() == Some(run_id))
+            && matches!(round.status, RoundStatus::Reserved | RoundStatus::Delivered)
+    } else {
+        base_ok && matches!(round.status, RoundStatus::Delivered)
+    };
     Ok((
         mmdb::NamespacedStateMutation::new(
             NAMESPACE,
@@ -906,6 +599,28 @@ pub(crate) fn harness_result_guard(
                 expected_revision: Some(revision),
             },
         ),
-        applicable,
+        ok,
     ))
+}
+
+/// Read the fence before examining authority. Any Work change between these
+/// reads and the caller's commit invalidates its compare-and-swap.
+#[cfg(feature = "feature-work")]
+pub(crate) fn harness_dispatch_guard(
+    state: &StateStore,
+    binding: miumiu_core::WorkBinding,
+    run_id: &str,
+) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+    let (mutation, ok) = harness_guard(state, binding, run_id, true)?;
+    anyhow::ensure!(ok, WorkError::StaleExecution);
+    Ok(mutation)
+}
+
+#[cfg(feature = "feature-work")]
+pub(crate) fn harness_result_guard(
+    state: &StateStore,
+    binding: miumiu_core::WorkBinding,
+    run_id: &str,
+) -> anyhow::Result<(mmdb::NamespacedStateMutation, bool)> {
+    harness_guard(state, binding, run_id, false)
 }

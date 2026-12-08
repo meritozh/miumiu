@@ -1,44 +1,36 @@
 //! Authenticated daemon projection. Driver locators, raw transcripts and the
 //! dispatch scope stay with the owner of the attempt.
+use super::server::ApiError;
 use crate::{
     harness::{ledger::*, HarnessSelection, RoutingDecision},
-    runtime::{chat_requests, chat_runtime::Runtime, conversation::ConversationDisposition},
+    runtime::{chat_requests, chat_runtime::Runtime},
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
-    response::{
-        sse::{Event, KeepAlive},
-        IntoResponse, Response, Sse,
-    },
+    http::StatusCode,
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
-use futures::stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::VecDeque, convert::Infallible, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/v1/harness/candidates", post(candidates))
-        .route("/v1/harness/metrics", get(metrics))
         .route("/v1/harness/profiles", get(profiles).post(save_profile))
-        .route(
-            "/v1/sessions/{session}/harness",
-            get(session_view).post(prefer),
-        )
+        .route("/v1/sessions/{session}/harness", get(session_view).post(prefer))
         .route("/v1/sessions/{session}/receipts/{message}", get(receipt))
         .route("/v1/harness/runs/{run}", get(run_view))
         .route("/v1/harness/runs/{run}/events", get(events))
-        .route("/v1/harness/runs/{run}/stream", get(subscribe))
         .route("/v1/harness/attempts/control", post(control))
         .route("/v1/harness/attempts/observe", post(observe))
         .route("/v1/harness/attempts/show", post(attempt_view))
         .route("/v1/harness/artifacts/read", post(artifact))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarnessRunView {
     #[serde(default)]
     pub grants: Option<HarnessGrantView>,
@@ -62,6 +54,7 @@ pub struct HarnessRunView {
     pub artifacts: Vec<ArtifactRef>,
     pub handoff: Option<Handoff>,
 }
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarnessGrantView {
@@ -72,73 +65,38 @@ pub struct HarnessGrantView {
     pub checkout_revision: Option<String>,
     pub workspace: Option<std::path::PathBuf>,
 }
+
 impl HarnessRunView {
     fn admitted(run_id: String) -> Self {
         Self {
             run_id,
             phase: "accepted".into(),
-            grants: None,
-            cursor: 0,
-            control_revision: 0,
-            key: None,
-            previous: None,
-            usage: None,
-            completed_effects: 0,
-            recent_effects: vec![],
-            work_report_applicable: None,
-            decision: None,
-            approvals: vec![],
-            pending_actions: vec![],
-            artifacts: vec![],
-            handoff: None,
+            ..Default::default()
         }
     }
+
     pub fn executor(&self) -> Option<&str> {
         self.decision.as_ref()?.selected.as_deref()
     }
-    pub fn status(&self) -> &str {
-        if self.phase == "running"
-            && self
-                .approvals
-                .iter()
-                .any(|a| a.phase == ApprovalPhase::Pending)
-        {
-            return "等待审批";
-        }
-        match self.phase.as_str() {
-            "accepted" => "已接纳",
-            "dispatching" => "派发中",
-            "running" => "执行器已接单",
-            "stopping" => "正在停止",
-            "needs_reconciliation" => "待核实",
-            "blocked" => "准入受阻",
-            "settled" => "已结算",
-            "cancelled" => "已取消",
-            "failed" => "执行失败",
-            phase => phase,
-        }
-    }
+
     pub(super) fn project(view: RunSnapshot) -> anyhow::Result<Self> {
         let mut result = Self::admitted(view.run_id);
         result.cursor = view.last_cursor;
         if let Some(a) = view.current {
             result.phase = serde_json::from_value(serde_json::to_value(a.phase)?)?;
-            result.decision = Some(serde_json::from_value(a.decision)?);
-            result.grants = Some(serde_json::from_value(a.scope)?);
+            result.decision = Some(a.decision);
+            result.grants = Some(HarnessGrantView {
+                read_only: a.scope.read_only,
+                approve_writes: a.scope.approve_writes,
+                disclose_history: a.scope.disclose_history,
+                disclose_preferences: a.scope.disclose_preferences,
+                checkout_revision: a.scope.checkout_revision,
+                workspace: a.scope.workspace,
+            });
             result.key = Some(a.key);
             result.previous = a.previous;
             result.control_revision = a.control_revision;
-            result.usage = a
-                .report
-                .as_ref()
-                .and_then(|r| r.get("usage"))
-                .filter(|v| !v.is_null())
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()?;
-            if let Some(usage) = &mut result.usage {
-                usage.provider_raw = None;
-            }
+            result.usage = a.report.and_then(|r| r.usage);
             result.completed_effects = a.completed_effects;
             result.recent_effects = a.recent_effects;
             result.work_report_applicable = a.work_report_applicable;
@@ -149,11 +107,12 @@ impl HarnessRunView {
         }
         if let Some(reason) = view.blocked {
             result.phase = "blocked".into();
-            result.decision = Some(serde_json::from_value(reason)?);
+            result.decision = Some(reason);
         }
         Ok(result)
     }
 }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SessionHarnessView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,8 +140,14 @@ impl SessionHarnessView {
             return None;
         }
         let turn = turns.iter().find(|t| t.run_id == draft.key.run_id)?;
-        if turn.status!=ConversationStatus::Running || turn.disposition!=ConversationDisposition::Visible ||
-            turn.items.iter().any(|i| matches!(&i.content,ConversationItemContent::AssistantMessage{text} if !text.is_empty())) {return None;}
+        if turn.status != ConversationStatus::Running
+            || turn.disposition != ConversationDisposition::Visible
+            || turn.items.iter().any(|i| {
+                matches!(&i.content, ConversationItemContent::AssistantMessage { text } if !text.is_empty())
+            })
+        {
+            return None;
+        }
         let preview: String = draft
             .text
             .chars()
@@ -200,11 +165,7 @@ impl SessionHarnessView {
             .unwrap_or(0);
         Some(format!(
             "执行器草稿 · {}{}",
-            if draft.truncated || tail > 0 {
-                "…"
-            } else {
-                ""
-            },
+            if draft.truncated || tail > 0 { "…" } else { "" },
             &preview[tail..]
         ))
     }
@@ -215,6 +176,7 @@ impl SessionHarnessView {
 struct Preference {
     profile: Option<String>,
 }
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoundCommand {
@@ -238,62 +200,66 @@ impl BoundCommand {
     }
 }
 
-fn fail(code: StatusCode, reason: &str) -> Response {
-    (code, Json(json!({"error":reason}))).into_response()
+fn fail(code: StatusCode, reason: &str) -> ApiError {
+    ApiError(code, json!({ "error": reason }))
 }
-fn internal(error: anyhow::Error) -> Response {
+
+fn internal(error: anyhow::Error) -> ApiError {
     tracing::error!(error = %error, "harness projection failed");
-    fail(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "harness storage unavailable",
-    )
+    fail(StatusCode::INTERNAL_SERVER_ERROR, "harness storage unavailable")
 }
-async fn profiles(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.harness().profiles() {
-        Ok(profiles) => Json(profiles).into_response(),
-        Err(error) => internal(error),
+
+fn map_err<T>(result: anyhow::Result<T>, status: Option<StatusCode>) -> Result<Json<T>, ApiError> {
+    result.map(Json).map_err(|error| match status {
+        Some(code) => fail(code, &error.to_string()),
+        None => internal(error),
+    })
+}
+
+fn map_opt<T>(result: anyhow::Result<Option<T>>, missing: &str) -> Result<Json<T>, ApiError> {
+    match result {
+        Ok(Some(value)) => Ok(Json(value)),
+        Ok(None) => Err(fail(StatusCode::NOT_FOUND, missing)),
+        Err(error) => Err(internal(error)),
     }
+}
+
+async fn profiles(State(runtime): State<Arc<Runtime>>) -> Result<impl IntoResponse, ApiError> {
+    map_err(runtime.harness().profiles(), None)
 }
 
 async fn save_profile(
     State(runtime): State<Arc<Runtime>>,
     Json(profile): Json<crate::harness::HarnessProfile>,
-) -> Response {
-    match runtime.harness().save_profile(profile) {
-        Ok(profile) => Json(profile).into_response(),
-        Err(error) => fail(StatusCode::CONFLICT, &error.to_string()),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    map_err(runtime.harness().save_profile(profile), Some(StatusCode::CONFLICT))
 }
 
-async fn metrics(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.harness().ledger().metrics() {
-        Ok(snapshot) => Json(snapshot).into_response(),
-        Err(e) => internal(e),
-    }
-}
 async fn candidates(
     State(runtime): State<Arc<Runtime>>,
     Json(selection): Json<HarnessSelection>,
-) -> Response {
-    Json(runtime.harness().candidates(&selection).await).into_response()
+) -> Json<crate::harness::RoutingDecision> {
+    Json(runtime.harness().candidates(&selection).await)
 }
+
 async fn prefer(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
     Json(body): Json<Preference>,
-) -> Response {
-    match runtime
-        .harness()
-        .set_preference(&session, body.profile.as_deref())
-    {
-        Ok(()) => Json(json!({"profile":body.profile})).into_response(),
-        Err(e) => fail(StatusCode::BAD_REQUEST, &e.to_string()),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    map_err(
+        runtime
+            .harness()
+            .set_preference(&session, body.profile.as_deref())
+            .map(|()| json!({ "profile": body.profile })),
+        Some(StatusCode::BAD_REQUEST),
+    )
 }
+
 async fn receipt(
     State(runtime): State<Arc<Runtime>>,
     Path((session, message)): Path<(String, String)>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let state = runtime.store.shared_state();
     let result = (|| -> anyhow::Result<Option<Value>> {
         let input = crate::harness::inbox::receipt(&state, &session, &message)?;
@@ -312,23 +278,18 @@ async fn receipt(
             out["harness"] = json!(attempt);
             return Ok(Some(out));
         }
-        Ok(input.map(|r| json!({"input":r})))
+        Ok(input.map(|r| json!({ "input": r })))
     })();
-    match result {
-        Ok(Some(receipt)) => Json(receipt).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "receipt not found"),
-        Err(e) => internal(e),
-    }
+    map_opt(result, "receipt not found")
 }
+
 async fn session_view(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
-) -> Response {
-    match current_session(&runtime, &session) {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => internal(e),
-    }
+) -> Result<impl IntoResponse, ApiError> {
+    map_err(current_session(&runtime, &session), None)
 }
+
 pub(super) fn current_session(
     runtime: &Runtime,
     session: &str,
@@ -364,145 +325,99 @@ pub(super) fn current_session(
         queued_request,
     })
 }
-async fn run_view(State(runtime): State<Arc<Runtime>>, Path(run): Path<String>) -> Response {
-    match runtime
-        .harness()
-        .ledger()
-        .snapshot(&run)
-        .and_then(|s| s.map(HarnessRunView::project).transpose())
-    {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "harness run not found"),
-        Err(e) => internal(e),
-    }
+
+async fn run_view(
+    State(runtime): State<Arc<Runtime>>,
+    Path(run): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    map_opt(
+        runtime
+            .harness()
+            .ledger()
+            .snapshot(&run)
+            .and_then(|s| s.map(HarnessRunView::project).transpose()),
+        "harness run not found",
+    )
 }
+
 async fn attempt_view(
     State(runtime): State<Arc<Runtime>>,
     Json(key): Json<AttemptKey>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let ledger = runtime.harness().ledger();
-    let result = (|| -> anyhow::Result<Option<HarnessRunView>> {
-        let Some(mut snapshot) = ledger.snapshot(&key.run_id)? else {
-            return Ok(None);
-        };
-        let Some(attempt) = ledger.attempt(&key)? else {
-            return Ok(None);
-        };
-        snapshot.current = Some(attempt);
-        snapshot.blocked = None;
-        Ok(Some(HarnessRunView::project(snapshot)?))
-    })();
-    match result {
-        Ok(Some(v)) => Json(v).into_response(),
-        Ok(None) => fail(StatusCode::NOT_FOUND, "attempt not found"),
-        Err(e) => internal(e),
-    }
+    map_opt(
+        (|| -> anyhow::Result<Option<HarnessRunView>> {
+            let Some(mut snapshot) = ledger.snapshot(&key.run_id)? else {
+                return Ok(None);
+            };
+            let Some(attempt) = ledger.attempt(&key)? else {
+                return Ok(None);
+            };
+            snapshot.current = Some(attempt);
+            snapshot.blocked = None;
+            Ok(Some(HarnessRunView::project(snapshot)?))
+        })(),
+        "attempt not found",
+    )
 }
-async fn observe(State(runtime): State<Arc<Runtime>>, Json(key): Json<AttemptKey>) -> Response {
-    match runtime.harness().refresh_observation(&key).await {
-        Ok(phase) => Json(json!({"key":key,"phase":phase})).into_response(),
-        Err(error) => fail(StatusCode::CONFLICT, &error.to_string()),
-    }
+
+async fn observe(
+    State(runtime): State<Arc<Runtime>>,
+    Json(key): Json<AttemptKey>,
+) -> Result<impl IntoResponse, ApiError> {
+    map_err(
+        runtime
+            .harness()
+            .refresh_observation(&key)
+            .await
+            .map(|phase| json!({ "key": key, "phase": phase })),
+        Some(StatusCode::CONFLICT),
+    )
 }
-async fn control(State(runtime): State<Arc<Runtime>>, Json(body): Json<BoundCommand>) -> Response {
-    match runtime.harness().control(&body.key, &body.command).await {
-        Ok(r) => Json(r).into_response(),
-        Err(e) => fail(StatusCode::CONFLICT, &e.to_string()),
-    }
+
+async fn control(
+    State(runtime): State<Arc<Runtime>>,
+    Json(body): Json<BoundCommand>,
+) -> Result<impl IntoResponse, ApiError> {
+    map_err(
+        runtime.harness().control(&body.key, &body.command).await,
+        Some(StatusCode::CONFLICT),
+    )
 }
-async fn artifact(State(runtime): State<Arc<Runtime>>, Json(pin): Json<ArtifactRef>) -> Response {
-    let ledger = runtime.harness().ledger();
-    let Some(attempt) = (match ledger.attempt(&pin.key) {
-        Ok(v) => v,
-        Err(e) => return internal(e),
-    }) else {
-        return fail(StatusCode::NOT_FOUND, "attempt not found");
-    };
+
+async fn artifact(
+    State(runtime): State<Arc<Runtime>>,
+    Json(pin): Json<ArtifactRef>,
+) -> Result<impl IntoResponse, ApiError> {
+    let harness = runtime.harness();
+    let attempt = harness
+        .ledger()
+        .attempt(&pin.key)
+        .map_err(internal)?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "attempt not found"))?;
     if !attempt.artifacts.contains(&pin) {
-        return fail(StatusCode::NOT_FOUND, "artifact revision not found");
+        return Err(fail(StatusCode::NOT_FOUND, "artifact revision not found"));
     }
-    // A child result also depends on the continued visibility of its owning turn.
-    let mut owners = vec![(attempt.session_id.clone(), pin.key.run_id.clone())];
-    let mut parent = attempt.scope.pointer("/parent/key").cloned();
-    while let Some(parent_key) = parent {
-        if owners.len() >= 8 {
-            return fail(StatusCode::CONFLICT, "invalid attempt parent chain");
-        }
-        let key: AttemptKey = match serde_json::from_value(parent_key) {
-            Ok(k) => k,
-            Err(e) => return internal(e.into()),
-        };
-        let ancestor = match ledger.attempt(&key) {
-            Ok(Some(a)) => a,
-            Ok(None) => return fail(StatusCode::GONE, "parent attempt unavailable"),
-            Err(e) => return internal(e),
-        };
-        parent = ancestor.scope.pointer("/parent/key").cloned();
-        owners.push((ancestor.session_id, key.run_id));
-    }
-    let mut readers = Vec::new();
-    for (owner, run) in owners {
-        let reader = match runtime.context.session_reader(&owner).await {
-            Ok(r) => r,
-            Err(e) => return internal(e),
-        };
-        match reader.find(&run).await {
-            Ok(Some(turn)) if turn.disposition == ConversationDisposition::Visible => {}
-            Ok(_) => return fail(StatusCode::GONE, "artifact source no longer visible"),
-            Err(e) => return internal(e),
-        }
-        readers.push(reader);
-    }
-    let sources: Vec<mmdb::context::RecordPin> = match attempt
-        .scope
-        .get("sources")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-    {
-        Ok(pins) => pins.unwrap_or_default(),
-        Err(e) => return internal(e.into()),
-    };
-    let mut sources = sources;
-    if let Some(fact) = attempt.report.as_ref().and_then(|r| r.get("sources")) {
-        let used: Vec<mmdb::context::RecordPin> = match serde_json::from_value(fact.clone()) {
-            Ok(pins) => pins,
-            Err(error) => return internal(error.into()),
-        };
-        sources.extend(used);
-    }
-    sources.sort();
-    sources.dedup();
     let bound = pin.clone();
-    let ledger = ledger.clone();
-    let access = runtime
-        .context
-        .access(None, mmdb::native_memory::Actor::System);
-    let text = match runtime
-        .context
-        .call(access, move |store| {
-            let _sources = store.validate_current_guard(&sources, None, None)?;
-            Ok(ledger.read_artifact(&bound))
-        })
+    let (text, _) = harness
+        .with_verified_attempt_sources(
+            &runtime.context,
+            None,
+            mmdb::native_memory::Actor::System,
+            &attempt,
+            move |ledger| ledger.read_artifact(&bound),
+        )
         .await
-    {
-        Ok(Ok(text)) => text,
-        Ok(Err(e)) => return internal(e),
-        Err(_) => return fail(StatusCode::GONE, "artifact sources are no longer current"),
-    };
-    for reader in readers {
-        match reader.current().await {
-            Ok(true) => {}
-            Ok(false) => {
-                return fail(
-                    StatusCode::CONFLICT,
-                    "conversation visibility changed; refresh the run",
-                );
+        .map_err(|err| match err {
+            crate::harness::evidence::ArtifactReadError::SourceGone(msg) => {
+                fail(StatusCode::GONE, msg)
             }
-            Err(e) => return internal(e),
-        }
-    }
-    Json(json!({"reference":pin,"text":text})).into_response()
+            crate::harness::evidence::ArtifactReadError::VisibilityConflict(msg) => {
+                fail(StatusCode::CONFLICT, msg)
+            }
+            crate::harness::evidence::ArtifactReadError::Internal(e) => internal(e),
+        })?;
+    Ok(Json(json!({ "reference": pin, "text": text })))
 }
 
 #[derive(Default, Deserialize)]
@@ -511,16 +426,15 @@ struct CursorQuery {
     after: Option<u64>,
     limit: Option<usize>,
 }
+
 fn public_event(event: AttemptEvent) -> Value {
-    // Keep only host-validated fields for known protocol messages. A future
-    // event can still be replayed by kind and cursor without leaking raw I/O.
     let p = &event.payload;
     let payload = match event.kind.as_str() {
         "dispatch_intent" => p
             .get("decision")
             .cloned()
             .and_then(|v| serde_json::from_value::<RoutingDecision>(v).ok())
-            .map(|d| json!({"decision":d})),
+            .map(|d| json!({ "decision": d })),
         "routing_blocked" => serde_json::from_value::<RoutingDecision>(p.clone())
             .ok()
             .map(|d| json!(d)),
@@ -535,123 +449,40 @@ fn public_event(event: AttemptEvent) -> Value {
             .cloned()
             .and_then(|v| serde_json::from_value::<ControlReceipt>(v).ok())
             .map(|v| json!(v)),
-        "attempt_outcome" => Some(
-            json!({"phase":p.get("phase"),"artifacts":p.get("artifacts"),"pending_actions":p.get("pending_actions")}),
-        ),
-        "action_receipt" => Some(
-            json!({"id":p.get("id"),"outcome":p.pointer("/receipt/outcome")
-            .and_then(|v|serde_json::from_value::<crate::tools::types::ToolOutcome>(v.clone()).ok())}),
-        ),
-        "action_intent" => Some(json!({"id":p.get("id"),"digest":p.get("digest")})),
+        "attempt_outcome" => Some(json!({
+            "phase": p.get("phase"),
+            "artifacts": p.get("artifacts"),
+            "pending_actions": p.get("pending_actions")
+        })),
+        "action_receipt" => Some(json!({
+            "id": p.get("id"),
+            "outcome": p.pointer("/receipt/outcome")
+                .and_then(|v| serde_json::from_value::<crate::tools::types::ToolOutcome>(v.clone()).ok())
+        })),
+        "action_intent" => Some(json!({ "id": p.get("id"), "digest": p.get("digest") })),
         _ => None,
     };
-    json!({"cursor":event.cursor,"run_id":event.run_id,"key":event.key,"kind":event.kind,"at_ms":event.at_ms,"payload":payload})
+    json!({
+        "cursor": event.cursor, "run_id": event.run_id, "key": event.key,
+        "kind": event.kind, "at_ms": event.at_ms, "payload": payload
+    })
 }
+
 async fn events(
     State(runtime): State<Arc<Runtime>>,
     Path(run): Path<String>,
     Query(q): Query<CursorQuery>,
-) -> Response {
+) -> Result<impl IntoResponse, ApiError> {
     let ledger = runtime.harness().ledger();
-    match ledger.snapshot(&run) {
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "harness run not found"),
-        Ok(Some(s)) if q.after.unwrap_or(0) > s.last_cursor => {
-            return fail(StatusCode::CONFLICT, "cursor is ahead of run");
+    match ledger.snapshot(&run).map_err(internal)? {
+        None => return Err(fail(StatusCode::NOT_FOUND, "harness run not found")),
+        Some(s) if q.after.unwrap_or(0) > s.last_cursor => {
+            return Err(fail(StatusCode::CONFLICT, "cursor is ahead of run"));
         }
-        Ok(Some(_)) => {}
-        Err(e) => return internal(e),
+        Some(_) => {}
     }
-    match ledger.events(
-        &run,
-        q.after.unwrap_or(0),
-        q.limit.unwrap_or(64).clamp(1, 256),
-    ) {
-        Ok(rows) => Json(rows.into_iter().map(public_event).collect::<Vec<_>>()).into_response(),
-        Err(e) => internal(e),
-    }
-}
-async fn subscribe(
-    State(runtime): State<Arc<Runtime>>,
-    Path(run): Path<String>,
-    Query(q): Query<CursorQuery>,
-    headers: HeaderMap,
-) -> Response {
-    let last = headers
-        .get("last-event-id")
-        .map(|v| v.to_str().ok().and_then(|s| s.parse::<u64>().ok()));
-    if last == Some(None) {
-        return fail(StatusCode::BAD_REQUEST, "invalid Last-Event-ID");
-    }
-    let cursor = last.flatten().or(q.after).unwrap_or(0);
-    let ledger = runtime.harness().ledger().clone();
-    match ledger.snapshot(&run) {
-        Ok(Some(snapshot)) if cursor <= snapshot.last_cursor => {}
-        Ok(Some(_)) => {
-            return fail(
-                StatusCode::CONFLICT,
-                "cursor is ahead of the durable run; reload snapshot",
-            );
-        }
-        Ok(None) => return fail(StatusCode::NOT_FOUND, "harness run not found"),
-        Err(e) => return internal(e),
-    }
-    let Ok(permit) = runtime.sse_permits.clone().try_acquire_owned() else {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "too many subscriptions");
-    };
-    let stream = stream::unfold(
-        (
-            runtime.harness().clone(),
-            run,
-            cursor,
-            VecDeque::<AttemptEvent>::new(),
-            None,
-            permit,
-        ),
-        |(owner, run, mut after, mut buffered, mut seen_draft, permit)| async move {
-            loop {
-                if let Some(row) = buffered.pop_front() {
-                    after = row.cursor;
-                    let event = Event::default()
-                        .event("harness_event")
-                        .id(after.to_string())
-                        .data(public_event(row).to_string());
-                    return Some((
-                        Ok::<_, Infallible>(event),
-                        (owner, run, after, buffered, seen_draft, permit),
-                    ));
-                }
-                match owner.ledger().events(&run, after, 64) {
-                    Ok(rows) if !rows.is_empty() => buffered.extend(rows),
-                    Ok(_) => {
-                        if let Ok(Some(snap)) = owner.ledger().snapshot(&run) {
-                            if let Some(draft) = owner.current_draft(&snap) {
-                                let stamp = (draft.key.clone(), draft.live_sequence);
-                                if draft.base_cursor <= after && seen_draft.as_ref() != Some(&stamp)
-                                {
-                                    seen_draft = Some(stamp);
-                                    // Only durable events carry an SSE id for Last-Event-ID.
-                                    let event = Event::default()
-                                        .event("harness_draft")
-                                        .json_data(draft)
-                                        .ok()?;
-                                    return Some((
-                                        Ok(event),
-                                        (owner, run, after, buffered, seen_draft, permit),
-                                    ));
-                                }
-                            }
-                        }
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                    Err(e) => {
-                        tracing::error!(error=%e,"harness event read failed");
-                        return None;
-                    }
-                }
-            }
-        },
-    );
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    let rows = ledger
+        .events(&run, q.after.unwrap_or(0), q.limit.unwrap_or(64).clamp(1, 256))
+        .map_err(internal)?;
+    Ok(Json(rows.into_iter().map(public_event).collect::<Vec<_>>()))
 }

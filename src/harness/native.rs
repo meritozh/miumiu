@@ -8,9 +8,8 @@ use serde_json::{json, Value};
 
 #[derive(Clone)]
 pub(crate) struct NativeAttempt {
-    pub delegate: Option<super::delegate::BoundDelegate>,
     pub profile: Option<super::HarnessProfile>,
-    pub grant: super::handoff::EffectiveGrant,
+    pub grant: super::ledger::AttemptScope,
     pub ledger: AttemptLedger,
     pub key: AttemptKey,
     pub tools: Option<ToolSetSnapshot>,
@@ -36,13 +35,6 @@ impl NativeAttempt {
             current.key == self.key && current.phase == AttemptPhase::Running,
             "attempt cancelled or fenced"
         );
-        if let Some(binding) = current.scope.get("parent").filter(|p| !p.is_null()) {
-            let parent: super::delegate::ChildBinding = serde_json::from_value(binding.clone())?;
-            ensure!(
-                self.ledger.child_parent_active(&parent.key)?,
-                "parent grant expired"
-            );
-        }
         Ok(())
     }
 
@@ -165,7 +157,11 @@ impl NativeAttempt {
                     return Ok(handler);
                 }
                 ApprovalPhase::Pending => {
-                    tokio::time::sleep(std::time::Duration::from_millis(150)).await
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        self.ledger.notified(),
+                    )
+                    .await;
                 }
                 _ => anyhow::bail!("action approval denied or invalidated"),
             }
@@ -183,15 +179,24 @@ impl NativeAttempt {
                 &self.key,
                 &format!("effect-unknown-{id}"),
                 "action_unconfirmed",
-                json!({"id":id,"outcome":outcome,"source":source}),
+                json!({ "id": id, "outcome": outcome, "source": source }),
             )?;
-            self.ledger.finish(&self.key, AttemptPhase::NeedsReconciliation,
-                json!({"projection":"builtin","error":"tool effect could not be verified", "action_id":id,"source":source}))?;
+            self.ledger.finish(
+                &self.key,
+                AttemptPhase::NeedsReconciliation,
+                super::ledger::AttemptReport {
+                    projection: Some("builtin".into()),
+                    error: Some("tool effect could not be verified".into()),
+                    action_id: Some(id.into()),
+                    source,
+                    ..Default::default()
+                },
+            )?;
         } else {
             self.ledger.action_finished(
                 &self.key,
                 id,
-                json!({"outcome":outcome,"source":source}),
+                json!({ "outcome": outcome, "source": source }),
             )?;
         }
         Ok(())

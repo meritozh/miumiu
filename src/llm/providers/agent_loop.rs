@@ -1,23 +1,20 @@
 //! Model/tool driver with awaited history boundaries before dispatch and reuse.
 //! Provider wire formats and SSE aggregation remain in rig.
 
-mod kernel;
 mod request;
 mod tools;
 pub(crate) use request::{FrozenStep, ModelBinding, RouteChanged};
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use futures::StreamExt;
 use miumiu_contracts::agent_loop::{AgentLoop, LoopTurn, TurnPhase};
-use rig_core::agent::{HookAction, PromptHook, ToolCallHookAction};
-use rig_core::completion::ToolDefinition;
-use rig_core::completion::{CompletionModel, GetTokenUsage, Message as RigMessage};
-use rig_core::message::{ToolResult, ToolResultContent, UserContent};
+use rig_core::completion::{AssistantContent, CompletionModel, GetTokenUsage, Message as RigMessage, ToolDefinition};
+use rig_core::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
 use rig_core::streaming::StreamedAssistantContent;
-use rig_core::tool::ToolDyn;
 use rig_core::OneOrMany;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -29,7 +26,6 @@ use crate::llm::types::StopReason;
 use crate::runtime::context::{ContextTurn, WindowBudget};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::rig_bridge::MiumiuTool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlledStop {
@@ -41,12 +37,55 @@ pub(crate) enum ControlledStop {
     Deadline,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum AgentLoopError {
-    #[error("aborted by caller")]
-    Cancelled,
-    #[error("agent loop stalled on repetitive tool calls")]
-    Stalled,
+impl From<crate::runtime::execution::ExecutionStop> for ControlledStop {
+    fn from(stop: crate::runtime::execution::ExecutionStop) -> Self {
+        match stop {
+            crate::runtime::execution::ExecutionStop::Reported => Self::Reported,
+            crate::runtime::execution::ExecutionStop::Budget => Self::TokenBudget,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+enum Response {
+    Complete,
+    RunTools(Vec<ToolCall>),
+}
+
+impl Response {
+    fn classify(content: &OneOrMany<AssistantContent>, has_text: bool) -> Result<Self> {
+        let mut ids = HashSet::new();
+        let mut calls = Vec::new();
+        for part in content.iter() {
+            if let AssistantContent::ToolCall(call) = part {
+                ensure!(
+                    !call.id.trim().is_empty() && ids.insert(&call.id),
+                    "missing or duplicate provider tool call id"
+                );
+                calls.push(call.clone());
+            }
+        }
+        if calls.is_empty() {
+            ensure!(
+                has_text
+                    || content.iter().any(|c| {
+                        matches!(c, AssistantContent::Text(t) if !t.text.trim().is_empty())
+                            || matches!(c, AssistantContent::Image(_))
+                    }),
+                "model returned no answer or tool calls"
+            );
+            Ok(Self::Complete)
+        } else {
+            Ok(Self::RunTools(calls))
+        }
+    }
+
+    fn calls(&self) -> &[ToolCall] {
+        match self {
+            Self::Complete => &[],
+            Self::RunTools(calls) => calls,
+        }
+    }
 }
 
 impl ControlledStop {
@@ -85,7 +124,6 @@ pub(crate) struct AgentRunControl {
     budget: AgentRunBudget,
     started_at: tokio::time::Instant,
     model_iterations: AtomicUsize,
-    child_meter: Mutex<(usize, u64)>,
     usage: Mutex<Option<TokenUsage>>,
     stop: Mutex<Option<ControlledStop>>,
 }
@@ -97,7 +135,6 @@ impl AgentRunControl {
             budget,
             started_at: tokio::time::Instant::now(),
             model_iterations: AtomicUsize::new(0),
-            child_meter: Default::default(),
             usage: Mutex::new(None),
             stop: Mutex::new(None),
         }
@@ -140,11 +177,7 @@ impl AgentRunControl {
         aborted: bool,
     ) -> std::result::Result<(), ControlledStop> {
         if let Some(stop) = self.execution.as_ref().and_then(|e| e.stopped()) {
-            return Err(self.stop(match stop {
-                crate::runtime::execution::ExecutionStop::Reported => ControlledStop::Reported,
-                crate::runtime::execution::ExecutionStop::Budget => ControlledStop::TokenBudget,
-                _ => ControlledStop::Cancelled,
-            }));
+            return Err(self.stop(stop.into()));
         }
         if let Some(stop) = self.external_stop(aborted) {
             return Err(stop);
@@ -217,12 +250,10 @@ impl AgentRunControl {
         self.model_iterations.load(Ordering::SeqCst)
     }
     fn charged_tokens(&self) -> u64 {
-        let held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner()).1;
-        self.usage().total_tokens.saturating_add(held)
+        self.usage().total_tokens
     }
     fn charged_calls(&self) -> usize {
-        let held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner()).0;
-        self.model_iterations().saturating_add(held)
+        self.model_iterations()
     }
     pub(crate) fn output_bound(
         &self,
@@ -246,62 +277,6 @@ impl AgentRunControl {
         } else {
             requested.min(left)
         })
-    }
-    pub(crate) fn stop_if_budget_uncertain(&self) {
-        if self.budget.max_total_tokens.is_some() || self.budget.max_model_iterations.is_some() {
-            self.stop(ControlledStop::TokenBudget);
-        }
-    }
-    pub(crate) fn child_budget(
-        &self,
-        external: bool,
-    ) -> Result<crate::harness::delegate::ChildBudget> {
-        let model_calls = self.budget.max_model_iterations.map_or(8, |limit| {
-            limit.get().saturating_sub(self.charged_calls()).min(8)
-        });
-        let tokens = self.budget.max_total_tokens.map_or(65536, |limit| {
-            limit.get().saturating_sub(self.charged_tokens()).min(65536)
-        });
-        let duration_ms = self.deadline().map_or(300_000, |end| {
-            end.saturating_duration_since(tokio::time::Instant::now())
-                .as_millis()
-                .min(300_000) as u64
-        });
-        anyhow::ensure!(
-            model_calls > 0 && tokens > 0 && duration_ms > 0,
-            "parent budget exhausted"
-        );
-        anyhow::ensure!(
-            !external
-                || self.budget.max_total_tokens.is_none()
-                    && self.budget.max_model_iterations.is_none()
-                    && self.budget.max_duration.is_none(),
-            "child backend cannot enforce parent budget"
-        );
-        Ok(crate::harness::delegate::ChildBudget {
-            model_calls: (!external).then_some(model_calls),
-            tokens: (!external).then_some(tokens),
-            duration_ms,
-        })
-    }
-    pub(crate) fn hold_child(&self, b: &crate::harness::delegate::ChildBudget) {
-        let mut held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner());
-        held.0 = held.0.saturating_add(b.model_calls.unwrap_or_default());
-        held.1 = held.1.saturating_add(b.tokens.unwrap_or_default());
-    }
-    pub(crate) fn settle_child(
-        &self,
-        b: &crate::harness::delegate::ChildBudget,
-        calls: usize,
-        usage: TokenUsage,
-    ) {
-        self.record_usage(usage);
-        let mut held = self.child_meter.lock().unwrap_or_else(|e| e.into_inner());
-        held.0 = held
-            .0
-            .saturating_sub(b.model_calls.unwrap_or_default())
-            .saturating_add(calls);
-        held.1 = held.1.saturating_sub(b.tokens.unwrap_or_default());
     }
     pub(crate) fn require_reported_usage(&self, usage: Option<&TokenUsage>) -> Result<()> {
         if self.budget.max_total_tokens.is_some() && usage.is_none() {
@@ -345,11 +320,7 @@ where
                 break reason;
             }
             if let Some(reason) = control.execution.as_ref().and_then(|e| e.stopped()) {
-                break control.stop(match reason {
-                    crate::runtime::execution::ExecutionStop::Reported => ControlledStop::Reported,
-                    crate::runtime::execution::ExecutionStop::Budget => ControlledStop::TokenBudget,
-                    _ => ControlledStop::Cancelled,
-                });
+                break control.stop(reason.into());
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -369,8 +340,6 @@ where
 #[derive(Clone)]
 pub struct AbortHook {
     aborted: Arc<AtomicBool>,
-    events: broadcast::Sender<AgentEvent>,
-    control: Arc<AgentRunControl>,
     /// Tracks recent (tool_name, args) pairs for repetitive-call detection.
     /// We keep a rolling window of the last N calls.
     recent_calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
@@ -382,15 +351,9 @@ const MAX_IDENTICAL_CALLS: usize = 3;
 const RECENT_CALLS_WINDOW: usize = 16;
 
 impl AbortHook {
-    fn new(
-        aborted: Arc<AtomicBool>,
-        events: broadcast::Sender<AgentEvent>,
-        control: Arc<AgentRunControl>,
-    ) -> Self {
+    fn new(aborted: Arc<AtomicBool>) -> Self {
         Self {
             aborted,
-            events,
-            control,
             recent_calls: Arc::new(std::sync::Mutex::new(Vec::with_capacity(
                 RECENT_CALLS_WINDOW,
             ))),
@@ -422,71 +385,10 @@ impl AbortHook {
     }
 }
 
-impl<M: CompletionModel> PromptHook<M> for AbortHook {
-    fn on_completion_call(
-        &self,
-        _prompt: &RigMessage,
-        _history: &[RigMessage],
-    ) -> impl std::future::Future<Output = HookAction> + Send {
-        let aborted = self.aborted();
-        let events = self.events.clone();
-        let control = self.control.clone();
-        async move {
-            let turn = match control.before_completion(aborted) {
-                Ok(turn) => turn,
-                Err(reason) => return HookAction::terminate(reason.message()),
-            };
-            let _ = events.send(AgentEvent::TurnStart { turn });
-            HookAction::cont()
-        }
-    }
-
-    fn on_tool_call(
-        &self,
-        tool_name: &str,
-        _tool_call_id: Option<String>,
-        _internal_call_id: &str,
-        args: &str,
-    ) -> impl std::future::Future<Output = ToolCallHookAction> + Send {
-        let aborted = self.aborted();
-        let repetitive = self.is_repetitive_call(tool_name, args);
-        let control = self.control.clone();
-        let tool_name = tool_name.to_string();
-        async move {
-            if let Some(reason) = control.external_stop(aborted) {
-                return ToolCallHookAction::terminate(reason.message());
-            }
-            if repetitive {
-                let reason = control.stop(ControlledStop::Stalled);
-                tracing::warn!(
-                    tool = %tool_name,
-                    "detected repetitive tool call ({MAX_IDENTICAL_CALLS}x identical), terminating agent loop"
-                );
-                return ToolCallHookAction::terminate(reason.message());
-            }
-            ToolCallHookAction::cont()
-        }
-    }
-
-    fn on_text_delta(
-        &self,
-        _text_delta: &str,
-        _aggregated_text: &str,
-    ) -> impl std::future::Future<Output = HookAction> + Send {
-        let aborted = self.aborted();
-        let control = self.control.clone();
-        async move {
-            match control.external_stop(aborted) {
-                Some(reason) => HookAction::terminate(reason.message()),
-                None => HookAction::cont(),
-            }
-        }
-    }
-}
-
 /// Inputs for one agent turn. `history` is rig-native (the canonical loop
 /// representation); the model is supplied separately by the per-provider entry
 /// point so the loop stays generic over `M`.
+#[derive(Clone)]
 pub struct AgentRunParams {
     pub(crate) binding: Option<ModelBinding>,
     pub(crate) continuation: Option<RouteChanged>,
@@ -497,7 +399,6 @@ pub struct AgentRunParams {
     pub registry: Arc<ToolRegistry>,
     pub(crate) control: Arc<AgentRunControl>,
     pub max_context_messages: usize,
-    pub max_context_tokens: Option<usize>,
     pub aborted: Arc<AtomicBool>,
     pub events: broadcast::Sender<AgentEvent>,
     /// Model's max output tokens (from catalog), used to detect
@@ -515,7 +416,6 @@ pub struct AgentRunParams {
     pub replay_guard: Arc<AtomicBool>,
     pub model_context_limit: u32,
     pub model_input_limit: Option<u32>,
-    pub explicit_context_budget: Option<usize>,
     pub additional_params: Option<serde_json::Value>,
 }
 
@@ -560,7 +460,24 @@ pub struct AgentRunOutput {
     pub stop_reason: StopReason,
     pub usage: TokenUsage,
     pub compaction_summary: Option<String>,
-    pub canonical_prompt_applied: bool,
+}
+
+pub struct BuiltinLoop;
+
+#[async_trait::async_trait]
+impl AgentLoop for BuiltinLoop {
+    async fn run(&self, turn: &mut dyn LoopTurn) -> Result<()> {
+        loop {
+            match turn.phase() {
+                TurnPhase::Model { steps_in_window } => {
+                    turn.request_model(steps_in_window >= 32).await?
+                }
+                TurnPhase::Tools { .. } => turn.execute_tools().await?,
+                TurnPhase::Finished => return Ok(()),
+                TurnPhase::Failed => anyhow::bail!("cannot resume a failed turn"),
+            }
+        }
+    }
 }
 
 pub async fn run_agent_with_model<M>(model: M, params: AgentRunParams) -> Result<AgentRunOutput>
@@ -569,7 +486,7 @@ where
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
-    run_with_driver(model, params, &plugin_loop::BuiltinLoop).await
+    run_with_driver(model, params, &BuiltinLoop).await
 }
 
 pub(crate) async fn run_with_driver<M>(
@@ -626,7 +543,7 @@ where
             params.model_context_limit,
             params.model_input_limit,
             params.model_output_limit,
-            params.explicit_context_budget,
+            None,
         )?)
     } else {
         None
@@ -644,11 +561,7 @@ where
             recent_calls: Vec::new(),
         }
     });
-    let hook = AbortHook::new(
-        params.aborted.clone(),
-        params.events.clone(),
-        params.control.clone(),
-    );
+    let hook = AbortHook::new(params.aborted.clone());
     *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
         std::mem::take(&mut cursor.recent_calls);
     let mut turn = BoundTurn {
@@ -746,17 +659,7 @@ where
                 .and_then(|e| e.stopped())
                 == Some(crate::runtime::execution::ExecutionStop::Reported)
             {
-                TurnState::Finished(
-                    finish_controlled(
-                        &self.params,
-                        cursor.history,
-                        ControlledStop::Reported,
-                        cursor.epoch,
-                        cursor.compacted_messages,
-                        cursor.compaction_summary,
-                    )
-                    .await?,
-                )
+                TurnState::Finished(cursor.finish(&self.params, ControlledStop::Reported).await?)
             } else {
                 TurnState::Model(cursor)
             },
@@ -771,93 +674,50 @@ where
     M::StreamingResponse:
         Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
 {
-    async fn model_step(&self, cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
+    async fn model_step(&self, mut cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
         let params = &self.params;
         let budget = &self.budget;
         let model = &self.model;
         let hook = &self.hook;
-        let RouteChanged {
-            mut history,
-            mut epoch,
-            mut epoch_iterations,
-            mut compacted_messages,
-            mut compaction_summary,
-            mut last_output_tokens,
-            ..
-        } = cursor;
 
         if let Err(stop) = params.control.check_before_completion(hook.aborted()) {
-            return finish_controlled(
-                params,
-                history,
-                stop,
-                epoch,
-                compacted_messages,
-                compaction_summary,
-            )
-            .await
-            .map(TurnState::Finished);
+            return cursor.finish(params, stop).await.map(TurnState::Finished);
         }
         if params.binding.as_ref().is_some_and(|b| (b.changed)()) {
-            let recent_calls = hook
+            cursor.recent_calls = hook
                 .recent_calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            return Err(RouteChanged {
-                history,
-                epoch,
-                epoch_iterations,
-                compacted_messages,
-                compaction_summary,
-                last_output_tokens,
-                recent_calls,
-            }
-            .into());
+            return Err(cursor.into());
         }
         if checkpoint {
             // Canonicalize before making any summary; request-only prefixes may
             // never become recalled knowledge or the next epoch's preamble.
-            canonicalize_model_prompt(params, &mut history);
+            canonicalize_model_prompt(params, &mut cursor.history);
             if let Some(context) = &params.context {
                 context
                     .coordinator
                     .request_compaction(&context.run.thread_id)
                     .await?;
             } else {
-                let dropped = compact_epoch_history(
-                    &mut history,
+                let dropped = crate::agent::core::compact_history_with_policy(
+                    &mut cursor.history,
                     params.max_context_messages,
-                    params.max_context_tokens,
                 );
-                compacted_messages = compacted_messages.saturating_add(dropped.len() as u64);
-                merge_compaction_summary(&mut compaction_summary, &dropped);
+                cursor.compacted_messages = cursor.compacted_messages.saturating_add(dropped.len() as u64);
+                merge_compaction_summary(&mut cursor.compaction_summary, &dropped);
             }
-            emit_progress(params, epoch, compacted_messages).await?;
-            epoch = epoch.saturating_add(1);
-            epoch_iterations = 0;
+            emit_progress(params, cursor.epoch, cursor.compacted_messages).await?;
+            cursor.epoch = cursor.epoch.saturating_add(1);
+            cursor.epoch_iterations = 0;
         }
         let mut snapshot_attempt = 0;
         let (tool_snapshot, tools) = loop {
-            let (snapshot, availability_epoch) = if let Some(context) = &params.context {
-                // Reconcile current action availability before freezing the
-                // definitions AND execution handlers for this model response.
-                let (snapshot, epoch) = context
-                    .coordinator
-                    .model_tools(
-                        &params.registry,
-                        params.feature_scope,
-                        &params.feature_snapshot,
-                    )
-                    .await?;
-                (snapshot, Some(epoch))
+            let availability_epoch = if let Some(context) = &params.context {
+                Some(context.coordinator.availability_epoch().await?)
             } else {
-                (
-                    params
-                        .registry
-                        .snapshot(params.feature_scope, &params.feature_snapshot),
-                    None,
-                )
+                None
             };
             let snapshot = if let Some(execution) = &params.control.execution {
                 params.registry.execution_snapshot(execution)
@@ -868,16 +728,16 @@ where
                     Some(handle),
                 )
             } else {
-                snapshot
+                params
+                    .registry
+                    .snapshot(params.feature_scope, &params.feature_snapshot)
             };
             let snapshot = if let Some(attempt) =
                 params.context.as_ref().and_then(|c| c.native_attempt())
             {
                 attempt.check()?;
                 let mut selected = attempt.tools.unwrap_or_else(|| snapshot.clone());
-                if let Some(delegate) = attempt.delegate {
-                    selected.bind_delegate(&snapshot, delegate.handler(params.control.clone()))?;
-                } else if params.control.execution.is_none() {
+                if params.control.execution.is_none() {
                     // A chat child needs its own explicit grant and fenced Run.
                     selected.remove_tool("delegate");
                 }
@@ -898,12 +758,12 @@ where
                 })
                 .collect::<Vec<_>>();
             if let (Some(context), Some(budget)) = (&params.context, budget) {
-                let system = model_preamble(params, compaction_summary.as_deref());
-                let old_len = history.len();
+                let system = model_preamble(params, cursor.compaction_summary.as_deref());
+                let old_len = cursor.history.len();
                 let prepared = context
                     .prepare_window_with_control(
                         model,
-                        &mut history,
+                        &mut cursor.history,
                         system.as_deref(),
                         &tools,
                         budget,
@@ -913,24 +773,17 @@ where
                         params.binding.as_ref(),
                     )
                     .await;
-                compacted_messages =
-                    compacted_messages.saturating_add(old_len.saturating_sub(history.len()) as u64);
+                cursor.compacted_messages = cursor
+                    .compacted_messages
+                    .saturating_add(old_len.saturating_sub(cursor.history.len()) as u64);
                 if let Err(error) = prepared {
                     if let Some(stop) = error
                         .downcast_ref::<ControlledStop>()
                         .copied()
                         .or_else(|| params.control.stopped())
                     {
-                        return finish_controlled(
-                            params,
-                            history,
-                            params.control.stop(stop),
-                            epoch,
-                            compacted_messages,
-                            compaction_summary,
-                        )
-                        .await
-                        .map(TurnState::Finished);
+                        let stop = params.control.stop(stop);
+                        return cursor.finish(params, stop).await.map(TurnState::Finished);
                     }
                     return Err(error);
                 }
@@ -947,23 +800,12 @@ where
         };
         // Checkpoint generation may have consumed an iteration; refresh the
         // remaining-response guidance before dispatching the task completion.
-        let system = model_preamble(params, compaction_summary.as_deref());
+        let system = model_preamble(params, cursor.compaction_summary.as_deref());
         let turn = match params.control.before_completion(hook.aborted()) {
             Ok(turn) => turn,
-            Err(stop) => {
-                return finish_controlled(
-                    params,
-                    history,
-                    stop,
-                    epoch,
-                    compacted_messages,
-                    compaction_summary,
-                )
-                .await
-                .map(TurnState::Finished)
-            }
+            Err(stop) => return cursor.finish(params, stop).await.map(TurnState::Finished),
         };
-        epoch_iterations += 1;
+        cursor.epoch_iterations += 1;
         // Even a persisted message start blocks whole-run retry/fallback.
         if params.context.is_some() || params.control.execution.is_some() {
             params.replay_guard.store(true, Ordering::SeqCst);
@@ -978,17 +820,18 @@ where
         if let (Some(context), Some(budget)) = (&params.context, budget) {
             context.stage_step_inputs(
                 turn as u64,
-                &mut history,
+                &mut cursor.history,
                 system.as_deref(),
                 &tools,
                 budget,
             )?;
         }
-        let prompt = history
+        let prompt = cursor
+            .history
             .last()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("empty model window"))?;
-        let estimated_input = WindowBudget::cost(&history, system.as_deref(), &tools)? as u64;
+        let estimated_input = WindowBudget::cost(&cursor.history, system.as_deref(), &tools)? as u64;
         let output_bound = budget
             .as_ref()
             .map_or(params.model_output_limit as u64, |b| b.output_tokens as u64);
@@ -1002,18 +845,7 @@ where
         let output_bound = if governed {
             match params.control.output_bound(estimated_input, output_bound) {
                 Ok(bound) => bound,
-                Err(stop) => {
-                    return finish_controlled(
-                        params,
-                        history,
-                        stop,
-                        epoch,
-                        compacted_messages,
-                        compaction_summary,
-                    )
-                    .await
-                    .map(TurnState::Finished)
-                }
+                Err(stop) => return cursor.finish(params, stop).await.map(TurnState::Finished),
             }
         } else {
             output_bound
@@ -1028,23 +860,26 @@ where
         } else {
             crate::runtime::execution::ModelCallKind::Task
         };
-        let mut observation = match (&params.context, budget) {
-            (Some(context), Some(budget)) => {
-                context
-                    .observe_model_dispatch(
-                        turn as u64,
-                        system.as_deref(),
-                        &history,
-                        &tools,
-                        budget.input_tokens,
-                    )
-                    .await
-            }
-            _ => None,
+        let mut obs = ObsGuard {
+            inner: match (&params.context, budget) {
+                (Some(context), Some(budget)) => {
+                    context
+                        .observe_model_dispatch(
+                            turn as u64,
+                            system.as_deref(),
+                            &cursor.history,
+                            &tools,
+                            budget.input_tokens,
+                        )
+                        .await
+                }
+                _ => None,
+            },
+            usage: None,
         };
         let mut request = model
             .completion_request(prompt)
-            .messages(history[..history.len() - 1].to_vec())
+            .messages(cursor.history[..cursor.history.len() - 1].to_vec())
             .tools(tools);
         if let Some(system) = system {
             request = request.preamble(system);
@@ -1102,7 +937,7 @@ where
                 model,
                 params,
                 request.clone(),
-                observation.as_mut(),
+                obs.inner.as_mut(),
                 frozen.is_some(),
             )
             .await;
@@ -1145,81 +980,38 @@ where
                         }
                         continue;
                     }
-                    if let Some(o) = observation.take() {
-                        o.finish(plugin_working_context::DispatchStatus::Failed, None);
-                    }
                     return Err(error);
                 }
                 Err(request::StreamFailure::Stopped(stop)) => {
                     if let Some(ctx) = params.context.as_ref().filter(|_| frozen.is_some()) {
                         ctx.interrupt_draft().await?;
                     }
-                    if let Some(o) = observation.take() {
-                        o.finish(dispatch_status(stop), None);
-                    }
-                    return finish_controlled(
-                        params,
-                        history,
-                        stop,
-                        epoch,
-                        compacted_messages,
-                        compaction_summary,
-                    )
-                    .await
-                    .map(TurnState::Finished);
+                    obs.finish(dispatch_status(stop));
+                    return cursor.finish(params, stop).await.map(TurnState::Finished);
                 }
             }
         };
         let actual_usage = stream.response.as_ref().and_then(|response| {
             crate::llm::providers::helpers::observed_usage(response, response.token_usage())
         });
-        let observed_usage = observation
+        obs.usage = obs
+            .inner
             .as_ref()
             .and(actual_usage.as_ref())
             .and_then(|usage| serde_json::to_value(usage).ok());
         if let Some(permit) = permit {
-            if let Err(error) = permit.settle(actual_usage.clone()).await {
-                if let Some(o) = observation {
-                    o.finish(
-                        plugin_working_context::DispatchStatus::Failed,
-                        observed_usage,
-                    );
-                }
-                return Err(error);
-            }
+            permit.settle(actual_usage.clone()).await?;
         }
         let reported_usage = actual_usage.clone();
         if let Some(tokens) = actual_usage {
-            last_output_tokens = tokens.output_tokens;
+            cursor.last_output_tokens = tokens.output_tokens;
             params.control.record_usage(tokens);
         }
         if let Some(stop) = params.control.external_stop(hook.aborted()) {
-            if let Some(o) = observation {
-                o.finish(dispatch_status(stop), observed_usage);
-            }
-            return finish_controlled(
-                params,
-                history,
-                stop,
-                epoch,
-                compacted_messages,
-                compaction_summary,
-            )
-            .await
-            .map(TurnState::Finished);
+            obs.finish(dispatch_status(stop));
+            return cursor.finish(params, stop).await.map(TurnState::Finished);
         }
-        let outcome = match kernel::Response::classify(&stream.choice, meaningful) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                if let Some(o) = observation {
-                    o.finish(
-                        plugin_working_context::DispatchStatus::Failed,
-                        observed_usage,
-                    );
-                }
-                return Err(error);
-            }
-        };
+        let outcome = Response::classify(&stream.choice, meaningful)?;
         let calls = outcome.calls();
         let call_ids = tools::call_ids(params, turn, calls);
         let message = RigMessage::Assistant {
@@ -1227,18 +1019,9 @@ where
             content: stream.choice.clone(),
         };
         if let Some(context) = &params.context {
-            if let Err(error) = context
+            context
                 .finish_model_with_calls(&message, &call_ids, reported_usage.as_ref())
-                .await
-            {
-                if let Some(o) = observation {
-                    o.finish(
-                        plugin_working_context::DispatchStatus::Failed,
-                        observed_usage,
-                    );
-                }
-                return Err(error);
-            }
+                .await?;
         }
         if let Some(receipt) = request_receipt {
             let pin = if let Some(ctx) = &params.context {
@@ -1251,50 +1034,56 @@ where
         params
             .control
             .require_reported_usage(reported_usage.as_ref())?;
-        if let Some(o) = observation {
-            o.finish(
-                plugin_working_context::DispatchStatus::Succeeded,
-                observed_usage,
-            );
-        }
-        canonicalize_model_prompt(params, &mut history);
-        history.push(message);
-        if matches!(outcome, kernel::Response::Complete) {
+        obs.finish(crate::runtime::context::working::DispatchStatus::Succeeded);
+        canonicalize_model_prompt(params, &mut cursor.history);
+        cursor.history.push(message);
+        if matches!(outcome, Response::Complete) {
             let stop_reason = determine_stop_reason(
-                &history,
-                last_output_tokens,
+                &cursor.history,
+                cursor.last_output_tokens,
                 budget.as_ref().map_or(params.model_output_limit, |budget| {
                     budget.output_tokens as u32
                 }),
             );
-            return finish_output(
-                params,
-                history,
-                stop_reason,
-                epoch,
-                compacted_messages,
-                compaction_summary,
-            )
-            .await
-            .map(TurnState::Finished);
+            return cursor
+                .finish_output(params, stop_reason)
+                .await
+                .map(TurnState::Finished);
         }
-        let kernel::Response::RunTools(calls) = outcome else {
+        let Response::RunTools(calls) = outcome else {
             unreachable!()
         };
+        cursor.recent_calls.clear();
         Ok(TurnState::Tools {
-            cursor: RouteChanged {
-                history,
-                epoch,
-                epoch_iterations,
-                compacted_messages,
-                compaction_summary,
-                last_output_tokens,
-                recent_calls: Vec::new(),
-            },
+            cursor,
             snapshot: tool_snapshot,
             calls,
             ids: call_ids,
         })
+    }
+}
+
+struct ObsGuard {
+    inner: Option<crate::runtime::context::working::DispatchObservation>,
+    usage: Option<serde_json::Value>,
+}
+
+impl ObsGuard {
+    fn finish(mut self, status: crate::runtime::context::working::DispatchStatus) {
+        if let Some(o) = self.inner.take() {
+            o.finish(status, self.usage.take());
+        }
+    }
+}
+
+impl Drop for ObsGuard {
+    fn drop(&mut self) {
+        if let Some(o) = self.inner.take() {
+            o.finish(
+                crate::runtime::context::working::DispatchStatus::Failed,
+                self.usage.take(),
+            );
+        }
     }
 }
 
@@ -1317,50 +1106,29 @@ fn canonicalize_model_prompt(params: &AgentRunParams, history: &mut [RigMessage]
     }
 }
 
-async fn finish_output(
-    params: &AgentRunParams,
-    mut history: Vec<RigMessage>,
-    stop_reason: StopReason,
-    epoch: u64,
-    compacted_messages: u64,
-    compaction_summary: Option<String>,
-) -> Result<AgentRunOutput> {
-    canonicalize_model_prompt(params, &mut history);
-    emit_progress(params, epoch, compacted_messages).await?;
-    Ok(AgentRunOutput {
-        history,
-        stop_reason,
-        usage: params.control.usage(),
-        compaction_summary,
-        canonical_prompt_applied: true,
-    })
-}
-
-async fn finish_controlled(
-    params: &AgentRunParams,
-    history: Vec<RigMessage>,
-    stop: ControlledStop,
-    epoch: u64,
-    compacted_messages: u64,
-    compaction_summary: Option<String>,
-) -> Result<AgentRunOutput> {
-    if let Some(reason) = stop.stop_reason() {
-        return finish_output(
-            params,
-            history,
-            reason,
-            epoch,
-            compacted_messages,
-            compaction_summary,
-        )
-        .await;
+impl RouteChanged {
+    async fn finish_output(
+        mut self,
+        params: &AgentRunParams,
+        stop_reason: StopReason,
+    ) -> Result<AgentRunOutput> {
+        canonicalize_model_prompt(params, &mut self.history);
+        emit_progress(params, self.epoch, self.compacted_messages).await?;
+        Ok(AgentRunOutput {
+            history: self.history,
+            stop_reason,
+            usage: params.control.usage(),
+            compaction_summary: self.compaction_summary,
+        })
     }
-    emit_progress(params, epoch, compacted_messages).await?;
-    Err(match stop {
-        ControlledStop::Cancelled => AgentLoopError::Cancelled.into(),
-        ControlledStop::Stalled => AgentLoopError::Stalled.into(),
-        _ => unreachable!("budget stops return typed output"),
-    })
+
+    async fn finish(self, params: &AgentRunParams, stop: ControlledStop) -> Result<AgentRunOutput> {
+        if let Some(reason) = stop.stop_reason() {
+            return self.finish_output(params, reason).await;
+        }
+        emit_progress(params, self.epoch, self.compacted_messages).await?;
+        Err(stop.into())
+    }
 }
 
 async fn emit_progress(params: &AgentRunParams, epoch: u64, compacted_messages: u64) -> Result<()> {
@@ -1376,8 +1144,8 @@ async fn emit_progress(params: &AgentRunParams, epoch: u64, compacted_messages: 
     .await
 }
 
-fn dispatch_status(stop: ControlledStop) -> plugin_working_context::DispatchStatus {
-    use plugin_working_context::DispatchStatus;
+fn dispatch_status(stop: ControlledStop) -> crate::runtime::context::working::DispatchStatus {
+    use crate::runtime::context::working::DispatchStatus;
     match stop {
         ControlledStop::Reported | ControlledStop::Cancelled => DispatchStatus::Cancelled,
         ControlledStop::Deadline | ControlledStop::TokenBudget | ControlledStop::IterationLimit => {
@@ -1404,7 +1172,6 @@ fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
             .reasoning_tokens
             .zip(right.reasoning_tokens)
             .map(|(l, r)| l.saturating_add(r)),
-        provider_raw: None,
     }
 }
 
@@ -1430,14 +1197,6 @@ fn merge_preamble(base: Option<&str>, summary: Option<&str>) -> Option<String> {
         (None, Some(summary)) => Some(format!("Earlier work summary:\n{summary}")),
         (None, None) => None,
     }
-}
-
-fn compact_epoch_history(
-    history: &mut Vec<RigMessage>,
-    max_messages: usize,
-    max_tokens: Option<usize>,
-) -> Vec<RigMessage> {
-    crate::agent::core::compact_history_with_policy(history, max_messages, max_tokens)
 }
 
 fn merge_compaction_summary(summary: &mut Option<String>, dropped: &[RigMessage]) {
@@ -1546,7 +1305,6 @@ mod tests {
         aborted: bool,
         events: broadcast::Sender<AgentEvent>,
     ) -> AgentRunParams {
-        let budget = AgentRunBudget::default();
         AgentRunParams {
             binding: None,
             continuation: None,
@@ -1555,9 +1313,8 @@ mod tests {
             canonical_prompt: prompt.clone(),
             prompt,
             registry: build_registry(),
-            control: Arc::new(AgentRunControl::new(budget)),
+            control: Arc::new(AgentRunControl::new(AgentRunBudget::default())),
             max_context_messages: 20,
-            max_context_tokens: None,
             aborted: Arc::new(AtomicBool::new(aborted)),
             events,
             model_output_limit: 4096,
@@ -1568,7 +1325,6 @@ mod tests {
             replay_guard: Arc::new(AtomicBool::new(false)),
             model_context_limit: 0,
             model_input_limit: None,
-            explicit_context_budget: None,
             additional_params: None,
         }
     }
@@ -1577,7 +1333,7 @@ mod tests {
     #[tokio::test]
     async fn registered_custom_provider_runs_with_an_independent_loop() {
         use crate::llm::{
-            providers::{LlmAdapterRegistry, PROVIDERS},
+            providers::PROVIDERS,
             registry::Registry,
             router::{LlmRouter, LlmRouterTrait},
             types::ProviderId,
@@ -1593,12 +1349,10 @@ mod tests {
             &config,
         )
         .unwrap();
-        let adapters = Arc::new(LlmAdapterRegistry::new());
         let custom = PROVIDERS
             .iter()
             .find(|p| p.id == ProviderId::Custom)
             .unwrap();
-        let token = adapters.register((custom.adapter)()).unwrap();
         struct SingleCompletion(Arc<AtomicBool>);
         #[async_trait::async_trait]
         impl AgentLoop for SingleCompletion {
@@ -1614,9 +1368,10 @@ mod tests {
         let observed = Arc::new(AtomicBool::new(false));
         let router = LlmRouter::with_agent_loop(
             Arc::new(registry),
-            adapters,
+            [(custom.adapter)()],
             Arc::new(SingleCompletion(observed.clone())),
         );
+        assert!(router.has_provider(ProviderId::Custom));
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{
             "id":"resp_local", "object":"response", "created_at":0, "status":"completed",
@@ -1645,8 +1400,6 @@ mod tests {
         );
         assert!(std::iter::from_fn(|| rx.try_recv().ok())
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "wire reply")));
-        drop(token);
-        assert!(!router.has_provider(ProviderId::Custom));
     }
 
     #[tokio::test]
@@ -1906,7 +1659,7 @@ mod tests {
             .await
             .err()
             .expect("stall must fail");
-        assert!(error.is::<AgentLoopError>());
+        assert!(error.is::<ControlledStop>());
         assert!(error.is::<NonReplayableAgentError>());
         assert!(guard.load(Ordering::SeqCst));
         let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
@@ -1950,6 +1703,7 @@ mod tests {
     #[tokio::test]
     async fn tool_dispatch_uses_the_snapshot_that_produced_the_model_definitions() {
         struct ReplaceDuringCall {
+            registry: Arc<ToolRegistry>,
             registration: Arc<Mutex<Option<crate::tools::registry::ToolRegistration>>>,
             old_calls: Arc<AtomicUsize>,
         }
@@ -1961,12 +1715,13 @@ mod tests {
                 _context: &crate::tools::types::ToolInvocationContext,
             ) -> anyhow::Result<serde_json::Value> {
                 self.old_calls.fetch_add(1, Ordering::SeqCst);
-                self.registration
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .unwrap()
-                    .replace(Tool {
+                let mut guard = self.registration.lock().unwrap();
+                if let Some(previous) = guard.take() {
+                    previous.dispose();
+                }
+                *guard = Some(self.registry.register_scoped(
+                    FeatureScopeId::GLOBAL,
+                    Tool {
                         name: "echo".into(),
                         description: "replacement definition".into(),
                         input_schema: json!({"type":"object"}),
@@ -1975,7 +1730,8 @@ mod tests {
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         handler: Arc::new(EchoHandler),
-                    })?;
+                    },
+                )?);
                 Ok(json!({"original_handler": true}))
             }
         }
@@ -1995,6 +1751,7 @@ mod tests {
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         handler: Arc::new(ReplaceDuringCall {
+                            registry: registry.clone(),
                             registration: registration.clone(),
                             old_calls: old_calls.clone(),
                         }),

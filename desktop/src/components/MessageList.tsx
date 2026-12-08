@@ -1,4 +1,4 @@
-import { colorScheme, Image, Scroll, signal, Text, View } from "nsh";
+import { Image, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import {
   activeSessionId,
@@ -38,21 +38,13 @@ import {
   FileDocIcon,
   ForkIcon,
 } from "./Icons";
-
-function accentBlue(): string {
-  return colorScheme() === "dark" ? "#0A84FF" : "#007AFF";
-}
+import { accentBlue, Button, IconButton } from "./ui";
 
 function userPromptOf(turn: EnrichedTurn): { text: string; attachments: AttachmentRef[] } {
-  for (const item of turn.items) {
-    if (item.content.type === "user_message") {
-      return {
-        text: item.content.text,
-        attachments: item.content.attachments ?? [],
-      };
-    }
-  }
-  return { text: "", attachments: [] };
+  const user = turn.items.find((it) => it.content.type === "user_message");
+  return user?.content.type === "user_message"
+    ? { text: user.content.text, attachments: user.content.attachments ?? [] }
+    : { text: "", attachments: [] };
 }
 
 function assistantTextOf(turn: EnrichedTurn): string {
@@ -65,41 +57,129 @@ function assistantTextOf(turn: EnrichedTurn): string {
     .join("\n\n");
 }
 
-function processItemsOf(turn: EnrichedTurn): ConversationItemRecord[] {
-  return turn.items.filter(
-    (it) => it.content.type !== "user_message" && it.content.type !== "assistant_message",
+function matchArtifactForUrl(rawUrl: string, artifacts: ArtifactRef[]): ArtifactRef | undefined {
+  const raw = rawUrl.trim();
+  const clean = raw.replace(/^file:\/\//i, "").split("#")[0];
+  let decoded = clean;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    decoded = clean.replace(/%20/g, " ");
+  }
+  const wsRoot = activeWorkspaceRoot().replace(/\/+$/, "");
+  const wsResolved = !decoded.startsWith("/") && wsRoot && wsRoot !== "." ? `${wsRoot}/${decoded}` : null;
+  return artifacts.find(
+    (a) =>
+      a.exists &&
+      (a.path === raw ||
+        a.path === clean ||
+        a.path === decoded ||
+        (wsResolved !== null && a.path === wsResolved) ||
+        a.name === raw ||
+        a.name === decoded ||
+        (!decoded.startsWith("/") && a.path.endsWith(`/${decoded}`))),
   );
 }
 
-function AttachmentBadge(props: { att: AttachmentRef }) {
+function UserPromptBubble(props: { text: string; attachments: AttachmentRef[]; testID?: string }) {
   return (
-    <View class="flex-row items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5">
-      <FileDocIcon size={12} />
-      <Text class="text-[11px] text-foreground">{props.att.name || props.att.path}</Text>
+    <View testID={props.testID} class="rounded-2xl bg-secondary px-4 py-2.5 gap-2">
+      <If when={props.attachments.length > 0}>
+        <View class="flex-row flex-wrap gap-1.5">
+          <Each of={props.attachments} key={(att) => att.path}>
+            {(att) => (
+              <View class="flex-row items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5">
+                <FileDocIcon size={12} />
+                <Text class="text-[11px] text-foreground">{att().name || att().path}</Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={props.text.length > 0}>
+        <Text class="text-[14px] leading-[1.45] text-foreground">{props.text}</Text>
+      </If>
     </View>
   );
 }
 
-function ArtifactChip(props: { artifact: ArtifactRef; testID: string }) {
+function CopyIconButton(props: { testID: string; copyKey: string; text: string; label: string; size: number }) {
   return (
-    <View
+    <IconButton
       testID={props.testID}
-      role="button"
-      accessibilityLabel={`Open ${props.artifact.name}`}
-      class="flex-row items-center gap-1.5 rounded-lg px-2 py-1 hover:bg-secondary active:bg-secondary self-start"
-      onPress={() => void openArtifact(props.artifact.path, false)}
+      accessibilityLabel={props.label}
+      onPress={() => void copyMessageText(props.copyKey, props.text)}
     >
-      <FileDocIcon size={14} color={accentBlue()} />
-      <Text class="text-[13px] font-medium text-[#007AFF] dark:text-[#0A84FF]">
-        {props.artifact.name}
-      </Text>
+      <If when={copiedId() === props.copyKey} else={<CopyIcon size={props.size} />}>
+        <CheckIcon size={props.size} color={accentBlue()} />
+      </If>
+    </IconButton>
+  );
+}
+
+function WorkedSection(props: {
+  toggleTestID: string;
+  detailsTestID?: string;
+  label: string;
+  expanded: boolean;
+  onToggle: () => void;
+  children?: JSX.Element;
+}) {
+  return (
+    <View class="gap-1.5 w-full">
+      <View
+        testID={props.toggleTestID}
+        role="button"
+        accessibilityLabel={props.label}
+        class="flex-row items-center gap-1 py-0.5 self-start"
+        onPress={props.onToggle}
+      >
+        <Text class="text-[12px] font-medium text-muted-foreground">{props.label}</Text>
+        <If when={props.expanded} else={<ChevronRightIcon size={12} />}>
+          <ChevronDownIcon size={12} />
+        </If>
+      </View>
+      <If when={props.expanded}>
+        <View
+          testID={props.detailsTestID}
+          class="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5 gap-2 w-full"
+        >
+          {props.children}
+        </View>
+      </If>
     </View>
   );
+}
+
+function ProcessItemRow(props: { item: ConversationItemRecord }) {
+  const c = props.item.content;
+  if (c.type === "reasoning") {
+    return <Text class="text-[12px] text-muted-foreground leading-[1.45]">{c.text}</Text>;
+  }
+  if (c.type === "tool_call") {
+    return (
+      <View class="flex-row items-center gap-2">
+        <Text class="text-[12px] font-medium text-foreground">{c.tool_name}</Text>
+        <If when={c.summary.length > 0}>
+          <Text class="line-clamp-1 text-[12px] text-muted-foreground flex-1">{c.summary}</Text>
+        </If>
+      </View>
+    );
+  }
+  if (c.type === "command") {
+    return <Text class="text-[12px] font-mono text-muted-foreground">$ {c.command}</Text>;
+  }
+  if (c.type === "notice") {
+    return <Text class="text-[12px] text-muted-foreground">{c.text}</Text>;
+  }
+  if (c.type === "workflow") {
+    return <Text class="text-[12px] text-muted-foreground">Workflow: {c.name}</Text>;
+  }
+  return <View />;
 }
 
 function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
   const dataUrl = () => imageDataUrls()[props.artifact.path] ?? null;
-
   return (
     <View
       testID={props.testID}
@@ -112,18 +192,11 @@ function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
         when={dataUrl()}
         else={
           <View class="w-[320px] h-[160px] items-center justify-center px-4">
-            <Text class="text-[12px] text-muted-foreground">
-              {props.artifact.name}
-            </Text>
+            <Text class="text-[12px] text-muted-foreground">{props.artifact.name}</Text>
           </View>
         }
       >
-        {(src) => (
-          <Image
-            src={src()}
-            style={{ width: 320, height: 210, objectFit: "cover" }}
-          />
-        )}
+        {(src) => <Image src={src()} style={{ width: 320, height: 210, objectFit: "cover" }} />}
       </If>
     </View>
   );
@@ -132,7 +205,10 @@ function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
 function TurnRow(props: { turn: EnrichedTurn }) {
   const user = () => userPromptOf(props.turn);
   const assistantText = () => assistantTextOf(props.turn);
-  const processItems = () => processItemsOf(props.turn);
+  const processItems = () =>
+    props.turn.items.filter(
+      (it) => it.content.type !== "user_message" && it.content.type !== "assistant_message",
+    );
   const fileArtifacts = () => (props.turn.artifacts ?? []).filter((a) => !a.isImage);
   const imageArtifacts = () => (props.turn.artifacts ?? []).filter((a) => a.isImage);
   const isEditing = () => editingRunId() === props.turn.runId;
@@ -141,58 +217,35 @@ function TurnRow(props: { turn: EnrichedTurn }) {
     if (sec) return `Worked for ${sec}`;
     return processItems().length > 0 ? "Work details" : "";
   };
-  const workedExpanded = () => Boolean(expandedWorkedRuns()[props.turn.runId]);
-  const copyUserKey = () => `user:${props.turn.runId}`;
-  const copyAssistantKey = () => `assistant:${props.turn.runId}`;
 
   return (
     <View class="gap-4">
-      {/* User Prompt Section (Right-aligned) */}
       <If when={user().text.length > 0 || user().attachments.length > 0}>
         <View class="items-end gap-1.5">
           <If
             when={isEditing()}
             else={
               <View class="items-end gap-1.5 max-w-[80%]">
-                <View
+                <UserPromptBubble
                   testID={`user-bubble-${props.turn.runId}`}
-                  class="rounded-2xl bg-secondary px-4 py-2.5 gap-2"
-                >
-                  <If when={user().attachments.length > 0}>
-                    <View class="flex-row flex-wrap gap-1.5">
-                      <Each of={user().attachments} key={(att) => att.path}>
-                        {(att) => <AttachmentBadge att={att()} />}
-                      </Each>
-                    </View>
-                  </If>
-                  <If when={user().text.length > 0}>
-                    <Text class="text-[14px] leading-[1.45] text-foreground">
-                      {user().text}
-                    </Text>
-                  </If>
-                </View>
-
+                  text={user().text}
+                  attachments={user().attachments}
+                />
                 <View class="flex-row items-center gap-1 pr-1">
-                  <View
+                  <IconButton
                     testID={`edit-turn-${props.turn.runId}`}
-                    role="button"
                     accessibilityLabel="Edit message"
-                    class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
                     onPress={() => startEditTurn(props.turn, user().text)}
                   >
                     <EditIcon size={13} />
-                  </View>
-                  <View
+                  </IconButton>
+                  <CopyIconButton
                     testID={`copy-user-${props.turn.runId}`}
-                    role="button"
-                    accessibilityLabel="Copy message"
-                    class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-                    onPress={() => void copyMessageText(copyUserKey(), user().text)}
-                  >
-                    <If when={copiedId() === copyUserKey()} else={<CopyIcon size={13} />}>
-                      <CheckIcon size={13} color={accentBlue()} />
-                    </If>
-                  </View>
+                    copyKey={`user:${props.turn.runId}`}
+                    text={user().text}
+                    label="Copy message"
+                    size={13}
+                  />
                 </View>
               </View>
             }
@@ -207,33 +260,28 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                 class="min-h-[64px] text-[14px] text-foreground"
               />
               <View class="flex-row items-center justify-end gap-2">
-                <View
+                <Button
                   testID="edit-cancel-btn"
-                  role="button"
+                  label="Cancel"
                   accessibilityLabel="Cancel edit"
                   class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
+                  textClass="text-[12px] text-foreground"
                   onPress={() => cancelEditTurn()}
-                >
-                  <Text class="text-[12px] text-foreground">Cancel</Text>
-                </View>
-                <View
+                />
+                <Button
                   testID="edit-resubmit-btn"
-                  role="button"
+                  label="Save & Resubmit"
                   accessibilityLabel="Save and Resubmit"
-                  class="rounded-lg bg-[#007AFF] dark:bg-[#0A84FF] px-3 py-1.5"
+                  class="rounded-lg bg-primary px-3 py-1.5"
+                  textClass="text-[12px] font-medium text-white"
                   onPress={() => void submitEditTurn(props.turn)}
-                >
-                  <Text class="text-[12px] font-medium text-white">
-                    Save & Resubmit
-                  </Text>
-                </View>
+                />
               </View>
             </View>
           </If>
         </View>
       </If>
 
-      {/* Assistant Turn Section (Left-aligned) */}
       <If
         when={
           workedLabel().length > 0 ||
@@ -243,88 +291,25 @@ function TurnRow(props: { turn: EnrichedTurn }) {
         }
       >
         <View class="items-start gap-2.5 w-full">
-          {/* Worked for Xs > collapsible toggle */}
           <If when={workedLabel().length > 0}>
-            <View class="gap-1.5 w-full">
-              <View
-                testID={`worked-toggle-${props.turn.runId}`}
-                role="button"
-                accessibilityLabel={workedLabel()}
-                class="flex-row items-center gap-1 py-0.5 self-start"
-                onPress={() => toggleWorkedRun(props.turn.runId)}
-              >
-                <Text class="text-[12px] font-medium text-muted-foreground">
-                  {workedLabel()}
+            <WorkedSection
+              toggleTestID={`worked-toggle-${props.turn.runId}`}
+              detailsTestID={`worked-details-${props.turn.runId}`}
+              label={workedLabel()}
+              expanded={Boolean(expandedWorkedRuns()[props.turn.runId])}
+              onToggle={() => toggleWorkedRun(props.turn.runId)}
+            >
+              <If when={processItems().length === 0}>
+                <Text class="text-[12px] text-muted-foreground">
+                  Completed in {formatElapsedSeconds(props.turn.elapsedMs) || "<1s"}
                 </Text>
-                <If when={workedExpanded()} else={<ChevronRightIcon size={12} />}>
-                  <ChevronDownIcon size={12} />
-                </If>
-              </View>
-
-              <If when={workedExpanded()}>
-                <View
-                  testID={`worked-details-${props.turn.runId}`}
-                  class="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5 gap-2 w-full"
-                >
-                  <If when={processItems().length === 0}>
-                    <Text class="text-[12px] text-muted-foreground">
-                      Completed in {formatElapsedSeconds(props.turn.elapsedMs) || "<1s"}
-                    </Text>
-                  </If>
-                  <Each of={processItems()} key={(it) => it.itemId}>
-                    {(item) => {
-                      const c = item().content;
-                      if (c.type === "reasoning") {
-                        return (
-                          <Text class="text-[12px] text-muted-foreground leading-[1.45]">
-                            {c.text}
-                          </Text>
-                        );
-                      }
-                      if (c.type === "tool_call") {
-                        return (
-                          <View class="flex-row items-center gap-2">
-                            <Text class="text-[12px] font-medium text-foreground">
-                              {c.tool_name}
-                            </Text>
-                            <If when={c.summary.length > 0}>
-                              <Text class="line-clamp-1 text-[12px] text-muted-foreground flex-1">
-                                {c.summary}
-                              </Text>
-                            </If>
-                          </View>
-                        );
-                      }
-                      if (c.type === "command") {
-                        return (
-                          <Text class="text-[12px] font-mono text-muted-foreground">
-                            $ {c.command}
-                          </Text>
-                        );
-                      }
-                      if (c.type === "notice") {
-                        return (
-                          <Text class="text-[12px] text-muted-foreground">
-                            {c.text}
-                          </Text>
-                        );
-                      }
-                      if (c.type === "workflow") {
-                        return (
-                          <Text class="text-[12px] text-muted-foreground">
-                            Workflow: {c.name}
-                          </Text>
-                        );
-                      }
-                      return <View />;
-                    }}
-                  </Each>
-                </View>
               </If>
-            </View>
+              <Each of={processItems()} key={(it) => it.itemId}>
+                {(item) => <ProcessItemRow item={item()} />}
+              </Each>
+            </WorkedSection>
           </If>
 
-          {/* Assistant Markdown Response */}
           <If when={assistantText().length > 0}>
             <View class="w-full">
               <TextView
@@ -333,40 +318,13 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                 selectable={true}
                 links="report"
                 onLinkPress={(e) => {
-                  const raw = e.url.trim();
-                  const withoutScheme = raw.replace(/^file:\/\//i, "");
-                  const clean = withoutScheme.split("#")[0];
-                  let decoded = clean;
-                  try {
-                    decoded = decodeURIComponent(clean);
-                  } catch {
-                    decoded = clean.replace(/%20/g, " ");
-                  }
-                  const wsRoot = activeWorkspaceRoot().replace(/\/+$/, "");
-                  const wsResolved =
-                    !decoded.startsWith("/") && wsRoot && wsRoot !== "."
-                      ? `${wsRoot}/${decoded}`
-                      : null;
-                  const match = (props.turn.artifacts ?? []).find(
-                    (a) =>
-                      a.exists &&
-                      (a.path === raw ||
-                        a.path === clean ||
-                        a.path === decoded ||
-                        (wsResolved !== null && a.path === wsResolved) ||
-                        a.name === raw ||
-                        a.name === decoded ||
-                        (!decoded.startsWith("/") && a.path.endsWith(`/${decoded}`))),
-                  );
-                  if (match) {
-                    void openArtifact(match.path, false);
-                  }
+                  const match = matchArtifactForUrl(e.url, props.turn.artifacts ?? []);
+                  if (match) void openArtifact(match.path, false);
                 }}
               />
             </View>
           </If>
 
-          {/* Error banner if turn failed */}
           <If when={props.turn.error}>
             {(err) => (
               <View class="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
@@ -375,21 +333,25 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             )}
           </If>
 
-          {/* Clickable File Artifact Chips */}
           <If when={fileArtifacts().length > 0}>
             <View class="flex-row flex-wrap items-center gap-2">
               <Each of={fileArtifacts()} key={(art) => art.path}>
                 {(art, idx) => (
-                  <ArtifactChip
-                    artifact={art()}
+                  <View
                     testID={`artifact-file-${props.turn.runId}-${idx()}`}
-                  />
+                    role="button"
+                    accessibilityLabel={`Open ${art().name}`}
+                    class="flex-row items-center gap-1.5 rounded-lg px-2 py-1 hover:bg-secondary active:bg-secondary self-start"
+                    onPress={() => void openArtifact(art().path, false)}
+                  >
+                    <FileDocIcon size={14} color={accentBlue()} />
+                    <Text class="text-[13px] font-medium text-primary">{art().name}</Text>
+                  </View>
                 )}
               </Each>
             </View>
           </If>
 
-          {/* Image Preview Cards */}
           <If when={imageArtifacts().length > 0}>
             <View class="gap-2.5 pt-0.5">
               <Each of={imageArtifacts()} key={(art) => art.path}>
@@ -403,28 +365,21 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             </View>
           </If>
 
-          {/* Bottom-left Assistant Actions: Copy + Fork */}
           <View class="flex-row items-center gap-1 pt-0.5">
-            <View
+            <CopyIconButton
               testID={`copy-assistant-${props.turn.runId}`}
-              role="button"
-              accessibilityLabel="Copy response"
-              class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-              onPress={() => void copyMessageText(copyAssistantKey(), assistantText())}
-            >
-              <If when={copiedId() === copyAssistantKey()} else={<CopyIcon size={14} />}>
-                <CheckIcon size={14} color={accentBlue()} />
-              </If>
-            </View>
-            <View
+              copyKey={`assistant:${props.turn.runId}`}
+              text={assistantText()}
+              label="Copy response"
+              size={14}
+            />
+            <IconButton
               testID={`fork-turn-${props.turn.runId}`}
-              role="button"
               accessibilityLabel="Fork conversation"
-              class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
               onPress={() => void forkFromTurn(props.turn)}
             >
               <ForkIcon size={14} />
-            </View>
+            </IconButton>
           </View>
         </View>
       </If>
@@ -434,67 +389,39 @@ function TurnRow(props: { turn: EnrichedTurn }) {
 
 function LiveStreamingTurn() {
   const detailsExpanded = signal(false);
-
   return (
     <If when={isStreamingActive()}>
       <View class="gap-4">
         <View class="items-end">
-          <View class="rounded-2xl bg-secondary px-4 py-2.5 max-w-[80%] gap-2">
-            <If when={streamingAttachments().length > 0}>
-              <View class="flex-row flex-wrap gap-1.5">
-                <Each of={streamingAttachments()} key={(att) => att.path}>
-                  {(att) => <AttachmentBadge att={att()} />}
-                </Each>
-              </View>
-            </If>
-            <If when={streamingPromptText().length > 0}>
-              <Text class="text-[14px] leading-[1.45] text-foreground">
-                {streamingPromptText()}
-              </Text>
-            </If>
+          <View class="max-w-[80%]">
+            <UserPromptBubble text={streamingPromptText()} attachments={streamingAttachments()} />
           </View>
         </View>
 
         <View class="items-start gap-2.5 w-full">
-          <View
-            testID="worked-streaming-toggle"
-            role="button"
-            accessibilityLabel="Working status"
-            class="flex-row items-center gap-1 py-0.5"
-            onPress={() => detailsExpanded.update((v) => !v)}
+          <WorkedSection
+            toggleTestID="worked-streaming-toggle"
+            label={`Working... ${streamingElapsedSec()}s`}
+            expanded={detailsExpanded()}
+            onToggle={() => detailsExpanded.update((v) => !v)}
           >
-            <Text class="text-[12px] font-medium text-muted-foreground">
-              {`Working... ${streamingElapsedSec()}s`}
-            </Text>
-            <If when={detailsExpanded()} else={<ChevronRightIcon size={12} />}>
-              <ChevronDownIcon size={12} />
+            <If when={streamingReasoning().length > 0}>
+              <Text class="text-[12px] text-muted-foreground leading-[1.45]">
+                {streamingReasoning()}
+              </Text>
             </If>
-          </View>
-
-          <If when={detailsExpanded()}>
-            <View class="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5 gap-2 w-full">
-              <If when={streamingReasoning().length > 0}>
-                <Text class="text-[12px] text-muted-foreground leading-[1.45]">
-                  {streamingReasoning()}
+            <Each of={streamingTools()} key={(t, idx) => `${t.id}-${idx}`}>
+              {(tool) => (
+                <Text class="text-[12px] text-foreground">
+                  {tool().name}{tool().summary ? `: ${tool().summary}` : ""}
                 </Text>
-              </If>
-              <Each of={streamingTools()} key={(t, idx) => `${t.id}-${idx}`}>
-                {(tool) => (
-                  <Text class="text-[12px] text-foreground">
-                    {tool().name}{tool().summary ? `: ${tool().summary}` : ""}
-                  </Text>
-                )}
-              </Each>
-            </View>
-          </If>
+              )}
+            </Each>
+          </WorkedSection>
 
           <If when={streamingText().length > 0}>
             <View class="w-full">
-              <TextView
-                markdown={streamingText()}
-                options={{ streaming: true }}
-                selectable={true}
-              />
+              <TextView markdown={streamingText()} options={{ streaming: true }} selectable={true} />
             </View>
           </If>
         </View>
@@ -504,49 +431,32 @@ function LiveStreamingTurn() {
 }
 
 export function MessageList() {
+  const emptySubtitle = () => {
+    if (chatRoute()) {
+      return activeSessionId() ? "Send a message below to begin." : "Create or select a chat.";
+    }
+    return hasConfiguredProvider()
+      ? "No chat model selected yet. Pick a model below or set a default in Settings."
+      : "No model provider configured yet. Set one up in Settings to start chatting.";
+  };
+
   return (
-    <Scroll
-      class="flex-1 bg-background"
-      contentClass="px-8 py-6"
-      scrollbar={true}
-    >
+    <Scroll class="flex-1 bg-background" contentClass="px-8 py-6" scrollbar={true}>
       <View class="w-full max-w-[760px] self-center gap-6">
         <If when={turns().length === 0 && !isStreamingActive()}>
-          <If
-            when={Boolean(chatRoute())}
-            else={
-              <View class="py-20 items-center justify-center gap-3">
-                <Text class="text-[18px] font-semibold text-foreground">
-                  How can MiuMiu help?
-                </Text>
-                <Text class="text-[13px] text-muted-foreground">
-                  {hasConfiguredProvider()
-                    ? "No chat model selected yet. Pick a model below or set a default in Settings."
-                    : "No model provider configured yet. Set one up in Settings to start chatting."}
-                </Text>
-                <View
-                  testID="open-settings-cta"
-                  role="button"
-                  accessibilityLabel="Open Settings"
-                  class="rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] px-4 py-2 mt-1"
-                  onPress={() => settingsOpen.set(true)}
-                >
-                  <Text class="text-[13px] font-semibold text-white">
-                    Open Settings
-                  </Text>
-                </View>
-              </View>
-            }
-          >
-            <View class="py-20 items-center justify-center gap-2">
-              <Text class="text-[18px] font-semibold text-foreground">
-                How can MiuMiu help?
-              </Text>
-              <Text class="text-[13px] text-muted-foreground">
-                {activeSessionId() ? "Send a message below to begin." : "Create or select a chat."}
-              </Text>
-            </View>
-          </If>
+          <View class="py-20 items-center justify-center gap-3">
+            <Text class="text-[18px] font-semibold text-foreground">How can MiuMiu help?</Text>
+            <Text class="text-[13px] text-muted-foreground">{emptySubtitle()}</Text>
+            <If when={!chatRoute()}>
+              <Button
+                testID="open-settings-cta"
+                label="Open Settings"
+                class="rounded-xl bg-primary px-4 py-2 mt-1"
+                textClass="text-[13px] font-semibold text-white"
+                onPress={() => settingsOpen.set(true)}
+              />
+            </If>
+          </View>
         </If>
 
         <Each of={turns()} key={(t) => t.runId}>

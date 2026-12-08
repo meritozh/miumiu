@@ -73,6 +73,3 @@ pub trait ProviderModel: Send + Sync + 'static {
 pub trait ModelCompletion: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
 }
-
-pub const MODEL: nucleus_core::ServiceKey<dyn ModelCompletion> =
-    nucleus_core::ServiceKey::new("miumiu/model");

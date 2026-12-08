@@ -35,7 +35,7 @@ pub struct ContextSourcePage {
     pub page: PayloadPage,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextTextPage {
     pub text: String,
     pub offset: u64,

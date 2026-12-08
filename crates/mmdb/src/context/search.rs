@@ -3,37 +3,8 @@ use super::storage::*;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0x20000..=0x2fa1f)
-}
-
 fn terms(text: &str) -> BTreeSet<String> {
-    let mut terms = BTreeSet::new();
-    let mut word = String::new();
-    let mut previous_cjk = None;
-    for c in text.chars().flat_map(char::to_lowercase) {
-        if is_cjk(c) {
-            if !word.is_empty() {
-                terms.insert(std::mem::take(&mut word));
-            }
-            terms.insert(c.to_string());
-            if let Some(previous) = previous_cjk {
-                terms.insert(format!("{previous}{c}"));
-            }
-            previous_cjk = Some(c);
-        } else {
-            previous_cjk = None;
-            if c.is_alphanumeric() {
-                word.push(c);
-            } else if !word.is_empty() {
-                terms.insert(std::mem::take(&mut word));
-            }
-        }
-    }
-    if !word.is_empty() {
-        terms.insert(word);
-    }
-    terms
+    super::super::tokenize(text, false).into_iter().collect()
 }
 
 fn posting_prefix(owner: &str, scope: &Scope, term: [u8; 32]) -> ContextResult<Vec<u8>> {
@@ -93,6 +64,23 @@ fn find_bytes(haystack: &[u8], needle: &[u8], table: &[usize]) -> Option<usize> 
     None
 }
 
+fn validate_cursor(
+    cursor_digest: [u8; 32],
+    expected_digest: [u8; 32],
+    key: &[u8],
+    prefix: &[u8],
+    exact_tail: Option<usize>,
+    msg: &str,
+) -> ContextResult<()> {
+    if cursor_digest != expected_digest
+        || !key.starts_with(prefix)
+        || exact_tail.is_some_and(|n| key.len() != prefix.len() + n)
+    {
+        return Err(ContextError::InvalidInput(msg.into()));
+    }
+    Ok(())
+}
+
 struct RankedHit {
     pin: RecordPin,
     matched_terms: usize,
@@ -107,9 +95,9 @@ impl ContextStore<'_> {
         header: &RecordHeader,
         properties: Option<&Properties>,
     ) -> ContextResult<()> {
-        let key = record_key(&header.pin.record);
-        if let Some(previous) = self.parts.record_terms.get(&key)? {
-            for term in decode::<Vec<[u8; 32]>>(&previous)? {
+        let key = meta_key(TAG_RECORD_TERMS, &record_key(&header.pin.record));
+        if let Some(previous) = self.get_meta::<Vec<[u8; 32]>>(&key)? {
+            for term in previous {
                 batch.remove(
                     &self.parts.postings,
                     posting_key(&self.access.owner, &header.scope, term, &header.pin.record)?,
@@ -129,9 +117,9 @@ impl ContextStore<'_> {
                     encode(&header.pin)?,
                 );
             }
-            batch.insert(&self.parts.record_terms, key, encode(&hashes)?);
+            batch.insert(&self.parts.meta, key, encode(&hashes)?);
         } else {
-            batch.remove(&self.parts.record_terms, key);
+            batch.remove(&self.parts.meta, key);
         }
         Ok(())
     }
@@ -142,14 +130,10 @@ impl ContextStore<'_> {
         previous: Option<&RecordHeader>,
         header: &RecordHeader,
     ) -> ContextResult<()> {
-        if let Some(previous) = previous {
-            if let Some(endpoints) = &previous.endpoints {
-                for endpoint in [&endpoints.from, &endpoints.to] {
-                    batch.remove(
-                        &self.parts.adjacency,
-                        adjacency_key(endpoint, &previous.pin.record),
-                    );
-                }
+        if let Some(endpoints) = previous.and_then(|p| p.endpoints.as_ref()) {
+            let rel = &previous.expect("checked").pin.record;
+            for endpoint in [&endpoints.from, &endpoints.to] {
+                batch.remove(&self.parts.adjacency, adjacency_key(endpoint, rel));
             }
         }
         if header.state == RecordState::Active {
@@ -172,14 +156,22 @@ impl ContextStore<'_> {
         at: Option<i64>,
         memo: &mut BTreeMap<(RecordPin, usize), usize>,
     ) -> ContextResult<Option<RecordHeader>> {
+        let mut available = |p: &RecordPin| {
+            self.available_walk(
+                p,
+                EvidenceView::Current { revising: None },
+                0,
+                &mut 0,
+                &mut BTreeSet::new(),
+                memo,
+            )
+        };
         let header = match self.header_locked(pin) {
             Ok(header) => header,
             Err(ContextError::AccessDenied | ContextError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if at.is_some_and(|at| !header.temporal.contains_valid_time(at))
-            || !self.available_memoized(pin, true, memo)?
-        {
+        if at.is_some_and(|at| !header.temporal.contains_valid_time(at)) || !available(pin)? {
             return Ok(None);
         }
         if let Some(endpoints) = &header.endpoints {
@@ -190,7 +182,7 @@ impl ContextStore<'_> {
                     Err(error) => return Err(error),
                 };
                 if at.is_some_and(|at| !endpoint.temporal.contains_valid_time(at))
-                    || !self.available_memoized(&endpoint.pin, true, memo)?
+                    || !available(&endpoint.pin)?
                 {
                     return Ok(None);
                 }
@@ -239,14 +231,14 @@ impl ContextStore<'_> {
             ),
         )?;
         let start = if let Some(cursor) = &query.cursor {
-            if cursor.query_digest != digest
-                || !cursor.key.starts_with(&prefix)
-                || cursor.key.len() != prefix.len() + 16
-            {
-                return Err(ContextError::InvalidInput(
-                    "relation cursor belongs to a different query".into(),
-                ));
-            }
+            validate_cursor(
+                cursor.query_digest,
+                digest,
+                &cursor.key,
+                &prefix,
+                Some(16),
+                "relation cursor belongs to a different query",
+            )?;
             cursor.key.clone()
         } else {
             prefix.clone()
@@ -299,7 +291,7 @@ impl ContextStore<'_> {
 
     pub fn recall(&self, query: ContextQuery) -> ContextResult<ContextRecall> {
         let _guard = self.db.write_lock.lock();
-        let (ranked, trace) = self.rank_context(&query)?;
+        let (ranked, candidates_examined, edges_examined, truncated) = self.rank_context(&query)?;
         let hits = ranked
             .into_iter()
             .map(|hit| {
@@ -312,15 +304,10 @@ impl ContextStore<'_> {
             .collect::<ContextResult<_>>()?;
         Ok(ContextRecall {
             hits,
-            candidates_examined: trace.candidates_examined,
-            edges_examined: trace.edges_examined,
-            truncated: trace.candidate_limit || trace.edge_limit || trace.result_limit,
+            candidates_examined,
+            edges_examined,
+            truncated,
         })
-    }
-
-    pub fn explain_recall(&self, query: ContextQuery) -> ContextResult<RecallTrace> {
-        let _guard = self.db.write_lock.lock();
-        self.rank_context(&query).map(|(_, trace)| trace)
     }
 
     /// Return ranked evidence previews. The compact JSON array (including delimiters)
@@ -336,7 +323,7 @@ impl ContextStore<'_> {
             ));
         }
         let _guard = self.db.write_lock.lock();
-        let (ranked, _) = self.rank_context(&query)?;
+        let (ranked, _, _, _) = self.rank_context(&query)?;
         let mut remaining = byte_budget - 2;
         let mut previews = Vec::new();
         for hit in ranked {
@@ -385,7 +372,10 @@ impl ContextStore<'_> {
         Ok(previews)
     }
 
-    fn rank_context(&self, query: &ContextQuery) -> ContextResult<(Vec<RankedHit>, RecallTrace)> {
+    fn rank_context(
+        &self,
+        query: &ContextQuery,
+    ) -> ContextResult<(Vec<RankedHit>, usize, usize, bool)> {
         let budget = &query.budget;
         if query.text.len() > 4096
             || query.seeds.len() > 64
@@ -401,16 +391,17 @@ impl ContextStore<'_> {
             ));
         }
         let mut memo = BTreeMap::new();
-        let mut trace = RecallTrace::default();
         let mut candidates: BTreeMap<ContextRef, (RecordPin, usize, Vec<RecordPin>)> =
             BTreeMap::new();
         let mut candidates_examined = 0;
         let mut edges_examined = 0;
+        let mut candidate_limit = false;
+        let mut edge_limit = false;
 
         for reference in &query.seeds {
             self.check_ref(reference)?;
             if candidates_examined >= budget.max_candidates {
-                trace.candidate_limit = true;
+                candidate_limit = true;
                 break;
             }
             let head = self.head_locked(reference)?;
@@ -423,10 +414,9 @@ impl ContextStore<'_> {
             }
         }
         let tokens = terms(&query.text);
-        // Cap frequency estimation independently of candidate validation. Large posting
-        // lists tie at the cap; a rare term can be identified without traversing them.
         let streams = tokens.len().saturating_mul(self.access.scopes.len()).max(1);
         let sample_limit = (4096 / streams).min(32);
+        let mut term_order = Vec::with_capacity(tokens.len());
         for term in tokens {
             let mut sampled_postings = 0;
             let mut sample_capped = false;
@@ -444,31 +434,22 @@ impl ContextStore<'_> {
                 sampled_postings += count;
                 sample_capped |= count == sample_limit;
             }
-            trace.terms.push(RecallTerm {
-                term,
-                sampled_postings,
-                sample_capped,
-                examined: 0,
-            });
+            term_order.push((sample_capped, sampled_postings, term));
         }
-        trace
-            .terms
-            .sort_by_key(|t| (t.sample_capped, t.sampled_postings));
-        'postings: for term in &mut trace.terms {
+        term_order.sort_by_key(|(capped, count, _)| (*capped, *count));
+        'postings: for (_, _, term) in term_order {
             for scope in &self.access.scopes {
                 for item in self.parts.postings.prefix(posting_prefix(
                     &self.access.owner,
                     scope,
-                    self.content_digest(term.term.as_bytes()),
+                    self.content_digest(term.as_bytes()),
                 )?) {
                     if candidates_examined >= budget.max_candidates {
-                        trace.candidate_limit = true;
+                        candidate_limit = true;
                         break 'postings;
                     }
-                    let (_, value) = item?;
-                    let pin: RecordPin = decode(&value)?;
+                    let pin: RecordPin = decode(&item?.1)?;
                     candidates_examined += 1;
-                    term.examined += 1;
                     if self
                         .current_candidate(&pin, query.valid_at_ms, &mut memo)?
                         .is_none()
@@ -499,7 +480,7 @@ impl ContextStore<'_> {
             }
             for item in self.parts.adjacency.prefix(record_key(&reference)) {
                 if edges_examined == budget.max_edges {
-                    trace.edge_limit = true;
+                    edge_limit = true;
                     break 'expand;
                 }
                 let (_, bytes) = item?;
@@ -524,7 +505,7 @@ impl ContextStore<'_> {
                     continue;
                 }
                 if candidates_examined >= budget.max_candidates {
-                    trace.candidate_limit = true;
+                    candidate_limit = true;
                     break 'expand;
                 }
                 candidates_examined += 1;
@@ -560,11 +541,14 @@ impl ContextStore<'_> {
                 .then(b.recorded_at_ms.cmp(&a.recorded_at_ms))
                 .then(a.pin.cmp(&b.pin))
         });
-        trace.result_limit = ranked.len() > budget.max_results;
+        let result_limit = ranked.len() > budget.max_results;
         ranked.truncate(budget.max_results);
-        trace.candidates_examined = candidates_examined;
-        trace.edges_examined = edges_examined;
-        Ok((ranked, trace))
+        Ok((
+            ranked,
+            candidates_examined,
+            edges_examined,
+            candidate_limit || edge_limit || result_limit,
+        ))
     }
 
     /// Exact substring search over raw bytes, ASCII case-insensitive. A cursor
@@ -593,16 +577,22 @@ impl ContextStore<'_> {
             "history-search-cursor",
             &(&query.text, &query.session, &self.access.scopes),
         )?;
-        let prefix = query.session.as_ref().map_or_else(
-            || owner_key(&self.access.owner),
-            |session| session_key(&self.access.owner, session),
+        let prefix = meta_key(
+            TAG_HISTORY_ORDER,
+            &query.session.as_ref().map_or_else(
+                || owner_key(&self.access.owner),
+                |session| session_key(&self.access.owner, session),
+            ),
         );
         let start = if let Some(cursor) = &query.cursor {
-            if cursor.query_digest != digest || !cursor.key.starts_with(&prefix) {
-                return Err(ContextError::InvalidInput(
-                    "history cursor belongs to a different query".into(),
-                ));
-            }
+            validate_cursor(
+                cursor.query_digest,
+                digest,
+                &cursor.key,
+                &prefix,
+                None,
+                "history cursor belongs to a different query",
+            )?;
             cursor.key.clone()
         } else {
             prefix.clone()
@@ -613,7 +603,7 @@ impl ContextStore<'_> {
             bytes_examined: 0,
             events_examined: 0,
         };
-        for entry in self.parts.history_order.range(start.clone()..) {
+        for entry in self.parts.meta.range(start.clone()..) {
             let (key, reference) = entry?;
             if !key.starts_with(&prefix) {
                 break;

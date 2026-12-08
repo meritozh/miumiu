@@ -7,21 +7,15 @@ nsh-core = "=0.8.1"
 nsh-base = "=0.8.1"
 nsh-bundler = "=0.8.1"
 nsh-engine = "=0.8.1"
-nucleus-core = { path = "crates/nucleus-core" }
 mmdb = { path = "crates/mmdb" }
 fjall = "2.4"
 ulid = { version = "1.1", features = ["serde"] }
-bytes = "1.7"
-smallvec = { version = "1.13", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 parking_lot = "0.12"
 blake3 = "1.5"
 anyhow = "1"
 tracing = "0.1"
-hnsw_rs = "0.3"
-dashmap = "6"
-roaring = "0.10"
 
 [package]
 name = "miumiu"
@@ -80,14 +74,14 @@ bundle-research = [
     "feature-skills",
     "feature-work",
 ]
-provider-custom = ["dep:plugin-provider-custom"]
-provider-codex = ["dep:plugin-provider-codex"]
-provider-anthropic = ["dep:plugin-provider-anthropic"]
-provider-openai = ["dep:plugin-provider-openai"]
-provider-openrouter = ["dep:plugin-provider-openrouter"]
-provider-deepseek = ["dep:plugin-provider-deepseek"]
-provider-zai = ["dep:plugin-provider-zai"]
-provider-zai-anthropic = ["dep:plugin-provider-zai-anthropic"]
+provider-custom = []
+provider-codex = []
+provider-anthropic = []
+provider-openai = []
+provider-openrouter = []
+provider-deepseek = []
+provider-zai = []
+provider-zai-anthropic = []
 feature-workspace-read = []
 feature-workspace-write = []
 feature-shell = []
@@ -102,41 +96,9 @@ feature-workflow = ["feature-memory"]
 desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine", "dep:nsh-platform-macos"]
 
 [dependencies]
-plugin-loop = { path = "crates/plugin-loop" }
 # Composition and domain contracts
-plugin-trace = { path = "crates/plugin-trace" }
-plugin-memory = { path = "crates/plugin-memory" }
-plugin-sessions = { path = "crates/plugin-sessions" }
-plugin-runs = { path = "crates/plugin-runs" }
-plugin-workflow = { path = "crates/plugin-workflow" }
-plugin-store = { path = "crates/plugin-store" }
 plugin-config = { path = "crates/plugin-config" }
-plugin-context = { path = "crates/plugin-context" }
-plugin-extensions = { path = "crates/plugin-extensions" }
-plugin-mcp = { path = "crates/plugin-mcp" }
-plugin-skills = { path = "crates/plugin-skills" }
-miumiu-bundle = { path = "crates/miumiu-bundle" }
 miumiu-contracts = { path = "crates/miumiu-contracts" }
-plugin-llm = { path = "crates/plugin-llm" }
-plugin-working-context = { path = "crates/plugin-working-context" }
-plugin-provider-anthropic = { path = "crates/plugin-provider-anthropic", optional = true }
-plugin-provider-codex = { path = "crates/plugin-provider-codex", optional = true }
-plugin-provider-custom = { path = "crates/plugin-provider-custom", optional = true }
-plugin-provider-deepseek = { path = "crates/plugin-provider-deepseek", optional = true }
-plugin-provider-openai = { path = "crates/plugin-provider-openai", optional = true }
-plugin-provider-openrouter = { path = "crates/plugin-provider-openrouter", optional = true }
-plugin-provider-zai = { path = "crates/plugin-provider-zai", optional = true }
-plugin-provider-zai-anthropic = { path = "crates/plugin-provider-zai-anthropic", optional = true }
-plugin-workspace = { path = "crates/plugin-workspace" }
-plugin-shell = { path = "crates/plugin-shell" }
-plugin-web = { path = "crates/plugin-web" }
-plugin-metrics = { path = "crates/plugin-metrics" }
-plugin-tasks = { path = "crates/plugin-tasks" }
-plugin-agents = { path = "crates/plugin-agents" }
-plugin-prompts = { path = "crates/plugin-prompts" }
-plugin-sandbox = { path = "crates/plugin-sandbox" }
-plugin-graph = { path = "crates/plugin-graph" }
-nucleus-core = { workspace = true }
 miumiu-core = { path = "crates/miumiu-core" }
 
 # Async runtime

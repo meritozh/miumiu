@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::Context;
 pub use daemon::{DaemonConnection, SetupProviderOption};
-use daemon::{attachments_from_paths, encode_segment, read_image_data_url, DaemonHttpClient};
+use daemon::{
+    attachments_from_paths, parse_http_method, read_image_data_url, validate_daemon_path,
+    DaemonHttpClient,
+};
 pub use host::LocalDaemonHost;
 use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard};
 use nsh_core::file_dialog::OpenDialog;
@@ -27,25 +30,12 @@ pub struct LaunchState {
 }
 
 /// Platform and daemon operations injected by the host binary (`miumiu`).
-/// Kept as a trait so `crates/miumiu-native` stays decoupled from root `miumiu`
-/// and remains independently testable with mock or embedded daemons.
+/// Kept as a trait so `crates/miumiu-native` stays decoupled from root `miumiu`.
 pub trait DaemonHost: Send + Sync + 'static {
-    fn data_root(&self) -> String;
-    fn config_needs_setup(&self) -> bool;
-    fn setup_providers(&self) -> Vec<SetupProviderOption>;
+    fn launch_state(&self) -> anyhow::Result<LaunchState>;
     fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection>;
     fn submit_setup(&self, payload: Value) -> anyhow::Result<Value>;
     fn skip_setup(&self) -> anyhow::Result<Value>;
-    fn initial_appearance(&self) -> String;
-
-    fn launch_state(&self) -> anyhow::Result<LaunchState> {
-        Ok(LaunchState {
-            needs_setup: self.config_needs_setup(),
-            appearance: self.initial_appearance(),
-            data_root: self.data_root(),
-            setup_providers: self.setup_providers(),
-        })
-    }
 }
 
 static HOST: RwLock<Option<Arc<dyn DaemonHost>>> = RwLock::new(None);
@@ -80,12 +70,9 @@ fn current_host() -> Arc<dyn DaemonHost> {
         return host;
     }
     let mut guard = HOST.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(host) = guard.as_ref() {
-        return host.clone();
-    }
-    let host: Arc<dyn DaemonHost> = Arc::new(LocalDaemonHost::from_env());
-    *guard = Some(host.clone());
-    host
+    guard
+        .get_or_insert_with(|| Arc::new(LocalDaemonHost::from_env()))
+        .clone()
 }
 
 fn cached_client() -> Option<DaemonHttpClient> {
@@ -100,8 +87,7 @@ fn ensure_client() -> anyhow::Result<DaemonHttpClient> {
     if let Some(client) = cached_client() {
         return Ok(client);
     }
-    let host = current_host();
-    let conn = host.ensure_daemon()?;
+    let conn = current_host().ensure_daemon()?;
     let client = DaemonHttpClient::new(conn);
     *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some(client.clone());
     Ok(client)
@@ -127,13 +113,11 @@ where
 {
     let (tx, rx) = oneshot::channel();
     tokio_rt().spawn(async move {
-        let res = fut.await.map_err(|e| e.to_string());
-        let _ = tx.send(res);
+        let _ = tx.send(fut.await.map_err(|e| e.to_string()));
     });
     Later::new(async move {
         match rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Err(err),
+            Ok(res) => res,
             Err(_) => Err("background task cancelled".to_string()),
         }
     })
@@ -143,9 +127,19 @@ fn spawn_json_later<F>(fut: F) -> Later<String>
 where
     F: std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
 {
-    spawn_later(async move {
-        let val = fut.await?;
-        Ok(val.to_string())
+    spawn_later(async move { Ok(fut.await?.to_string()) })
+}
+
+fn spawn_blocking_json<T, F>(work: F) -> Later<String>
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+{
+    spawn_json_later(async move {
+        let value = tokio::task::spawn_blocking(work)
+            .await
+            .map_err(|e| anyhow::anyhow!("join error: {e}"))??;
+        serde_json::to_value(value).map_err(Into::into)
     })
 }
 
@@ -163,34 +157,22 @@ pub struct MiuMiuNative;
 impl MiuMiuNative {
     /// Returns `{ needsSetup, appearance, dataRoot, setupProviders }` for startup routing.
     pub fn get_launch_state() -> Later<String> {
-        spawn_json_later(async {
-            let payload = tokio::task::spawn_blocking(|| current_host().launch_state())
-                .await
-                .map_err(|e| anyhow::anyhow!("join error: {e}"))??;
-            serde_json::to_value(payload).map_err(Into::into)
-        })
+        spawn_blocking_json(|| current_host().launch_state())
     }
 
     /// Saves first-run setup configuration and resets any stale daemon client cache.
     pub fn submit_setup(payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let payload: Value =
-                serde_json::from_str(&payload_json).context("invalid setup JSON")?;
-            reset_cached_client();
-            tokio::task::spawn_blocking(move || current_host().submit_setup(payload))
-                .await
-                .map_err(|e| anyhow::anyhow!("join error: {e}"))?
+        reset_cached_client();
+        spawn_blocking_json(move || {
+            let payload: Value = serde_json::from_str(&payload_json).context("invalid setup JSON")?;
+            current_host().submit_setup(payload)
         })
     }
 
     /// Skips initial model provider setup so the desktop can enter the main workspace immediately.
     pub fn skip_setup() -> Later<String> {
-        spawn_json_later(async move {
-            reset_cached_client();
-            tokio::task::spawn_blocking(|| current_host().skip_setup())
-                .await
-                .map_err(|e| anyhow::anyhow!("join error: {e}"))?
-        })
+        reset_cached_client();
+        spawn_blocking_json(|| current_host().skip_setup())
     }
 
     /// Starts or connects to the local MiuMiu daemon and returns `{ bootstrap, settings }`.
@@ -199,138 +181,35 @@ impl MiuMiuNative {
             let client = ensure_client_async().await?;
             let (bootstrap, settings) =
                 tokio::try_join!(client.get_json("/v1/bootstrap"), client.get_json("/v1/settings"))?;
-            Ok(json!({
-                "bootstrap": bootstrap,
-                "settings": settings,
-            }))
+            Ok(json!({ "bootstrap": bootstrap, "settings": settings }))
         })
     }
 
-    /// Lists all durable projects (`GET /v1/projects`).
-    pub fn list_projects() -> Later<String> {
-        spawn_json_later(async {
-            let client = ensure_client_async().await?;
-            let val = client.get_json("/v1/projects").await?;
-            Ok(val.get("projects").cloned().unwrap_or(val))
-        })
-    }
-
-    /// Creates a new project (`POST /v1/projects`).
-    pub fn create_project(payload_json: String) -> Later<String> {
+    /// Executes an authenticated JSON request (`GET`/`POST`/`PATCH`/`DELETE`) against a relative daemon path.
+    pub fn daemon_request(
+        method: String,
+        path: String,
+        payload_json: Option<String>,
+    ) -> Later<String> {
         spawn_json_later(async move {
+            let method = parse_http_method(&method)?;
+            validate_daemon_path(&path)?;
+            let body = payload_json
+                .as_deref()
+                .map(serde_json::from_str::<Value>)
+                .transpose()
+                .context("invalid daemonRequest JSON payload")?;
             let client = ensure_client_async().await?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid createProject payload")?;
-            client
-                .send_json(reqwest::Method::POST, "/v1/projects", &body)
-                .await
-        })
-    }
-
-    /// Updates a project (`PATCH /v1/projects/{project_id}`).
-    pub fn update_project(project_id: String, payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&project_id)?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid updateProject payload")?;
-            client
-                .send_json(reqwest::Method::PATCH, &format!("/v1/projects/{encoded}"), &body)
-                .await
-        })
-    }
-
-    /// Deletes a project (`DELETE /v1/projects/{project_id}`).
-    pub fn delete_project(project_id: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&project_id)?;
-            client
-                .send_json(
-                    reqwest::Method::DELETE,
-                    &format!("/v1/projects/{encoded}"),
-                    &json!({}),
-                )
-                .await
+            client.request_json(method, &path, body.as_ref()).await
         })
     }
 
     /// Loads a paginated session snapshot and computes per-turn file/image artifacts.
     pub fn load_session(session_id: String, workspace_root: String) -> Later<String> {
         spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            client.load_session(&session_id, &workspace_root).await
-        })
-    }
-
-    /// Creates a new chat session (`POST /chat/new`), optionally scoped to a project.
-    pub fn create_session(payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid createSession payload")?;
-            client
-                .send_json(reqwest::Method::POST, "/chat/new", &body)
-                .await
-        })
-    }
-
-    /// Updates session title or project assignment (`PATCH /v1/sessions/{session_id}`).
-    pub fn update_session(session_id: String, payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&session_id)?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid updateSession payload")?;
-            client
-                .send_json(reqwest::Method::PATCH, &format!("/v1/sessions/{encoded}"), &body)
-                .await
-        })
-    }
-
-    /// Deletes a chat session (`DELETE /v1/sessions/{session_id}`).
-    pub fn delete_session(session_id: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&session_id)?;
-            client
-                .send_json(
-                    reqwest::Method::DELETE,
-                    &format!("/v1/sessions/{encoded}"),
-                    &json!({}),
-                )
-                .await
-        })
-    }
-
-    /// Clears a session's history (`POST /v1/sessions/{session_id}/clear`).
-    pub fn clear_session(session_id: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&session_id)?;
-            client
-                .send_json(
-                    reqwest::Method::POST,
-                    &format!("/v1/sessions/{encoded}/clear"),
-                    &json!({}),
-                )
-                .await
-        })
-    }
-
-    /// Forks a session up to an optional `upToRunId` (`POST /v1/sessions/{session_id}/fork`).
-    pub fn fork_session(session_id: String, payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let encoded = encode_segment(&session_id)?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid forkSession payload")?;
-            client
-                .send_json(
-                    reqwest::Method::POST,
-                    &format!("/v1/sessions/{encoded}/fork"),
-                    &body,
-                )
+            ensure_client_async()
+                .await?
+                .load_session(&session_id, &workspace_root)
                 .await
         })
     }
@@ -348,8 +227,7 @@ impl MiuMiuNative {
                 let client = ensure_client_async().await?;
                 let payload: Value =
                     serde_json::from_str(&payload_json).context("invalid sendMessage payload")?;
-                let res = client.stream_chat(&session_id, payload, ev_tx).await?;
-                Ok::<_, anyhow::Error>(res.to_string())
+                Ok::<_, anyhow::Error>(client.stream_chat(&session_id, payload, ev_tx).await?.to_string())
             }
             .await
             .map_err(|e| e.to_string());
@@ -359,105 +237,18 @@ impl MiuMiuNative {
             while let Some(ev) = ev_rx.recv().await {
                 on_event.post(ev);
             }
-            match res_rx.await {
-                Ok(res) => res,
-                Err(_) => Err("chat stream ended unexpectedly".to_string()),
-            }
+            res_rx
+                .await
+                .unwrap_or_else(|_| Err("chat stream ended unexpectedly".to_string()))
         })
     }
 
     /// Cancels the active turn on `session_id`.
     pub fn cancel_turn(session_id: String, request_id: Option<String>) -> Later<String> {
         spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            client.cancel_turn(&session_id, request_id.as_deref()).await
-        })
-    }
-
-    /// Truncates the session from `run_id` (`TruncateFrom`) and immediately streams the edited prompt.
-    pub fn edit_and_resubmit(
-        session_id: String,
-        run_id: String,
-        payload_json: String,
-        on_event: Callback<String>,
-    ) -> Later<String> {
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
-        let (res_tx, res_rx) = oneshot::channel::<Result<String, String>>();
-        tokio_rt().spawn(async move {
-            let outcome = async {
-                let client = ensure_client_async().await?;
-                let payload: Value =
-                    serde_json::from_str(&payload_json).context("invalid editAndResubmit payload")?;
-                let res = client
-                    .edit_and_resubmit(&session_id, &run_id, payload, ev_tx)
-                    .await?;
-                Ok::<_, anyhow::Error>(res.to_string())
-            }
-            .await
-            .map_err(|e| e.to_string());
-            let _ = res_tx.send(outcome);
-        });
-        Later::new(async move {
-            while let Some(ev) = ev_rx.recv().await {
-                on_event.post(ev);
-            }
-            match res_rx.await {
-                Ok(res) => res,
-                Err(_) => Err("editAndResubmit stream ended unexpectedly".to_string()),
-            }
-        })
-    }
-
-    /// Updates the live chat route (`provider`, `model`, optional `reasoningEffort`).
-    pub fn set_chat_route(payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid setChatRoute payload")?;
-            client
-                .send_json(reqwest::Method::POST, "/v1/models/chat-route", &body)
-                .await
-        })
-    }
-
-    /// Lists workspace files scoped to `projectId` / `sessionId` (`GET /v1/workspace/files`).
-    pub fn list_workspace_files(
-        project_id: Option<String>,
-        session_id: Option<String>,
-        query: Option<String>,
-    ) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let mut params = Vec::new();
-            if let Some(pid) = project_id.filter(|s| !s.is_empty()) {
-                params.push(("projectId", pid));
-            }
-            if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
-                params.push(("sessionId", sid));
-            }
-            if let Some(q) = query.filter(|s| !s.is_empty()) {
-                params.push(("query", q));
-            }
-            client.get_json_query("/v1/workspace/files", &params).await
-        })
-    }
-
-    /// Reads the current persisted settings snapshot (`GET /v1/settings`, secrets masked).
-    pub fn get_settings() -> Later<String> {
-        spawn_json_later(async {
-            let client = ensure_client_async().await?;
-            client.get_json("/v1/settings").await
-        })
-    }
-
-    /// Persists settings (`POST /v1/settings`) and returns `{ saved, restartRequired, settings }`.
-    pub fn update_settings(payload_json: String) -> Later<String> {
-        spawn_json_later(async move {
-            let client = ensure_client_async().await?;
-            let body: Value =
-                serde_json::from_str(&payload_json).context("invalid updateSettings payload")?;
-            client
-                .send_json(reqwest::Method::POST, "/v1/settings", &body)
+            ensure_client_async()
+                .await?
+                .cancel_turn(&session_id, request_id.as_deref())
                 .await
         })
     }
@@ -475,11 +266,7 @@ impl MiuMiuNative {
                 Ok(client) => client.stream_events(&session_id, ev_tx, cancel_rx).await,
                 Err(error) => {
                     let _ = ev_tx.send(
-                        json!({
-                            "type": "stream_error",
-                            "message": error.to_string(),
-                        })
-                        .to_string(),
+                        json!({ "type": "stream_error", "message": error.to_string() }).to_string(),
                     );
                 }
             }
@@ -497,8 +284,7 @@ impl MiuMiuNative {
     /// Opens the native file picker and returns JSON-encoded `AttachmentRef[]`.
     pub fn pick_files(multiple: bool) -> Later<String> {
         Later::new(async move {
-            let picked = pick_paths(OpenDialog::files().multiple(multiple)).await?;
-            let refs = match picked {
+            let refs = match pick_paths(OpenDialog::files().multiple(multiple)).await? {
                 Some(paths) => attachments_from_paths(paths),
                 None => Vec::new(),
             };
@@ -538,7 +324,7 @@ impl MiuMiuNative {
         })
     }
 
-    /// Reads a local image (<= 10 MiB) within `workspace_root` into a `data:<mime>;base64,...` URI for safe thumbnail preview.
+    /// Reads a local image (<= 10 MiB) within `workspace_root` into a `data:<mime>;base64,...` URI.
     pub fn read_image_data_url(path: String, workspace_root: String) -> Later<Option<String>> {
         spawn_later(async move {
             tokio::task::spawn_blocking(move || read_image_data_url(&path, &workspace_root))
@@ -557,7 +343,7 @@ fn resolve_confined_open_path(path: &str, workspace_root: &str) -> Result<PathBu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -566,52 +352,15 @@ mod tests {
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-    struct MockHost {
-        conn: DaemonConnection,
-        needs_setup: AtomicBool,
-    }
-
-    impl DaemonHost for MockHost {
-        fn data_root(&self) -> String {
-            self.conn.data_root.clone()
-        }
-        fn config_needs_setup(&self) -> bool {
-            self.needs_setup.load(Ordering::SeqCst)
-        }
-        fn setup_providers(&self) -> Vec<SetupProviderOption> {
-            vec![SetupProviderOption {
-                id: "openai".into(),
-                label: "OpenAI".into(),
-                uses_subscription: false,
-                default_base_url: "https://api.openai.com/v1".into(),
-                default_model: "gpt-4o".into(),
-            }]
-        }
-        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
-            Ok(self.conn.clone())
-        }
-        fn submit_setup(&self, _payload: Value) -> anyhow::Result<Value> {
-            self.needs_setup.store(false, Ordering::SeqCst);
-            Ok(json!({ "saved": true, "restartRequired": false }))
-        }
-        fn skip_setup(&self) -> anyhow::Result<Value> {
-            self.needs_setup.store(false, Ordering::SeqCst);
-            Ok(json!({ "saved": true, "restartRequired": false }))
-        }
-        fn initial_appearance(&self) -> String {
-            "system".into()
-        }
-    }
-
-    struct CapturedRequest {
-        method: String,
-        path: String,
+    pub(crate) struct CapturedRequest {
+        pub(crate) method: String,
+        pub(crate) path: String,
         head: String,
         body: String,
     }
 
     impl CapturedRequest {
-        fn header(&self, name: &str) -> Option<&str> {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
             self.head.lines().skip(1).find_map(|line| {
                 let (k, v) = line.split_once(':')?;
                 k.eq_ignore_ascii_case(name).then_some(v.trim())
@@ -619,865 +368,386 @@ mod tests {
         }
     }
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let header_end;
-        loop {
+    pub(crate) async fn read_http_request(socket: &mut tokio::net::TcpStream) -> CapturedRequest {
+        let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+        let header_end = loop {
             let n = socket.read(&mut tmp).await.unwrap();
             if n == 0 {
-                return CapturedRequest {
-                    method: String::new(),
-                    path: String::new(),
-                    head: String::new(),
-                    body: String::new(),
-                };
+                return CapturedRequest { method: String::new(), path: String::new(), head: String::new(), body: String::new() };
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = pos + 4;
-                break;
+                break pos + 4;
             }
-        }
+        };
         let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
         let content_len = head
             .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
+            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()))
             .unwrap_or(0);
         while buf.len() < header_end + content_len {
             let n = socket.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             buf.extend_from_slice(&tmp[..n]);
         }
-        let first_line = head.lines().next().unwrap_or("");
-        let mut parts = first_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_string();
-        let path = parts.next().unwrap_or("").to_string();
-        let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string();
+        let mut parts = head.lines().next().unwrap_or("").split_whitespace();
         CapturedRequest {
-            method,
-            path,
+            method: parts.next().unwrap_or("").to_string(),
+            path: parts.next().unwrap_or("").to_string(),
             head,
-            body,
+            body: String::from_utf8_lossy(&buf[header_end..header_end + content_len]).to_string(),
         }
     }
 
-    fn json_http_response(body: &Value) -> String {
+    pub(crate) fn json_http_response(body: &Value, extra_headers: &str) -> String {
         let text = body.to_string();
-        format!(
-            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            text.len(),
-            text
-        )
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{text}", text.len())
+    }
+
+    pub(crate) fn setup_host_paths(prefix: &str) -> (PathBuf, plugin_config::RuntimePaths, String) {
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef".to_string();
+        let cap_path = paths.memory_operator_capability();
+        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
+        (dir, paths, cap)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn spawn_sleep_child(pid_file: Option<&str>) -> std::process::Child {
+        use std::process::{Command, Stdio};
+        let child = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        if let Some(pf) = pid_file {
+            std::fs::write(pf, format!("{}\n", child.id())).unwrap();
+        }
+        child
+    }
+
+    struct MockHost {
+        conn: DaemonConnection,
+        needs_setup: AtomicBool,
+    }
+
+    impl DaemonHost for MockHost {
+        fn launch_state(&self) -> anyhow::Result<LaunchState> {
+            Ok(LaunchState {
+                needs_setup: self.needs_setup.load(Ordering::SeqCst),
+                appearance: "system".into(),
+                data_root: self.conn.data_root.clone(),
+                setup_providers: vec![SetupProviderOption {
+                    id: "openai".into(), label: "OpenAI".into(), uses_subscription: false,
+                    default_base_url: "https://api.openai.com/v1".into(), default_model: "gpt-4o".into(),
+                }],
+            })
+        }
+        fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> { Ok(self.conn.clone()) }
+        fn submit_setup(&self, _: Value) -> anyhow::Result<Value> { self.needs_setup.store(false, Ordering::SeqCst); Ok(json!({ "saved": true, "restartRequired": false })) }
+        fn skip_setup(&self) -> anyhow::Result<Value> { self.needs_setup.store(false, Ordering::SeqCst); Ok(json!({ "saved": true, "restartRequired": false })) }
     }
 
     #[test]
-    fn host_setup_and_attachments_helpers_work() {
+    fn host_attachments_and_daemon_request_guards_work() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("miumiu-native-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let dir = base.join("workspace");
-        let outside = base.join("outside");
+        let (dir, outside) = (base.join("workspace"), base.join("outside"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        let img = dir.join("map.png");
-        let pdf = dir.join("A week in Paris.pdf");
-        let outside_img = outside.join("secret.png");
-        let outside_svg = outside.join("secret.svg");
+        let (img, pdf, outside_img, outside_svg) = (
+            dir.join("map.png"), dir.join("A week in Paris.pdf"), outside.join("secret.png"), outside.join("secret.svg"),
+        );
         std::fs::write(&img, [0x89, b'P', b'N', b'G']).unwrap();
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
         std::fs::write(&outside_img, [0x89, b'P', b'N', b'G']).unwrap();
         std::fs::write(&outside_svg, b"<svg/>").unwrap();
         #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&outside_img, dir.join("escape.png")).unwrap();
-        }
+        std::os::unix::fs::symlink(&outside_img, dir.join("escape.png")).unwrap();
 
         let refs = attachments_from_paths(vec![img.clone(), pdf.clone()]);
-        assert_eq!(refs.len(), 2);
-        assert!(refs[0].is_image);
-        assert_eq!(refs[0].mime_type.as_deref(), Some("image/png"));
-        assert!(!refs[1].is_image);
-        assert_eq!(refs[1].mime_type.as_deref(), Some("application/pdf"));
+        assert_eq!((refs.len(), refs[0].is_image, refs[0].mime_type.as_deref()), (2, true, Some("image/png")));
+        assert_eq!((refs[1].is_image, refs[1].mime_type.as_deref()), (false, Some("application/pdf")));
 
-        let ws_str = dir.to_str().unwrap();
-        let data_url = read_image_data_url(img.to_str().unwrap(), ws_str)
-            .unwrap()
-            .unwrap();
-        assert!(data_url.starts_with("data:image/png;base64,"));
-        assert_eq!(
-            read_image_data_url(pdf.to_str().unwrap(), ws_str).unwrap(),
-            None
-        );
-        assert_eq!(
-            read_image_data_url(outside_img.to_str().unwrap(), ws_str).unwrap(),
-            None
-        );
-        assert_eq!(
-            read_image_data_url(outside_svg.to_str().unwrap(), ws_str).unwrap(),
-            None
-        );
+        let ws = dir.to_str().unwrap();
+        assert!(read_image_data_url(img.to_str().unwrap(), ws).unwrap().unwrap().starts_with("data:image/png;base64,"));
+        for bad in [&pdf, &outside_img, &outside_svg] {
+            assert_eq!(read_image_data_url(bad.to_str().unwrap(), ws).unwrap(), None);
+        }
         #[cfg(unix)]
         {
-            assert_eq!(
-                read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws_str).unwrap(),
-                None
-            );
-            assert!(resolve_confined_open_path("escape.png", ws_str).is_err());
+            assert_eq!(read_image_data_url(dir.join("escape.png").to_str().unwrap(), ws).unwrap(), None);
+            assert!(resolve_confined_open_path("escape.png", ws).is_err());
         }
-        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws_str).is_ok());
-        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws_str).is_err());
+        assert!(resolve_confined_open_path(img.to_str().unwrap(), ws).is_ok());
+        assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws).is_err());
+
+        for m in ["PUT", "HEAD", "get"] { assert!(parse_http_method(m).is_err()); }
+        for m in ["GET", "POST", "PATCH", "DELETE"] { assert!(parse_http_method(m).is_ok()); }
+        for bad in ["v1/projects", "//evil.example/x", "/v1/../secret", "/v1/%2e%2e/secret", "/v1/./secret", "http://127.0.0.1/x", "/v1/x y", "/v1/x\\y", "/v1/x#frag"] {
+            assert!(validate_daemon_path(bad).is_err(), "{bad} should fail");
+        }
+        assert!(validate_daemon_path("/v1/projects?q=1").is_ok());
 
         let host = Arc::new(MockHost {
-            conn: DaemonConnection {
-                base_url: "http://127.0.0.1:1".into(),
-                auth_token: None,
-                memory_operator_capability: "cap-test".into(),
-                data_root: dir.to_string_lossy().into_owned(),
-            },
+            conn: DaemonConnection { base_url: "http://127.0.0.1:1".into(), auth_token: None, memory_operator_capability: "cap-test".into(), data_root: dir.to_string_lossy().into_owned() },
             needs_setup: AtomicBool::new(true),
         });
         install_host(host.clone());
-        assert!(host.config_needs_setup());
-        let saved = host.submit_setup(json!({})).unwrap();
-        assert_eq!(saved["saved"], true);
-        assert!(!host.config_needs_setup());
-
+        assert!(host.launch_state().unwrap().needs_setup);
+        assert_eq!(host.submit_setup(json!({})).unwrap()["saved"], true);
+        assert!(!host.launch_state().unwrap().needs_setup);
         reset_host();
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
-    async fn daemon_http_client_loads_artifacts_streams_sse_and_truncates_on_edit() {
+    async fn daemon_http_client_loads_artifacts_streams_sse_and_validates_payloads() {
         let dir = std::env::temp_dir().join(format!("miumiu-native-http-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("A week in Paris.pdf");
         std::fs::write(&pdf, b"%PDF-1.4").unwrap();
         let ws = dir.to_string_lossy().into_owned();
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
         let server_task = tokio::spawn(async move {
-            let mut seen_truncate = false;
-            let mut seen_cancel = false;
-            let mut seen_chat_payloads: Vec<Value> = Vec::new();
-            let mut seen_headers_ok = true;
+            let (mut seen_truncate, mut seen_cancel, mut seen_headers_ok, mut payloads) = (false, false, true, Vec::<Value>::new());
             for _ in 0..6 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
-                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap")
-                    || req.header(daemon::DAEMON_API_VERSION_HEADER) != Some("2")
-                {
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER) != Some("cap") || req.header(daemon::DAEMON_API_VERSION_HEADER) != Some("2") {
                     seen_headers_ok = false;
                 }
-                let response = if req.method == "GET" && req.path.starts_with("/v1/sessions/s1") {
-                    let body = json!({
-                        "sessionId": "s1",
-                        "tools": [],
-                        "conversations": [{
-                            "schemaVersion": 1,
-                            "sessionId": "s1",
-                            "runId": "r1",
-                            "runKind": "chat",
-                            "status": "completed",
-                            "disposition": "visible",
-                            "startedAtTs": 1000,
-                            "completedAtTs": 10000,
-                            "elapsedMs": 9000,
-                            "error": null,
+                let resp = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", p) if p.starts_with("/v1/sessions/s1") => json_http_response(&json!({
+                        "sessionId": "s1", "tools": [],
+                        "conversations": [{ "schemaVersion": 1, "sessionId": "s1", "runId": "r1", "runKind": "chat", "status": "completed", "disposition": "visible", "startedAtTs": 1000, "completedAtTs": 10000, "elapsedMs": 9000, "error": null,
                             "items": [
-                                {
-                                    "itemId": "r1:0",
-                                    "sequence": 0,
-                                    "revision": 1,
-                                    "status": "completed",
-                                    "startedAtTs": 1000,
-                                    "completedAtTs": 1000,
-                                    "content": { "type": "user_message", "text": "Plan Paris" }
-                                },
-                                {
-                                    "itemId": "r1:1",
-                                    "sequence": 1,
-                                    "revision": 1,
-                                    "status": "completed",
-                                    "startedAtTs": 1000,
-                                    "completedAtTs": 10000,
-                                    "content": {
-                                        "type": "assistant_message",
-                                        "text": "Open [A week in Paris.pdf](A%20week%20in%20Paris.pdf) now."
-                                    }
-                                }
-                            ]
-                        }]
-                    });
-                    json_http_response(&body)
-                } else if req.method == "GET" && req.path == "/v1/projects" {
-                    json_http_response(&json!({ "projects": [{ "id": "p1", "name": "Paris" }] }))
-                } else if req.method == "POST" && req.path == "/v1/sessions/s1/history" {
-                    seen_truncate = req.body.contains("truncate_from") && req.body.contains("r1");
-                    json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }))
-                } else if req.method == "POST" && req.path == "/chat" {
-                    let parsed: Value = serde_json::from_str(&req.body).unwrap();
-                    seen_chat_payloads.push(parsed);
-                    let sse = concat!(
-                        "event: reasoning\ndata: Thinking...\n\n",
-                        "event: text_delta\ndata: Updated reply\n\n",
-                        "event: done\ndata: stop\n\n"
-                    );
-                    format!(
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nx-miumiu-request-id: req-xyz\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
-                        sse.len(),
-                        sse
-                    )
-                } else if req.method == "POST" && req.path == "/chat/s1/cancel" {
-                    seen_cancel = true;
-                    json_http_response(&json!({ "ok": true }))
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                        .to_string()
+                                { "itemId": "r1:0", "sequence": 0, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 1000, "content": { "type": "user_message", "text": "Plan Paris" } },
+                                { "itemId": "r1:1", "sequence": 1, "revision": 1, "status": "completed", "startedAtTs": 1000, "completedAtTs": 10000, "content": { "type": "assistant_message", "text": "Open [A week in Paris.pdf](A%20week%20in%20Paris.pdf) now." } }
+                            ] }]
+                    }), ""),
+                    ("GET", "/v1/projects") => json_http_response(&json!({ "projects": [{ "id": "p1", "name": "Paris" }] }), ""),
+                    ("POST", "/v1/sessions/s1/history") => { seen_truncate = req.body.contains("truncate_from") && req.body.contains("r1"); json_http_response(&json!({ "input": "Plan Paris", "removedMessages": 1 }), "") }
+                    ("POST", "/chat") => {
+                        payloads.push(serde_json::from_str(&req.body).unwrap());
+                        let sse = "event: reasoning\ndata: Thinking...\n\nevent: text_delta\ndata: Updated reply\n\nevent: done\ndata: stop\n\n";
+                        format!("HTTP/1.1 200 OK\r\nConnection: close\r\nx-miumiu-request-id: req-xyz\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{sse}", sse.len())
+                    }
+                    ("POST", "/chat/s1/cancel") => { seen_cancel = true; json_http_response(&json!({ "ok": true }), "") }
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
-                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.write_all(resp.as_bytes()).await.unwrap();
             }
-            (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok)
+            (seen_truncate, seen_cancel, payloads, seen_headers_ok)
         });
 
         let client = DaemonHttpClient::new(DaemonConnection {
-            base_url: format!("http://{addr}"),
-            auth_token: Some("tok".into()),
-            memory_operator_capability: "cap".into(),
-            data_root: ws.clone(),
+            base_url: format!("http://{addr}"), auth_token: Some("tok".into()), memory_operator_capability: "cap".into(), data_root: ws.clone(),
         });
-
         let session = client.load_session("s1", &ws).await.unwrap();
-        assert_eq!(session["turns"][0]["artifacts"][0]["name"], "A week in Paris.pdf");
-        assert_eq!(session["turns"][0]["elapsedMs"], 9000);
-
-        let projects_raw = client.get_json("/v1/projects").await.unwrap();
-        assert_eq!(
-            projects_raw.get("projects").cloned().unwrap()[0]["id"],
-            "p1"
-        );
+        assert_eq!((session["turns"][0]["artifacts"][0]["name"].as_str(), session["turns"][0]["elapsedMs"].as_u64()), (Some("A week in Paris.pdf"), Some(9000)));
+        assert_eq!(client.get_json("/v1/projects").await.unwrap()["projects"][0]["id"], "p1");
 
         let (tx_send, _rx_send) = mpsc::unbounded_channel();
-        client
-            .stream_chat(
-                "s1",
-                json!({
-                    "text": "Attach this",
-                    "attachments": [{
-                        "path": pdf.to_string_lossy(),
-                        "name": "A week in Paris.pdf",
-                        "mimeType": "application/pdf",
-                        "sizeBytes": 8,
-                        "isImage": false,
-                    }]
-                }),
-                tx_send,
-            )
-            .await
-            .unwrap();
+        client.stream_chat("s1", json!({ "text": "Attach this", "attachments": [{ "path": pdf.to_string_lossy(), "name": "A week in Paris.pdf", "mimeType": "application/pdf", "sizeBytes": 8, "isImage": false }] }), tx_send).await.unwrap();
+        client.request_json(reqwest::Method::POST, "/v1/sessions/s1/history", Some(&json!({ "operation": "truncate_from", "runId": "r1" }))).await.unwrap();
 
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let res = client
-            .edit_and_resubmit("s1", "r1", json!({ "text": "Edited Paris" }), tx)
-            .await
-            .unwrap();
+        let res = client.stream_chat("s1", json!({ "text": "Edited Paris" }), tx).await.unwrap();
         assert_eq!(res["requestId"], "req-xyz");
-        let mut types = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            let v: Value = serde_json::from_str(&ev).unwrap();
-            types.push(v["type"].as_str().unwrap().to_string());
-        }
+        let types: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|ev| serde_json::from_str::<Value>(&ev).unwrap()["type"].as_str().unwrap().to_string()).collect();
         assert_eq!(types, vec!["request_started", "reasoning", "text_delta", "done"]);
-
         client.cancel_turn("s1", Some("req-xyz")).await.unwrap();
 
-        let (seen_truncate, seen_cancel, seen_chat_payloads, seen_headers_ok) =
-            server_task.await.unwrap();
-        assert!(seen_truncate);
-        assert!(seen_cancel);
-        assert!(seen_headers_ok);
-        assert_eq!(seen_chat_payloads.len(), 2);
-        assert!(seen_chat_payloads[0].get("text").is_none());
-        assert_eq!(seen_chat_payloads[0]["message"], "Attach this");
-        assert_eq!(seen_chat_payloads[0]["canonicalMessage"], "Attach this");
-        assert_eq!(seen_chat_payloads[0]["modelMessage"], "Attach this");
-        assert_eq!(seen_chat_payloads[0]["attachments"].as_array().unwrap().len(), 1);
-        assert!(seen_chat_payloads[1].get("text").is_none());
-        assert_eq!(seen_chat_payloads[1]["message"], "Edited Paris");
-        assert_eq!(seen_chat_payloads[1]["canonicalMessage"], "Edited Paris");
-        assert_eq!(seen_chat_payloads[1]["modelMessage"], "Edited Paris");
+        let (seen_truncate, seen_cancel, payloads, seen_headers_ok) = server_task.await.unwrap();
+        assert!(seen_truncate && seen_cancel && seen_headers_ok && payloads.len() == 2);
+        for (idx, expected) in ["Attach this", "Edited Paris"].iter().enumerate() {
+            assert!(payloads[idx].get("text").is_none());
+            assert_eq!((&payloads[idx]["message"], &payloads[idx]["canonicalMessage"], &payloads[idx]["modelMessage"]), (&json!(expected), &json!(expected), &json!(expected)));
+        }
+        assert_eq!(payloads[0]["attachments"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    struct MockSetupServerHandle {
-        port: u16,
-        seen_setup_req: Arc<Mutex<Option<Value>>>,
-        shutdown_tx: tokio::sync::oneshot::Sender<()>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> MockSetupServerHandle {
+    fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> (u16, Arc<Mutex<Option<Value>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
-        let expected_root = paths.root.clone();
-        let cap_owned = cap.to_string();
-        let configured = Arc::new(AtomicBool::new(false));
-        let configured_srv = configured.clone();
-        let seen_setup_req = Arc::new(Mutex::new(None::<Value>));
-        let seen_setup_req_srv = seen_setup_req.clone();
-
+        let (expected_root, cap_owned) = (paths.root.clone(), cap.to_string());
+        let (configured, seen_setup_req) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<Value>)));
+        let (configured_srv, seen_srv) = (configured.clone(), seen_setup_req.clone());
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
         let task = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            addr_tx.send(addr).unwrap();
+            addr_tx.send(listener.local_addr().unwrap().port()).unwrap();
             loop {
-                let socket = tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    accepted = listener.accept() => accepted.unwrap().0,
-                };
-                let mut socket = socket;
+                let mut socket = tokio::select! { _ = &mut shutdown_rx => break, acc = listener.accept() => acc.unwrap().0 };
                 let req = read_http_request(&mut socket).await;
-                let response = if req.method == "GET" && req.path == "/health" {
-                    let st = if configured_srv.load(Ordering::SeqCst) {
-                        "ok"
-                    } else {
-                        "setup"
-                    };
-                    let body = json!({ "status": st }).to_string();
-                    let proof_header = req
-                        .header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER)
-                        .map(|nonce| {
-                            let proof = miumiu_contracts::daemon::daemon_identity_proof(
-                                &cap_owned,
-                                daemon::DAEMON_API_VERSION,
-                                &expected_root,
-                                nonce,
-                            );
-                            format!(
-                                "{}: {proof}\r\n",
-                                miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER
-                            )
-                        })
-                        .unwrap_or_default();
-                    format!(
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n{proof_header}Content-Length: {}\r\n\r\n{}",
-                        body.len(),
-                        body
-                    )
-                } else if req.method == "GET" && req.path == "/v1/setup/status" {
-                    assert_eq!(
-                        req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER),
-                        Some(cap_owned.as_str())
-                    );
-                    assert_eq!(req.header(daemon::DAEMON_API_VERSION_HEADER), Some("2"));
-                    json_http_response(&json!({
-                        "apiVersion": 2,
-                        "dataRoot": expected_root,
-                        "needsSetup": !configured_srv.load(Ordering::SeqCst),
-                        "appearance": "dark",
-                        "setupProviders": [{
-                            "id": "openai",
-                            "label": "OpenAI",
-                            "usesSubscription": false,
-                            "defaultBaseUrl": "https://api.openai.com/v1",
-                            "defaultModel": "gpt-4o"
-                        }]
-                    }))
-                } else if req.method == "POST" && req.path == "/v1/setup" {
-                    let body: Value = serde_json::from_str(&req.body).unwrap();
-                    *seen_setup_req_srv.lock().unwrap() = Some(body);
-                    configured_srv.store(true, Ordering::SeqCst);
-                    json_http_response(&json!({ "saved": true, "restartRequired": false }))
-                } else if req.method == "POST" && req.path == "/v1/setup/skip" {
-                    let body: Value = serde_json::from_str(&req.body).unwrap();
-                    *seen_setup_req_srv.lock().unwrap() = Some(body);
-                    configured_srv.store(true, Ordering::SeqCst);
-                    json_http_response(&json!({ "saved": true, "restartRequired": false }))
-                } else if req.method == "GET" && req.path == "/v1/bootstrap" {
-                    json_http_response(&json!({
-                        "apiVersion": 2,
-                        "dataRoot": expected_root,
-                    }))
-                } else {
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                        .to_string()
+                let response = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/health") => {
+                        let st = if configured_srv.load(Ordering::SeqCst) { "ok" } else { "setup" };
+                        let proof_hdr = req.header(miumiu_contracts::daemon::DAEMON_HEALTH_NONCE_HEADER).map(|nonce| {
+                            let proof = miumiu_contracts::daemon::daemon_identity_proof(&cap_owned, daemon::DAEMON_API_VERSION, &expected_root, nonce);
+                            format!("{}: {proof}\r\n", miumiu_contracts::daemon::DAEMON_IDENTITY_PROOF_HEADER)
+                        }).unwrap_or_default();
+                        json_http_response(&json!({ "status": st }), &proof_hdr)
+                    }
+                    ("GET", "/v1/setup/status") => {
+                        assert_eq!((req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER), req.header(daemon::DAEMON_API_VERSION_HEADER)), (Some(cap_owned.as_str()), Some("2")));
+                        json_http_response(&json!({
+                            "apiVersion": 2, "dataRoot": expected_root, "needsSetup": !configured_srv.load(Ordering::SeqCst), "appearance": "dark",
+                            "setupProviders": [{ "id": "openai", "label": "OpenAI", "usesSubscription": false, "defaultBaseUrl": "https://api.openai.com/v1", "defaultModel": "gpt-4o" }]
+                        }), "")
+                    }
+                    ("POST", "/v1/setup" | "/v1/setup/skip") => {
+                        *seen_srv.lock().unwrap() = Some(serde_json::from_str(&req.body).unwrap());
+                        configured_srv.store(true, Ordering::SeqCst);
+                        json_http_response(&json!({ "saved": true, "restartRequired": false }), "")
+                    }
+                    ("GET", "/v1/bootstrap") => json_http_response(&json!({ "apiVersion": 2, "dataRoot": expected_root }), ""),
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
                 };
                 socket.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let addr = addr_rx.recv().unwrap();
-        MockSetupServerHandle {
-            port: addr.port(),
-            seen_setup_req,
-            shutdown_tx,
-            task,
-        }
+        (addr_rx.recv().unwrap(), seen_setup_req, shutdown_tx, task)
     }
 
     #[test]
-    fn local_daemon_host_reads_setup_status_and_submits_setup() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-local-host-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
-        let server = start_mock_setup_server(&paths, cap);
-        std::fs::write(
-            &paths.config,
-            json!({ "daemon": { "port": server.port } }).to_string(),
-        )
-        .unwrap();
-
-        let host = LocalDaemonHost::with_paths(paths);
-        let state = host.launch_state().unwrap();
-        assert!(state.needs_setup);
-        assert_eq!(state.appearance, "dark");
-        assert_eq!(state.setup_providers.len(), 1);
-        assert_eq!(state.setup_providers[0].id, "openai");
-
-        let resp = host
-            .submit_setup(json!({
-                "provider": "openai",
-                "apiKey": "sk-local-test",
-                "baseUrl": "",
-                "model": ""
-            }))
-            .unwrap();
-        assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
-
-        let setup_body = server.seen_setup_req.lock().unwrap().clone().unwrap();
-        assert_eq!(setup_body["provider"], "openai");
-        assert_eq!(setup_body["apiKey"], "sk-local-test");
-        assert_eq!(setup_body["model"], "gpt-4o");
-        assert_eq!(setup_body["addCuaMcp"], false);
-        assert!(setup_body.get("cuaPath").is_some());
-
-        let conn = host.ensure_daemon().unwrap();
-        assert_eq!(conn.memory_operator_capability, cap);
-
-        let _ = server.shutdown_tx.send(());
-        tokio_rt().block_on(server.task).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_daemon_host_reads_setup_status_and_skips_setup() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-local-skip-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
-        let server = start_mock_setup_server(&paths, cap);
-        std::fs::write(
-            &paths.config,
-            json!({ "daemon": { "port": server.port } }).to_string(),
-        )
-        .unwrap();
-
-        let host = LocalDaemonHost::with_paths(paths);
-        let state = host.launch_state().unwrap();
-        assert!(state.needs_setup);
-
-        let resp = host.skip_setup().unwrap();
-        assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
-        assert_eq!(server.seen_setup_req.lock().unwrap().clone(), Some(json!({})));
-
-        let conn = host.ensure_daemon().unwrap();
-        assert_eq!(conn.memory_operator_capability, cap);
-
-        let _ = server.shutdown_tx.send(());
-        tokio_rt().block_on(server.task).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_daemon_host_setup_works_inside_spawn_blocking_on_tokio_runtime() {
+    fn local_daemon_host_setup_and_skip_work_with_spawn_blocking() {
         let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "miumiu-native-spawn-blocking-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
+        let (dir1, paths1, cap1) = setup_host_paths("miumiu-native-local-host");
+        let (port1, seen1, tx1, task1) = start_mock_setup_server(&paths1, &cap1);
+        std::fs::write(&paths1.config, json!({ "daemon": { "port": port1 } }).to_string()).unwrap();
 
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
-        let server = start_mock_setup_server(&paths, cap);
-        std::fs::write(
-            &paths.config,
-            json!({ "daemon": { "port": server.port } }).to_string(),
-        )
-        .unwrap();
-
-        install_host(Arc::new(LocalDaemonHost::with_paths(paths)));
-        let outcome = tokio_rt().block_on(async {
-            tokio_rt()
-                .spawn(async move {
-                    let launch = tokio::task::spawn_blocking(|| current_host().launch_state())
-                        .await
-                        .unwrap()?;
-                    assert!(launch.needs_setup);
-                    let resp = tokio::task::spawn_blocking(|| {
-                        current_host().submit_setup(json!({
-                            "provider": "openai",
-                            "apiKey": "sk-tokio-worker",
-                            "baseUrl": "",
-                            "model": ""
-                        }))
-                    })
-                    .await
-                    .unwrap()?;
-                    assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
-                    reset_cached_client();
-                    let _client = ensure_client_async().await?;
-                    anyhow::Ok(())
-                })
-                .await
-                .unwrap()
-        });
+        install_host(Arc::new(LocalDaemonHost::with_paths(paths1)));
+        let setup_res = tokio_rt().block_on(tokio_rt().spawn(async move {
+            let st = tokio::task::spawn_blocking(|| current_host().launch_state()).await.unwrap()?;
+            assert!(st.needs_setup && st.appearance == "dark" && st.setup_providers[0].id == "openai");
+            let resp = tokio::task::spawn_blocking(|| current_host().submit_setup(json!({ "provider": "openai", "apiKey": "sk-local-test", "baseUrl": "", "model": "" }))).await.unwrap()?;
+            assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
+            reset_cached_client();
+            let _client = ensure_client_async().await?;
+            anyhow::Ok(())
+        })).unwrap();
         reset_host();
-        outcome.unwrap();
+        setup_res.unwrap();
+        let seen = seen1.lock().unwrap().clone().unwrap();
+        assert_eq!((seen["provider"].as_str(), seen["apiKey"].as_str(), seen["model"].as_str(), seen["addCuaMcp"].as_bool()), (Some("openai"), Some("sk-local-test"), Some("gpt-4o"), Some(false)));
+        assert!(seen.get("cuaPath").is_some());
+        let _ = tx1.send(());
+        tokio_rt().block_on(task1).unwrap();
+        let _ = std::fs::remove_dir_all(&dir1);
 
-        let _ = server.shutdown_tx.send(());
-        tokio_rt().block_on(server.task).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
+        let (dir2, paths2, cap2) = setup_host_paths("miumiu-native-local-skip");
+        let (port2, seen2, tx2, task2) = start_mock_setup_server(&paths2, &cap2);
+        std::fs::write(&paths2.config, json!({ "daemon": { "port": port2 } }).to_string()).unwrap();
+        let host2 = LocalDaemonHost::with_paths(paths2);
+        assert!(host2.launch_state().unwrap().needs_setup);
+        assert_eq!(host2.skip_setup().unwrap(), json!({ "saved": true, "restartRequired": false }));
+        assert_eq!(seen2.lock().unwrap().clone(), Some(json!({})));
+        assert_eq!(host2.ensure_daemon().unwrap().memory_operator_capability, cap2);
+        let _ = tx2.send(());
+        tokio_rt().block_on(task2).unwrap();
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
-    fn local_daemon_host_rejects_impostor_without_sending_secrets() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-impostor-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
+    fn local_daemon_host_rejects_impostor_and_redirects_without_leaking_secrets() {
+        let (dir1, paths1, _) = setup_host_paths("miumiu-native-impostor");
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
-        let leaked_secret = Arc::new(AtomicBool::new(false));
-        let leaked_secret_srv = leaked_secret.clone();
-        let saw_health = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let saw_health_srv = saw_health.clone();
-
-        let server_handle = tokio_rt().spawn(async move {
+        let (leaked, saw_health) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let (leaked_srv, saw_srv) = (leaked.clone(), saw_health.clone());
+        let h1 = tokio_rt().spawn(async move {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            addr_tx.send(addr).unwrap();
+            addr_tx.send(listener.local_addr().unwrap().port()).unwrap();
             for _ in 0..2 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let req = read_http_request(&mut socket).await;
-                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some()
-                    || req.header("authorization").is_some()
-                    || req.path.starts_with("/v1/setup")
-                {
-                    leaked_secret_srv.store(true, Ordering::SeqCst);
+                if req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_some() || req.header("authorization").is_some() || req.path.starts_with("/v1/setup") {
+                    leaked_srv.store(true, Ordering::SeqCst);
                 }
-                if req.method == "GET" && req.path == "/health" {
-                    saw_health_srv.fetch_add(1, Ordering::SeqCst);
-                }
-                let response = json_http_response(&json!({ "status": "setup" }));
-                socket.write_all(response.as_bytes()).await.unwrap();
+                if req.method == "GET" && req.path == "/health" { saw_srv.fetch_add(1, Ordering::SeqCst); }
+                socket.write_all(json_http_response(&json!({ "status": "setup" }), "").as_bytes()).await.unwrap();
             }
         });
+        std::fs::write(&paths1.config, json!({ "daemon": { "port": addr_rx.recv().unwrap(), "authToken": "bearer-secret-token" } }).to_string()).unwrap();
+        let host1 = LocalDaemonHost::with_paths(paths1);
+        assert!(host1.launch_state().unwrap_err().to_string().contains("identity proof"));
+        assert!(host1.submit_setup(json!({ "provider": "openai", "apiKey": "sk-must-not-leak", "model": "gpt-4o" })).unwrap_err().to_string().contains("identity proof"));
+        tokio_rt().block_on(h1).unwrap();
+        assert_eq!((saw_health.load(Ordering::SeqCst), leaked.load(Ordering::SeqCst)), (2, false));
+        let _ = std::fs::remove_dir_all(&dir1);
 
-        let addr = addr_rx.recv().unwrap();
-        std::fs::write(
-            &paths.config,
-            json!({
-                "daemon": { "port": addr.port(), "authToken": "bearer-secret-token" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let host = LocalDaemonHost::with_paths(paths);
-        let launch_err = host.launch_state().unwrap_err();
-        assert!(
-            launch_err.to_string().contains("identity proof"),
-            "unexpected launch error: {launch_err}"
-        );
-        let setup_err = host
-            .submit_setup(json!({
-                "provider": "openai",
-                "apiKey": "sk-must-not-leak",
-                "baseUrl": "",
-                "model": "gpt-4o"
-            }))
-            .unwrap_err();
-        assert!(
-            setup_err.to_string().contains("identity proof"),
-            "unexpected setup error: {setup_err}"
-        );
-
-        tokio_rt().block_on(server_handle).unwrap();
-        assert_eq!(saw_health.load(Ordering::SeqCst), 2);
-        assert!(!leaked_secret.load(Ordering::SeqCst));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn local_daemon_host_does_not_follow_redirects_or_leak_headers() {
-        let dir = std::env::temp_dir().join(format!("miumiu-native-redirect-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = plugin_config::RuntimePaths::resolve(dir.to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-
-        let cap = "0123456789abcdef0123456789abcdef.0123456789abcdef0123456789abcdef";
-        let cap_path = paths.memory_operator_capability();
-        std::fs::write(&cap_path, format!("{cap}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&cap_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        std::fs::write(&paths.pid_file, format!("{}\n", std::process::id())).unwrap();
-
+        let (dir2, paths2, _) = setup_host_paths("miumiu-native-redirect");
         let (ports_tx, ports_rx) = std::sync::mpsc::channel();
         let sink_hit = Arc::new(AtomicBool::new(false));
         let sink_hit_srv = sink_hit.clone();
-        let (sink_shutdown_tx, mut sink_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let server_handle = tokio_rt().spawn(async move {
-            let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let sink_addr = sink_listener.local_addr().unwrap();
-            let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let redirect_addr = redirect_listener.local_addr().unwrap();
-            ports_tx.send((redirect_addr.port(), sink_addr.port())).unwrap();
-
+        let (sink_tx, mut sink_rx) = tokio::sync::oneshot::channel::<()>();
+        let h2 = tokio_rt().spawn(async move {
+            let (sink, redirect) = (TcpListener::bind("127.0.0.1:0").await.unwrap(), TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let (rp, sp) = (redirect.local_addr().unwrap().port(), sink.local_addr().unwrap().port());
+            ports_tx.send(rp).unwrap();
             let sink_task = tokio::spawn(async move {
-                tokio::select! {
-                    _ = &mut sink_shutdown_rx => {}
-                    accepted = sink_listener.accept() => {
-                        let (mut socket, _) = accepted.unwrap();
-                        let _ = read_http_request(&mut socket).await;
-                        sink_hit_srv.store(true, Ordering::SeqCst);
-                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
-                    }
-                }
+                tokio::select! { _ = &mut sink_rx => {} acc = sink.accept() => { let _ = read_http_request(&mut acc.unwrap().0).await; sink_hit_srv.store(true, Ordering::SeqCst); } }
             });
-
-            let (mut socket, _) = redirect_listener.accept().await.unwrap();
-            let req = read_http_request(&mut socket).await;
-            assert!(req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_none());
-            assert!(req.header("authorization").is_none());
-            let response = format!(
-                "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1:{}/steal\r\nContent-Length: 0\r\n\r\n",
-                sink_addr.port()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            let _ = sink_shutdown_tx.send(());
+            let (mut s, _) = redirect.accept().await.unwrap();
+            let req = read_http_request(&mut s).await;
+            assert!(req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER).is_none() && req.header("authorization").is_none());
+            let resp = format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: http://127.0.0.1:{sp}/steal\r\nContent-Length: 0\r\n\r\n");
+            s.write_all(resp.as_bytes()).await.unwrap();
+            let _ = sink_tx.send(());
             sink_task.await.unwrap();
         });
-
-        let (redirect_port, _sink_port) = ports_rx.recv().unwrap();
-        std::fs::write(
-            &paths.config,
-            json!({
-                "daemon": { "port": redirect_port, "authToken": "bearer-secret-token" }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let host = LocalDaemonHost::with_paths(paths);
-        let err = host.launch_state().unwrap_err();
-        assert!(err.to_string().contains("302"), "unexpected error: {err}");
-
-        tokio_rt().block_on(server_handle).unwrap();
+        std::fs::write(&paths2.config, json!({ "daemon": { "port": ports_rx.recv().unwrap(), "authToken": "bearer-secret-token" } }).to_string()).unwrap();
+        assert!(LocalDaemonHost::with_paths(paths2).launch_state().unwrap_err().to_string().contains("302"));
+        tokio_rt().block_on(h2).unwrap();
         assert!(!sink_hit.load(Ordering::SeqCst));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
     fn resolve_daemon_binary_handles_explicit_and_target_paths() {
         let dir = std::env::temp_dir().join(format!("miumiu-native-bin-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
-        std::fs::create_dir_all(dir.join("target/release")).unwrap();
-
-        let missing = dir.join("missing-miumiu");
-        let err = host::resolve_daemon_binary_with(
-            Some(missing.to_str().unwrap()),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("MIUMIU_BIN"));
-
-        let dbg = dir.join("target/debug/miumiu");
-        std::fs::write(&dbg, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dbg, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let found = host::resolve_daemon_binary_with(
-            None,
-            Some(Path::new("/tmp/nsh-app-host")),
-            None,
-            Some(&dir),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(found, dbg);
-
-        // NSH host chooses target/debug/miumiu-desktop when newer than target/debug/miumiu
-        let dbg_desktop = dir.join("target/debug/miumiu-desktop");
-        std::fs::write(&dbg_desktop, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dbg_desktop, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&dbg_desktop)
-            .unwrap()
-            .set_modified(newer)
-            .unwrap();
-        let found_desktop = host::resolve_daemon_binary_with(
-            None,
-            Some(Path::new("/tmp/nsh-app-host")),
-            None,
-            Some(&dir),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(found_desktop, dbg_desktop);
-
-        // NSH host picks target/debug/miumiu-desktop when target/debug/miumiu is absent
-        std::fs::remove_file(&dbg).unwrap();
-        let found_desktop_only = host::resolve_daemon_binary_with(
-            None,
-            Some(Path::new("/tmp/nsh-app-host")),
-            None,
-            Some(&dir),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(found_desktop_only, dbg_desktop);
-
-        // Self-executable miumiu-desktop or miumiu is chosen over sibling / PATH miumiu
-        let app_dir = dir.join("app-bin");
-        let path_dir = dir.join("path-bin");
-        std::fs::create_dir_all(&app_dir).unwrap();
-        std::fs::create_dir_all(&path_dir).unwrap();
-        let self_desktop = app_dir.join("miumiu-desktop");
-        let sibling_miumiu = app_dir.join("miumiu");
-        let path_miumiu = path_dir.join("miumiu");
-        let explicit_miumiu = dir.join("explicit-miumiu");
-        for bin in [&self_desktop, &sibling_miumiu, &path_miumiu, &explicit_miumiu] {
-            std::fs::write(bin, b"#!/bin/sh\n").unwrap();
+        let write_exec = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"#!/bin/sh\n").unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
-        }
-        let found_self_desktop = host::resolve_daemon_binary_with(
-            None,
-            Some(&self_desktop),
-            None,
-            Some(&dir),
-            Some(path_dir.as_os_str()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(found_self_desktop, self_desktop);
+        };
+        let (dbg, dbg_desktop) = (dir.join("target/debug/miumiu"), dir.join("target/debug/miumiu-desktop"));
+        write_exec(&dbg);
+        let missing = dir.join("missing");
+        assert!(host::resolve_daemon_binary_with(Some(missing.to_str().unwrap()), None, None, None, None, None).unwrap_err().to_string().contains("MIUMIU_BIN"));
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg);
 
-        let found_self_cli = host::resolve_daemon_binary_with(
-            None,
-            Some(&sibling_miumiu),
-            None,
-            Some(&dir),
-            Some(path_dir.as_os_str()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(found_self_cli, sibling_miumiu);
+        write_exec(&dbg_desktop);
+        std::fs::OpenOptions::new().write(true).open(&dbg_desktop).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg_desktop);
+        std::fs::remove_file(&dbg).unwrap();
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, Some(&dir), None, None).unwrap(), dbg_desktop);
 
-        // MIUMIU_BIN still overrides current_exe
-        let found_explicit = host::resolve_daemon_binary_with(
-            Some(explicit_miumiu.to_str().unwrap()),
-            Some(&self_desktop),
-            None,
-            Some(&dir),
-            Some(path_dir.as_os_str()),
-            None,
-        )
-        .unwrap();
-        assert_eq!(found_explicit, explicit_miumiu);
-
-        let missing_err = host::resolve_daemon_binary_with(
-            None,
-            Some(Path::new("/tmp/nsh-app-host")),
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(missing_err.to_string().contains("MIUMIU_BIN"));
-
+        let (self_desktop, sibling_miumiu, path_miumiu, explicit_miumiu) = (
+            dir.join("app-bin/miumiu-desktop"), dir.join("app-bin/miumiu"), dir.join("path-bin/miumiu"), dir.join("explicit-miumiu"),
+        );
+        for p in [&self_desktop, &sibling_miumiu, &path_miumiu, &explicit_miumiu] { write_exec(p); }
+        let path_bin = dir.join("path-bin");
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(&self_desktop), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), self_desktop);
+        assert_eq!(host::resolve_daemon_binary_with(None, Some(&sibling_miumiu), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), sibling_miumiu);
+        assert_eq!(host::resolve_daemon_binary_with(Some(explicit_miumiu.to_str().unwrap()), Some(&self_desktop), None, Some(&dir), Some(path_bin.as_os_str()), None).unwrap(), explicit_miumiu);
+        assert!(host::resolve_daemon_binary_with(None, Some(Path::new("/tmp/nsh-app-host")), None, None, None, None).unwrap_err().to_string().contains("MIUMIU_BIN"));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn registry_exposes_miumiu_native_specifier() {
-        let reg = registry();
-        assert_eq!(reg.specifier(), Some("miumiu/native"));
     }
 }

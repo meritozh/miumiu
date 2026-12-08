@@ -243,6 +243,27 @@ pub enum MemoryPurgeCommands {
     Confirm { preview_token: String },
 }
 
+#[derive(clap::Args)]
+pub struct ProposalAdjudicationArgs {
+    #[arg(long)]
+    pub operation_id: String,
+    pub proposal: String,
+    #[arg(long)]
+    pub proposal_revision: u64,
+    pub review: String,
+    #[arg(long)]
+    pub review_revision: u64,
+}
+
+#[derive(clap::Args)]
+pub struct DeadLetterJobArgs {
+    #[arg(long)]
+    pub operation_id: String,
+    pub run_id: String,
+    #[arg(long)]
+    pub expected_revision: u64,
+}
+
 #[derive(Subcommand)]
 pub enum MemoryProposalCommands {
     /// List proposal headers and their latest structured review.
@@ -253,29 +274,9 @@ pub enum MemoryProposalCommands {
         limit: usize,
     },
     /// Explicitly accept a reviewed proposal using exact revision pins.
-    Accept {
-        #[arg(long)]
-        operation_id: String,
-        proposal: String,
-        #[arg(long)]
-        proposal_revision: u64,
-        #[arg(long)]
-        review: String,
-        #[arg(long)]
-        review_revision: u64,
-    },
+    Accept(ProposalAdjudicationArgs),
     /// Explicitly reject a reviewed proposal using exact revision pins.
-    Reject {
-        #[arg(long)]
-        operation_id: String,
-        proposal: String,
-        #[arg(long)]
-        proposal_revision: u64,
-        #[arg(long)]
-        review: String,
-        #[arg(long)]
-        review_revision: u64,
-    },
+    Reject(ProposalAdjudicationArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -298,21 +299,9 @@ pub enum MemoryJobCommands {
         limit: usize,
     },
     /// Retry one exact dead-letter revision.
-    Retry {
-        #[arg(long)]
-        operation_id: String,
-        run_id: String,
-        #[arg(long)]
-        expected_revision: u64,
-    },
+    Retry(DeadLetterJobArgs),
     /// Permanently discard one exact dead-letter revision.
-    Discard {
-        #[arg(long)]
-        operation_id: String,
-        run_id: String,
-        #[arg(long)]
-        expected_revision: u64,
-    },
+    Discard(DeadLetterJobArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -381,10 +370,6 @@ pub enum MemoryArtifactCommands {
 
 #[derive(Subcommand)]
 pub enum WorkflowCommands {
-    /// List legacy declarative workflows.
-    List,
-    /// Run a legacy declarative workflow by ID.
-    Run { id: String },
     /// Ask the configured planner to create a one-run graph and execute it.
     PlanRun {
         /// Natural-language goal for the dynamic planner.
@@ -401,11 +386,6 @@ pub enum WorkflowCommands {
     Graph {
         #[command(subcommand)]
         subcommand: GraphCommands,
-    },
-    /// Manage reusable-workflow candidates.
-    Candidate {
-        #[command(subcommand)]
-        subcommand: CandidateCommands,
     },
     /// Manage immutable reusable-workflow templates.
     Template {
@@ -481,100 +461,26 @@ pub enum EffectCommands {
 }
 
 #[derive(Subcommand)]
-pub enum CandidateCommands {
-    /// Create a draft candidate from a successfully completed graph run.
-    Create {
-        candidate_id: String,
+pub enum TemplateCommands {
+    /// Save an immutable template version directly from a completed graph run.
+    Save {
+        template_id: String,
         #[arg(long)]
         run: String,
         #[arg(long)]
-        intent: String,
-        /// Repeatable JSON parameterization object.
-        #[arg(long = "parameter")]
-        parameters: Vec<String>,
-        #[arg(long)]
-        input_schema: Option<String>,
-        #[arg(long)]
-        state_schema: Option<String>,
-        #[arg(long)]
-        output_schema: Option<String>,
-        /// Repeatable TOOL=SCHEMA_HASH entry.
-        #[arg(long = "tool-schema-hash")]
-        tool_schema_hashes: Vec<String>,
-    },
-    /// List recent candidates.
-    List {
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
-    /// Execute the exact current candidate graph as validation evidence.
-    TestRun {
-        candidate_id: String,
-        #[arg(long, default_value = "{}")]
-        inputs: String,
-        #[arg(long)]
-        thread: Option<String>,
-    },
-    /// Validate the current candidate revision.
-    Validate {
-        candidate_id: String,
-        /// Current candidate storage revision.
-        #[arg(long)]
-        revision: u64,
-        /// Repeatable completed graph run used as validation evidence.
-        #[arg(long = "tested-run")]
-        tested_runs: Vec<String>,
-    },
-    /// Promote a validated candidate to a new immutable version.
-    ///
-    /// Promotion deliberately does not activate the new version.
-    Promote {
-        candidate_id: String,
-        /// Current candidate storage revision.
-        #[arg(long)]
-        revision: u64,
-        #[arg(long)]
-        template: String,
-        #[arg(long)]
         name: String,
+        #[arg(long)]
+        intent: String,
         #[arg(long, default_value = "")]
         description: String,
     },
-}
-
-#[derive(Subcommand)]
-pub enum TemplateCommands {
-    /// List aliases and immutable versions, optionally filtered by template ID.
+    /// List saved templates or all versions for one template ID.
     List {
         template_id: Option<String>,
         #[arg(long, default_value = "100")]
         limit: usize,
     },
-    /// Explicitly point a template alias at an immutable version.
-    Activate {
-        template_id: String,
-        version: u64,
-        /// Current alias storage revision, or 0 when creating the alias.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Move an active alias to an earlier immutable version.
-    Rollback {
-        template_id: String,
-        version: u64,
-        /// Current alias storage revision.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Disable the currently active version and clear the alias target.
-    Disable {
-        template_id: String,
-        /// Current alias storage revision.
-        #[arg(long)]
-        revision: u64,
-    },
-    /// Run a published immutable template using either its active alias or an
-    /// explicit version. Exactly one selector is required.
+    /// Run a published immutable template using either --latest or an explicit --version.
     Run {
         template_id: String,
         #[arg(
@@ -583,8 +489,8 @@ pub enum TemplateCommands {
             conflicts_with = "version",
             required_unless_present = "version"
         )]
-        active: bool,
-        #[arg(long, conflicts_with = "active", required_unless_present = "active")]
+        latest: bool,
+        #[arg(long, conflicts_with = "latest", required_unless_present = "latest")]
         version: Option<u64>,
         /// JSON object supplied as template inputs.
         #[arg(long, default_value = "{}")]
@@ -629,10 +535,6 @@ pub enum CatalogCommands {
     Diff,
 }
 
-pub fn parse_args() -> Cli {
-    Cli::parse()
-}
-
 pub fn parse_args_help() -> Option<Cli> {
     use clap::CommandFactory;
     let result = Cli::try_parse();
@@ -655,512 +557,116 @@ pub fn parse_args_help() -> Option<Cli> {
     }
 }
 
-pub fn format_help() -> String {
-    use clap::CommandFactory;
-    let mut buf = Vec::new();
-    Cli::command().write_long_help(&mut buf).unwrap_or(());
-    String::from_utf8(buf).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
 
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap()
+    }
+
     #[test]
-    fn command_definition_builds_without_duplicate_subcommands() {
+    fn command_definition_and_operator_commands_parse() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn legacy_workflow_commands_remain_parseable() {
-        let list = Cli::try_parse_from(["miumiu", "workflow", "list"]).unwrap();
+        assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
         assert!(matches!(
-            list.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::List
-            }
+            parse(&["miumiu", "plugins", "list"]).command,
+            Commands::Plugins { subcommand: PluginsCommands::List }
         ));
-
-        let run = Cli::try_parse_from(["miumiu", "workflow", "run", "daily"]).unwrap();
         assert!(matches!(
-            run.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Run { id }
-            } if id == "daily"
+            parse(&["miumiu", "workflow", "graph", "inspect", "run-1", "--event-limit", "25"]).command,
+            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Inspect { run_id, event_limit: 25 } } } if run_id == "run-1"
         ));
-    }
-
-    #[test]
-    fn graph_operator_commands_parse() {
-        let inspect = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "graph",
-            "inspect",
-            "run-1",
-            "--event-limit",
-            "25",
-        ])
-        .unwrap();
         assert!(matches!(
-            inspect.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Graph {
-                    subcommand: GraphCommands::Inspect {
-                        run_id,
-                        event_limit: 25
-                    }
-                }
-            } if run_id == "run-1"
+            parse(&["miumiu", "workflow", "graph", "effect", "run-1", "not-committed", "--retry"]).command,
+            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Effect { resolution: EffectCommands::NotCommitted { retry: true }, .. } } }
         ));
-
-        let effect = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "graph",
-            "effect",
-            "run-1",
-            "not-committed",
-            "--retry",
-        ])
-        .unwrap();
         assert!(matches!(
-            effect.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Graph {
-                    subcommand: GraphCommands::Effect {
-                        resolution: EffectCommands::NotCommitted { retry: true },
-                        ..
-                    }
-                }
-            }
+            parse(&["miumiu", "workflow", "template", "run", "research", "--latest", "--inputs", r#"{"query":"rust"}"#]).command,
+            Commands::Workflow { subcommand: WorkflowCommands::Template { subcommand: TemplateCommands::Run { latest: true, version: None, .. } } }
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,
+            Commands::Context { subcommand: ContextCommands::Source { session, sequence: 7, offset: 8191, limit: 8192 } } if session == "research-session"
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "workflow", "graph", "constraints", "run-1", "--expected-revision", "3", "--constraints", r#"["read only","保留完整原文"]"#]).command,
+            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Constraints { run_id, expected_revision: 3, constraints } } } if run_id == "run-1" && constraints.contains("保留完整原文")
         ));
     }
 
     #[test]
-    fn memory_commands_parse() {
-        let search =
-            Cli::try_parse_from(["miumiu", "memory", "search", "乌龙茶", "--limit", "3"]).unwrap();
+    fn memory_and_artifact_commands_parse() {
         assert!(matches!(
-            search.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Search {
-                    query,
-                    limit: 3,
-                    json: false,
-                }
-            } if query == "乌龙茶"
+            parse(&["miumiu", "memory", "search", "乌龙茶", "--limit", "3"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Search { query, limit: 3, json: false } } if query == "乌龙茶"
         ));
-
-        let remember = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "remember",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--domain",
-            "preference",
-            "I prefer tea",
-            "--proposition",
-            "The owner prefers tea",
-        ])
-        .unwrap();
         assert!(matches!(
-            remember.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Remember {
-                    domain: MemoryClaimDomainArg::Preference,
-                    evidence,
-                    proposition: Some(proposition),
-                    ..
-                }
-            } if evidence == "I prefer tea" && proposition == "The owner prefers tea"
+            parse(&["miumiu", "memory", "remember", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--domain", "preference", "I prefer tea", "--proposition", "The owner prefers tea"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Remember { domain: MemoryClaimDomainArg::Preference, evidence, proposition: Some(proposition), .. } } if evidence == "I prefer tea" && proposition == "The owner prefers tea"
         ));
-
-        let correct = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "correct",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--expected-revision",
-            "2",
-            "Correction text",
-            "--proposition",
-            "Replacement proposition",
-        ])
-        .unwrap();
         assert!(matches!(
-            correct.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Correct {
-                    expected_revision: 2,
-                    ..
-                }
-            }
+            parse(&["miumiu", "memory", "correct", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Correct { expected_revision: 2, .. } }
         ));
-
-        let preview = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "purge",
-            "preview",
-            "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        ])
-        .unwrap();
         assert!(matches!(
-            preview.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Purge {
-                    subcommand: MemoryPurgeCommands::Preview { .. }
-                }
-            }
+            parse(&["miumiu", "memory", "purge", "preview", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Purge { subcommand: MemoryPurgeCommands::Preview { .. } } }
         ));
-
-        let reset = Cli::try_parse_from(["miumiu", "memory", "reset"]).unwrap();
         assert!(matches!(
-            reset.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Reset
-            }
+            parse(&["miumiu", "memory", "reset"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Reset }
         ));
-
-        assert!(Cli::try_parse_from(["miumiu", "memory", "forget", "01ABC"]).is_err());
-        assert!(Cli::try_parse_from(["miumiu", "memory", "maintain"]).is_err());
-        assert!(Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "remember",
-            "--domain",
-            "preference",
-            "I prefer tea",
-        ])
-        .is_err());
-        assert!(Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "correct",
-            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--expected-revision",
-            "2",
-            "Correction text",
-            "--proposition",
-            "Replacement proposition",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn memory_proposal_job_feedback_and_artifact_commands_parse() {
-        let proposals = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "proposals",
-            "list",
-            "--queue",
-            "awaiting-adjudication",
-            "--limit",
-            "12",
-        ])
-        .unwrap();
         assert!(matches!(
-            proposals.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Proposals {
-                    subcommand: MemoryProposalCommands::List {
-                        queue: MemoryProposalQueueArg::AwaitingAdjudication,
-                        limit: 12,
-                    }
-                }
-            }
+            parse(&["miumiu", "memory", "proposals", "list", "--queue", "awaiting-adjudication", "--limit", "12"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Proposals { subcommand: MemoryProposalCommands::List { queue: MemoryProposalQueueArg::AwaitingAdjudication, limit: 12 } } }
         ));
-
-        let retry = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "jobs",
-            "retry",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "run-1",
-            "--expected-revision",
-            "4",
-        ])
-        .unwrap();
         assert!(matches!(
-            retry.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Jobs {
-                    subcommand: MemoryJobCommands::Retry {
-                        expected_revision: 4,
-                        ..
-                    }
-                }
-            }
+            parse(&["miumiu", "memory", "jobs", "retry", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "run-1", "--expected-revision", "4"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Jobs { subcommand: MemoryJobCommands::Retry(args) } } if args.expected_revision == 4
         ));
-
-        let feedback = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "feedback",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--case-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--case-revision",
-            "1",
-            "--kind",
-            "relevant",
-            "--candidate",
-            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--candidate-revision",
-            "2",
-        ])
-        .unwrap();
         assert!(matches!(
-            feedback.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Feedback {
-                    kind: MemoryFeedbackKindArg::Relevant,
-                    candidate_revision: Some(2),
-                    ..
-                }
-            }
+            parse(&["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--candidate-revision", "2"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Feedback { kind: MemoryFeedbackKindArg::Relevant, candidate_revision: Some(2), .. } }
         ));
-
-        let import = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "artifacts",
-            "snapshot-import",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--collection",
-            "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--expected-collection-revision",
-            "1",
-            "--media-type",
-            "text/plain",
-            "--file",
-            "book.txt",
-        ])
-        .unwrap();
         assert!(matches!(
-            import.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Artifacts {
-                    subcommand: MemoryArtifactCommands::SnapshotImport {
-                        expected_collection_revision: 1,
-                        ..
-                    }
-                }
-            }
+            parse(&["miumiu", "memory", "artifacts", "snapshot-import", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-collection-revision", "1", "--media-type", "text/plain", "--file", "book.txt"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Artifacts { subcommand: MemoryArtifactCommands::SnapshotImport { expected_collection_revision: 1, .. } } }
         ));
-
-        let artifact_search = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "artifacts",
-            "search",
-            "oolong",
-            "--collection",
-            "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--json",
-        ])
-        .unwrap();
         assert!(matches!(
-            artifact_search.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::Artifacts {
-                    subcommand: MemoryArtifactCommands::Search { json: true, .. }
-                }
-            }
+            parse(&["miumiu", "memory", "artifacts", "search", "oolong", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Artifacts { subcommand: MemoryArtifactCommands::Search { json: true, .. } } }
         ));
-
-        let source = Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "source-export",
-            "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--output",
-            "canonical.txt",
-        ])
-        .unwrap();
         assert!(matches!(
-            source.command,
-            Commands::Memory {
-                subcommand: MemoryCommands::SourceExport { output, .. }
-            } if output == "canonical.txt"
-        ));
-
-        assert!(Cli::try_parse_from([
-            "miumiu",
-            "memory",
-            "feedback",
-            "--operation-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--case-id",
-            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-            "--case-revision",
-            "1",
-            "--kind",
-            "relevant",
-            "--candidate",
-            "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV",
-        ])
-        .is_err());
-    }
-
-    #[test]
-    fn retired_evolution_command_is_not_admitted() {
-        assert!(Cli::try_parse_from(["miumiu", "evolution", "history"]).is_err());
-        assert!(Cli::try_parse_from(["miumiu", "evolution", "dream"]).is_err());
-    }
-
-    #[test]
-    fn plugins_list_has_no_mutating_subcommands_and_is_parseable() {
-        let command = Cli::try_parse_from(["miumiu", "plugins", "list"]).unwrap();
-        assert!(matches!(
-            command.command,
-            Commands::Plugins {
-                subcommand: PluginsCommands::List
-            }
-        ));
-
-        assert!(Cli::try_parse_from(["miumiu", "plugins", "install", "example"]).is_err());
-        assert!(Cli::try_parse_from(["miumiu", "plugins", "remove", "example"]).is_err());
-        assert!(Cli::try_parse_from(["miumiu", "plugins", "update", "example"]).is_err());
-    }
-
-    #[test]
-    fn template_run_requires_exactly_one_selector() {
-        assert!(
-            Cli::try_parse_from(["miumiu", "workflow", "template", "run", "research",]).is_err()
-        );
-        assert!(Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "template",
-            "run",
-            "research",
-            "--active",
-            "--version",
-            "2",
-        ])
-        .is_err());
-
-        let active = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "template",
-            "run",
-            "research",
-            "--active",
-            "--inputs",
-            r#"{"query":"rust"}"#,
-        ])
-        .unwrap();
-        assert!(matches!(
-            active.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Template {
-                    subcommand: TemplateCommands::Run {
-                        active: true,
-                        version: None,
-                        ..
-                    }
-                }
-            }
+            parse(&["miumiu", "memory", "source-export", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "canonical.txt"]).command,
+            Commands::Memory { subcommand: MemoryCommands::SourceExport { output, .. } } if output == "canonical.txt"
         ));
     }
 
     #[test]
-    fn candidate_test_run_is_explicit_and_parameterized() {
-        let command = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "candidate",
-            "test-run",
-            "candidate-1",
-            "--inputs",
-            r#"{"query":"rust"}"#,
-            "--thread",
-            "candidate-validation",
-        ])
-        .unwrap();
-        assert!(matches!(
-            command.command,
-            Commands::Workflow {
-                subcommand: WorkflowCommands::Candidate {
-                    subcommand: CandidateCommands::TestRun {
-                        candidate_id,
-                        thread: Some(thread),
-                        ..
-                    }
-                }
-            } if candidate_id == "candidate-1" && thread == "candidate-validation"
-        ));
-    }
+    fn rejects_invalid_and_retired_commands_and_shows_nested_help() {
+        for invalid in [
+            &["miumiu", "memory", "forget", "01ABC"][..],
+            &["miumiu", "memory", "maintain"],
+            &["miumiu", "memory", "remember", "--domain", "preference", "I prefer tea"],
+            &["miumiu", "memory", "correct", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"],
+            &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            &["miumiu", "evolution", "history"],
+            &["miumiu", "evolution", "dream"],
+            &["miumiu", "plugins", "install", "example"],
+            &["miumiu", "plugins", "remove", "example"],
+            &["miumiu", "plugins", "update", "example"],
+            &["miumiu", "workflow", "template", "run", "research"],
+            &["miumiu", "workflow", "template", "run", "research", "--latest", "--version", "2"],
+            &["miumiu", "context", "source", "session", "-1"],
+        ] {
+            assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+        }
 
-    #[test]
-    fn nested_help_describes_the_requested_operator_command() {
-        let help = Cli::try_parse_from(["miumiu", "workflow", "template", "run", "--help"])
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(help.contains("--active"));
-        assert!(help.contains("--version"));
-        assert!(help.contains("--inputs"));
-
-        let passages =
-            Cli::try_parse_from(["miumiu", "memory", "artifacts", "passages-import", "--help"])
-                .err()
-                .unwrap()
-                .to_string();
-        assert!(passages.contains("end_exclusive"));
-        assert!(passages.contains("half-open"));
-    }
-
-    #[test]
-    fn context_pages_and_constraint_versions_parse_without_losing_values() {
-        let cli = Cli::try_parse_from([
-            "miumiu",
-            "context",
-            "source",
-            "research-session",
-            "7",
-            "--offset",
-            "8191",
-            "--limit",
-            "8192",
-        ])
-        .unwrap();
-        assert!(
-            matches!(cli.command, Commands::Context { subcommand: ContextCommands::Source { session, sequence:7, offset:8191, limit:8192 } } if session == "research-session")
-        );
-        let cli = Cli::try_parse_from([
-            "miumiu",
-            "workflow",
-            "graph",
-            "constraints",
-            "run-1",
-            "--expected-revision",
-            "3",
-            "--constraints",
-            r#"["read only","保留完整原文"]"#,
-        ])
-        .unwrap();
-        assert!(
-            matches!(cli.command, Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Constraints { run_id, expected_revision:3, constraints } } } if run_id == "run-1" && constraints.contains("保留完整原文"))
-        );
-        assert!(Cli::try_parse_from(["miumiu", "context", "source", "session", "-1"]).is_err());
-    }
-
-    #[test]
-    fn desktop_command_parses() {
-        let parsed = Cli::try_parse_from(["miumiu", "desktop"]).unwrap();
-        assert!(matches!(parsed.command, Commands::Desktop));
+        let help = Cli::try_parse_from(["miumiu", "workflow", "template", "run", "--help"]).err().unwrap().to_string();
+        assert!(help.contains("--latest") && help.contains("--version") && help.contains("--inputs"));
+        let passages = Cli::try_parse_from(["miumiu", "memory", "artifacts", "passages-import", "--help"]).err().unwrap().to_string();
+        assert!(passages.contains("end_exclusive") && passages.contains("half-open"));
     }
 }

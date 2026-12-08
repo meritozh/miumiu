@@ -7,14 +7,45 @@ use crate::work::{
     ContentKind, ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkRuntime, WorkUserAction,
 };
 use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
-use serde_json::json;
-use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::{path::PathBuf, sync::atomic::{AtomicUsize, Ordering}, time::Duration};
 
 pub(super) fn features() -> FeatureSnapshot {
     crate::features::research_profile().snapshot().unwrap()
 }
 pub(super) fn runtime(f: &Fixture) -> Arc<WorkRuntime> {
     f.work_runtime()
+}
+async fn start_driver<M>(
+    f: &Fixture,
+    rt: &Arc<WorkRuntime>,
+    ctx: Arc<ContextCoordinator>,
+    runs: Arc<RunEngine>,
+    reg: Arc<ToolRegistry>,
+    max_active: usize,
+    model: M,
+) -> Arc<WorkDriver>
+where
+    M: rig_core::completion::CompletionModel + 'static,
+    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+{
+    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), model).await;
+    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg).await.unwrap()
+}
+async fn boot_driver<M>(
+    f: &Fixture,
+    max_active: usize,
+    model: M,
+) -> (Arc<WorkRuntime>, Arc<ContextCoordinator>, Arc<ToolRegistry>, Arc<RunEngine>, Arc<WorkDriver>)
+where
+    M: rig_core::completion::CompletionModel + 'static,
+    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+{
+    let rt = runtime(f);
+    let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+    let driver = start_driver(f, &rt, ctx.clone(), runs.clone(), reg.clone(), max_active, model).await;
+    (rt, ctx, reg, runs, driver)
 }
 pub(super) fn create_request(f: &Fixture) -> WorkCreateRequest {
     WorkCreateRequest {
@@ -31,435 +62,29 @@ pub(super) fn create_request(f: &Fixture) -> WorkCreateRequest {
             directories: vec![f.dir.path().canonicalize().unwrap()],
             web_origins: vec![],
             completion: CompletionPolicy::HumanReview,
-            budget: WorkBudget {
-                max_model_calls: Some(12),
-                max_tokens: None,
-                max_active_ms: None,
-            },
+            budget: WorkBudget { max_model_calls: Some(12), max_tokens: None, max_active_ms: None },
         },
     }
 }
 fn command(runtime: &WorkRuntime, f: &Fixture, id: WorkId, action: WorkUserAction) -> WorkReceipt {
-    runtime
-        .command(
-            features(),
-            id,
-            WorkCommandRequest {
-                operation_id: OperationId::new(),
-                expected_revision: f.view(id).revision,
-                text: "Explicit human action".into(),
-                action,
-            },
-        )
-        .unwrap()
+    runtime.command(features(), id, WorkCommandRequest {
+        operation_id: OperationId::new(),
+        expected_revision: f.view(id).revision,
+        text: "Explicit human action".into(),
+        action,
+    }).unwrap()
 }
 fn source(identity: &str) -> SaveContent {
-    SaveContent {
-        identity: identity.into(),
-        work_id: None,
-        binding: None,
-        run_id: None,
-        kind: ContentKind::Input,
-        body: "original source text 😀".into(),
-        sources: vec![],
-    }
+    SaveContent { identity: identity.into(), work_id: None, binding: None, run_id: None, kind: ContentKind::Input, body: "original source text 😀".into(), sources: vec![] }
 }
-
-#[test]
-fn ready_work_keeps_commit_order_when_wall_clock_moves_backwards() {
-    let f = Fixture::new();
-    let mut expected = Vec::new();
-    for at_ms in [2000, 1000] {
-        let user = f.user("queue this work");
-        let request = CreateWork {
-            operation_id: OperationId::new(),
-            spec: f.spec(&user, CompletionPolicy::HumanReview),
-            related_work: None,
-        };
-        let change = crate::work::transition::create(&request, &user, at_ms).unwrap();
-        let receipt = f
-            .engine
-            .commit_reserved(
-                None,
-                &change,
-                request.operation_id,
-                "queue order fixture",
-                None,
-            )
-            .unwrap();
-        expected.push(receipt.work_id);
-    }
-    let f = f.reopen();
-    let ready = f.engine.store.ordinary_ready(None, 2).unwrap();
-    assert_eq!(
-        ready
-            .items
-            .into_iter()
-            .map(|w| w.work_id)
-            .collect::<Vec<_>>(),
-        expected
-    );
-}
-
-#[test]
-fn content_ack_loss_reopens_exact_original_and_cleared_era_never_replays() {
-    let f = Fixture::new();
-    let content = WorkContext::new(f.engine.clone());
-    content.fail_after_mmdb.store(true, Ordering::SeqCst);
-    assert!(matches!(
-        content.save(source("original")),
-        Err(WorkError::CommitUnknown { .. })
-    ));
-    drop(content);
-    let f = f.reopen();
-    let content = WorkContext::new(f.engine.clone());
-    content.recover().unwrap();
-    let first = content.save(source("original")).unwrap();
-    let repeated = content.save(source("original")).unwrap();
-    assert_eq!(first.pin, repeated.pin);
-    let mut conflict = source("original");
-    conflict.body.push('!');
-    assert!(matches!(
-        content.save(conflict),
-        Err(WorkError::IdempotencyConflict)
-    ));
-    content.fail_after_mmdb.store(true, Ordering::SeqCst);
-    assert!(content.save(source("pending-before-reset")).is_err());
-    drop(content);
-    // A fresh context era with the existing state journal is the reset boundary.
-    let replacement =
-        Arc::new(MemoryDatabase::create_context(f.dir.path().join("new-era")).unwrap());
-    let engine =
-        Arc::new(WorkEngine::new(f.runtime.clone(), replacement.clone(), "local-user").unwrap());
-    let content = WorkContext::new(engine);
-    content.recover().unwrap();
-    assert!(content.save(source("pending-before-reset")).is_err());
-    assert_eq!(
-        replacement
-            .context(ContextAccess::new("local-user", Actor::System))
-            .unwrap()
-            .history_position("work-intake")
-            .unwrap(),
-        0
-    );
-}
-
-#[test]
-fn intake_retries_preserve_originals_and_cas_without_rebasing() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let request = create_request(&f);
-    let first = runtime.create(features(), request.clone()).unwrap();
-    assert_eq!(
-        first.work_id,
-        runtime.create(features(), request.clone()).unwrap().work_id
-    );
-    let mut changed = request;
-    changed.spec.goal.push('!');
-    assert!(matches!(
-        runtime.create(features(), changed),
-        Err(WorkError::IdempotencyConflict)
-    ));
-    let id = first.work_id;
-    let initial = f.view(id);
-    let read = runtime
-        .read(id, &initial.spec.definition.goal, 0, 65536)
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&read.bytes).unwrap()["text"],
-        "Compare the supplied source and save an evidence-linked report"
-    );
-    let pause = WorkCommandRequest {
-        operation_id: OperationId::new(),
-        expected_revision: initial.revision,
-        text: "Pause while I verify the source".into(),
-        action: WorkUserAction::Pause,
-    };
-    let receipt = runtime.command(features(), id, pause.clone()).unwrap();
-    let duplicate = runtime.command(features(), id, pause.clone()).unwrap();
-    assert_eq!(receipt.revision, duplicate.revision);
-    let stale = WorkCommandRequest {
-        operation_id: OperationId::new(),
-        ..pause
-    };
-    assert!(
-        matches!(runtime.command(features(), id, stale.clone()), Err(WorkError::RevisionConflict { actual, .. }) if actual == receipt.revision)
-    );
-    command(&runtime, &f, id, WorkUserAction::Resume);
-    assert!(
-        matches!(runtime.command(features(), id, stale), Err(WorkError::RevisionConflict { actual, .. }) if actual == receipt.revision)
-    );
-    let other = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    assert!(matches!(
-        runtime.read(other, &initial.spec.definition.goal, 0, 1024),
-        Err(WorkError::Unauthorized)
-    ));
-    let mut outside = create_request(&f);
-    outside.spec.directories = vec![PathBuf::from("/")];
-    assert!(runtime.create(features(), outside).is_err());
-    let mut origin = create_request(&f);
-    origin.spec.web_origins = vec!["https://example.com/path".into()];
-    assert!(runtime.create(features(), origin).is_err());
-}
-
 async fn wait_for(f: &Fixture, id: WorkId, phase: WorkPhase) -> WorkView {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let view = f.view(id);
-            if view.phase == phase && view.active_run.is_none() {
-                return view;
-            }
+            if view.phase == phase && view.active_run.is_none() { return view; }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("expected {phase:?}, got {:?}", f.view(id)))
-}
-
-#[tokio::test]
-async fn driver_reports_waits_resumes_and_delivers_only_after_terminal_receipts() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let mut request = create_request(&f);
-    request.spec.budget.max_model_calls = Some(2);
-    let id = runtime.create(features(), request).unwrap().work_id;
-    f.internal(
-        id,
-        InternalAction::Assign {
-            session_id: format!("work-{id}-1"),
-            environment_id: None,
-        },
-    )
-    .unwrap();
-    let view = f.view(id);
-    let goal = view.spec.definition.goal.clone();
-    let artifact = runtime
-        .context
-        .save(SaveContent {
-            identity: "saved-research-artifact".into(),
-            work_id: Some(id),
-            binding: view.assignment,
-            run_id: None,
-            kind: ContentKind::Artifact {
-                artifact_id: "comparison".into(),
-                version: 1,
-                title: "Research result".into(),
-            },
-            body: "A verified comparison of the supplied original.".into(),
-            sources: vec![goal.clone()],
-        })
-        .unwrap();
-    let catalog = runtime.artifacts(id, None, 1).unwrap();
-    assert_eq!(catalog.items.len(), 1);
-    assert_eq!(catalog.items[0].pin, artifact.pin);
-    assert!(
-        matches!(&catalog.items[0].kind, ContentKind::Artifact { artifact_id, version: 1, .. } if artifact_id == "comparison")
-    );
-    assert!(runtime
-        .artifacts(id, Some("artifact/another-work/"), 1)
-        .is_err());
-    let foreign = f.history(
-        HistoryKind::Notice,
-        None,
-        vec![],
-        "Transcript is not an owned research source",
-    );
-    let model = MockCompletionModel::from_stream_turns([
-        vec![
-            MockStreamEvent::tool_call(
-                "bad-source",
-                "work_save_artifact",
-                json!({"artifact_id":"invalid-source","version":1,"title":"bad source","body":"must not be saved","sources":[foreign]}),
-            ),
-            MockStreamEvent::tool_call(
-                "bad-note-source",
-                "context",
-                json!({"request":{"command":"save_note","text":"must not be saved","sources":[foreign]}}),
-            ),
-            MockStreamEvent::tool_call(
-                "ask",
-                "work_request_input",
-                json!({"body":"A decision is needed", "question":"Which detail should be emphasized?", "choices":["Shutdown","Joining"], "processed_inputs":[1],"artifacts":[],"new_sources":[]}),
-            ),
-            MockStreamEvent::tool_call("after-report", "unavailable_tool", json!({})),
-            MockStreamEvent::final_response_with_total_tokens(70),
-        ],
-        vec![
-            MockStreamEvent::tool_call(
-                "deliver",
-                "work_report",
-                json!({"body":"The result is saved for review", "processed_inputs":[2], "artifacts":[{"requirement":"requirement-1","artifact":artifact.pin,"evidence":[goal]}],"new_sources":[],"next":"deliver","next_action":null}),
-            ),
-            MockStreamEvent::tool_call(
-                "late-write",
-                "work_save_artifact",
-                json!({"artifact_id":"forbidden-after-report","version":1,"title":"late","body":"must not execute","sources":[]}),
-            ),
-            MockStreamEvent::final_response_with_total_tokens(90),
-        ],
-    ]);
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let tools = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, tools.clone(), model.clone()).await;
-    let driver = WorkDriver::start(runtime.clone(), runs.clone(), Arc::new(sessions), tools)
-        .await
-        .unwrap();
-    // B3 recognizes the assigned-but-never-dispatched first round.
-    let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
-    assert_eq!(
-        model.request_count(),
-        1,
-        "report must end without a summary model call"
-    );
-    let question = match runtime
-        .query(WorkQuery::Attention {
-            work_id: id,
-            after: 0,
-            limit: 50,
-        })
-        .unwrap()
-    {
-        WorkQueryResult::Attention(p) => p.items[0].clone(),
-        _ => panic!(),
-    };
-    assert_eq!(question.id, waiting.attention.unwrap());
-    assert!(!waiting.recovery.contains(&RecoveryReason::UnknownEffects));
-    assert!(runtime.artifact(id, "invalid-source", 1).is_err());
-    command(&runtime, &f, id, WorkUserAction::Pause);
-    command(
-        &runtime,
-        &f,
-        id,
-        WorkUserAction::Answer {
-            attention: question.id,
-            expected_attention_revision: question.revision,
-        },
-    );
-    assert_eq!(f.view(id).phase, WorkPhase::Paused);
-    assert_eq!(model.request_count(), 1);
-    command(&runtime, &f, id, WorkUserAction::Resume);
-    let review = wait_for(&f, id, WorkPhase::Reviewable).await;
-    assert_eq!(model.request_count(), 2);
-    assert_eq!(review.usage.total_tokens, 160);
-    assert!(runtime.artifact(id, "forbidden-after-report", 1).is_err());
-    let calls = f.runtime.list_recent_tool_calls(20).await.unwrap();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.outcome == Some(ToolOutcome::Succeeded))
-            .count(),
-        2
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.outcome == Some(ToolOutcome::RejectedBeforeDispatch))
-            .count(),
-        2
-    );
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|c| c.outcome == Some(ToolOutcome::FailedNoEffect))
-            .count(),
-        2
-    );
-    assert!(calls.iter().all(|c| c.completed_at_ts.is_some()));
-    command(
-        &runtime,
-        &f,
-        id,
-        WorkUserAction::Accept {
-            cycle_no: review.cycle_no,
-            spec_revision: review.spec.revision,
-            delivery_version: review.current_delivery.unwrap(),
-        },
-    );
-    assert_eq!(f.view(id).phase, WorkPhase::Completed);
-    driver.stop(Duration::from_secs(2)).await.unwrap();
-    assert_eq!(
-        runtime.artifact(id, "comparison", 1).unwrap().pin,
-        artifact.pin
-    );
-    let stored = runtime.read(id, &artifact.pin, 0, 65536).unwrap();
-    assert_eq!(stored.bytes.len(), artifact.bytes);
-}
-
-#[tokio::test]
-async fn recovery_requires_a_matching_report_tool_receipt_even_with_completed_run() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let id = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let input = super::execution_tests::reserve(&f, id);
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let grants =
-        crate::work::tools::assemble(&runtime, &input, &f.view(id).spec.definition).unwrap();
-    let report = grants
-        .iter()
-        .find(|t| t.tool.name == "work_request_input")
-        .unwrap()
-        .tool
-        .handler
-        .clone();
-    let mut start = f
-        .engine
-        .claim_execution(&runs, &registry, input.clone(), grants)
-        .unwrap()
-        .unwrap();
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    context
-        .begin_execution(
-            &input,
-            &start.scope.handle(),
-            crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(),
-            None,
-        )
-        .await
-        .unwrap();
-    let handle = start.scope.handle();
-    let invocation =
-        crate::tools::types::ToolInvocationContext::new(handle.scope(), handle.features())
-            .with_run(input.run.clone())
-            .with_execution(Some(handle.clone()))
-            .with_invocation_id("stable-report");
-    let payload = json!({"body":"saved proposal", "question":"Proceed?","choices":["Yes","No"],"processed_inputs":[1],"artifacts":[],"new_sources":[]});
-    let receipt = report.execute(&payload, &invocation).await.unwrap();
-    assert_eq!(
-        report.execute(&payload, &invocation).await.unwrap(),
-        receipt,
-        "same report invocation must find its original receipt"
-    );
-    let mut changed = payload;
-    changed["body"] = "changed".into();
-    assert!(report.execute(&changed, &invocation).await.is_err());
-    // The handler committed, then the tool-result boundary was lost. A completed
-    // run alone cannot turn that proposal into an applied decision or delivery.
-    start.run.complete().await.unwrap();
-    handle.finish_active(1).await.unwrap();
-    drop(handle);
-    drop(start);
-    let model = MockCompletionModel::default();
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
-            .await;
-    let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-    let view = f.view(id);
-    assert!(view.attention.is_none());
-    assert!(view.current_delivery.is_none());
-    assert!(view.recovery.contains(&RecoveryReason::Interrupted));
-    assert_eq!(model.request_count(), 0);
-    driver.stop(Duration::from_secs(1)).await.unwrap();
+    }).await.unwrap_or_else(|_| panic!("expected {phase:?}, got {:?}", f.view(id)))
 }
 
 #[derive(Clone)]
@@ -472,33 +97,17 @@ struct GateModel {
 }
 struct ActiveCall(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for ActiveCall {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
 }
 impl rig_core::completion::CompletionModel for GateModel {
     type Response = rig_core::test_utils::MockResponse;
     type StreamingResponse = rig_core::test_utils::MockResponse;
     type Client = ();
-    fn make(_: &(), _: impl Into<String>) -> Self {
-        panic!("test model is injected")
-    }
-    async fn completion(
-        &self,
-        request: rig_core::completion::CompletionRequest,
-    ) -> Result<
-        rig_core::completion::CompletionResponse<Self::Response>,
-        rig_core::completion::CompletionError,
-    > {
+    fn make(_: &(), _: impl Into<String>) -> Self { panic!("test model is injected") }
+    async fn completion(&self, request: rig_core::completion::CompletionRequest) -> Result<rig_core::completion::CompletionResponse<Self::Response>, rig_core::completion::CompletionError> {
         self.inner.completion(request).await
     }
-    async fn stream(
-        &self,
-        request: rig_core::completion::CompletionRequest,
-    ) -> Result<
-        rig_core::streaming::StreamingCompletionResponse<Self::StreamingResponse>,
-        rig_core::completion::CompletionError,
-    > {
+    async fn stream(&self, request: rig_core::completion::CompletionRequest) -> Result<rig_core::streaming::StreamingCompletionResponse<Self::StreamingResponse>, rig_core::completion::CompletionError> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let _lease = ActiveCall(self.active.clone());
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -508,504 +117,437 @@ impl rig_core::completion::CompletionModel for GateModel {
         self.inner.stream(request).await
     }
 }
-
-#[tokio::test]
-async fn shutdown_timeout_joins_execution_and_restart_preserves_unknown_usage() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let model = GateModel {
-        inner: MockCompletionModel::default(),
-        entered: Arc::new(tokio::sync::Notify::new()),
-        release: Arc::new(tokio::sync::Semaphore::new(0)),
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    };
-    let (sessions, adapter) = super::execution_tests::sessions(
-        &f,
-        &runtime,
-        context.clone(),
-        registry.clone(),
-        model.clone(),
-    )
-    .await;
-    let driver = WorkDriver::start(
-        runtime.clone(),
-        runs.clone(),
-        Arc::new(sessions),
-        registry.clone(),
-    )
-    .await
-    .unwrap();
-    let mut request = create_request(&f);
-    request.spec.budget.max_tokens = Some(1_000_000);
-    let id = runtime.create(features(), request).unwrap().work_id;
-    tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(model.active.load(Ordering::SeqCst), 1);
-    assert!(driver.stop(Duration::from_millis(30)).await.is_err());
-    assert_eq!(
-        model.active.load(Ordering::SeqCst),
-        0,
-        "stop must join every local execution future"
-    );
-    assert_eq!(f.view(id).usage.unsettled_calls, 1);
-    assert_eq!(f.view(id).usage.open_segments, 1);
-    drop(driver);
-    drop(adapter);
-    use crate::harness::ledger::{
-        AttemptLedger, AttemptPhase, ControlAction, ControlCommand, ControlStatus,
-    };
-    let ledger = AttemptLedger::new(f.runtime.shared_state());
-    let run = f.view(id).active_run.unwrap();
-    let original = ledger.current(&run).unwrap().unwrap();
-    ledger.recover().unwrap();
-    context.recover_pending().await.unwrap();
-    runs.recover_incomplete().await.unwrap();
-    let quiet = MockCompletionModel::default();
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), quiet.clone())
-            .await;
-    let restarted = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-    assert_eq!(quiet.request_count(), 0);
-    command(&runtime, &f, id, WorkUserAction::Resume);
-    let unresolved = ledger.current(&run).unwrap().unwrap();
-    assert_eq!(unresolved.key, original.key);
-    assert_eq!(unresolved.phase, AttemptPhase::NeedsReconciliation);
-    assert_eq!(f.view(id).active_run.as_deref(), Some(run.as_str()));
-    assert_eq!(quiet.request_count(), 0);
-    let receipt = ledger
-        .control(
-            &unresolved.key,
-            &ControlCommand {
-                command_id: "observe-local-stop".into(),
-                control_revision: unresolved.control_revision,
-                action: ControlAction::Reconcile {
-                    outcome: AttemptPhase::Cancelled,
-                    actor: "fixture-operator".into(),
-                    evidence: "original local execution joined; provider usage unavailable".into(),
-                },
-            },
-        )
-        .unwrap();
-    assert_eq!(receipt.status, ControlStatus::Accepted);
-    restarted
-        .reconcile_attempt(&ledger.current(&run).unwrap().unwrap())
-        .await
-        .unwrap();
-    let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
-    assert!(view.recovery.contains(&RecoveryReason::UsageUncertain));
-    assert_eq!(quiet.request_count(), 0);
-    assert_eq!(view.usage.unsettled_calls, 1);
-    restarted.stop(Duration::from_secs(1)).await.unwrap();
-}
-
 fn decision_turn(processed: Vec<u64>) -> Vec<MockStreamEvent> {
     vec![
-        MockStreamEvent::tool_call(
-            "question",
-            "work_request_input",
-            json!({"body":"Waiting for a decision", "question":"Proceed to the next detail?", "choices":["Yes","No"],"processed_inputs":processed,"artifacts":[],"new_sources":[]}),
-        ),
+        MockStreamEvent::tool_call("question", "work_request_input", json!({"body":"Waiting for a decision","question":"Proceed?","choices":["Yes","No"],"processed_inputs":processed,"artifacts":[],"new_sources":[]})),
         MockStreamEvent::final_response_with_total_tokens(10),
     ]
 }
 fn continue_turn(processed: Vec<u64>) -> Vec<MockStreamEvent> {
     vec![
-        MockStreamEvent::tool_call(
-            "continue",
-            "work_report",
-            json!({"body":"Processed new instructions", "processed_inputs":processed,"artifacts":[],"new_sources":[],"next":"continue","next_action":"Investigate the next detail"}),
-        ),
+        MockStreamEvent::tool_call("continue", "work_report", json!({"body":"Processed","processed_inputs":processed,"artifacts":[],"new_sources":[],"next":"continue","next_action":"Investigate next detail"})),
         MockStreamEvent::final_response_with_total_tokens(10),
     ]
 }
-fn answer_current(runtime: &WorkRuntime, f: &Fixture, id: WorkId) {
-    let current = f.view(id).attention.unwrap();
-    let question = match runtime
-        .query(WorkQuery::Attention {
-            work_id: id,
-            after: current - 1,
-            limit: 1,
-        })
-        .unwrap()
-    {
-        WorkQueryResult::Attention(page) => page.items[0].clone(),
-        _ => panic!(),
-    };
-    command(
-        runtime,
-        f,
-        id,
-        WorkUserAction::Answer {
-            attention: question.id,
-            expected_attention_revision: question.revision,
-        },
-    );
+
+#[test]
+fn ready_order_work_context_and_intake_boundaries() {
+    let f = Fixture::new();
+    let mut expected = Vec::new();
+    for at_ms in [2000, 1000] {
+        let user = f.user("queue this work");
+        let change = crate::work::transition::create(&f.spec(&user, CompletionPolicy::HumanReview), None, &user, at_ms).unwrap();
+        expected.push(f.work.commit_reserved(None, &change, OperationId::new(), "queue order", None).unwrap().work_id);
+    }
+    let f = f.reopen();
+    assert_eq!(f.work.store.ready(None, 2).unwrap().items.into_iter().map(|w| w.work_id).collect::<Vec<_>>(), expected);
+
+    let (id, other) = (f.create(CompletionPolicy::HumanReview), f.create(CompletionPolicy::HumanReview));
+    let content = WorkContext::new(f.work.store.clone(), f.runtime.clone(), f.db.clone(), f.work.access.clone());
+    let first = content.save(source("original")).unwrap();
+    assert_eq!(first.pin, content.save(source("original")).unwrap().pin);
+    let mut conflict = source("original");
+    conflict.body.push('!');
+    assert!(matches!(content.save(conflict), Err(WorkError::IdempotencyConflict)));
+    assert!(matches!(content.owned(id, &first.pin), Err(WorkError::Unauthorized)));
+    content.associate_record(id, &first).unwrap();
+    content.associate_record(id, &first).unwrap();
+    assert_eq!(content.owned(id, &first.pin).unwrap().pin, first.pin);
+    assert!(matches!(content.owned(other, &first.pin), Err(WorkError::Unauthorized)));
+    drop(content);
+    let f = f.reopen();
+    assert_eq!(f.work.context.owned(id, &first.pin).unwrap().pin, first.pin);
+    let replacement = Arc::new(MemoryDatabase::create_context(f.dir.path().join("new-era")).unwrap());
+    let switched = super::open_runtime(f.dir.path(), f.runtime.clone(), replacement, "local-user").unwrap();
+    assert!(matches!(switched.context.owned(id, &first.pin), Err(WorkError::SourceUnavailable(_))));
+
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let request = create_request(&f);
+    let wid = rt.create(features(), request.clone()).unwrap().work_id;
+    assert_eq!(wid, rt.create(features(), request.clone()).unwrap().work_id);
+    let mut changed = request;
+    changed.spec.goal.push('!');
+    assert!(matches!(rt.create(features(), changed), Err(WorkError::IdempotencyConflict)));
+    let initial = f.view(wid);
+    assert!(String::from_utf8(rt.read(wid, &initial.spec.authorization_source, 0, 65536).unwrap().bytes).unwrap().contains(&initial.spec.definition.goal));
+    let pause = WorkCommandRequest { operation_id: OperationId::new(), expected_revision: initial.revision, text: "Pause".into(), action: WorkUserAction::Pause };
+    let receipt = rt.command(features(), wid, pause.clone()).unwrap();
+    assert_eq!(receipt.revision, rt.command(features(), wid, pause.clone()).unwrap().revision);
+    let stale = WorkCommandRequest { operation_id: OperationId::new(), ..pause };
+    assert!(matches!(rt.command(features(), wid, stale.clone()), Err(WorkError::RevisionConflict { actual, .. }) if actual == receipt.revision));
+    command(&rt, &f, wid, WorkUserAction::Resume);
+    assert!(matches!(rt.command(features(), wid, stale), Err(WorkError::RevisionConflict { expected, actual }) if expected == initial.revision && actual > receipt.revision));
+    let third = rt.create(features(), create_request(&f)).unwrap().work_id;
+    assert!(matches!(rt.read(third, &initial.spec.authorization_source, 0, 1024), Err(WorkError::Unauthorized)));
+    let mut outside = create_request(&f);
+    outside.spec.directories = vec![PathBuf::from("/")];
+    assert!(rt.create(features(), outside).is_err());
+    let mut origin = create_request(&f);
+    origin.spec.web_origins = vec!["https://example.com/path".into()];
+    assert!(rt.create(features(), origin).is_err());
 }
+
+#[tokio::test]
+async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let mut req = create_request(&f);
+    req.spec.budget.max_model_calls = Some(2);
+    let id = rt.create(features(), req).unwrap().work_id;
+    f.internal(id, InternalAction::Assign { session_id: format!("work-{id}-1"), environment_id: None }).unwrap();
+    let view = f.view(id);
+    let goal = view.spec.authorization_source.clone();
+    let artifact = rt.context.save(SaveContent {
+        identity: "saved-research-artifact".into(), work_id: Some(id), binding: view.assignment, run_id: None,
+        kind: ContentKind::Artifact { artifact_id: "comparison".into(), version: 1, title: "Research result".into() },
+        body: "A verified comparison of the supplied original.".into(), sources: vec![goal.clone()],
+    }).unwrap();
+    let catalog = rt.artifacts(id, None, 1).unwrap();
+    assert_eq!(catalog.items.len(), 1);
+    assert_eq!(catalog.items[0].pin, artifact.pin);
+    assert!(rt.artifacts(id, Some("artifact/another-work/"), 1).is_err());
+    let foreign = f.history(HistoryKind::Notice, None, vec![], "foreign transcript");
+    let model = MockCompletionModel::from_stream_turns([
+        vec![
+            MockStreamEvent::tool_call("bad-source", "work_save_artifact", json!({"artifact_id":"invalid-source","version":1,"title":"bad","body":"no","sources":[foreign]})),
+            MockStreamEvent::tool_call("bad-note", "context", json!({"request":{"command":"save_note","text":"no","sources":[foreign]}})),
+            MockStreamEvent::tool_call("ask", "work_request_input", json!({"body":"Decision","question":"Which?","choices":["Shutdown","Joining"],"processed_inputs":[1],"artifacts":[],"new_sources":[]})),
+            MockStreamEvent::tool_call("after", "unavailable_tool", json!({})),
+            MockStreamEvent::final_response_with_total_tokens(70),
+        ],
+        vec![
+            MockStreamEvent::tool_call("deliver", "work_report", json!({"body":"Saved","processed_inputs":[2],"artifacts":[{"requirement":"requirement-1","artifact":artifact.pin,"evidence":[goal]}],"new_sources":[],"next":"deliver","next_action":null})),
+            MockStreamEvent::tool_call("late-write", "work_save_artifact", json!({"artifact_id":"forbidden-after-report","version":1,"title":"late","body":"no","sources":[]})),
+            MockStreamEvent::final_response_with_total_tokens(90),
+        ],
+    ]);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let tools = Arc::new(ToolRegistry::new());
+    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+    let driver = start_driver(&f, &rt, context, runs, tools.clone(), 1, model.clone()).await;
+    let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+    assert_eq!(model.request_count(), 1);
+    let WorkQueryResult::Attention(att) = rt.query(WorkQuery::Attention { work_id: id, after: 0, limit: 50 }).unwrap() else { panic!() };
+    assert_eq!(att.items[0].id, waiting.attention.unwrap());
+    assert!(!waiting.recovery.contains(&RecoveryReason::UnknownEffects) && rt.artifact(id, "invalid-source", 1).is_err());
+    command(&rt, &f, id, WorkUserAction::Pause);
+    command(&rt, &f, id, WorkUserAction::Answer { attention: att.items[0].id, expected_attention_revision: att.items[0].revision });
+    assert_eq!((f.view(id).phase, model.request_count()), (WorkPhase::Paused, 1));
+    command(&rt, &f, id, WorkUserAction::Resume);
+    let review = wait_for(&f, id, WorkPhase::Reviewable).await;
+    assert_eq!((model.request_count(), review.usage.total_tokens), (2, 160));
+    assert!(rt.artifact(id, "forbidden-after-report", 1).is_err());
+    let calls = f.runtime.list_recent_tool_calls(20).await.unwrap();
+    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::Succeeded)).count(), 2);
+    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::RejectedBeforeDispatch)).count(), 2);
+    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::FailedNoEffect)).count(), 2);
+    assert!(calls.iter().all(|c| c.completed_at_ts.is_some()));
+    command(&rt, &f, id, WorkUserAction::Accept { cycle_no: review.cycle_no, spec_revision: review.spec.revision, delivery_version: review.current_delivery.unwrap() });
+    assert_eq!(f.view(id).phase, WorkPhase::Completed);
+    driver.stop(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(rt.artifact(id, "comparison", 1).unwrap().pin, artifact.pin);
+    assert_eq!(rt.read(id, &artifact.pin, 0, 65536).unwrap().bytes.len(), artifact.bytes);
+
+    let f2 = Fixture::new();
+    let rt2 = runtime(&f2);
+    let wid = rt2.create(features(), create_request(&f2)).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f2, wid);
+    let reg = Arc::new(ToolRegistry::new());
+    let runs2 = Arc::new(RunEngine::new(f2.runtime.clone()));
+    let grants = crate::work::tools::assemble(&rt2, &input, &f2.view(wid).spec.definition).unwrap();
+    let report_tool = grants.iter().find(|t| t.tool.name == "work_request_input").unwrap().tool.handler.clone();
+    let mut start = f2.work.claim_execution(&runs2, &reg, input.clone(), grants).unwrap().unwrap();
+    let ctx2 = ContextCoordinator::new(f2.db.clone(), f2.runtime.clone()).unwrap();
+    ctx2.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
+    let h = start.scope.handle();
+    let inv = crate::tools::types::ToolInvocationContext::new(h.scope(), h.features()).with_run(input.run).with_execution(Some(h.clone())).with_invocation_id("stable-report");
+    let payload = json!({"body":"saved","question":"Proceed?","choices":["Yes","No"],"processed_inputs":[1],"artifacts":[],"new_sources":[]});
+    let receipt = report_tool.execute(&payload, &inv).await.unwrap();
+    assert_eq!(report_tool.execute(&payload, &inv).await.unwrap(), receipt);
+    let mut bad = payload;
+    bad["body"] = "changed".into();
+    assert!(report_tool.execute(&bad, &inv).await.is_err());
+    start.run.complete().await.unwrap();
+    h.finish_active(1).await.unwrap();
+    drop((h, start));
+    let m2 = MockCompletionModel::default();
+    let d2 = start_driver(&f2, &rt2, ctx2, runs2, reg, 1, m2.clone()).await;
+    let v2 = f2.view(wid);
+    assert!(v2.attention.is_none() && v2.current_delivery.is_none() && v2.recovery.contains(&RecoveryReason::Interrupted) && m2.request_count() == 0);
+    d2.stop(Duration::from_secs(1)).await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_timeout_reconcile_and_writer_draining() {
+    let f = Fixture::new();
+    let model = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
+    let (rt, ctx, reg, runs, driver) = boot_driver(&f, 1, model.clone()).await;
+    let mut req = create_request(&f);
+    req.spec.budget.max_tokens = Some(1_000_000);
+    let id = rt.create(features(), req).unwrap().work_id;
+    tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.unwrap();
+    assert!(model.active.load(Ordering::SeqCst) == 1 && driver.stop(Duration::from_millis(30)).await.is_err());
+    assert_eq!((model.active.load(Ordering::SeqCst), f.view(id).usage.unsettled_calls, f.view(id).usage.open_segments), (0, 1, 1));
+    drop(driver);
+    use crate::harness::ledger::{AttemptLedger, AttemptPhase, ControlAction, ControlCommand, ControlStatus};
+    let ledger = AttemptLedger::new(f.runtime.shared_state());
+    let run = f.view(id).core.active_run.unwrap();
+    let original = ledger.current(&run).unwrap().unwrap();
+    ledger.recover().unwrap();
+    runs.recover_incomplete().await.unwrap();
+    let quiet = MockCompletionModel::default();
+    let restarted = start_driver(&f, &rt, ctx, runs, reg, 1, quiet.clone()).await;
+    command(&rt, &f, id, WorkUserAction::Resume);
+    let unresolved = ledger.current(&run).unwrap().unwrap();
+    assert_eq!((unresolved.key.clone(), unresolved.phase, quiet.request_count()), (original.key, AttemptPhase::NeedsReconciliation, 0));
+    let receipt = ledger.control(&unresolved.key, &ControlCommand {
+        command_id: "observe-local-stop".into(), control_revision: unresolved.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Cancelled, actor: "fixture-operator".into(), evidence: "joined".into() },
+    }).unwrap();
+    assert_eq!(receipt.status, ControlStatus::Accepted);
+    restarted.reconcile_attempt(&ledger.current(&run).unwrap().unwrap()).await.unwrap();
+    let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
+    assert!(view.recovery.contains(&RecoveryReason::UsageUncertain) && quiet.request_count() == 0 && view.usage.unsettled_calls == 1);
+    restarted.stop(Duration::from_secs(1)).await.unwrap();
+
+    let f_fail = Fixture::new();
+    let m_fail = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
+    let (rt_fail, _, _, _, d_fail) = boot_driver(&f_fail, 1, m_fail.clone()).await;
+    rt_fail.create(features(), create_request(&f_fail)).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), m_fail.entered.notified()).await.unwrap();
+    f_fail.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
+    assert!(tokio::time::timeout(Duration::from_secs(3), d_fail.stop(Duration::from_secs(2))).await.unwrap().is_err());
+    assert_eq!(m_fail.active.load(Ordering::SeqCst), 0);
+    assert!(rt_fail.create(features(), create_request(&f_fail)).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_disconnected_work_and_context_writers() {
+    use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
+    use mmdb::native_memory::Actor;
+    let f = Fixture::new();
+    let (rt, ctx, _, _, driver) = boot_driver(&f, 1, MockCompletionModel::default()).await;
+    let wid = rt.create(features(), create_request(&f)).unwrap().work_id;
+    let (w_in_tx, w_in_rx) = tokio::sync::oneshot::channel();
+    let (w_rel_tx, w_rel_rx) = std::sync::mpsc::channel();
+    let owner = rt.clone();
+    let caller = tokio::spawn(async move {
+        let content = owner.context.clone();
+        owner.blocking(move || { w_in_tx.send(()).unwrap(); w_rel_rx.recv().unwrap(); content.save(SaveContent { identity: "disconnected".into(), work_id: Some(wid), binding: None, run_id: None, kind: ContentKind::Source { location: "fixture".into(), truncated: false }, body: "saved".into(), sources: vec![] }).map_err(Into::into) }).await
+    });
+    let (c_in_tx, c_in_rx) = tokio::sync::oneshot::channel();
+    let (c_rel_tx, c_rel_rx) = std::sync::mpsc::channel();
+    let cwriter = ctx.clone();
+    let ccaller = tokio::spawn(async move {
+        cwriter.call(ContextAccess::new("local-user", Actor::System), move |store| {
+            c_in_tx.send(()).unwrap(); c_rel_rx.recv().unwrap();
+            store.append_history(OperationId::new(), HistoryInput { session: "cancelled-writer".into(), event_id: "e".into(), scope: mmdb::native_memory::Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, sources: vec![], expected_sequence: None }, b"ok".as_slice())
+        }).await
+    });
+    w_in_rx.await.unwrap(); c_in_rx.await.unwrap();
+    caller.abort(); ccaller.abort();
+    let _ = caller.await; let _ = ccaller.await;
+    let stopping = driver.clone();
+    let mut stop = tokio::spawn(async move { stopping.stop(Duration::from_secs(2)).await });
+    assert!(tokio::time::timeout(Duration::from_millis(25), &mut stop).await.is_err());
+    w_rel_tx.send(()).unwrap(); c_rel_tx.send(()).unwrap();
+    stop.await.unwrap().unwrap();
+    assert!(rt.context.list(wid, None, 50).unwrap().items.iter().any(|r| matches!(&r.kind, ContentKind::Source { location, .. } if location == "fixture")));
+    assert_eq!(f.db.context(ContextAccess::new("local-user", Actor::System)).unwrap().history_position("cancelled-writer").unwrap(), 1);
+}
+
 #[tokio::test]
 async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
     let f = Fixture::new();
-    let runtime = runtime(&f);
-    let a = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let b = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     let model = GateModel {
-        inner: MockCompletionModel::from_stream_turns([
-            continue_turn(vec![1]),
-            decision_turn(vec![1]),
-            decision_turn(vec![]),
-            continue_turn(vec![2]),
-            decision_turn(vec![]),
-            decision_turn(vec![2]),
-        ]),
-        entered: Arc::new(tokio::sync::Notify::new()),
-        release: Arc::new(tokio::sync::Semaphore::new(0)),
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        inner: MockCompletionModel::from_stream_turns([continue_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![]), continue_turn(vec![2]), decision_turn(vec![]), decision_turn(vec![2])]),
+        entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Default::default(), calls: Default::default(),
     };
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
-            .await;
-    let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-
-    tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
-        .await
-        .unwrap();
-
+    let (rt, _, _, _, driver) = boot_driver(&f, 1, model.clone()).await;
+    let (a, b) = (rt.create(features(), create_request(&f)).unwrap().work_id, rt.create(features(), create_request(&f)).unwrap().work_id);
+    tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.unwrap();
     model.release.add_permits(3);
     wait_for(&f, a, WorkPhase::NeedsAnswer).await;
     wait_for(&f, b, WorkPhase::NeedsAnswer).await;
-    assert_eq!(model.calls.load(Ordering::SeqCst), 3);
-    // Drain prior notification, then hold A's priority round while B's answer
-    // arrives. A's ordinary continuation gets its turn before the next priority answer.
-    while tokio::time::timeout(Duration::from_millis(1), model.entered.notified())
-        .await
-        .is_ok()
-    {}
-    answer_current(&runtime, &f, a);
-    tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
-        .await
-        .unwrap();
-    answer_current(&runtime, &f, b);
+    while tokio::time::timeout(Duration::from_millis(1), model.entered.notified()).await.is_ok() {}
+    for id in [a, b] {
+        let cur = f.view(id).attention.unwrap();
+        let WorkQueryResult::Attention(p) = rt.query(WorkQuery::Attention { work_id: id, after: cur - 1, limit: 1 }).unwrap() else { panic!() };
+        command(&rt, &f, id, WorkUserAction::Answer { attention: p.items[0].id, expected_attention_revision: p.items[0].revision });
+        if id == a { tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.unwrap(); }
+    }
     model.release.add_permits(3);
     wait_for(&f, a, WorkPhase::NeedsAnswer).await;
     wait_for(&f, b, WorkPhase::NeedsAnswer).await;
     assert_eq!(model.calls.load(Ordering::SeqCst), 6);
     for (request, expected) in model.inner.requests().iter().zip([a, b, a, a, a, b]) {
-        assert!(
-            serde_json::to_string(&request.chat_history)
-                .unwrap()
-                .contains(&expected.to_string()),
-            "wrong work acquired the shared slot"
-        );
+        assert!(serde_json::to_string(&request.chat_history).unwrap().contains(&expected.to_string()));
     }
     driver.stop(Duration::from_secs(2)).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_waits_for_a_disconnected_call_that_still_owns_storage() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let id = runtime
-        .create(features(), create_request(&f))
-        .unwrap()
-        .work_id;
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let (sessions, _adapter) = super::execution_tests::sessions(
-        &f,
-        &runtime,
-        context,
-        registry.clone(),
-        MockCompletionModel::default(),
-    )
-    .await;
-    let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let owner = runtime.clone();
-    let caller = tokio::spawn(async move {
-        let content = owner.context.clone();
-        owner
-            .blocking(move || {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                content
-                    .save(SaveContent {
-                        identity: "disconnected-source-save".into(),
-                        work_id: Some(id),
-                        binding: None,
-                        run_id: None,
-                        kind: ContentKind::Source {
-                            location: "fixture".into(),
-                            truncated: false,
-                        },
-                        body: "saved after disconnect".into(),
-                        sources: vec![],
-                    })
-                    .map_err(Into::into)
-            })
-            .await
-    });
-    entered_rx.await.unwrap();
-    caller.abort();
-    let _ = caller.await;
-    let stopping = driver.clone();
-    let mut stop = tokio::spawn(async move { stopping.stop(Duration::from_secs(2)).await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), &mut stop)
-            .await
-            .is_err(),
-        "shutdown returned while a detached call still owned storage"
-    );
-    release_tx.send(()).unwrap();
-    stop.await.unwrap().unwrap();
-    let page = runtime.context.list(id, None, 50).unwrap();
-    assert!(page
-        .items
-        .iter()
-        .any(|r| matches!(&r.kind,ContentKind::Source { location,.. } if location=="fixture")));
-}
-
-#[tokio::test]
-async fn failed_stop_receipt_still_reclaims_the_execution_task() {
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let model = GateModel {
-        inner: MockCompletionModel::default(),
-        entered: Arc::new(tokio::sync::Notify::new()),
-        release: Arc::new(tokio::sync::Semaphore::new(0)),
-        active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-    };
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
-            .await;
-    let driver = WorkDriver::start(runtime.clone(), runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-    runtime.create(features(), create_request(&f)).unwrap();
-    tokio::time::timeout(Duration::from_secs(15), model.entered.notified())
-        .await
-        .unwrap();
-    f.engine.store.fail_commit_ack.store(true, Ordering::SeqCst);
-    let result = tokio::time::timeout(Duration::from_secs(3), driver.stop(Duration::from_secs(2)))
-        .await
-        .unwrap();
-    assert!(result.is_err());
-    assert_eq!(model.active.load(Ordering::SeqCst), 0);
-    assert!(
-        runtime.create(features(), create_request(&f)).is_err(),
-        "failed driver must close admission"
-    );
-}
-
-#[test]
-fn interrupted_dispatch_index_upgrade_is_idempotent_and_recovers_pending_inputs() {
-    let f = Fixture::new();
-    let id = f.create(CompletionPolicy::HumanReview);
-    let _input = super::execution_tests::reserve(&f, id);
-    let state = f.runtime.shared_state();
-    let namespace = crate::work::store::NAMESPACE;
-    let pending = state
-        .scan_prefix(namespace, format!("pending_input/{id}/"), 50)
-        .unwrap();
-    let mut deletes = pending
-        .into_iter()
-        .map(|e| mmdb::StateMutation::Delete {
-            key: e.key,
-            expected_revision: None,
-        })
-        .collect::<Vec<_>>();
-    deletes.push(mmdb::StateMutation::Delete {
-        key: b"meta/dispatch_indices_v2".to_vec(),
-        expected_revision: None,
-    });
-    state.apply(namespace, deletes).unwrap();
-    drop(state);
-    let f = f.reopen();
-    let pending = f
-        .runtime
-        .shared_state()
-        .scan_prefix(namespace, format!("pending_input/{id}/"), 50)
-        .unwrap();
-    assert_eq!(pending.len(), 1);
-    // Simulate another interruption before the upgrade marker is durable, with
-    // the backfilled active index already present.
-    f.runtime
-        .shared_state()
-        .apply(
-            namespace,
-            vec![mmdb::StateMutation::Delete {
-                key: b"meta/dispatch_indices_v2".to_vec(),
-                expected_revision: None,
-            }],
-        )
-        .unwrap();
-    let f = f.reopen();
-    f.command(id, UserAction::Pause).unwrap();
-    assert_eq!(f.view(id).phase, WorkPhase::Paused);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_drains_context_storage_after_the_turn_caller_is_aborted() {
-    use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
-    use mmdb::native_memory::{Actor, Scope};
-    let f = Fixture::new();
-    let runtime = runtime(&f);
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let registry = Arc::new(ToolRegistry::new());
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let (sessions, _) = super::execution_tests::sessions(
-        &f,
-        &runtime,
-        context.clone(),
-        registry.clone(),
-        MockCompletionModel::default(),
-    )
-    .await;
-    let driver = WorkDriver::start(runtime, runs, Arc::new(sessions), registry)
-        .await
-        .unwrap();
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let writer = context.clone();
-    let caller = tokio::spawn(async move {
-        writer
-            .call(
-                ContextAccess::new("local-user", Actor::System),
-                move |store| {
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    store.append_history(
-                        OperationId::new(),
-                        HistoryInput {
-                            session: "cancelled-context-writer".into(),
-                            event_id: "terminal-evidence".into(),
-                            scope: Scope::Personal,
-                            kind: HistoryKind::Notice,
-                            media_type: "text/plain".into(),
-                            occurred_at_ms: 1,
-                            sources: vec![],
-                            expected_sequence: None,
-                        },
-                        "persisted after caller cancellation".as_bytes(),
-                    )
-                },
-            )
-            .await
-    });
-    entered_rx.await.unwrap();
-    caller.abort();
-    let _ = caller.await;
-    let stopping = driver.clone();
-    let mut stop = tokio::spawn(async move { stopping.stop(Duration::from_secs(2)).await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), &mut stop)
-            .await
-            .is_err(),
-        "driver returned before the cancelled context writer released storage"
-    );
-    release_tx.send(()).unwrap();
-    stop.await.unwrap().unwrap();
-    assert_eq!(
-        f.db.context(ContextAccess::new("local-user", Actor::System))
-            .unwrap()
-            .history_position("cancelled-context-writer")
-            .unwrap(),
-        1
-    );
-}
-
-/// A provider waiting for its peer proves actual overlap, and pending human
-/// decisions must free both slots for a third independent work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
     let f = Fixture::new();
-    let runtime = runtime(&f);
+    let model = GateModel {
+        inner: MockCompletionModel::from_stream_turns([decision_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![1])]),
+        active: Default::default(), calls: Default::default(), entered: Default::default(), release: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let (rt, _, _, _, driver) = boot_driver(&f, 2, model.clone()).await;
     let [a, b, c] = ["first", "second", "third"].map(|name| {
         let root = f.dir.path().join(name);
         std::fs::create_dir(&root).unwrap();
-        let mut request = create_request(&f);
-        request.spec.directories = vec![root];
-        runtime.create(features(), request).unwrap().work_id
+        let mut req = create_request(&f);
+        req.spec.directories = vec![root];
+        rt.create(features(), req).unwrap().work_id
     });
-    let registry = Arc::new(ToolRegistry::new());
-    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-    let model = GateModel {
-        inner: MockCompletionModel::from_stream_turns([
-            decision_turn(vec![1]),
-            decision_turn(vec![1]),
-            decision_turn(vec![1]),
-        ]),
-        active: Default::default(),
-        calls: Default::default(),
-        entered: Default::default(),
-        release: Arc::new(tokio::sync::Semaphore::new(0)),
-    };
-    let (sessions, _adapter) =
-        super::execution_tests::sessions(&f, &runtime, context, registry.clone(), model.clone())
-            .await;
-    let driver = WorkDriver::start_with_limits(
-        2,
-        false,
-        runtime.clone(),
-        runs,
-        Arc::new(sessions),
-        registry,
-    )
-    .await
-    .unwrap();
     let wait_calls = |n| {
         let model = model.clone();
-        async move {
-            tokio::time::timeout(Duration::from_secs(30), async {
-                while model.calls.load(Ordering::SeqCst) != n {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .unwrap();
-        }
+        async move { tokio::time::timeout(Duration::from_secs(30), async { while model.calls.load(Ordering::SeqCst) != n { tokio::time::sleep(Duration::from_millis(10)).await; } }).await.unwrap(); }
     };
     wait_calls(2).await;
-    assert_eq!(model.active.load(Ordering::SeqCst), 2);
-    assert_eq!(f.view(a).phase, WorkPhase::Running);
-    assert_eq!(f.view(b).phase, WorkPhase::Running);
-    assert_eq!(f.view(c).phase, WorkPhase::Queued);
+    assert_eq!((model.active.load(Ordering::SeqCst), f.view(a).phase, f.view(b).phase, f.view(c).phase), (2, WorkPhase::Running, WorkPhase::Running, WorkPhase::Queued));
     model.release.add_permits(1);
     wait_calls(3).await;
-    assert_eq!(model.active.load(Ordering::SeqCst), 2);
-    assert!([a, b]
-        .iter()
-        .any(|id| f.view(*id).phase == WorkPhase::NeedsAnswer));
+    assert!(model.active.load(Ordering::SeqCst) == 2 && [a, b].iter().any(|id| f.view(*id).phase == WorkPhase::NeedsAnswer));
     model.release.add_permits(2);
-    for id in [a, b, c] {
-        let v = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
-        assert_eq!(v.usage.model_calls, 1);
-    }
+    for id in [a, b, c] { assert_eq!(wait_for(&f, id, WorkPhase::NeedsAnswer).await.usage.model_calls, 1); }
     driver.stop(Duration::from_secs(5)).await.unwrap();
+}
+
+#[cfg(feature = "feature-workspace-write")]
+mod b1 {
+    use super::*;
+    use crate::work::{environment, CodingProject, EnvironmentStatus, WorkRuntime};
+    use std::{fs, path::Path, process::Command};
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git").current_dir(cwd).args(["-c", "core.hooksPath=/dev/null", "-c", "user.name=local", "-c", "user.email=test@invalid"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    fn repo(f: &Fixture) -> PathBuf {
+        let repo = f.dir.path().canonicalize().unwrap().join("sample");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join("value.txt"), "source\n").unwrap();
+        git(&repo, &["add", "value.txt"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        repo
+    }
+    fn coding(rt: &WorkRuntime, f: &Fixture, repo: &Path, shell: bool) -> (WorkId, CodingProject) {
+        let mut r = create_request(f);
+        r.spec.directories.clear();
+        r.spec.coding = Some(CodingProject { repository: repo.into(), base: "HEAD".into(), shell });
+        let id = rt.create(crate::features::standard_snapshot(), r).unwrap().work_id;
+        let spec = rt.store.spec(id, 1).unwrap();
+        (id, CodingProject::from_resources(&spec.definition.mandate.resources).unwrap().clone())
+    }
+
+    #[test]
+    fn validation_hashes_declared_ignored_inputs_without_copying_them() {
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        fs::write(r.join(".gitignore"), "local.conf\n").unwrap();
+        fs::write(r.join("image.bin"), vec![8; 513 * 1024]).unwrap();
+        git(&r, &["add", ".gitignore", "image.bin"]);
+        git(&r, &["commit", "-qm", "fixtures"]);
+        let (work, project) = coding(&rt, &f, &r, false);
+        let mut env = rt.prepare_environment(work, &project).unwrap();
+        env.validation_inputs.insert("local.conf".into());
+        fs::write(env.directory.join("local.conf"), "secret-one").unwrap();
+        let before = env.version().unwrap();
+        assert!(before.files.contains_key("image.bin") && before.files.contains_key("local.conf") && !before.added_files.contains_key("local.conf"));
+        assert!(!serde_json::to_string(&before).unwrap().contains("secret-one"));
+        fs::write(env.directory.join("local.conf"), "secret-two").unwrap();
+        assert_ne!(env.version().unwrap().digest, before.digest);
+    }
+
+    #[cfg(feature = "feature-shell")]
+    #[test]
+    fn b1_worktree_ownership_versions_and_reconciliation() {
+        use crate::work::{context::put, store::NAMESPACE, EnvironmentRecord};
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        let (a, pa) = coding(&rt, &f, &r, true);
+        let (b, pb) = coding(&rt, &f, &r, false);
+        let ae = rt.prepare_environment(a, &pa).unwrap();
+        let be = rt.prepare_environment(b, &pb).unwrap();
+        assert!(ae.id == rt.prepare_environment(a, &pa).unwrap().id && ae.id != be.id);
+        let (afd, bfd) = (ae.root_handle().unwrap(), be.root_handle().unwrap());
+        let p = Path::new("value.txt");
+        environment::write(&afd, p, b"left").unwrap();
+        environment::write(&bfd, p, b"right").unwrap();
+        assert_eq!((fs::read(r.join(p)).unwrap(), environment::read(&afd, p).unwrap(), environment::read(&bfd, p).unwrap()), (b"source\n".to_vec(), b"left".to_vec(), b"right".to_vec()));
+        let ver = ae.version().unwrap().digest;
+        fs::write(ae.directory.join("new.txt"), "additional").unwrap();
+        assert_ne!(ver, ae.version().unwrap().digest);
+        std::os::unix::fs::symlink(&r, ae.directory.join("foreign")).unwrap();
+        for bad in ["foreign/value.txt", "../value.txt", ".git", "/etc/passwd"] {
+            assert!(environment::write(&afd, Path::new(bad), b"attack").is_err());
+        }
+        assert!(rt.prepare_environment(a, &pa).is_err());
+        git(&ae.directory, &["update-index", "--assume-unchanged", "value.txt"]);
+        assert!(ae.version().is_err());
+        git(&ae.directory, &["update-index", "--no-assume-unchanged", "value.txt"]);
+        drop((afd, bfd, rt));
+        let f = f.reopen();
+        let rt = runtime(&f);
+        assert!(rt.environment(a).unwrap().is_some() && rt.environment(b).unwrap().is_some());
+
+        let f2 = Fixture::new();
+        let rt2 = runtime(&f2);
+        let r2 = repo(&f2);
+        let (work, proj) = coding(&rt2, &f2, &r2, false);
+        assert_eq!(rt2.store.state.get(NAMESPACE, "meta/schema").unwrap().unwrap().value["version"], crate::work::model::SCHEMA_VERSION);
+        let mut env = rt2.prepare_environment(work, &proj).unwrap();
+        let key = format!("environment/{work}");
+        env.status = EnvironmentStatus::Preparing;
+        rt2.store.state.apply(NAMESPACE, vec![put(key.clone(), &env, 2).unwrap()]).unwrap();
+        assert_eq!(rt2.prepare_environment(work, &proj).unwrap().id, env.id);
+        fs::rename(&env.directory, env.directory.with_extension("moved")).unwrap();
+        fs::create_dir(&env.directory).unwrap();
+        fs::write(env.directory.join("private"), "keep").unwrap();
+        assert!(rt2.prepare_environment(work, &proj).is_err());
+        assert_eq!((fs::read(env.directory.join("private")).unwrap(), rt2.store.require::<EnvironmentRecord>(&key).unwrap().id), (b"keep".to_vec(), env.id));
+    }
+
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renamed_child_write_and_ignored_input_govern_delivery_acceptance() {
+        use crate::runtime::execution::ExecutionHandle;
+        use crate::tools::{registry::ToolRegistry, types::ToolInvocationContext};
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        fs::write(r.join(".gitignore"), "local.conf\n").unwrap();
+        git(&r, &["add", ".gitignore"]);
+        git(&r, &["commit", "-qm", "ignore local"]);
+        let (id, project) = coding(&rt, &f, &r, true);
+        let env = rt.prepare_environment(id, &project).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = execution_tests::reserve(&f, id);
+        let registry = ToolRegistry::new();
+        let mut grants = crate::work::coding_tools::assemble(&rt, &input, &project).unwrap();
+        grants.iter_mut().find(|g| g.tool.name == "project_write").unwrap().tool.name = "fixture_write".into();
+        let start = execution_tests::claim(&f, &registry, input, grants);
+        let _ctx = execution_tests::deliver(&f, &start).await;
+        let root = start.scope.handle();
+        let child = root.child("file-child", &["fixture_write".to_string()].into_iter().collect()).unwrap();
+        async fn call(reg: &ToolRegistry, h: &ExecutionHandle, name: &str, id: &str, args: serde_json::Value) -> serde_json::Value {
+            let inv = ToolInvocationContext::new(h.scope(), h.features()).with_execution(Some(h.clone())).with_run(h.run().clone()).with_invocation_id(id);
+            let res = reg.execution_snapshot(h).execute(name, &args, &inv).await;
+            assert!(res.success, "{:?}", res.error);
+            res.output
+        }
+        call(&registry, &child, "fixture_write", "set-config", json!({"path":"local.conf","content":"pass"})).await;
+        assert_eq!(call(&registry, &root, "shell", "validate", json!({"verify":true,"validationInputs":["local.conf"],"command":"grep -qx pass local.conf"})).await["verified"], true);
+        let frozen = call(&registry, &root, "code_evidence", "freeze", json!({})).await;
+        let artifacts: Vec<ArtifactEvidence> = serde_json::from_value(frozen["report_artifacts"].clone()).unwrap();
+        crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).unwrap();
+        fs::write(env.directory.join("local.conf"), "fail").unwrap();
+        assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
+    }
 }

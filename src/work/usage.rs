@@ -1,87 +1,24 @@
 //! Persistent work accounting. Reservations are conservative admission facts;
 //! actual provider usage and unresolved requests remain distinguishable.
 use super::{
-    contracts::*,
-    model::Stored,
+    model::*,
     store::{WorkStore, NAMESPACE},
 };
 use crate::agent::types::TokenUsage;
 use crate::runtime::execution::ModelCall;
 use miumiu_core::WorkId;
 use mmdb::{NamespacedStateMutation, StateMutation};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkUsage {
-    pub model_calls: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
-    pub reserved_tokens: u64,
-    pub unsettled_calls: u64,
-    pub active_ms: u64,
-    pub open_segments: u64,
-    /// An external loop need not report how many provider calls it made.
-    #[serde(default)]
-    pub unknown_harness_call_counts: u64,
-    #[serde(default)]
-    pub unknown_harness_token_totals: u64,
-}
-impl WorkUsage {
-    pub(crate) fn blocked(&self, budget: &WorkBudget) -> Option<RecoveryReason> {
-        if (budget.max_tokens.is_some()
-            && (self.unsettled_calls > 0 || self.unknown_harness_token_totals > 0))
-            || (budget.max_model_calls.is_some() && self.unknown_harness_call_counts > 0)
-            || (budget.max_active_ms.is_some() && self.open_segments > 0)
-        {
-            return Some(RecoveryReason::UsageUncertain);
-        }
-        if budget
-            .max_model_calls
-            .is_some_and(|max| self.model_calls >= max)
-            || budget
-                .max_tokens
-                .is_some_and(|max| self.total_tokens >= max)
-            || budget
-                .max_active_ms
-                .is_some_and(|max| self.active_ms >= max)
-        {
-            return Some(RecoveryReason::BudgetExhausted);
-        }
-        None
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum CallState {
-    Reserved,
-    Unknown,
-    Known(TokenUsage),
-}
-#[derive(Serialize, Deserialize)]
-pub(crate) struct CallRecord {
-    pub call: ModelCall,
-    pub state: CallState,
-    #[serde(default)]
-    pub resolution_source: Option<mmdb::context::RecordPin>,
-}
-#[derive(Serialize, Deserialize)]
-pub(crate) struct ActiveSegment {
-    pub run_id: String,
-    pub elapsed_ms: Option<u64>,
-    #[serde(default)]
-    pub resolution_source: Option<mmdb::context::RecordPin>,
-}
+pub(crate) use super::model::{CallRecord, CallState};
+pub use super::model::WorkUsage;
 
 impl WorkStore {
-    fn stored_usage(&self, id: WorkId) -> WorkResult<Stored<WorkUsage>> {
-        Ok(self.get(&usage_key(id))?.unwrap_or(Stored {
-            value: WorkUsage::default(),
-            revision: 0,
-        }))
+    fn stored_usage(&self, id: WorkId) -> WorkResult<(WorkUsage, u64)> {
+        Ok(self.get_rev(&usage_key(id))?.unwrap_or_default())
     }
     pub(crate) fn usage(&self, id: WorkId) -> WorkResult<WorkUsage> {
-        Ok(self.stored_usage(id)?.value)
+        Ok(self.stored_usage(id)?.0)
     }
 
     pub(crate) fn prepare_active_start(
@@ -90,21 +27,14 @@ impl WorkStore {
         run: &str,
         budget: &WorkBudget,
     ) -> WorkResult<Vec<NamespacedStateMutation>> {
-        let mut usage = self.stored_usage(id)?;
-        check_block(usage.value.blocked(budget))?;
-        usage.value.open_segments = add(usage.value.open_segments, 1)?;
-        Ok(vec![
-            put(usage_key(id), &usage.value, usage.revision)?,
-            put(
-                segment_key(id, run),
-                &ActiveSegment {
-                    run_id: run.into(),
-                    elapsed_ms: None,
-                    resolution_source: None,
-                },
-                0,
-            )?,
-        ])
+        let (mut usage, rev) = self.stored_usage(id)?;
+        if usage.active_run.as_deref() == Some(run) || usage.finished_segments.contains_key(run) {
+            return Err(WorkError::IdempotencyConflict);
+        }
+        check_block(usage.blocked(budget))?;
+        usage.open_segments = add(usage.open_segments, 1)?;
+        usage.active_run = Some(run.into());
+        Ok(vec![put(usage_key(id), &usage, rev)?])
     }
 
     pub(crate) fn reserve_model(
@@ -113,47 +43,41 @@ impl WorkStore {
         call: ModelCall,
         budget: &WorkBudget,
     ) -> WorkResult<()> {
-        let key = call_key(id, &call.id);
-        if let Some(existing) = self.get::<CallRecord>(&key)? {
-            if existing.value.call != call {
+        let (mut usage, rev) = self.stored_usage(id)?;
+        if let Some(existing) = usage.calls.get(&call.id) {
+            if existing.call != call {
                 return Err(WorkError::IdempotencyConflict);
             }
             return Err(WorkError::Blocked(
                 "model request already has a reservation",
             ));
         }
-        let mut usage = self.stored_usage(id)?;
-        // This run's own open active segment is expected. It is checked by its
-        // monotonic deadline; older unclosed segments were rejected at start.
-        let mut at_request = usage.value.clone();
+        let mut at_request = usage.clone();
         at_request.open_segments = 0;
         check_block(at_request.blocked(budget))?;
         let reserved = add(call.estimated_input_tokens, call.max_output_tokens)?;
         if budget.max_tokens.is_some_and(|max| {
             usage
-                .value
                 .total_tokens
-                .saturating_add(usage.value.reserved_tokens)
+                .saturating_add(usage.reserved_tokens)
                 .saturating_add(reserved)
                 > max
         }) {
             return Err(WorkError::BudgetExhausted);
         }
-        usage.value.model_calls = add(usage.value.model_calls, 1)?;
-        usage.value.reserved_tokens = add(usage.value.reserved_tokens, reserved)?;
-        usage.value.unsettled_calls = add(usage.value.unsettled_calls, 1)?;
-        self.commit_usage(vec![
-            put(
-                key,
-                &CallRecord {
-                    call,
-                    state: CallState::Reserved,
-                    resolution_source: None,
-                },
-                0,
-            )?,
-            put(usage_key(id), &usage.value, usage.revision)?,
-        ])
+        usage.model_calls = add(usage.model_calls, 1)?;
+        usage.reserved_tokens = add(usage.reserved_tokens, reserved)?;
+        usage.unsettled_calls = add(usage.unsettled_calls, 1)?;
+        usage.calls.insert(
+            call.id.clone(),
+            CallRecord {
+                call,
+                state: CallState::Reserved,
+            },
+        );
+        self.state
+            .apply_namespaced(vec![put(usage_key(id), &usage, rev)?])
+            .map_err(WorkError::Storage)
     }
 
     pub(crate) fn settle_model(
@@ -163,50 +87,39 @@ impl WorkStore {
         run_id: &str,
         actual: Option<TokenUsage>,
     ) -> WorkResult<()> {
-        self.settle_model_evidence(id, call_id, run_id, actual, None)
-    }
-    pub(super) fn settle_model_evidence(
-        &self,
-        id: WorkId,
-        call_id: &str,
-        run_id: &str,
-        actual: Option<TokenUsage>,
-        evidence: Option<mmdb::context::RecordPin>,
-    ) -> WorkResult<()> {
-        let key = call_key(id, call_id);
-        let mut record: Stored<CallRecord> = self.require(&key)?;
-        if record.value.call.run_id != run_id {
+        let (mut usage, rev) = self.stored_usage(id)?;
+        let existing = usage.calls.get(call_id).ok_or(WorkError::NotFound)?;
+        if existing.call.run_id != run_id {
             return Err(WorkError::StaleExecution);
         }
-        match (&record.value.state, &actual) {
+        match (&existing.state, &actual) {
             (CallState::Known(previous), Some(next)) if previous == next => {
-                return self.confirm_usage()
+                return self.state.confirm_durable().map_err(WorkError::Storage)
             }
             (CallState::Known(_), _) => return Err(WorkError::IdempotencyConflict),
-            (CallState::Unknown, None) => return self.confirm_usage(),
+            (CallState::Unknown, None) => {
+                return self.state.confirm_durable().map_err(WorkError::Storage)
+            }
             _ => {}
         }
-        let mut usage = self.stored_usage(id)?;
-        record.value.resolution_source = evidence;
-        record.value.state = if let Some(actual) = actual {
+        let call_reserved = add(
+            existing.call.estimated_input_tokens,
+            existing.call.max_output_tokens,
+        )?;
+        let new_state = if let Some(actual) = actual {
             if actual.total_tokens < actual.input_tokens
                 || actual.total_tokens < actual.output_tokens
             {
                 return Err(WorkError::Invalid("invalid provider usage receipt"));
             }
-            usage.value.input_tokens = add(usage.value.input_tokens, actual.input_tokens)?;
-            usage.value.output_tokens = add(usage.value.output_tokens, actual.output_tokens)?;
-            usage.value.total_tokens = add(usage.value.total_tokens, actual.total_tokens)?;
-            usage.value.reserved_tokens = usage
-                .value
+            usage.input_tokens = add(usage.input_tokens, actual.input_tokens)?;
+            usage.output_tokens = add(usage.output_tokens, actual.output_tokens)?;
+            usage.total_tokens = add(usage.total_tokens, actual.total_tokens)?;
+            usage.reserved_tokens = usage
                 .reserved_tokens
-                .checked_sub(add(
-                    record.value.call.estimated_input_tokens,
-                    record.value.call.max_output_tokens,
-                )?)
+                .checked_sub(call_reserved)
                 .ok_or_else(|| WorkError::Corrupt("negative token reservation".into()))?;
-            usage.value.unsettled_calls = usage
-                .value
+            usage.unsettled_calls = usage
                 .unsettled_calls
                 .checked_sub(1)
                 .ok_or_else(|| WorkError::Corrupt("negative unsettled call count".into()))?;
@@ -214,10 +127,10 @@ impl WorkStore {
         } else {
             CallState::Unknown
         };
-        self.commit_usage(vec![
-            put(key, &record.value, record.revision)?,
-            put(usage_key(id), &usage.value, usage.revision)?,
-        ])
+        usage.calls.get_mut(call_id).unwrap().state = new_state;
+        self.state
+            .apply_namespaced(vec![put(usage_key(id), &usage, rev)?])
+            .map_err(WorkError::Storage)
     }
 
     pub(crate) fn finish_active(
@@ -226,56 +139,40 @@ impl WorkStore {
         run_id: &str,
         elapsed_ms: u64,
     ) -> WorkResult<()> {
-        self.finish_active_evidence(id, run_id, elapsed_ms, None)
-    }
-    pub(super) fn finish_active_evidence(
-        &self,
-        id: WorkId,
-        run_id: &str,
-        elapsed_ms: u64,
-        evidence: Option<mmdb::context::RecordPin>,
-    ) -> WorkResult<()> {
-        let key = segment_key(id, run_id);
-        let mut segment: Stored<ActiveSegment> = self.require(&key)?;
-        if let Some(previous) = segment.value.elapsed_ms {
+        let (mut usage, rev) = self.stored_usage(id)?;
+        if let Some(&previous) = usage.finished_segments.get(run_id) {
             if previous != elapsed_ms {
                 return Err(WorkError::IdempotencyConflict);
             }
-            return self.confirm_usage();
+            return self.state.confirm_durable().map_err(WorkError::Storage);
         }
-        let mut usage = self.stored_usage(id)?;
-        usage.value.active_ms = add(usage.value.active_ms, elapsed_ms)?;
-        usage.value.open_segments = usage
-            .value
+        if usage.active_run.as_deref() != Some(run_id) {
+            return Err(WorkError::NotFound);
+        }
+        usage.active_run = None;
+        usage.finished_segments.insert(run_id.into(), elapsed_ms);
+        usage.active_ms = add(usage.active_ms, elapsed_ms)?;
+        usage.open_segments = usage
             .open_segments
             .checked_sub(1)
             .ok_or_else(|| WorkError::Corrupt("negative active segment count".into()))?;
-        segment.value.elapsed_ms = Some(elapsed_ms);
-        segment.value.resolution_source = evidence;
         // Closing the active grant must also conflict with an in-flight
-        // harness action admission that just observed this segment as open.
+        // harness action admission that just observed this run as active.
         let guard = super::store::harness_guard_key(id);
         let revision = self
             .state
             .get(NAMESPACE, &guard)
             .map_err(WorkError::Storage)?
             .map_or(0, |r| r.revision);
-        self.commit_usage(vec![
-            put(guard, &serde_json::Value::Null, revision)?,
-            put(key, &segment.value, segment.revision)?,
-            put(usage_key(id), &usage.value, usage.revision)?,
-        ])
-    }
-
-    fn confirm_usage(&self) -> WorkResult<()> {
-        self.state.confirm_durable().map_err(WorkError::Storage)
-    }
-    fn commit_usage(&self, mutations: Vec<NamespacedStateMutation>) -> WorkResult<()> {
         self.state
-            .apply_namespaced(mutations)
+            .apply_namespaced(vec![
+                put(guard, &serde_json::Value::Null, revision)?,
+                put(usage_key(id), &usage, rev)?,
+            ])
             .map_err(WorkError::Storage)
     }
 }
+
 pub(super) fn check_block(reason: Option<RecoveryReason>) -> WorkResult<()> {
     match reason {
         Some(RecoveryReason::UsageUncertain) => Err(WorkError::UsageUncertain),
@@ -286,20 +183,8 @@ pub(super) fn check_block(reason: Option<RecoveryReason>) -> WorkResult<()> {
 fn add(a: u64, b: u64) -> WorkResult<u64> {
     a.checked_add(b).ok_or(WorkError::LimitExceeded)
 }
-fn usage_key(id: WorkId) -> String {
+pub(super) fn usage_key(id: WorkId) -> String {
     format!("work/{id}/usage/current")
-}
-fn call_key(id: WorkId, call: &str) -> String {
-    format!(
-        "work/{id}/usage/call/{}",
-        blake3::hash(call.as_bytes()).to_hex()
-    )
-}
-pub(super) fn segment_key(id: WorkId, run: &str) -> String {
-    format!(
-        "work/{id}/usage/active/{}",
-        blake3::hash(run.as_bytes()).to_hex()
-    )
 }
 fn put(key: String, value: &impl Serialize, revision: u64) -> WorkResult<NamespacedStateMutation> {
     Ok(NamespacedStateMutation::new(
@@ -310,81 +195,6 @@ fn put(key: String, value: &impl Serialize, revision: u64) -> WorkResult<Namespa
             expected_revision: Some(revision),
         },
     ))
-}
-
-/// Recovery provides a real persisted receipt. Neither retry nor elapsed wall
-/// time is sufficient evidence to clear an uncertain resource record.
-pub(crate) enum UsageResolution {
-    Model { call_id: String, actual: TokenUsage },
-    Active { elapsed_ms: u64 },
-}
-impl super::WorkEngine {
-    pub(crate) fn usage_calls(
-        &self,
-        id: WorkId,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<CallRecord>> {
-        self.store.work(id)?;
-        self.store
-            .page(&format!("work/{id}/usage/call/"), after, limit)
-    }
-    pub(crate) fn active_segments(
-        &self,
-        id: WorkId,
-        after: Option<&str>,
-        limit: usize,
-    ) -> WorkResult<Page<ActiveSegment>> {
-        self.store.work(id)?;
-        self.store
-            .page(&format!("work/{id}/usage/active/"), after, limit)
-    }
-    pub(crate) fn reconcile_usage(
-        &self,
-        id: WorkId,
-        run_id: &str,
-        resolution: UsageResolution,
-        evidence: mmdb::context::RecordPin,
-    ) -> WorkResult<()> {
-        let gate = self.gate(id);
-        let mut control = gate.lock().unwrap_or_else(|e| e.into_inner());
-        let _: Stored<super::model::ExecutionRound> =
-            self.store.require(&super::store::round_key(id, run_id))?;
-        let context = self
-            .context
-            .context(self.access.clone())
-            .map_err(WorkError::SourceUnavailable)?;
-        let header = context
-            .inspect_header(&evidence)
-            .map_err(WorkError::SourceUnavailable)?;
-        if header.provenance.run.as_deref() != Some(run_id) {
-            return Err(WorkError::Invalid("usage evidence belongs to another run"));
-        }
-        let _source = context
-            .validate_current_guard(std::slice::from_ref(&evidence), None, None)
-            .map_err(WorkError::SourceUnavailable)?;
-        let (operation, result) = match resolution {
-            UsageResolution::Model { call_id, actual } => (
-                usage_operation(run_id, &call_id),
-                self.store.settle_model_evidence(
-                    id,
-                    &call_id,
-                    run_id,
-                    Some(actual),
-                    Some(evidence),
-                ),
-            ),
-            UsageResolution::Active { elapsed_ms } => (
-                active_operation(run_id),
-                self.store
-                    .finish_active_evidence(id, run_id, elapsed_ms, Some(evidence)),
-            ),
-        };
-        if result.is_ok() && control.uncertain == Some(operation) {
-            control.uncertain = None;
-        }
-        result
-    }
 }
 
 pub(super) fn usage_operation(run: &str, call: &str) -> mmdb::native_memory::OperationId {
@@ -426,28 +236,14 @@ pub(crate) fn reserve_harness_usage(
 pub(crate) fn settle_harness_usage(
     state: &mmdb::StateStore,
     id: WorkId,
-    report: &serde_json::Value,
+    report: &crate::harness::ledger::AttemptReport,
 ) -> WorkResult<NamespacedStateMutation> {
-    let not_started = report
-        .get("not_started")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
-    let tokens = if not_started {
+    let tokens = if report.not_started {
         Some(TokenUsage::default())
     } else {
-        report
-            .get("usage")
-            .filter(|v| !v.is_null())
-            .map(|v| serde_json::from_value::<TokenUsage>(v.clone()))
-            .transpose()?
+        report.usage.clone()
     };
-    let calls = if not_started {
-        Some(0)
-    } else {
-        report
-            .get("model_calls")
-            .and_then(serde_json::Value::as_u64)
-    };
+    let calls = if report.not_started { Some(0) } else { report.model_calls };
     harness_usage(state, id, |u| {
         if let Some(usage) = tokens {
             if usage.total_tokens < usage.input_tokens || usage.total_tokens < usage.output_tokens {

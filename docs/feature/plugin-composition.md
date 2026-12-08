@@ -2,7 +2,7 @@
 
 Status: shipped
 
-MiuMiu uses **compile-time static plugin composition** within a single Cargo workspace (`crates/mmdb*` and `crates/nucleus-core` are in-repo; there is no WASM or dynamic runtime plugin loading). A bundle selects the implementations available to the daemon. A feature profile selects which of those capabilities an agent may use. Custom bundles can replace a service or the agent loop while keeping host authorization and durable receipts.
+MiuMiu uses **compile-time static composition** within a single Cargo workspace (`crates/mmdb` is in-repo; there is no WASM or dynamic runtime plugin loading). A `Bundle` selects the implementations and features compiled into the daemon. A feature profile selects which of those capabilities an agent may use. Custom bundles can replace the agent loop while keeping host authorization and durable receipts.
 
 ## Bundles
 
@@ -48,11 +48,12 @@ feature-workflow
 feature-work  # included by standard/research
 ```
 
-`Bundle` supplies the static plugin source, mount list, built-in profile,
-compiled feature IDs, and compiled provider IDs. Startup mounts Config first,
-validates every configured profile and route, and only then atomically mounts
-the remaining plugins. A failed activation shuts down the partial App before
-returning.
+`Bundle` supplies the built-in profile, agent loop implementation,
+compiled feature IDs, and compiled provider IDs. `CoreComposition::start` loads
+and validates configuration and every configured profile/route first, checks
+storage compatibility before opening context recovery, initializes shared
+runtimes in topological order, and rolls back via `CompositionCleanup` (stopping
+started runtimes and releasing scoped tool guards) if any step fails.
 
 ## Feature Scope
 
@@ -97,29 +98,28 @@ exact instances but cannot add an instance or change its configuration.
 
 ## Plugin contracts
 
-A plugin can implement a capability or consume it through `miumiu-contracts`.
-The shared crate depends on MiuMiu core types, MMDB record types and Nucleus
-service keys. The bundle chooses the service implementations.
+A module can implement a capability or consume it through `miumiu-contracts`.
+The shared crate depends on MiuMiu core types and MMDB record types.
+`CoreComposition` wires the compiled modules into typed runtime services.
 
 | Contract modules | What crosses the boundary | Implementation and ownership |
 |---|---|---|
 | `llm`, `model`, `agent_loop`, `agent_event` | Model requests, usage, provider model creation, turn phases and streamed events | Provider plugins supply models. The router binds a route, and the selected Loop drives the turn through host-authorized calls. |
-| `scope`, `tool`, `prompt`, `workspace` | Tool definitions and handlers, prompt contributions and snapshots, bounded workspace access and approved targets | The registry owns tool scopes and execution checks. The prompt plugin owns contribution order and disposal. The sandbox checks each target. |
+| `scope`, `tool`, `prompt`, `workspace` | Tool definitions and handlers, prompt request/renderer/snapshot types, sandbox resource limits | The registry owns tool scopes and execution checks. `PromptRuntime` owns contribution order and feature filtering. `Sandbox` checks each workspace target directly. |
 | `execution`, `harness`, `work` | Model reservations and settlement, harness capabilities and native receipts, versioned Work commands, grants and operation results | The host issues the lease, chooses the harness, commits effects and settles usage. A serialized Work request carries intent and its expected revision. |
 | `session`, `run`, `context`, `working_context`, `memory` | Conversation events, durable run inputs and tool receipts, source pages, per-run pins and memory inference | Session and Run implementations project durable facts. The context and memory owners check access and current source revisions when resolving them. |
 | `graph`, `workflow`, `extensions`, `mcp` | Planner and node executor requests, effect uncertainty, workflow definitions and triggers, skill discovery and MCP tool calls | The graph engine persists recovery decisions. The workflow compiler, extension loader and MCP connection manager own their respective execution resources. |
 | `log`, `metrics`, `progress`, `paths` | Run log queries, dispatch diagnostics, runtime counters, task and child-agent observations, installation paths | Store, trace, metrics, task, subagent and config plugins publish these views. HTTP and desktop consumers read the same facts. |
 
-Native tool and prompt contributions share the mount group’s feature scope. A plugin resolves it with `ctx.service_key(FEATURE_SCOPES)?.for_component(ctx.scope())`. Registrations have a scoped lifetime. Dropping the
-registration removes its contribution from subsequent snapshots. An already
-frozen turn keeps its tool and prompt selection. The host rechecks execution
-authority before dispatch.
+Native tools share the registry scope assigned at creation
+(`FeatureScopeId::GLOBAL` for daemon startup, or a freshly allocated
+`FeatureScopeId` per agent or worker) and return `ToolRegistration` RAII guards;
+dropping a guard removes its tool from subsequent snapshots. Global prompt
+contributions live in `PromptRuntime` and are filtered by `FeatureSnapshot` when
+rendering a turn. An already frozen turn keeps its tool and prompt selection.
+The host rechecks execution authority before dispatch.
 
-The remaining direct dependencies between plugin packages share implementations.
-Extension discovery uses the skill loader. The LLM package and Codex provider
-share Codex credential handling from the config plugin. Working Context uses the
-context token estimator and supplies the trace plugin's default sink for standalone
-callers. The daemon injects its selected sink.
+Capability modules share implementations directly within the workspace: extension discovery uses the skill loader, LLM routing and the Codex adapter share Codex credential handling from `plugin-config`, and Working Context uses the context token estimator and supplies the default dispatch-trace sink for standalone callers while the daemon injects its selected sink.
 
 ## Plugin Composition
 
@@ -143,9 +143,12 @@ Feature plugins contribute tools or behavior:
 - delegation;
 - workflows.
 
-Each registration is owned by a Nucleus effect. Disposing a plugin removes only
-the generation it registered. Nucleus marks a provider unavailable, disposes
-resolved dependents first, then releases provider resources.
+Each native tool registration returns an owned `ToolRegistration` guard held in
+`CompositionCleanup`, while global prompt contributions and compiled LLM
+provider adapters are wired directly into `PromptRuntime` and `LlmRouter`.
+Graceful shutdown stops background drivers, aborts turns and workers, drains
+durable projections, drops tool guards, and closes `WorkingContext` in reverse
+startup order.
 
 ## Tool Runtime
 
@@ -170,9 +173,9 @@ limits. Web fetch retains redirect and private-network checks.
 
 ## Prompt And Agent Runtime
 
-[`PromptRuntime`](../../src/agent/prompt.rs) is a scoped, generation-safe
-contribution registry. Contributions have stable IDs, priorities, targets, and
-optional feature requirements.
+[`PromptRuntime`](../../src/agent/prompt.rs) owns prompt contributions registered
+by ID, priority, target, and optional feature requirement, and filters them
+against each turn's `FeatureSnapshot`.
 
 The core persona does not claim optional tools. Web guidance is included only
 when `network/web` is present.
@@ -196,19 +199,14 @@ packages define the shared types and provide their implementations.
 
 | Packages | Responsibility |
 |---|---|
-| [mmdb](../../crates/mmdb/) and [nucleus-core](../../crates/nucleus-core/) | In-repo multimodal database (storage, vector, graph, blob, context) and compile-time plugin container/effect lifecycle |
+| [mmdb](../../crates/mmdb/) | In-repo embedded context, evidence memory, and state store (`mmdb`) |
 | [miumiu-core](../../crates/miumiu-core/) | Run and Work identity, feature scopes and snapshots, tool effects and outcomes |
-| [miumiu-contracts](../../crates/miumiu-contracts/src/lib.rs) | Rust interfaces, scoped service keys and durable facts exchanged between plugins and the host |
-| [miumiu-bundle](../../crates/miumiu-bundle/) and [composition](../../src/composition/) | A single daemon startup path, ordered plugin factories, product grants and typed service registration |
+| [miumiu-contracts](../../crates/miumiu-contracts/src/lib.rs) | Rust interfaces and durable facts exchanged between capability modules and the host |
+| [composition](../../src/composition/) | Direct compile-time daemon startup, typed service assembly, validation and ordered cleanup |
 | [miumiu-native](../../crates/miumiu-native/) | NSH native module (`"miumiu/native"`, declared in root [nsh.json](../../nsh.json)) owning the default `LocalDaemonHost` discovery/spawn bridge, daemon HTTP/SSE operations, attachments, artifacts and macOS desktop helpers for [desktop/](../../desktop/) TSX |
-| [plugin-config](../../crates/plugin-config/) and [plugin-store](../../crates/plugin-store/) | Validate configuration, resolve paths and check database compatibility before recovery |
-| [plugin-llm](../../crates/plugin-llm/), the provider packages, [plugin-loop](../../crates/plugin-loop/) and [plugin-trace](../../crates/plugin-trace/) | Resolve models, implement provider requests, schedule authorized model and tool steps, and record dispatch outcomes |
-| [plugin-tools](../../crates/plugin-tools/), [plugin-sandbox](../../crates/plugin-sandbox/), [plugin-workspace](../../crates/plugin-workspace/), [plugin-shell](../../crates/plugin-shell/) and [plugin-web](../../crates/plugin-web/) | Contribute native tools, enforce rooted file access, own child process groups and validate HTTP redirects. The plugin-tools crate retains the former import path |
-| [plugin-context](../../crates/plugin-context/), [plugin-working-context](../../crates/plugin-working-context/) and [plugin-memory](../../crates/plugin-memory/) | Read and record MMDB originals, bound the model window, persist per-run references and control evidence disclosure |
-| [plugin-runs](../../crates/plugin-runs/), [plugin-graph](../../crates/plugin-graph/) and [plugin-workflow](../../crates/plugin-workflow/) | Own durable run records, graph revisions, validation, frontier changes and workflow compilation |
-| [plugin-sessions](../../crates/plugin-sessions/), [plugin-agents](../../crates/plugin-agents/) and [plugin-prompts](../../crates/plugin-prompts/) | Restore and evict sessions, project conversations, track subagents and assemble scoped prompts |
-| [plugin-skills](../../crates/plugin-skills/), [plugin-extensions](../../crates/plugin-extensions/) and [plugin-mcp](../../crates/plugin-mcp/) | Discover validated extensions, implement skill scripts and manage bounded MCP connections |
-| [plugin-metrics](../../crates/plugin-metrics/) and [plugin-tasks](../../crates/plugin-tasks/) | Publish runtime counters and background-task progress |
+| [plugin-config](../../crates/plugin-config/) | Validate configuration and resolve paths |
+| [llm](../../src/llm/), [tools](../../src/tools/), [agent](../../src/agent/) and [mcp](../../src/mcp/) | Model routing, wire conversion, provider wrappers, built-in loop, rooted sandbox, file/shell/web tools, prompts, subagents and bounded MCP connections |
+| [runtime](../../src/runtime/), [memory](../../src/memory/), [workflow](../../src/workflow/), [skills](../../src/skills/) and [plugins](../../src/plugins/) | Durable runs, sessions, conversations, context coordination, working context, memory evidence disclosure, execution graphs, workflow compilation, validated extensions, skill scripts, tracing, metrics and task tracking |
 | [Work](../../src/work/) and [runtime](../../src/runtime/) | Issue execution leases, validate inputs, commit work-owned child graphs with the work format fence and settle effects |
 | [daemon](../../src/daemon/) and [transport](../../src/transport/) | Expose authenticated commands and state to desktop, CLI and TUI clients |
 

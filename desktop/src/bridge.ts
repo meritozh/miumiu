@@ -4,23 +4,34 @@ import type {
   ChatSessionSummary,
   ChatStreamEvent,
   ConnectBootstrapResponse,
-  CreateSessionResponse,
   LaunchState,
   LoadSessionResponse,
   ProjectRecord,
   ReasoningEffort,
   RouteConfig,
   RuntimeBridgeEvent,
-  SettingsSnapshot,
   SubmitSetupRequest,
-  SubmitSetupResponse,
   UpdateSettingsRequest,
   UpdateSettingsResponse,
-  WorkspaceFilesResponse,
 } from "./types";
 
 function parseJson<T>(raw: string): T {
   return JSON.parse(raw) as T;
+}
+
+async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const payload = body === undefined ? null : JSON.stringify(body);
+  return parseJson<T>(await MiuMiuNative.daemonRequest(method, path, payload));
+}
+
+function streamListener<T>(onEvent: (event: T) => void): (evJson: string) => void {
+  return (evJson: string) => {
+    try {
+      onEvent(parseJson<T>(evJson));
+    } catch {
+      // ignore malformed frame
+    }
+  };
 }
 
 export const bridge = {
@@ -28,162 +39,86 @@ export const bridge = {
     return parseJson<LaunchState>(await MiuMiuNative.getLaunchState());
   },
 
-  async submitSetup(payload: SubmitSetupRequest): Promise<SubmitSetupResponse> {
-    return parseJson<SubmitSetupResponse>(
-      await MiuMiuNative.submitSetup(JSON.stringify(payload)),
-    );
+  async submitSetup(payload: SubmitSetupRequest): Promise<void> {
+    await MiuMiuNative.submitSetup(JSON.stringify(payload));
   },
 
-  async skipSetup(): Promise<SubmitSetupResponse> {
-    return parseJson<SubmitSetupResponse>(await MiuMiuNative.skipSetup());
+  async skipSetup(): Promise<void> {
+    await MiuMiuNative.skipSetup();
   },
 
   async connectBootstrap(): Promise<ConnectBootstrapResponse> {
-    return parseJson<ConnectBootstrapResponse>(
-      await MiuMiuNative.connectBootstrap(),
-    );
+    return parseJson<ConnectBootstrapResponse>(await MiuMiuNative.connectBootstrap());
   },
 
-  async listProjects(): Promise<ProjectRecord[]> {
-    return parseJson<ProjectRecord[]>(await MiuMiuNative.listProjects());
-  },
-
-  async createProject(payload: {
+  createProject(payload: {
     name: string;
     workspaceRoot?: string | null;
     instructions?: string | null;
   }): Promise<ProjectRecord> {
-    return parseJson<ProjectRecord>(
-      await MiuMiuNative.createProject(JSON.stringify(payload)),
-    );
+    return api("POST", "/v1/projects", payload);
   },
 
-  async updateProject(
+  updateProject(
     projectId: string,
-    payload: {
-      name?: string;
-      workspaceRoot?: string | null;
-      instructions?: string | null;
-    },
+    payload: { name?: string; workspaceRoot?: string | null; instructions?: string | null },
   ): Promise<ProjectRecord> {
-    return parseJson<ProjectRecord>(
-      await MiuMiuNative.updateProject(projectId, JSON.stringify(payload)),
-    );
+    return api("PATCH", `/v1/projects/${encodeURIComponent(projectId)}`, payload);
   },
 
-  async deleteProject(projectId: string): Promise<void> {
-    await MiuMiuNative.deleteProject(projectId);
+  deleteProject(projectId: string): Promise<void> {
+    return api("DELETE", `/v1/projects/${encodeURIComponent(projectId)}`);
   },
 
-  async loadSession(
-    sessionId: string,
-    workspaceRoot: string,
-  ): Promise<LoadSessionResponse> {
+  async loadSession(sessionId: string, workspaceRoot: string): Promise<LoadSessionResponse> {
     return parseJson<LoadSessionResponse>(
       await MiuMiuNative.loadSession(sessionId, workspaceRoot),
     );
   },
 
-  async createSession(payload: {
-    projectId?: string | null;
-    title?: string | null;
-  }): Promise<CreateSessionResponse> {
-    return parseJson<CreateSessionResponse>(
-      await MiuMiuNative.createSession(JSON.stringify(payload)),
-    );
+  createSession(payload: { projectId?: string | null; title?: string | null }): Promise<{
+    session: ChatSessionSummary;
+  }> {
+    return api("POST", "/chat/new", payload);
   },
 
-  async updateSession(
-    sessionId: string,
-    payload: {
-      title?: string | null;
-      projectId?: string | null;
-    },
-  ): Promise<ChatSessionSummary> {
-    return parseJson<ChatSessionSummary>(
-      await MiuMiuNative.updateSession(sessionId, JSON.stringify(payload)),
-    );
+  truncateSession(sessionId: string, runId: string): Promise<void> {
+    return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/history`, {
+      operation: "truncate_from",
+      runId,
+    });
   },
 
-  async deleteSession(sessionId: string): Promise<void> {
-    await MiuMiuNative.deleteSession(sessionId);
-  },
-
-  async clearSession(sessionId: string): Promise<void> {
-    await MiuMiuNative.clearSession(sessionId);
-  },
-
-  async forkSession(
+  forkSession(
     sessionId: string,
     payload: { upToRunId?: string | null; title?: string | null },
   ): Promise<ChatSessionSummary> {
-    return parseJson<ChatSessionSummary>(
-      await MiuMiuNative.forkSession(sessionId, JSON.stringify(payload)),
-    );
+    return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/fork`, payload);
   },
 
   async sendMessage(
     sessionId: string,
-    payload: {
-      text: string;
-      attachments?: AttachmentRef[];
-      inputKind?: string;
-    },
+    payload: { text: string; attachments?: AttachmentRef[]; inputKind?: string },
     onEvent: (event: ChatStreamEvent) => void,
   ): Promise<{ requestId: string; replay: boolean }> {
     const raw = await MiuMiuNative.sendMessage(
       sessionId,
       JSON.stringify(payload),
-      (evJson: string) => {
-        try {
-          onEvent(parseJson<ChatStreamEvent>(evJson));
-        } catch {
-          // ignore malformed chunk frame
-        }
-      },
+      streamListener(onEvent),
     );
-    return parseJson<{ requestId: string; replay: boolean }>(raw);
+    return parseJson(raw);
   },
 
-  async cancelTurn(
-    sessionId: string,
-    requestId?: string | null,
-  ): Promise<void> {
+  async cancelTurn(sessionId: string, requestId?: string | null): Promise<void> {
     await MiuMiuNative.cancelTurn(sessionId, requestId ?? null);
   },
 
-  async editAndResubmit(
-    sessionId: string,
-    runId: string,
-    payload: {
-      text: string;
-      attachments?: AttachmentRef[];
-    },
-    onEvent: (event: ChatStreamEvent) => void,
-  ): Promise<{ requestId: string; replay: boolean }> {
-    const raw = await MiuMiuNative.editAndResubmit(
-      sessionId,
-      runId,
-      JSON.stringify(payload),
-      (evJson: string) => {
-        try {
-          onEvent(parseJson<ChatStreamEvent>(evJson));
-        } catch {
-          // ignore malformed chunk frame
-        }
-      },
-    );
-    return parseJson<{ requestId: string; replay: boolean }>(raw);
-  },
-
-  async setChatRoute(payload: {
+  setChatRoute(payload: {
     provider: string;
     model: string;
     reasoningEffort?: ReasoningEffort | null;
   }): Promise<{ ok: boolean; route?: RouteConfig | null }> {
-    return parseJson<{ ok: boolean; route?: RouteConfig | null }>(
-      await MiuMiuNative.setChatRoute(JSON.stringify(payload)),
-    );
+    return api("POST", "/v1/models/chat-route", payload);
   },
 
   async listWorkspaceFiles(
@@ -191,39 +126,27 @@ export const bridge = {
     sessionId?: string | null,
     query?: string | null,
   ): Promise<string[]> {
-    const res = parseJson<WorkspaceFilesResponse>(
-      await MiuMiuNative.listWorkspaceFiles(
-        projectId ?? null,
-        sessionId ?? null,
-        query ?? null,
-      ),
-    );
+    const params = [
+      ["projectId", projectId],
+      ["sessionId", sessionId],
+      ["query", query],
+    ]
+      .filter((entry): entry is [string, string] => Boolean(entry[1]))
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+    const qs = params.length > 0 ? `?${params.join("&")}` : "";
+    const res = await api<{ files?: string[] }>("GET", `/v1/workspace/files${qs}`);
     return res.files ?? [];
   },
 
-  async getSettings(): Promise<SettingsSnapshot> {
-    return parseJson<SettingsSnapshot>(await MiuMiuNative.getSettings());
-  },
-
-  async updateSettings(
-    payload: UpdateSettingsRequest,
-  ): Promise<UpdateSettingsResponse> {
-    return parseJson<UpdateSettingsResponse>(
-      await MiuMiuNative.updateSettings(JSON.stringify(payload)),
-    );
+  updateSettings(payload: UpdateSettingsRequest): Promise<UpdateSettingsResponse> {
+    return api("POST", "/v1/settings", payload);
   },
 
   subscribeEvents(
     sessionId: string,
     onEvent: (event: RuntimeBridgeEvent) => void,
   ): () => void {
-    const stop = MiuMiuNative.subscribeEvents(sessionId, (evJson: string) => {
-      try {
-        onEvent(parseJson<RuntimeBridgeEvent>(evJson));
-      } catch {
-        // ignore malformed runtime event
-      }
-    });
+    const stop = MiuMiuNative.subscribeEvents(sessionId, streamListener(onEvent));
     return typeof stop === "function" ? stop : () => {};
   },
 
@@ -231,26 +154,19 @@ export const bridge = {
     return parseJson<AttachmentRef[]>(await MiuMiuNative.pickFiles(multiple));
   },
 
-  async pickFolder(): Promise<string | null> {
+  pickFolder(): Promise<string | null> {
     return MiuMiuNative.pickFolder();
   },
 
-  async openPath(
-    path: string,
-    reveal = false,
-    workspaceRoot: string,
-  ): Promise<void> {
-    await MiuMiuNative.openPath(path, reveal, workspaceRoot);
+  openPath(path: string, reveal = false, workspaceRoot = "."): Promise<void> {
+    return MiuMiuNative.openPath(path, reveal, workspaceRoot);
   },
 
-  async copyText(text: string): Promise<void> {
-    await MiuMiuNative.copyText(text);
+  copyText(text: string): Promise<void> {
+    return MiuMiuNative.copyText(text);
   },
 
-  async readImageDataUrl(
-    path: string,
-    workspaceRoot: string,
-  ): Promise<string | null> {
+  readImageDataUrl(path: string, workspaceRoot: string): Promise<string | null> {
     return MiuMiuNative.readImageDataUrl(path, workspaceRoot);
   },
 };

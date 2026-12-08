@@ -1,7 +1,7 @@
 use super::super::{Actor, OperationId, RecordState, Scope};
 use super::storage::*;
 use super::*;
-use ulid::Ulid;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl ContextStore<'_> {
     /// Validate a bounded planning/dispatch snapshot against current heads,
@@ -11,8 +11,8 @@ impl ContextStore<'_> {
         pins: &[RecordPin],
         valid_at_ms: Option<i64>,
     ) -> ContextResult<()> {
-        let _guard = self.validate_current_guard(pins, valid_at_ms, None)?;
-        Ok(())
+        self.validate_current_guard(pins, valid_at_ms, None)
+            .map(|_| ())
     }
 
     /// Validate sources and retain their validity through a short synchronous
@@ -38,7 +38,7 @@ impl ContextStore<'_> {
                 });
             }
         }
-        let mut memo = std::collections::BTreeMap::new();
+        let mut memo = BTreeMap::new();
         for pin in pins {
             self.head_locked(&pin.record)?;
             if self
@@ -76,7 +76,7 @@ impl ContextStore<'_> {
         operation: OperationId,
         input: RelationInput,
     ) -> ContextResult<WriteReceipt> {
-        self.relation_data(operation, None, input)
+        self.write_relation(operation, None, input)
     }
 
     pub fn revise_relation(
@@ -85,16 +85,27 @@ impl ContextStore<'_> {
         expected: RecordPin,
         input: RelationInput,
     ) -> ContextResult<WriteReceipt> {
-        self.relation_data(operation, Some(expected), input)
+        self.write_relation(operation, Some(expected), input)
     }
 
-    fn relation_data(
+    fn write_relation(
         &self,
         operation: OperationId,
         expected: Option<RecordPin>,
         input: RelationInput,
     ) -> ContextResult<WriteReceipt> {
-        let (object, endpoints) = input.into_data();
+        let endpoints = Endpoints {
+            from: input.from,
+            to: input.to,
+        };
+        let object = ObjectInput {
+            type_pin: input.type_pin,
+            scope: input.scope,
+            properties: input.properties,
+            sources: input.sources,
+            information: input.information,
+            temporal: input.temporal,
+        };
         self.write_data(operation, expected, object, Some(endpoints))
     }
 
@@ -111,43 +122,14 @@ impl ContextStore<'_> {
             return Ok(receipt);
         }
         let definition = self.type_definition_locked(&input.type_pin)?;
-        let mut batch = self.db.durable_batch();
-        let pin = self.stage_data(
-            &mut batch,
-            expected.as_ref(),
-            input,
-            endpoints,
-            &definition,
-            expected.as_ref().map(|p| &p.record).as_slice(),
-        )?;
-        self.commit_operation(
-            batch,
-            operation,
-            digest,
-            WriteReceipt {
-                pin,
-                history_sequence: None,
-            },
-        )
-    }
-
-    /// Validate against the locked pre-commit view and stage all record projections.
-    pub(crate) fn stage_data(
-        &self,
-        batch: &mut fjall::Batch,
-        expected: Option<&RecordPin>,
-        input: ObjectInput,
-        endpoints: Option<Endpoints>,
-        definition: &TypeDefinition,
-        revising: &[&ContextRef],
-    ) -> ContextResult<RecordPin> {
         let kind = if endpoints.is_some() {
             RecordKind::Relation
         } else {
             RecordKind::Object
         };
+        let revising = expected.as_ref().map(|p| &p.record);
         input.temporal.validate()?;
-        self.validate_sources_excluding(&input.scope, &input.sources, input.information, revising)?;
+        self.validate_sources(&input.scope, &input.sources, input.information, revising)?;
         if definition.scope != input.scope && definition.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);
         }
@@ -169,8 +151,8 @@ impl ContextStore<'_> {
                 ))
             }
         }
-        self.validate_properties(definition, &input.properties, &input.scope)?;
-        let (previous, pin) = if let Some(expected) = expected {
+        self.validate_properties(&definition, &input.properties, &input.scope)?;
+        let (previous, pin) = if let Some(expected) = expected.as_ref() {
             if expected.record.kind != kind {
                 return Err(ContextError::InvalidInput(
                     "record family cannot change".into(),
@@ -194,33 +176,36 @@ impl ContextStore<'_> {
             (None, self.fresh_pin(kind))
         };
         let bytes = encode(&input.properties)?;
-        let header = RecordHeader {
-            pin: pin.clone(),
-            scope: input.scope,
-            state: RecordState::Active,
-            type_pin: Some(input.type_pin),
-            sources: input.sources,
-            provenance: self.provenance(),
-            information: input.information,
-            temporal: input.temporal,
-            recorded_at_ms: super::super::now_ms(),
-            payload: PayloadDescriptor {
-                revision: pin.revision,
-                bytes: bytes.len() as u64,
-                digest: self.content_digest(&bytes),
-            },
+        let header = self.build_header(
+            pin.clone(),
+            input.scope,
+            Some(input.type_pin),
+            input.sources,
+            input.information,
+            input.temporal,
+            bytes.len() as u64,
+            self.content_digest(&bytes),
             endpoints,
-            history: None,
-            checkpoint: None,
-        };
+            None,
+            None,
+        );
+        let mut batch = self.db.durable_batch();
         if previous.is_some() {
-            self.advance_availability_epoch(batch)?;
+            self.advance_availability_epoch(&mut batch)?;
         }
-        self.put_payload(batch, &pin, &bytes);
-        self.put_header(batch, &header)?;
-        self.replace_postings(batch, &header, Some(&input.properties))?;
-        self.replace_adjacency(batch, previous.as_ref(), &header)?;
-        Ok(pin)
+        self.put_payload(&mut batch, &pin, &bytes);
+        self.put_header(&mut batch, &header)?;
+        self.replace_postings(&mut batch, &header, Some(&input.properties))?;
+        self.replace_adjacency(&mut batch, previous.as_ref(), &header)?;
+        self.commit_operation(
+            batch,
+            operation,
+            digest,
+            WriteReceipt {
+                pin,
+                history_sequence: None,
+            },
+        )
     }
 
     fn validate_endpoint(
@@ -228,7 +213,7 @@ impl ContextStore<'_> {
         reference: &ContextRef,
         types: &[ContextRef],
         scope: &Scope,
-        revising: &[&ContextRef],
+        revising: Option<&ContextRef>,
     ) -> ContextResult<()> {
         if reference.kind == RecordKind::Type {
             return Err(ContextError::InvalidInput(
@@ -239,11 +224,15 @@ impl ContextStore<'_> {
         if header.scope != *scope && header.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);
         }
-        // Endpoints are identities: if this batch revises the endpoint itself,
-        // its replacement is validated by stage_data. Otherwise its current
-        // source chain must survive all the revisions in the batch.
-        if !revising.contains(&reference)
-            && !self.available_after_revisions(&header.pin, revising)?
+        if revising.is_none_or(|r| r != reference)
+            && !self.available_walk(
+                &header.pin,
+                EvidenceView::Current { revising },
+                0,
+                &mut 0,
+                &mut BTreeSet::new(),
+                &mut BTreeMap::new(),
+            )?
         {
             return Err(ContextError::Unavailable(reference.clone()));
         }
@@ -260,102 +249,6 @@ impl ContextStore<'_> {
         Ok(())
     }
 
-    /// Return the records that are currently "live" at wall-clock time:
-    /// active at `now`, with current transitive evidence and available relation endpoints.
-    ///
-    /// This is the working-context equivalent of recalling only facts that both
-    /// survived retraction and have not expired. Records filtered by `type_filter`
-    /// (exact type pin) and/or `scope`. At most `limit` records are returned.
-    pub fn query_current_valid(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        self.list_valid_records(type_filter, scope, limit, true)
-    }
-
-    /// List by the head's own lifecycle and time window, including readable historical dependencies.
-    pub fn query_locally_valid(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        self.list_valid_records(type_filter, scope, limit, false)
-    }
-
-    fn list_valid_records(
-        &self,
-        type_filter: Option<&RecordPin>,
-        scope: Option<&Scope>,
-        limit: usize,
-        current: bool,
-    ) -> ContextResult<Vec<ContextRecord>> {
-        if limit == 0 || limit > 1000 {
-            return Err(ContextError::InvalidInput(
-                "current-valid query limit must be 1..=1000".into(),
-            ));
-        }
-        let _guard = self.db.write_lock.lock();
-        let now = crate::now_ms();
-        let mut memo = std::collections::BTreeMap::new();
-        let mut out = Vec::new();
-        for kind in [RecordKind::Object, RecordKind::Relation] {
-            let mut start = owner_key(&self.access.owner);
-            start.push(kind_byte(kind));
-            for entry in self.parts.heads.range(start.clone()..) {
-                let (key, revision) = entry?;
-                if !key.starts_with(&start) {
-                    break;
-                }
-                if out.len() >= limit || key.len() != start.len() + 16 || revision.len() != 8 {
-                    break;
-                }
-                let id = u128::from_be_bytes(
-                    key[start.len()..]
-                        .try_into()
-                        .map_err(|_| ContextError::Corrupt("invalid record cursor".into()))?,
-                );
-                let reference = ContextRef {
-                    era: self.db.era_id,
-                    owner: self.access.owner.clone(),
-                    kind,
-                    id: Ulid(id),
-                };
-                let header = match self.head_locked(&reference) {
-                    Ok(header) => header,
-                    Err(ContextError::AccessDenied) => continue,
-                    Err(error) => return Err(error),
-                };
-                if !header.is_valid_at(now) {
-                    continue;
-                }
-                if scope.is_some_and(|expected| header.scope != *expected) {
-                    continue;
-                }
-                if type_filter.is_some_and(|expected| header.type_pin.as_ref() != Some(expected)) {
-                    continue;
-                }
-                if current
-                    && self
-                        .current_candidate(&header.pin, Some(now), &mut memo)?
-                        .is_none()
-                {
-                    continue;
-                }
-                if !current && !self.available_locked(&header.pin, false)? {
-                    continue;
-                }
-                out.push(self.read_locked(&header.pin)?);
-            }
-            if out.len() >= limit {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
     pub fn retract(
         &self,
         operation: OperationId,
@@ -365,7 +258,6 @@ impl ContextStore<'_> {
     }
 
     /// Makes this record and payloads derived from it unavailable immediately.
-    /// Physical chunk cleanup is bounded and resumable with `recover_payloads`.
     pub fn purge(
         &self,
         operation: OperationId,
@@ -386,12 +278,9 @@ impl ContextStore<'_> {
                 "type versions cannot be retracted or purged".into(),
             ));
         }
-        if (state == RecordState::Purged
-            || matches!(
-                expected.record.kind,
-                RecordKind::History | RecordKind::ActionExecution
-            ))
-            && !matches!(self.access.actor, Actor::User | Actor::Operator)
+        let privileged = matches!(self.access.actor, Actor::User | Actor::Operator);
+        if (state == RecordState::Purged || expected.record.kind == RecordKind::History)
+            && !privileged
         {
             return Err(ContextError::AccessDenied);
         }
@@ -400,14 +289,9 @@ impl ContextStore<'_> {
             return Ok(receipt);
         }
         let (previous, pin) = self.next_revision(&expected)?;
-        // `validate_sources` already forbids non-User/Operator actors from
-        // *creating or revising* `Instruction` records. Retraction must be
-        // symmetric: an Assistant must not be able to retract an Instruction
-        // that it could not have authored. (Purple is already guarded above;
-        // ordinary retractions of non-Instruction records stay allowed.)
         if state == RecordState::Retracted
             && previous.information == InformationKind::Instruction
-            && !matches!(self.access.actor, Actor::User | Actor::Operator)
+            && !privileged
         {
             return Err(ContextError::AccessDenied);
         }
@@ -428,15 +312,9 @@ impl ContextStore<'_> {
         self.replace_postings(&mut batch, &header, None)?;
         self.replace_adjacency(&mut batch, Some(&previous), &header)?;
         if state == RecordState::Purged {
-            batch.insert(
-                &self.parts.pending,
-                record_key(&pin.record),
-                encode(&StagedUpload {
-                    pin: pin.clone(),
-                    operation,
-                    purge: true,
-                })?,
-            );
+            for entry in self.parts.payloads.prefix(record_key(&pin.record)) {
+                batch.remove(&self.parts.payloads, entry?.0);
+            }
         }
         self.commit_operation(
             batch,
@@ -447,23 +325,5 @@ impl ContextStore<'_> {
                 history_sequence: header.history.as_ref().map(|history| history.sequence),
             },
         )
-    }
-}
-
-impl RelationInput {
-    pub(crate) fn into_data(self) -> (ObjectInput, Endpoints) {
-        let endpoints = Endpoints {
-            from: self.from,
-            to: self.to,
-        };
-        let object = ObjectInput {
-            type_pin: self.type_pin,
-            scope: self.scope,
-            properties: self.properties,
-            sources: self.sources,
-            information: self.information,
-            temporal: self.temporal,
-        };
-        (object, endpoints)
     }
 }

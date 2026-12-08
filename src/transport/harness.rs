@@ -20,15 +20,6 @@ pub struct SelectionArgs {
     /// Require this exact profile, or omit for automatic routing.
     #[arg(long)]
     profile: Option<String>,
-    /// Authorize one child execution by the specified profile in this checkout.
-    #[arg(long,requires_all=["delegate_task","checkout"])]
-    delegate_profile: Option<String>,
-    /// The exact task approved for this child.
-    #[arg(long, requires = "delegate_profile")]
-    delegate_task: Option<String>,
-    /// Copy only eligible settled parent facts into the child.
-    #[arg(long, requires = "delegate_profile")]
-    delegate_fork: bool,
     /// Explicitly authorize a read-only review in this checkout.
     #[arg(long)]
     checkout: Option<PathBuf>,
@@ -51,14 +42,6 @@ fn parse_pin(input: &str) -> Result<mmdb::context::RecordPin, String> {
 impl SelectionArgs {
     fn selection(self) -> HarnessSelection {
         HarnessSelection {
-            delegate: self
-                .delegate_profile
-                .zip(self.delegate_task)
-                .map(|(profile, task)| crate::harness::DelegateGrant {
-                    profile,
-                    task,
-                    fork: self.delegate_fork,
-                }),
             fixed: self.profile,
             read_only: self.checkout.is_some(),
             workspace: self.checkout,
@@ -73,8 +56,6 @@ impl SelectionArgs {
 
 #[derive(Subcommand)]
 pub enum HarnessCommands {
-    /// Read durable aggregate routing, control, latency and live lease counts.
-    Metrics,
     /// List validated, versioned local harness profiles.
     Profiles,
     /// Validate and save a JSON profile. Supply revision 0 to create one.
@@ -105,21 +86,11 @@ pub enum HarnessCommands {
         profile: Option<String>,
     },
     /// Recheck the original external receipt after a daemon restart.
-    Observe {
-        run: String,
-        attempt: String,
-        #[arg(long)]
-        fence: u64,
-    },
+    Observe(AttemptArgs),
     /// Inspect the durable routing decision and current execution authority.
     Show { run: String },
     /// Inspect a specific historical attempt at its dispatch fence.
-    Attempt {
-        run: String,
-        attempt: String,
-        #[arg(long)]
-        fence: u64,
-    },
+    Attempt(AttemptArgs),
     /// Replay facts after a durable cursor.
     Events {
         run: String,
@@ -141,10 +112,8 @@ pub enum HarnessCommands {
     },
     /// Send one command bound to an observed attempt and control revision.
     Control {
-        run: String,
-        attempt: String,
-        #[arg(long)]
-        fence: u64,
+        #[command(flatten)]
+        attempt: AttemptArgs,
         #[arg(long)]
         control_revision: u64,
         #[arg(long)]
@@ -152,6 +121,23 @@ pub enum HarnessCommands {
         #[command(subcommand)]
         action: Action,
     },
+}
+
+#[derive(Args)]
+pub struct AttemptArgs {
+    pub run: String,
+    pub attempt: String,
+    #[arg(long)]
+    pub fence: u64,
+}
+impl AttemptArgs {
+    fn key(self) -> AttemptKey {
+        AttemptKey {
+            run_id: self.run,
+            attempt_id: self.attempt,
+            fence: self.fence,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -217,11 +203,18 @@ impl From<Action> for ControlAction {
         }
     }
 }
+fn key(run_id: String, attempt_id: String, fence: u64) -> AttemptKey {
+    AttemptKey {
+        run_id,
+        attempt_id,
+        fence,
+    }
+}
+
 pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<()> {
     let client = DaemonClient::connect_or_start(paths).await?;
-    let segment = DaemonClient::path_segment;
+    let segment = crate::daemon::protocol::path_segment;
     let value: Value = match cmd {
-        HarnessCommands::Metrics => client.get_json("/v1/harness/metrics", &[]).await?,
         HarnessCommands::Profiles => client.get_json("/v1/harness/profiles", &[]).await?,
         HarnessCommands::SaveProfile { file } => {
             let profile: crate::harness::HarnessProfile =
@@ -270,37 +263,11 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
         HarnessCommands::Prefer { session, profile } => {
             client.prefer_harness(&session, profile.as_deref()).await?
         }
-        HarnessCommands::Attempt {
-            run,
-            attempt,
-            fence,
-        } => {
-            client
-                .post_json(
-                    "/v1/harness/attempts/show",
-                    &AttemptKey {
-                        run_id: run,
-                        attempt_id: attempt,
-                        fence,
-                    },
-                )
-                .await?
+        HarnessCommands::Attempt(args) => {
+            client.post_json("/v1/harness/attempts/show", &args.key()).await?
         }
-        HarnessCommands::Observe {
-            run,
-            attempt,
-            fence,
-        } => {
-            client
-                .post_json(
-                    "/v1/harness/attempts/observe",
-                    &AttemptKey {
-                        run_id: run,
-                        attempt_id: attempt,
-                        fence,
-                    },
-                )
-                .await?
+        HarnessCommands::Observe(args) => {
+            client.post_json("/v1/harness/attempts/observe", &args.key()).await?
         }
         HarnessCommands::Show { run } => {
             client
@@ -324,14 +291,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
         } => {
             let view: HarnessRunView = if let Some((attempt_id, fence)) = attempt.zip(fence) {
                 client
-                    .post_json(
-                        "/v1/harness/attempts/show",
-                        &AttemptKey {
-                            run_id: run,
-                            attempt_id,
-                            fence,
-                        },
-                    )
+                    .post_json("/v1/harness/attempts/show", &key(run, attempt_id, fence))
                     .await?
             } else {
                 client
@@ -346,9 +306,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
             client.post_json("/v1/harness/artifacts/read", pin).await?
         }
         HarnessCommands::Control {
-            run,
             attempt,
-            fence,
             control_revision,
             command_id,
             action,
@@ -359,11 +317,7 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
                 .post_json(
                     "/v1/harness/attempts/control",
                     &BoundCommand {
-                        key: AttemptKey {
-                            run_id: run,
-                            attempt_id: attempt,
-                            fence,
-                        },
+                        key: attempt.key(),
                         command: ControlCommand {
                             command_id,
                             control_revision,

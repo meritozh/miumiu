@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mmdb::native_memory::EvidenceClass;
 use mmdb::native_memory::{
-    Actor, ClaimDomain, EntityKind, EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth,
+    Actor, EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth,
     EvidenceRevisionPin, InspectedRecord, MemoryDatabase, NewEvidence, NewProposalBundle,
     NewProposalReview, OperationContext, OperationId, ProposalChange, ProposalDraftId,
     ProposalEndpoint, ProposalId, ProposalReceipt, ProposalReviewFinding, ProposalReviewReceipt,
@@ -16,102 +16,69 @@ use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
 use crate::memory::inference::{
-    CandidateKind, CandidateToken, DraftToken, DreamCandidate, DreamCandidateRelation, DreamChange,
-    DreamClaimDomain, DreamEndpoint, DreamEntityKind, DreamEvidence, DreamEvidenceLifecycle,
-    DreamExistingEndpoint, DreamInput, DreamOutput, DreamRecordState, DreamRelationKind,
-    DreamTemporalFacts, EvidenceToken, LawyerFindingCode, LawyerInput, LawyerOutput, LawyerPin,
-    LawyerVerdict, MemoryInference, RelatedEndpointToken, MAX_INFERENCE_CANDIDATES,
-    MAX_INFERENCE_EVIDENCE,
+    label_looks_sensitive, text_looks_sensitive, CandidateKind, CandidateToken, DraftToken,
+    DreamCandidate, DreamCandidateRelation, DreamChange, DreamEndpoint, DreamEvidence,
+    DreamEvidenceLifecycle, DreamExistingEndpoint, DreamInput, DreamOutput, EvidenceToken,
+    LawyerFindingCode, LawyerInput, LawyerOutput, LawyerPin, LawyerVerdict, MemoryInference,
+    RelatedEndpointToken, MAX_INFERENCE_CANDIDATES, MAX_INFERENCE_EVIDENCE,
 };
-use crate::memory::system::{
-    bounded_native_source_text, pin_conversation_evidence_source, pin_tool_evidence_source,
-    MemoryScopeGates, TerminalTurnOutcome,
-};
+use crate::memory::recall::bounded_native_source_text;
+use crate::memory::sources::{pin_conversation_evidence_source, pin_tool_evidence_source};
+use crate::memory::system::{MemoryScopeGates, TerminalTurnOutcome};
 use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
+use crate::runtime::run::ToolCallEntry;
 use crate::runtime::store::RuntimeStore;
+use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+use miumiu_core::EffectClass;
 
-pub(crate) use plugin_memory::tool_evidence::classify_tool_evidence;
-#[cfg(test)]
-use plugin_memory::tool_evidence::MAX_PIPELINE_MODEL_TEXT_BYTES;
-use plugin_memory::tool_evidence::{
-    bounded_model_text, canonical_tool_evidence_text, evidence_model_view,
-};
+const MAX_PIPELINE_MODEL_TEXT_BYTES: usize = 1_024;
+const PIPELINE_STATE_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PipelineStage {
-    PendingSources,
-    CapturingSources,
+    Pending,
     SourcesCaptured,
     ProposalSubmitted,
-    ReviewPrepared,
     Reviewed,
-    NoChanges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct DurablePipelineState {
+    schema_version: u32,
     source_job_id: ProposalSourceJobId,
     stage: PipelineStage,
     source_evidence: Vec<EvidenceRevisionPin>,
     proposal: Option<ProposalReceipt>,
-    prepared_review: Option<NewProposalReview>,
     review: Option<ProposalReviewReceipt>,
 }
 
-/// Scheduler-owned jobs persist this envelope without knowing the pipeline's
-/// internal state shape. The pipeline schema can therefore advance without
-/// changing the surrounding outbox envelope, and decoding happens only when
-/// a validated job is ready to run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct DurablePipelineCheckpoint {
-    schema_version: u32,
-    payload: serde_json::Value,
-}
-
-impl DurablePipelineCheckpoint {
-    const SCHEMA_VERSION: u32 = 1;
-
-    pub(crate) fn new(source_job_id: ProposalSourceJobId) -> Self {
-        Self::encode(&DurablePipelineState::new(source_job_id))
-            .expect("pipeline state has an infallible JSON representation")
-    }
-
-    pub(crate) fn encode(state: &DurablePipelineState) -> anyhow::Result<Self> {
-        Ok(Self {
-            schema_version: Self::SCHEMA_VERSION,
-            payload: serde_json::to_value(state)?,
-        })
-    }
-
-    pub(crate) fn decode(&self) -> anyhow::Result<DurablePipelineState> {
-        anyhow::ensure!(
-            self.schema_version == Self::SCHEMA_VERSION,
-            "unsupported durable pipeline checkpoint schema"
-        );
-        Ok(serde_json::from_value(self.payload.clone())?)
-    }
-}
-
 impl DurablePipelineState {
+    pub(crate) fn from_value(value: &serde_json::Value) -> anyhow::Result<Self> {
+        let state: Self = serde_json::from_value(value.clone())?;
+        anyhow::ensure!(
+            state.schema_version == PIPELINE_STATE_SCHEMA_VERSION,
+            "unsupported durable pipeline state schema"
+        );
+        Ok(state)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(source_job_id: ProposalSourceJobId) -> Self {
         Self {
+            schema_version: PIPELINE_STATE_SCHEMA_VERSION,
             source_job_id,
-            stage: PipelineStage::PendingSources,
+            stage: PipelineStage::Pending,
             source_evidence: Vec::new(),
             proposal: None,
-            prepared_review: None,
             review: None,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn is_complete(&self) -> bool {
-        matches!(
-            self.stage,
-            PipelineStage::Reviewed | PipelineStage::NoChanges
-        )
+        self.stage == PipelineStage::Reviewed
     }
 
     #[cfg(test)]
@@ -123,8 +90,10 @@ impl DurablePipelineState {
     fn follows_native_mutation(&self) -> bool {
         matches!(
             self.stage,
-            PipelineStage::ProposalSubmitted | PipelineStage::Reviewed
-        ) || (self.stage == PipelineStage::CapturingSources && self.source_evidence.len() > 1)
+            PipelineStage::SourcesCaptured
+                | PipelineStage::ProposalSubmitted
+                | PipelineStage::Reviewed
+        )
     }
 }
 
@@ -189,12 +158,6 @@ pub(crate) fn draft_id_for_source_job(
     ))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PipelineResult {
-    Reviewed,
-    NoChanges,
-}
-
 pub(crate) struct MemoryPipelineWorker {
     memory: Arc<MemoryDatabase>,
     runtime: Arc<RuntimeStore>,
@@ -203,21 +166,8 @@ pub(crate) struct MemoryPipelineWorker {
 }
 
 impl MemoryPipelineWorker {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "feature-memory"))]
     pub(crate) fn new(
-        memory: Arc<MemoryDatabase>,
-        runtime: Arc<RuntimeStore>,
-        inference: Arc<dyn MemoryInference>,
-    ) -> Self {
-        Self::with_gates(
-            memory,
-            runtime,
-            inference,
-            Arc::new(MemoryScopeGates::default()),
-        )
-    }
-
-    pub(crate) fn with_gates(
         memory: Arc<MemoryDatabase>,
         runtime: Arc<RuntimeStore>,
         inference: Arc<dyn MemoryInference>,
@@ -236,7 +186,7 @@ impl MemoryPipelineWorker {
         job: &PipelineJob,
         state: &mut DurablePipelineState,
         mut checkpoint: F,
-    ) -> anyhow::Result<PipelineResult>
+    ) -> anyhow::Result<()>
     where
         F: FnMut(&DurablePipelineState) -> anyhow::Result<()>,
     {
@@ -245,10 +195,7 @@ impl MemoryPipelineWorker {
             "pipeline state belongs to a different source job"
         );
         if state.stage == PipelineStage::Reviewed {
-            return Ok(PipelineResult::Reviewed);
-        }
-        if state.stage == PipelineStage::NoChanges {
-            return Ok(PipelineResult::NoChanges);
+            return Ok(());
         }
 
         let user_evidence = self
@@ -268,27 +215,12 @@ impl MemoryPipelineWorker {
             revision: user_evidence.availability.revision,
         };
 
-        if state.stage == PipelineStage::PendingSources {
-            let mut next = state.clone();
-            next.stage = PipelineStage::CapturingSources;
-            next.source_evidence = vec![user_pin];
-            persist_checkpoint(state, next, &mut checkpoint)?;
-        }
-        anyhow::ensure!(
-            state.source_evidence.first() == Some(&user_pin),
-            "pipeline source evidence does not begin with the terminal user evidence"
-        );
-
-        if state.stage == PipelineStage::CapturingSources {
+        if state.stage == PipelineStage::Pending {
             let planned = self
                 .terminal_evidence(job, user_evidence.header.temporal.observed_at_ms)
                 .await?;
-            let captured_count = state.source_evidence.len().saturating_sub(1);
-            anyhow::ensure!(
-                captured_count <= planned.len(),
-                "pipeline captured more terminal evidence than its canonical source plan"
-            );
-            for source in planned.into_iter().skip(captured_count) {
+            let mut next_evidence = vec![user_pin];
+            for source in planned {
                 let operation = OperationContext {
                     id: deterministic_operation_id(
                         b"miumiu.memory.pipeline.capture.v1\0",
@@ -323,24 +255,24 @@ impl MemoryPipelineWorker {
                 source
                     .origin
                     .pin(&self.runtime, receipt.id, &job.session_id, &job.run_id)?;
-                let mut next = state.clone();
-                next.source_evidence.push(EvidenceRevisionPin {
+                next_evidence.push(EvidenceRevisionPin {
                     id: receipt.id,
                     revision: receipt.availability_revision,
                 });
-                persist_checkpoint(state, next, &mut checkpoint)?;
             }
             let mut next = state.clone();
+            next.source_evidence = next_evidence;
             next.stage = PipelineStage::SourcesCaptured;
             persist_checkpoint(state, next, &mut checkpoint)?;
         }
+        anyhow::ensure!(
+            state.source_evidence.first() == Some(&user_pin),
+            "pipeline source evidence does not begin with the terminal user evidence"
+        );
 
         let tokenized = self.tokenized_input(job, state).await?;
 
         if state.stage == PipelineStage::SourcesCaptured {
-            // The durable source-job index is authoritative across a crash
-            // after native proposal submission but before the runtime-state
-            // checkpoint. Check it before invoking Dream again.
             if let Some(existing) = self.memory.proposal_by_source_job(job.source_job_id)? {
                 let mut next = state.clone();
                 next.stage = PipelineStage::ProposalSubmitted;
@@ -353,16 +285,10 @@ impl MemoryPipelineWorker {
                 output.validate_provider_safe()?;
                 if output.changes.is_empty() {
                     let mut next = state.clone();
-                    next.stage = PipelineStage::NoChanges;
+                    next.stage = PipelineStage::Reviewed;
                     persist_checkpoint(state, next, &mut checkpoint)?;
-                    return Ok(PipelineResult::NoChanges);
+                    return Ok(());
                 }
-                // The runtime outbox must remain content-free because it has a
-                // different reset/purge lifecycle from semantic memory. A
-                // crash in the narrow interval after Dream returns but before
-                // native submission may repeat inference; after submission,
-                // `proposal_by_source_job` prevents both another model call
-                // and another proposal.
                 let bundle = tokenized.to_native_bundle(job.source_job_id, &output)?;
                 let receipt = self.memory.submit_proposal(
                     OperationContext {
@@ -391,60 +317,54 @@ impl MemoryPipelineWorker {
                 .memory
                 .inspect_proposal(receipt.id)?
                 .ok_or_else(|| anyhow::anyhow!("submitted pipeline proposal is unavailable"))?;
-            anyhow::ensure!(
-                proposal.header.revision == receipt.revision
-                    && proposal.header.status == mmdb::native_memory::ProposalStatus::PendingReview,
-                "pipeline proposal is no longer pending at its pinned revision"
-            );
-            let dream_output = tokenized.dream_output_for_native_proposal(&proposal)?;
-            let lawyer_input =
-                LawyerInput::new(tokenized.input.provider_safe_projection(), dream_output)?;
-            let lawyer_output = self.inference.lawyer(&lawyer_input).await?;
-            lawyer_output.validate_for(&lawyer_input)?;
-            let recall_case = self
-                .memory
-                .inspect_recall_case(job.recall_case_id)?
-                .ok_or_else(|| anyhow::anyhow!("pipeline recall case is unavailable"))?;
-            let review = tokenized.to_native_review(
-                receipt.id,
-                receipt.revision,
-                job.recall_case_id,
-                recall_case.revision,
-                &lawyer_output,
-            )?;
-            let mut next = state.clone();
-            next.stage = PipelineStage::ReviewPrepared;
-            next.prepared_review = Some(review);
-            persist_checkpoint(state, next, &mut checkpoint)?;
-        }
-
-        if state.stage == PipelineStage::ReviewPrepared {
-            let prepared = state
-                .prepared_review
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("prepared pipeline review is missing"))?;
-            let receipt = self.memory.review_proposal(
-                OperationContext {
-                    id: deterministic_operation_id(
-                        b"miumiu.memory.pipeline.review.v1\0",
-                        job.source_job_id,
-                        b"review",
-                    ),
-                    actor: Actor::Assistant,
-                },
-                prepared,
-            )?;
-            let mut next = state.clone();
-            next.stage = PipelineStage::Reviewed;
-            next.review = Some(receipt);
-            persist_checkpoint(state, next, &mut checkpoint)?;
+            if proposal.header.status == mmdb::native_memory::ProposalStatus::PendingReview {
+                anyhow::ensure!(
+                    proposal.header.revision == receipt.revision,
+                    "pipeline proposal is no longer pending at its pinned revision"
+                );
+                let dream_output = tokenized.dream_output_for_native_proposal(&proposal)?;
+                let lawyer_input =
+                    LawyerInput::new(tokenized.input.provider_safe_projection(), dream_output)?;
+                let lawyer_output = self.inference.lawyer(&lawyer_input).await?;
+                lawyer_output.validate_for(&lawyer_input)?;
+                let recall_case = self
+                    .memory
+                    .inspect_recall_case(job.recall_case_id)?
+                    .ok_or_else(|| anyhow::anyhow!("pipeline recall case is unavailable"))?;
+                let review = tokenized.to_native_review(
+                    receipt.id,
+                    receipt.revision,
+                    job.recall_case_id,
+                    recall_case.revision,
+                    &lawyer_output,
+                )?;
+                let review_receipt = self.memory.review_proposal(
+                    OperationContext {
+                        id: deterministic_operation_id(
+                            b"miumiu.memory.pipeline.review.v1\0",
+                            job.source_job_id,
+                            b"review",
+                        ),
+                        actor: Actor::Assistant,
+                    },
+                    review,
+                )?;
+                let mut next = state.clone();
+                next.review = Some(review_receipt);
+                next.stage = PipelineStage::Reviewed;
+                persist_checkpoint(state, next, &mut checkpoint)?;
+            } else {
+                let mut next = state.clone();
+                next.stage = PipelineStage::Reviewed;
+                persist_checkpoint(state, next, &mut checkpoint)?;
+            }
         }
 
         anyhow::ensure!(
             state.stage == PipelineStage::Reviewed,
             "pipeline stopped before its review became durable"
         );
-        Ok(PipelineResult::Reviewed)
+        Ok(())
     }
 
     async fn terminal_evidence(
@@ -533,9 +453,7 @@ impl MemoryPipelineWorker {
                 state.stage,
                 PipelineStage::SourcesCaptured
                     | PipelineStage::ProposalSubmitted
-                    | PipelineStage::ReviewPrepared
                     | PipelineStage::Reviewed
-                    | PipelineStage::NoChanges
             ),
             "pipeline sources are not complete"
         );
@@ -611,12 +529,18 @@ impl MemoryPipelineWorker {
             .memory
             .inspect_recall_case(job.recall_case_id)?
             .ok_or_else(|| anyhow::anyhow!("pipeline recall case is unavailable"))?;
-        let mut inspected_candidates = Vec::new();
+        let mut seen_candidates = std::collections::BTreeSet::new();
+        let mut candidate_tokens = BTreeMap::new();
+        let mut candidate_pins = BTreeMap::new();
+        let mut projected = Vec::new();
         for candidate in recall_case
             .candidates
             .into_iter()
             .take(MAX_INFERENCE_CANDIDATES)
         {
+            if !seen_candidates.insert(candidate.record) {
+                continue;
+            }
             let Some(record) = self.memory.inspect(
                 candidate.record,
                 RevisionSelector::Exact(candidate.revision),
@@ -624,49 +548,43 @@ impl MemoryPipelineWorker {
             else {
                 continue;
             };
-            if !candidate_is_visible(&record)
-                || inspected_candidates
-                    .iter()
-                    .any(|(record_ref, _, _)| *record_ref == candidate.record)
-            {
+            let token = CandidateToken::for_index(projected.len());
+            let Some((dream_candidate, relation_endpoints)) = project_candidate(record, token.clone())
+            else {
                 continue;
-            }
-            inspected_candidates.push((candidate.record, candidate.revision, record));
-        }
-        let candidate_tokens = inspected_candidates
-            .iter()
-            .enumerate()
-            .map(|(index, (record, _, _))| (*record, CandidateToken::for_index(index)))
-            .collect::<BTreeMap<_, _>>();
-        let mut external_endpoint_tokens = BTreeMap::new();
-        let mut candidates = Vec::with_capacity(inspected_candidates.len());
-        let mut candidate_pins = BTreeMap::new();
-        for (record_ref, revision, record) in inspected_candidates {
-            let token = candidate_tokens
-                .get(&record_ref)
-                .cloned()
-                .expect("visible candidate token was assigned");
+            };
+            candidate_tokens.insert(candidate.record, token.clone());
             candidate_pins.insert(
-                token.clone(),
+                token,
                 RecordRevisionPin {
-                    record: record_ref,
-                    revision,
+                    record: candidate.record,
+                    revision: candidate.revision,
                 },
             );
-            let projection =
-                candidate_projection(record, &candidate_tokens, &mut external_endpoint_tokens)
-                    .expect("visible candidate has a projection");
-            candidates.push(DreamCandidate {
-                token,
-                kind: projection.kind,
-                temporal: projection.temporal,
-                state: projection.state,
-                evidence_class: projection.evidence_class,
-                lifecycle: projection.lifecycle,
-                relation: projection.relation,
-                text: projection.text,
-            });
+            projected.push((dream_candidate, relation_endpoints));
         }
+        let mut external_endpoint_tokens = BTreeMap::new();
+        let candidates = projected
+            .into_iter()
+            .map(|(mut dream_candidate, endpoints)| {
+                if let Some((from, to, kind)) = endpoints {
+                    dream_candidate.relation = Some(DreamCandidateRelation {
+                        from: existing_relation_endpoint(
+                            from,
+                            &candidate_tokens,
+                            &mut external_endpoint_tokens,
+                        ),
+                        to: existing_relation_endpoint(
+                            to,
+                            &candidate_tokens,
+                            &mut external_endpoint_tokens,
+                        ),
+                        kind,
+                    });
+                }
+                dream_candidate
+            })
+            .collect();
         let input = DreamInput::new(Scope::Personal, observed_at_ms, evidence, candidates)?;
         let draft_ids = input
             .draft_tokens
@@ -843,7 +761,7 @@ impl TokenizedInput {
                 ..
             } => DreamChange::CreateClaim {
                 draft: self.draft_token(*draft_id)?,
-                domain: dream_claim_domain(*domain),
+                domain: *domain,
                 proposition: proposition.clone(),
                 evidence: self.evidence_tokens(evidence_ids)?,
             },
@@ -856,7 +774,7 @@ impl TokenizedInput {
                 ..
             } => DreamChange::CreateEntity {
                 draft: self.draft_token(*draft_id)?,
-                kind: dream_entity_kind(*kind),
+                kind: *kind,
                 canonical_name: canonical_name.clone(),
                 aliases: aliases.clone(),
                 evidence: self.evidence_tokens(evidence_ids)?,
@@ -872,7 +790,7 @@ impl TokenizedInput {
                 draft: self.draft_token(*draft_id)?,
                 from: self.dream_endpoint(*from)?,
                 to: self.dream_endpoint(*to)?,
-                kind: dream_relation_kind(*kind),
+                kind: *kind,
                 evidence: self.evidence_tokens(evidence_ids)?,
                 qualifier: qualifier.clone(),
             },
@@ -1067,7 +985,7 @@ fn deterministic_operation_id(
     ))
 }
 
-fn deterministic_ulid(domain: &[u8], pieces: &[&[u8]]) -> Ulid {
+pub(crate) fn deterministic_ulid(domain: &[u8], pieces: &[&[u8]]) -> Ulid {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     for piece in pieces {
@@ -1080,96 +998,328 @@ fn deterministic_ulid(domain: &[u8], pieces: &[&[u8]]) -> Ulid {
     Ulid::from(u128::from_be_bytes(bytes))
 }
 
-struct CandidateProjection {
-    kind: CandidateKind,
-    temporal: DreamTemporalFacts,
-    state: DreamRecordState,
-    evidence_class: Option<EvidenceClass>,
-    lifecycle: Option<DreamEvidenceLifecycle>,
-    relation: Option<DreamCandidateRelation>,
-    text: String,
-}
-
-fn candidate_is_visible(record: &InspectedRecord) -> bool {
-    match record {
-        InspectedRecord::Evidence(record) => record.text.is_some(),
-        InspectedRecord::Claim(record) => record.proposition.is_some(),
-        InspectedRecord::Entity(record) => record.canonical_name.is_some(),
-        InspectedRecord::SemanticRelation(record) => record.payload_available,
-        InspectedRecord::Proposal(_)
-        | InspectedRecord::ProposalReview(_)
-        | InspectedRecord::ArtifactCollection(_)
-        | InspectedRecord::ArtifactSnapshot(_)
-        | InspectedRecord::ArtifactPassage(_) => false,
+pub(crate) fn classify_tool_evidence(effect: ToolEffectContract, outcome: ToolOutcome) -> EvidenceClass {
+    match outcome {
+        ToolOutcome::RejectedBeforeDispatch | ToolOutcome::FailedNoEffect => {
+            EvidenceClass::ToolObservation
+        }
+        ToolOutcome::Succeeded | ToolOutcome::EffectUnknown => match effect.effect_class {
+            EffectClass::Pure | EffectClass::ReadOnly => EvidenceClass::ToolObservation,
+            EffectClass::IdempotentWrite | EffectClass::NonIdempotentWrite => {
+                EvidenceClass::ActionOutcome
+            }
+        },
     }
 }
 
-fn candidate_projection(
-    record: InspectedRecord,
-    candidate_tokens: &BTreeMap<RecordRef, CandidateToken>,
-    external_tokens: &mut BTreeMap<RecordRef, RelatedEndpointToken>,
-) -> Option<CandidateProjection> {
-    match record {
-        InspectedRecord::Evidence(record) => record.text.map(|text| CandidateProjection {
-            kind: CandidateKind::Evidence,
-            temporal: record.header.temporal.into(),
-            state: record.availability.state.into(),
-            evidence_class: Some(record.header.class),
-            lifecycle: Some(dream_evidence_lifecycle(record.header.lifecycle)),
-            relation: None,
-            text: evidence_model_view(record.header.class, &text),
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CanonicalToolEnvelope<T> {
+    schema_version: u32,
+    terminal_status: String,
+    tool: T,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolViewMeta {
+    schema_version: u32,
+    terminal_status: String,
+    tool_name: String,
+    effect_class: EffectClass,
+    outcome: Option<ToolOutcome>,
+    status: String,
+    started_at_ts: u64,
+    completed_at_ts: Option<u64>,
+    supports_idempotency_key: bool,
+    exposed: ToolMemoryExposureView,
+    payload_values_withheld: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OversizedCanonicalToolEvidence {
+    #[serde(flatten)]
+    meta: ToolViewMeta,
+    memory_exposure: MemoryExposureContract,
+    original_bytes: usize,
+    payload_digest: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ToolMemoryExposureView {
+    schema_version: u32,
+    contract_valid: bool,
+    arguments: BTreeMap<String, serde_json::Value>,
+    result: BTreeMap<String, serde_json::Value>,
+    error: BTreeMap<String, serde_json::Value>,
+    redacted_fields: usize,
+    missing_fields: usize,
+    aggregate_bytes: usize,
+    truncated: bool,
+}
+
+impl ToolViewMeta {
+    fn from_tool(
+        schema_version: u32,
+        terminal_status: String,
+        tool: &ToolCallEntry,
+        exposed: ToolMemoryExposureView,
+    ) -> Self {
+        Self {
+            schema_version,
+            terminal_status,
+            tool_name: tool.tool_name.clone(),
+            effect_class: tool.effect_contract.effect_class,
+            outcome: tool.outcome,
+            status: tool.status.clone(),
+            started_at_ts: tool.started_at_ts,
+            completed_at_ts: tool.completed_at_ts,
+            supports_idempotency_key: tool.effect_contract.supports_idempotency_key,
+            exposed,
+            payload_values_withheld: true,
+        }
+    }
+}
+
+fn canonical_tool_evidence_text(
+    tool: &ToolCallEntry,
+    terminal_status: &str,
+) -> anyhow::Result<String> {
+    let exposed = project_tool_memory_exposure(tool);
+    let exact = serde_json::to_string(&CanonicalToolEnvelope {
+        schema_version: 1,
+        terminal_status: terminal_status.to_string(),
+        tool,
+    })?;
+    if exact.len() <= mmdb::native_memory::MAX_TEXT_BYTES {
+        return Ok(exact);
+    }
+    Ok(serde_json::to_string(&OversizedCanonicalToolEvidence {
+        meta: ToolViewMeta::from_tool(1, terminal_status.to_string(), tool, exposed),
+        memory_exposure: tool.memory_exposure.clone(),
+        original_bytes: exact.len(),
+        payload_digest: blake3::hash(exact.as_bytes()).to_hex().to_string(),
+    })?)
+}
+
+fn evidence_model_view(class: EvidenceClass, exact_text: &str) -> String {
+    if matches!(
+        class,
+        EvidenceClass::ToolObservation | EvidenceClass::ActionOutcome
+    ) {
+        return tool_model_view(exact_text);
+    }
+    bounded_model_text(exact_text)
+}
+
+fn tool_model_view(exact_text: &str) -> String {
+    const FALLBACK: &str = "{\"schemaVersion\":1,\"payloadValuesWithheld\":true}";
+    if let Ok(stored) = serde_json::from_str::<CanonicalToolEnvelope<ToolCallEntry>>(exact_text) {
+        let exposed = project_tool_memory_exposure(&stored.tool);
+        return serialize_tool_model_view(ToolViewMeta::from_tool(
+            stored.schema_version,
+            stored.terminal_status,
+            &stored.tool,
+            exposed,
+        ));
+    }
+    if let Ok(stored) = serde_json::from_str::<OversizedCanonicalToolEvidence>(exact_text) {
+        if !stored.meta.payload_values_withheld
+            || stored.original_bytes <= mmdb::native_memory::MAX_TEXT_BYTES
+            || stored.payload_digest.is_empty()
+            || stored.memory_exposure.validate().is_err()
+            || stored.meta.exposed.schema_version != stored.memory_exposure.schema_version()
+        {
+            return FALLBACK.to_string();
+        }
+        return serialize_tool_model_view(stored.meta);
+    }
+    FALLBACK.to_string()
+}
+
+fn serialize_tool_model_view(view: ToolViewMeta) -> String {
+    const FALLBACK: &str = "{\"schemaVersion\":1,\"payloadValuesWithheld\":true}";
+    match serde_json::to_string(&view) {
+        Ok(text) if text.len() <= MAX_PIPELINE_MODEL_TEXT_BYTES => text,
+        Ok(_) => {
+            let structural = ToolViewMeta {
+                exposed: ToolMemoryExposureView {
+                    schema_version: view.exposed.schema_version,
+                    contract_valid: view.exposed.contract_valid,
+                    redacted_fields: view.exposed.redacted_fields,
+                    missing_fields: view.exposed.missing_fields,
+                    truncated: true,
+                    ..ToolMemoryExposureView::default()
+                },
+                ..view
+            };
+            serde_json::to_string(&structural).unwrap_or_else(|_| FALLBACK.to_string())
+        }
+        Err(_) => FALLBACK.to_string(),
+    }
+}
+
+fn project_tool_memory_exposure(tool: &ToolCallEntry) -> ToolMemoryExposureView {
+    let contract = &tool.memory_exposure;
+    let mut view = ToolMemoryExposureView {
+        schema_version: contract.schema_version(),
+        contract_valid: contract.validate().is_ok(),
+        ..ToolMemoryExposureView::default()
+    };
+    if !view.contract_valid {
+        return view;
+    }
+    let parse = |raw: Option<&String>| raw.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let arguments = parse(tool.arguments_json.as_ref());
+    let result = parse(tool.result_json.as_ref());
+    let error = parse(tool.error.as_ref());
+    for (source, pointers, slot) in [
+        (arguments.as_ref(), contract.argument_fields(), 0),
+        (result.as_ref(), contract.result_fields(), 1),
+        (error.as_ref(), contract.error_fields(), 2),
+    ] {
+        for pointer in pointers {
+            if label_looks_sensitive(pointer) || text_looks_sensitive(pointer) {
+                view.redacted_fields += 1;
+                continue;
+            }
+            let Some(value) = source.and_then(|source| source.pointer(pointer)) else {
+                view.missing_fields += 1;
+                continue;
+            };
+            if json_value_looks_sensitive(value) {
+                view.redacted_fields += 1;
+                continue;
+            }
+            match slot {
+                0 => view.arguments.insert(pointer.clone(), value.clone()),
+                1 => view.result.insert(pointer.clone(), value.clone()),
+                _ => view.error.insert(pointer.clone(), value.clone()),
+            };
+            let aggregate_bytes = exposed_value_bytes(&view);
+            if aggregate_bytes > contract.max_bytes() {
+                match slot {
+                    0 => view.arguments.remove(pointer),
+                    1 => view.result.remove(pointer),
+                    _ => view.error.remove(pointer),
+                };
+                view.truncated = true;
+                continue;
+            }
+            view.aggregate_bytes = aggregate_bytes;
+        }
+    }
+    view
+}
+
+fn exposed_value_bytes(view: &ToolMemoryExposureView) -> usize {
+    serde_json::to_vec(&(&view.arguments, &view.result, &view.error))
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn json_value_looks_sensitive(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+        serde_json::Value::String(value) => text_looks_sensitive(value),
+        serde_json::Value::Array(values) => values.iter().any(json_value_looks_sensitive),
+        serde_json::Value::Object(values) => values.iter().any(|(key, value)| {
+            label_looks_sensitive(key) || text_looks_sensitive(key) || json_value_looks_sensitive(value)
         }),
-        InspectedRecord::Claim(record) => record.proposition.map(|text| CandidateProjection {
-            kind: CandidateKind::Claim,
-            temporal: record.header.temporal.into(),
-            state: record.header.state.into(),
-            evidence_class: None,
-            lifecycle: None,
-            relation: None,
-            text: bounded_model_text(&text),
+    }
+}
+
+fn bounded_model_text(text: &str) -> String {
+    if text.len() <= MAX_PIPELINE_MODEL_TEXT_BYTES {
+        return text.to_string();
+    }
+    let marker = format!("\n[truncated; original_bytes={}]", text.len());
+    let mut excerpt_end = MAX_PIPELINE_MODEL_TEXT_BYTES.saturating_sub(marker.len());
+    while excerpt_end > 0 && !text.is_char_boundary(excerpt_end) {
+        excerpt_end -= 1;
+    }
+    format!("{}{}", &text[..excerpt_end], marker)
+}
+
+fn project_candidate(
+    record: InspectedRecord,
+    token: CandidateToken,
+) -> Option<(DreamCandidate, Option<(RecordRef, RecordRef, RelationKind)>)> {
+    match record {
+        InspectedRecord::Evidence(record) => record.text.map(|text| {
+            (
+                DreamCandidate {
+                    token,
+                    kind: CandidateKind::Evidence,
+                    temporal: record.header.temporal,
+                    state: record.availability.state,
+                    evidence_class: Some(record.header.class),
+                    lifecycle: Some(dream_evidence_lifecycle(record.header.lifecycle)),
+                    relation: None,
+                    text: evidence_model_view(record.header.class, &text),
+                },
+                None,
+            )
+        }),
+        InspectedRecord::Claim(record) => record.proposition.map(|text| {
+            (
+                DreamCandidate {
+                    token,
+                    kind: CandidateKind::Claim,
+                    temporal: record.header.temporal,
+                    state: record.header.state,
+                    evidence_class: None,
+                    lifecycle: None,
+                    relation: None,
+                    text: bounded_model_text(&text),
+                },
+                None,
+            )
         }),
         InspectedRecord::Entity(record) => record.canonical_name.map(|name| {
             let text = std::iter::once(name)
                 .chain(record.aliases)
                 .collect::<Vec<_>>()
                 .join("; ");
-            CandidateProjection {
-                kind: CandidateKind::Entity,
-                temporal: record.header.temporal.into(),
-                state: record.header.state.into(),
+            (
+                DreamCandidate {
+                    token,
+                    kind: CandidateKind::Entity,
+                    temporal: record.header.temporal,
+                    state: record.header.state,
+                    evidence_class: None,
+                    lifecycle: None,
+                    relation: None,
+                    text: bounded_model_text(&text),
+                },
+                None,
+            )
+        }),
+        InspectedRecord::SemanticRelation(record) if record.payload_available => Some((
+            DreamCandidate {
+                token,
+                kind: CandidateKind::SemanticRelation,
+                temporal: TemporalFacts::observed_at(record.header.recorded_at_ms),
+                state: record.header.state,
                 evidence_class: None,
                 lifecycle: None,
                 relation: None,
-                text: bounded_model_text(&text),
-            }
-        }),
-        InspectedRecord::SemanticRelation(record) if record.payload_available => {
-            Some(CandidateProjection {
-                kind: CandidateKind::SemanticRelation,
-                temporal: TemporalFacts::observed_at(record.header.recorded_at_ms).into(),
-                state: record.header.state.into(),
-                evidence_class: None,
-                lifecycle: None,
-                relation: Some(DreamCandidateRelation {
-                    from: existing_relation_endpoint(
-                        record.header.from,
-                        candidate_tokens,
-                        external_tokens,
-                    ),
-                    to: existing_relation_endpoint(
-                        record.header.to,
-                        candidate_tokens,
-                        external_tokens,
-                    ),
-                    kind: dream_relation_kind(record.header.kind),
-                }),
                 text: bounded_model_text(
                     &record
                         .qualifier
                         .unwrap_or_else(|| format!("{:?}", record.header.kind)),
                 ),
-            })
-        }
+            },
+            Some((
+                record.header.from,
+                record.header.to,
+                record.header.kind,
+            )),
+        )),
         InspectedRecord::SemanticRelation(_)
         | InspectedRecord::Proposal(_)
         | InspectedRecord::ProposalReview(_)
@@ -1201,9 +1351,7 @@ fn dream_evidence_lifecycle(value: EvidenceLifecycleTruth) -> DreamEvidenceLifec
     match value {
         EvidenceLifecycleTruth::Direct => DreamEvidenceLifecycle::Direct,
         EvidenceLifecycleTruth::TerminalTurn { status, .. } => {
-            DreamEvidenceLifecycle::TerminalTurn {
-                status: status.into(),
-            }
+            DreamEvidenceLifecycle::TerminalTurn { status }
         }
     }
 }
@@ -1213,45 +1361,6 @@ fn proposal_receipt(header: &mmdb::native_memory::ProposalRevisionHeader) -> Pro
         id: header.id,
         revision: header.revision,
         status: header.status,
-    }
-}
-
-fn dream_claim_domain(value: ClaimDomain) -> DreamClaimDomain {
-    match value {
-        ClaimDomain::UserProfile => DreamClaimDomain::UserProfile,
-        ClaimDomain::UserPreference => DreamClaimDomain::UserPreference,
-        ClaimDomain::UserNote => DreamClaimDomain::UserNote,
-        ClaimDomain::ExternalFact => DreamClaimDomain::ExternalFact,
-        ClaimDomain::WorkspaceFact => DreamClaimDomain::WorkspaceFact,
-        ClaimDomain::SessionContext => DreamClaimDomain::SessionContext,
-        ClaimDomain::ArtifactContent => DreamClaimDomain::ArtifactContent,
-        ClaimDomain::SystemFact => DreamClaimDomain::SystemFact,
-        ClaimDomain::AssistantCommitment => DreamClaimDomain::AssistantCommitment,
-    }
-}
-
-fn dream_entity_kind(value: EntityKind) -> DreamEntityKind {
-    match value {
-        EntityKind::Person => DreamEntityKind::Person,
-        EntityKind::Organization => DreamEntityKind::Organization,
-        EntityKind::Place => DreamEntityKind::Place,
-        EntityKind::Work => DreamEntityKind::Work,
-        EntityKind::Concept => DreamEntityKind::Concept,
-        EntityKind::Artifact => DreamEntityKind::Artifact,
-        EntityKind::Event => DreamEntityKind::Event,
-        EntityKind::Other => DreamEntityKind::Other,
-    }
-}
-
-fn dream_relation_kind(value: RelationKind) -> DreamRelationKind {
-    match value {
-        RelationKind::Supports => DreamRelationKind::Supports,
-        RelationKind::Contradicts => DreamRelationKind::Contradicts,
-        RelationKind::Supersedes => DreamRelationKind::Supersedes,
-        RelationKind::About => DreamRelationKind::About,
-        RelationKind::RefersTo => DreamRelationKind::RefersTo,
-        RelationKind::DerivedFrom => DreamRelationKind::DerivedFrom,
-        RelationKind::CanonicalizesTo => DreamRelationKind::CanonicalizesTo,
     }
 }
 
@@ -1274,26 +1383,21 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
-    use mmdb::native_memory::EvidenceClass;
     use mmdb::native_memory::{
-        Actor, EvidenceLifecycle, MemoryDatabase, NewEvidence, OperationContext, RecallQuery,
-        RecordRef, Scope, TemporalFacts,
+        Actor, EvidenceClass, EvidenceLifecycle, MemoryDatabase, NewEvidence, OperationContext,
+        RecallQuery, RecordRef, Scope, TemporalFacts,
     };
     use mmdb::StateStore;
 
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason, TaskType};
     use crate::memory::inference::{
-        DreamChange, DreamClaimDomain, DreamInput, DreamOutput, LawyerInput, LawyerOutput,
-        LawyerVerdict, LlmMemoryInference, MemoryInference,
+        ClaimDomain, DreamChange, DreamInput, DreamOutput, LawyerInput, LawyerOutput, LawyerVerdict,
+        LlmMemoryInference, MemoryInference, RecordState,
     };
     use crate::memory::system::TerminalTurnOutcome;
-    use crate::runtime::conversation::{
-        ConversationItemContent, ConversationItemRecord, ConversationStatus, ConversationTurnRecord,
-    };
-    use crate::runtime::graph::model::EffectClass;
+    use crate::runtime::conversation::{ConversationItemContent, ConversationItemRecord, ConversationStatus, ConversationTurnRecord};
     use crate::runtime::run::RunKind;
     use crate::runtime::store::RuntimeStore;
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use miumiu_contracts::model::ModelCompletion;
 
     use super::*;
@@ -1303,98 +1407,80 @@ mod tests {
     const ERROR_SECRET: &str = "ERROR_SECRET_b961409c";
     const SECRET_POINTER_VALUE: &str = "pointer-value-9281";
 
+    fn test_worker(memory: &Arc<MemoryDatabase>, runtime: &Arc<RuntimeStore>, inference: Arc<dyn MemoryInference>) -> MemoryPipelineWorker {
+        MemoryPipelineWorker::new(memory.clone(), runtime.clone(), inference, Arc::new(MemoryScopeGates::default()))
+    }
+
+    fn assert_no_semantic_hits(memory: &MemoryDatabase, query: &str) {
+        assert!(memory
+            .recall(RecallQuery { text: query.into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 })
+            .unwrap()
+            .citations
+            .iter()
+            .all(|c| !matches!(c.record, RecordRef::Claim(_) | RecordRef::Entity(_) | RecordRef::SemanticRelation(_))));
+    }
+
+    async fn seed_tool_call(
+        runtime: &RuntimeStore,
+        id: &str,
+        name: &str,
+        args: serde_json::Value,
+        effect: ToolEffectContract,
+        exposure: MemoryExposureContract,
+        outcome: ToolOutcome,
+        result: &str,
+        err: Option<&str>,
+    ) {
+        runtime.record_tool_call_start("session-1", "run-1", id, name, &args, effect, exposure, true).await.unwrap();
+        runtime.record_tool_call_end(id, result, outcome, err).await.unwrap();
+    }
+
     #[test]
-    fn terminal_tool_evidence_classification_preserves_effect_uncertainty() {
-        assert_eq!(
-            classify_tool_evidence(ToolEffectContract::read_only(), ToolOutcome::Succeeded),
-            EvidenceClass::ToolObservation
-        );
-        let interrupted = TerminalTurnOutcome::Interrupted {
-            model_started: true,
+    fn terminal_tool_evidence_classification_and_exposure_bounds() {
+        assert_eq!(classify_tool_evidence(ToolEffectContract::read_only(), ToolOutcome::Succeeded), EvidenceClass::ToolObservation);
+        let interrupted = TerminalTurnOutcome::Interrupted { model_started: true };
+        assert!(terminal_lifecycle_status(&interrupted) == TerminalTurnStatus::Interrupted && terminal_status_label(&interrupted) == "interrupted");
+        assert_eq!(classify_tool_evidence(ToolEffectContract::idempotent_write(), ToolOutcome::Succeeded), EvidenceClass::ActionOutcome);
+        assert_eq!(classify_tool_evidence(ToolEffectContract::non_idempotent_write(), ToolOutcome::EffectUnknown), EvidenceClass::ActionOutcome);
+        assert_eq!(classify_tool_evidence(ToolEffectContract::new(EffectClass::NonIdempotentWrite), ToolOutcome::RejectedBeforeDispatch), EvidenceClass::ToolObservation);
+
+        let mut tool = ToolCallEntry {
+            tool_call_id: "call".into(), session_id: "session".into(), turn_id: "turn".into(), tool_name: "weather".into(),
+            effect_contract: ToolEffectContract::read_only(), memory_exposure: MemoryExposureContract::none(),
+            arguments_json: Some(serde_json::json!({"city": "Hangzhou"}).to_string()),
+            result_json: Some(serde_json::json!({"summary": "sunny"}).to_string()),
+            status: "completed".into(), outcome: Some(ToolOutcome::Succeeded), error: None, started_at_ts: 1, completed_at_ts: Some(2),
         };
-        assert_eq!(
-            terminal_lifecycle_status(&interrupted),
-            TerminalTurnStatus::Interrupted
-        );
-        assert_eq!(terminal_status_label(&interrupted), "interrupted");
-        assert_eq!(
-            classify_tool_evidence(
-                ToolEffectContract::idempotent_write(),
-                ToolOutcome::Succeeded
-            ),
-            EvidenceClass::ActionOutcome
-        );
-        assert_eq!(
-            classify_tool_evidence(
-                ToolEffectContract::non_idempotent_write(),
-                ToolOutcome::EffectUnknown
-            ),
-            EvidenceClass::ActionOutcome
-        );
-        assert_eq!(
-            classify_tool_evidence(
-                ToolEffectContract::new(EffectClass::NonIdempotentWrite),
-                ToolOutcome::RejectedBeforeDispatch
-            ),
-            EvidenceClass::ToolObservation
-        );
+        let provider_view = tool_model_view(&canonical_tool_evidence_text(&tool, "completed").unwrap());
+        assert!(!provider_view.contains("Hangzhou") && !provider_view.contains("sunny"));
+
+        tool.memory_exposure = MemoryExposureContract::json_pointers(vec!["/city".into()], vec!["/summary".into()], vec![], 32).unwrap();
+        tool.arguments_json = Some(serde_json::json!({"city": "H".repeat(256)}).to_string());
+        let projected = project_tool_memory_exposure(&tool);
+        assert!(projected.truncated && projected.aggregate_bytes <= 32 && !serde_json::to_string(&projected).unwrap().contains(&"H".repeat(64)));
     }
 
     #[tokio::test]
     async fn interrupted_terminal_truth_reaches_native_and_dream_without_collapse() {
         let (_temp, memory, runtime, inference, mut job, mut state) = create_fixture(false).await;
-        job.terminal_outcome = TerminalTurnOutcome::Interrupted {
-            model_started: true,
-        };
-        let worker = MemoryPipelineWorker::new(memory.clone(), runtime, inference.clone());
+        job.terminal_outcome = TerminalTurnOutcome::Interrupted { model_started: true };
+        test_worker(&memory, &runtime, inference.clone()).process(&job, &mut state, |_| Ok(())).await.unwrap();
 
-        worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
-
-        let tool = memory
-            .inspect_evidence(state.source_evidence[1].id)
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            tool.header.lifecycle,
-            EvidenceLifecycleTruth::TerminalTurn {
-                status: TerminalTurnStatus::Interrupted,
-                ..
-            }
-        ));
-        let dream = inference.dream_inputs.lock().unwrap()[0].clone();
-        assert!(dream.evidence.iter().any(|item| matches!(
-            item.lifecycle,
-            DreamEvidenceLifecycle::TerminalTurn {
-                status: crate::memory::inference::DreamTerminalStatus::Interrupted
-            }
-        )));
+        let tool = memory.inspect_evidence(state.source_evidence[1].id).unwrap().unwrap();
+        assert!(matches!(tool.header.lifecycle, EvidenceLifecycleTruth::TerminalTurn { status: TerminalTurnStatus::Interrupted, .. }));
+        assert!(inference.dream_inputs.lock().unwrap()[0].evidence.iter().any(|item| matches!(item.lifecycle, DreamEvidenceLifecycle::TerminalTurn { status: TerminalTurnStatus::Interrupted })));
     }
 
     #[tokio::test]
     async fn custom_inference_receives_redacted_user_items_while_native_evidence_stays_exact() {
         const USER_SECRET: &str = "USER_SECRET_3c99e087";
-        let (_temp, memory, runtime, inference, job, mut state) =
-            create_fixture_with_user_text(false, USER_SECRET).await;
-        let worker = MemoryPipelineWorker::new(memory.clone(), runtime, inference.clone());
+        let (_temp, memory, runtime, inference, job, mut state) = create_fixture_with_user_text(false, USER_SECRET).await;
+        test_worker(&memory, &runtime, inference.clone()).process(&job, &mut state, |_| Ok(())).await.unwrap();
 
-        worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
-
-        let input = &inference.dream_inputs.lock().unwrap()[0];
-        let user = input
-            .evidence
-            .iter()
-            .find(|item| item.class == EvidenceClass::UserAssertion)
-            .unwrap();
+        let dream_inputs = inference.dream_inputs.lock().unwrap();
+        let user = dream_inputs[0].evidence.iter().find(|item| item.class == EvidenceClass::UserAssertion).unwrap();
         assert_eq!(user.text, "[sensitive item withheld]");
-        assert_eq!(
-            memory
-                .inspect_evidence(job.user_evidence_id)
-                .unwrap()
-                .unwrap()
-                .text
-                .as_deref(),
-            Some(USER_SECRET)
-        );
+        assert_eq!(memory.inspect_evidence(job.user_evidence_id).unwrap().unwrap().text.as_deref(), Some(USER_SECRET));
     }
 
     struct FakeInference {
@@ -1412,14 +1498,11 @@ mod tests {
         async fn dream(&self, input: &DreamInput) -> anyhow::Result<DreamOutput> {
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
-                    draft: input.draft_tokens[0].clone(),
-                    domain: DreamClaimDomain::UserPreference,
-                    proposition: "MODEL_SECRET_955cf20a".into(),
-                    evidence: vec![input.evidence[0].token.clone()],
+                    draft: input.draft_tokens[0].clone(), domain: ClaimDomain::UserPreference,
+                    proposition: "MODEL_SECRET_955cf20a".into(), evidence: vec![input.evidence[0].token.clone()],
                 }],
             })
         }
-
         async fn lawyer(&self, _input: &LawyerInput) -> anyhow::Result<LawyerOutput> {
             anyhow::bail!("unsafe Dream output must be rejected before Lawyer")
         }
@@ -1433,179 +1516,75 @@ mod tests {
             if self.malformed {
                 anyhow::bail!("malformed Dream output")
             }
-            let source = input
-                .evidence
-                .iter()
-                .find(|item| item.class == EvidenceClass::UserAssertion)
-                .unwrap();
+            let source = input.evidence.iter().find(|item| item.class == EvidenceClass::UserAssertion).unwrap();
             Ok(DreamOutput {
                 changes: vec![DreamChange::CreateClaim {
-                    draft: input.draft_tokens[0].clone(),
-                    domain: DreamClaimDomain::UserPreference,
-                    proposition: "The user prefers jasmine tea".into(),
-                    evidence: vec![source.token.clone()],
+                    draft: input.draft_tokens[0].clone(), domain: ClaimDomain::UserPreference,
+                    proposition: "The user prefers jasmine tea".into(), evidence: vec![source.token.clone()],
                 }],
             })
         }
-
         async fn lawyer(&self, input: &LawyerInput) -> anyhow::Result<LawyerOutput> {
             self.lawyer_calls.fetch_add(1, Ordering::SeqCst);
             self.lawyer_inputs.lock().unwrap().push(input.clone());
             Ok(LawyerOutput {
                 verdict: LawyerVerdict::NeedsUser,
                 findings: vec![crate::memory::inference::LawyerFinding {
-                    code: crate::memory::inference::LawyerFindingCode::EvidenceInsufficient,
-                    change_index: Some(0),
-                    pins: vec![crate::memory::inference::LawyerPin::Evidence {
-                        token: input.dream.evidence[0].token.clone(),
-                    }],
+                    code: crate::memory::inference::LawyerFindingCode::EvidenceInsufficient, change_index: Some(0),
+                    pins: vec![crate::memory::inference::LawyerPin::Evidence { token: input.dream.evidence[0].token.clone() }],
                 }],
             })
         }
     }
 
-    async fn create_fixture(
-        malformed: bool,
-    ) -> (
-        tempfile::TempDir,
-        Arc<MemoryDatabase>,
-        Arc<RuntimeStore>,
-        Arc<FakeInference>,
-        PipelineJob,
-        DurablePipelineState,
-    ) {
+    async fn create_fixture(malformed: bool) -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
         create_fixture_with_user_text(malformed, "I prefer jasmine tea").await
     }
 
     async fn create_fixture_with_user_text(
         malformed: bool,
         user_text: &str,
-    ) -> (
-        tempfile::TempDir,
-        Arc<MemoryDatabase>,
-        Arc<RuntimeStore>,
-        Arc<FakeInference>,
-        PipelineJob,
-        DurablePipelineState,
-    ) {
+    ) -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create(temp.path().join("memory")).unwrap());
+        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
         let runtime = Arc::new(RuntimeStore::new(Arc::new(
-            StateStore::open_path(
-                temp.path().join("runtime"),
-                0,
-                &crate::runtime::store::runtime_store_format(),
-            )
-            .unwrap(),
+            StateStore::open_path(temp.path().join("runtime"), 0, &crate::runtime::store::runtime_store_format()).unwrap(),
         )));
-        let user = memory
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: user_text.into(),
-                },
-            )
-            .unwrap();
-        let recalled = memory
-            .recall(RecallQuery {
-                text: "jasmine tea".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 25,
-            })
-            .unwrap();
+        let user = memory.capture_evidence(OperationContext::new(Actor::User), NewEvidence {
+            class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(100),
+            lifecycle: EvidenceLifecycle::Direct, text: user_text.into(),
+        }).unwrap();
+        let recalled = memory.recall(RecallQuery { text: "jasmine tea".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 }).unwrap();
 
-        runtime
-            .record_tool_call_start_with_memory_exposure(
-                "session-1",
-                "run-1",
-                "tool-1",
-                "secret_tool",
-                &serde_json::json!({
-                    "safeCity": "Hangzhou",
-                    "privateArgument": ARG_SECRET,
-                    "safeObject": {"password": ARG_SECRET},
-                    "api/key": SECRET_POINTER_VALUE
-                }),
-                ToolEffectContract::idempotent_write().with_idempotency_key_support(),
-                MemoryExposureContract::json_pointers(
-                    vec![
-                        "/safeCity".into(),
-                        "/privateArgument".into(),
-                        "/safeObject".into(),
-                        "/api~1key".into(),
-                    ],
-                    vec!["/safeWeather".into(), "/privateResult".into()],
-                    vec!["/safeCode".into(), "/privateError".into()],
-                    512,
-                )
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        runtime
-            .record_tool_call_end(
-                "tool-1",
-                &serde_json::json!({
-                    "safeWeather": "sunny",
-                    "privateResult": RESULT_SECRET
-                })
-                .to_string(),
-                ToolOutcome::EffectUnknown,
-                Some(
-                    &serde_json::json!({
-                        "safeCode": "timeout",
-                        "privateError": ERROR_SECRET
-                    })
-                    .to_string(),
-                ),
-            )
-            .await
-            .unwrap();
+        seed_tool_call(
+            &runtime, "tool-1", "secret_tool",
+            serde_json::json!({"safeCity": "Hangzhou", "privateArgument": ARG_SECRET, "safeObject": {"password": ARG_SECRET}, "api/key": SECRET_POINTER_VALUE}),
+            ToolEffectContract::idempotent_write().with_idempotency_key_support(),
+            MemoryExposureContract::json_pointers(
+                vec!["/safeCity".into(), "/privateArgument".into(), "/safeObject".into(), "/api~1key".into()],
+                vec!["/safeWeather".into(), "/privateResult".into()], vec!["/safeCode".into(), "/privateError".into()], 512,
+            ).unwrap(),
+            ToolOutcome::EffectUnknown,
+            &serde_json::json!({"safeWeather": "sunny", "privateResult": RESULT_SECRET}).to_string(),
+            Some(&serde_json::json!({"safeCode": "timeout", "privateError": ERROR_SECRET}).to_string()),
+        ).await;
 
-        let mut turn = ConversationTurnRecord::new(
-            "session-1",
-            "run-1",
-            RunKind::Chat,
-            "I prefer jasmine tea",
-        );
+        let mut turn = ConversationTurnRecord::new("session-1", "run-1", RunKind::Chat, "I prefer jasmine tea");
         turn.status = ConversationStatus::Completed;
         turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "assistant-1".into(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 100,
-            completed_at_ts: Some(101),
-            content: ConversationItemContent::AssistantMessage {
-                text: "I will remember that you prefer jasmine tea.".into(),
-            },
+            source: None, item_id: "assistant-1".into(), sequence: 1, revision: 1, status: ConversationStatus::Completed,
+            started_at_ts: 100, completed_at_ts: Some(101),
+            content: ConversationItemContent::AssistantMessage { text: "I will remember that you prefer jasmine tea.".into() },
         });
         runtime.upsert_conversation_turn(&turn).await.unwrap();
 
         let inference = Arc::new(FakeInference {
-            dream_calls: AtomicUsize::new(0),
-            lawyer_calls: AtomicUsize::new(0),
-            malformed,
-            dream_inputs: StdMutex::new(Vec::new()),
-            lawyer_inputs: StdMutex::new(Vec::new()),
+            dream_calls: AtomicUsize::new(0), lawyer_calls: AtomicUsize::new(0), malformed,
+            dream_inputs: StdMutex::new(Vec::new()), lawyer_inputs: StdMutex::new(Vec::new()),
         });
         let job = PipelineJob::terminal(
-            "session-1",
-            "run-1",
-            user.id,
-            recalled.case_id,
-            TerminalTurnOutcome::Completed {
-                committed_assistant_message_id: Some("assistant-1".into()),
-            },
-            vec!["tool-1".into()],
+            "session-1", "run-1", user.id, recalled.case_id,
+            TerminalTurnOutcome::Completed { committed_assistant_message_id: Some("assistant-1".into()) }, vec!["tool-1".into()],
         );
         let state = DurablePipelineState::new(job.source_job_id());
         (temp, memory, runtime, inference, job, state)
@@ -1613,234 +1592,116 @@ mod tests {
 
     #[tokio::test]
     async fn crash_after_each_native_mutation_converges_without_recalling_models() {
-        for crash_after in 1..=4 {
+        for crash_after in 1..=3 {
             let (_temp, memory, runtime, inference, job, mut state) = create_fixture(false).await;
-            let worker = MemoryPipelineWorker::new(memory.clone(), runtime, inference.clone());
+            let worker = test_worker(&memory, &runtime, inference.clone());
             let mut mutation_checkpoints = 0;
-            let first = worker
-                .process(&job, &mut state, |next| {
-                    if next.follows_native_mutation() {
-                        mutation_checkpoints += 1;
-                        if mutation_checkpoints == crash_after {
-                            anyhow::bail!("simulated process death")
-                        }
+            let first = worker.process(&job, &mut state, |next| {
+                if next.follows_native_mutation() {
+                    mutation_checkpoints += 1;
+                    if mutation_checkpoints == crash_after {
+                        anyhow::bail!("simulated process death")
                     }
-                    Ok(())
-                })
-                .await;
+                }
+                Ok(())
+            }).await;
             assert!(first.is_err(), "crash point {crash_after} was not reached");
 
             worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
             assert!(state.is_complete());
-            let proposal = memory
-                .proposal_by_source_job(job.source_job_id())
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                proposal.header.status,
-                mmdb::native_memory::ProposalStatus::NeedsUser
-            );
-            assert_eq!(inference.dream_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(inference.lawyer_calls.load(Ordering::SeqCst), 1);
-            assert!(memory
-                .recall(RecallQuery {
-                    text: "user prefers jasmine tea".into(),
-                    scopes: vec![Scope::Personal],
-                    observed_from_ms: None,
-                    observed_to_ms: None,
-                    valid_at_ms: None,
-                    limit: 25,
-                })
-                .unwrap()
-                .citations
-                .iter()
-                .all(|citation| !matches!(
-                    citation.record,
-                    RecordRef::Claim(_) | RecordRef::Entity(_) | RecordRef::SemanticRelation(_)
-                )));
+            assert_eq!(memory.proposal_by_source_job(job.source_job_id()).unwrap().unwrap().header.status, mmdb::native_memory::ProposalStatus::NeedsUser);
+            assert!(inference.dream_calls.load(Ordering::SeqCst) == 1 && inference.lawyer_calls.load(Ordering::SeqCst) == 1);
+            assert_no_semantic_hits(&memory, "user prefers jasmine tea");
         }
     }
 
     #[tokio::test]
     async fn pipeline_replay_never_repins_terminal_evidence_purged_after_capture() {
         let (_temp, memory, runtime, inference, job, mut state) = create_fixture(false).await;
-        let worker = MemoryPipelineWorker::new(memory.clone(), runtime.clone(), inference);
-        let user = memory
-            .inspect_evidence(job.user_evidence_id)
-            .unwrap()
-            .unwrap();
-        let planned = worker
-            .terminal_evidence(&job, user.header.temporal.observed_at_ms)
-            .await
-            .unwrap();
-        let source = &planned[0];
-        let operation = OperationContext {
-            id: deterministic_operation_id(
-                b"miumiu.memory.pipeline.capture.v1\0",
-                job.source_job_id,
-                source.key.as_bytes(),
-            ),
-            actor: Actor::System,
-        };
-        let captured = memory
-            .capture_evidence(
-                operation,
-                NewEvidence {
-                    class: source.class,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(source.observed_at_ms),
-                    lifecycle: EvidenceLifecycle::TerminalTurn {
-                        source_event_id: source_event_id(job.source_job_id, &source.key),
-                        status: source.lifecycle_status,
-                    },
-                    text: source.text.clone(),
-                },
-            )
-            .unwrap();
-        let preview = memory
-            .preview_purge(Actor::Operator, RecordRef::Evidence(captured.id))
-            .unwrap();
-        memory
-            .commit_purge(OperationContext::new(Actor::Operator), preview)
-            .unwrap();
+        let worker = test_worker(&memory, &runtime, inference);
+        let user = memory.inspect_evidence(job.user_evidence_id).unwrap().unwrap();
+        let source = &worker.terminal_evidence(&job, user.header.temporal.observed_at_ms).await.unwrap()[0];
+        let captured = memory.capture_evidence(
+            OperationContext {
+                id: deterministic_operation_id(b"miumiu.memory.pipeline.capture.v1\0", job.source_job_id, source.key.as_bytes()),
+                actor: Actor::System,
+            },
+            NewEvidence {
+                class: source.class, scope: Scope::Personal, temporal: TemporalFacts::observed_at(source.observed_at_ms),
+                lifecycle: EvidenceLifecycle::TerminalTurn { source_event_id: source_event_id(job.source_job_id, &source.key), status: source.lifecycle_status },
+                text: source.text.clone(),
+            },
+        ).unwrap();
+        let preview = memory.preview_purge(Actor::Operator, RecordRef::Evidence(captured.id)).unwrap();
+        memory.commit_purge(OperationContext::new(Actor::Operator), preview).unwrap();
 
-        let error = worker
-            .process(&job, &mut state, |_| Ok(()))
-            .await
-            .unwrap_err();
-
+        let error = worker.process(&job, &mut state, |_| Ok(())).await.unwrap_err();
         assert!(error.to_string().contains("unavailable"));
-        assert!(runtime
-            .state()
-            .get(
-                "assistant_memory.evidence_sources.v1",
-                captured.id.to_string().as_bytes(),
-            )
-            .unwrap()
-            .is_none());
-        assert_eq!(state.source_evidence.len(), 1);
+        assert!(runtime.state().get("assistant_memory.evidence_sources.v1", captured.id.to_string().as_bytes()).unwrap().is_none());
+        assert!(state.source_evidence.is_empty());
     }
 
     #[tokio::test]
-    async fn malformed_dream_output_creates_no_proposal_or_semantic_record() {
+    async fn malformed_or_secret_dream_output_creates_no_proposal_or_semantic_record() {
         let (_temp, memory, runtime, inference, job, mut state) = create_fixture(true).await;
-        let worker = MemoryPipelineWorker::new(memory.clone(), runtime, inference);
-        assert!(worker.process(&job, &mut state, |_| Ok(())).await.is_err());
-        assert!(memory
-            .proposal_by_source_job(job.source_job_id())
-            .unwrap()
-            .is_none());
-        assert!(memory
-            .recall(RecallQuery {
-                text: "user prefers jasmine tea".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 25,
-            })
-            .unwrap()
-            .citations
-            .iter()
-            .all(|citation| !matches!(
-                citation.record,
-                RecordRef::Claim(_) | RecordRef::Entity(_) | RecordRef::SemanticRelation(_)
-            )));
-    }
+        assert!(test_worker(&memory, &runtime, inference).process(&job, &mut state, |_| Ok(())).await.is_err());
+        assert!(memory.proposal_by_source_job(job.source_job_id()).unwrap().is_none());
+        assert_no_semantic_hits(&memory, "user prefers jasmine tea");
 
-    #[tokio::test]
-    async fn custom_inference_secret_output_never_enters_a_native_proposal() {
-        let (_temp, memory, runtime, _inference, job, mut state) = create_fixture(false).await;
-        let worker =
-            MemoryPipelineWorker::new(memory.clone(), runtime, Arc::new(SecretOutputInference));
-
-        assert!(worker.process(&job, &mut state, |_| Ok(())).await.is_err());
-        assert!(memory
-            .proposal_by_source_job(job.source_job_id())
-            .unwrap()
-            .is_none());
+        let (_temp2, memory2, runtime2, _inf2, job2, mut state2) = create_fixture(false).await;
+        assert!(test_worker(&memory2, &runtime2, Arc::new(SecretOutputInference)).process(&job2, &mut state2, |_| Ok(())).await.is_err());
+        assert!(memory2.proposal_by_source_job(job2.source_job_id()).unwrap().is_none());
     }
 
     #[test]
     fn relation_candidates_expose_tokenized_endpoints_and_temporal_state() {
-        use mmdb::native_memory::{NewSemanticRelation, RememberUserClaim};
-
+        use mmdb::native_memory::{
+            AdjudicationAuthority, AppliedRecord, EvidenceRevisionPin, NewProposalBundle, NewProposalReview,
+            ProposalAdjudication, ProposalChange, ProposalDecision, ProposalDraftId, ProposalEndpoint,
+            ProposalReviewVerdict, ProposalSourceJobId, RecallQuery, RecordRevisionPin, RememberUserClaim,
+        };
         let temp = tempfile::tempdir().unwrap();
-        let memory = MemoryDatabase::create(temp.path().join("memory")).unwrap();
-        let first = memory
-            .remember_user_claim(
-                OperationContext::new(Actor::User),
-                RememberUserClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(10),
-                    evidence_text: "first note".into(),
-                    proposition: "first note".into(),
-                },
-            )
-            .unwrap();
-        let second = memory
-            .remember_user_claim(
-                OperationContext::new(Actor::User),
-                RememberUserClaim {
-                    domain: ClaimDomain::UserNote,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(20),
-                    evidence_text: "second note".into(),
-                    proposition: "second note".into(),
-                },
-            )
-            .unwrap();
-        let relation = memory
-            .create_semantic_relation(
-                OperationContext::new(Actor::System),
-                NewSemanticRelation {
-                    from: RecordRef::Claim(first.claim.id),
-                    to: RecordRef::Claim(second.claim.id),
-                    kind: RelationKind::Contradicts,
-                    scope: Scope::Personal,
-                    evidence_ids: vec![first.evidence.id, second.evidence.id],
-                    qualifier: Some("notes conflict".into()),
-                },
-            )
-            .unwrap();
-        let record = memory
-            .inspect(
-                RecordRef::SemanticRelation(relation.id),
-                RevisionSelector::Exact(relation.revision),
-            )
-            .unwrap()
-            .unwrap();
-        let tokens = BTreeMap::from([
-            (
-                RecordRef::Claim(first.claim.id),
-                CandidateToken::for_index(0),
-            ),
-            (
-                RecordRef::Claim(second.claim.id),
-                CandidateToken::for_index(1),
-            ),
-        ]);
+        let memory = MemoryDatabase::create_context(temp.path().join("memory")).unwrap();
+        let claim = |text: &str, ts: i64| memory.remember_user_claim(OperationContext::new(Actor::User), RememberUserClaim {
+            domain: ClaimDomain::UserNote, scope: Scope::Personal, temporal: TemporalFacts::observed_at(ts),
+            evidence_text: text.into(), proposition: text.into(),
+        }).unwrap();
+        let (first, second) = (claim("first note", 10), claim("second note", 20));
+        let recalled = memory.recall(RecallQuery { text: "first note".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 10 }).unwrap();
+        let draft_id = ProposalDraftId::new();
+        let proposal = memory.submit_proposal(OperationContext::new(Actor::Assistant), NewProposalBundle {
+            source_job_id: ProposalSourceJobId::new(), scope: Scope::Personal,
+            source_evidence: vec![
+                EvidenceRevisionPin { id: first.evidence.id, revision: first.evidence.availability_revision },
+                EvidenceRevisionPin { id: second.evidence.id, revision: second.evidence.availability_revision },
+            ],
+            changes: vec![ProposalChange::CreateRelation {
+                draft_id,
+                from: ProposalEndpoint::Existing(RecordRevisionPin { record: RecordRef::Claim(first.claim.id), revision: first.claim.revision }),
+                to: ProposalEndpoint::Existing(RecordRevisionPin { record: RecordRef::Claim(second.claim.id), revision: second.claim.revision }),
+                kind: RelationKind::Contradicts, evidence_ids: vec![first.evidence.id, second.evidence.id], qualifier: Some("notes conflict".into()),
+            }],
+        }).unwrap();
+        let review = memory.review_proposal(OperationContext::new(Actor::Assistant), NewProposalReview {
+            proposal_id: proposal.id, proposal_revision: proposal.revision, recall_case_id: recalled.case_id,
+            recall_case_revision: 1, verdict: ProposalReviewVerdict::Approve, findings: Vec::new(),
+        }).unwrap();
+        let applied = memory.adjudicate_proposal(OperationContext::new(Actor::Operator), ProposalAdjudication {
+            proposal_id: proposal.id, expected_proposal_revision: review.proposal.revision, review_case_id: review.review_case_id,
+            expected_review_revision: review.review_revision, decision: ProposalDecision::Accept, authority: AdjudicationAuthority::ExplicitOperator,
+        }).unwrap();
+        let AppliedRecord::SemanticRelation(relation_id) = applied.draft_mappings.iter().find(|m| m.draft_id == draft_id).unwrap().record else {
+            panic!("expected semantic relation mapping");
+        };
+        let record = memory.inspect(RecordRef::SemanticRelation(relation_id), RevisionSelector::Exact(1)).unwrap().unwrap();
+        let tokens = BTreeMap::from([(RecordRef::Claim(first.claim.id), CandidateToken::for_index(0)), (RecordRef::Claim(second.claim.id), CandidateToken::for_index(1))]);
 
-        let projection = candidate_projection(record, &tokens, &mut BTreeMap::new()).unwrap();
-
-        assert_eq!(projection.kind, CandidateKind::SemanticRelation);
-        assert_eq!(projection.state, DreamRecordState::Active);
-        assert!(projection.temporal.observed_at_ms > 0);
-        let relation = projection.relation.unwrap();
-        assert_eq!(relation.kind, DreamRelationKind::Contradicts);
-        assert_eq!(
-            relation.from,
-            DreamExistingEndpoint::Candidate {
-                token: CandidateToken::for_index(0)
-            }
-        );
-        assert_eq!(
-            relation.to,
-            DreamExistingEndpoint::Candidate {
-                token: CandidateToken::for_index(1)
-            }
-        );
+        let (projection, endpoints) = project_candidate(record, CandidateToken::for_index(2)).unwrap();
+        assert!(projection.kind == CandidateKind::SemanticRelation && projection.state == RecordState::Active && projection.temporal.observed_at_ms > 0);
+        let (from, to, kind) = endpoints.unwrap();
+        assert_eq!(kind, RelationKind::Contradicts);
+        assert_eq!(existing_relation_endpoint(from, &tokens, &mut BTreeMap::new()), DreamExistingEndpoint::Candidate { token: CandidateToken::for_index(0) });
+        assert_eq!(existing_relation_endpoint(to, &tokens, &mut BTreeMap::new()), DreamExistingEndpoint::Candidate { token: CandidateToken::for_index(1) });
     }
 
     struct CapturingRouter {
@@ -1851,53 +1712,27 @@ mod tests {
     impl ModelCompletion for CapturingRouter {
         async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
             let response = match request.task_type {
-                TaskType::MemoryDream => {
-                    r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers jasmine tea","evidence":["e0"]}]}"#
-                }
-                TaskType::MemoryLawyer => {
-                    r#"{"verdict":"needs_user","findings":[{"code":"evidence_insufficient","changeIndex":0,"pins":[{"source":"evidence","token":"e0"}]}]}"#
-                }
+                TaskType::MemoryDream => r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers jasmine tea","evidence":["e0"]}]}"#,
+                TaskType::MemoryLawyer => r#"{"verdict":"needs_user","findings":[{"code":"evidence_insufficient","changeIndex":0,"pins":[{"source":"evidence","token":"e0"}]}]}"#,
                 other => anyhow::bail!("unexpected route {other:?}"),
             };
             self.requests.lock().unwrap().push(request);
-            Ok(AssistantMessage {
-                usage: None,
-                content: Some(response.to_string()),
-                tool_calls: Vec::new(),
-                stop_reason: StopReason::Stop,
-            })
+            Ok(AssistantMessage { usage: None, content: Some(response.to_string()), tool_calls: Vec::new(), stop_reason: StopReason::Stop })
         }
     }
 
     #[tokio::test]
     async fn exact_tool_payload_stays_native_and_never_reaches_dream_or_lawyer_router() {
         let (_temp, memory, runtime, _inference, job, mut state) = create_fixture(false).await;
-        let expected_tool_ms = runtime
-            .get_tool_call("tool-1")
+        let expected_tool_ms = runtime.get_tool_call("tool-1").await.unwrap().unwrap().completed_at_ts.unwrap();
+        let router = Arc::new(CapturingRouter { requests: StdMutex::new(Vec::new()) });
+        test_worker(&memory, &runtime, Arc::new(LlmMemoryInference::trusted_for_test(router.clone())))
+            .process(&job, &mut state, |_| Ok(()))
             .await
-            .unwrap()
-            .unwrap()
-            .completed_at_ts
             .unwrap();
-        let router = Arc::new(CapturingRouter {
-            requests: StdMutex::new(Vec::new()),
-        });
-        let worker = MemoryPipelineWorker::new(
-            memory.clone(),
-            runtime,
-            Arc::new(LlmMemoryInference::trusted_for_test(router.clone())),
-        );
 
-        worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
-
-        let exact_record = memory
-            .inspect_evidence(state.source_evidence[1].id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            exact_record.header.temporal.observed_at_ms,
-            epoch_millis_u64_to_i64(expected_tool_ms)
-        );
+        let exact_record = memory.inspect_evidence(state.source_evidence[1].id).unwrap().unwrap();
+        assert_eq!(exact_record.header.temporal.observed_at_ms, epoch_millis_u64_to_i64(expected_tool_ms));
         let exact = exact_record.text.unwrap();
         for secret in [ARG_SECRET, RESULT_SECRET, ERROR_SECRET] {
             assert!(exact.contains(secret), "native evidence lost `{secret}`");
@@ -1907,186 +1742,78 @@ mod tests {
         assert_eq!(requests.len(), 2);
         for request in requests.iter() {
             let routed = serde_json::to_string(request).unwrap();
-            assert!(routed.contains("secret_tool"));
+            assert!(routed.contains("secret_tool") && routed.contains("redactedFields") && routed.contains("supportsIdempotencyKey"));
             for safe in ["Hangzhou", "sunny", "timeout"] {
-                assert!(
-                    routed.contains(safe),
-                    "router request dropped safe field `{safe}`"
-                );
+                assert!(routed.contains(safe), "router request dropped safe field `{safe}`");
             }
-            assert!(routed.contains("redactedFields"));
-            assert!(routed.contains("supportsIdempotencyKey"));
-            for secret in [ARG_SECRET, RESULT_SECRET, ERROR_SECRET] {
+            for secret in [ARG_SECRET, RESULT_SECRET, ERROR_SECRET, SECRET_POINTER_VALUE] {
                 assert!(!routed.contains(secret), "router request leaked `{secret}`");
             }
-            assert!(!routed.contains(SECRET_POINTER_VALUE));
         }
-        let assistant_record = memory
-            .inspect_evidence(state.source_evidence[2].id)
-            .unwrap()
-            .unwrap();
-        assert_eq!(assistant_record.header.temporal.observed_at_ms, 101);
+        assert_eq!(memory.inspect_evidence(state.source_evidence[2].id).unwrap().unwrap().header.temporal.observed_at_ms, 101);
 
         let durable = serde_json::to_string(&state).unwrap();
-        for forbidden in [
-            ARG_SECRET,
-            RESULT_SECRET,
-            ERROR_SECRET,
-            "I prefer jasmine tea",
-            "The user prefers jasmine tea",
-            "secret_tool",
-        ] {
-            assert!(
-                !durable.contains(forbidden),
-                "durable outbox state leaked `{forbidden}`"
-            );
+        for forbidden in [ARG_SECRET, RESULT_SECRET, ERROR_SECRET, "I prefer jasmine tea", "The user prefers jasmine tea", "secret_tool"] {
+            assert!(!durable.contains(forbidden), "durable outbox state leaked `{forbidden}`");
         }
     }
 
     #[tokio::test]
     async fn oversized_unicode_and_many_tool_outcomes_use_a_bounded_model_view() {
-        let (_temp, memory, runtime, inference, _job, _state) = create_fixture(false).await;
         let huge_user = "茶🫖".repeat(5_000);
-        let user = memory
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(100),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: huge_user.clone(),
-                },
-            )
-            .unwrap();
-        let recalled = memory
-            .recall(RecallQuery {
-                text: "bounded unicode model view".into(),
-                scopes: vec![Scope::Personal],
-                observed_from_ms: None,
-                observed_to_ms: None,
-                valid_at_ms: None,
-                limit: 25,
-            })
-            .unwrap();
+        let (_temp, memory, runtime, inference, mut job, mut state) = create_fixture_with_user_text(false, &huge_user).await;
+        let user_id = job.user_evidence_id;
 
         let mut tool_ids = vec!["tool-1".to_string()];
         for index in 0..70 {
             let id = format!("tool-many-{index:03}");
             let payload = if index == 69 {
-                format!(
-                    "PAYLOAD_SECRET_{index:03}{}",
-                    "z".repeat(mmdb::native_memory::MAX_TEXT_BYTES + 1_024)
-                )
+                format!("PAYLOAD_SECRET_{index:03}{}", "z".repeat(mmdb::native_memory::MAX_TEXT_BYTES + 1_024))
             } else {
                 format!("PAYLOAD_SECRET_{index:03}")
             };
-            runtime
-                .record_tool_call_start(
-                    "session-1",
-                    "run-1",
-                    &id,
-                    "bulk_tool",
-                    &serde_json::json!({"payload": payload}),
-                    ToolEffectContract::read_only(),
-                )
-                .await
-                .unwrap();
-            runtime
-                .record_tool_call_end(
-                    &id,
-                    &serde_json::json!({"echo": payload}).to_string(),
-                    ToolOutcome::Succeeded,
-                    None,
-                )
-                .await
-                .unwrap();
+            seed_tool_call(
+                &runtime, &id, "bulk_tool", serde_json::json!({"payload": payload}),
+                ToolEffectContract::read_only(), MemoryExposureContract::none(), ToolOutcome::Succeeded,
+                &serde_json::json!({"echo": payload}).to_string(), None,
+            ).await;
             tool_ids.push(id);
         }
-        let job = PipelineJob::terminal(
-            "session-1",
-            "run-1",
-            user.id,
-            recalled.case_id,
-            TerminalTurnOutcome::Completed {
-                committed_assistant_message_id: Some("assistant-1".into()),
-            },
-            tool_ids,
-        );
-        let mut state = DurablePipelineState::new(job.source_job_id());
-        let worker = MemoryPipelineWorker::new(memory.clone(), runtime.clone(), inference.clone());
+        job.tool_outcome_ids = tool_ids;
+        job.tool_outcome_ids.sort();
+        job.tool_outcome_ids.dedup();
 
-        worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
+        test_worker(&memory, &runtime, inference.clone()).process(&job, &mut state, |_| Ok(())).await.unwrap();
 
-        assert!(state.is_complete());
-        assert_eq!(state.source_evidence.len(), 73);
+        assert!(state.is_complete() && state.source_evidence.len() == 73);
         let dream = inference.dream_inputs.lock().unwrap()[0].clone();
         assert_eq!(dream.evidence.len(), MAX_INFERENCE_EVIDENCE);
         assert_eq!(dream.evidence[0].class, EvidenceClass::UserAssertion);
         assert!(dream.evidence[0].text.len() <= MAX_PIPELINE_MODEL_TEXT_BYTES);
         assert!(dream.evidence[0].text.contains("original_bytes="));
-        assert!(dream.evidence[0]
-            .text
-            .is_char_boundary(dream.evidence[0].text.len()));
+        assert!(dream.evidence[0].text.is_char_boundary(dream.evidence[0].text.len()));
         let assistant = dream.evidence.last().unwrap();
-        assert_eq!(assistant.class, EvidenceClass::AssistantCommitment);
-        assert_eq!(
-            assistant.text,
-            "I will remember that you prefer jasmine tea."
-        );
+        assert!(assistant.class == EvidenceClass::AssistantCommitment && assistant.text == "I will remember that you prefer jasmine tea.");
 
-        let exact_user = memory.inspect_evidence(user.id).unwrap().unwrap();
-        assert_eq!(exact_user.text.as_deref(), Some(huge_user.as_str()));
-        let exact_oversized_tool = runtime
-            .get_tool_call("tool-many-069")
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(exact_oversized_tool
-            .arguments_json
-            .as_deref()
-            .unwrap()
-            .contains("PAYLOAD_SECRET_069"));
-        assert!(exact_oversized_tool
-            .result_json
-            .as_deref()
-            .unwrap()
-            .contains("PAYLOAD_SECRET_069"));
-        let oversized_projection = state
-            .source_evidence
-            .iter()
+        assert_eq!(memory.inspect_evidence(user_id).unwrap().unwrap().text.as_deref(), Some(huge_user.as_str()));
+        let oversized_tool = runtime.get_tool_call("tool-many-069").await.unwrap().unwrap();
+        assert!(oversized_tool.arguments_json.as_deref().unwrap().contains("PAYLOAD_SECRET_069"));
+        assert!(oversized_tool.result_json.as_deref().unwrap().contains("PAYLOAD_SECRET_069"));
+        let oversized_projection = state.source_evidence.iter()
             .filter_map(|pin| memory.inspect_evidence(pin.id).ok().flatten())
             .filter_map(|record| record.text)
             .find(|text| text.contains("\"payloadValuesWithheld\":true"))
             .unwrap();
-        assert!(oversized_projection.len() <= mmdb::native_memory::MAX_TEXT_BYTES);
-        assert!(oversized_projection.contains("\"originalBytes\":"));
-        let proposal = memory
-            .proposal_by_source_job(job.source_job_id())
-            .unwrap()
-            .unwrap();
-        assert_eq!(proposal.source_evidence.len(), MAX_INFERENCE_EVIDENCE);
-        assert_eq!(proposal.source_evidence[0].id, user.id);
-        let assistant_pin = state.source_evidence.last().unwrap();
-        assert!(proposal
-            .source_evidence
-            .iter()
-            .any(|pin| pin == assistant_pin));
+        assert!(oversized_projection.len() <= mmdb::native_memory::MAX_TEXT_BYTES && oversized_projection.contains("\"originalBytes\":"));
+        let proposal = memory.proposal_by_source_job(job.source_job_id()).unwrap().unwrap();
+        assert!(proposal.source_evidence.len() == MAX_INFERENCE_EVIDENCE && proposal.source_evidence[0].id == user_id);
+        assert!(proposal.source_evidence.contains(state.source_evidence.last().unwrap()));
     }
 
     #[test]
     fn durable_pipeline_state_is_content_free() {
-        let state = DurablePipelineState::new(source_job_id_for_run("secret-run"));
-        let encoded = serde_json::to_string(&state).unwrap();
-
-        for secret in [
-            "I prefer jasmine tea",
-            "save_preference",
-            "tool argument secret",
-            "tool result secret",
-            "assistant commitment",
-            "proposition",
-        ] {
+        let encoded = serde_json::to_string(&DurablePipelineState::new(source_job_id_for_run("secret-run"))).unwrap();
+        for secret in ["I prefer jasmine tea", "save_preference", "tool argument secret", "tool result secret", "assistant commitment", "proposition"] {
             assert!(!encoded.contains(secret), "outbox leaked `{secret}`");
         }
     }

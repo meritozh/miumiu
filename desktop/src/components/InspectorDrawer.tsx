@@ -1,4 +1,4 @@
-import { Scroll, Text, View } from "nsh";
+import { type JSX, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import {
   activeProject,
@@ -14,11 +14,21 @@ import {
   workspaceFiles,
 } from "../store";
 import { FileDocIcon } from "./Icons";
+import { accentBlue } from "./ui";
 
 function resolveWorkspacePath(file: string): string {
   if (file.startsWith("/")) return file;
   const root = activeWorkspaceRoot().replace(/\/+$/, "");
   return root && root !== "." ? `${root}/${file}` : file;
+}
+
+function Section(props: { title: string; class?: string; children?: JSX.Element }) {
+  return (
+    <View class={props.class ?? "gap-1.5"}>
+      <Text class="text-[11px] font-semibold text-muted-foreground">{props.title}</Text>
+      {props.children}
+    </View>
+  );
 }
 
 export function InspectorDrawer() {
@@ -29,30 +39,18 @@ export function InspectorDrawer() {
         class="w-[300px] h-full bg-sidebar border-l border-sidebar-border flex-col"
       >
         <View class="px-4 py-3 border-b border-sidebar-border">
-          <Text class="text-[13px] font-semibold text-sidebar-foreground">
-            Inspector
-          </Text>
-          <Text
-            class="line-clamp-1 text-[11px] text-muted-foreground mt-0.5"
-          >
+          <Text class="text-[13px] font-semibold text-sidebar-foreground">Inspector</Text>
+          <Text class="line-clamp-1 text-[11px] text-muted-foreground mt-0.5">
             {activeProject() ? `Project: ${activeProject()!.name}` : activeWorkspaceRoot()}
           </Text>
         </View>
 
         <Scroll class="flex-1 px-3.5 py-3" scrollbar={true}>
           <View class="gap-5">
-            {/* Artifacts Section */}
-            <View class="gap-1.5">
-              <Text class="text-[11px] font-semibold text-muted-foreground">
-                Session Artifacts
-              </Text>
+            <Section title="Session Artifacts">
               <If
                 when={sessionArtifacts().length > 0}
-                else={
-                  <Text class="text-[12px] text-muted-foreground">
-                    No files generated yet.
-                  </Text>
-                }
+                else={<Text class="text-[12px] text-muted-foreground">No files generated yet.</Text>}
               >
                 <View class="gap-1">
                   <Each of={sessionArtifacts()} key={(a) => a.path}>
@@ -65,10 +63,8 @@ export function InspectorDrawer() {
                           class="flex-1 flex-row items-center gap-2"
                           onPress={() => void openArtifact(art().path, false)}
                         >
-                          <FileDocIcon size={14} color="#007AFF" />
-                          <Text
-                            class="line-clamp-1 text-[12px] text-sidebar-foreground flex-1"
-                          >
+                          <FileDocIcon size={14} color={accentBlue()} />
+                          <Text class="line-clamp-1 text-[12px] text-sidebar-foreground flex-1">
                             {art().name}
                           </Text>
                         </View>
@@ -78,22 +74,16 @@ export function InspectorDrawer() {
                           class="px-1.5 py-0.5 rounded bg-background/70 hover:bg-background"
                           onPress={() => void openArtifact(art().path, true)}
                         >
-                          <Text class="text-[10px] text-muted-foreground">
-                            Reveal
-                          </Text>
+                          <Text class="text-[10px] text-muted-foreground">Reveal</Text>
                         </View>
                       </View>
                     )}
                   </Each>
                 </View>
               </If>
-            </View>
+            </Section>
 
-            {/* Workspace Files Section */}
-            <View class="gap-2">
-              <Text class="text-[11px] font-semibold text-muted-foreground">
-                Workspace Files
-              </Text>
+            <Section title="Workspace Files" class="gap-2">
               <Input
                 testID="inspector-file-search"
                 placeholder="Filter workspace files..."
@@ -103,11 +93,7 @@ export function InspectorDrawer() {
               />
               <If
                 when={workspaceFiles().length > 0}
-                else={
-                  <Text class="text-[12px] text-muted-foreground">
-                    No matching files.
-                  </Text>
-                }
+                else={<Text class="text-[12px] text-muted-foreground">No matching files.</Text>}
               >
                 <View class="gap-0.5">
                   <Each of={workspaceFiles()} key={(file) => file}>
@@ -119,9 +105,7 @@ export function InspectorDrawer() {
                         class="rounded-md px-2 py-1 hover:bg-sidebar-accent"
                         onPress={() => void openArtifact(resolveWorkspacePath(file()), true)}
                       >
-                        <Text
-                          class="line-clamp-1 text-[12px] text-sidebar-foreground"
-                        >
+                        <Text class="line-clamp-1 text-[12px] text-sidebar-foreground">
                           {file()}
                         </Text>
                       </View>
@@ -129,13 +113,9 @@ export function InspectorDrawer() {
                   </Each>
                 </View>
               </If>
-            </View>
+            </Section>
 
-            {/* Run & Tool Activity Section */}
-            <View class="gap-1.5">
-              <Text class="text-[11px] font-semibold text-muted-foreground">
-                Run Activity
-              </Text>
+            <Section title="Run Activity">
               <If when={isStreamingActive()}>
                 <View class="rounded-lg border border-primary/40 bg-primary/10 px-2.5 py-2">
                   <Text class="text-[12px] font-medium text-foreground">
@@ -154,23 +134,16 @@ export function InspectorDrawer() {
                 }
               >
                 <View class="gap-1">
-                  <Each
-                    of={sessionRunActivity()}
-                    key={(row, i) => `${row.runId}-${i}`}
-                  >
+                  <Each of={sessionRunActivity()} key={(row, i) => `${row.runId}-${i}`}>
                     {(row) => (
                       <View class="rounded-lg border border-border bg-background/70 px-2.5 py-1.5">
-                        <Text
-                          class="line-clamp-2 text-[12px] text-foreground"
-                        >
-                          {row().label}
-                        </Text>
+                        <Text class="line-clamp-2 text-[12px] text-foreground">{row().label}</Text>
                       </View>
                     )}
                   </Each>
                 </View>
               </If>
-            </View>
+            </Section>
           </View>
         </Scroll>
       </View>

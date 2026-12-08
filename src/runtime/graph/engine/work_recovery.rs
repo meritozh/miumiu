@@ -1,7 +1,7 @@
 //! Work-owned control checkpoints. Return the mutations to the work command
 //! so its receipt and the graph observation become durable together.
 use super::*;
-use crate::runtime::graph::store::GRAPH_STATE_NAMESPACE;
+use crate::runtime::graph::journal::GRAPH_STATE_NAMESPACE;
 
 /// Retire a parked plan when its owning specification or cycle is withdrawn.
 /// In-flight attempts keep their receipts and are settled by the active driver
@@ -113,9 +113,8 @@ pub(crate) fn reconcile_work_child(
         .get_node_execution(&run.run_id, &decision.execution_id)?
         .ok_or_else(|| anyhow::anyhow!("missing attempt"))?;
     anyhow::ensure!(
-        node.value.status == NodeExecutionStatus::EffectUnknown
-            && node.value.child_run_ids.is_empty(),
-        "unresolved descendant or invalid status"
+        node.value.status == NodeExecutionStatus::EffectUnknown,
+        "invalid attempt status"
     );
     let now = now_u64();
     let key = node

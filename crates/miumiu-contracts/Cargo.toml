@@ -9,7 +9,6 @@ chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["sync"] }
 anyhow = "1"
 async-trait = "0.1"
-nucleus-core.workspace = true
 mmdb.workspace = true
 blake3 = "1"
 thiserror = "2"

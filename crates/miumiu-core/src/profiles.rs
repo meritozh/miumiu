@@ -98,18 +98,3 @@ pub fn standard_snapshot() -> FeatureSnapshot {
         .snapshot()
         .expect("the standard feature profile is valid")
 }
-
-pub fn worker_profile() -> FeatureProfile {
-    profile("worker", &[WORKSPACE_READ, WORKSPACE_WRITE])
-}
-
-pub fn worker_snapshot() -> FeatureSnapshot {
-    let parent = standard_snapshot();
-    let child = worker_profile()
-        .snapshot()
-        .expect("the worker feature profile is valid");
-    child
-        .ensure_attenuates(&parent)
-        .expect("the worker profile must attenuate the standard profile");
-    child
-}

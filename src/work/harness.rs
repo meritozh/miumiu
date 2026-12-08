@@ -139,10 +139,7 @@ impl WorkReview {
         input: &ExecutionInput,
         attempt: &str,
         text: &str,
-        driver: crate::harness::drivers::ExternalDriver,
-        profile_rev: &str,
-        state_root: &std::path::Path,
-        workspace: &std::path::Path,
+        checkout: &crate::harness::drivers::checkout::Checkout,
     ) -> anyhow::Result<ReportDraft> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -183,13 +180,6 @@ impl WorkReview {
             "invalid processed input list"
         );
         let mut files = BTreeMap::new();
-        let checkout = crate::harness::drivers::ReviewEvidence::open(
-            workspace,
-            profile_rev,
-            driver,
-            state_root,
-        )
-        .await?;
         for artifact in &response.artifacts {
             anyhow::ensure!(
                 !artifact.body.trim().is_empty()
@@ -198,42 +188,25 @@ impl WorkReview {
                 "missing bounded artifact evidence"
             );
             for path in &artifact.paths {
-                if files.contains_key(path) {
-                    continue;
+                if !files.contains_key(path) {
+                    anyhow::ensure!(files.len() < 32, "too many files cited");
+                    files.insert(path.clone(), checkout.evidence(path).await?);
                 }
-                anyhow::ensure!(files.len() < 32, "too many files cited");
-                let version = checkout.read(path).await?;
-                files.insert(path.clone(), version);
             }
         }
         let frame = input.clone();
         let runtime = self.runtime.clone();
-        let key = format!("harness/{attempt}");
         let attempt = attempt.to_owned();
         self.runtime
             .blocking(move || {
-                let binding = frame.run.work.expect("claimed Work");
-                let save = |id: String, kind, body, sources| -> anyhow::Result<RecordPin> {
-                    Ok(runtime
-                        .context
-                        .save(SaveContent {
-                            identity: format!("{key}/{id}"),
-                            work_id: Some(binding.work_id),
-                            binding: Some(binding),
-                            run_id: Some(frame.run.run_id.clone()),
-                            kind,
-                            body,
-                            sources,
-                        })?
-                        .pin)
-                };
                 let mut pins = BTreeMap::new();
                 for (i, (path, (commit, blob, body))) in files.into_iter().enumerate() {
-                    let location = format!("git:{commit}:{path}#{blob}");
-                    let pin = save(
-                        format!("source/{i}"),
+                    let pin = save_harness_content(
+                        &runtime,
+                        &frame,
+                        &format!("harness/{attempt}/source/{i}"),
                         ContentKind::Source {
-                            location,
+                            location: format!("git:{commit}:{path}#{blob}"),
                             truncated: false,
                         },
                         body,
@@ -250,8 +223,10 @@ impl WorkReview {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let artifact = save(
-                        format!("artifact/{i}"),
+                    let artifact = save_harness_content(
+                        &runtime,
+                        &frame,
+                        &format!("harness/{attempt}/artifact/{i}"),
                         ContentKind::Artifact {
                             artifact_id: format!("review-{attempt}-{i}"),
                             version: 1,
@@ -267,8 +242,10 @@ impl WorkReview {
                     });
                 }
                 let new_sources: Vec<_> = pins.into_values().collect();
-                let report = save(
-                    "report".into(),
+                let report = save_harness_content(
+                    &runtime,
+                    &frame,
+                    &format!("harness/{attempt}/report"),
                     ContentKind::Report,
                     response.summary,
                     new_sources.clone(),
@@ -299,6 +276,29 @@ impl WorkReview {
     }
 }
 
+fn save_harness_content(
+    runtime: &WorkRuntime,
+    frame: &ExecutionInput,
+    identity: &str,
+    kind: ContentKind,
+    body: String,
+    sources: Vec<RecordPin>,
+) -> anyhow::Result<RecordPin> {
+    let binding = frame.run.work.expect("claimed Work");
+    Ok(runtime
+        .context
+        .save(SaveContent {
+            identity: identity.into(),
+            work_id: Some(binding.work_id),
+            binding: Some(binding),
+            run_id: Some(frame.run.run_id.clone()),
+            kind,
+            body,
+            sources,
+        })?
+        .pin)
+}
+
 impl WorkRuntime {
     fn submit_review(
         &self,
@@ -311,33 +311,30 @@ impl WorkRuntime {
             .work
             .ok_or_else(|| anyhow::anyhow!("missing work binding"))?;
         let operation_id = operation(&format!("harness/{attempt}/submit"));
-        // The same report may be replayed after it was accepted. An existing
-        // receipt is exact even if later user commands changed Work revision.
-        let state = self.engine.store.work(binding.work_id)?;
+        let state = self.store.work(binding.work_id)?;
         if let Some(row) =
-            self.engine
-                .store
+            self.store
                 .get::<super::model::ReportProposal>(&super::store::report_key(
                     binding.work_id,
                     &frame.run.run_id,
                 ))?
         {
             anyhow::ensure!(
-                row.value.binding == binding && row.value.draft == proposal,
+                row.binding == binding && row.draft == proposal,
                 "Work already holds a different report"
             );
             return Ok(());
         }
-        self.engine.internal(InternalCommand {
+        self.internal(
+            binding.work_id,
+            state.revision,
             operation_id,
-            work_id: binding.work_id,
-            expected_revision: state.revision,
-            action: InternalAction::Report {
+            InternalAction::Report {
                 binding,
                 run_id: frame.run.run_id.clone(),
                 proposal,
             },
-        })?;
+        )?;
         self.wake.notify_one();
         Ok(())
     }
@@ -346,23 +343,14 @@ impl WorkRuntime {
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        if let Some(draft) = attempt
-            .report
-            .as_ref()
-            .and_then(|r| r.get("work_proposal"))
-            .filter(|v| !v.is_null())
-        {
-            let runs = crate::runtime::run::RunEngine::new(self.engine.runtime.clone());
+        if let Some(draft) = attempt.report.as_ref().and_then(|r| r.work_proposal.clone()) {
+            let runs = crate::runtime::run::RunEngine::new(self.runtime.clone());
             let frame = runs.reserved_input(&attempt.key.run_id)?;
             anyhow::ensure!(
                 frame.run.thread_id == attempt.session_id,
                 "work attempt owner changed"
             );
-            self.submit_review(
-                &frame,
-                &attempt.key.attempt_id,
-                serde_json::from_value(draft.clone())?,
-            )?;
+            self.submit_review(&frame, &attempt.key.attempt_id, draft)?;
         }
         Ok(())
     }

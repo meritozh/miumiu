@@ -1,26 +1,23 @@
 //! Durable context coordination. mmdb owns history and ontology; the runtime
-//! holds replayable write intents and execution state, never a second history.
+//! holds ephemeral execution state and caches, never a second history.
 mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};
-mod actions;
-pub use actions::{ActionArgument, ActionBinding};
 mod recovery;
 mod session_index;
 #[cfg(test)]
 mod tests;
 mod tool;
 mod turn;
+pub use turn::ContextTurn;
 mod user_turn;
 #[cfg(test)]
 pub(crate) use user_turn::HumanTurnLease;
 pub(crate) use user_turn::UserTurnHandle;
-mod working;
-pub use working::WorkingContextPlugin;
 mod window;
-pub use turn::ContextTurn;
 pub use window::{bounded_tool_output, WindowBudget};
+pub(crate) mod working;
 
-use crate::llm::types::ChatContentPart;
+use crate::llm::types::{ChatContentPart, ImageSource};
 use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::run::RunContext;
 use crate::runtime::store::RuntimeStore;
@@ -29,20 +26,11 @@ use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope};
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{atomic::AtomicBool, Arc};
 use tokio::sync::{broadcast, Mutex};
 
-use plugin_context::history::{rejected_intent, HistoryIntent, NS_PENDING};
-const NS_ANCHORS: &str = "context.turn_anchors";
 const OWNER: &str = "local-user";
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CheckpointIntent {
-    era: mmdb::native_memory::EraId,
-    access: ContextAccess,
-    input: CheckpointInput,
-    operation: OperationId,
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct UserHistory {
@@ -58,19 +46,15 @@ pub(crate) struct ExecutionHistory {
 }
 
 pub struct ContextCoordinator {
-    working: std::sync::RwLock<Option<Arc<plugin_working_context::WorkingContext>>>,
     presentations: broadcast::Sender<ConversationEvent>,
     pub(crate) database: Arc<MemoryDatabase>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
     write: Mutex<()>,
-    session_index_write: Mutex<()>,
+    session_cache: std::sync::Mutex<HashMap<String, Arc<session_index::CachedSession>>>,
+    shadow_planner: AtomicBool,
+    dispatch_generation: OperationId,
     blocking: Arc<crate::runtime::blocking::BlockingTasks>,
-    action_registrations: std::sync::Mutex<Vec<actions::ActionRegistrations>>,
-    #[cfg(test)]
-    fail_ack: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    fail_action_completion: std::sync::atomic::AtomicBool,
 }
 
 impl ContextCoordinator {
@@ -83,17 +67,7 @@ impl ContextCoordinator {
         let era = serde_json::to_value(database.era_id())?;
         if let Some(previous) = state.get("context.era", "current")? {
             if previous.value != era {
-                // Reset invalidates replay material from the old store era.
-                // External execution facts remain in the runtime ledger.
-                for namespace in [
-                    NS_PENDING,
-                    NS_ANCHORS,
-                    "context.pending_checkpoints",
-                    "context.compact",
-                    "context.action_bindings",
-                    "context.action_completions",
-                    "context.dialogue_revision",
-                ] {
+                for namespace in ["context.compact", "context.dialogue_revision"] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
                 runtime.invalidate_context_projections()?;
@@ -101,19 +75,15 @@ impl ContextCoordinator {
         }
         state.put("context.era", "current", era)?;
         let coordinator = Arc::new(Self {
-            working: Default::default(),
             presentations: broadcast::channel(1024).0,
             database,
             state: runtime.shared_state(),
             runtime,
             write: Mutex::new(()),
-            session_index_write: Mutex::new(()),
+            session_cache: Default::default(),
+            shadow_planner: AtomicBool::new(false),
+            dispatch_generation: OperationId::new(),
             blocking: Arc::default(),
-            action_registrations: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            fail_ack: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            fail_action_completion: std::sync::atomic::AtomicBool::new(false),
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)
@@ -157,8 +127,10 @@ impl ContextCoordinator {
         kind: HistoryKind,
         payload: Value,
     ) -> anyhow::Result<WriteReceipt> {
-        self.append_with_sources(run, event_id, kind, payload, Vec::new())
-            .await
+        Ok(self
+            .append_timed(run, event_id, kind, payload, Vec::new())
+            .await?
+            .0)
     }
 
     pub(crate) async fn append_with_sources(
@@ -169,10 +141,10 @@ impl ContextCoordinator {
         payload: Value,
         sources: Vec<RecordPin>,
     ) -> anyhow::Result<WriteReceipt> {
-        let (receipt, _) = self
+        Ok(self
             .append_timed(run, event_id, kind, payload, sources)
-            .await?;
-        Ok(receipt)
+            .await?
+            .0)
     }
 
     async fn append_timed(
@@ -184,129 +156,66 @@ impl ContextCoordinator {
         sources: Vec<RecordPin>,
     ) -> anyhow::Result<(WriteReceipt, u64)> {
         let _guard = self.write.lock().await;
-        self.recover_pending_locked().await?;
+        let is_view_change = kind == HistoryKind::Notice
+            && (payload.get("session_clear").and_then(Value::as_bool) == Some(true)
+                || payload.get("disposition").is_some());
         let access = self.access(Some(run), Actor::System);
         let operation = operation_id(&event_id);
-        let previous = self
-            .call(access.clone(), move |store| {
-                store
-                    .operation_receipt(operation)?
-                    .map(|receipt| store.inspect_header(&receipt.pin))
-                    .transpose()
-            })
-            .await?;
-        let intent = HistoryIntent {
-            era: self.database.era_id(),
-            access,
-            operation,
-            input: HistoryInput {
-                sources,
-                session: run.thread_id.clone(),
-                event_id,
-                scope: Scope::Personal,
-                kind,
-                media_type: "application/json".into(),
-                occurred_at_ms: previous.map_or_else(
-                    || chrono::Utc::now().timestamp_millis(),
-                    |header| header.temporal.observed_at_ms,
-                ),
-                expected_sequence: None,
-            },
-            payload: serde_json::to_string(&payload)?,
-        };
-        let state = self.state.clone();
-        let stored = intent.clone();
-        self.blocking.run(move || stored.stage(&state)).await??;
-        let occurred_at_ms = intent.input.occurred_at_ms.max(0) as u64;
-        Ok((self.commit_intent(intent).await?, occurred_at_ms))
-    }
-
-    async fn commit_intent(&self, intent: HistoryIntent) -> anyhow::Result<WriteReceipt> {
+        let session = run.thread_id.clone();
+        let bytes = serde_json::to_vec(&payload)?;
         let database = self.database.clone();
-        let state = self.state.clone();
-        let committed = self
+        let (receipt, occurred_at_ms) = self
             .blocking
-            .run(move || intent.commit(&database, &state))
+            .run(move || -> anyhow::Result<(WriteReceipt, u64)> {
+                let store = database.context(access)?;
+                let occurred_at_ms = store
+                    .operation_receipt(operation)?
+                    .map(|r| store.inspect_header(&r.pin))
+                    .transpose()?
+                    .map_or_else(
+                        || chrono::Utc::now().timestamp_millis(),
+                        |h| h.temporal.observed_at_ms,
+                    );
+                let input = HistoryInput {
+                    sources,
+                    session,
+                    event_id,
+                    scope: Scope::Personal,
+                    kind,
+                    media_type: "application/json".into(),
+                    occurred_at_ms,
+                    expected_sequence: None,
+                };
+                let receipt = store.append_history(operation, input, bytes.as_slice())?;
+                Ok((receipt, occurred_at_ms.max(0) as u64))
+            })
             .await??;
-        #[cfg(test)]
-        if self
-            .fail_ack
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            anyhow::bail!("injected history acknowledgement loss");
+        if is_view_change {
+            self.bump_dialogue_revision(&run.thread_id, receipt.history_sequence.unwrap_or(0))?;
         }
-        let state = self.state.clone();
-        self.blocking
-            .run(move || committed.acknowledge(&state))
-            .await?
+        Ok((receipt, occurred_at_ms))
     }
 
-    async fn recover_pending_locked(&self) -> anyhow::Result<usize> {
-        let state = self.state.clone();
-        let pending = loop {
-            let state = state.clone();
-            let page = self
-                .blocking
-                .run(move || state.sparse_queue_head(NS_PENDING, 64, 256))
-                .await??;
-            if let Some(page) = page {
-                break page.entries;
+    pub(super) fn bump_dialogue_revision(&self, session: &str, sequence: u64) -> anyhow::Result<()> {
+        for _ in 0..4 {
+            let prior = self.state.get("context.dialogue_revision", session)?;
+            if sequence <= prior.as_ref().and_then(|e| e.value.as_u64()).unwrap_or(0) {
+                return Ok(());
             }
-            tokio::task::yield_now().await;
-        };
-        let count = pending.len();
-        for entry in pending {
-            match self.commit_intent(serde_json::from_value(entry.value)?).await {
-                Ok(_) => {}
-                Err(error) if rejected_intent(&error) => tracing::warn!("discarded a permanently rejected context intent; committed originals are retained"),
-                Err(error) => return Err(error),
-            }
-        }
-        anyhow::ensure!(
-            count < 64,
-            "context recovery batch exhausted; finish recovery before accepting more input"
-        );
-        Ok(count)
-    }
-
-    /// Only replays storage writes; it never invokes a model or a tool.
-    pub async fn recover_pending(&self) -> anyhow::Result<usize> {
-        let _guard = self.write.lock().await;
-        let history = self.recover_pending_locked().await?;
-        let state = self.state.clone();
-        let pending = self
-            .blocking
-            .run(move || state.scan_prefix("context.pending_checkpoints", [], 64))
-            .await??;
-        anyhow::ensure!(pending.len() < 64, "checkpoint recovery batch exhausted");
-        let count = pending.len();
-        for entry in pending {
-            let intent: CheckpointIntent = serde_json::from_value(entry.value)?;
-            anyhow::ensure!(
-                intent.era == self.database.era_id(),
-                "checkpoint intent belongs to a retired era"
-            );
-            let result = self
-                .call(intent.access, move |store| {
-                    store.save_checkpoint(intent.operation, intent.input)
-                })
-                .await;
-            match result {
-                Ok(_) => {}
-                Err(error) if rejected_intent(&error) => {
-                    tracing::warn!("discarded an unadopted checkpoint after its inputs changed; original history retained");
-                }
-                Err(error) => return Err(error),
-            }
-            self.state.apply(
-                "context.pending_checkpoints",
-                vec![StateMutation::Delete {
-                    key: entry.key,
-                    expected_revision: Some(entry.revision),
+            match self.state.apply(
+                "context.dialogue_revision",
+                vec![StateMutation::Put {
+                    key: session.as_bytes().to_vec(),
+                    value: serde_json::json!(sequence),
+                    expected_revision: Some(prior.map_or(0, |e| e.revision)),
                 }],
-            )?;
+            ) {
+                Ok(()) => return Ok(()),
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
-        Ok(history + count)
+        anyhow::bail!("dialogue revision CAS contention")
     }
 
     pub async fn begin_turn(
@@ -321,86 +230,23 @@ impl ContextCoordinator {
             "work input requires its authority"
         );
         self.runtime.claim_chat_session(&run.thread_id)?;
-        self.begin_sourced_turn(run, parts, turn, events, None)
-            .await
-    }
-
-    pub(crate) async fn begin_sourced_turn(
-        self: &Arc<Self>,
-        run: RunContext,
-        parts: Vec<ChatContentPart>,
-        mut turn: ConversationTurnRecord,
-        events: Option<broadcast::Sender<ConversationEvent>>,
-        sources: Option<Vec<RecordPin>>,
-    ) -> anyhow::Result<Arc<ContextTurn>> {
-        let delegated = sources.is_some();
-        if delegated {
-            anyhow::ensure!(
-                run.kind == crate::runtime::run::RunKind::Subagent
-                    && run.parent_run_id.is_some()
-                    && run.work.is_none()
-                    && !self.runtime.is_chat_session(&run.thread_id)?,
-                "delegated input requires a private child Run"
-            );
-            if let Some(item) = turn.items.first_mut() {
-                item.content = crate::runtime::conversation::ConversationItemContent::Notice {
-                    level: crate::runtime::conversation::NoticeLevel::Info,
-                    text: crate::llm::types::content_parts_text(&parts),
-                };
-            }
-        }
-        let epoch = self.availability_epoch().await?;
         let parts = self.snapshot_parts(parts).await?;
-        let mut payload = serde_json::to_value(UserHistory {
+        let payload = serde_json::to_value(UserHistory {
             parts: parts.clone(),
             turn: turn.clone(),
         })?;
-        if delegated {
-            payload["delegated_input"] = true.into();
-        }
+        self.runtime.ensure_chat_session(&run.thread_id, "chat").await?;
         let receipt = self
             .append_with_sources(
                 &run,
                 format!("{}:user", run.run_id),
-                if delegated {
-                    HistoryKind::Notice
-                } else {
-                    HistoryKind::UserMessage
-                },
+                HistoryKind::UserMessage,
                 payload,
-                sources.clone().unwrap_or_default(),
+                Vec::new(),
             )
             .await?;
-        let state = self.state.clone();
-        let key = run.run_id.clone();
-        let value = serde_json::to_value(&receipt)?;
-        self.blocking
-            .run(move || state.put(NS_ANCHORS, key, value))
-            .await??;
-        let mut turn = turn;
-        if let Some(user) = turn.items.first_mut() {
-            user.source = Some(receipt.pin.clone());
-        }
-        if !delegated {
-            self.runtime
-                .ensure_chat_session(&run.thread_id, "chat")
-                .await?;
-        }
-        self.runtime.cache_conversation_turn(&turn)?;
-        self.working_boundary(
-            &run,
-            miumiu_contracts::working_context::Boundary::Start {
-                original: receipt.pin.clone(),
-                goal: None,
-                constraints: vec![],
-            },
-        )
-        .await;
-        let context = ContextTurn::new(self.clone(), run, turn, receipt, events, parts, epoch);
-        if let Some(sources) = sources {
-            context.add_context_sources(sources).await?;
-        }
-        Ok(context)
+        self.finish_init_turn(run, receipt, turn, events, parts, None, Vec::new(), Vec::new(), true)
+            .await
     }
 
     /// A delegated prompt is a sourced execution notice in the existing work
@@ -418,36 +264,40 @@ impl ContextCoordinator {
             run.kind == crate::runtime::run::RunKind::Subagent && run.work.is_some(),
             "child work lease required"
         );
-        let epoch = self.availability_epoch().await?;
-        let receipt=self.append_with_sources(run,format!("{}:delegate-input",run.run_id),HistoryKind::Notice,
-            serde_json::json!({"delegated_task":prompt,"rootRun":run.parent_run_id,"work":run.work}),sources.clone()).await?;
         let mut turn = ConversationTurnRecord::new(&run.thread_id, &run.run_id, run.kind, prompt);
-        turn.items[0].source = Some(receipt.pin.clone());
         turn.items[0].content = ConversationItemContent::Notice {
             level: NoticeLevel::Info,
             text: prompt.into(),
         };
-        self.working_boundary(
-            run,
-            miumiu_contracts::working_context::Boundary::Start {
-                original: receipt.pin.clone(),
-                goal: Some(receipt.pin.clone()),
-                constraints: sources.clone(),
-            },
-        )
-        .await;
-        let turn = ContextTurn::new(
-            self.clone(),
+        let payload = serde_json::json!({
+            "delegated_task": prompt,
+            "rootRun": run.parent_run_id,
+            "work": run.work
+        });
+        let receipt = self
+            .append_with_sources(
+                run,
+                format!("{}:delegate-input", run.run_id),
+                HistoryKind::Notice,
+                payload,
+                sources.clone(),
+            )
+            .await?;
+        let goal = Some(receipt.pin.clone());
+        self.finish_init_turn(
             run.clone(),
-            turn,
             receipt,
+            turn,
             None,
             vec![ChatContentPart::text(prompt)],
-            epoch,
-        );
-        turn.add_context_sources(sources).await?;
-        Ok(turn)
+            goal,
+            sources.clone(),
+            sources,
+            false,
+        )
+        .await
     }
+
     pub(crate) async fn begin_execution(
         self: &Arc<Self>,
         input: &crate::runtime::execution::ExecutionInput,
@@ -464,52 +314,68 @@ impl ContextCoordinator {
             item.started_at_ts = stored_run.started_at_ts;
             item.completed_at_ts = Some(stored_run.started_at_ts);
         }
-        let epoch = self.availability_epoch().await?;
         let parts = vec![ChatContentPart::text(input.model_text()?)];
+        let payload = serde_json::to_value(ExecutionHistory {
+            execution_input: input.clone(),
+            parts: parts.clone(),
+            turn: turn.clone(),
+        })?;
         let receipt = self
             .append_with_sources(
                 &input.run,
                 format!("{}:work-input", input.run.run_id),
                 HistoryKind::Notice,
-                serde_json::to_value(ExecutionHistory {
-                    execution_input: input.clone(),
-                    parts: parts.clone(),
-                    turn: turn.clone(),
-                })?,
+                payload,
                 input.guard_sources(),
             )
             .await?;
-        let state = self.state.clone();
-        let key = input.run.run_id.clone();
-        let value = serde_json::to_value(&receipt)?;
-        self.blocking
-            .run(move || state.put(NS_ANCHORS, key, value))
-            .await??;
-        if let Some(item) = turn.items.first_mut() {
-            item.source = Some(receipt.pin.clone());
-        }
-        self.runtime.cache_conversation_turn(&turn)?;
         execution.inputs_delivered(receipt.pin.clone()).await?;
+        self.finish_init_turn(
+            input.run.clone(),
+            receipt,
+            turn,
+            events,
+            parts,
+            Some(input.authorization_source.clone()),
+            input.continuation_sources.clone(),
+            input.guard_sources(),
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_init_turn(
+        self: &Arc<Self>,
+        run: RunContext,
+        receipt: WriteReceipt,
+        mut turn: ConversationTurnRecord,
+        events: Option<broadcast::Sender<ConversationEvent>>,
+        parts: Vec<ChatContentPart>,
+        goal: Option<RecordPin>,
+        constraints: Vec<RecordPin>,
+        context_sources: Vec<RecordPin>,
+        cache_turn: bool,
+    ) -> anyhow::Result<Arc<ContextTurn>> {
+        if let Some(first) = turn.items.first_mut() {
+            first.source = Some(receipt.pin.clone());
+        }
+        if cache_turn {
+            self.runtime.cache_conversation_turn(&turn)?;
+        }
+        let epoch = self.availability_epoch().await?;
         self.working_boundary(
-            &input.run,
+            &run,
             miumiu_contracts::working_context::Boundary::Start {
                 original: receipt.pin.clone(),
-                goal: Some(input.goal.clone()),
-                constraints: input.constraints.clone(),
+                goal,
+                constraints,
             },
         )
         .await;
-        let context = ContextTurn::new(
-            self.clone(),
-            input.run.clone(),
-            turn,
-            receipt,
-            events,
-            parts,
-            epoch,
-        );
-        context.add_context_sources(input.guard_sources()).await?;
-        Ok(context)
+        let ctx_turn = ContextTurn::new(self.clone(), run, turn, receipt, events, parts, epoch);
+        ctx_turn.add_context_sources(context_sources).await?;
+        Ok(ctx_turn)
     }
 
     pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<ContextRecall> {
@@ -543,8 +409,7 @@ impl ContextCoordinator {
         if position == 0 {
             return Ok(false);
         }
-        self.state
-            .put("context.compact", session, serde_json::json!(true))?;
+        self.state.put("context.compact", session, serde_json::json!(true))?;
         Ok(true)
     }
 
@@ -557,56 +422,66 @@ impl ContextCoordinator {
     }
 
     pub(crate) async fn availability_epoch(&self) -> anyhow::Result<u64> {
-        self.call(self.access(None, Actor::System), |store| {
-            store.availability_epoch()
-        })
-        .await
+        self.call(self.access(None, Actor::System), |store| store.availability_epoch())
+            .await
     }
 
-    pub async fn history(
+    async fn snapshot_parts(
         &self,
-        session: &str,
-        after: u64,
-        limit: usize,
-    ) -> anyhow::Result<HistoryPage> {
-        let session = session.to_owned();
-        self.call(self.access(None, Actor::System), move |store| {
-            store.history(&session, after, limit)
-        })
-        .await
-    }
-
-    pub async fn read_payload(
-        &self,
-        pin: RecordPin,
-        offset: u64,
-        limit: usize,
-    ) -> anyhow::Result<PayloadPage> {
-        self.call(self.access(None, Actor::System), move |store| {
-            store.read_payload(&pin, offset, limit)
-        })
-        .await
-    }
-
-    pub(crate) async fn read_json(&self, header: &RecordHeader) -> anyhow::Result<Value> {
-        anyhow::ensure!(
-            header.payload.bytes <= 512 * 1024,
-            "original requires paged reading: {:?}",
-            header.pin
-        );
-        let mut bytes = Vec::new();
-        let mut offset = 0;
-        loop {
-            let page = self
-                .read_payload(header.pin.clone(), offset, MAX_PAYLOAD_PAGE_BYTES)
-                .await?;
-            bytes.extend(page.bytes);
-            match page.next_offset {
-                Some(next) => offset = next,
-                None => break,
+        mut parts: Vec<ChatContentPart>,
+    ) -> anyhow::Result<Vec<ChatContentPart>> {
+        use base64::Engine;
+        for part in &mut parts {
+            if let ChatContentPart::Image { source: ImageSource::LocalPath { path }, alt } = part {
+                let path = path.clone();
+                let (mime_type, data) = self
+                    .blocking
+                    .run(move || -> anyhow::Result<_> {
+                        use std::io::Read;
+                        let mut bytes = Vec::new();
+                        std::fs::File::open(&path)?
+                            .take(32 * 1024 * 1024 + 1)
+                            .read_to_end(&mut bytes)?;
+                        anyhow::ensure!(bytes.len() <= 32 * 1024 * 1024, "local image exceeds 32 MiB");
+                        let mime = match std::path::Path::new(&path)
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .map(str::to_lowercase)
+                            .as_deref()
+                        {
+                            Some("jpg" | "jpeg") => "image/jpeg",
+                            Some("gif") => "image/gif",
+                            Some("webp") => "image/webp",
+                            _ => "image/png",
+                        };
+                        Ok((mime.to_owned(), base64::engine::general_purpose::STANDARD.encode(bytes)))
+                    })
+                    .await??;
+                *part = ChatContentPart::Image {
+                    source: ImageSource::Base64 { mime_type, data },
+                    alt: alt.clone(),
+                };
             }
         }
-        Ok(serde_json::from_slice(&bytes)?)
+        Ok(parts)
+    }
+
+    pub(crate) async fn frozen_model_parts(
+        &self,
+        original: &[ChatContentPart],
+        frozen: &[ChatContentPart],
+        mut model: Vec<ChatContentPart>,
+    ) -> anyhow::Result<Vec<ChatContentPart>> {
+        for part in &mut model {
+            if let ChatContentPart::Image { source: ImageSource::LocalPath { path }, .. } = part {
+                if let Some(index) = original.iter().position(|p| {
+                    matches!(p, ChatContentPart::Image { source: ImageSource::LocalPath { path: s }, .. } if s == path)
+                }) {
+                    *part = frozen[index].clone();
+                }
+            }
+        }
+        self.snapshot_parts(model).await
     }
 }
 
@@ -625,75 +500,11 @@ pub(crate) fn bounded_text(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-impl ContextCoordinator {
-    async fn snapshot_parts(
-        &self,
-        mut parts: Vec<ChatContentPart>,
-    ) -> anyhow::Result<Vec<ChatContentPart>> {
-        use crate::llm::types::ImageSource;
-        use base64::Engine;
-        for part in &mut parts {
-            if let ChatContentPart::Image {
-                source: ImageSource::LocalPath { path },
-                alt,
-            } = part
-            {
-                let path = path.clone();
-                let (mime_type, data) = self
-                    .blocking
-                    .run(move || -> anyhow::Result<_> {
-                        use std::io::Read;
-                        let file = std::fs::File::open(&path)?;
-                        let mut bytes = Vec::new();
-                        file.take(32 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-                        anyhow::ensure!(
-                            bytes.len() <= 32 * 1024 * 1024,
-                            "local image exceeds 32 MiB"
-                        );
-                        let mime = match std::path::Path::new(&path)
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .map(str::to_lowercase)
-                            .as_deref()
-                        {
-                            Some("jpg" | "jpeg") => "image/jpeg",
-                            Some("gif") => "image/gif",
-                            Some("webp") => "image/webp",
-                            _ => "image/png",
-                        };
-                        Ok((
-                            mime.to_owned(),
-                            base64::engine::general_purpose::STANDARD.encode(bytes),
-                        ))
-                    })
-                    .await??;
-                *part = ChatContentPart::Image {
-                    source: ImageSource::Base64 { mime_type, data },
-                    alt: alt.clone(),
-                };
-            }
-        }
-        Ok(parts)
-    }
-
-    pub(crate) async fn frozen_model_parts(
-        &self,
-        original: &[ChatContentPart],
-        frozen: &[ChatContentPart],
-        mut model: Vec<ChatContentPart>,
-    ) -> anyhow::Result<Vec<ChatContentPart>> {
-        use crate::llm::types::ImageSource;
-        for part in &mut model {
-            if let ChatContentPart::Image {
-                source: ImageSource::LocalPath { path },
-                ..
-            } = part
-            {
-                if let Some(index) = original.iter().position(|part| matches!(part, ChatContentPart::Image { source: ImageSource::LocalPath { path: source }, .. } if source == path)) {
-                    *part = frozen[index].clone();
-                }
-            }
-        }
-        self.snapshot_parts(model).await
-    }
+pub(crate) fn open_native(path: impl AsRef<std::path::Path>) -> anyhow::Result<MemoryDatabase> {
+    let path = path.as_ref();
+    Ok(match std::fs::symlink_metadata(path) {
+        Ok(_) => MemoryDatabase::open_context(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryDatabase::create_context(path)?,
+        Err(e) => return Err(e.into()),
+    })
 }

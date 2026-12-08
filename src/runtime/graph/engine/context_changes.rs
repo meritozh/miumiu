@@ -1,5 +1,7 @@
-use super::super::model::{GraphContextState, GraphNode, PlannerContext, ReplanCause};
-use super::super::planner::{validate_generated_graph, PlannerPolicy};
+use std::collections::HashMap;
+
+use super::super::model::{GraphContextState, PlannerContext, ReplanCause};
+use super::super::planner::validate_generated_graph;
 use super::*;
 use crate::runtime::run::RunContext;
 use mmdb::context::{HistoryKind, RecordPin};
@@ -22,14 +24,12 @@ impl GraphEngine {
             },
             records: Vec::new(),
         };
-        if self.work.is_some() {
-            return Ok(selected);
-        }
-        if !self
-            .feature_snapshot
-            .read()
-            .await
-            .contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
+        if self.work.is_some()
+            || !self
+                .feature_snapshot
+                .read()
+                .await
+                .contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
         {
             return Ok(selected);
         }
@@ -50,8 +50,6 @@ impl GraphEngine {
         Ok(selected)
     }
 
-    /// Trusted harness entry point. Model-provided tool arguments never call
-    /// this method. CAS prevents a stale UI from replacing a newer constraint.
     pub async fn update_constraints(
         &self,
         run_id: &str,
@@ -60,14 +58,14 @@ impl GraphEngine {
     ) -> anyhow::Result<GraphRun> {
         self.authorize_graph_control(run_id)?;
         anyhow::ensure!(
-            constraints.len() <= 32 && constraints.iter().all(|value| !value.trim().is_empty()),
+            constraints.len() <= 32 && constraints.iter().all(|v| !v.trim().is_empty()),
             "constraints must contain at most 32 non-empty entries"
         );
         anyhow::ensure!(
             serde_json::to_vec(&constraints)?.len() <= 16 * 1024,
             "constraints exceed 16 KiB"
         );
-        let lock = self.run_lock(run_id).await;
+        let lock = self.run_lock(run_id);
         let _guard = lock.lock().await;
         let stored = self
             .store
@@ -146,10 +144,9 @@ impl GraphEngine {
             let session = run.thread_id.clone();
             let call_id = execution_id.to_owned();
             let (_, original) = context
-                .call(
-                    context.access(Some(&run_context), Actor::System),
-                    move |store| store.tool_history(&session, &call_id),
-                )
+                .call(context.access(Some(&run_context), Actor::System), move |store| {
+                    store.tool_history(&session, &call_id)
+                })
                 .await?;
             vec![
                 context
@@ -158,7 +155,7 @@ impl GraphEngine {
                         format!("{execution_id}:graph:evidence"),
                         HistoryKind::Notice,
                         json!({"execution": execution}),
-                        original.into_iter().map(|header| header.pin).collect(),
+                        original.into_iter().map(|h| h.pin).collect(),
                     )
                     .await?
                     .pin,
@@ -185,7 +182,7 @@ impl GraphEngine {
         let Some(planner) = self.planner.clone() else {
             return Ok(None);
         };
-        let lock = self.run_lock(run_id).await;
+        let lock = self.run_lock(run_id);
         let guard = lock.lock().await;
         let stored = self
             .store
@@ -199,10 +196,8 @@ impl GraphEngine {
         {
             return Ok(None);
         }
-        // Availability is a live context filter over the run's immutable tool
-        // contracts. A replacement registry snapshot cannot redefine a replan.
-        let tool_snapshot = self.capture_tool_snapshot().await?;
-        if stored.value.tool_snapshot_digest != tool_snapshot.digest
+        let contracts = self.executor.current_tool_contracts().await?;
+        if stored.value.tool_snapshot_digest != tool_snapshot_digest(&contracts)
             || stored.value.feature_digest != self.feature_snapshot.read().await.digest
         {
             return Ok(None);
@@ -219,8 +214,8 @@ impl GraphEngine {
         }
         let executions = self.store.list_node_executions(run_id)?;
         anyhow::ensure!(
-            executions.iter().all(|execution| !matches!(
-                execution.value.status,
+            executions.iter().all(|e| !matches!(
+                e.value.status,
                 NodeExecutionStatus::Running
                     | NodeExecutionStatus::EffectUnknown
                     | NodeExecutionStatus::Suspended
@@ -228,10 +223,7 @@ impl GraphEngine {
             "cannot replan an unsettled execution"
         );
         let failed = match &cause {
-            ReplanCause::ExecutionFailure {
-                execution_id,
-                node_id,
-            } => {
+            ReplanCause::ExecutionFailure { execution_id, node_id } => {
                 let failed = executions
                     .iter()
                     .find(|entry| &entry.value.execution_id == execution_id)
@@ -261,32 +253,32 @@ impl GraphEngine {
         self.store
             .commit_run_events(CasWrite::update(in_flight, stored.revision), events)?;
         drop(guard);
-        let cancellation = self.cancellation_token(run_id).await;
-        let result = async {
+
+        let cancellation = self.cancellation_token(run_id);
+        let planner_fut = async {
             let selected = self
                 .planner_context(&run_context, &snapshot.context)
                 .await?;
-            let mut references = selected
+            let mut references: Vec<_> = selected
                 .records
                 .iter()
-                .map(|record| record.header.pin.clone())
-                .collect::<Vec<_>>();
-            references.extend(selected.references.iter().cloned());
+                .map(|r| r.header.pin.clone())
+                .chain(selected.references.iter().cloned())
+                .collect();
             if let ReplanCause::NewEvidence { sources, .. } = &cause {
                 references.extend(sources.clone());
             }
-            // Constraint source pins remain fixed even if recall selects newer objects.
             references.extend(snapshot.context.constraint_sources.clone());
-            let observations = self.planner_observations(run_id, &cause)?;
+            let observations = self.planner_observations(run_id, &cause, &snapshot.inputs)?;
             let request = ReplanRequest {
                 run: Some(run_context.clone()),
                 context: selected,
                 cause: cause.clone(),
-                completed_executions: executions.iter().map(|entry| entry.value.clone()).collect(),
+                completed_executions: executions.iter().map(|e| e.value.clone()).collect(),
                 current_plan: current.clone(),
                 failed_execution: failed,
                 observations,
-                available_tools: self.available_tools(&tool_snapshot).await?,
+                available_tools: contracts.clone(),
                 source_inputs: snapshot.inputs.clone(),
                 replan_count: snapshot.replan_count,
             };
@@ -296,26 +288,20 @@ impl GraphEngine {
                 Some(planner.replan(request).await?)
             };
             if let Some(proposed) = &proposed {
-                validate_generated_graph(
-                    &proposed.graph,
-                    &self.available_tools(&tool_snapshot).await?,
-                    &PlannerPolicy::default(),
-                    Some(&current),
-                )?;
+                validate_generated_graph(&proposed.graph, &contracts, Some(&current))?;
                 anyhow::ensure!(
                     !proposed.explanation.trim().is_empty(),
                     "replan requires an explanation"
                 );
-                self.validate_references(&run_context, references.clone())
-                    .await?;
             }
             Ok::<_, anyhow::Error>((proposed, references))
         };
         let result = tokio::select! {
             _ = cancellation.cancelled() => return Ok(None),
-            result = result => result,
+            result = planner_fut => result,
         };
-        let guard = lock.lock().await;
+
+        let _guard = lock.lock().await;
         let stored = self
             .store
             .get_run(run_id)?
@@ -327,7 +313,6 @@ impl GraphEngine {
             return Ok(None);
         }
         if stored.value.context.constraint_revision != snapshot.context.constraint_revision {
-            // A user update while the model was running supersedes this reply.
             let mut run = stored.value;
             run.status = GraphRunStatus::Running;
             run.updated_at_ts = now_u64();
@@ -344,16 +329,29 @@ impl GraphEngine {
                     .value,
             ));
         }
-        let (proposed, references) = match result {
-            Ok(result) => result,
-            Err(error) => {
-                drop(guard);
-                self.restore_failed_replan(run_id, &error.to_string())
-                    .await?;
-                return Err(error);
+
+        let fail_replan = |run_stored: Stored<GraphRun>, error: anyhow::Error| -> anyhow::Result<Option<GraphRun>> {
+            if run_stored.value.status == GraphRunStatus::Replanning {
+                let mut failed = run_stored.value;
+                let msg = error.to_string();
+                failed.status = GraphRunStatus::Failed;
+                failed.error = Some(format!("replanning failed: {msg}"));
+                failed.updated_at_ts = now_u64();
+                failed.completed_at_ts = Some(failed.updated_at_ts);
+                let events = append_events(
+                    &mut failed,
+                    vec![EventSpec::run(RunEventKind::ReplanFailed, json!({"error": msg}))],
+                )?;
+                self.store
+                    .commit_run_events(CasWrite::update(failed, run_stored.revision), events)?;
             }
+            Err(error)
         };
-        let _guard = guard;
+
+        let (proposed, references) = match result {
+            Ok(pair) => pair,
+            Err(error) => return fail_replan(stored, error),
+        };
         let mut run = stored.value;
         if let ReplanCause::NewEvidence { execution_id, .. } = &cause {
             run.context.evidence_checked = Some(execution_id.clone());
@@ -366,7 +364,7 @@ impl GraphEngine {
                 RunEventKind::EvidenceConsidered,
                 json!({"cause": cause, "changed": false}),
             )];
-            self.settle_replanned_frontier(&mut run, &current.graph, &mut specs)?;
+            self.settle_replanned_frontier(&mut run, &current.graph, &executions, &mut specs)?;
             let events = append_events(&mut run, specs)?;
             return Ok(Some(
                 self.store
@@ -374,15 +372,14 @@ impl GraphEngine {
                     .value,
             ));
         };
-        // Sources may have changed between the model reply and the run lock.
-        if let Err(error) = self
-            .validate_references(&run_context, references.clone())
-            .await
-        {
-            drop(_guard);
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error);
+        if let Err(error) = self.validate_references(&run_context, references.clone()).await {
+            return fail_replan(
+                Stored {
+                    value: run,
+                    revision: stored.revision,
+                },
+                error,
+            );
         }
         let revision = run
             .active_plan_revision
@@ -410,14 +407,14 @@ impl GraphEngine {
             graph: proposed.graph,
             created_at_ts: now_u64(),
         };
-        validate_plan_revision(&plan)?;
-        // Scheduler changes are staged; a validation error cannot erase the old frontier.
-        let rebuilt = self.rebuild_after_replan(&mut run, &plan.graph, &executions);
-        if let Err(error) = rebuilt {
-            drop(_guard);
-            self.restore_failed_replan(run_id, &error.to_string())
-                .await?;
-            return Err(error);
+        if let Err(error) = self.rebuild_after_replan(&mut run, &plan.graph, &executions) {
+            return fail_replan(
+                Stored {
+                    value: run,
+                    revision: stored.revision,
+                },
+                error,
+            );
         }
         run.active_plan_revision = revision;
         run.status = GraphRunStatus::Running;
@@ -438,7 +435,7 @@ impl GraphEngine {
             ),
             EventSpec::run(RunEventKind::PlanActivated, json!({"revision": revision})),
         ];
-        self.settle_replanned_frontier(&mut run, &plan.graph, &mut specs)?;
+        self.settle_replanned_frontier(&mut run, &plan.graph, &executions, &mut specs)?;
         let events = append_events(&mut run, specs)?;
         Ok(Some(
             self.store
@@ -466,26 +463,20 @@ impl GraphEngine {
         &self,
         run_id: &str,
         cause: &ReplanCause,
+        source_inputs: &Value,
     ) -> anyhow::Result<Vec<PlannerObservation>> {
         let mut events = self.store.list_events(run_id, None, usize::MAX)?;
-        events.reverse();
-        events.truncate(16);
-        events.reverse();
+        if events.len() > 16 {
+            events.drain(..events.len() - 16);
+        }
         let mut observations = Vec::new();
-        let source_inputs = self
-            .store
-            .get_run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("run missing"))?
-            .value
-            .inputs;
         for event in events {
             let kind = format!("{:?}", event.value.kind);
-            let data = bounded_observation(event.value.payload, &source_inputs)?;
             observations.push(PlannerObservation {
                 kind: kind.clone(),
                 node_id: None,
                 message: kind,
-                data,
+                data: bounded_observation(event.value.payload, source_inputs)?,
             });
         }
         if let ReplanCause::NewEvidence { execution_id, .. } = cause {
@@ -496,7 +487,7 @@ impl GraphEngine {
                     message: "Assess whether this result changes the remaining work".into(),
                     data: bounded_observation(
                         execution.value.output.unwrap_or(Value::Null),
-                        &source_inputs,
+                        source_inputs,
                     )?,
                 });
             }
@@ -508,32 +499,22 @@ impl GraphEngine {
         &self,
         run: &mut GraphRun,
         graph: &GraphDefinition,
+        executions: &[Stored<NodeExecution>],
         specs: &mut Vec<EventSpec>,
     ) -> anyhow::Result<()> {
         if !run.ready_node_ids.is_empty() || run.context.pending_change.is_some() {
             return Ok(());
         }
-        let executions = self.store.list_node_executions(&run.run_id)?;
-        let completed = completed_node_ids(&executions, &run.state, run.active_plan_revision);
+        let completed = completed_node_ids(executions, &run.state, run.active_plan_revision);
         if completed_terminal(graph, &completed) {
-            run.completed_at_ts = Some(now_u64());
-            match self.validate_template_completion(run, graph) {
-                Ok(()) => {
-                    run.status = GraphRunStatus::Completed;
-                    specs.push(EventSpec::run(
-                        RunEventKind::RunCompleted,
-                        json!({"reason":"remaining work settled"}),
-                    ));
-                }
-                Err(error) => {
-                    run.status = GraphRunStatus::Failed;
-                    run.error = Some(error.to_string());
-                    specs.push(EventSpec::run(
-                        RunEventKind::RunFailed,
-                        json!({"reason":"templateContract", "error":run.error}),
-                    ));
-                }
-            }
+            self.complete_terminal_run(
+                run,
+                graph,
+                specs,
+                false,
+                None,
+                json!({"reason": "remaining work settled"}),
+            )?;
         }
         Ok(())
     }
@@ -544,129 +525,53 @@ impl GraphEngine {
         graph: &GraphDefinition,
         executions: &[Stored<NodeExecution>],
     ) -> anyhow::Result<()> {
-        let succeeded = executions
+        let succeeded: Vec<_> = executions
             .iter()
-            .map(|entry| &entry.value)
-            .filter(|execution| execution.status == NodeExecutionStatus::Succeeded)
-            .collect::<Vec<_>>();
+            .map(|e| &e.value)
+            .filter(|e| e.status == NodeExecutionStatus::Succeeded)
+            .collect();
         let mut retained = HashSet::new();
-        let mut partial = HashSet::new();
+        let mut plans = HashMap::new();
         for execution in &succeeded {
-            if let Some(node) = graph
-                .nodes
-                .iter()
-                .find(|node| node.node_id == execution.node_id)
-            {
-                let original = self
-                    .store
-                    .get_plan(&run.run_id, execution.plan_revision)?
-                    .ok_or_else(|| anyhow::anyhow!("execution plan is missing"))?;
-                let original = original
-                    .value
-                    .graph
+            if let Some(node) = graph.nodes.iter().find(|n| n.node_id == execution.node_id) {
+                if !plans.contains_key(&execution.plan_revision) {
+                    let plan = self
+                        .store
+                        .get_plan(&run.run_id, execution.plan_revision)?
+                        .ok_or_else(|| anyhow::anyhow!("execution plan is missing"))?;
+                    plans.insert(execution.plan_revision, plan.value.graph);
+                }
+                let original = plans[&execution.plan_revision]
                     .nodes
                     .iter()
-                    .find(|node| node.node_id == execution.node_id)
+                    .find(|n| n.node_id == execution.node_id)
                     .ok_or_else(|| anyhow::anyhow!("execution node is missing"))?;
                 anyhow::ensure!(
                     original == node,
                     "completed node '{}' cannot change definition",
                     node.node_id
                 );
-                if let Some(batch) = &execution.expansion {
-                    let covered = succeeded
-                        .iter()
-                        .filter(|entry| entry.node_id == execution.node_id)
-                        .filter_map(|entry| entry.expansion.as_ref())
-                        .filter(|item| {
-                            item.source_node_id == batch.source_node_id
-                                && item.item_name == batch.item_name
-                                && item.total == batch.total
-                        })
-                        .map(|item| item.index)
-                        .collect::<HashSet<_>>();
-                    if covered.len() != batch.total {
-                        partial.insert(node.node_id.clone());
-                    }
-                }
                 retained.insert(node.node_id.clone());
             }
         }
-        retained.retain(|node| !partial.contains(node));
-        clear_graph_scheduler_state(&mut run.state);
-        let mut retained_order = retained.iter().cloned().collect::<Vec<_>>();
+        let mut retained_order: Vec<_> = retained.iter().cloned().collect();
         retained_order.sort();
-        ensure_object(&mut run.state)
-            .insert("_graph".into(), json!({"retainedNodes": retained_order}));
-        // Decisions come only from wholly completed nodes. Partial workers have
-        // their outputs and execution ledger, but no successful outgoing edge.
-        for node in graph
-            .nodes
-            .iter()
-            .filter(|node| retained.contains(&node.node_id))
-            .collect::<Vec<_>>()
-        {
+        ensure_object(&mut run.state).insert("_graph".into(), json!({"retainedNodes": retained_order}));
+        for node in graph.nodes.iter().filter(|n| retained.contains(&n.node_id)) {
             let approval = succeeded
                 .iter()
                 .rev()
-                .find(|entry| entry.node_id == node.node_id)
-                .and_then(|entry| entry.output.as_ref())
-                .and_then(|output| output.get("approved"))
+                .find(|e| e.node_id == node.node_id)
+                .and_then(|e| e.output.as_ref())
+                .and_then(|o| o.get("approved"))
                 .and_then(Value::as_bool);
-            let mut decisions = record_edge_decisions(
+            record_edge_decisions(
                 graph,
                 &node.node_id,
                 &run.inputs,
                 &mut run.state,
                 EdgeOutcome::Success { approval },
             )?;
-            if matches!(node.kind, NodeKind::Expand { .. }) {
-                let mut remaining = graph.clone();
-                remaining
-                    .edges
-                    .retain(|edge| !retained.contains(&edge.to_node_id));
-                let output = run
-                    .state
-                    .get("nodes")
-                    .and_then(|nodes| nodes.get(&node.node_id))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let vacuous = enqueue_expansion_targets(
-                    &remaining,
-                    node,
-                    &output,
-                    &run.inputs,
-                    &mut decisions,
-                    &mut run.state,
-                )?;
-                for node_id in vacuous {
-                    retained.insert(node_id);
-                }
-            }
-        }
-        // Reconstruct from the original batch, then remove exactly the already
-        // successful iterations. Failed/missing indices retain their identity.
-        for (node_id, queue) in expansion_queues_mut(&mut run.state).iter_mut() {
-            let queue = queue
-                .as_array_mut()
-                .ok_or_else(|| anyhow::anyhow!("invalid expansion queue"))?;
-            let mut pending = Vec::new();
-            for item in queue.drain(..) {
-                let work: ExpansionExecution = serde_json::from_value(item.clone())?;
-                if !succeeded.iter().any(|entry| {
-                    entry.node_id == *node_id
-                        && same_expansion(entry.expansion.as_ref(), Some(&work))
-                }) {
-                    pending.push(item);
-                }
-            }
-            *queue = pending;
-        }
-        for node_id in &partial {
-            anyhow::ensure!(
-                has_expansion_work(&run.state, node_id),
-                "partial expansion '{node_id}' lost its remaining source items"
-            );
         }
         propagate_skips(graph, &mut run.state, &retained)?;
         run.ready_node_ids = compute_ready(graph, &run.state, &retained, &[]);
@@ -679,14 +584,14 @@ impl GraphEngine {
     pub(super) fn reject_duplicate_effect(
         &self,
         run: &GraphRun,
-        node: &GraphNode,
+        node: &super::super::model::GraphNode,
         input: &Value,
-        expansion: Option<&ExpansionExecution>,
     ) -> anyhow::Result<()> {
         if !node.effect_class.is_write() || run.active_plan_revision == 1 {
             return Ok(());
         }
         let identity = self.executor.effect_identity(node, input)?;
+        let mut plans = HashMap::new();
         for previous in self.store.list_node_executions(&run.run_id)? {
             let previous = previous.value;
             if previous.plan_revision == run.active_plan_revision
@@ -698,38 +603,24 @@ impl GraphEngine {
             {
                 continue;
             }
-            let plan = self
-                .store
-                .get_plan(&run.run_id, previous.plan_revision)?
-                .ok_or_else(|| anyhow::anyhow!("previous effect plan is missing"))?;
-            let old = plan
-                .value
-                .graph
+            if !plans.contains_key(&previous.plan_revision) {
+                let plan = self
+                    .store
+                    .get_plan(&run.run_id, previous.plan_revision)?
+                    .ok_or_else(|| anyhow::anyhow!("previous effect plan is missing"))?;
+                plans.insert(previous.plan_revision, plan.value.graph);
+            }
+            let old = plans[&previous.plan_revision]
                 .nodes
                 .iter()
                 .find(|old| old.node_id == previous.node_id)
                 .ok_or_else(|| anyhow::anyhow!("previous effect node is missing"))?;
             let same_action = match (&node.kind, &old.kind) {
-                (NodeKind::Tool { tool_name: a, .. }, NodeKind::Tool { tool_name: b, .. }) => {
-                    a == b
-                }
+                (NodeKind::Tool { tool_name: a, .. }, NodeKind::Tool { tool_name: b, .. }) => a.as_str() == b.as_str(),
                 _ => node.kind == old.kind,
             };
-            let distinct_retained_iteration = match (expansion, previous.expansion.as_ref()) {
-                (Some(current), Some(previous)) => {
-                    old == node
-                        && current.source_node_id == previous.source_node_id
-                        && current.item_name == previous.item_name
-                        && current.total == previous.total
-                        && current.index != previous.index
-                }
-                _ => false,
-            };
-            let same_effect = !distinct_retained_iteration
-                && same_action
-                && self.executor.effect_identity(old, &previous.input)? == identity;
             anyhow::ensure!(
-                !same_effect,
+                !(same_action && self.executor.effect_identity(old, &previous.input)? == identity),
                 "action duplicates settled execution '{}' from revision {}",
                 previous.execution_id,
                 previous.plan_revision
@@ -745,9 +636,11 @@ fn bounded_observation(value: Value, source_inputs: &Value) -> anyhow::Result<Va
     if encoded.len() <= 2048 {
         Ok(value)
     } else {
-        Ok(
-            json!({"excerpt": encoded.chars().take(500).collect::<String>(), "contentHash": stable_hash(&value)?, "truncated": true}),
-        )
+        Ok(json!({
+            "excerpt": encoded.chars().take(500).collect::<String>(),
+            "contentHash": stable_hash(&value)?,
+            "truncated": true
+        }))
     }
 }
 
@@ -759,10 +652,8 @@ mod tests {
     fn credentials_are_redacted_before_a_large_observation_becomes_an_excerpt() {
         for inputs in [json!({}), json!({"password":"review-secret"})] {
             let value = json!({"password":"review-secret","zz_padding":"x".repeat(3000)});
-            let result = bounded_observation(value, &inputs).unwrap();
-            let result = result.to_string();
-            assert!(!result.contains("review-secret"));
-            assert!(result.contains("REDACTED"));
+            let result = bounded_observation(value, &inputs).unwrap().to_string();
+            assert!(!result.contains("review-secret") && result.contains("REDACTED"));
         }
     }
 }

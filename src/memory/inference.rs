@@ -4,8 +4,6 @@ use crate::llm::types::{ChatMessage, ChatRequest, LlmConfig, StopReason, TaskTyp
 use async_trait::async_trait;
 pub use miumiu_contracts::memory::*;
 use miumiu_contracts::model::ModelCompletion;
-#[cfg(test)]
-use mmdb::native_memory::{EvidenceClass, Scope, TemporalFacts};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -142,9 +140,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use crate::llm::types::{
-        AssistantMessage, MemoryInferenceConfig, ProviderId, RouteConfig, StopReason,
-    };
+    use crate::llm::types::{AssistantMessage, MemoryInferenceConfig, ProviderId, RouteConfig, StopReason};
 
     use super::*;
 
@@ -153,6 +149,17 @@ mod tests {
         tasks: Mutex<Vec<TaskType>>,
         requests: Mutex<Vec<ChatRequest>>,
         stop_reason: StopReason,
+    }
+
+    impl FakeRouter {
+        fn new(responses: Vec<&str>, stop_reason: StopReason) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into_iter().map(str::to_string).collect()),
+                tasks: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
+                stop_reason,
+            })
+        }
     }
 
     #[async_trait]
@@ -169,6 +176,26 @@ mod tests {
         }
     }
 
+    fn candidate(
+        idx: usize,
+        kind: CandidateKind,
+        ts: i64,
+        evidence_class: Option<EvidenceClass>,
+        lifecycle: Option<DreamEvidenceLifecycle>,
+        text: &str,
+    ) -> DreamCandidate {
+        DreamCandidate {
+            token: CandidateToken::for_index(idx),
+            kind,
+            temporal: TemporalFacts::observed_at(ts),
+            state: RecordState::Active,
+            evidence_class,
+            lifecycle,
+            relation: None,
+            text: text.into(),
+        }
+    }
+
     fn input() -> DreamInput {
         DreamInput::new(
             Scope::Personal,
@@ -176,54 +203,30 @@ mod tests {
             vec![DreamEvidence {
                 token: EvidenceToken::for_index(0),
                 class: EvidenceClass::UserAssertion,
-                temporal: TemporalFacts::observed_at(100).into(),
+                temporal: TemporalFacts::observed_at(100),
                 lifecycle: DreamEvidenceLifecycle::Direct,
                 text: "The user prefers tea".into(),
             }],
-            vec![DreamCandidate {
-                token: CandidateToken::for_index(0),
-                kind: CandidateKind::Claim,
-                temporal: TemporalFacts::observed_at(90).into(),
-                state: DreamRecordState::Active,
-                evidence_class: None,
-                lifecycle: None,
-                relation: None,
-                text: "The user prefers coffee".into(),
-            }],
+            vec![candidate(0, CandidateKind::Claim, 90, None, None, "The user prefers coffee")],
         )
         .unwrap()
     }
 
-    fn llm_config(
-        memory_provider: &str,
-        memory_fallback: Option<&str>,
-        trusted_providers: Vec<ProviderId>,
-    ) -> LlmConfig {
+    fn llm_config(memory_provider: &str, memory_fallback: Option<&str>, trusted_providers: Vec<ProviderId>) -> LlmConfig {
         let route = |provider: &str, fallback: Option<&str>| RouteConfig {
             provider: provider.into(),
             model: "test-model".into(),
-            fallback: fallback.map(|provider| {
-                Box::new(RouteConfig {
-                    provider: provider.into(),
-                    model: "fallback-model".into(),
-                    fallback: None,
-                    reasoning_effort: None,
-                })
-            }),
+            fallback: fallback.map(|p| Box::new(RouteConfig {
+                provider: p.into(), model: "fallback-model".into(), fallback: None, reasoning_effort: None,
+            })),
             reasoning_effort: None,
         };
         LlmConfig {
             providers: HashMap::new(),
             routing: HashMap::from([
                 (TaskType::Chat, route("openai", None)),
-                (
-                    TaskType::MemoryDream,
-                    route(memory_provider, memory_fallback),
-                ),
-                (
-                    TaskType::MemoryLawyer,
-                    route(memory_provider, memory_fallback),
-                ),
+                (TaskType::MemoryDream, route(memory_provider, memory_fallback)),
+                (TaskType::MemoryLawyer, route(memory_provider, memory_fallback)),
                 (TaskType::General, route("openai", None)),
             ]),
             enabled_providers: None,
@@ -233,27 +236,16 @@ mod tests {
     }
 
     #[test]
-    fn dream_json_rejects_unknown_fields_and_unsupplied_tokens() {
-        let unknown =
-            serde_json::from_str::<DreamOutput>(r#"{"changes":[],"unexpected":"authority"}"#);
-        assert!(unknown.is_err());
-
+    fn dream_json_and_sensitivity_filters_enforce_boundaries() {
+        assert!(serde_json::from_str::<DreamOutput>(r#"{"changes":[],"unexpected":"authority"}"#).is_err());
         let invented: DreamOutput = serde_json::from_str(
             r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["invented"]}]}"#,
-        )
-        .unwrap();
+        ).unwrap();
         assert!(invented.validate_for(&input()).is_err());
-    }
 
-    #[test]
-    fn sensitivity_filter_recognizes_common_credential_shapes_without_echoing_context() {
         for value in [
-            "password=hunter2",
-            "Authorization: Bearer abcdef",
-            "sk-live-1234567890",
-            "ghp_1234567890abcdef",
-            "-----BEGIN PRIVATE KEY-----",
-            "DO_NOT_LEAK_217d3b05",
+            "password=hunter2", "Authorization: Bearer abcdef", "sk-live-1234567890",
+            "ghp_1234567890abcdef", "-----BEGIN PRIVATE KEY-----", "DO_NOT_LEAK_217d3b05",
         ] {
             assert!(text_looks_sensitive(value), "missed `{value}`");
             assert_eq!(provider_safe_text(value), SENSITIVE_ITEM_WITHHELD);
@@ -262,93 +254,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dream_and_lawyer_use_distinct_routes_without_tools() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![
-                r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["e0"]}]}"#.into(),
-                r#"{"verdict":"approve","findings":[]}"#.into(),
-            ]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
+    async fn dream_and_lawyer_use_distinct_routes_without_tools_and_reject_invalid_json() {
+        let router = FakeRouter::new(
+            vec![
+                r#"{"changes":[{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"The user prefers tea","evidence":["e0"]}]}"#,
+                r#"{"verdict":"approve","findings":[]}"#,
+            ],
+            StopReason::Stop,
+        );
         let inference = LlmMemoryInference::trusted_for_test(router.clone());
         let dream_input = input();
         let proposal = inference.dream(&dream_input).await.unwrap();
-        let lawyer_input = LawyerInput::new(dream_input, proposal).unwrap();
-        inference.lawyer(&lawyer_input).await.unwrap();
+        inference.lawyer(&LawyerInput::new(dream_input, proposal).unwrap()).await.unwrap();
+        assert_eq!(*router.tasks.lock().unwrap(), vec![TaskType::MemoryDream, TaskType::MemoryLawyer]);
 
-        assert_eq!(
-            *router.tasks.lock().unwrap(),
-            vec![TaskType::MemoryDream, TaskType::MemoryLawyer]
-        );
-    }
-
-    #[tokio::test]
-    async fn malformed_model_output_is_rejected() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec!["not json".into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
-        assert!(inference.dream(&input()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn truncated_json_response_is_rejected_even_when_parseable() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![r#"{"changes":[]}"#.into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Length,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
-
-        assert!(inference.dream(&input()).await.is_err());
-    }
-
-    #[test]
-    fn production_prompts_define_every_output_variant_and_field_grammar() {
-        for required in [
-            "create_claim",
-            "create_entity",
-            "create_relation",
-            "retract",
-            "supersede",
-            "canonical_name",
-            "user_preference",
-            "assistant_commitment",
-            "canonicalizes_to",
-        ] {
-            assert!(DREAM_SYSTEM_PROMPT.contains(required), "missing {required}");
-        }
-        for required in [
-            "approve",
-            "reject",
-            "needs_user",
-            "unsupported",
-            "evidence_insufficient",
-            "unsupported_change",
-            "changeIndex",
-            "candidate",
-            "evidence",
-        ] {
-            assert!(
-                LAWYER_SYSTEM_PROMPT.contains(required),
-                "missing {required}"
-            );
+        for (response, stop_reason) in [("not json", StopReason::Stop), (r#"{"changes":[]}"#, StopReason::Length)] {
+            let err_router = FakeRouter::new(vec![response], stop_reason);
+            assert!(LlmMemoryInference::trusted_for_test(err_router).dream(&input()).await.is_err());
         }
     }
 
     #[test]
-    fn lawyer_verdict_cannot_contradict_its_structured_findings() {
+    fn prompts_verdict_invariants_and_provider_trust_gates_hold() {
+        for req in [
+            "create_claim", "create_entity", "create_relation", "retract", "supersede",
+            "canonical_name", "user_preference", "assistant_commitment", "canonicalizes_to",
+        ] {
+            assert!(DREAM_SYSTEM_PROMPT.contains(req), "missing {req}");
+        }
+        for req in [
+            "approve", "reject", "needs_user", "unsupported", "evidence_insufficient",
+            "unsupported_change", "changeIndex", "candidate", "evidence",
+        ] {
+            assert!(LAWYER_SYSTEM_PROMPT.contains(req), "missing {req}");
+        }
+
         let dream = input();
         let proposal = DreamOutput {
             changes: vec![DreamChange::CreateClaim {
                 draft: dream.draft_tokens[0].clone(),
-                domain: DreamClaimDomain::UserPreference,
+                domain: ClaimDomain::UserPreference,
                 proposition: "The user prefers tea".into(),
                 evidence: vec![dream.evidence[0].token.clone()],
             }],
@@ -356,173 +301,77 @@ mod tests {
         let lawyer_input = LawyerInput::new(dream, proposal).unwrap();
         let contradictory = LawyerOutput {
             verdict: LawyerVerdict::Approve,
-            findings: vec![LawyerFinding {
-                code: LawyerFindingCode::UnsafeMutation,
-                change_index: Some(0),
-                pins: Vec::new(),
-            }],
+            findings: vec![LawyerFinding { code: LawyerFindingCode::UnsafeMutation, change_index: Some(0), pins: Vec::new() }],
         };
         assert!(contradictory.validate_for(&lawyer_input).is_err());
-        assert!(LawyerOutput {
-            verdict: LawyerVerdict::NeedsUser,
-            findings: Vec::new(),
-        }
-        .validate_for(&lawyer_input)
-        .is_err());
-    }
+        assert!(LawyerOutput { verdict: LawyerVerdict::NeedsUser, findings: Vec::new() }.validate_for(&lawyer_input).is_err());
 
-    #[test]
-    fn independent_memory_provider_and_every_untrusted_fallback_fail_closed() {
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(Vec::new()),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
-        assert!(LlmMemoryInference::from_config(
-            router.clone(),
-            &llm_config("anthropic", None, Vec::new())
-        )
-        .is_err());
-        assert!(LlmMemoryInference::from_config(
-            router.clone(),
-            &llm_config("openai", Some("anthropic"), Vec::new())
-        )
-        .is_err());
-        assert!(LlmMemoryInference::from_config(
-            router.clone(),
-            &llm_config("anthropic", Some("anthropic"), vec![ProviderId::Anthropic])
-        )
-        .is_ok());
-        assert!(LlmMemoryInference::from_config(
-            router,
-            &LlmConfig {
-                providers: HashMap::new(),
-                routing: HashMap::new(),
-                enabled_providers: None,
-                disabled_providers: Vec::new(),
-                memory_inference: MemoryInferenceConfig::default(),
-            }
-        )
-        .is_ok());
+        let router = FakeRouter::new(vec![], StopReason::Stop);
+        assert!(LlmMemoryInference::from_config(router.clone(), &llm_config("anthropic", None, Vec::new())).is_err());
+        assert!(LlmMemoryInference::from_config(router.clone(), &llm_config("openai", Some("anthropic"), Vec::new())).is_err());
+        assert!(LlmMemoryInference::from_config(router.clone(), &llm_config("anthropic", Some("anthropic"), vec![ProviderId::Anthropic])).is_ok());
+        assert!(LlmMemoryInference::from_config(router, &LlmConfig {
+            providers: HashMap::new(), routing: HashMap::new(), enabled_providers: None,
+            disabled_providers: Vec::new(), memory_inference: MemoryInferenceConfig::default(),
+        }).is_ok());
     }
 
     #[tokio::test]
-    async fn user_assistant_and_candidate_secrets_are_structurally_redacted_before_routing() {
-        const USER_SECRET: &str = "USER_SECRET_742a5890";
-        const ASSISTANT_SECRET: &str = "ASSISTANT_SECRET_3ea9f791";
-        const CLAIM_SECRET: &str = "CLAIM_SECRET_0ddf1169";
-        const ENTITY_SECRET: &str = "ENTITY_SECRET_1728f07a";
-        const EVIDENCE_SECRET: &str = "EVIDENCE_SECRET_665fac37";
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![r#"{"changes":[]}"#.into()]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
+    async fn secrets_are_redacted_before_routing_and_blocked_in_model_outputs() {
+        const SECRETS: [&str; 5] = [
+            "USER_SECRET_742a5890", "ASSISTANT_SECRET_3ea9f791", "CLAIM_SECRET_0ddf1169",
+            "ENTITY_SECRET_1728f07a", "EVIDENCE_SECRET_665fac37",
+        ];
+        const MODEL_SECRET: &str = "MODEL_SECRET_c35961e0";
+
+        let router = FakeRouter::new(vec![r#"{"changes":[]}"#], StopReason::Stop);
         let inference = LlmMemoryInference::trusted_for_test(router.clone());
-        let mut input = input();
-        input.evidence[0].text = format!("remember {USER_SECRET}");
-        input.evidence.push(DreamEvidence {
+        let mut dream_input = input();
+        dream_input.evidence[0].text = format!("remember {}", SECRETS[0]);
+        dream_input.evidence.push(DreamEvidence {
             token: EvidenceToken::for_index(1),
             class: EvidenceClass::AssistantCommitment,
-            temporal: TemporalFacts::observed_at(101).into(),
-            lifecycle: DreamEvidenceLifecycle::TerminalTurn {
-                status: DreamTerminalStatus::Completed,
-            },
-            text: format!("I promise {ASSISTANT_SECRET}"),
+            temporal: TemporalFacts::observed_at(101),
+            lifecycle: DreamEvidenceLifecycle::TerminalTurn { status: TerminalTurnStatus::Completed },
+            text: format!("I promise {}", SECRETS[1]),
         });
-        input.candidates[0].text = format!("prior fact {CLAIM_SECRET}");
-        input.candidates.push(DreamCandidate {
-            token: CandidateToken::for_index(1),
-            kind: CandidateKind::Entity,
-            temporal: TemporalFacts::observed_at(90).into(),
-            state: DreamRecordState::Active,
-            evidence_class: None,
-            lifecycle: None,
-            relation: None,
-            text: format!("private identity {ENTITY_SECRET}"),
-        });
-        input.candidates.push(DreamCandidate {
-            token: CandidateToken::for_index(2),
-            kind: CandidateKind::Evidence,
-            temporal: TemporalFacts::observed_at(80).into(),
-            state: DreamRecordState::Active,
-            evidence_class: Some(EvidenceClass::UserAssertion),
-            lifecycle: Some(DreamEvidenceLifecycle::Direct),
-            relation: None,
-            text: format!("older assertion {EVIDENCE_SECRET}"),
-        });
+        dream_input.candidates[0].text = format!("prior fact {}", SECRETS[2]);
+        dream_input.candidates.push(candidate(1, CandidateKind::Entity, 90, None, None, &format!("private identity {}", SECRETS[3])));
+        dream_input.candidates.push(candidate(
+            2, CandidateKind::Evidence, 80, Some(EvidenceClass::UserAssertion), Some(DreamEvidenceLifecycle::Direct),
+            &format!("older assertion {}", SECRETS[4]),
+        ));
 
-        inference.dream(&input).await.unwrap();
-
+        inference.dream(&dream_input).await.unwrap();
         let routed = serde_json::to_string(&*router.requests.lock().unwrap()).unwrap();
-        for secret in [
-            USER_SECRET,
-            ASSISTANT_SECRET,
-            CLAIM_SECRET,
-            ENTITY_SECRET,
-            EVIDENCE_SECRET,
-        ] {
+        for secret in SECRETS {
             assert!(!routed.contains(secret), "provider request leaked {secret}");
         }
         assert_eq!(routed.matches(SENSITIVE_ITEM_WITHHELD).count(), 5);
-    }
 
-    #[tokio::test]
-    async fn secret_looking_model_output_is_rejected() {
-        const MODEL_SECRET: &str = "MODEL_SECRET_c35961e0";
-        let router = Arc::new(FakeRouter {
-            responses: Mutex::new(vec![format!(
-                r#"{{"changes":[{{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"{MODEL_SECRET}","evidence":["e0"]}}]}}"#
-            )]),
-            tasks: Mutex::new(Vec::new()),
-            requests: Mutex::new(Vec::new()),
-            stop_reason: StopReason::Stop,
-        });
-        let inference = LlmMemoryInference::trusted_for_test(router);
+        let bad_router = FakeRouter::new(
+            vec![&format!(r#"{{"changes":[{{"type":"create_claim","draft":"d0","domain":"user_preference","proposition":"{MODEL_SECRET}","evidence":["e0"]}}]}}"#)],
+            StopReason::Stop,
+        );
+        assert!(LlmMemoryInference::trusted_for_test(bad_router).dream(&input()).await.is_err());
 
-        assert!(inference.dream(&input()).await.is_err());
-    }
-
-    #[test]
-    fn every_model_authored_text_field_has_the_native_payload_sensitivity_gate() {
         let secret = "MODEL_PRIVATE_554c3936";
-        let outputs = [
-            DreamOutput {
-                changes: vec![DreamChange::CreateEntity {
-                    draft: DraftToken::for_index(0),
-                    kind: DreamEntityKind::Person,
-                    canonical_name: secret.into(),
-                    aliases: vec!["safe".into()],
-                    evidence: vec![EvidenceToken::for_index(0)],
-                }],
-            },
-            DreamOutput {
-                changes: vec![DreamChange::CreateEntity {
-                    draft: DraftToken::for_index(0),
-                    kind: DreamEntityKind::Person,
-                    canonical_name: "safe".into(),
-                    aliases: vec![secret.into()],
-                    evidence: vec![EvidenceToken::for_index(0)],
-                }],
-            },
-            DreamOutput {
-                changes: vec![DreamChange::CreateRelation {
-                    draft: DraftToken::for_index(0),
-                    from: DreamEndpoint::Candidate {
-                        token: CandidateToken::for_index(0),
-                    },
-                    to: DreamEndpoint::Draft {
-                        token: DraftToken::for_index(1),
-                    },
-                    kind: DreamRelationKind::About,
-                    evidence: vec![EvidenceToken::for_index(0)],
-                    qualifier: Some(secret.into()),
-                }],
-            },
-        ];
-        for output in outputs {
+        for output in [
+            DreamOutput { changes: vec![DreamChange::CreateEntity {
+                draft: DraftToken::for_index(0), kind: EntityKind::Person, canonical_name: secret.into(),
+                aliases: vec!["safe".into()], evidence: vec![EvidenceToken::for_index(0)],
+            }] },
+            DreamOutput { changes: vec![DreamChange::CreateEntity {
+                draft: DraftToken::for_index(0), kind: EntityKind::Person, canonical_name: "safe".into(),
+                aliases: vec![secret.into()], evidence: vec![EvidenceToken::for_index(0)],
+            }] },
+            DreamOutput { changes: vec![DreamChange::CreateRelation {
+                draft: DraftToken::for_index(0),
+                from: DreamEndpoint::Candidate { token: CandidateToken::for_index(0) },
+                to: DreamEndpoint::Draft { token: DraftToken::for_index(1) },
+                kind: RelationKind::About, evidence: vec![EvidenceToken::for_index(0)], qualifier: Some(secret.into()),
+            }] },
+        ] {
             assert!(output.validate_provider_safe().is_err());
         }
     }

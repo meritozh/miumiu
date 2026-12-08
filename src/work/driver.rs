@@ -2,9 +2,11 @@
 //! reduce latency. No restored identity grants a right to replay execution.
 use super::{
     context::operation,
+    environment::{resolve_coding_project},
     execution::WorkExecutionStart,
-    model::{ExecutionRound, RoundStatus, WorkState},
-    store::round_key,
+    model::{Assignment, ExecutionRound, ReportProposal, RoundStatus, WorkState},
+    store::{report_key, round_key},
+    transition::report_sources,
     *,
 };
 use crate::{
@@ -16,13 +18,18 @@ use crate::{
 };
 use miumiu_core::WorkId;
 use std::{
+    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::Duration,
 };
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    sync::Mutex,
+    task::{Id, JoinError, JoinHandle, JoinSet},
+};
+use tokio_util::task::TaskTracker;
 
 pub(crate) struct WorkDriver {
     runtime: Arc<WorkRuntime>,
@@ -37,16 +44,6 @@ pub(crate) struct WorkDriver {
 }
 
 impl WorkDriver {
-    #[cfg(test)]
-    pub async fn start(
-        runtime: Arc<WorkRuntime>,
-        runs: Arc<RunEngine>,
-        sessions: Arc<SessionRuntime>,
-        tools: Arc<ToolRegistry>,
-    ) -> anyhow::Result<Arc<Self>> {
-        Self::start_with_limits(1, false, runtime, runs, sessions, tools).await
-    }
-
     pub async fn start_with_limits(
         max_active: usize,
         graph_recovered: bool,
@@ -78,10 +75,9 @@ impl WorkDriver {
         self.stopping.store(true, Ordering::Release);
         self.runtime.close_admission();
         let recovery = (|| -> WorkResult<()> {
-            self.freeze_ready()?;
             let mut after = None;
             loop {
-                let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
+                let page = self.runtime.store.unfinished(after.as_deref(), 50)?;
                 for work in page.items {
                     // A sealed report forbids further dispatch; permit its
                     // actual receipt to settle without adding a stop condition.
@@ -128,9 +124,8 @@ impl WorkDriver {
     }
 
     async fn recover(&self) -> anyhow::Result<()> {
-        self.runtime.recover_intake()?;
         let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
         for record in ledger
             .pending_projections()?
             .into_iter()
@@ -142,7 +137,7 @@ impl WorkDriver {
         }
         let mut after = None;
         loop {
-            let page = self.runtime.engine.store.unfinished(after.as_deref(), 50)?;
+            let page = self.runtime.store.unfinished(after.as_deref(), 50)?;
             for work in page.items {
                 if let Some(run_id) = work.active_run.as_ref() {
                     if ledger
@@ -152,9 +147,7 @@ impl WorkDriver {
                         continue;
                     }
                 }
-                if !self.retire_unclaimed(&work)? && !self.park_safe_child(&work)? {
-                    self.settle(work.work_id)?;
-                }
+                self.settle(work.work_id)?;
             }
             after = page.next;
             if after.is_none() {
@@ -165,20 +158,10 @@ impl WorkDriver {
         Ok(())
     }
 
-    fn freeze_ready(&self) -> WorkResult<()> {
-        self.visit_ready(|w| {
-            if w.conditional_restart {
-                Ok(())
-            } else {
-                self.require_recovery(w.work_id, RecoveryReason::AwaitingResume)
-            }
-        })
-    }
-
     fn visit_ready(&self, mut check: impl FnMut(WorkState) -> WorkResult<()>) -> WorkResult<()> {
         let mut after = None;
         loop {
-            let page = self.runtime.engine.store.ready(after.as_deref(), 50)?;
+            let page = self.runtime.store.ready(after.as_deref(), 50)?;
             for work in page.items {
                 check(work)?;
             }
@@ -191,16 +174,16 @@ impl WorkDriver {
 
     fn require_recovery(&self, id: WorkId, reason: RecoveryReason) -> WorkResult<()> {
         for _ in 0..8 {
-            let state = self.runtime.engine.store.work(id)?;
+            let state = self.runtime.store.work(id)?;
             if state.outcome.is_some() || state.recovery.contains(&reason) {
                 return Ok(());
             }
-            match self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("recovery/{id}/{}/{reason:?}", state.revision)),
-                work_id: id,
-                expected_revision: state.revision,
-                action: InternalAction::RequireRecovery { reason },
-            }) {
+            match self.runtime.internal(
+                id,
+                state.revision,
+                operation(&format!("recovery/{id}/{}/{reason:?}", state.revision)),
+                InternalAction::RequireRecovery { reason },
+            ) {
                 Err(WorkError::RevisionConflict { .. }) => continue,
                 result => return result.map(|_| ()),
             }
@@ -209,21 +192,20 @@ impl WorkDriver {
     }
 
     fn prepare(&self, id: WorkId) -> WorkResult<Option<WorkExecutionStart>> {
-        let work_gate = self.runtime.intake.named(format!("work/{id}"));
+        let work_gate = self.runtime.prepare_gate(id);
         let initial = {
             let _admit = self
                 .runtime
-                .intake
                 .barrier
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             let _work = work_gate.lock().unwrap_or_else(|e| e.into_inner());
-            self.runtime.engine.store.work(id)?
+            self.runtime.store.work(id)?
         };
         if self.stopping.load(Ordering::Acquire) || !initial.can_run() {
             return Ok(None);
         }
-        let spec = self.runtime.engine.store.spec(id, initial.spec_revision)?;
+        let spec = self.runtime.store.spec(id, initial.spec_revision)?;
         self.validate_dispatch(&initial, &spec)?;
         let environment = CodingProject::from_resources(&spec.definition.mandate.resources)
             .map(|project| self.runtime.prepare_environment(id, project))
@@ -231,12 +213,11 @@ impl WorkDriver {
             .map_err(|e| WorkError::Rejected(e.to_string()))?;
         let _admit = self
             .runtime
-            .intake
             .barrier
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let _work = work_gate.lock().unwrap_or_else(|e| e.into_inner());
-        let mut work = self.runtime.engine.store.work(id)?;
+        let mut work = self.runtime.store.work(id)?;
         if self.stopping.load(Ordering::Acquire)
             || !work.can_run()
             || work.revision != initial.revision
@@ -244,22 +225,22 @@ impl WorkDriver {
             return Ok(None);
         }
         if work.assignment.is_none() {
-            self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("assign/{}/{}", work.work_id, work.revision)),
-                work_id: work.work_id,
-                expected_revision: work.revision,
-                action: InternalAction::Assign {
+            self.runtime.internal(
+                work.work_id,
+                work.revision,
+                operation(&format!("assign/{}/{}", work.work_id, work.revision)),
+                InternalAction::Assign {
                     session_id: format!("work-{}-{}", work.work_id, work.cycle_no),
                     environment_id: environment.as_ref().map(|e| e.id.clone()),
                 },
-            })?;
-            work = self.runtime.engine.store.work(work.work_id)?;
+            )?;
+            work = self.runtime.store.work(work.work_id)?;
         }
         let mut inputs = Vec::new();
         let mut after = None;
         loop {
-            let page: Page<WorkInput> = self.runtime.engine.store.page(
-                &format!("pending_input/{}/{:020}/", work.work_id, work.cycle_no),
+            let page: Page<WorkInput> = self.runtime.store.page(
+                &format!("work/{}/input/", work.work_id),
                 after.as_deref(),
                 50,
             )?;
@@ -276,25 +257,37 @@ impl WorkDriver {
                 break;
             }
         }
-        let continuation = work.current_continuation().map(|cp| format!("Predecessor run {}. Use its durable checkpoint and original history. Read the referenced work source at {}.", cp.run_id, serde_json::to_string(&cp.next_action).expect("record pin"))).unwrap_or_default();
+        let continuation = work
+            .current_continuation()
+            .map(|cp| {
+                if cp.next_action.is_empty() {
+                    format!(
+                        "Predecessor run {}. Use its durable checkpoint and original history.",
+                        cp.run_id
+                    )
+                } else {
+                    format!(
+                        "Predecessor run {}. Use its durable checkpoint and original history. Next action: {}",
+                        cp.run_id, cp.next_action
+                    )
+                }
+            })
+            .unwrap_or_default();
         let run_id = uuid::Uuid::new_v4().to_string();
-        let input = self.runtime.engine.reserve_execution(
+        let input = self.runtime.reserve_execution(
             &self.runs,
-            InternalCommand {
-                operation_id: operation(&format!("reserve/{run_id}")),
-                work_id: work.work_id,
-                expected_revision: work.revision,
-                action: InternalAction::ReserveRound {
-                    binding: work.binding().expect("assignment"),
-                    run_id,
-                    inputs,
-                },
+            work.work_id,
+            work.revision,
+            operation(&format!("reserve/{run_id}")),
+            InternalAction::ReserveRound {
+                binding: work.binding().expect("assignment"),
+                run_id,
+                inputs,
             },
         )?;
         let mut start = super::tools::assemble(&self.runtime, &input, &spec.definition)
             .and_then(|tools| {
                 self.runtime
-                    .engine
                     .claim_execution(&self.runs, &self.tools, input.clone(), tools)
             })
             .map_err(|e| {
@@ -353,7 +346,7 @@ impl WorkDriver {
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
         use crate::harness::ledger::{AttemptLedger, AttemptPhase};
-        let ledger = AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+        let ledger = AttemptLedger::new(self.runtime.runtime.shared_state());
         let current = ledger
             .current(&attempt.key.run_id)?
             .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
@@ -364,7 +357,7 @@ impl WorkDriver {
         let binding = current
             .work
             .ok_or_else(|| anyhow::anyhow!("not a Work attempt"))?;
-        let scoped = self.runtime.engine.store.work(binding.work_id)?;
+        let scoped = self.runtime.store.work(binding.work_id)?;
         if scoped.active_run.as_deref() != Some(&attempt.key.run_id) {
             // A later revision or round has already consumed the old outcome.
             return ledger.ack_projection(&current.key);
@@ -383,8 +376,7 @@ impl WorkDriver {
                 current
                     .report
                     .as_ref()
-                    .and_then(|r| r.get("error"))
-                    .and_then(|v| v.as_str()),
+                    .and_then(|r| r.error.as_deref()),
             )
             .await?;
         self.settle(binding.work_id)?;
@@ -393,18 +385,16 @@ impl WorkDriver {
 
     fn settle(&self, id: WorkId) -> anyhow::Result<()> {
         let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.engine.runtime.shared_state());
+            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
         for _ in 0..8 {
-            let work = self.runtime.engine.store.work(id)?;
+            let work = self.runtime.store.work(id)?;
             let Some(run_id) = work.active_run.as_ref() else {
                 return Ok(());
             };
             let round: ExecutionRound = self
                 .runtime
-                .engine
                 .store
-                .require::<ExecutionRound>(&round_key(id, run_id))?
-                .value;
+                .require(&round_key(id, run_id))?;
             if matches!(round.status, RoundStatus::Settled { .. }) {
                 anyhow::bail!("settled round is still active");
             }
@@ -430,10 +420,7 @@ impl WorkDriver {
                         && a.work_report_applicable == Some(true)
                 })
                 .and_then(|a| a.report.as_ref())
-                .and_then(|r| r.get("work_proposal"))
-                .filter(|v| !v.is_null())
-                .map(|v| serde_json::from_value::<ReportDraft>(v.clone()))
-                .transpose()?;
+                .and_then(|r| r.work_proposal.as_ref());
             if let (Some(outcome), Some(_)) = (&attempt, &proposal) {
                 if work.spec_revision == round.spec_revision
                     && work.control_revision == round.control_revision
@@ -466,7 +453,6 @@ impl WorkDriver {
             }
             let report = self
                 .runtime
-                .engine
                 .store
                 .get::<super::model::ReportProposal>(&super::store::report_key(id, run_id))?;
             let mut report_succeeded =
@@ -474,7 +460,7 @@ impl WorkDriver {
                     .as_ref()
                     .zip(report.as_ref())
                     .is_some_and(|(proposal, row)| {
-                        row.value.binding == round.binding && row.value.draft == *proposal
+                        row.binding == round.binding && row.draft == **proposal
                     });
             let mut unknown = false;
             let mut after = None;
@@ -495,7 +481,7 @@ impl WorkDriver {
                         if let Some(report) = &report {
                             report_succeeded |= self.runtime.context.matches_receipt(
                                 &format!("tool/{run_id}/{}/body", call.id),
-                                &report.value.draft.report,
+                                &report.draft.report,
                             )?;
                         }
                     }
@@ -513,9 +499,7 @@ impl WorkDriver {
                 continue;
             }
             let outcome = match record.as_ref().map(|r| r.status) {
-                Some(RunStatus::Interrupted)
-                    if work.conditional_restart && !unknown && report_succeeded =>
-                {
+                Some(RunStatus::Interrupted) if !unknown && report_succeeded => {
                     RoundOutcome::Succeeded
                 }
                 // Cancellation commits the business outcome before the last effect settles.
@@ -530,16 +514,16 @@ impl WorkDriver {
                 Some(RunStatus::Failed) => RoundOutcome::Failed,
                 _ => RoundOutcome::Interrupted,
             };
-            match self.runtime.engine.internal(InternalCommand {
-                operation_id: operation(&format!("settle/{run_id}/{}", work.revision)),
-                work_id: id,
-                expected_revision: work.revision,
-                action: InternalAction::FinishRound {
+            match self.runtime.internal(
+                id,
+                work.revision,
+                operation(&format!("settle/{run_id}/{}", work.revision)),
+                InternalAction::FinishRound {
                     binding: round.binding,
                     run_id: run_id.clone(),
                     outcome,
                 },
-            }) {
+            ) {
                 Err(WorkError::RevisionConflict { .. }) => continue,
                 result => {
                     result?;
@@ -568,5 +552,330 @@ fn start_failure(error: &WorkError) -> WorkResult<RecoveryReason> {
         _ => RecoveryReason::EnvironmentChanged,
     })
 }
-mod restart;
-mod slots;
+#[derive(Default)]
+struct Slots {
+    tasks: JoinSet<anyhow::Result<()>>,
+    owners: HashMap<Id, (WorkId, TaskTracker)>,
+}
+impl Slots {
+    fn contains(&self, id: WorkId) -> bool {
+        self.owners.values().any(|(work, _)| *work == id)
+    }
+    fn start(&mut self, driver: Arc<WorkDriver>, id: WorkId) {
+        let tracker = TaskTracker::new();
+        tracker.close();
+        let jobs = tracker.clone();
+        let handle = self.tasks.spawn(async move {
+            let result =
+                crate::runtime::blocking::in_round(jobs.clone(), driver.execute_one(id)).await;
+            jobs.wait().await;
+            result
+        });
+        self.owners.insert(handle.id(), (id, tracker));
+    }
+    async fn finish(
+        &mut self,
+        driver: &WorkDriver,
+        result: Result<(Id, anyhow::Result<()>), JoinError>,
+    ) -> anyhow::Result<()> {
+        let (task, outcome) = match result {
+            Ok(v) => v,
+            Err(e) => (e.id(), Err(e.into())),
+        };
+        let (id, tracker) = self.owners.remove(&task).expect("joined owned work");
+        tracker.wait().await;
+        driver.settle(id)?;
+        outcome
+    }
+    async fn shutdown(&mut self, driver: &WorkDriver) -> anyhow::Result<()> {
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        let mut result = Ok(());
+        for (_, (id, tracker)) in self.owners.drain() {
+            tracker.wait().await;
+            if let Err(error) = driver.settle(id) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+}
+
+impl WorkDriver {
+    async fn execute_one(self: Arc<Self>, id: WorkId) -> anyhow::Result<()> {
+        let owner = self.clone();
+        let prepared = self.runtime.blocking(move || Ok(owner.prepare(id))).await?;
+        match prepared {
+            Ok(Some(start)) => {
+                if let Err(error) = self.sessions.run_work(start).await {
+                    tracing::warn!(%id,%error,"work execution failed");
+                }
+            }
+            Ok(None) | Err(WorkError::RevisionConflict { .. } | WorkError::StaleExecution) => {}
+            Err(error) => {
+                let reason = start_failure(&error)?;
+                tracing::warn!(%id,%error,"could not start work");
+                self.require_recovery(id, reason)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        let mut slots = Slots::default();
+        let outcome = self.schedule(&mut slots).await;
+        self.runtime.close_admission();
+        if let Err(error) = &outcome {
+            tracing::error!(%error,"work scheduling stopped; closing active leases");
+            self.stopping.store(true, Ordering::Release);
+            for (id, _) in slots.owners.values() {
+                let _ = self.require_recovery(*id, RecoveryReason::AwaitingResume);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while slots.tasks.join_next().await.is_some() {}
+            })
+            .await;
+        }
+        let cleanup = slots.shutdown(&self).await;
+        self.runtime.quiesce().await;
+        self.sessions.drain_execution_storage().await;
+        outcome.and(cleanup)
+    }
+
+    async fn schedule(self: &Arc<Self>, slots: &mut Slots) -> anyhow::Result<()> {
+        let mut ordinary_turn = false;
+        let mut goal_cursor = None;
+        let running_since_ms = crate::work::runtime::now_ms();
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let stopping = self.stopping.load(Ordering::Acquire);
+            if self.force_stop.load(Ordering::Acquire) || stopping && slots.owners.is_empty() {
+                return Ok(());
+            }
+            if !stopping && slots.owners.len() < self.max_active {
+                if let Some(work) = self.select(ordinary_turn, slots)? {
+                    ordinary_turn = work.answer_priority;
+                    slots.start(self.clone(), work.work_id);
+                    continue;
+                }
+            }
+            tokio::select! {
+                Some(result) = slots.tasks.join_next_with_id(), if !slots.owners.is_empty() => {
+                    slots.finish(self, result).await?;
+                }
+                _ = self.runtime.wake.notified() => {}
+                _ = interval.tick(), if !stopping => {
+                    let driver = self.clone();
+                    let after = goal_cursor.take();
+                    goal_cursor = self.runtime.blocking(move || {
+                        if driver.stopping.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
+                        Ok(driver.runtime.deliver_due_goals(
+                            driver.sessions.default_session().feature_snapshot(),
+                            after.as_deref(),
+                            running_since_ms,
+                        )?)
+                    }).await?;
+                }
+            }
+        }
+    }
+
+    fn select(&self, ordinary_turn: bool, slots: &Slots) -> WorkResult<Option<WorkState>> {
+        for priority in [!ordinary_turn, ordinary_turn] {
+            let mut after = None;
+            loop {
+                let page = self.runtime.store.ready(after.as_deref(), 8)?;
+                if let Some(work) = page
+                    .items
+                    .into_iter()
+                    .find(|w| w.answer_priority == priority && !slots.contains(w.work_id))
+                {
+                    return Ok(Some(work));
+                }
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn validate_dispatch(&self, work: &WorkState, spec: &WorkSpec) -> WorkResult<()> {
+        let mandate = &spec.definition.mandate;
+        if let Some(host) = &self.runtime.host_features {
+            mandate
+                .features
+                .ensure_attenuates(host)
+                .map_err(|_| WorkError::Unauthorized)?;
+        }
+        super::usage::check_block(
+            self.runtime
+                .store
+                .usage(work.work_id)?
+                .blocked(&mandate.budget),
+        )?;
+        let ctx = self
+            .runtime
+            .database
+            .context(self.runtime.access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        let mut sources = spec.sources();
+        if let Some(g) = &work.personal_goal {
+            if !g.can_reserve() {
+                return Err(WorkError::Unauthorized);
+            }
+            sources.extend(g.review_source.iter().cloned());
+        }
+        ctx.validate_current(&sources.into_iter().collect::<Vec<_>>(), None)
+            .map_err(WorkError::SourceUnavailable)?;
+        let mut after = None;
+        loop {
+            let page: Page<WorkInput> = self.runtime.store.page(
+                &format!("work/{}/input/", work.work_id),
+                after.as_deref(),
+                16,
+            )?;
+            let pins: Vec<_> = page
+                .items
+                .into_iter()
+                .filter(|i| i.cycle_no == work.cycle_no && i.status == InputStatus::Pending)
+                .map(|i| i.source)
+                .collect();
+            if !pins.is_empty() {
+                ctx.validate_current(&pins, None)
+                    .map_err(WorkError::SourceUnavailable)?;
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_ready(&self, work: WorkState) -> WorkResult<()> {
+        let id = work.work_id;
+        let spec = self.runtime.store.spec(id, work.spec_revision)?;
+        match self.reconcile_ready(&work, &spec) {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => self.require_recovery(id, reason),
+            Err(e) => self.require_recovery(id, start_failure(&e)?),
+        }
+    }
+
+    fn reconcile_ready(
+        &self,
+        work: &WorkState,
+        spec: &WorkSpec,
+    ) -> WorkResult<Option<RecoveryReason>> {
+        let id = work.work_id;
+        self.validate_dispatch(work, spec)?;
+        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone())
+            .work_children(id, work.cycle_no)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
+        if !graphs.is_empty() && !self.graph_recovered {
+            return Ok(Some(RecoveryReason::CheckpointUnproven));
+        }
+        let env = self.runtime.environment(id)?;
+        if let Some(project) = CodingProject::from_resources(&spec.definition.mandate.resources) {
+            let mut resolved = project.clone();
+            resolve_coding_project(&mut resolved, self.runtime.sandbox())
+                .map_err(|e| WorkError::Rejected(e.to_string()))?;
+            if &resolved != project {
+                return Ok(Some(RecoveryReason::EnvironmentChanged));
+            }
+            if let Some(env) = &env {
+                if env.repository != project.repository
+                    || env.base != project.base
+                    || env.work != id
+                {
+                    return Ok(Some(RecoveryReason::EnvironmentChanged));
+                }
+                env.ensure_ready()
+                    .and_then(|()| env.check_confirmed())
+                    .map_err(|e| WorkError::Rejected(e.to_string()))?;
+            }
+        }
+        let Some(binding) = work.binding() else {
+            return Ok(None);
+        };
+        let assignment = self
+            .runtime
+            .store
+            .require::<Assignment>(&format!("work/{id}/assignment/{}", binding.assignment_id))?;
+        let session_owner = self
+            .runs
+            .work_session_owner(&assignment.session_id)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
+        if assignment.binding != binding
+            || assignment.feature_digest != spec.definition.mandate.features.digest
+            || assignment.environment_id != env.as_ref().map(|e| e.id.clone())
+            || session_owner.is_some_and(|owner| owner != id)
+        {
+            return Ok(Some(RecoveryReason::EnvironmentChanged));
+        }
+        if let Some(cp) = &work.continuation {
+            if cp.spec_revision != work.spec_revision
+                || cp.control_revision != work.control_revision
+                || cp.binding != binding
+            {
+                return Ok(Some(RecoveryReason::CheckpointUnproven));
+            }
+            if session_owner != Some(id) {
+                return Ok(Some(RecoveryReason::EnvironmentChanged));
+            }
+            let round = self
+                .runtime
+                .store
+                .require::<ExecutionRound>(&round_key(id, &cp.run_id))?;
+            let report = self
+                .runtime
+                .store
+                .require::<ReportProposal>(&report_key(id, &cp.run_id))?;
+            if round.binding != cp.binding
+                || round.spec_revision != cp.spec_revision
+                || round.control_revision != cp.control_revision
+                || !matches!(
+                    round.status,
+                    RoundStatus::Settled {
+                        outcome: RoundOutcome::Succeeded,
+                        report_applied: true
+                    }
+                )
+                || report.binding != cp.binding
+                || report.run_id != cp.run_id
+                || !matches!(&report.draft.next, ReportNext::Continue { next_action } if next_action == &cp.next_action)
+            {
+                return Err(WorkError::Corrupt(
+                    "continuation does not match its settled report".into(),
+                ));
+            }
+            let ctx = self
+                .runtime
+                .database
+                .context(self.runtime.access.clone())
+                .map_err(WorkError::SourceUnavailable)?;
+            ctx.validate_current(
+                &report_sources(&report.draft)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                None,
+            )
+            .map_err(WorkError::SourceUnavailable)?;
+        } else if !graphs.is_empty() {
+            return Ok(Some(RecoveryReason::EnvironmentChanged));
+        }
+        if self
+            .runtime
+            .store
+            .has_external_write(work.work_id, work.cycle_no)?
+        {
+            return Ok(Some(RecoveryReason::CheckpointUnproven));
+        }
+        Ok(None)
+    }
+}

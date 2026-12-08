@@ -1,63 +1,49 @@
 //! Persistent work rules and transactions. The engine is the command/query
 //! interface; state transitions and storage are private implementation details.
-mod amendment;
+#[cfg(feature = "feature-work")]
 mod coding_tools;
+#[cfg(feature = "feature-work")]
 mod context;
-mod contracts;
+#[cfg(feature = "feature-work")]
 mod goal;
-pub use goal::{
-    GoalPlan, GoalPlanInput, GoalSchedule, GoalState, GoalTodo, MissedTrigger, PlanReview,
-    SessionGoal,
+pub use miumiu_contracts::work::{
+    GoalPlan, GoalSchedule, MissedTrigger, ResearchSpec, WorkCommandRequest, WorkCreateRequest,
 };
+#[cfg(feature = "feature-work")]
 mod environment;
-mod environment_files;
+#[cfg(feature = "feature-work")]
 pub(crate) mod graphs;
+#[cfg(feature = "feature-work")]
 pub(crate) mod harness;
+#[cfg(feature = "feature-work")]
 pub use environment::{CodingProject, EnvironmentRecord, EnvironmentStatus};
-mod dialogue;
+#[cfg(feature = "feature-work")]
 pub(crate) mod front_tools;
+#[cfg(feature = "feature-work")]
 pub(crate) mod intake;
-mod source_scope;
-pub use amendment::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendment};
+#[cfg(feature = "feature-work")]
+pub use runtime::{AttentionVersion, BudgetAmendment, SpecAmendment, TextAmendment, WorkRuntime};
+#[cfg(feature = "feature-work")]
 pub(crate) mod driver;
+#[cfg(feature = "feature-work")]
 mod runtime;
+#[cfg(feature = "feature-work")]
 mod tools;
-pub(crate) use context::WorkContext;
-pub use context::{ContentKind, ContentRecord};
-pub use runtime::{
-    ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkOperationStatus, WorkRuntime,
-    WorkUserAction,
-};
-mod engine;
+#[cfg(feature = "feature-work")]
 pub(crate) mod execution;
-mod inbox;
 mod model;
-mod presentation;
-mod text;
-pub use inbox::{
-    NotificationKind, NotificationState, NotificationTarget, ReadNotifications,
-    ReadNotificationsResult, WorkNotification, WorkNotifications, WorkStoreBinding, WorkSync,
-};
-pub use presentation::{
-    WorkActionHint, WorkActionKind, WorkDetail, WorkExecutionDetail, WorkSummaries, WorkSummary,
-    WorkText,
-};
-mod settlement;
 mod store;
-pub(crate) use store::{
-    graph_format_fence, harness_dispatch_guard, harness_result_guard, validate_existing_storage,
-};
+pub(crate) use store::validate_existing_storage;
+#[cfg(feature = "feature-work")]
+pub(crate) use store::{harness_dispatch_guard, harness_result_guard};
+#[cfg(feature = "feature-work")]
 mod transition;
+#[cfg(feature = "feature-work")]
 mod usage;
-pub use usage::WorkUsage;
+#[cfg(feature = "feature-work")]
 pub(crate) use usage::{reserve_harness_usage, settle_harness_usage};
 
-pub use contracts::*;
-pub use engine::WorkEngine;
-pub use model::{
-    Acceptance, Attention, AttentionStatus, Completion, ControlFact, CycleOutcome, Delivery,
-    InputStatus, WorkCycle, WorkEvent, WorkEventKind, WorkInput, WorkSpec, WorkView,
-};
+pub use model::*;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "feature-work"))]
 mod tests;

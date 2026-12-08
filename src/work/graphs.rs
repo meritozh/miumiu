@@ -1,6 +1,6 @@
 //! Work is the sole issuer of child execution leases. Serialized graph
 //! provenance names the creator; only a live root invocation can drive it.
-use super::{contracts::*, runtime::WorkRuntime};
+use super::{model::*, runtime::WorkRuntime};
 use crate::{
     llm::router::LlmRouter,
     runtime::{
@@ -20,9 +20,6 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(super) struct GraphServices {
     pub(super) tasks: tokio_util::task::TaskTracker,
     context: Arc<crate::runtime::context::ContextCoordinator>,
-    serial: std::sync::Mutex<
-        std::collections::HashMap<miumiu_core::WorkId, std::sync::Weak<tokio::sync::Mutex<()>>>,
-    >,
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
 }
@@ -44,7 +41,6 @@ impl WorkRuntime {
                     context,
                     registry,
                     router,
-                    serial: Default::default()
                 })
                 .is_ok(),
             "duplicate graph services"
@@ -79,7 +75,7 @@ pub(super) fn tools(
     steps.push(json!({"type":"object","properties":{"approval":{"type":"string"}},"required":["approval"],"additionalProperties":false}));
     let mut result = Vec::new();
     for &mode in &mandate.orchestration {
-        if !crate::work::contracts::orchestration_compiled(mode)
+        if !crate::work::model::orchestration_compiled(mode)
             || runtime.graph_services.get().is_none()
             || !runtime
                 .host_features
@@ -186,6 +182,44 @@ impl ChildRequest {
 }
 
 impl ChildTool {
+    fn open_child(
+        &self,
+        id: &str,
+        tools: &BTreeSet<String>,
+        root: &ExecutionHandle,
+        ctx: &ToolInvocationContext,
+    ) -> anyhow::Result<(ExecutionHandle, GraphEngine, Vec<ToolContract>)> {
+        let child = root.child(id, tools).map_err(NoToolEffect::new)?;
+        let snapshot = ctx
+            .tool_snapshot()
+            .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
+            .for_child(child.clone())?;
+        let contracts = tool_set_contracts(&snapshot)?;
+        let services = self
+            .runtime
+            .graph_services
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?;
+        let planner = Arc::new(LlmGraphPlanner::for_work(
+            services.router.clone(),
+            child.clone(),
+        ));
+        let engine = GraphEngine::new(
+            GraphStore::new(self.runtime.runtime.clone()),
+            Arc::new(WorkNodeExecutor {
+                context: services.context.clone(),
+                sources: self.input.guard_sources(),
+                registry: services.registry.clone(),
+                router: services.router.clone(),
+                tools: snapshot,
+                lease: child.clone(),
+            }),
+        )
+        .with_feature_snapshot(child.features().clone())
+        .with_planner(planner);
+        Ok((child, engine, contracts))
+    }
+
     async fn start(&self, raw: &Value, ctx: &ToolInvocationContext) -> anyhow::Result<Value> {
         let root = ctx
             .execution
@@ -198,24 +232,6 @@ impl ChildTool {
             .filter(|id| !id.is_empty() && id.len() <= 512)
             .ok_or_else(|| anyhow::anyhow!("missing stable parent invocation"))?;
         let req = ChildRequest::parse(raw).map_err(NoToolEffect::new)?;
-        let services = self
-            .runtime
-            .graph_services
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("work graph services missing"))?;
-        let serial = {
-            let mut guards = services.serial.lock().unwrap_or_else(|e| e.into_inner());
-            guards.retain(|_, gate| gate.strong_count() != 0);
-            let weak = guards
-                .entry(self.input.run.work.expect("work input").work_id)
-                .or_default();
-            weak.upgrade().unwrap_or_else(|| {
-                let gate = Arc::new(tokio::sync::Mutex::new(()));
-                *weak = Arc::downgrade(&gate);
-                gate
-            })
-        };
-        let _serial = serial.lock().await;
         root.validate_run(root.run())?;
         let binding = self.input.run.work.expect("work input");
         if let Some(resume) = &req.resume_child {
@@ -223,9 +239,9 @@ impl ChildTool {
         }
         let id = format!(
             "wg-{}",
-            super::engine::digest(&(&self.input.run.run_id, invocation))?
+            super::runtime::digest(&(&self.input.run.run_id, invocation))?
         );
-        let child = root.child(&id, &req.tools).map_err(NoToolEffect::new)?;
+        let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx)?;
         let owner = WorkGraphOwner {
             tool_roles: Some(
                 req.tools
@@ -241,27 +257,12 @@ impl ChildTool {
             spec_revision: self.input.spec_revision,
             control_revision: self.input.control_revision,
             environment_id: self.input.environment_id.clone(),
-            request_digest: super::engine::digest(&(self.mode, raw))?,
+            request_digest: super::runtime::digest(&(self.mode, raw))?,
         };
-        let snapshot = ctx
-            .tool_snapshot()
-            .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
-            .for_child(child.clone())?;
-        let contracts = tool_set_contracts(&snapshot)?;
-        let planner = Arc::new(LlmGraphPlanner::for_work(
-            services.router.clone(),
-            child.clone(),
-        ));
-        let engine = self.engine(&owner, child, snapshot, planner);
+        let engine = engine.with_work(owner.clone(), child);
         if let Some(found) = engine.store().get_run(&id)? {
             anyhow::ensure!(
-                found.value.work_owner.as_ref().is_some_and(|saved| {
-                    let mut expected = owner.clone();
-                    if saved.tool_roles.is_none() {
-                        expected.tool_roles = None;
-                    }
-                    saved == &expected
-                }),
+                found.value.work_owner.as_ref() == Some(&owner),
                 "conflicting parent invocation"
             );
             // A replay observes the original execution; it cannot obtain a second driver.
@@ -321,7 +322,7 @@ impl ChildTool {
         invocation: &str,
     ) -> anyhow::Result<Value> {
         let binding = self.input.run.work.expect("work input");
-        let store = GraphStore::new(self.runtime.engine.runtime.clone());
+        let store = GraphStore::new(self.runtime.runtime.clone());
         let run = store
             .get_run(id)?
             .ok_or_else(|| anyhow::anyhow!("unknown child"))?
@@ -338,45 +339,28 @@ impl ChildTool {
                 && owner.mode == self.mode,
             "child no longer matches active work, specification or environment"
         );
-        if self.input.resume_child.is_some() {
-            anyhow::ensure!(
-                self.input.resume_child.as_deref() == Some(id)
-                    && self.input.predecessor_run.as_deref() == Some(owner.root_run_id.as_str())
-                    && owner.control_revision == self.input.control_revision,
-                "recovered child checkpoint changed"
-            );
-        }
-        let child = root.child(id, &owner.tools)?;
+        let (child, engine, _) = self.open_child(id, &owner.tools, root, ctx)?;
+        let roles = owner
+            .tool_roles
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing child tool roles"))?;
         anyhow::ensure!(
-            owner.tools.iter().all(|name| {
-                let saved = match &owner.tool_roles {
-                    Some(roles) => roles.get(name).copied(),
-                    None => Some(WorkToolRole::legacy(name)),
-                };
-                saved == child.role(name)
-            }),
+            owner
+                .tools
+                .iter()
+                .all(|name| roles.get(name).copied() == child.role(name)),
             "child tool operation changed since creation"
         );
-        let snap = ctx
-            .tool_snapshot()
-            .ok_or_else(|| anyhow::anyhow!("missing parent snapshot"))?
-            .for_child(child.clone())?;
-        let planner = Arc::new(LlmGraphPlanner::for_work(
-            self.runtime.graph_services.get().unwrap().router.clone(),
-            child.clone(),
-        ));
-        let engine = self.engine(owner, child, snap, planner);
+        let engine = engine.with_work(owner.clone(), child);
         if let Some(decision) = pending_decision(&run) {
-            let state = self.runtime.engine.store.work(binding.work_id)?;
+            let state = self.runtime.store.work(binding.work_id)?;
             let key =
                 super::store::numbered(binding.work_id, "attention", state.attention_sequence);
             let answered = self
                 .runtime
-                .engine
                 .store
                 .get::<super::Attention>(&key)?
-                .and_then(|row| {
-                    let a = row.value;
+                .and_then(|a| {
                     match (a.status, a.child_answer) {
                         (super::AttentionStatus::Answered { source, .. }, Some(answer))
                             if a.child.as_ref() == Some(&decision)
@@ -404,33 +388,6 @@ impl ChildTool {
         }
         let run = engine.drive_work(id).await?;
         self.result(&run, invocation)
-    }
-    fn engine(
-        &self,
-        owner: &WorkGraphOwner,
-        child: ExecutionHandle,
-        tools: crate::tools::registry::ToolSetSnapshot,
-        planner: Arc<LlmGraphPlanner>,
-    ) -> GraphEngine {
-        let services = self
-            .runtime
-            .graph_services
-            .get()
-            .expect("work graph services");
-        GraphEngine::new(
-            GraphStore::new(self.runtime.engine.runtime.clone()),
-            Arc::new(WorkNodeExecutor {
-                context: services.context.clone(),
-                sources: self.input.guard_sources(),
-                registry: services.registry.clone(),
-                router: services.router.clone(),
-                tools,
-                lease: child.clone(),
-            }),
-        )
-        .with_feature_snapshot(child.features().clone())
-        .with_work(owner.clone(), child)
-        .with_planner(planner)
     }
 }
 #[async_trait::async_trait]
@@ -516,22 +473,17 @@ impl WorkRuntime {
                 })?
                 .pin)
         };
-        let question = save("question", question)?;
-        let choices = choices
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| save(&format!("choice/{i}"), v.into()))
-            .collect::<anyhow::Result<_>>()?;
+        let choices: Vec<String> = choices.into_iter().map(Into::into).collect();
         let body = save(
             "body",
             format!("子执行 {} 正在等待人工核对。", child.execution_id),
         )?;
-        let state = self.engine.store.work(binding.work_id)?;
-        self.engine.internal(InternalCommand {
-            operation_id: super::context::operation(&identity),
-            work_id: binding.work_id,
-            expected_revision: state.revision,
-            action: InternalAction::Report {
+        let state = self.store.work(binding.work_id)?;
+        self.internal(
+            binding.work_id,
+            state.revision,
+            super::context::operation(&identity),
+            InternalAction::Report {
                 binding,
                 run_id: input.run.run_id.clone(),
                 proposal: ReportDraft {
@@ -546,7 +498,7 @@ impl WorkRuntime {
                     },
                 },
             },
-        })?;
+        )?;
         self.wake.notify_one();
         Ok(child_result(run))
     }
@@ -616,7 +568,6 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
                 } else {
                     EdgeWhen::Always
                 },
-                priority: 0,
             })
         }
         approved = matches!(kind, NodeKind::Approval { .. });
@@ -629,7 +580,6 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
             idempotency_key: None,
             retry_policy: Default::default(),
             timeout_ms: None,
-            postcondition: None,
         });
     }
     GraphDefinition {
@@ -647,20 +597,30 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
 }
 
 pub(super) fn read_decision(
-    engine: &super::WorkEngine,
+    runtime: &super::WorkRuntime,
     source: &mmdb::context::RecordPin,
     child: &ChildDecision,
 ) -> WorkResult<bool> {
-    let page = super::text::text_page(engine, source, 0, 64 * 1024)?;
+    let page = runtime
+        .database
+        .context(runtime.access.clone())
+        .map_err(WorkError::SourceUnavailable)?
+        .read_payload(source, 0, 64 * 1024)
+        .map_err(WorkError::SourceUnavailable)?;
     if page.next_offset.is_some() {
         return Err(WorkError::LimitExceeded);
     }
     let raw = String::from_utf8(page.bytes)
         .map_err(|_| WorkError::Invalid("invalid decision encoding"))?;
-    let answer = match serde_json::from_str::<super::runtime::IntakeRequest>(&raw) {
-        Ok(super::runtime::IntakeRequest::Command(_, cmd)) => cmd.text,
-        _ => raw,
-    };
+    let answer = serde_json::from_str::<super::WorkCommandRequest>(&raw)
+        .map(|cmd| cmd.text)
+        .or_else(|_| {
+            serde_json::from_str::<super::runtime::IntakeRequest>(&raw).map(|req| match req {
+                super::runtime::IntakeRequest::Command(_, cmd) => cmd.text,
+                super::runtime::IntakeRequest::Create(v) => v.spec.goal,
+            })
+        })
+        .unwrap_or(raw);
     match (child.reason, answer.trim()) {
         (GraphSuspensionReason::Approval, "批准")
         | (GraphSuspensionReason::EffectUnknown, "确认已发生") => Ok(true),
@@ -669,7 +629,7 @@ pub(super) fn read_decision(
         _ => Err(WorkError::Invalid("请使用此节点列出的确切选项回答")),
     }
 }
-impl super::WorkEngine {
+impl super::WorkRuntime {
     pub(super) fn retire_withdrawn_children(
         &self,
         change: &mut super::model::Change,
@@ -732,14 +692,9 @@ impl super::WorkEngine {
                         .runtime
                         .tool_receipts(&round.run_id, cursor.as_deref())
                         .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-                    for call in calls {
-                        if call.terminal
-                            && call
-                                .outcome
-                                .is_some_and(|o| o != ToolOutcome::EffectUnknown)
-                        {
-                            continue;
-                        }
+                    for call in calls.into_iter().filter(|c| {
+                        !c.terminal || c.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown)
+                    }) {
                         if call.id != owner.invocation_id
                             || round.run_id != owner.root_run_id
                             || !matches!(call.name.as_str(), "delegate" | "work_graph")
@@ -760,16 +715,25 @@ impl super::WorkEngine {
             }
         }
     }
+    pub(super) fn active_children(
+        &self,
+        work_id: miumiu_core::WorkId,
+        cycle_no: u64,
+    ) -> WorkResult<Vec<GraphRun>> {
+        Ok(GraphStore::new(self.runtime.clone())
+            .work_children(work_id, cycle_no)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))?
+            .into_iter()
+            .filter(|g| {
+                !matches!(
+                    g.status,
+                    GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
+                )
+            })
+            .collect())
+    }
     pub(super) fn check_child_settlement(&self, state: &super::model::WorkState) -> WorkResult<()> {
-        let children = GraphStore::new(self.runtime.clone())
-            .work_children(state.work_id, state.cycle_no)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        if children.iter().any(|g| {
-            !matches!(
-                g.status,
-                GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
-            )
-        }) {
+        if !self.active_children(state.work_id, state.cycle_no)?.is_empty() {
             return Err(WorkError::Blocked(
                 "child graph requires settlement before delivery or cleanup",
             ));
@@ -779,16 +743,8 @@ impl super::WorkEngine {
 }
 impl WorkRuntime {
     pub(super) fn graph_guidance(&self, id: miumiu_core::WorkId, cycle: u64) -> WorkResult<String> {
-        let children = GraphStore::new(self.engine.runtime.clone())
-            .work_children(id, cycle)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        let pending = children.iter().find(|g| {
-            !matches!(
-                g.status,
-                GraphRunStatus::Completed | GraphRunStatus::Cancelled | GraphRunStatus::Failed
-            )
-        });
-        Ok(if let Some(run) = pending {
+        let active = self.active_children(id, cycle)?;
+        Ok(if let Some(run) = active.first() {
             format!("Continue existing child {} by calling {} with only resume_child set to its ID. The work driver applies the human decision; do not interpret or invent one.", run.run_id,if run.work_owner.as_ref().is_some_and(|o|o.mode==WorkOrchestration::Delegate){"delegate"}else{"work_graph"})
         } else {
             String::from("When authorized, use work_graph for a multi-step plan or delegate for a single child task. Honor an explicit orchestration request. Only the root submits the final report.")

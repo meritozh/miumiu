@@ -58,228 +58,73 @@ pub(crate) struct SlashRegistry {
     entries: Vec<SlashEntry>,
 }
 
+const DEFAULT_COMMANDS: &[(&str, &str, SlashCommand, bool)] = &[
+    ("help", "Show slash command help", SlashCommand::Help, false),
+    ("harness", "Inspect or select the execution harness", SlashCommand::Harness, true),
+    ("model", "Choose the chat model", SlashCommand::Model, true),
+    ("abort", "Abort the current turn", SlashCommand::Abort, false),
+    ("panel", "Toggle runtime details", SlashCommand::Panel, false),
+    ("details", "Toggle runtime details", SlashCommand::Panel, false),
+    ("status", "Show runtime status", SlashCommand::Status, false),
+    ("memory", "Recall memories or retract one by typed id", SlashCommand::Memory, true),
+    ("logs", "Show recent turns or tool calls", SlashCommand::Logs, true),
+    ("reload", "Hot-reload config, standing orders, and MCP servers", SlashCommand::Reload, false),
+    ("tasks", "Show background task snapshot", SlashCommand::Tasks, false),
+    ("sessions", "Browse and resume conversations", SlashCommand::Sessions, false),
+    ("resume", "Browse and resume conversations", SlashCommand::Sessions, false),
+    ("continue", "Browse and resume conversations", SlashCommand::Sessions, false),
+    ("export", "Export the current transcript as Markdown", SlashCommand::Export, true),
+    ("undo", "Undo the last visible user turn", SlashCommand::Undo, false),
+    ("redo", "Redo the last undone user turn", SlashCommand::Redo, false),
+    ("compact", "Compact older conversation context", SlashCommand::Compact, false),
+    ("thinking", "Toggle reasoning blocks in the transcript", SlashCommand::Thinking, false),
+    ("exit", "Leave the TUI", SlashCommand::Exit, false),
+    ("quit", "Leave the TUI", SlashCommand::Exit, false),
+    ("q", "Leave the TUI", SlashCommand::Exit, false),
+    ("clear", "Clear transcript and reset agent history", SlashCommand::Clear, false),
+    ("new", "Start a fresh session", SlashCommand::New, false),
+    ("session", "Show, switch, or create a session", SlashCommand::Session, true),
+    ("tools", "List available tools", SlashCommand::Tools, false),
+    ("tool", "Inspect a tool schema", SlashCommand::Tool, true),
+    ("agents", "List available agents", SlashCommand::Agents, false),
+    ("agent", "Set the active @agent", SlashCommand::Agent, true),
+    ("skills", "List available skills", SlashCommand::Skills, false),
+    ("skill", "Set the active skill", SlashCommand::Skill, true),
+    ("providers", "List providers with key source", SlashCommand::Providers, false),
+    ("models", "List catalog models (optionally filtered by provider)", SlashCommand::Models, true),
+    ("workflows", "List available Rhai workflow scripts", SlashCommand::Workflows, false),
+    ("workflow", "Run a Rhai workflow script by name", SlashCommand::Workflow, true),
+    ("history", "List original history positions for this session", SlashCommand::History, true),
+    ("source", "Read an original: /source <sequence> [offset]", SlashCommand::Source, true),
+    ("graph", "Plan, inspect, and control durable graph runs", SlashCommand::Graph, true),
+    ("template", "List or run published graph workflow templates", SlashCommand::Template, true),
+];
+
 impl SlashRegistry {
     pub(crate) fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-
-    pub(crate) fn register_command(
-        &mut self,
-        name: &str,
-        description: &str,
-        command: SlashCommand,
-        accepts_argument: bool,
-    ) {
-        self.entries.push(SlashEntry {
-            name: name.to_string(),
-            description: description.to_string(),
-            kind: SlashEntryKind::Command(command),
-            accepts_argument,
-            source: "Command",
-        });
-    }
-
-    pub(crate) fn register_skill(&mut self, skill: &SkillEntry) {
-        self.entries.push(SlashEntry {
-            name: skill.name.clone(),
-            description: skill.preview.clone(),
-            kind: SlashEntryKind::Skill {
-                skill_name: skill.name.clone(),
-            },
-            accepts_argument: true,
-            source: "Skill",
-        });
+        Self { entries: Vec::new() }
     }
 
     pub(crate) fn register_defaults(mut self, skills: &[SkillEntry]) -> Self {
-        self.register_command("help", "Show slash command help", SlashCommand::Help, false);
-        self.register_command(
-            "harness",
-            "Inspect or select the execution harness",
-            SlashCommand::Harness,
-            true,
-        );
-        self.register_command("model", "Choose the chat model", SlashCommand::Model, true);
-        self.register_command(
-            "abort",
-            "Abort the current turn",
-            SlashCommand::Abort,
-            false,
-        );
-        self.register_command(
-            "panel",
-            "Toggle runtime details",
-            SlashCommand::Panel,
-            false,
-        );
-        self.register_command(
-            "details",
-            "Toggle runtime details",
-            SlashCommand::Panel,
-            false,
-        );
-        self.register_command("status", "Show runtime status", SlashCommand::Status, false);
-        self.register_command(
-            "memory",
-            "Recall memories or retract one by typed id",
-            SlashCommand::Memory,
-            true,
-        );
-        self.register_command(
-            "logs",
-            "Show recent turns or tool calls",
-            SlashCommand::Logs,
-            true,
-        );
-        self.register_command(
-            "reload",
-            "Hot-reload config, standing orders, and MCP servers",
-            SlashCommand::Reload,
-            false,
-        );
-        self.register_command(
-            "tasks",
-            "Show background task snapshot",
-            SlashCommand::Tasks,
-            false,
-        );
-        self.register_command(
-            "sessions",
-            "Browse and resume conversations",
-            SlashCommand::Sessions,
-            false,
-        );
-        self.register_command(
-            "resume",
-            "Browse and resume conversations",
-            SlashCommand::Sessions,
-            false,
-        );
-        self.register_command(
-            "continue",
-            "Browse and resume conversations",
-            SlashCommand::Sessions,
-            false,
-        );
-        self.register_command(
-            "export",
-            "Export the current transcript as Markdown",
-            SlashCommand::Export,
-            true,
-        );
-        self.register_command(
-            "undo",
-            "Undo the last visible user turn",
-            SlashCommand::Undo,
-            false,
-        );
-        self.register_command(
-            "redo",
-            "Redo the last undone user turn",
-            SlashCommand::Redo,
-            false,
-        );
-        self.register_command(
-            "compact",
-            "Compact older conversation context",
-            SlashCommand::Compact,
-            false,
-        );
-        self.register_command(
-            "thinking",
-            "Toggle reasoning blocks in the transcript",
-            SlashCommand::Thinking,
-            false,
-        );
-        self.register_command("exit", "Leave the TUI", SlashCommand::Exit, false);
-        self.register_command("quit", "Leave the TUI", SlashCommand::Exit, false);
-        self.register_command("q", "Leave the TUI", SlashCommand::Exit, false);
-        self.register_command(
-            "clear",
-            "Clear transcript and reset agent history",
-            SlashCommand::Clear,
-            false,
-        );
-        self.register_command("new", "Start a fresh session", SlashCommand::New, false);
-        self.register_command(
-            "session",
-            "Show, switch, or create a session",
-            SlashCommand::Session,
-            true,
-        );
-        self.register_command("tools", "List available tools", SlashCommand::Tools, false);
-        self.register_command("tool", "Inspect a tool schema", SlashCommand::Tool, true);
-        self.register_command(
-            "agents",
-            "List available agents",
-            SlashCommand::Agents,
-            false,
-        );
-        self.register_command("agent", "Set the active @agent", SlashCommand::Agent, true);
-        self.register_command(
-            "skills",
-            "List available skills",
-            SlashCommand::Skills,
-            false,
-        );
-        self.register_command("skill", "Set the active skill", SlashCommand::Skill, true);
-        self.register_command(
-            "providers",
-            "List providers with key source",
-            SlashCommand::Providers,
-            false,
-        );
-        self.register_command(
-            "models",
-            "List catalog models (optionally filtered by provider)",
-            SlashCommand::Models,
-            true,
-        );
-        self.register_command(
-            "workflows",
-            "List available Rhai workflow scripts",
-            SlashCommand::Workflows,
-            false,
-        );
-        self.register_command(
-            "workflow",
-            "Run a Rhai workflow script by name",
-            SlashCommand::Workflow,
-            true,
-        );
-        self.register_command(
-            "history",
-            "List original history positions for this session",
-            SlashCommand::History,
-            true,
-        );
-        self.register_command(
-            "source",
-            "Read an original: /source <sequence> [offset]",
-            SlashCommand::Source,
-            true,
-        );
-        self.register_command(
-            "graph",
-            "Plan, inspect, and control durable graph runs",
-            SlashCommand::Graph,
-            true,
-        );
-        self.register_command(
-            "template",
-            "List or run published graph workflow templates",
-            SlashCommand::Template,
-            true,
-        );
-
-        for skill in skills {
-            self.register_skill(skill);
+        for &(name, description, command, accepts_argument) in DEFAULT_COMMANDS {
+            self.entries.push(SlashEntry {
+                name: name.to_string(),
+                description: description.to_string(),
+                kind: SlashEntryKind::Command(command),
+                accepts_argument,
+                source: "Command",
+            });
         }
-
-        self.entries
-            .sort_by(|left, right| left.name.cmp(&right.name));
+        for skill in skills {
+            self.entries.push(SlashEntry {
+                name: skill.name.clone(),
+                description: skill.preview.clone(),
+                kind: SlashEntryKind::Skill { skill_name: skill.name.clone() },
+                accepts_argument: true,
+                source: "Skill",
+            });
+        }
+        self.entries.sort_by(|left, right| left.name.cmp(&right.name));
         self
     }
 

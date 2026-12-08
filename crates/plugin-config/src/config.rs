@@ -1,6 +1,6 @@
 use crate::load_llm_config;
 use crate::RuntimePaths;
-use miumiu_contracts::llm::{ProviderId, REQUIRED_TASK_TYPES};
+use miumiu_contracts::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
 use miumiu_contracts::mcp::McpStdioConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -195,78 +195,62 @@ pub struct PluginsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct WorkflowsConfig {
-    #[serde(default)]
     pub paths: Vec<String>,
-    #[serde(default = "default_workflow_tick_secs")]
     pub tick_interval_secs: u64,
 }
 
 impl Default for WorkflowsConfig {
     fn default() -> Self {
-        Self {
-            paths: Vec::new(),
-            tick_interval_secs: default_workflow_tick_secs(),
-        }
+        Self { paths: Vec::new(), tick_interval_secs: 60 }
     }
 }
 
-fn default_workflow_tick_secs() -> u64 {
-    60
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct DaemonConfig {
     /// Optional bearer token for HTTP authentication. When set, all daemon
     /// endpoints require `Authorization: Bearer <token>`. Leave empty to
     /// disable auth (only safe on single-user machines with no remote access).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_token: Option<String>,
     /// TCP port for the daemon HTTP server.
-    #[serde(default = "default_daemon_port")]
     pub port: u16,
     /// Maximum number of concurrent chat sessions before eviction kicks in.
-    #[serde(default = "default_max_sessions")]
     pub max_sessions: usize,
     /// How long (seconds) a session can be idle before it's evicted by the
     /// periodic cleanup. Sessions are marked active on each turn start.
     /// Defaults to 3600 (1 hour).
-    #[serde(default = "default_session_idle_timeout_secs")]
     pub session_idle_timeout_secs: u64,
     /// How often (seconds) the daemon runs idle-session cleanup.
     /// Defaults to 300 (5 minutes).
-    #[serde(default = "default_session_cleanup_interval_secs")]
     pub session_cleanup_interval_secs: u64,
+}
+
+impl DaemonConfig {
+    pub fn effective_auth_token(&self) -> Option<String> {
+        self.auth_token
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MIUMIU_DAEMON_TOKEN")
+                    .ok()
+                    .filter(|t| !t.is_empty())
+            })
+    }
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             auth_token: None,
-            port: default_daemon_port(),
-            max_sessions: default_max_sessions(),
-            session_idle_timeout_secs: default_session_idle_timeout_secs(),
-            session_cleanup_interval_secs: default_session_cleanup_interval_secs(),
+            port: 3141,
+            max_sessions: 50,
+            session_idle_timeout_secs: 3600,
+            session_cleanup_interval_secs: 300,
         }
     }
-}
-
-fn default_daemon_port() -> u16 {
-    3141
-}
-
-fn default_max_sessions() -> usize {
-    50
-}
-
-fn default_session_idle_timeout_secs() -> u64 {
-    3600
-}
-
-fn default_session_cleanup_interval_secs() -> u64 {
-    300
 }
 
 #[derive(Debug)]
@@ -275,22 +259,77 @@ pub enum LoadConfigResult {
     StubWritten { path: String },
 }
 
+fn read_config_json(paths: &RuntimePaths) -> Result<Option<serde_json::Value>, ConfigError> {
+    let raw = match std::fs::read_to_string(&paths.config) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(ConfigError::Io(error)),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|error| ConfigError::InvalidJson {
+            path: paths.config.clone(),
+            reason: error.to_string(),
+        })
+}
+
+pub fn read_configured_appearance(paths: &RuntimePaths) -> Option<String> {
+    read_config_json(paths)
+        .ok()
+        .flatten()?
+        .get("desktop")?
+        .get("appearance")?
+        .as_str()
+        .filter(|s| matches!(*s, "system" | "light" | "dark"))
+        .map(str::to_owned)
+}
+
+fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
+    if !(1..=4).contains(&work.max_active_work) {
+        return Err(ConfigError::Validation(
+            "work.maxActiveWork must be an integer between 1 and 4".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_daemon_config(config: &DaemonConfig, check_bounds: bool) -> Result<(), ConfigError> {
+    if config.port == 0 {
+        return Err(ConfigError::Validation("daemon.port must be a valid port (1-65535)".into()));
+    }
+    if config.auth_token.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        return Err(ConfigError::Validation("daemon.authToken must not be empty when set".into()));
+    }
+    if check_bounds {
+        if config.max_sessions == 0 || config.max_sessions > 1000 {
+            return Err(ConfigError::Validation(format!(
+                "daemon.maxSessions must be between 1 and 1000, got {}",
+                config.max_sessions
+            )));
+        }
+        if config.session_idle_timeout_secs == 0 || config.session_idle_timeout_secs > 86400 * 7 {
+            return Err(ConfigError::Validation(format!(
+                "daemon.sessionIdleTimeoutSecs must be between 1 and 604800, got {}",
+                config.session_idle_timeout_secs
+            )));
+        }
+        if config.session_cleanup_interval_secs == 0 || config.session_cleanup_interval_secs > 3600 {
+            return Err(ConfigError::Validation(format!(
+                "daemon.sessionCleanupIntervalSecs must be between 1 and 3600, got {}",
+                config.session_cleanup_interval_secs
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Read only the Agent Plugins portion of config.json. Inspection commands use
 /// this narrow path so plugin validation does not require an LLM credential or
 /// start plugin MCP processes.
 pub fn load_plugins_config(paths: &RuntimePaths) -> Result<PluginsConfig, ConfigError> {
-    let raw = match std::fs::read_to_string(&paths.config) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PluginsConfig::default());
-        }
-        Err(error) => return Err(ConfigError::Io(error)),
+    let Some(parsed) = read_config_json(paths)? else {
+        return Ok(PluginsConfig::default());
     };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|error| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: error.to_string(),
-        })?;
     parsed
         .get("plugins")
         .cloned()
@@ -305,7 +344,10 @@ pub fn load_plugins_config(paths: &RuntimePaths) -> Result<PluginsConfig, Config
 
 /// Read only daemon connection settings for local CLI forwarding. This path
 /// does not validate LLM credentials or mutate a missing configuration file.
-fn work_config(parsed: &serde_json::Value) -> Result<WorkConfig, ConfigError> {
+pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigError> {
+    let Some(parsed) = read_config_json(paths)? else {
+        return Ok(DaemonConfig::default());
+    };
     let work: WorkConfig = parsed
         .get("work")
         .cloned()
@@ -313,28 +355,7 @@ fn work_config(parsed: &serde_json::Value) -> Result<WorkConfig, ConfigError> {
         .transpose()
         .map_err(|e| ConfigError::Validation(format!("work configuration: {e}")))?
         .unwrap_or_default();
-    if !(1..=4).contains(&work.max_active_work) {
-        return Err(ConfigError::Validation(
-            "work.maxActiveWork must be an integer between 1 and 4".into(),
-        ));
-    }
-    Ok(work)
-}
-
-pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigError> {
-    let raw = match std::fs::read_to_string(&paths.config) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DaemonConfig::default());
-        }
-        Err(error) => return Err(ConfigError::Io(error)),
-    };
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|error| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: error.to_string(),
-        })?;
-    work_config(&parsed)?;
+    validate_work_config(&work)?;
     let config: DaemonConfig = parsed
         .get("daemon")
         .cloned()
@@ -345,75 +366,51 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
             reason: format!("daemon config: {error}"),
         })?
         .unwrap_or_default();
-    if config.port == 0 {
-        return Err(ConfigError::Validation(
-            "daemon.port must be a valid port (1-65535)".into(),
-        ));
-    }
-    if config
-        .auth_token
-        .as_ref()
-        .is_some_and(|token| token.trim().is_empty())
-    {
-        return Err(ConfigError::Validation(
-            "daemon.authToken must not be empty when set".into(),
-        ));
-    }
+    validate_daemon_config(&config, false)?;
     Ok(config)
 }
 
-fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile) -> serde_json::Value {
-    let agents = AgentProfilesConfig::from_profile(default_profile.clone());
-    serde_json::json!({
-        "llm": {
-            "providers": {
-                "openrouter": { "apiKey": "" }
-            },
-            "routing": {
-                "chat": {
-                    "provider": "openrouter",
-                    "model": "nvidia/nemotron-3-super-120b-a12b:free"
+pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile) -> serde_json::Value {
+    let route = |model: &str| RouteConfig {
+        provider: "openrouter".into(),
+        model: model.into(),
+        fallback: None,
+        reasoning_effort: None,
+    };
+    let cfg = AppConfig {
+        harness_advisor: false,
+        disabled_harnesses: Vec::new(),
+        shadow_planner_enabled: false,
+        llm: LlmConfig {
+            providers: HashMap::from([(
+                "openrouter".into(),
+                LlmProviderConfig {
+                    api_key: Some("".into()),
+                    ..Default::default()
                 },
-                "memory_dream": {
-                    "provider": "openrouter",
-                    "model": "meta-llama/llama-3.1-8b-instruct:free"
-                },
-                "memory_lawyer": {
-                    "provider": "openrouter",
-                    "model": "meta-llama/llama-3.1-8b-instruct:free"
-                },
-                "general": {
-                    "provider": "openrouter",
-                    "model": "nvidia/nemotron-3-super-120b-a12b:free"
-                }
-            },
-            "memoryInference": {
-                "trustedProviders": []
-            }
+            )]),
+            routing: HashMap::from([
+                (TaskType::Chat, route("nvidia/nemotron-3-super-120b-a12b:free")),
+                (TaskType::MemoryDream, route("meta-llama/llama-3.1-8b-instruct:free")),
+                (TaskType::MemoryLawyer, route("meta-llama/llama-3.1-8b-instruct:free")),
+                (TaskType::General, route("nvidia/nemotron-3-super-120b-a12b:free")),
+            ]),
+            enabled_providers: None,
+            disabled_providers: Vec::new(),
+            memory_inference: Default::default(),
         },
-        "agents": agents,
-        "mcp": {
-            "servers": {}
-        },
-        "skills": {
-            "roots": []
-        },
-        "plugins": {
-            "paths": []
-        },
-        "work":{"maxActiveWork":1},
-        "workflows": {
-            "paths": [],
-            "tickIntervalSecs": 60
-        },
-        "standingOrders": [],
-        "daemon": {
-            "port": 3141,
-            "maxSessions": 50,
-            "sessionIdleTimeoutSecs": 3600,
-            "sessionCleanupIntervalSecs": 300
-        }
-    })
+        agents: AgentProfilesConfig::from_profile(default_profile.clone()),
+        workspace_root: None,
+        desktop: DesktopConfig::default(),
+        mcp: McpConfig::default(),
+        skills: SkillsConfig::default(),
+        plugins: PluginsConfig::default(),
+        workflows: WorkflowsConfig::default(),
+        work: WorkConfig::default(),
+        standing_orders: Vec::new(),
+        daemon: DaemonConfig::default(),
+    };
+    serde_json::to_value(cfg).expect("stub config is always valid JSON")
 }
 
 fn env_key_name(provider: &str) -> String {
@@ -459,162 +456,68 @@ pub fn load_config_for_profile(
     load_config_impl(paths, default_profile, true)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct RawAppConfig {
+    harness_advisor: bool,
+    disabled_harnesses: Vec<String>,
+    shadow_planner_enabled: bool,
+    agents: Option<AgentProfilesConfig>,
+    workspace_root: Option<String>,
+    desktop: DesktopConfig,
+    mcp: McpConfig,
+    skills: SkillsConfig,
+    plugins: PluginsConfig,
+    workflows: WorkflowsConfig,
+    work: WorkConfig,
+    standing_orders: Vec<serde_json::Value>,
+    daemon: DaemonConfig,
+}
+
 fn load_config_impl(
     paths: &RuntimePaths,
     default_profile: &miumiu_core::profiles::FeatureProfile,
     require_agents: bool,
 ) -> Result<LoadConfigResult, ConfigError> {
-    let raw = match std::fs::read_to_string(&paths.config) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let json = serde_json::to_string_pretty(&stub_config_json(default_profile))
-                .expect("stub config is always valid JSON");
-            std::fs::write(&paths.config, format!("{}\n", json))?;
-            return Ok(LoadConfigResult::StubWritten {
-                path: paths.config.clone(),
-            });
-        }
-        Err(e) => return Err(ConfigError::Io(e)),
+    let Some(parsed) = read_config_json(paths)? else {
+        let json = serde_json::to_string_pretty(&stub_config_json(default_profile))
+            .expect("stub config is always valid JSON");
+        std::fs::write(&paths.config, format!("{json}\n"))?;
+        return Ok(LoadConfigResult::StubWritten { path: paths.config.clone() });
     };
 
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: e.to_string(),
-        })?;
-
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
-    let agents_value = parsed.get("agents").cloned();
-    if require_agents && agents_value.is_none() {
+    let raw_cfg: RawAppConfig = serde_json::from_value(parsed).map_err(|e| ConfigError::InvalidJson {
+        path: paths.config.clone(),
+        reason: e.to_string(),
+    })?;
+    if require_agents && raw_cfg.agents.is_none() {
         return Err(ConfigError::Validation(
-            "config v2 requires an `agents` section; regenerate config.json for the selected bundle"
-                .to_string(),
+            "config v2 requires an `agents` section; regenerate config.json for the selected bundle".into(),
         ));
     }
-    let agents: AgentProfilesConfig = match agents_value
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("agents config: {error}"),
-        })? {
+    let agents = match raw_cfg.agents {
         Some(agents) => agents,
         None => AgentProfilesConfig::for_legacy_config(default_profile)?,
     };
     agents.validate()?;
-    let workspace_root = parsed
-        .get("workspaceRoot")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-
-    let mcp: McpConfig = parsed
-        .get("mcp")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("mcp config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    let skills: SkillsConfig = parsed
-        .get("skills")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("skills config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    let plugins: PluginsConfig = parsed
-        .get("plugins")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("plugins config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    let workflows: WorkflowsConfig = parsed
-        .get("workflows")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("workflows config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    let standing_orders: Vec<serde_json::Value> = parsed
-        .get("standingOrders")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("standingOrders config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    let work = work_config(&parsed)?;
-    let daemon: DaemonConfig = parsed
-        .get("daemon")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("daemon config: {e}"),
-        })?
-        .unwrap_or_default();
-
-    // Validate numeric config bounds.
-    if workflows.tick_interval_secs == 0 || workflows.tick_interval_secs > 86400 {
+    validate_work_config(&raw_cfg.work)?;
+    if raw_cfg.workflows.tick_interval_secs == 0 || raw_cfg.workflows.tick_interval_secs > 86400 {
         return Err(ConfigError::Validation(format!(
             "workflows.tickIntervalSecs must be between 1 and 86400, got {}",
-            workflows.tick_interval_secs
+            raw_cfg.workflows.tick_interval_secs
         )));
     }
-    if daemon.port == 0 {
-        return Err(ConfigError::Validation(
-            "daemon.port must be a valid port (1-65535)".into(),
-        ));
-    }
-    if daemon.max_sessions == 0 || daemon.max_sessions > 1000 {
-        return Err(ConfigError::Validation(format!(
-            "daemon.maxSessions must be between 1 and 1000, got {}",
-            daemon.max_sessions
-        )));
-    }
-    if let Some(ref token) = daemon.auth_token {
-        if token.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "daemon.authToken must not be empty when set".into(),
-            ));
-        }
-    }
-    if daemon.session_idle_timeout_secs == 0 || daemon.session_idle_timeout_secs > 86400 * 7 {
-        return Err(ConfigError::Validation(format!(
-            "daemon.sessionIdleTimeoutSecs must be between 1 and 604800, got {}",
-            daemon.session_idle_timeout_secs
-        )));
-    }
-    if daemon.session_cleanup_interval_secs == 0 || daemon.session_cleanup_interval_secs > 3600 {
-        return Err(ConfigError::Validation(format!(
-            "daemon.sessionCleanupIntervalSecs must be between 1 and 3600, got {}",
-            daemon.session_cleanup_interval_secs
-        )));
-    }
-
-    // Validate workspace_root is safe (not "/").
-    if let Some(ref root) = workspace_root {
+    validate_daemon_config(&raw_cfg.daemon, true)?;
+    if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
+    }
+    if let Some(ref mode) = raw_cfg.desktop.appearance {
+        if !matches!(mode.as_str(), "system" | "light" | "dark") {
+            return Err(ConfigError::Validation(format!(
+                "desktop.appearance must be 'system', 'light', or 'dark', got '{mode}'"
+            )));
+        }
     }
 
     let codex_status = llm
@@ -622,119 +525,56 @@ fn load_config_impl(
         .values()
         .any(|route| ProviderId::from_route_name(&route.provider) == Some(ProviderId::Codex))
         .then(crate::codex::status);
-
     llm.validate_endpoints().map_err(ConfigError::Validation)?;
-    if !llm.routing.is_empty() {
-        for task_type in REQUIRED_TASK_TYPES {
-            let route = llm.routing.get(&task_type).ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "missing routing for required task type '{task_type:?}'"
-                ))
-            })?;
-
-            // Validate the route (model non-empty, fallback valid, etc.).
-            validate_route(route, task_type, &paths.config)?;
-            let provider = &route.provider;
-            if ProviderId::from_route_name(provider) == Some(ProviderId::Codex) {
-                let status = codex_status
-                    .as_ref()
-                    .expect("Codex status must be loaded for a Codex route");
-                if !status.chatgpt_logged_in {
-                    return Err(ConfigError::Validation(format!(
-                        "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; \
-                         run `codex login` or `miumiu setup`",
-                        status.detail
-                    )));
-                }
-                continue;
+    for (&task_type, route) in &llm.routing {
+        validate_route(route, task_type, &paths.config)?;
+        let provider = &route.provider;
+        if ProviderId::from_route_name(provider) == Some(ProviderId::Codex) {
+            let status = codex_status.as_ref().expect("Codex status must be loaded for a Codex route");
+            if !status.chatgpt_logged_in {
+                return Err(ConfigError::Validation(format!(
+                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; run `codex login` or `miumiu setup`",
+                    status.detail
+                )));
             }
-            let api_key = llm
-                .providers
-                .get(
-                    ProviderId::from_route_name(provider)
-                        .map(|p| p.as_route_name())
-                        .unwrap_or(provider),
-                )
-                .and_then(|p| p.api_key.as_ref())
-                .map(|s| s.expose())
-                .unwrap_or("");
-
-            if api_key.is_empty() {
-                let env_key = env_key_name(provider);
-                let id = ProviderId::from_route_name(provider);
-                let authenticated = std::iter::once(env_key.as_str())
-                    .chain(
-                        id.into_iter()
-                            .flat_map(|p| p.api_key_env_var_aliases().iter().copied()),
-                    )
-                    .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
-                if !authenticated {
-                    return Err(ConfigError::Validation(format!(
-                        "missing API key for provider '{}' (used by routing.{:?}), \
-                         set llm.providers.{}.apiKey in {} or export {}",
-                        provider, task_type, provider, paths.config, env_key
-                    )));
-                }
+            continue;
+        }
+        let id = ProviderId::from_route_name(provider);
+        let api_key = llm
+            .providers
+            .get(id.map(|p| p.as_route_name()).unwrap_or(provider))
+            .and_then(|p| p.api_key.as_ref())
+            .map(|s| s.expose())
+            .unwrap_or("");
+        if api_key.is_empty() {
+            let env_key = env_key_name(provider);
+            let authenticated = std::iter::once(env_key.as_str())
+                .chain(id.into_iter().flat_map(|p| p.api_key_env_var_aliases().iter().copied()))
+                .any(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
+            if !authenticated {
+                return Err(ConfigError::Validation(format!(
+                    "missing API key for provider '{}' (used by routing.{:?}), set llm.providers.{}.apiKey in {} or export {}",
+                    provider, task_type, provider, paths.config, env_key
+                )));
             }
         }
     }
 
-    let shadow_planner_enabled = parsed
-        .get("shadowPlannerEnabled")
-        .map(|v| {
-            v.as_bool().ok_or_else(|| {
-                ConfigError::Validation("shadowPlannerEnabled must be a boolean".to_owned())
-            })
-        })
-        .transpose()?
-        .unwrap_or(false);
-
-    let disabled_harnesses: Vec<String> = parsed
-        .get("disabledHarnesses")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::Validation(format!("disabledHarnesses: {e}")))?
-        .unwrap_or_default();
-    let desktop: DesktopConfig = parsed
-        .get("desktop")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("desktop config: {e}"),
-        })?
-        .unwrap_or_default();
-    if let Some(ref mode) = desktop.appearance {
-        if !matches!(mode.as_str(), "system" | "light" | "dark") {
-            return Err(ConfigError::Validation(format!(
-                "desktop.appearance must be 'system', 'light', or 'dark', got '{mode}'"
-            )));
-        }
-    }
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
-        harness_advisor: parsed
-            .get("harnessAdvisor")
-            .map(|v| {
-                v.as_bool()
-                    .ok_or_else(|| ConfigError::Validation("harnessAdvisor must be boolean".into()))
-            })
-            .transpose()?
-            .unwrap_or(false),
-        disabled_harnesses,
-        shadow_planner_enabled,
+        harness_advisor: raw_cfg.harness_advisor,
+        disabled_harnesses: raw_cfg.disabled_harnesses,
+        shadow_planner_enabled: raw_cfg.shadow_planner_enabled,
         llm,
         agents,
-        workspace_root,
-        desktop,
-        mcp,
-        skills,
-        plugins,
-        workflows,
-        work,
-        standing_orders,
-        daemon,
+        workspace_root: raw_cfg.workspace_root,
+        desktop: raw_cfg.desktop,
+        mcp: raw_cfg.mcp,
+        skills: raw_cfg.skills,
+        plugins: raw_cfg.plugins,
+        workflows: raw_cfg.workflows,
+        work: raw_cfg.work,
+        standing_orders: raw_cfg.standing_orders,
+        daemon: raw_cfg.daemon,
     })))
 }
 
@@ -771,269 +611,94 @@ mod tests {
     use super::*;
     use crate::RuntimePaths;
 
+    fn paths_for(dir: &tempfile::TempDir) -> RuntimePaths {
+        RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
+    }
+
+    fn base_llm_json(provider: &str, api_key: &str) -> serde_json::Value {
+        serde_json::json!({
+            "providers": { provider: { "apiKey": api_key } },
+            "routing": {
+                "chat": { "provider": provider, "model": "m1" },
+                "memory_dream": { "provider": provider, "model": "m2" },
+                "memory_lawyer": { "provider": provider, "model": "m3" },
+                "general": { "provider": provider, "model": "m4" }
+            }
+        })
+    }
+
     #[test]
-    fn stub_config_json_is_valid() {
+    fn stub_env_and_run_budget_helpers() {
         let stub = stub_config_json(&crate::compiled_default_profile());
-        let config: miumiu_contracts::llm::LlmConfig =
-            serde_json::from_value(stub["llm"].clone()).unwrap();
-        assert_eq!(config.routing.len(), 4);
-        assert!(config.providers.contains_key("openrouter"));
-        assert!(config.memory_inference.trusted_providers.is_empty());
-    }
+        let config: LlmConfig = serde_json::from_value(stub["llm"].clone()).unwrap();
+        assert_eq!((config.routing.len(), config.providers.contains_key("openrouter"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
+        assert_eq!((env_key_name("openrouter"), env_key_name("my-cool-provider")), ("OPENROUTER_API_KEY".into(), "MY_COOL_PROVIDER_API_KEY".into()));
 
-    #[test]
-    fn env_key_name_transforms_provider() {
-        assert_eq!(env_key_name("openrouter"), "OPENROUTER_API_KEY");
-        assert_eq!(env_key_name("my-cool-provider"), "MY_COOL_PROVIDER_API_KEY");
-    }
-
-    #[test]
-    fn agent_run_budget_defaults_to_unlimited_and_accepts_explicit_ceilings() {
         let default = AgentProfilesConfig::default();
-        assert!(default.run_budget.max_model_iterations.is_none());
-        assert!(default.run_budget.max_total_tokens.is_none());
-        assert!(default.run_budget.max_duration_secs.is_none());
-
-        let value = serde_json::json!({
+        assert_eq!((default.run_budget.max_model_iterations, default.run_budget.max_total_tokens, default.run_budget.max_duration_secs), (None, None, None));
+        let configured: AgentProfilesConfig = serde_json::from_value(serde_json::json!({
             "defaultProfile": "minimal",
-            "profiles": {
-                "minimal": miumiu_core::profiles::minimal_profile()
-            },
-            "runBudget": {
-                "maxModelIterations": 200,
-                "maxTotalTokens": 500000,
-                "maxDurationSecs": 7200
-            }
-        });
-        let configured: AgentProfilesConfig = serde_json::from_value(value).unwrap();
-        let runtime = configured.run_budget.to_runtime();
-        assert_eq!(
-            runtime.max_model_iterations.map(|value| value.get()),
-            Some(200)
-        );
-        assert_eq!(
-            runtime.max_total_tokens.map(|value| value.get()),
-            Some(500_000)
-        );
-        assert_eq!(
-            runtime.max_duration.map(|value| value.as_secs()),
-            Some(7_200)
-        );
+            "profiles": { "minimal": miumiu_core::profiles::minimal_profile() },
+            "runBudget": { "maxModelIterations": 200, "maxTotalTokens": 500000, "maxDurationSecs": 7200 }
+        })).unwrap();
+        let rt = configured.run_budget.to_runtime();
+        assert_eq!((rt.max_model_iterations.map(|v| v.get()), rt.max_total_tokens.map(|v| v.get()), rt.max_duration.map(|v| v.as_secs())), (Some(200), Some(500_000), Some(7_200)));
     }
 
     #[test]
-    fn load_config_reads_valid_file() {
+    fn load_config_reads_valid_stub_and_empty_routing() {
         let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
-
-        let json = serde_json::json!({
-            "llm": {
-                "providers": { "testprov": { "apiKey": "sk-test" } },
-                "routing": {
-                    "chat": { "provider": "testprov", "model": "m1" },
-                    "memory_dream": { "provider": "testprov", "model": "m2" },
-                    "memory_lawyer": { "provider": "testprov", "model": "m3" },
-                    "general": { "provider": "testprov", "model": "m4" }
-                }
-            }
-        });
-        std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
-
-        let result = load_config(&paths).unwrap();
-        match result {
-            LoadConfigResult::Ok(config) => {
-                assert_eq!(config.llm.routing.len(), 4);
-                let snapshot = config.agents.default_snapshot().unwrap();
-                assert!(!snapshot.contains_feature_id(miumiu_core::profiles::ORCHESTRATION_WORK));
-                assert_eq!(
-                    config.agents.profiles[&config.agents.default_profile].revision,
-                    1
-                );
-            }
-            LoadConfigResult::StubWritten { .. } => panic!("expected Ok, got StubWritten"),
-        }
-    }
-
-    #[test]
-    fn load_config_writes_stub_when_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
-
-        let result = load_config(&paths).unwrap();
-        match result {
+        let paths = paths_for(&dir);
+        match load_config(&paths).unwrap() {
             LoadConfigResult::StubWritten { path } => {
-                assert!(std::path::Path::new(&path).exists());
-                let saved: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-                let agents: AgentProfilesConfig =
-                    serde_json::from_value(saved["agents"].clone()).unwrap();
-                assert_eq!(
-                    agents.default_snapshot().unwrap(),
-                    crate::compiled_default_profile().snapshot().unwrap()
-                );
+                let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                let agents: AgentProfilesConfig = serde_json::from_value(saved["agents"].clone()).unwrap();
+                assert_eq!(agents.default_snapshot().unwrap(), crate::compiled_default_profile().snapshot().unwrap());
             }
-            LoadConfigResult::Ok(_) => panic!("expected StubWritten, got Ok"),
+            LoadConfigResult::Ok(_) => panic!("expected StubWritten"),
         }
-    }
 
-    #[test]
-    fn load_config_rejects_invalid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        std::fs::write(&config_path, "not json!!!").unwrap();
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
-
-        let err = load_config(&paths).unwrap_err();
-        match err {
-            ConfigError::InvalidJson { .. } => {}
-            other => panic!("expected InvalidJson, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn load_config_rejects_missing_api_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
-
-        let json = serde_json::json!({
-            "llm": {
-                "providers": { "fakeprov": { "apiKey": "" } },
-                "routing": {
-                    "chat": { "provider": "fakeprov", "model": "m1" },
-                    "memory_dream": { "provider": "fakeprov", "model": "m2" },
-                    "memory_lawyer": { "provider": "fakeprov", "model": "m3" },
-                    "general": { "provider": "fakeprov", "model": "m4" }
-                }
+        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") }).to_string()).unwrap();
+        match load_config(&paths).unwrap() {
+            LoadConfigResult::Ok(cfg) => {
+                assert_eq!(cfg.llm.routing.len(), 4);
+                assert!(!cfg.agents.default_snapshot().unwrap().contains_feature_id(miumiu_core::profiles::ORCHESTRATION_WORK));
+                assert_eq!(cfg.agents.profiles[&cfg.agents.default_profile].revision, 1);
             }
-        });
-        std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
-
-        let err = load_config(&paths).unwrap_err();
-        match err {
-            ConfigError::Validation(msg) => {
-                assert!(msg.contains("fakeprov"));
-            }
-            other => panic!("expected Validation, got {:?}", other),
+            _ => panic!("expected Ok"),
         }
+
+        std::fs::write(&paths.config, serde_json::json!({ "agents": AgentProfilesConfig::default(), "llm": { "providers": {}, "routing": {} } }).to_string()).unwrap();
+        assert!(matches!(load_config_for_profile(&paths, &crate::compiled_default_profile()).unwrap(), LoadConfigResult::Ok(cfg) if cfg.llm.routing.is_empty()));
     }
 
     #[test]
-    fn plugin_config_load_is_independent_of_llm_validation() {
+    fn load_config_validation_and_narrow_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
-        std::fs::write(
-            &paths.config,
-            serde_json::json!({
-                "llm": { "deliberately": "invalid" },
-                "plugins": { "paths": ["./plugins/demo"] }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let paths = paths_for(&dir);
+        std::fs::write(&paths.config, "not json!!!").unwrap();
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { .. }));
 
-        let config = load_plugins_config(&paths).unwrap();
+        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("fakeprov", "") }).to_string()).unwrap();
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("fakeprov")));
 
-        assert_eq!(config.paths, vec!["./plugins/demo"]);
-    }
+        std::fs::write(&paths.config, serde_json::json!({ "llm": { "deliberately": "invalid" }, "plugins": { "paths": ["./plugins/demo"] } }).to_string()).unwrap();
+        assert_eq!(load_plugins_config(&paths).unwrap().paths, vec!["./plugins/demo"]);
 
-    #[test]
-    fn validate_workspace_root_checks_path_safety() {
         assert!(validate_workspace_root("").is_err());
         assert!(validate_workspace_root("/").is_err());
-        let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("note.txt");
         std::fs::write(&file, "hi").unwrap();
         assert!(validate_workspace_root(file.to_str().unwrap()).is_err());
         assert!(validate_workspace_root(dir.path().to_str().unwrap()).is_ok());
-    }
-
-    #[test]
-    fn load_config_validates_desktop_appearance() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
 
         for valid in ["system", "light", "dark"] {
-            let json = serde_json::json!({
-                "llm": {
-                    "providers": { "testprov": { "apiKey": "sk-test" } },
-                    "routing": {
-                        "chat": { "provider": "testprov", "model": "m1" },
-                        "memory_dream": { "provider": "testprov", "model": "m2" },
-                        "memory_lawyer": { "provider": "testprov", "model": "m3" },
-                        "general": { "provider": "testprov", "model": "m4" }
-                    }
-                },
-                "desktop": { "appearance": valid }
-            });
-            std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
-            let result = load_config(&paths).unwrap();
-            match result {
-                LoadConfigResult::Ok(cfg) => {
-                    assert_eq!(cfg.desktop.appearance.as_deref(), Some(valid));
-                }
-                LoadConfigResult::StubWritten { .. } => panic!("expected Ok"),
-            }
+            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "desktop": { "appearance": valid } }).to_string()).unwrap();
+            assert_eq!(read_configured_appearance(&paths).as_deref(), Some(valid));
+            assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(cfg) if cfg.desktop.appearance.as_deref() == Some(valid)));
         }
-
-        let invalid = serde_json::json!({
-            "llm": {
-                "providers": { "testprov": { "apiKey": "sk-test" } },
-                "routing": {
-                    "chat": { "provider": "testprov", "model": "m1" },
-                    "memory_dream": { "provider": "testprov", "model": "m2" },
-                    "memory_lawyer": { "provider": "testprov", "model": "m3" },
-                    "general": { "provider": "testprov", "model": "m4" }
-                }
-            },
-            "desktop": { "appearance": "sepia" }
-        });
-        std::fs::write(&config_path, serde_json::to_string(&invalid).unwrap()).unwrap();
-        let err = load_config(&paths).unwrap_err();
-        assert!(matches!(err, ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
-    }
-
-    #[test]
-    fn load_config_allows_unconfigured_empty_routing() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.json");
-        let paths = RuntimePaths {
-            config: config_path.to_string_lossy().to_string(),
-            ..RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
-        };
-        let json = serde_json::json!({
-            "agents": AgentProfilesConfig::default(),
-            "llm": {
-                "providers": {},
-                "routing": {}
-            }
-        });
-        std::fs::write(&config_path, serde_json::to_string(&json).unwrap()).unwrap();
-
-        let result = load_config_for_profile(&paths, &crate::compiled_default_profile()).unwrap();
-        match result {
-            LoadConfigResult::Ok(cfg) => {
-                assert!(cfg.llm.routing.is_empty());
-            }
-            LoadConfigResult::StubWritten { .. } => panic!("expected Ok"),
-        }
+        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "desktop": { "appearance": "sepia" } }).to_string()).unwrap();
+        assert_eq!(read_configured_appearance(&paths), None);
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
     }
 }

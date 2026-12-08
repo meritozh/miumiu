@@ -9,25 +9,8 @@ pub fn stable_hash(value: &Value) -> anyhow::Result<String> {
     Ok(blake3::hash(&encoded).to_hex().to_string())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphValidationCode {
-    Empty,
-    Duplicate,
-    MissingReference,
-    InvalidPointer,
-    InvalidLimit,
-    LimitExceeded,
-    InvalidTopology,
-    Cycle,
-    InvalidBinding,
-    InvalidNodeKind,
-    UnsafeRetry,
-    InvalidRevision,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphValidationError {
-    pub code: GraphValidationCode,
     pub path: String,
     pub message: String,
 }
@@ -35,12 +18,6 @@ pub struct GraphValidationError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphValidationErrors {
     pub errors: Vec<GraphValidationError>,
-}
-
-impl GraphValidationErrors {
-    pub fn contains_code(&self, code: GraphValidationCode) -> bool {
-        self.errors.iter().any(|error| error.code == code)
-    }
 }
 
 impl fmt::Display for GraphValidationErrors {

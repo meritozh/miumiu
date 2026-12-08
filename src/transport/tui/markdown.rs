@@ -2,8 +2,10 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+#[cfg(test)]
 use super::support::display_width;
 use super::theme::THEME;
+use unicode_width::UnicodeWidthChar;
 
 pub(super) fn markdown_lines(
     markdown: &str,
@@ -21,6 +23,7 @@ pub(super) fn markdown_lines(
     renderer.finish()
 }
 
+#[derive(Default)]
 struct MarkdownRenderer {
     width: usize,
     base_style: Style,
@@ -44,19 +47,7 @@ impl MarkdownRenderer {
         Self {
             width,
             base_style,
-            lines: Vec::new(),
-            current: Vec::new(),
-            current_width: 0,
-            strong_depth: 0,
-            emphasis_depth: 0,
-            strike_depth: 0,
-            code_depth: 0,
-            heading: None,
-            quote_depth: 0,
-            list_stack: Vec::new(),
-            link_destinations: Vec::new(),
-            image_destinations: Vec::new(),
-            table_cell: 0,
+            ..Default::default()
         }
     }
 
@@ -74,7 +65,7 @@ impl MarkdownRenderer {
                 self.push_text(&format!("${}$", sanitize(&math)), style);
             }
             Event::DisplayMath(math) => {
-                self.block_start();
+                self.flush_line();
                 let style = self.style().fg(THEME.code);
                 self.push_text(&format!("$${}$$", sanitize(&math)), style);
                 self.newline();
@@ -90,7 +81,7 @@ impl MarkdownRenderer {
             Event::SoftBreak => self.push_text(" ", self.style()),
             Event::HardBreak => self.newline(),
             Event::Rule => {
-                self.block_start();
+                self.flush_line();
                 self.push_text(&"─".repeat(self.width), self.style().fg(THEME.border));
                 self.newline();
             }
@@ -108,16 +99,16 @@ impl MarkdownRenderer {
                 }
             }
             Tag::Heading { level, .. } => {
-                self.block_start();
+                self.flush_line();
                 self.heading = Some(level);
             }
             Tag::BlockQuote(_) => {
-                self.block_start();
+                self.flush_line();
                 self.quote_depth += 1;
                 self.push_quote_prefix();
             }
             Tag::CodeBlock(kind) => {
-                self.block_start();
+                self.flush_line();
                 let language = match kind {
                     CodeBlockKind::Indented => String::new(),
                     CodeBlockKind::Fenced(language) => sanitize(&language),
@@ -127,13 +118,11 @@ impl MarkdownRenderer {
                 self.code_depth += 1;
             }
             Tag::List(first) => {
-                self.block_start();
+                self.flush_line();
                 self.list_stack.push(first);
             }
             Tag::Item => {
-                if !self.current.is_empty() {
-                    self.newline();
-                }
+                self.flush_line();
                 let depth = self.list_stack.len().saturating_sub(1);
                 let marker = match self.list_stack.last_mut() {
                     Some(Some(next)) => {
@@ -146,13 +135,11 @@ impl MarkdownRenderer {
                 self.push_text(&format!("{}{marker}", "  ".repeat(depth)), self.style());
             }
             Tag::Table(_) => {
-                self.block_start();
+                self.flush_line();
                 self.table_cell = 0;
             }
             Tag::TableHead | Tag::TableRow => {
-                if !self.current.is_empty() {
-                    self.newline();
-                }
+                self.flush_line();
                 self.table_cell = 0;
                 self.push_text("| ", self.style().fg(THEME.border));
             }
@@ -172,44 +159,36 @@ impl MarkdownRenderer {
                 self.image_destinations.push(sanitize(&dest_url));
                 self.push_text("[image: ", self.style().fg(THEME.info));
             }
-            Tag::HtmlBlock => self.block_start(),
+            Tag::HtmlBlock => self.flush_line(),
             _ => {}
         }
     }
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph => self.paragraph_end(),
             TagEnd::Heading(_) => {
                 self.heading = None;
                 self.newline();
             }
             TagEnd::BlockQuote(_) => {
                 self.quote_depth = self.quote_depth.saturating_sub(1);
-                self.paragraph_end();
+                self.flush_line();
             }
             TagEnd::CodeBlock => {
                 self.code_depth = self.code_depth.saturating_sub(1);
-                if !self.current.is_empty() {
-                    self.newline();
-                }
+                self.flush_line();
                 self.push_text("```", self.style().fg(THEME.text_muted));
                 self.newline();
             }
             TagEnd::List(_) => {
                 self.list_stack.pop();
-                self.paragraph_end();
+                self.flush_line();
             }
-            TagEnd::Item => {
-                if !self.current.is_empty() {
-                    self.newline();
-                }
-            }
+            TagEnd::Paragraph | TagEnd::Item | TagEnd::Table | TagEnd::HtmlBlock => self.flush_line(),
             TagEnd::TableHead | TagEnd::TableRow => {
                 self.push_text(" |", self.style().fg(THEME.border));
                 self.newline();
             }
-            TagEnd::Table => self.paragraph_end(),
             TagEnd::Emphasis => self.emphasis_depth = self.emphasis_depth.saturating_sub(1),
             TagEnd::Strong => self.strong_depth = self.strong_depth.saturating_sub(1),
             TagEnd::Strikethrough => self.strike_depth = self.strike_depth.saturating_sub(1),
@@ -228,7 +207,6 @@ impl MarkdownRenderer {
                     self.push_text(&format!("] <{destination}>"), self.style().fg(THEME.info));
                 }
             }
-            TagEnd::HtmlBlock => self.paragraph_end(),
             _ => {}
         }
     }
@@ -253,13 +231,7 @@ impl MarkdownRenderer {
         style
     }
 
-    fn block_start(&mut self) {
-        if !self.current.is_empty() {
-            self.newline();
-        }
-    }
-
-    fn paragraph_end(&mut self) {
+    fn flush_line(&mut self) {
         if !self.current.is_empty() {
             self.newline();
         }
@@ -283,7 +255,7 @@ impl MarkdownRenderer {
                 }
                 continue;
             }
-            let character_width = display_width(&character.to_string()).max(1);
+            let character_width = character.width().unwrap_or(0).max(1);
             if self.current_width > 0 && self.current_width + character_width > self.width {
                 self.newline();
             }
@@ -304,9 +276,7 @@ impl MarkdownRenderer {
     }
 
     fn finish(mut self) -> Vec<Line<'static>> {
-        if !self.current.is_empty() {
-            self.newline();
-        }
+        self.flush_line();
         while self.lines.first().is_some_and(|line| line.spans.is_empty()) {
             self.lines.remove(0);
         }

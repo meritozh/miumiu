@@ -40,19 +40,37 @@ pub struct RunContext {
 }
 
 impl RunContext {
-    pub fn root(thread_id: impl Into<String>, kind: RunKind, features: &FeatureSnapshot) -> Self {
+    fn build(
+        run_id: String,
+        thread_id: String,
+        parent_run_id: Option<String>,
+        kind: RunKind,
+        features: &FeatureSnapshot,
+        work: Option<WorkBinding>,
+    ) -> Self {
         Self {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            thread_id: thread_id.into(),
-            parent_run_id: None,
+            run_id,
+            thread_id,
+            parent_run_id,
             step_id: 0,
             profile_id: features.profile_id.clone(),
             profile_revision: features.profile_revision,
             feature_digest: features.digest.clone(),
             attempt: 1,
             kind,
-            work: None,
+            work,
         }
+    }
+
+    pub fn root(thread_id: impl Into<String>, kind: RunKind, features: &FeatureSnapshot) -> Self {
+        Self::build(
+            uuid::Uuid::new_v4().to_string(),
+            thread_id.into(),
+            None,
+            kind,
+            features,
+            None,
+        )
     }
 
     pub fn chat(thread_id: impl Into<String>, features: &FeatureSnapshot) -> Self {
@@ -64,33 +82,18 @@ impl RunContext {
         run_id: impl Into<String>,
         features: &FeatureSnapshot,
     ) -> Self {
-        Self {
-            run_id: run_id.into(),
-            thread_id: thread_id.into(),
-            parent_run_id: None,
-            step_id: 0,
-            profile_id: features.profile_id.clone(),
-            profile_revision: features.profile_revision,
-            feature_digest: features.digest.clone(),
-            attempt: 1,
-            kind: RunKind::Task,
-            work: None,
-        }
+        Self::build(run_id.into(), thread_id.into(), None, RunKind::Task, features, None)
     }
 
     pub fn child(&self, kind: RunKind, features: &FeatureSnapshot) -> Self {
-        Self {
-            run_id: uuid::Uuid::new_v4().to_string(),
-            thread_id: self.thread_id.clone(),
-            parent_run_id: Some(self.run_id.clone()),
-            step_id: 0,
-            profile_id: features.profile_id.clone(),
-            profile_revision: features.profile_revision,
-            feature_digest: features.digest.clone(),
-            attempt: 1,
+        Self::build(
+            uuid::Uuid::new_v4().to_string(),
+            self.thread_id.clone(),
+            Some(self.run_id.clone()),
             kind,
-            work: self.work,
-        }
+            features,
+            self.work,
+        )
     }
 
     pub fn with_step(&self, step_id: u64) -> Self {

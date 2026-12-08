@@ -1,85 +1,133 @@
 //! A durable intent owns one private checkout. Only a confirmed registration
 //! and directory identity may be used by an execution or maintenance action.
-use super::{
-    context::put, store::NAMESPACE, ContentKind, ContentRecord, WorkError, WorkResult, WorkRuntime,
-};
+use super::{context::put, store::NAMESPACE, WorkResult, WorkRuntime};
 use crate::tools::sandbox::Sandbox;
 use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
+pub(super) const FILE_LIMIT: usize = 512 * 1024;
 const OUTPUT_LIMIT: usize = 768 * 1024;
-pub use miumiu_contracts::work::CodingProject;
-pub(super) trait ResolveCodingProject {
-    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()>;
-    fn authorize_chat(&self, text: &str) -> anyhow::Result<()>;
-}
-impl ResolveCodingProject for CodingProject {
-    fn resolve(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
-        self.repository = sandbox.jail(
-            self.repository
-                .to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF8 repo"))?,
-        )?;
+
+pub(super) fn validate(path: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        path.components().count() > 0,
+        "expected relative checkout path"
+    );
+    for component in path.components() {
+        let Component::Normal(s) = component else {
+            anyhow::bail!("expected relative checkout path");
+        };
+        let text = s
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("UTF-8 path required"))?;
+        // macOS may ignore Unicode format controls when looking up a filename.
+        let folded: String = text.chars().filter(|c|!matches!(*c,'\u{200c}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{206a}'..='\u{206f}'|'\u{feff}')).collect();
         anyhow::ensure!(
-            self.repository == git_path(&self.repository, "--show-toplevel")?,
-            "select the repository root"
+            !folded.eq_ignore_ascii_case(".git")
+                && !folded.to_ascii_lowercase().starts_with("git~"),
+            "Git metadata is protected"
         );
-        anyhow::ensure!(
-            !self.base.is_empty()
-                && self.base.len() <= 256
-                && !self.base.starts_with('-')
-                && !self.base.chars().any(char::is_control),
-            "invalid Git base"
-        );
-        self.base = line(
-            &self.repository,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{}^{{commit}}", self.base),
-            ],
-        )?;
-        anyhow::ensure!(self.valid_resolved(), "invalid resolved base");
-        Ok(())
     }
-    fn authorize_chat(&self, text: &str) -> anyhow::Result<()> {
-        let repo = self
+    Ok(())
+}
+pub(super) fn read(root: &File, path: &Path) -> anyhow::Result<Vec<u8>> {
+    validate(path)?;
+    read_file(crate::rooted_file::open_regular(root, path)?)
+}
+pub(super) fn read_file(f: File) -> anyhow::Result<Vec<u8>> {
+    let meta = f.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= FILE_LIMIT as u64,
+        "file type or size unsupported"
+    );
+    let mut bytes = Vec::new();
+    f.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= FILE_LIMIT, "file grew past limit");
+    Ok(bytes)
+}
+pub(super) fn write(root: &File, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    validate(path)?;
+    anyhow::ensure!(content.len() <= FILE_LIMIT, "write exceeds limit");
+    crate::rooted_file::replace(root, path, content)
+}
+fn fingerprint(
+    root: &File,
+    path: &Path,
+    remaining: usize,
+    capture: Option<usize>,
+) -> anyhow::Result<(u32, usize, blake3::Hash, Vec<u8>)> {
+    validate(path)?;
+    let mut f = crate::rooted_file::open_regular(root, path)?;
+    let meta = f.metadata()?;
+    let budget = capture.map_or(remaining, |limit| remaining.min(limit));
+    anyhow::ensure!(
+        meta.len() <= budget as u64,
+        "{} exceeds remaining verification budget of {} bytes",
+        path.display(),
+        budget
+    );
+    let mut data = Vec::new();
+    let mut size = 0;
+    let mut hash = blake3::Hasher::new();
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size += n;
+        anyhow::ensure!(
+            size <= budget,
+            "{} grew beyond verification budget",
+            path.display()
+        );
+        hash.update(&buf[..n]);
+        if capture.is_some() {
+            data.extend_from_slice(&buf[..n]);
+        }
+    }
+    Ok((meta.mode(), size, hash.finalize(), data))
+}
+pub use miumiu_contracts::work::CodingProject;
+pub(super) fn resolve_coding_project(
+    project: &mut CodingProject,
+    sandbox: &Sandbox,
+) -> anyhow::Result<()> {
+    project.repository = sandbox.jail(
+        project
             .repository
             .to_str()
-            .ok_or_else(|| anyhow::anyhow!("UTF-8 repo required"))?;
-        let verb = if self.shell {
-            "修改并运行测试"
-        } else {
-            "修改文件"
-        };
-        let en = if self.shell {
-            "edit and run tests"
-        } else {
-            "edit files"
-        };
-        let base = if self.base == "HEAD" || self.base.is_empty() {
-            String::new()
-        } else {
-            format!(" @{}", self.base)
-        };
-        let line = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(['。', '.'])
-            .trim();
-        anyhow::ensure!(line==format!("在 {repo}{base} {verb}") || line==format!("请在 {repo}{base} {verb}") || line == format!("{en} in {repo}{base}"),
-            "coding authority needs the human's exact project, base and actions in the first line; ask for ‘在 {repo}{base} {verb}’ followed by the task, or use the desktop coding form");
-        Ok(())
-    }
+            .ok_or_else(|| anyhow::anyhow!("non-UTF8 repo"))?,
+    )?;
+    anyhow::ensure!(
+        project.repository == git_path(&project.repository, "--show-toplevel")?,
+        "select the repository root"
+    );
+    anyhow::ensure!(
+        !project.base.is_empty()
+            && project.base.len() <= 256
+            && !project.base.starts_with('-')
+            && !project.base.chars().any(char::is_control),
+        "invalid Git base"
+    );
+    project.base = line(
+        &project.repository,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{}^{{commit}}", project.base),
+        ],
+    )?;
+    anyhow::ensure!(project.valid_resolved(), "invalid resolved base");
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,9 +135,6 @@ impl ResolveCodingProject for CodingProject {
 pub enum EnvironmentStatus {
     Preparing,
     Ready,
-    Archived,
-    Cleaning,
-    Cleaned,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,14 +166,13 @@ fn ident(path: &Path) -> anyhow::Result<(u64, u64)> {
 }
 pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
     let mut cmd = Command::new("git");
-    // Repo discovery, config and object locations must not come from a
-    // daemon's inherited Git command environment.
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(key);
         }
     }
-    cmd.current_dir(cwd)
+    let out = cmd
+        .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -152,78 +196,19 @@ pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
         ])
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    use std::os::unix::process::CommandExt as _;
-    use std::time::{Duration, Instant};
-    let mut child = cmd.process_group(0).spawn()?;
-    let mut stdout = child.stdout.take().expect("Git stdout");
-    let mut stderr = child.stderr.take().expect("Git stderr");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut output = Vec::new();
-    let mut diagnostic = Vec::new();
-    let result = (|| -> anyhow::Result<std::process::ExitStatus> {
-        use std::os::fd::AsRawFd as _;
-        let mut pipes = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        let mut buffer = [0u8; 8192];
-        while pipes.iter().any(|p| p.fd >= 0) {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            anyhow::ensure!(!remaining.is_zero(), "Git operation timed out");
-            // SAFETY: both descriptors remain owned here. A negative fd is ignored by poll.
-            let n = unsafe { libc::poll(pipes.as_mut_ptr(), 2, remaining.as_millis() as i32) };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err.into());
-            }
-            for (ix, pipe) in pipes.iter_mut().enumerate().filter(|(_, p)| p.revents != 0) {
-                let stream: &mut dyn Read = if ix == 0 { &mut stdout } else { &mut stderr };
-                let bytes = stream.read(&mut buffer)?;
-                if bytes == 0 {
-                    pipe.fd = -1;
-                    continue;
-                }
-                if ix == 0 {
-                    anyhow::ensure!(
-                        output.len() + bytes <= OUTPUT_LIMIT,
-                        "Git output exceeds evidence limit"
-                    );
-                    output.extend_from_slice(&buffer[..bytes]);
-                } else {
-                    diagnostic.extend_from_slice(&buffer[..bytes.min(4096 - diagnostic.len())]);
-                }
-            }
-        }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(status);
-            }
-            anyhow::ensure!(Instant::now() < deadline, "Git operation timed out");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    })();
-    if result.is_err() {
-        // The child has not been reaped on this path, so its group id is still reserved.
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(child.id() as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let _ = child.wait();
-    }
-    let status = result?;
+        .output()?;
     anyhow::ensure!(
-        status.success(),
-        "git {} failed ({status}): {}",
+        out.status.success(),
+        "git {} failed ({}): {}",
         args[0],
-        String::from_utf8_lossy(&diagnostic)
+        out.status,
+        String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)])
     );
-    Ok(output)
+    anyhow::ensure!(
+        out.stdout.len() <= OUTPUT_LIMIT,
+        "Git output exceeds evidence limit"
+    );
+    Ok(out.stdout)
 }
 
 fn line(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
@@ -254,13 +239,13 @@ fn controlled_config(repo: &Path) -> anyhow::Result<()> {
 impl EnvironmentRecord {
     pub(super) fn check_confirmed(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.confirmed_version.as_ref() == Some(&self.version()?.digest),
+            self.confirmed_version.as_ref() == Some(&self.digest()?),
             "checkout changed outside the confirmed work effects"
         );
         Ok(())
     }
     pub(super) fn confirm_effect(&mut self) -> anyhow::Result<()> {
-        self.confirmed_version = Some(self.version()?.digest);
+        self.confirmed_version = Some(self.digest()?);
         Ok(())
     }
     pub(super) fn verify(&self) -> anyhow::Result<()> {
@@ -301,21 +286,16 @@ impl EnvironmentRecord {
 
 impl WorkRuntime {
     pub fn environment(&self, work: WorkId) -> WorkResult<Option<EnvironmentRecord>> {
-        Ok(self
-            .engine
-            .store
-            .get(&format!("environment/{work}"))?
-            .map(|s| s.value))
+        self.store.get(&format!("environment/{work}"))
     }
     fn save_environment(&self, record: &EnvironmentRecord, revision: u64) -> WorkResult<()> {
-        self.engine.store.persist_intent(
+        self.store.persist_intent(
             NAMESPACE,
             vec![put(
                 format!("environment/{}", record.work),
                 record,
                 revision,
             )?],
-            true,
         )
     }
     pub(super) fn prepare_environment(
@@ -333,43 +313,30 @@ impl WorkRuntime {
             );
         }
         let mut resolved = project.clone();
-        resolved.resolve(self.sandbox())?;
+        resolve_coding_project(&mut resolved, self.sandbox())?;
         anyhow::ensure!(
             &resolved == project,
             "bound repository identity has changed"
         );
         let key = format!("environment/{work}");
-        let existing = self.engine.store.get::<EnvironmentRecord>(&key)?;
+        let existing = self.store.get_rev::<EnvironmentRecord>(&key)?;
         let (mut record, rev) = match existing {
-            Some(s) => {
+            Some((record, rev)) => {
                 anyhow::ensure!(
-                    s.value.repository == project.repository
-                        && s.value.base == project.base
-                        && s.value.work == work,
+                    record.repository == project.repository
+                        && record.base == project.base
+                        && record.work == work,
                     "bound project or base changed"
                 );
-                if s.value.status != EnvironmentStatus::Preparing {
-                    let mut env = s.value;
-                    let archived = env.status == EnvironmentStatus::Archived;
-                    if archived {
-                        env.status = EnvironmentStatus::Ready;
-                    }
-                    let version = env.version()?;
-                    let legacy = env.confirmed_version.is_none();
+                if record.status != EnvironmentStatus::Preparing {
+                    let digest = record.digest()?;
                     anyhow::ensure!(
-                        env.confirmed_version.as_ref() == Some(&version.digest)
-                            || (legacy && version.head == env.base && version.diff.is_empty()
-                                && version.staged_diff.is_empty() && version.added_files.is_empty()
-                                && git(&env.directory, &["status", "--porcelain", "--untracked-files=all"])?.is_empty()),
+                        record.confirmed_version.as_ref() == Some(&digest),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
                     );
-                    if archived || legacy {
-                        env.confirmed_version = Some(version.digest);
-                        self.save_environment(&env, s.revision)?;
-                    }
-                    return Ok(env);
+                    return Ok(record);
                 }
-                (s.value, s.revision)
+                (record, rev)
             }
             None => {
                 std::fs::DirBuilder::new()
@@ -435,7 +402,7 @@ impl WorkRuntime {
         );
         record.identity = Some(ident(&record.directory)?);
         record.status = EnvironmentStatus::Ready;
-        record.confirmed_version = Some(record.version()?.digest);
+        record.confirmed_version = Some(record.digest()?);
         self.save_environment(&record, rev)?;
         Ok(record)
     }
@@ -467,7 +434,16 @@ impl EnvironmentRecord {
         );
         Ok(f)
     }
+    pub(super) fn digest(&self) -> anyhow::Result<String> {
+        Ok(self.scan_tree(false)?.0)
+    }
     pub(super) fn version(&self) -> anyhow::Result<CodeVersion> {
+        Ok(self
+            .scan_tree(true)?
+            .1
+            .expect("full evidence requested"))
+    }
+    fn scan_tree(&self, include_evidence: bool) -> anyhow::Result<(String, Option<CodeVersion>)> {
         use base64::Engine as _;
         let root = self.root_handle()?;
         let head = line(&self.directory, &["rev-parse", "HEAD"])?;
@@ -511,10 +487,14 @@ impl EnvironmentRecord {
                 "-z",
             ],
         )?;
-        let others = git(
-            &self.directory,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?;
+        let others = if include_evidence {
+            git(
+                &self.directory,
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+            )?
+        } else {
+            Vec::new()
+        };
         let added: std::collections::BTreeSet<_> = others
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
@@ -532,21 +512,25 @@ impl EnvironmentRecord {
             self.validation_inputs.len() <= 8192,
             "too many validation inputs"
         );
+        let mut checked = 0usize;
         for p in list
             .split(|&b| b == 0)
             .filter(|p| !p.is_empty())
             .chain(self.validation_inputs.iter().map(|s| s.as_bytes()))
             .collect::<std::collections::BTreeSet<_>>()
         {
-            anyhow::ensure!(files.len() < 8192, "too many source files to verify");
+            anyhow::ensure!(checked < 8192, "too many source files to verify");
+            checked += 1;
             let path = Path::new(std::str::from_utf8(p)?);
-            super::environment_files::validate(path)?;
+            validate(path)?;
             hasher.update(&(p.len() as u64).to_be_bytes());
             hasher.update(p);
             let meta = match std::fs::symlink_metadata(self.directory.join(path)) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    files.insert(path.display().to_string(), "deleted".into());
+                    if include_evidence {
+                        files.insert(path.display().to_string(), "deleted".into());
+                    }
                     hasher.update(b"absent");
                     continue;
                 }
@@ -566,12 +550,11 @@ impl EnvironmentRecord {
                     .to_vec();
                 (meta.mode(), content.len(), blake3::hash(&content), content)
             } else {
-                super::environment_files::fingerprint(
+                fingerprint(
                     &root,
                     path,
                     TOTAL.saturating_sub(bytes),
-                    added
-                        .contains(p)
+                    (include_evidence && added.contains(p))
                         .then_some(OUTPUT_LIMIT.saturating_sub(added_bytes)),
                 )?
             };
@@ -583,28 +566,34 @@ impl EnvironmentRecord {
             );
             hasher.update(&mode.to_be_bytes());
             hasher.update(hash.as_bytes());
-            files.insert(
-                path.display().to_string(),
-                format!("{mode:o}:{len}:{}", hash.to_hex()),
-            );
-            if added.contains(p) {
-                added_bytes += len;
-                anyhow::ensure!(
-                    added_bytes <= OUTPUT_LIMIT,
-                    "added files exceed evidence budget at {}",
-                    path.display()
+            if include_evidence {
+                files.insert(
+                    path.display().to_string(),
+                    format!("{mode:o}:{len}:{}", hash.to_hex()),
                 );
-                added_files.insert(
-                    path.to_str().unwrap().to_owned(),
-                    base64::engine::general_purpose::STANDARD.encode(content),
-                );
+                if added.contains(p) {
+                    added_bytes += len;
+                    anyhow::ensure!(
+                        added_bytes <= OUTPUT_LIMIT,
+                        "added files exceed evidence budget at {}",
+                        path.display()
+                    );
+                    added_files.insert(
+                        path.to_str().unwrap().to_owned(),
+                        base64::engine::general_purpose::STANDARD.encode(content),
+                    );
+                }
             }
+        }
+        let digest = hasher.finalize().to_hex().to_string();
+        if !include_evidence {
+            return Ok((digest, None));
         }
         let version = CodeVersion {
             environment: self.id.clone(),
             base: self.base.clone(),
             head,
-            digest: hasher.finalize().to_hex().to_string(),
+            digest: digest.clone(),
             diff,
             staged_diff,
             files,
@@ -614,158 +603,6 @@ impl EnvironmentRecord {
             serde_json::to_vec(&version)?.len() <= OUTPUT_LIMIT,
             "change evidence exceeds limit"
         );
-        Ok(version)
-    }
-}
-
-impl super::engine::WorkEngine {
-    pub(super) fn maintain_environment(&self, work: WorkId, clean: bool) -> WorkResult<()> {
-        let key = format!("environment/{work}");
-        let stored = self.store.require::<EnvironmentRecord>(&key)?;
-        let mut env = stored.value;
-        let mut rev = stored.revision;
-        let mut persist = |r: &EnvironmentRecord| -> WorkResult<()> {
-            self.store
-                .persist_intent(NAMESPACE, vec![put(key.clone(), r, rev)?], true)?;
-            rev += 1;
-            Ok(())
-        };
-        let step = (|| -> anyhow::Result<()> {
-            if !clean {
-                if env.status == EnvironmentStatus::Archived {
-                    return Ok(());
-                }
-                env.ensure_ready()?;
-                env.status = EnvironmentStatus::Archived;
-                persist(&env)?;
-                return Ok(());
-            }
-            if env.status == EnvironmentStatus::Cleaned {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                matches!(
-                    env.status,
-                    EnvironmentStatus::Archived | EnvironmentStatus::Cleaning
-                ),
-                "archive this environment before cleanup"
-            );
-            if env.directory.try_exists()? {
-                env.verify()?;
-                anyhow::ensure!(
-                    git(
-                        &env.directory,
-                        &[
-                            "status",
-                            "--porcelain=v1",
-                            "--untracked-files=all",
-                            "--ignored"
-                        ]
-                    )?
-                    .is_empty(),
-                    "checkout has tracked, untracked, or ignored changes"
-                );
-                // Removing a worktree drops its private HEAD reflog as well as HEAD.
-                let history = line(&env.directory, &["reflog", "show", "--format=%H", "HEAD"])?;
-                let head = line(&env.directory, &["rev-parse", "HEAD"])?;
-                let mut revisions = vec!["rev-list", "--max-count=1", &head];
-                revisions.extend(history.lines());
-                revisions.extend(["--not", "--glob=refs/*", &env.base, "--"]);
-                anyhow::ensure!(
-                    git(&env.repository, &revisions)?.is_empty(),
-                    "detached commits require a retained ref"
-                );
-                // Refuse a rewritten index which could conceal files from status.
-                let flags = git(&env.directory, &["ls-files", "-v", "-z"])?;
-                anyhow::ensure!(
-                    flags
-                        .split(|&b| b == 0)
-                        .all(|f| f.is_empty() || f.first() == Some(&b'H')),
-                    "index flags hide modifications"
-                );
-                if env.status == EnvironmentStatus::Archived {
-                    env.status = EnvironmentStatus::Cleaning;
-                    persist(&env)?;
-                }
-                git(
-                    &env.repository,
-                    &[
-                        "worktree",
-                        "remove",
-                        "--",
-                        env.directory
-                            .to_str()
-                            .ok_or_else(|| anyhow::anyhow!("non-UTF8 checkout"))?,
-                    ],
-                )?;
-            } else {
-                anyhow::ensure!(
-                    env.status == EnvironmentStatus::Cleaning,
-                    "archived checkout is missing"
-                );
-            }
-            let registration = git(&env.repository, &["worktree", "list", "--porcelain", "-z"])?;
-            anyhow::ensure!(
-                !registration
-                    .split(|&b| b == 0)
-                    .any(|p| p == format!("worktree {}", env.directory.display()).as_bytes())
-                    && !env.directory.try_exists()?,
-                "removal requires reconciliation"
-            );
-            env.status = EnvironmentStatus::Cleaned;
-            persist(&env)?;
-            Ok(())
-        })();
-        step.map_err(|e| WorkError::Rejected(e.to_string()))
-    }
-}
-
-impl WorkRuntime {
-    /// Optional local copy. MMDB still owns the original and its version.
-    pub(super) fn local_artifact(
-        &self,
-        work: WorkId,
-        record: &ContentRecord,
-        body: &[u8],
-    ) -> anyhow::Result<PathBuf> {
-        use std::io::Write;
-        anyhow::ensure!(
-            record.work_id == Some(work) && matches!(record.kind, ContentKind::Artifact { .. }),
-            "work artifact required"
-        );
-        let dir = self
-            .environment_root
-            .join("artifacts")
-            .join(work.to_string());
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)?;
-        anyhow::ensure!(
-            dir.canonicalize()? == dir,
-            "artifact directory identity changed"
-        );
-        let path = dir.join(format!("{}.txt", record.sha256));
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(body)?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => std::fs::File::open(&dir)?.sync_all()?,
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let existing = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(&path)?;
-                anyhow::ensure!(existing.metadata()?.is_file(), "artifact path was replaced");
-                let mut contents = Vec::new();
-                existing
-                    .take(body.len() as u64 + 1)
-                    .read_to_end(&mut contents)?;
-                anyhow::ensure!(contents == body, "local artifact copy was changed");
-            }
-            Err(e) => return Err(e.into()),
-        }
-        Ok(path)
+        Ok((digest, Some(version)))
     }
 }

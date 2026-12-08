@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use miumiu_contracts::llm::SecretString;
 use miumiu_contracts::llm::{
-    Capabilities, Modalities, Modality, ModelInfo, ModelLimit, ModelStatus, ProviderId,
+    Capabilities, Modalities, Modality, ModelInfo, ModelLimit, ProviderId,
 };
 
 const TOKEN_EXPIRY_SKEW_SECONDS: i64 = 60;
@@ -128,13 +128,14 @@ fn credentials_from_path(path: &Path) -> Result<CodexCredentials> {
         .access_token
         .filter(|token| !token.is_empty())
         .context("Codex ChatGPT authentication has no access token; run `codex login`")?;
-    if token_expired(access_token.expose()) {
+    let claims = jwt_claims(access_token.expose());
+    if token_expired(claims.as_ref()) {
         bail!("Codex ChatGPT access token expired; run `codex login`");
     }
     let account_id = tokens
         .account_id
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| jwt_string_claim(access_token.expose(), "chatgpt_account_id"));
+        .or_else(|| claims.and_then(|c| c.auth).and_then(|a| a.chatgpt_account_id));
     Ok(CodexCredentials {
         access_token,
         account_id,
@@ -182,55 +183,62 @@ pub fn load_cached_models() -> Result<Vec<ModelInfo>> {
     parse_cached_models(&json)
 }
 
+#[derive(Deserialize)]
+struct CachedModelsFile {
+    models: Vec<CachedModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct CachedModelEntry {
+    visibility: Option<String>,
+    slug: Option<String>,
+    display_name: Option<String>,
+    max_context_window: Option<u64>,
+    context_window: Option<u64>,
+    input_modalities: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct JwtClaims {
+    exp: Option<i64>,
+    #[serde(rename = "https://api.openai.com/auth")]
+    auth: Option<JwtAuthClaim>,
+}
+
+#[derive(Deserialize)]
+struct JwtAuthClaim {
+    chatgpt_account_id: Option<String>,
+}
+
 pub fn parse_cached_models(json: &str) -> Result<Vec<ModelInfo>> {
-    let value: serde_json::Value =
+    let file: CachedModelsFile =
         serde_json::from_str(json).context("Codex model cache JSON parse failed")?;
-    let entries = value
-        .get("models")
-        .and_then(serde_json::Value::as_array)
-        .context("Codex model cache has no models array")?;
 
     let mut models = Vec::new();
-    for entry in entries {
-        if entry.get("visibility").and_then(|v| v.as_str()) != Some("list") {
-            continue;
-        }
-        let Some(id) = entry.get("slug").and_then(|v| v.as_str()) else {
+    for entry in file.models {
+        let Some(id) = entry.slug.filter(|_| entry.visibility.as_deref() == Some("list")) else {
             continue;
         };
-        let context = entry
-            .get("max_context_window")
-            .or_else(|| entry.get("context_window"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(128_000)
-            .min(u32::MAX as u64) as u32;
+        let context = entry.max_context_window.or(entry.context_window).unwrap_or(128_000).min(u32::MAX as u64) as u32;
         let input_modalities = entry
-            .get("input_modalities")
-            .and_then(|v| v.as_array())
-            .map(|values| {
-                values
-                    .iter()
-                    .filter_map(|value| match value.as_str() {
-                        Some("text") => Some(Modality::Text),
-                        Some("image") => Some(Modality::Image),
-                        Some("audio") => Some(Modality::Audio),
-                        Some("video") => Some(Modality::Video),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
+            .input_modalities
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| match m.as_str() {
+                "text" => Some(Modality::Text),
+                "image" => Some(Modality::Image),
+                "audio" => Some(Modality::Audio),
+                "video" => Some(Modality::Video),
+                _ => None,
             })
-            .filter(|values| !values.is_empty())
-            .unwrap_or_else(|| vec![Modality::Text]);
+            .collect::<Vec<_>>();
+        let input_modalities = if input_modalities.is_empty() { vec![Modality::Text] } else { input_modalities };
         let attachment = input_modalities.iter().any(|m| *m != Modality::Text);
 
         models.push(ModelInfo {
-            id: id.to_string(),
+            name: entry.display_name.unwrap_or_else(|| id.clone()),
+            id,
             provider: ProviderId::Codex,
-            name: entry
-                .get("display_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or(id)
-                .to_string(),
             family: Some("gpt".to_string()),
             limit: ModelLimit {
                 context,
@@ -247,15 +255,14 @@ pub fn parse_cached_models(json: &str) -> Result<Vec<ModelInfo>> {
                 },
             },
             cost: None,
-            status: ModelStatus::Active,
         });
     }
     models.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(models)
 }
 
-fn token_expired(token: &str) -> bool {
-    let Some(expiry) = jwt_i64_claim(token, "exp") else {
+fn token_expired(claims: Option<&JwtClaims>) -> bool {
+    let Some(expiry) = claims.and_then(|c| c.exp) else {
         return false;
     };
     let now = SystemTime::now()
@@ -265,25 +272,7 @@ fn token_expired(token: &str) -> bool {
     now >= expiry - TOKEN_EXPIRY_SKEW_SECONDS
 }
 
-fn jwt_i64_claim(token: &str, claim: &str) -> Option<i64> {
-    let claims = jwt_claims(token)?;
-    let value = claims.get(claim)?;
-    value
-        .as_i64()
-        .or_else(|| value.as_u64().map(|value| value as i64))
-}
-
-fn jwt_string_claim(token: &str, claim: &str) -> Option<String> {
-    let claims = jwt_claims(token)?;
-    claims
-        .get("https://api.openai.com/auth")
-        .and_then(serde_json::Value::as_object)
-        .and_then(|auth| auth.get(claim))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-}
-
-fn jwt_claims(token: &str) -> Option<serde_json::Value> {
+fn jwt_claims(token: &str) -> Option<JwtClaims> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
     serde_json::from_slice(&decoded).ok()
@@ -293,84 +282,35 @@ fn jwt_claims(token: &str) -> Option<serde_json::Value> {
 mod tests {
     use super::*;
 
+    fn write_auth(dir: &tempfile::TempDir, claims: serde_json::Value) -> PathBuf {
+        let path = dir.path().join("auth.json");
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        std::fs::write(
+            &path,
+            format!(r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"header.{payload}.sig","refresh_token":"must-not-be-used"}}}}"#),
+        ).unwrap();
+        path
+    }
+
     #[test]
     fn parses_visible_codex_models_without_credentials() {
         let models = parse_cached_models(
-            r#"{
-                "models": [
-                    {
-                        "slug": "gpt-test",
-                        "display_name": "GPT Test",
-                        "visibility": "list",
-                        "max_context_window": 272000,
-                        "input_modalities": ["text", "image"]
-                    },
-                    {
-                        "slug": "hidden",
-                        "display_name": "Hidden",
-                        "visibility": "hide"
-                    }
-                ]
-            }"#,
-        )
-        .unwrap();
+            r#"{"models":[{"slug":"gpt-test","display_name":"GPT Test","visibility":"list","max_context_window":272000,"input_modalities":["text","image"]},{"slug":"hidden","display_name":"Hidden","visibility":"hide"}]}"#,
+        ).unwrap();
         assert_eq!(models.len(), 1);
-        assert_eq!(models[0].id, "gpt-test");
-        assert_eq!(models[0].provider, ProviderId::Codex);
-        assert_eq!(models[0].limit.context, 272_000);
-        assert!(models[0].capabilities.attachment);
+        assert_eq!((models[0].id.as_str(), models[0].provider, models[0].limit.context, models[0].capabilities.attachment), ("gpt-test", ProviderId::Codex, 272_000, true));
     }
 
     #[test]
-    fn reads_only_required_codex_credentials() {
+    fn reads_valid_and_rejects_expired_codex_credentials() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("auth.json");
-        let expiry = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
-        let payload = URL_SAFE_NO_PAD.encode(
-            serde_json::to_vec(&serde_json::json!({
-                "exp": expiry,
-                "https://api.openai.com/auth": {
-                    "chatgpt_account_id": "account-from-jwt"
-                }
-            }))
-            .unwrap(),
-        );
-        std::fs::write(
-            &path,
-            serde_json::to_vec(&serde_json::json!({
-                "auth_mode": "chatgpt",
-                "tokens": {
-                    "access_token": format!("header.{payload}.signature"),
-                    "refresh_token": "must-not-be-used"
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let credentials = credentials_from_path(&path).unwrap();
+        let expiry = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() + 3600;
+        let valid = write_auth(&temp, serde_json::json!({ "exp": expiry, "https://api.openai.com/auth": { "chatgpt_account_id": "account-from-jwt" } }));
+        let credentials = credentials_from_path(&valid).unwrap();
         assert!(credentials.access_token().starts_with("header."));
         assert_eq!(credentials.account_id(), Some("account-from-jwt"));
-    }
 
-    #[test]
-    fn rejects_expired_codex_credentials() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("auth.json");
-        let payload = URL_SAFE_NO_PAD.encode(br#"{"exp":1}"#);
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"auth_mode":"chatgpt","tokens":{{"access_token":"header.{payload}.sig"}}}}"#
-            ),
-        )
-        .unwrap();
-
-        let error = credentials_from_path(&path).err().unwrap();
-        assert!(error.to_string().contains("expired"));
+        let expired = write_auth(&temp, serde_json::json!({ "exp": 1 }));
+        assert!(credentials_from_path(&expired).err().unwrap().to_string().contains("expired"));
     }
 }

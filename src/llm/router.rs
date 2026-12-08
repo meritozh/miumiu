@@ -14,21 +14,17 @@
 //! - **Fallback**: if the route has a `fallback` config and the primary fails
 //!   (or its circuit is open), try the fallback route instead.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::broadcast;
 
-use crate::agent::types::AgentEvent;
-use crate::llm::providers::agent_loop::{AgentLoopError, AgentRunOutput, AgentRunParams};
-use crate::llm::providers::{builtin_adapters, LlmAdapterRegistration, LlmAdapterRegistry};
+use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams, ControlledStop};
+use crate::llm::providers::{builtin_adapters, LlmAdapter};
 use crate::llm::registry::{Registry, RoutedModel};
 use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId, RouteConfig, TaskType};
-use crate::runtime::graph::model::EffectClass;
-use crate::tools::types::ToolOutcome;
 
 /// Maximum retry attempts for transient errors (total attempts = 1 + MAX_RETRIES).
 const MAX_RETRIES: u32 = 2;
@@ -105,8 +101,7 @@ pub struct LlmRouter {
     agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     registry: Arc<Registry>,
     auth_configuration_id: uuid::Uuid,
-    adapters: Arc<LlmAdapterRegistry>,
-    _adapter_registrations: Vec<LlmAdapterRegistration>,
+    adapters: HashMap<ProviderId, Arc<dyn LlmAdapter>>,
     /// Circuit breaker states keyed by "provider_id:task_type".
     circuits: Mutex<HashMap<String, Arc<CircuitState>>>,
 }
@@ -119,7 +114,7 @@ impl LlmRouter {
         let (route, key) = require_keyed_route(&self.registry, request.task_type)?;
         let adapter = self
             .adapters
-            .get(route.provider.id)
+            .get(&route.provider.id)
             .ok_or_else(|| anyhow::anyhow!("no adapter for harness adviser"))?;
         adapter.chat(&route, &key, request).await
     }
@@ -139,7 +134,7 @@ impl LlmRouter {
         let (routed, key) = require_keyed_route(&self.registry, request.task_type)?;
         let adapter = self
             .adapters
-            .get(routed.provider.id)
+            .get(&routed.provider.id)
             .ok_or_else(|| anyhow::anyhow!("missing work model adapter"))?;
         let permit = lease
             .reserve_call(
@@ -159,64 +154,33 @@ impl LlmRouter {
             .await?;
         response
     }
+
     pub fn new(registry: Arc<Registry>) -> Self {
-        let adapters = Arc::new(LlmAdapterRegistry::new());
-        let registrations = builtin_adapters()
-            .into_iter()
-            .map(|adapter| adapters.register(adapter))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .expect("built-in LLM adapters have unique provider ids");
-        Self::with_adapters_and_registrations(
-            registry,
-            adapters,
-            registrations,
-            Arc::new(plugin_loop::BuiltinLoop),
-        )
+        Self::with_adapters(registry, builtin_adapters())
     }
 
-    pub fn with_adapters(registry: Arc<Registry>, adapters: Arc<LlmAdapterRegistry>) -> Self {
-        Self::with_agent_loop(registry, adapters, Arc::new(plugin_loop::BuiltinLoop))
+    pub fn with_adapters(
+        registry: Arc<Registry>,
+        adapters: impl IntoIterator<Item = Arc<dyn LlmAdapter>>,
+    ) -> Self {
+        Self::with_agent_loop(
+            registry,
+            adapters,
+            Arc::new(crate::llm::providers::agent_loop::BuiltinLoop),
+        )
     }
 
     pub fn with_agent_loop(
         registry: Arc<Registry>,
-        adapters: Arc<LlmAdapterRegistry>,
+        adapters: impl IntoIterator<Item = Arc<dyn LlmAdapter>>,
         agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     ) -> Self {
-        Self::with_adapters_and_registrations(registry, adapters, Vec::new(), agent_loop)
-    }
-
-    fn with_adapters_and_registrations(
-        registry: Arc<Registry>,
-        adapters: Arc<LlmAdapterRegistry>,
-        registrations: Vec<LlmAdapterRegistration>,
-        agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
-    ) -> Self {
-        let mut circuits = HashMap::new();
-        for task in [
-            TaskType::Chat,
-            TaskType::MemoryDream,
-            TaskType::MemoryLawyer,
-            TaskType::General,
-        ] {
-            if let Ok(route) = registry.resolve_route(task) {
-                let key = circuit_key(route.provider.id.as_route_name(), task);
-                circuits.insert(key, Arc::new(CircuitState::new()));
-                if let Some(fb) = route.route.fallback.as_ref() {
-                    let fb_key = circuit_key(&fb.provider, task);
-                    circuits
-                        .entry(fb_key)
-                        .or_insert_with(|| Arc::new(CircuitState::new()));
-                }
-            }
-        }
         Self {
             registry,
-            adapters,
+            adapters: adapters.into_iter().map(|a| (a.provider(), a)).collect(),
             agent_loop,
             auth_configuration_id: uuid::Uuid::new_v4(),
-            _adapter_registrations: registrations,
-            circuits: Mutex::new(circuits),
+            circuits: Mutex::new(HashMap::new()),
         }
     }
 
@@ -226,7 +190,7 @@ impl LlmRouter {
 
     /// The adapters mounted in this runtime, including custom bundles.
     pub fn has_provider(&self, provider: ProviderId) -> bool {
-        self.adapters.contains(provider)
+        self.adapters.contains_key(&provider)
     }
 
     fn get_circuit(&self, provider: &str, task: TaskType) -> Arc<CircuitState> {
@@ -243,76 +207,16 @@ impl LlmRouter {
 
 pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     if err.is::<crate::llm::providers::agent_loop::NonReplayableAgentError>()
-        || err.is::<AgentLoopError>()
+        || err.is::<ControlledStop>()
     {
         return false;
     }
     let msg = err.to_string().to_lowercase();
-    msg.contains("timeout")
-        || msg.contains("timed out")
-        || msg.contains("connection")
-        || msg.contains("rate limit")
-        || msg.contains("429")
-        || msg.contains("500")
-        || msg.contains("502")
-        || msg.contains("503")
-        || msg.contains("504")
-        || msg.contains("unavailable")
-        || msg.contains("eof")
-        || msg.contains("reset by peer")
-        || msg.contains("dns")
-        || msg.contains("temporary failure")
-}
-
-struct AgentReplayGuard {
-    events: broadcast::Receiver<AgentEvent>,
-    pending_writes: HashSet<String>,
-    replay_blocked: bool,
-}
-
-impl AgentReplayGuard {
-    fn new(events: &broadcast::Sender<AgentEvent>) -> Self {
-        Self {
-            events: events.subscribe(),
-            pending_writes: HashSet::new(),
-            replay_blocked: false,
-        }
-    }
-
-    fn allows_replay(&mut self) -> bool {
-        loop {
-            match self.events.try_recv() {
-                Ok(AgentEvent::ToolStart {
-                    tool_call_id,
-                    effect_contract,
-                    ..
-                }) if matches!(
-                    effect_contract.effect_class,
-                    EffectClass::IdempotentWrite | EffectClass::NonIdempotentWrite
-                ) =>
-                {
-                    self.pending_writes.insert(tool_call_id);
-                }
-                Ok(AgentEvent::ToolEnd {
-                    tool_call_id,
-                    outcome,
-                    ..
-                }) if self.pending_writes.remove(&tool_call_id) => {
-                    if matches!(outcome, ToolOutcome::Succeeded | ToolOutcome::EffectUnknown) {
-                        self.replay_blocked = true;
-                    }
-                }
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Empty)
-                | Err(broadcast::error::TryRecvError::Closed) => break,
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.replay_blocked = true;
-                }
-            }
-        }
-
-        !self.replay_blocked && self.pending_writes.is_empty()
-    }
+    const PATTERNS: &[&str] = &[
+        "timeout", "timed out", "connection", "rate limit", "429", "500", "502", "503", "504",
+        "unavailable", "eof", "reset by peer", "dns", "temporary failure",
+    ];
+    PATTERNS.iter().any(|p| msg.contains(p))
 }
 
 // ── Public trait ──────────────────────────────────────────────────────
@@ -402,7 +306,7 @@ impl miumiu_contracts::model::ModelCompletion for LlmRouter {
             &provider_name,
             self.get_circuit(&provider_name, task),
             || async {
-                let adapter = self.adapters.get(routed.provider.id).ok_or_else(|| {
+                let adapter = self.adapters.get(&routed.provider.id).ok_or_else(|| {
                     anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
                 })?;
                 adapter.chat(&routed, &api_key, request.clone()).await
@@ -437,7 +341,7 @@ impl LlmRouterTrait for LlmRouter {
 
     async fn run_agent(&self, mut params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
         loop {
-            match self.run_current_route(clone_agent_params(&params)).await {
+            match self.run_current_route(params.clone()).await {
                 Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => {
                     params.continuation =
                         Some(error.downcast::<crate::llm::providers::agent_loop::RouteChanged>()?);
@@ -481,10 +385,8 @@ impl LlmRouter {
         task: TaskType,
         primary: Option<&RouteConfig>,
         route: &RoutedModel,
-        generation: u64,
     ) -> crate::llm::providers::agent_loop::ModelBinding {
         let catalog = self.registry.clone();
-        let adapters = self.adapters.clone();
         let provider = route.provider.id;
         let expected = primary.map(|primary| {
             (
@@ -502,7 +404,7 @@ impl LlmRouter {
         };
         let snapshot = serde_json::json!({
             "auth_source":if subscription {"codex_subscription"} else {"provider_config"},
-            "provider_id":provider.as_route_name(),"model":route.route.model,"reasoning_effort":route.route.reasoning_effort,"adapter_generation":generation,
+            "provider_id":provider.as_route_name(),"model":route.route.model,"reasoning_effort":route.route.reasoning_effort,
             "capabilities":route.model.info.capabilities,"model_limits":route.model.info.limit,
             "credential_generation": auth_generation,
         });
@@ -517,9 +419,6 @@ impl LlmRouter {
                                 != (&expected.0, &expected.1, &expected.2)
                         })
                     })
-                    || adapters
-                        .get_versioned(provider)
-                        .is_none_or(|(rev, _)| rev != generation)
             }),
         }
     }
@@ -555,7 +454,6 @@ impl LlmRouter {
         params.model_context_limit = routed.model.info.limit.context;
         params.model_input_limit = routed.model.info.limit.input;
         let params = Arc::new(params);
-        let mut replay_guard = AgentReplayGuard::new(&params.events);
 
         // Try primary with retry.
         let primary_result = retry_loop(
@@ -563,18 +461,14 @@ impl LlmRouter {
             &provider_name,
             self.get_circuit(&provider_name, task),
             || async {
-                let mut p = clone_agent_params(&params);
-                let (generation, adapter) = self
-                    .adapters
-                    .get_versioned(routed.provider.id)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
-                    })?;
+                let mut p = (*params).clone();
+                let adapter = self.adapters.get(&routed.provider.id).ok_or_else(|| {
+                    anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
+                })?;
                 p.binding = Some(self.bind_model(
                     task,
                     follow_session_route.then_some(&routed.route),
                     &routed,
-                    generation,
                 ));
                 adapter
                     .run_agent(&routed, &api_key, p, self.agent_loop.as_ref())
@@ -583,7 +477,6 @@ impl LlmRouter {
             || {
                 !params.replay_guard.load(Ordering::SeqCst)
                     && !params.aborted.load(Ordering::SeqCst)
-                    && replay_guard.allows_replay()
             },
         )
         .await;
@@ -591,28 +484,14 @@ impl LlmRouter {
         match primary_result {
             Ok(val) => Ok(val),
             Err(primary_err)
-                if primary_err.is::<crate::llm::providers::agent_loop::RouteChanged>() =>
+                if primary_err.is::<crate::llm::providers::agent_loop::RouteChanged>()
+                    || primary_err.is::<ControlledStop>()
+                    || params.replay_guard.load(Ordering::SeqCst)
+                    || params.aborted.load(Ordering::SeqCst) =>
             {
                 Err(primary_err)
             }
             Err(primary_err) => {
-                if params
-                    .replay_guard
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    || params.aborted.load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    return Err(primary_err);
-                }
-
-                if primary_err.downcast_ref::<AgentLoopError>().is_some() {
-                    return Err(primary_err);
-                }
-                if !replay_guard.allows_replay() {
-                    return Err(anyhow::anyhow!(
-                        "primary agent route failed after a tool side effect; \
-                         refusing retry or fallback replay: {primary_err}"
-                    ));
-                }
                 let Some(fb) = fallback_cfg else {
                     return Err(primary_err);
                 };
@@ -631,41 +510,41 @@ impl LlmRouter {
 // ── Fallback dispatchers ──────────────────────────────────────────────
 
 impl LlmRouter {
-    async fn chat_fallback(
+    async fn run_fallback<T, F, Fut>(
         &self,
         task: TaskType,
         fb: &RouteConfig,
-        request: ChatRequest,
         primary_err: anyhow::Error,
-    ) -> anyhow::Result<AssistantMessage> {
-        let (fb_routed, fb_key) = match resolve_fallback_route(&self.registry, fb, task) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "primary failed: {primary_err}; fallback resolution failed: {e}"
-                ));
-            }
-        };
-        let fb_provider = fb_routed.provider.id.as_route_name().to_string();
-        let circuit = self.get_circuit(&fb_provider, task);
-
-        if circuit.is_open() {
-            return Err(anyhow::anyhow!(
-                "primary failed: {primary_err}; fallback {fb_provider} circuit is open"
-            ));
-        }
-
-        let adapter = self.adapters.get(fb_routed.provider.id).ok_or_else(|| {
-            anyhow::anyhow!(
-                "primary failed: {primary_err}; no LLM adapter registered for {}",
-                fb_routed.provider.id
-            )
-        })?;
-        match adapter.chat(&fb_routed, &fb_key, request).await {
+        exec: F,
+    ) -> anyhow::Result<T>
+    where
+        F: FnOnce(RoutedModel, String, Arc<dyn LlmAdapter>) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<T>>,
+    {
+        let (fb_routed, fb_key) = resolve_fallback_route(&self.registry, fb, task)
+            .map_err(|e| anyhow::anyhow!("primary failed: {primary_err}; fallback resolution failed: {e}"))?;
+        let fb_provider = fb_routed.provider.id.as_route_name();
+        let circuit = self.get_circuit(fb_provider, task);
+        anyhow::ensure!(
+            !circuit.is_open(),
+            "primary failed: {primary_err}; fallback {fb_provider} circuit is open"
+        );
+        let adapter = self
+            .adapters
+            .get(&fb_routed.provider.id)
+            .cloned()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "primary failed: {primary_err}; no LLM adapter registered for {}",
+                    fb_routed.provider.id
+                )
+            })?;
+        match exec(fb_routed, fb_key, adapter).await {
             Ok(val) => {
                 circuit.record_success();
                 Ok(val)
             }
+            Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => Err(error),
             Err(fb_err) => {
                 circuit.record_failure();
                 Err(anyhow::anyhow!(
@@ -673,6 +552,19 @@ impl LlmRouter {
                 ))
             }
         }
+    }
+
+    async fn chat_fallback(
+        &self,
+        task: TaskType,
+        fb: &RouteConfig,
+        request: ChatRequest,
+        primary_err: anyhow::Error,
+    ) -> anyhow::Result<AssistantMessage> {
+        self.run_fallback(task, fb, primary_err, |routed, key, adapter| async move {
+            adapter.chat(&routed, &key, request).await
+        })
+        .await
     }
 
     async fn agent_fallback(
@@ -682,85 +574,18 @@ impl LlmRouter {
         params: &Arc<AgentRunParams>,
         primary_err: anyhow::Error,
     ) -> anyhow::Result<AgentRunOutput> {
-        let (fb_routed, fb_key) = match resolve_fallback_route(&self.registry, fb, task) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "primary failed: {primary_err}; fallback resolution failed: {e}"
-                ));
-            }
-        };
-        let fb_provider = fb_routed.provider.id.as_route_name().to_string();
-        let circuit = self.get_circuit(&fb_provider, task);
-
-        if circuit.is_open() {
-            return Err(anyhow::anyhow!(
-                "primary failed: {primary_err}; fallback {fb_provider} circuit is open"
-            ));
-        }
-
-        let mut p = clone_agent_params(params);
-        p.model_output_limit = fb_routed.model.info.limit.output;
-        p.model_context_limit = fb_routed.model.info.limit.context;
-        p.model_input_limit = fb_routed.model.info.limit.input;
-        let (generation, adapter) = self
-            .adapters
-            .get_versioned(fb_routed.provider.id)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "primary failed: {primary_err}; no LLM adapter registered for {}",
-                    fb_routed.provider.id
-                )
-            })?;
-        let primary = self.registry.resolve_route(task)?;
-        p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed, generation));
-        match adapter
-            .run_agent(&fb_routed, &fb_key, p, self.agent_loop.as_ref())
-            .await
-        {
-            Ok(val) => {
-                circuit.record_success();
-                Ok(val)
-            }
-            Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => {
-                Err(error)
-            }
-            Err(fb_err) => {
-                circuit.record_failure();
-                Err(anyhow::anyhow!(
-                    "primary failed: {primary_err}; fallback failed: {fb_err}"
-                ))
-            }
-        }
-    }
-}
-
-// ── Shared helpers ────────────────────────────────────────────────────
-
-fn clone_agent_params(p: &AgentRunParams) -> AgentRunParams {
-    AgentRunParams {
-        continuation: p.continuation.clone(),
-        binding: p.binding.clone(),
-        system_prompt: p.system_prompt.clone(),
-        history: p.history.clone(),
-        prompt: p.prompt.clone(),
-        canonical_prompt: p.canonical_prompt.clone(),
-        registry: p.registry.clone(),
-        control: p.control.clone(),
-        max_context_messages: p.max_context_messages,
-        max_context_tokens: p.max_context_tokens,
-        aborted: p.aborted.clone(),
-        events: p.events.clone(),
-        model_output_limit: p.model_output_limit,
-        feature_scope: p.feature_scope,
-        feature_snapshot: p.feature_snapshot.clone(),
-        run_context: p.run_context.clone(),
-        context: p.context.clone(),
-        replay_guard: p.replay_guard.clone(),
-        model_context_limit: p.model_context_limit,
-        model_input_limit: p.model_input_limit,
-        explicit_context_budget: p.explicit_context_budget,
-        additional_params: p.additional_params.clone(),
+        self.run_fallback(task, fb, primary_err, |fb_routed, fb_key, adapter| async move {
+            let mut p = (**params).clone();
+            p.model_output_limit = fb_routed.model.info.limit.output;
+            p.model_context_limit = fb_routed.model.info.limit.context;
+            p.model_input_limit = fb_routed.model.info.limit.input;
+            let primary = self.registry.resolve_route(task)?;
+            p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed));
+            adapter
+                .run_agent(&fb_routed, &fb_key, p, self.agent_loop.as_ref())
+                .await
+        })
+        .await
     }
 }
 
@@ -820,87 +645,4 @@ where
     }
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("all retry attempts failed")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract};
-    use serde_json::json;
-    use std::sync::atomic::AtomicUsize;
-
-    fn send_tool_start(
-        events: &broadcast::Sender<AgentEvent>,
-        call_id: &str,
-        effect_contract: ToolEffectContract,
-    ) {
-        let _ = events.send(AgentEvent::ToolStart {
-            tool_name: "write".to_string(),
-            tool_call_id: call_id.to_string(),
-            arguments: json!({}),
-            effect_contract,
-            memory_exposure: MemoryExposureContract::none(),
-        });
-    }
-
-    fn send_tool_end(events: &broadcast::Sender<AgentEvent>, call_id: &str, outcome: ToolOutcome) {
-        let _ = events.send(AgentEvent::ToolEnd {
-            tool_name: "write".to_string(),
-            tool_call_id: call_id.to_string(),
-            result: String::new(),
-            success: outcome.is_success(),
-            outcome,
-            error: None,
-        });
-    }
-
-    #[tokio::test]
-    async fn agent_retry_stops_after_a_tool_side_effect() {
-        let (events, _receiver) = broadcast::channel(16);
-        let mut replay_guard = AgentReplayGuard::new(&events);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let attempt_counter = attempts.clone();
-
-        let result = retry_loop(
-            TaskType::Chat,
-            "test",
-            Arc::new(CircuitState::new()),
-            || {
-                let attempt = attempt_counter.fetch_add(1, Ordering::SeqCst);
-                let events = events.clone();
-                async move {
-                    if attempt == 0 {
-                        send_tool_start(
-                            &events,
-                            "write-1",
-                            ToolEffectContract::non_idempotent_write(),
-                        );
-                        send_tool_end(&events, "write-1", ToolOutcome::Succeeded);
-                        Err(anyhow::anyhow!("connection reset by peer"))
-                    } else {
-                        Ok(())
-                    }
-                }
-            },
-            || replay_guard.allows_replay(),
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert!(!replay_guard.allows_replay());
-    }
-
-    #[test]
-    fn rejected_write_does_not_block_replay_but_unknown_effect_does() {
-        let (events, _receiver) = broadcast::channel(16);
-        let mut replay_guard = AgentReplayGuard::new(&events);
-        send_tool_start(&events, "rejected", ToolEffectContract::idempotent_write());
-        send_tool_end(&events, "rejected", ToolOutcome::RejectedBeforeDispatch);
-        assert!(replay_guard.allows_replay());
-
-        send_tool_start(&events, "unknown", ToolEffectContract::idempotent_write());
-        send_tool_end(&events, "unknown", ToolOutcome::EffectUnknown);
-        assert!(!replay_guard.allows_replay());
-    }
 }

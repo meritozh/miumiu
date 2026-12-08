@@ -1,105 +1,19 @@
 //! Event sources that can trigger Rhai workflows.
 //!
-//! An `EventSource` produces events that map to workflow names. The
-//! `EventBus` collects sources and dispatches triggered workflows to the
-//! `WorkflowRunner`.
-//!
-//! Currently implemented:
-//! - `TimerEventSource` — fires on a fixed interval (seconds)
-//!
-//! Planned:
-//! - `FileWatchSource` — fires on filesystem changes
-//! - `McpEventSource` — fires on MCP server notifications
+//! `EventBus` collects scheduled Rhai workflow triggers and dispatches them
+//! to [`WorkflowRunner::run_rhai`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::workflow::rhai_runtime::RhaiScriptInfo;
 use crate::workflow::WorkflowRunner;
 
-// ── Event types ──────────────────────────────────────────────────────
-
-pub use miumiu_contracts::workflow::{EventSource, WorkflowEvent};
-
-// ── TimerEventSource ─────────────────────────────────────────────────
-
-/// Triggers a named workflow on a fixed interval.
-pub struct TimerEventSource {
-    pub name: String,
-    pub workflow_name: String,
-    pub interval: Duration,
-    pub payload: serde_json::Value,
-}
-
-impl TimerEventSource {
-    pub fn new(
-        name: impl Into<String>,
-        workflow_name: impl Into<String>,
-        interval_secs: u64,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            workflow_name: workflow_name.into(),
-            interval: Duration::from_secs(interval_secs),
-            payload: serde_json::Value::Null,
-        }
-    }
-
-    pub fn with_payload(mut self, payload: serde_json::Value) -> Self {
-        self.payload = payload;
-        self
-    }
-}
-
-#[async_trait::async_trait]
-impl EventSource for TimerEventSource {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    async fn run(
-        &self,
-        tx: mpsc::Sender<WorkflowEvent>,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> anyhow::Result<()> {
-        let mut interval = tokio::time::interval(self.interval);
-        // Skip the immediate first tick.
-        interval.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        tracing::info!("[event_source:{}] shutting down", self.name);
-                        break;
-                    }
-                }
-                _ = interval.tick() => {
-                    let event = WorkflowEvent {
-                        source: self.name.clone(),
-                        workflow_name: self.workflow_name.clone(),
-                        payload: self.payload.clone(),
-                        triggered_at_ts: chrono::Utc::now().timestamp_millis(),
-                    };
-                    if tx.send(event).await.is_err() {
-                        break; // receiver dropped
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-// ── EventBus ─────────────────────────────────────────────────────────
-
-/// Collects events from sources and dispatches them to the workflow runner.
+/// Triggers registered Rhai workflows on scheduled intervals.
 pub struct EventBus {
-    sources: Vec<Arc<dyn EventSource>>,
+    timers: Vec<(String, String, Duration)>,
     handles: Vec<JoinHandle<()>>,
     shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
@@ -107,89 +21,63 @@ pub struct EventBus {
 impl EventBus {
     pub fn new() -> Self {
         Self {
-            sources: Vec::new(),
+            timers: Vec::new(),
             handles: Vec::new(),
             shutdown_tx: None,
         }
     }
 
-    pub fn add_source(&mut self, source: Arc<dyn EventSource>) {
-        self.sources.push(source);
-    }
-
-    /// Convenience: add a timer source for a Rhai workflow.
     pub fn add_timer(
         &mut self,
         name: impl Into<String>,
         workflow_name: impl Into<String>,
         interval_secs: u64,
     ) {
-        self.add_source(Arc::new(TimerEventSource::new(
-            name,
-            workflow_name,
-            interval_secs,
-        )));
+        self.timers
+            .push((name.into(), workflow_name.into(), Duration::from_secs(interval_secs)));
     }
 
-    /// Start all sources. Events are dispatched to `runner`. Returns immediately;
-    /// sources run in background tasks until `shutdown()` is called.
-    pub fn start(&mut self, runner: Arc<WorkflowRunner>) {
+    /// Start all scheduled timer loops, dispatching triggered scripts to `runner`.
+    pub fn start(&mut self, runner: std::sync::Arc<WorkflowRunner>) {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);
 
-        let (event_tx, mut event_rx) = mpsc::channel::<WorkflowEvent>(32);
+        for (source_name, workflow_name, interval) in &self.timers {
+            let source_name = source_name.clone();
+            let workflow_name = workflow_name.clone();
+            let interval = *interval;
+            let runner = runner.clone();
+            let mut shutdown = shutdown_rx.clone();
 
-        // Start each source in its own task.
-        for source in &self.sources {
-            let source = source.clone();
-            let tx = event_tx.clone();
-            let rx = shutdown_rx.clone();
-            let handle = tokio::spawn(async move {
-                if let Err(e) = source.run(tx, rx).await {
-                    tracing::warn!("[event_bus] source '{}' error: {e}", source.name());
-                }
-            });
-            self.handles.push(handle);
-        }
-        drop(event_tx);
-
-        // Event dispatcher task.
-        let runner_clone = runner.clone();
-        let mut shutdown_for_dispatcher = shutdown_rx.clone();
-        let dispatcher = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_for_dispatcher.changed() => {
-                        if *shutdown_for_dispatcher.borrow() {
-                            break;
+            self.handles.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.tick().await; // skip the immediate first tick
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => {
+                            if *shutdown.borrow() {
+                                tracing::info!("[event_source:{source_name}] shutting down");
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            tracing::info!("[event_bus] '{source_name}' triggered workflow '{workflow_name}'");
+                            let runner = runner.clone();
+                            let name = workflow_name.clone();
+                            tokio::spawn(async move {
+                                match runner.run_rhai(&name).await {
+                                    Ok(_) => tracing::info!("[event_bus] workflow '{name}' completed"),
+                                    Err(e) => tracing::warn!("[event_bus] workflow '{name}' failed: {e}"),
+                                }
+                            });
                         }
                     }
-                    Some(event) = event_rx.recv() => {
-                        let name = event.workflow_name.clone();
-                        tracing::info!(
-                            "[event_bus] '{}' triggered workflow '{}'",
-                            event.source, name
-                        );
-                        let runner = runner_clone.clone();
-                        tokio::spawn(async move {
-                            match runner.run_rhai(&name).await {
-                                Ok(_output) => tracing::info!(
-                                    "[event_bus] workflow '{}' completed", name
-                                ),
-                                Err(e) => tracing::warn!(
-                                    "[event_bus] workflow '{}' failed: {e}", name
-                                ),
-                            }
-                        });
-                    }
-                    else => break,
                 }
-            }
-        });
-        self.handles.push(dispatcher);
+            }));
+        }
     }
 
-    /// Signal all sources to stop and wait for them to finish.
+    /// Signal all timers to stop and wait for them to finish.
     pub async fn shutdown(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
@@ -206,8 +94,6 @@ impl Default for EventBus {
     }
 }
 
-// ── Auto-discovery from Rhai script headers ───────────────────────────
-
 /// Parse a `// @schedule N` annotation from a Rhai script's leading comments.
 /// Returns the interval in seconds if found.
 pub fn parse_schedule_annotation(script_content: &str) -> Option<u64> {
@@ -216,18 +102,17 @@ pub fn parse_schedule_annotation(script_content: &str) -> Option<u64> {
         if let Some(rest) = trimmed.strip_prefix("//") {
             let rest = rest.trim();
             if let Some(interval_str) = rest.strip_prefix("@schedule") {
-                let interval_str = interval_str.trim();
-                return interval_str.parse::<u64>().ok();
+                return interval_str.trim().parse::<u64>().ok();
             }
         }
         if !trimmed.starts_with("//") && !trimmed.is_empty() {
-            break; // stop at first non-comment line
+            break;
         }
     }
     None
 }
 
-/// Build timer sources from Rhai scripts that have `// @schedule N` headers.
+/// Discover timer triggers from Rhai scripts that have `// @schedule N` headers.
 pub fn auto_discover_timers(
     scripts: &[RhaiScriptInfo],
     bus: &mut EventBus,

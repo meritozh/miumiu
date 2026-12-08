@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -124,35 +124,20 @@ impl FeatureProfile {
             return Err(FeatureProfileError::InvalidRevision);
         }
 
-        let mut ids = BTreeSet::new();
         let mut grants = BTreeMap::new();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"miumiu.feature-profile.v1\0");
-        hasher.update(self.id.as_bytes());
-        hasher.update(&self.revision.to_be_bytes());
-
-        let mut instances = self.features.iter().collect::<Vec<_>>();
-        instances.sort_by(|left, right| left.id.cmp(&right.id));
-        for instance in instances {
-            if !ids.insert(instance.id.clone()) {
+        for instance in &self.features {
+            if grants.contains_key(&instance.id) {
                 return Err(FeatureProfileError::DuplicateInstance(
                     instance.id.to_string(),
                 ));
             }
             let config = serde_json::to_vec(&instance.config)
                 .map_err(|error| FeatureProfileError::InvalidConfig(error.to_string()))?;
-            let config_digest = blake3::hash(&config).to_hex().to_string();
-            hasher.update(instance.id.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(instance.feature.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(config_digest.as_bytes());
-            hasher.update(b"\0");
             grants.insert(
                 instance.id.clone(),
                 FeatureGrant {
                     feature: instance.feature.clone(),
-                    config_digest,
+                    config_digest: blake3::hash(&config).to_hex().to_string(),
                 },
             );
         }
@@ -160,7 +145,7 @@ impl FeatureProfile {
         Ok(FeatureSnapshot {
             profile_id: self.id.clone(),
             profile_revision: self.revision,
-            digest: hasher.finalize().to_hex().to_string(),
+            digest: hash_grants(b"miumiu.feature-profile.v1\0", &self.id, self.revision, &grants),
             grants,
         })
     }
@@ -175,10 +160,6 @@ impl FeatureSnapshot {
             }
         }
         Ok(())
-    }
-
-    pub fn contains_feature(&self, feature: &FeatureId) -> bool {
-        self.grants.values().any(|grant| &grant.feature == feature)
     }
 
     pub fn contains_feature_id(&self, feature: &str) -> bool {
@@ -200,34 +181,47 @@ impl FeatureSnapshot {
     ) -> Result<Self, FeatureProfileError> {
         let profile_id = profile_id.into();
         validate_profile_id(&profile_id)?;
-        let allowed = allowed_instances.iter().copied().collect::<BTreeSet<_>>();
         let grants = self
             .grants
             .iter()
-            .filter(|(id, _)| allowed.contains(id.as_str()))
+            .filter(|(id, _)| allowed_instances.contains(&id.as_str()))
             .map(|(id, grant)| (id.clone(), grant.clone()))
             .collect::<BTreeMap<_, _>>();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"miumiu.feature-snapshot.v1\0");
-        hasher.update(profile_id.as_bytes());
-        hasher.update(&self.profile_revision.to_be_bytes());
-        for (id, grant) in &grants {
-            hasher.update(id.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(grant.feature.as_str().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(grant.config_digest.as_bytes());
-            hasher.update(b"\0");
-        }
         let child = Self {
-            profile_id,
+            profile_id: profile_id.clone(),
             profile_revision: self.profile_revision,
-            digest: hasher.finalize().to_hex().to_string(),
+            digest: hash_grants(
+                b"miumiu.feature-snapshot.v1\0",
+                &profile_id,
+                self.profile_revision,
+                &grants,
+            ),
             grants,
         };
         child.ensure_attenuates(self)?;
         Ok(child)
     }
+}
+
+fn hash_grants(
+    domain: &[u8],
+    profile_id: &str,
+    revision: u64,
+    grants: &BTreeMap<FeatureInstanceId, FeatureGrant>,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(profile_id.as_bytes());
+    hasher.update(&revision.to_be_bytes());
+    for (id, grant) in grants {
+        hasher.update(id.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(grant.feature.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(grant.config_digest.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
 impl Default for FeatureSnapshot {
@@ -281,123 +275,52 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn instance(id: &str, feature: &str, config: Value) -> FeatureInstance {
-        FeatureInstance {
-            id: FeatureInstanceId::new(id).unwrap(),
-            feature: FeatureId::new(feature).unwrap(),
-            config,
+    fn snapshot(id: &str, items: &[(&str, &str, Value)]) -> FeatureSnapshot {
+        FeatureProfile {
+            id: id.into(),
+            revision: 1,
+            features: items
+                .iter()
+                .map(|(inst, feat, cfg)| FeatureInstance {
+                    id: FeatureInstanceId::new(*inst).unwrap(),
+                    feature: FeatureId::new(*feat).unwrap(),
+                    config: cfg.clone(),
+                })
+                .collect(),
         }
+        .snapshot()
+        .unwrap()
     }
 
     #[test]
     fn digest_is_independent_of_declaration_order() {
-        let left = FeatureProfile {
-            id: "main".into(),
-            revision: 1,
-            features: vec![
-                instance("web", "network/web", json!({"limit": 8})),
-                instance("read", "workspace/read", Value::Null),
-            ],
-        }
-        .snapshot()
-        .unwrap();
-        let right = FeatureProfile {
-            id: "main".into(),
-            revision: 1,
-            features: vec![
-                instance("read", "workspace/read", Value::Null),
-                instance("web", "network/web", json!({"limit": 8})),
-            ],
-        }
-        .snapshot()
-        .unwrap();
-
-        assert_eq!(left.digest, right.digest);
+        let a = ("web", "network/web", json!({"limit": 8}));
+        let b = ("read", "workspace/read", Value::Null);
+        assert_eq!(snapshot("main", &[a.clone(), b.clone()]).digest, snapshot("main", &[b, a]).digest);
     }
 
     #[test]
-    fn child_must_use_an_exact_subset_of_parent_instances() {
-        let parent = FeatureProfile {
-            id: "main".into(),
-            revision: 1,
-            features: vec![
-                instance("read", "workspace/read", Value::Null),
-                instance("delegate", "orchestration/delegate", Value::Null),
+    fn attenuation_blocks_escalation_config_changes_and_unselected_instances() {
+        let parent = snapshot(
+            "main",
+            &[
+                ("workspace-primary", "workspace/read", json!({"root": "primary"})),
+                ("workspace-secret", "workspace/read", json!({"root": "secret"})),
+                ("delegate", "orchestration/delegate", Value::Null),
             ],
-        }
-        .snapshot()
-        .unwrap();
-        let child = FeatureProfile {
-            id: "worker".into(),
-            revision: 1,
-            features: vec![instance("read", "workspace/read", Value::Null)],
-        }
-        .snapshot()
-        .unwrap();
+        );
+        let child = snapshot("worker", &[("workspace-primary", "workspace/read", json!({"root": "primary"}))]);
         child.ensure_attenuates(&parent).unwrap();
 
-        let escalated = FeatureProfile {
-            id: "worker".into(),
-            revision: 1,
-            features: vec![instance("shell", "process/shell", Value::Null)],
-        }
-        .snapshot()
-        .unwrap();
-        assert!(matches!(
-            escalated.ensure_attenuates(&parent),
-            Err(FeatureProfileError::Escalation(id)) if id == "shell"
-        ));
-    }
+        let escalated = snapshot("worker", &[("shell", "process/shell", Value::Null)]);
+        assert!(matches!(escalated.ensure_attenuates(&parent), Err(FeatureProfileError::Escalation(id)) if id == "shell"));
 
-    #[test]
-    fn changing_config_is_an_escalation_even_with_the_same_instance_id() {
-        let parent = FeatureProfile {
-            id: "main".into(),
-            revision: 1,
-            features: vec![instance("web", "network/web", json!({"maxBytes": 1024}))],
-        }
-        .snapshot()
-        .unwrap();
-        let child = FeatureProfile {
-            id: "worker".into(),
-            revision: 1,
-            features: vec![instance("web", "network/web", json!({"maxBytes": 2048}))],
-        }
-        .snapshot()
-        .unwrap();
+        let widened = snapshot("worker", &[("workspace-primary", "workspace/read", json!({"root": "all"}))]);
+        assert!(widened.ensure_attenuates(&parent).is_err());
 
-        assert!(child.ensure_attenuates(&parent).is_err());
-    }
-
-    #[test]
-    fn attenuation_selects_exact_instances_not_all_instances_of_a_feature() {
-        let parent = FeatureProfile {
-            id: "main".into(),
-            revision: 1,
-            features: vec![
-                instance(
-                    "workspace-primary",
-                    "workspace/read",
-                    json!({"root": "primary"}),
-                ),
-                instance(
-                    "workspace-secret",
-                    "workspace/read",
-                    json!({"root": "secret"}),
-                ),
-            ],
-        }
-        .snapshot()
-        .unwrap();
-
-        let child = parent.attenuate("worker", &["workspace-primary"]).unwrap();
-
-        assert!(child
-            .grants
-            .contains_key(&FeatureInstanceId::new("workspace-primary").unwrap()));
-        assert!(!child
-            .grants
-            .contains_key(&FeatureInstanceId::new("workspace-secret").unwrap()));
+        let attenuated = parent.attenuate("worker", &["workspace-primary"]).unwrap();
+        assert!(attenuated.grants.contains_key(&FeatureInstanceId::new("workspace-primary").unwrap()));
+        assert!(!attenuated.grants.contains_key(&FeatureInstanceId::new("workspace-secret").unwrap()));
     }
 
     #[test]

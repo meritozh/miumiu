@@ -1,4 +1,4 @@
-use super::super::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use super::super::{Actor, EraId, RecordState, Scope, TemporalFacts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -15,7 +15,6 @@ pub enum RecordKind {
     History,
     Checkpoint,
     Action,
-    ActionExecution,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -286,7 +285,6 @@ pub enum RecordBody {
     History(HistoryEntry),
     Checkpoint(Value),
     Action(ActionDefinition),
-    ActionExecution(ActionExecution),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,16 +319,6 @@ pub struct CheckpointInput {
     pub expected_availability_epoch: u64,
     pub sources: Vec<RecordPin>,
     pub payload: Value,
-}
-
-impl RecordHeader {
-    /// Whether this record is currently "live" for recall at `at_ms`: it must be
-    /// in the [`RecordState::Active`] lifecycle state **and** its
-    /// [`TemporalFacts::is_valid_at`] window must cover `at_ms`. This mirrors
-    /// `MemoryNode::is_valid_at` at the working-context layer.
-    pub fn is_valid_at(&self, at_ms: i64) -> bool {
-        self.state == RecordState::Active && self.temporal.is_valid_at(at_ms)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -407,25 +395,6 @@ pub struct ContextRecall {
     pub truncated: bool,
 }
 
-/// How the bounded posting scan spent its budget, in actual scan order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecallTerm {
-    pub term: String,
-    pub sampled_postings: usize,
-    pub sample_capped: bool,
-    pub examined: usize,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct RecallTrace {
-    pub terms: Vec<RecallTerm>,
-    pub candidates_examined: usize,
-    pub edges_examined: usize,
-    pub candidate_limit: bool,
-    pub edge_limit: bool,
-    pub result_limit: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextPreview {
     pub pin: RecordPin,
@@ -499,28 +468,8 @@ pub struct HistorySearch {
     pub events_examined: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecoveryReport {
-    pub chunks_removed: usize,
-    pub uploads_removed: usize,
-    pub more: bool,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StoredOperation {
-    pub digest: [u8; 32],
-    pub receipt: WriteReceipt,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StagedUpload {
-    pub pin: RecordPin,
-    pub operation: OperationId,
-    pub purge: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct StoredEvent {
+pub(crate) struct StoredReceipt {
     pub digest: [u8; 32],
     pub receipt: WriteReceipt,
 }
@@ -555,38 +504,6 @@ pub struct ActionOffer {
 pub struct ActionPage {
     pub actions: Vec<ActionOffer>,
     pub next: Option<ContextRef>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionInvocation {
-    pub action: RecordPin,
-    pub target: RecordPin,
-    pub inputs: Properties,
-    pub sources: Vec<RecordPin>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ActionStatus {
-    Prepared,
-    Succeeded,
-    RejectedBeforeDispatch,
-    FailedNoEffect,
-    EffectUnknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ActionExecution {
-    pub invocation: ActionInvocation,
-    pub status: ActionStatus,
-    pub result: Value,
-    pub result_sources: Vec<RecordPin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionPreparation {
-    pub receipt: WriteReceipt,
-    pub already_present: bool,
 }
 
 /// Owner-scoped session catalog for trusted harness recovery.

@@ -22,12 +22,6 @@ export interface SubmitSetupRequest {
   apiKey: string;
   baseUrl: string;
   model: string;
-  addCuaMcp?: boolean;
-}
-
-export interface SubmitSetupResponse {
-  saved: boolean;
-  restartRequired: boolean;
 }
 
 export interface ProjectRecord {
@@ -61,31 +55,20 @@ export interface ProviderSummary {
   modelCount: number;
 }
 
-export interface ModelCapabilities {
-  tools: boolean;
-  reasoning: boolean;
-  attachment: boolean;
-  modalities: {
-    input: string[];
-    output: string[];
-  };
-}
-
-export interface ModelInfo {
-  id: string;
-  provider: string;
-  name: string;
-  family?: string | null;
-  limit: {
-    context: number;
-    output: number;
-    input?: number | null;
-  };
-  capabilities: ModelCapabilities;
-}
-
 export interface ModelSummary {
-  info: ModelInfo;
+  info: {
+    id: string;
+    provider: string;
+    name: string;
+    family?: string | null;
+    limit: { context: number; output: number; input?: number | null };
+    capabilities: {
+      tools: boolean;
+      reasoning: boolean;
+      attachment: boolean;
+      modalities: { input: string[]; output: string[] };
+    };
+  };
   source: unknown;
   selectable: boolean;
 }
@@ -98,10 +81,6 @@ export interface RouteConfig {
 }
 
 export interface DaemonBootstrap {
-  apiVersion: number;
-  processId: number;
-  bundleName: string;
-  compiledFeatures: string[];
   dataRoot: string;
   workspaceRoot: string;
   defaultSessionId: string;
@@ -136,9 +115,7 @@ export interface SettingsSnapshot {
 
 export interface ProviderSettingsPatch {
   apiKey?: string;
-  clearApiKey?: boolean;
   baseUrl?: string | null;
-  enabled?: boolean;
 }
 
 export interface UpdateSettingsRequest {
@@ -183,42 +160,13 @@ export interface ArtifactRef {
 export type ConversationStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
 export type ConversationItemContent =
-  | {
-      type: "user_message";
-      text: string;
-      attachments?: AttachmentRef[];
-    }
-  | {
-      type: "assistant_message";
-      text: string;
-    }
-  | {
-      type: "reasoning";
-      text: string;
-    }
-  | {
-      type: "tool_call";
-      tool_call_id: string;
-      tool_name: string;
-      category: string;
-      summary: string;
-    }
-  | {
-      type: "command";
-      command: string;
-      output: string;
-      exit_code: number | null;
-    }
-  | {
-      type: "workflow";
-      name: string;
-      output: unknown;
-    }
-  | {
-      type: "notice";
-      level: "info" | "warning" | "error";
-      text: string;
-    };
+  | { type: "user_message"; text: string; attachments?: AttachmentRef[] }
+  | { type: "assistant_message"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; tool_call_id: string; tool_name: string; category: string; summary: string }
+  | { type: "command"; command: string; output: string; exit_code: number | null }
+  | { type: "workflow"; name: string; output: unknown }
+  | { type: "notice"; level: "info" | "warning" | "error"; text: string };
 
 export interface ConversationItemRecord {
   itemId: string;
@@ -248,17 +196,6 @@ export interface EnrichedTurn {
 export interface LoadSessionResponse {
   sessionId: string;
   turns: EnrichedTurn[];
-  tools: unknown[];
-}
-
-export interface CreateSessionResponse {
-  ok: boolean;
-  sessionId: string;
-  session: ChatSessionSummary;
-}
-
-export interface WorkspaceFilesResponse {
-  files: string[];
 }
 
 export interface ChatStreamEvent {
@@ -266,12 +203,9 @@ export interface ChatStreamEvent {
     | "request_started"
     | "text_delta"
     | "reasoning"
-    | "turn_start"
     | "progress"
     | "tool_start"
     | "tool_end"
-    | "harness_draft"
-    | "replay"
     | "done"
     | "error";
   sessionId: string;
@@ -279,41 +213,10 @@ export interface ChatStreamEvent {
   data?: unknown;
 }
 
-export type ConversationEvent =
-  | {
-      event: "turn_started";
-      session_id: string;
-      run_id: string;
-      turn: EnrichedTurn;
-    }
-  | {
-      event: "item_started";
-      session_id: string;
-      run_id: string;
-      item: ConversationItemRecord;
-    }
-  | {
-      event: "item_delta";
-      session_id: string;
-      run_id: string;
-      item_id: string;
-      revision: number;
-      delta: string;
-    }
-  | {
-      event: "item_completed";
-      session_id: string;
-      run_id: string;
-      item: ConversationItemRecord;
-    }
-  | {
-      event: "turn_completed";
-      session_id: string;
-      run_id: string;
-      status: ConversationStatus;
-      completed_at_ts: number;
-      error?: string | null;
-    };
+export interface ConversationEvent {
+  event: string;
+  session_id: string;
+}
 
 export type DaemonEventPayload =
   | { event: "conversation"; value: ConversationEvent }
@@ -323,17 +226,8 @@ export type DaemonEventPayload =
   | { event: string; value?: unknown };
 
 export type RuntimeBridgeEvent =
-  | {
-      type: "runtime";
-      data: {
-        sequence: number;
-        payload: DaemonEventPayload;
-      };
-    }
-  | {
-      type: "stream_error";
-      message: string;
-    };
+  | { type: "runtime"; data: { sequence: number; payload: DaemonEventPayload } }
+  | { type: "stream_error"; message: string };
 
 export interface StreamingToolEntry {
   id: string;

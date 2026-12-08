@@ -10,7 +10,6 @@ use std::sync::{Arc, RwLock, Weak};
 #[derive(Debug, Clone)]
 struct RegisteredTool {
     generation: u64,
-    feature_instance: FeatureInstanceId,
     tool: Tool,
 }
 
@@ -18,7 +17,6 @@ struct RegisteredTool {
 struct RegistryState {
     next_generation: u64,
     next_scope: u64,
-    component_scopes: HashMap<u64, FeatureScopeId>,
     tools: HashMap<(FeatureScopeId, String), RegisteredTool>,
 }
 
@@ -41,40 +39,6 @@ pub struct ToolRegistration {
 }
 
 impl ToolRegistration {
-    pub fn replace(&mut self, tool: Tool) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            tool.name == self.name,
-            "replacement tool name must remain `{}`",
-            self.name
-        );
-        let state = self
-            .state
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("tool registry is no longer available"))?;
-        let mut state = state.write().unwrap_or_else(|error| error.into_inner());
-        let key = (self.scope, self.name.clone());
-        let Some(current) = state.tools.get(&key) else {
-            anyhow::bail!("tool registration `{}` has been removed", self.name);
-        };
-        anyhow::ensure!(
-            current.generation == self.generation,
-            "tool registration `{}` has been superseded",
-            self.name
-        );
-        let feature_instance = current.feature_instance.clone();
-        state.next_generation = state.next_generation.saturating_add(1);
-        self.generation = state.next_generation;
-        state.tools.insert(
-            key,
-            RegisteredTool {
-                generation: self.generation,
-                feature_instance,
-                tool,
-            },
-        );
-        Ok(())
-    }
-
     pub fn dispose(mut self) {
         self.remove();
         self.state = Weak::new();
@@ -115,29 +79,6 @@ pub struct ToolSetSnapshot {
 }
 
 impl ToolSetSnapshot {
-    /// A host grant may narrow the existing delegate operation for this
-    /// request. Its feature instance and effect classification stay intact.
-    pub(crate) fn bind_delegate(
-        &mut self,
-        granted: &Self,
-        handler: Arc<dyn crate::tools::types::ToolHandler>,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.scope == granted.scope && self.feature_digest == granted.feature_digest,
-            "delegate scope changed"
-        );
-        let mut entry = granted
-            .tools
-            .get("delegate")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("delegate feature not granted"))?;
-        entry.tool.handler = handler;
-        entry.tool.description="Execute the child review authorized for this turn and return its report. The host supplies the exact task, profile and checkout.".into();
-        entry.tool.input_schema =
-            serde_json::json!({"type":"object","properties":{},"additionalProperties":false});
-        Arc::make_mut(&mut self.tools).insert("delegate".into(), entry);
-        Ok(())
-    }
     pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
         self.execution.as_ref()
     }
@@ -232,12 +173,6 @@ impl ToolSetSnapshot {
         self.tools.get(name).map(|entry| entry.tool.clone())
     }
 
-    /// The exact granted instance that contributed this tool. Derived action
-    /// registrations must retain this identity, including custom instances.
-    pub fn feature_instance(&self, name: &str) -> Option<&FeatureInstanceId> {
-        self.tools.get(name).map(|entry| &entry.feature_instance)
-    }
-
     pub fn list_tools(&self) -> Vec<Tool> {
         self.tools
             .values()
@@ -250,7 +185,7 @@ impl ToolSetSnapshot {
         tool_name: &str,
         input: &serde_json::Value,
         context: &ToolInvocationContext,
-    ) -> anyhow::Result<ToolResult> {
+    ) -> ToolResult {
         self.execute_prepared(tool_name, input, context, None).await
     }
 
@@ -260,28 +195,16 @@ impl ToolSetSnapshot {
         input: &serde_json::Value,
         context: &ToolInvocationContext,
         prepared: Option<&Arc<dyn crate::tools::types::ToolHandler>>,
-    ) -> anyhow::Result<ToolResult> {
+    ) -> ToolResult {
         if context.feature_scope != self.scope
             || context.feature_digest.as_deref() != Some(self.feature_digest.as_str())
         {
-            return Ok(ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: serde_json::Value::Null,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                error: Some("tool snapshot belongs to a different feature scope".to_string()),
-            });
+            return ToolResult::rejected("tool snapshot belongs to a different feature scope");
         }
         let Some(tool) = self.tools.get(tool_name) else {
-            return Ok(ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: serde_json::Value::Null,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                error: Some(format!(
-                    "tool is not available in this feature scope: {tool_name}"
-                )),
-            });
+            return ToolResult::rejected(format!(
+                "tool is not available in this feature scope: {tool_name}"
+            ));
         };
         if tool.tool.handler.requires_user_turn() {
             let authorization = match (&self.user_turn, &context.user_turn) {
@@ -299,13 +222,7 @@ impl ToolSetSnapshot {
                 )),
             };
             if let Err(error) = authorization {
-                return Ok(ToolResult {
-                    context_sources: Vec::new(),
-                    success: false,
-                    output: serde_json::Value::Null,
-                    outcome: ToolOutcome::RejectedBeforeDispatch,
-                    error: Some(error.to_string()),
-                });
+                return ToolResult::rejected(error.to_string());
             }
         }
         let admission = match (&self.execution, &context.execution, &context.run) {
@@ -324,24 +241,12 @@ impl ToolSetSnapshot {
             )),
         };
         if let Err(error) = admission {
-            return Ok(ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: serde_json::Value::Null,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                error: Some(error.to_string()),
-            });
+            return ToolResult::rejected(error.to_string());
         }
         if context.stopped()
             || crate::runtime::blocking::Attempt::current().is_some_and(|a| a.stop.is_cancelled())
         {
-            return Ok(ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: serde_json::Value::Null,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                error: Some("attempt cancelled before dispatch".into()),
-            });
+            return ToolResult::rejected("attempt cancelled before dispatch");
         }
         let context = context.clone().with_tool_snapshot(self.clone());
         if let Some(handler) = prepared {
@@ -368,24 +273,6 @@ impl ToolRegistry {
         FeatureScopeId::new(state.next_scope)
     }
 
-    /// Nucleus scope numbers are owner identities, not feature scope numbers.
-    pub(crate) fn scope_for_component(&self, owner: u64) -> FeatureScopeId {
-        if owner == 0 {
-            return FeatureScopeId::GLOBAL;
-        }
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(scope) = state.component_scopes.get(&owner) {
-            return *scope;
-        }
-        state.next_scope = state
-            .next_scope
-            .checked_add(1)
-            .expect("feature scope space exhausted");
-        let scope = FeatureScopeId::new(state.next_scope);
-        state.component_scopes.insert(owner, scope);
-        scope
-    }
-
     pub(crate) fn execution_snapshot(
         &self,
         execution: &crate::runtime::execution::ExecutionHandle,
@@ -398,9 +285,11 @@ impl ToolRegistry {
                 *scope == execution.scope()
                     && !entry.tool.handler.requires_user_turn()
                     && execution.permits_tool(name)
-                    && execution
-                        .features()
-                        .contains_instance(&entry.feature_instance, &entry.tool.feature)
+                    && FeatureInstanceId::new(entry.tool.feature.as_str()).is_ok_and(|instance| {
+                        execution
+                            .features()
+                            .contains_instance(&instance, &entry.tool.feature)
+                    })
             })
             .map(|((_, name), entry)| (name.clone(), entry.clone()))
             .collect();
@@ -419,15 +308,19 @@ impl ToolRegistry {
         scope: FeatureScopeId,
         tool: Tool,
     ) -> anyhow::Result<ToolRegistration> {
-        let feature_instance = FeatureInstanceId::new(tool.feature.as_str())?;
-        self.register_scoped_for_instance(scope, feature_instance, tool)
+        self.insert_tool(scope, tool, false)
     }
 
-    pub fn register_scoped_for_instance(
+    pub fn replace_scoped(&self, scope: FeatureScopeId, tool: Tool) -> ToolRegistration {
+        self.insert_tool(scope, tool, true)
+            .expect("replacing tool never fails duplicate check")
+    }
+
+    fn insert_tool(
         &self,
         scope: FeatureScopeId,
-        feature_instance: FeatureInstanceId,
         tool: Tool,
+        replace: bool,
     ) -> anyhow::Result<ToolRegistration> {
         let mut state = self
             .state
@@ -435,60 +328,29 @@ impl ToolRegistry {
             .unwrap_or_else(|error| error.into_inner());
         state.next_scope = state.next_scope.max(scope.get());
         let key = (scope, tool.name.clone());
-        anyhow::ensure!(
-            !state.tools.contains_key(&key),
-            "tool `{}` is already registered in scope {}",
-            tool.name,
-            scope.get()
-        );
-        state.next_generation = state.next_generation.saturating_add(1);
-        let generation = state.next_generation;
-        state.tools.insert(
-            key,
-            RegisteredTool {
-                generation,
-                feature_instance,
-                tool: tool.clone(),
-            },
-        );
-        Ok(ToolRegistration {
-            state: Arc::downgrade(&self.state),
-            scope,
-            name: tool.name,
-            generation,
-        })
-    }
-
-    pub fn replace_scoped(&self, scope: FeatureScopeId, tool: Tool) -> ToolRegistration {
-        let feature_instance = FeatureInstanceId::new(tool.feature.as_str())
-            .expect("a valid feature id is also a valid feature instance id");
-        let mut state = self
-            .state
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
+        if !replace {
+            anyhow::ensure!(
+                !state.tools.contains_key(&key),
+                "tool `{}` is already registered in scope {}",
+                tool.name,
+                scope.get()
+            );
+        }
         state.next_generation = state.next_generation.saturating_add(1);
         let generation = state.next_generation;
         let name = tool.name.clone();
-        state.tools.insert(
-            (scope, name.clone()),
-            RegisteredTool {
-                generation,
-                feature_instance,
-                tool,
-            },
-        );
-        ToolRegistration {
+        state.tools.insert(key, RegisteredTool { generation, tool });
+        Ok(ToolRegistration {
             state: Arc::downgrade(&self.state),
             scope,
             name,
             generation,
-        }
+        })
     }
 
     pub(crate) fn replace_scoped_set(
         &self,
         scope: FeatureScopeId,
-        feature_instance: FeatureInstanceId,
         owned: &HashMap<String, ToolRegistration>,
         desired: BTreeMap<String, Tool>,
     ) -> anyhow::Result<HashMap<String, ToolRegistration>> {
@@ -541,14 +403,9 @@ impl ToolRegistry {
 
         let mut registrations = HashMap::with_capacity(desired.len());
         for (name, tool) in desired {
-            state.tools.insert(
-                (scope, name.clone()),
-                RegisteredTool {
-                    generation,
-                    feature_instance: feature_instance.clone(),
-                    tool,
-                },
-            );
+            state
+                .tools
+                .insert((scope, name.clone()), RegisteredTool { generation, tool });
             registrations.insert(
                 name.clone(),
                 ToolRegistration {
@@ -575,19 +432,19 @@ impl ToolRegistry {
         let user_turn = user_turn.filter(|h| h.is_live());
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         let mut tools = BTreeMap::new();
-        for ((entry_scope, name), entry) in &state.tools {
-            if *entry_scope == FeatureScopeId::GLOBAL
-                && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
-                && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
-            {
-                tools.insert(name.clone(), entry.clone());
-            }
-        }
-        if scope != FeatureScopeId::GLOBAL {
+        for target_scope in [
+            Some(FeatureScopeId::GLOBAL),
+            (scope != FeatureScopeId::GLOBAL).then_some(scope),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for ((entry_scope, name), entry) in &state.tools {
-                if *entry_scope == scope
+                if *entry_scope == target_scope
                     && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
-                    && features.contains_instance(&entry.feature_instance, &entry.tool.feature)
+                    && FeatureInstanceId::new(entry.tool.feature.as_str()).is_ok_and(|instance| {
+                        features.contains_instance(&instance, &entry.tool.feature)
+                    })
                 {
                     tools.insert(name.clone(), entry.clone());
                 }
@@ -615,18 +472,18 @@ async fn execute_tool(
     tool: &Tool,
     input: &serde_json::Value,
     context: &ToolInvocationContext,
-) -> anyhow::Result<ToolResult> {
+) -> ToolResult {
     let tool_name = tool.name.as_str();
     let handler_future = AssertUnwindSafe(tool.handler.execute_with_sources(input, context));
     match handler_future.catch_unwind().await {
-        Ok(Ok(output)) => Ok(ToolResult {
+        Ok(Ok(output)) => ToolResult {
             context_sources: output.sources,
             success: true,
             output: output.value,
             outcome: ToolOutcome::Succeeded,
             error: None,
-        }),
-        Ok(Err(error)) => Ok(ToolResult {
+        },
+        Ok(Err(error)) => ToolResult {
             context_sources: Vec::new(),
             success: false,
             output: serde_json::Value::Null,
@@ -636,7 +493,7 @@ async fn execute_tool(
                 ToolOutcome::dispatched_failure(tool.effect)
             },
             error: Some(error.to_string()),
-        }),
+        },
         Err(payload) => {
             let message = payload
                 .downcast_ref::<String>()
@@ -648,13 +505,13 @@ async fn execute_tool(
                 })
                 .unwrap_or_else(|| "unknown panic".to_string());
             tracing::error!(tool = %tool_name, "tool handler panicked: {message}");
-            Ok(ToolResult {
+            ToolResult {
                 context_sources: Vec::new(),
                 success: false,
                 output: serde_json::Value::Null,
                 outcome: ToolOutcome::dispatched_failure(tool.effect),
                 error: Some(format!("tool handler panicked: {message}")),
-            })
+            }
         }
     }
 }
@@ -774,8 +631,7 @@ mod tests {
                 &json!({"copied": "original evidence"}),
                 &ToolInvocationContext::new(scope, &features).with_run(run),
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(result.outcome, ToolOutcome::Succeeded);
         assert_eq!(result.output, json!({"copied": "original evidence"}));
         assert_eq!(result.context_sources, vec![source.pin]);
@@ -797,8 +653,7 @@ mod tests {
                 &json!({}),
                 &ToolInvocationContext::new(FeatureScopeId::GLOBAL, &features),
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(wrong_scope.outcome, ToolOutcome::RejectedBeforeDispatch);
 
         let wrong_features = FeatureSnapshot::default();
@@ -808,8 +663,7 @@ mod tests {
                 &json!({}),
                 &ToolInvocationContext::new(scope, &wrong_features),
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(wrong_digest.outcome, ToolOutcome::RejectedBeforeDispatch);
     }
 
@@ -827,7 +681,7 @@ mod tests {
                 let snapshot = context.tool_snapshot().ok_or_else(|| {
                     anyhow::anyhow!("nested execution requires a scoped dispatch")
                 })?;
-                let nested = snapshot.execute("write", input, context).await?;
+                let nested = snapshot.execute("write", input, context).await;
                 Ok(json!({"outcome": nested.outcome, "success": nested.success}))
             }
         }
@@ -859,8 +713,7 @@ mod tests {
                 &json!({}),
                 &ToolInvocationContext::new(scope, &parent),
             )
-            .await
-            .unwrap();
+            .await;
         assert_eq!(allowed.outcome, ToolOutcome::Succeeded);
         assert_eq!(
             allowed.output,
@@ -869,8 +722,7 @@ mod tests {
 
         let result = child_snapshot
             .execute("forward", &json!({}), &invocation)
-            .await
-            .unwrap();
+            .await;
         assert_eq!(result.outcome, ToolOutcome::Succeeded);
         assert_eq!(
             result.output,
@@ -879,24 +731,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_visibility_is_bound_to_an_exact_feature_instance() {
+    fn snapshot_visibility_is_bound_to_canonical_feature_instance() {
         let registry = ToolRegistry::new();
         let scope = FeatureScopeId::new(7);
-        let _primary = registry
-            .register_scoped_for_instance(
-                scope,
-                FeatureInstanceId::new("workspace-primary").unwrap(),
-                tool("primary"),
-            )
-            .unwrap();
-        let _secret = registry
-            .register_scoped_for_instance(
-                scope,
-                FeatureInstanceId::new("workspace-secret").unwrap(),
-                tool("secret"),
-            )
-            .unwrap();
-        let features = FeatureProfile {
+        let _read = registry.register_scoped(scope, tool("read")).unwrap();
+        let custom_instance = FeatureProfile {
             id: "worker".to_string(),
             revision: 1,
             features: vec![FeatureInstance {
@@ -907,18 +746,8 @@ mod tests {
         }
         .snapshot()
         .unwrap();
-
-        let snapshot = registry.snapshot(scope, &features);
-
-        assert!(snapshot.get("primary").is_some());
-        assert!(snapshot.get("secret").is_none());
-        assert_eq!(
-            snapshot
-                .feature_instance("primary")
-                .map(FeatureInstanceId::as_str),
-            Some("workspace-primary")
-        );
-        assert!(snapshot.feature_instance("secret").is_none());
+        assert!(registry.snapshot(scope, &custom_instance).get("read").is_none());
+        assert!(registry.snapshot(scope, &crate::features::standard_snapshot()).get("read").is_some());
     }
 
     #[test]
