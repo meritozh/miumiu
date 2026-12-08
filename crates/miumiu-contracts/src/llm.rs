@@ -40,48 +40,6 @@ impl ReasoningEffort {
     }
 }
 
-pub fn reasoning_additional_params(
-    provider: ProviderId,
-    model: &ModelInfo,
-    effort: Option<ReasoningEffort>,
-) -> Option<serde_json::Value> {
-    let effort = effort?;
-    if !model.capabilities.reasoning {
-        return None;
-    }
-    match provider {
-        ProviderId::OpenAi | ProviderId::Codex => {
-            let wire = match effort {
-                ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium => "medium",
-                ReasoningEffort::High | ReasoningEffort::Max => "high",
-            };
-            Some(serde_json::json!({ "reasoning": { "effort": wire } }))
-        }
-        ProviderId::Anthropic => {
-            let requested = match effort {
-                ReasoningEffort::Low => 2_048_u32,
-                ReasoningEffort::Medium => 8_192_u32,
-                ReasoningEffort::High => 16_384_u32,
-                ReasoningEffort::Max => 32_768_u32,
-            };
-            let budget = if model.limit.output > 2_048 {
-                requested.min(model.limit.output.saturating_sub(1_024)).max(1_024)
-            } else if model.limit.output > 1_024 {
-                1_024
-            } else {
-                requested
-            };
-            Some(serde_json::json!({
-                "thinking": {
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }
-            }))
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     pub provider: String,
@@ -687,44 +645,4 @@ pub struct AgentRunBudget {
     pub max_model_iterations: Option<std::num::NonZeroUsize>,
     pub max_total_tokens: Option<std::num::NonZeroU64>,
     pub max_duration: Option<std::time::Duration>,
-}
-
-#[cfg(test)]
-mod reasoning_tests {
-    use super::*;
-
-    fn test_model(provider: ProviderId, reasoning: bool, output: u32) -> ModelInfo {
-        ModelInfo {
-            id: "m1".into(),
-            provider,
-            name: "Model 1".into(),
-            family: Some("test".into()),
-            limit: ModelLimit { context: 128_000, output, input: None },
-            capabilities: Capabilities {
-                tools: true,
-                reasoning,
-                attachment: true,
-                modalities: Modalities { input: vec![Modality::Text], output: vec![Modality::Text] },
-            },
-            cost: None,
-        }
-    }
-
-    #[test]
-    fn reasoning_params_map_per_provider_and_skip_non_reasoning() {
-        let non_reasoning = test_model(ProviderId::OpenAi, false, 16_384);
-        assert_eq!(reasoning_additional_params(ProviderId::OpenAi, &non_reasoning, Some(ReasoningEffort::High)), None);
-        assert_eq!(
-            reasoning_additional_params(ProviderId::OpenAi, &test_model(ProviderId::OpenAi, true, 16_384), Some(ReasoningEffort::Max)),
-            Some(serde_json::json!({ "reasoning": { "effort": "high" } }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::Codex, &test_model(ProviderId::Codex, true, 16_384), Some(ReasoningEffort::Medium)),
-            Some(serde_json::json!({ "reasoning": { "effort": "medium" } }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::Anthropic, &test_model(ProviderId::Anthropic, true, 8_192), Some(ReasoningEffort::Max)),
-            Some(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 7_168 } }))
-        );
-    }
 }

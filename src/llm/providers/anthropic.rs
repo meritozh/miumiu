@@ -77,8 +77,9 @@ impl AnthropicModel {
         };
         let max_tokens = request
             .max_tokens
-            .unwrap_or_else(|| u64::from(request.model_output_limit.unwrap_or(DEFAULT_MAX_TOKENS as u32)))
-            .max(1_024);
+            .or_else(|| request.model_output_limit.filter(|&n| n > 0).map(u64::from))
+            .unwrap_or(DEFAULT_MAX_TOKENS)
+            .max(1);
 
         let thinking = if request.supports_reasoning {
             request

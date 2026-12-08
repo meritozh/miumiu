@@ -58,15 +58,14 @@ struct TestAdapter<M>(M);
 #[async_trait::async_trait]
 impl<M> crate::llm::providers::LlmAdapter for TestAdapter<M>
 where
-    M: rig_core::completion::CompletionModel + 'static,
-    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+    M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
     fn provider(&self) -> crate::llm::types::ProviderId { crate::llm::types::ProviderId::OpenAi }
     async fn chat(&self, _: &crate::llm::registry::RoutedModel, _: &str, _: crate::llm::types::ChatRequest) -> anyhow::Result<crate::llm::types::AssistantMessage> {
         anyhow::bail!("not used")
     }
     async fn run_agent(&self, _: &crate::llm::registry::RoutedModel, _: &str, params: crate::llm::providers::agent_loop::AgentRunParams, driver: &dyn miumiu_contracts::agent_loop::AgentLoop) -> anyhow::Result<crate::llm::providers::agent_loop::AgentRunOutput> {
-        crate::llm::providers::agent_loop::run_with_driver(self.0.clone(), params, driver).await
+        crate::llm::providers::agent_loop::run_with_driver(Arc::new(self.0.clone()), params, driver).await
     }
 }
 pub(super) async fn sessions<M>(
@@ -77,8 +76,7 @@ pub(super) async fn sessions<M>(
     model: M,
 ) -> crate::runtime::chat_runtime::SessionRuntime
 where
-    M: rig_core::completion::CompletionModel + 'static,
-    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+    M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
     let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
     let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
@@ -323,12 +321,12 @@ async fn usage_budgets_uncertain_reopen_and_cumulative_defaults() {
 
 #[tokio::test]
 async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     let f = Fixture::new();
     let id = create(&f, WorkBudget { max_model_calls: Some(2), ..Default::default() });
     let input = reserve(&f, id);
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    let model = MockCompletionModel::from_stream_turns([
+    let model = MockModel::from_stream_turns([
         vec![MockStreamEvent::text(r#"{"goal":"research originals","constraints":[],"progress":[],"next_step":"read sources"}"#), MockStreamEvent::final_response_with_total_tokens(100)],
         vec![MockStreamEvent::text("research result for review"), MockStreamEvent::final_response_with_total_tokens(80)],
         vec![MockStreamEvent::text("ordinary chat reply"), MockStreamEvent::final_response_with_total_tokens(25)],

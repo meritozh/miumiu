@@ -400,7 +400,7 @@ mod tests {
     fn strict_front_tools_have_object_roots_and_nullable_omissions() {
         for schema in [query_schema(), proposal_schema()] {
             let wire =
-                rig_core::providers::openai::responses_api::ResponsesToolDefinition::function(
+                crate::llm::providers::openai_responses::ResponsesToolDefinition::function(
                     "work", "test", schema,
                 )
                 .parameters;

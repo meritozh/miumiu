@@ -3292,7 +3292,7 @@ mod tests {
                     message_id: msg_id,
                     status: mmdb::context::MessageStatus::Completed,
                 },
-                json!({ "message": rig_core::completion::Message::assistant(reply), "tool_receipt_ids": Vec::<String>::new() }),
+                json!({ "message": miumiu_contracts::model::ModelMessage::assistant(reply), "tool_receipt_ids": Vec::<String>::new() }),
             )
             .await
             .unwrap();

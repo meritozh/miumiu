@@ -9,12 +9,11 @@ use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
 use crate::runtime::run::RunKind;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::types::{MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use rig_core::completion::{
-    AssistantContent, CompletionError, CompletionModel, CompletionRequest, CompletionResponse, Message, Usage,
+use miumiu_contracts::model::{
+    AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
+    ModelStream,
 };
-use rig_core::message::UserContent;
-use rig_core::streaming::StreamingCompletionResponse;
-use rig_core::test_utils::{MockCompletionModel, MockResponse, MockStreamEvent};
+use crate::llm::providers::mock::{MockModel, MockStreamEvent};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -46,7 +45,7 @@ async fn emit_assistant(turn: &ContextTurn, text: &str) -> RecordPin {
     turn.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
     turn.emit(AgentEvent::TextDelta { delta: text.into() }).await.unwrap();
     let pin = turn.last_source().await.unwrap();
-    turn.finish_model(&Message::assistant(text)).await.unwrap();
+    turn.finish_model(&ModelMessage::assistant(text)).await.unwrap();
     pin
 }
 
@@ -74,22 +73,22 @@ fn note_input(type_pin: RecordPin, text: &str, sources: Vec<RecordPin>, info: In
     }
 }
 
-fn assert_protocol<'a>(messages: impl Iterator<Item = &'a Message>) {
+fn assert_protocol<'a>(messages: impl Iterator<Item = &'a ModelMessage>) {
     let mut pending = std::collections::HashSet::new();
     for message in messages {
         match message {
-            Message::Assistant { content, .. } => {
+            ModelMessage::Assistant { content, .. } => {
                 assert!(pending.is_empty(), "unpaired calls before next assistant");
                 for c in content.iter() {
                     if let AssistantContent::ToolCall(call) = c {
-                        assert!(pending.insert(call.id.clone()));
+                        assert!(pending.insert(call.correlation_id().to_owned()));
                     }
                 }
             }
-            Message::User { content } => {
+            ModelMessage::User { content } => {
                 for c in content.iter() {
-                    if let UserContent::ToolResult(r) = c {
-                        assert!(pending.remove(&r.id), "orphan result {}", r.id);
+                    if let Some(cid) = c.tool_result_correlation_id() {
+                        assert!(pending.remove(cid), "orphan result {cid}");
                     }
                 }
             }
@@ -145,8 +144,8 @@ fn params(turn: Arc<ContextTurn>, registry: &TestRegistry, events: broadcast::Se
         continuation: None,
         system_prompt: Some("Complete the research task. Do not repeat unknown effects.".into()),
         history: Vec::new(),
-        prompt: Message::user("complete the research"),
-        canonical_prompt: Message::user("complete the research"),
+        prompt: ModelMessage::user("complete the research"),
+        canonical_prompt: ModelMessage::user("complete the research"),
         registry: registry.registry.clone(),
         control: Arc::new(AgentRunControl::new(crate::agent::types::AgentRunBudget {
             max_model_iterations: std::num::NonZeroUsize::new(16),
@@ -163,7 +162,9 @@ fn params(turn: Arc<ContextTurn>, registry: &TestRegistry, events: broadcast::Se
         replay_guard: Arc::new(AtomicBool::new(false)),
         model_context_limit: budget,
         model_input_limit: None,
-        additional_params: None,
+        model_id: String::new(),
+        reasoning_effort: None,
+        supports_reasoning: false,
     }
 }
 
@@ -172,18 +173,18 @@ struct WindowModel {
     steps: Arc<AtomicUsize>,
     checkpoints: Arc<AtomicUsize>,
     fail_checkpoint: bool,
-    requests: Arc<std::sync::Mutex<Vec<CompletionRequest>>>,
+    requests: Arc<std::sync::Mutex<Vec<ModelRequest>>>,
 }
-impl CompletionModel for WindowModel {
-    type Response = MockResponse;
-    type StreamingResponse = MockResponse;
-    type Client = ();
-    fn make(_: &(), _: impl Into<String>) -> Self { Self::default() }
-    async fn completion(&self, _: CompletionRequest) -> Result<CompletionResponse<Self::Response>, CompletionError> {
-        Err(CompletionError::ProviderError("streaming only fixture".into()))
+#[async_trait::async_trait]
+impl ModelClient for WindowModel {
+    fn model_id(&self) -> &str {
+        "window-model"
     }
-    async fn stream(&self, request: CompletionRequest) -> Result<StreamingCompletionResponse<Self::StreamingResponse>, CompletionError> {
-        assert_protocol(request.chat_history.iter());
+    async fn complete(&self, _: ModelRequest) -> Result<ModelResponse, ModelError> {
+        Err(ModelError::Protocol("streaming only fixture".into()))
+    }
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
+        assert_protocol(request.messages.iter());
         let checkpoint = request.tools.is_empty();
         self.requests.lock().unwrap().push(request.clone());
         let mut events = if checkpoint {
@@ -209,7 +210,7 @@ impl CompletionModel for WindowModel {
             }
         };
         events.push(MockStreamEvent::final_response_with_total_tokens(100));
-        MockCompletionModel::from_stream_turns([events]).stream(request).await
+        MockModel::from_stream_turns([events]).stream(request).await
     }
 }
 
@@ -244,7 +245,7 @@ fn schema_strict_parity_all_18_commands_and_envelope_validation() {
         json!({"command":"save_note","text":"finding","title":null,"sources":[pin]}),
     ];
     let schema = super::tool::input_schema();
-    let strict = rig_core::providers::openai::responses_api::ResponsesToolDefinition::function("context", "", schema.clone());
+    let strict = crate::llm::providers::openai_responses::ResponsesToolDefinition::function("context", "", schema.clone());
     assert_eq!(strict.parameters, schema);
     let validator = jsonschema::validator_for(&strict.parameters).unwrap();
     for expected in native {
@@ -392,7 +393,7 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
     let source = store.save_object(OperationId::new(), note_input(kind, "private-derived-text", vec![active.user.pin.clone()], InformationKind::Inference)).unwrap().pin;
     let reg = registry(32, Arc::new(AtomicUsize::new(0)));
     reg.register_shared(coordinator.tool());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = MockModel::from_stream_turns([
         vec![MockStreamEvent::tool_call("inspect-source", "context", json!({"request":{"command":"inspect","pin":source}})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("private-derived-text"), MockStreamEvent::final_response_with_default_usage()],
     ]);
@@ -518,7 +519,7 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let (events, mut subscriber) = broadcast::channel(1);
     let mut fragments: Vec<_> = (0..130).map(|i| MockStreamEvent::text(format!("frag-{i};"))).collect();
     fragments.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = MockModel::from_stream_turns([
         vec![MockStreamEvent::tool_call("ev", "echo", json!({"part":1})), MockStreamEvent::final_response_with_default_usage()],
         fragments,
     ]);
@@ -603,13 +604,19 @@ async fn window_switches_output_cap_checkpoint_budget_and_invalid_checkpoint() {
 
     // 2. Output cap truncation & checkpoint budget parity.
     let cap_turn = turn(&coordinator, "capped").await;
-    let mut usage = Usage::new();
-    usage.output_tokens = 4096;
+    let usage = TokenUsage {
+        output_tokens: 4096,
+        ..Default::default()
+    };
     let mut cap_req = params(cap_turn.clone(), &registry(128, Arc::new(AtomicUsize::new(0))), broadcast::channel(8).0, 131072);
     cap_req.model_output_limit = 8192;
-    let cap_res = run_agent_with_model(MockCompletionModel::from_stream_turns([vec![
-        MockStreamEvent::text("cut"), MockStreamEvent::final_response(usage),
-    ]]), cap_req).await.unwrap();
+    let cap_model = MockModel::from_stream_turns([vec![
+        MockStreamEvent::text("cut"),
+        MockStreamEvent::stop_reason(StopReason::Length),
+        MockStreamEvent::final_response(usage),
+    ]]);
+    let cap_res = run_agent_with_model(cap_model.clone(), cap_req).await.unwrap();
+    assert_eq!(cap_model.requests()[0].max_tokens, Some(4096));
     assert_eq!(cap_res.stop_reason, StopReason::Length);
 
     let budget_turn = turn(&coordinator, "cp-budget").await;
@@ -736,10 +743,10 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     assert!(working::load_snapshot(&coordinator.database, &coordinator.state, &access, Some(1)).unwrap().is_none());
     let snap = working::load_snapshot(&coordinator.database, &coordinator.state, &access, None).unwrap().unwrap();
     assert_eq!((snap.revision, snap.recent.len()), (13, 8));
-    let mut obs = active.observe_model_dispatch(1, Some("PRIVATE SYSTEM"), &[Message::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
+    let mut obs = active.observe_model_dispatch(1, Some("PRIVATE SYSTEM"), &[ModelMessage::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
     obs.mark_first_token();
     obs.finish(working::DispatchStatus::Succeeded, Some(json!({"input_tokens": 42, "raw": "PRIVATE USAGE"})));
-    let obs2 = active.observe_model_dispatch(2, Some("PRIVATE SYSTEM"), &[Message::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
+    let obs2 = active.observe_model_dispatch(2, Some("PRIVATE SYSTEM"), &[ModelMessage::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
     drop(obs2);
     let persisted = serde_json::to_string(&coordinator.state.scan_prefix(working::NS, [], 30).unwrap()).unwrap();
     assert!(!persisted.contains("PRIVATE"));

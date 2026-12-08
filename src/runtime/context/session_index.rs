@@ -147,18 +147,22 @@ impl ContextCoordinator {
             }
             let state = recovery::message_to_conversation_status(*status);
             let events = if let Some(message) = payload.get("message") {
-                use rig_core::completion::{AssistantContent, Message};
-                use rig_core::message::ReasoningContent;
+                use miumiu_contracts::model::{AssistantContent, ModelMessage};
                 let mut events = Vec::new();
-                if let Message::Assistant { content, .. } = serde_json::from_value(message.clone())? {
+                if let ModelMessage::Assistant { content, .. } =
+                    serde_json::from_value(message.clone())?
+                {
                     for item in content {
                         match item {
-                            AssistantContent::Text(t) => events.push(AgentEvent::TextDelta { delta: t.text }),
-                            AssistantContent::Reasoning(r) => {
-                                for entry in r.content {
-                                    if let ReasoningContent::Text { text, .. } | ReasoningContent::Summary(text) = entry {
-                                        events.push(AgentEvent::Reasoning { delta: text });
-                                    }
+                            AssistantContent::Text { text } => {
+                                events.push(AgentEvent::TextDelta { delta: text })
+                            }
+                            AssistantContent::Reasoning { summary, text, .. } => {
+                                for delta in summary {
+                                    events.push(AgentEvent::Reasoning { delta });
+                                }
+                                if let Some(delta) = text {
+                                    events.push(AgentEvent::Reasoning { delta });
                                 }
                             }
                             _ => {}

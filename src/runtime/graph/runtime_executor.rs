@@ -976,7 +976,7 @@ mod tests {
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
-    use rig_core::completion::Message;
+    use miumiu_contracts::model::ModelMessage;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -1016,7 +1016,7 @@ mod tests {
                 "prompt": params.prompt,
                 "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
             }));
-            let answer = Message::assistant(ANSWER);
+            let answer = ModelMessage::assistant(ANSWER);
             if let Some(context) = &params.context {
                 context.emit(AgentEvent::TextDelta { delta: ANSWER.into() }).await?;
                 context.finish_model(&answer).await?;

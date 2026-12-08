@@ -211,10 +211,13 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     {
         return false;
     }
+    if let Some(model_err) = err.downcast_ref::<miumiu_contracts::model::ModelError>() {
+        return model_err.is_transient();
+    }
     let msg = err.to_string().to_lowercase();
     const PATTERNS: &[&str] = &[
         "timeout", "timed out", "connection", "rate limit", "429", "500", "502", "503", "504",
-        "unavailable", "eof", "reset by peer", "dns", "temporary failure",
+        "529", "overloaded", "unavailable", "eof", "reset by peer", "dns", "temporary failure",
     ];
     PATTERNS.iter().any(|p| msg.contains(p))
 }
@@ -453,6 +456,9 @@ impl LlmRouter {
         params.model_output_limit = routed.model.info.limit.output;
         params.model_context_limit = routed.model.info.limit.context;
         params.model_input_limit = routed.model.info.limit.input;
+        params.model_id = routed.route.model.clone();
+        params.supports_reasoning = routed.model.info.capabilities.reasoning;
+        params.reasoning_effort = params.reasoning_effort.or(routed.route.reasoning_effort);
         let params = Arc::new(params);
 
         // Try primary with retry.
@@ -579,6 +585,9 @@ impl LlmRouter {
             p.model_output_limit = fb_routed.model.info.limit.output;
             p.model_context_limit = fb_routed.model.info.limit.context;
             p.model_input_limit = fb_routed.model.info.limit.input;
+            p.model_id = fb_routed.route.model.clone();
+            p.supports_reasoning = fb_routed.model.info.capabilities.reasoning;
+            p.reasoning_effort = params.reasoning_effort.or(fb_routed.route.reasoning_effort);
             let primary = self.registry.resolve_route(task)?;
             p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed));
             adapter
@@ -613,7 +622,12 @@ where
         }
 
         if attempt > 0 {
-            let backoff = RETRY_BASE_BACKOFF_MS * (1u64 << (attempt - 1));
+            let backoff = last_error
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<miumiu_contracts::model::ModelError>())
+                .and_then(miumiu_contracts::model::ModelError::retry_after_ms)
+                .map(|ms| ms.min(10_000))
+                .unwrap_or_else(|| RETRY_BASE_BACKOFF_MS * (1u64 << (attempt - 1)));
             tracing::info!(
                 "retrying {task:?} on {provider_name} attempt {attempt}/{} after {backoff}ms",
                 MAX_RETRIES + 1

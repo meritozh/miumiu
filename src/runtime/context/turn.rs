@@ -4,7 +4,7 @@ use crate::agent::types::AgentEvent;
 use crate::runtime::conversation::ConversationProjector;
 use crate::runtime::run::RunKind;
 use anyhow::Context as _;
-use rig_core::completion::Message;
+use miumiu_contracts::model::{ModelMessage, ModelToolDefinition};
 
 pub struct ContextTurn {
     step_inputs: std::sync::Mutex<Option<crate::harness::inbox::StepBatch>>,
@@ -36,9 +36,9 @@ impl ContextTurn {
     pub(crate) fn stage_step_inputs(
         &self,
         step: u64,
-        history: &mut Vec<Message>,
+        history: &mut Vec<ModelMessage>,
         system: Option<&str>,
-        tools: &[rig_core::completion::ToolDefinition],
+        tools: &[ModelToolDefinition],
         budget: &WindowBudget,
     ) -> anyhow::Result<()> {
         if self.run.kind != RunKind::Chat
@@ -54,7 +54,9 @@ impl ContextTurn {
         )?;
         let mut n = 0;
         for row in batch.rows() {
-            history.push(Message::user(crate::llm::types::content_parts_text(&row.model)));
+            history.push(ModelMessage::user(crate::llm::types::content_parts_text(
+                &row.model,
+            )));
             if WindowBudget::cost(history, system, tools)? > budget.input_tokens {
                 history.pop();
                 break;
@@ -509,13 +511,13 @@ impl ContextTurn {
         Ok(())
     }
 
-    pub async fn finish_model(&self, message: &Message) -> anyhow::Result<()> {
+    pub async fn finish_model(&self, message: &ModelMessage) -> anyhow::Result<()> {
         self.finish_model_with_calls(message, &[], None).await
     }
 
     pub(crate) async fn finish_model_with_calls(
         &self,
-        message: &Message,
+        message: &ModelMessage,
         call_ids: &[String],
         usage: Option<&crate::agent::types::TokenUsage>,
     ) -> anyhow::Result<()> {

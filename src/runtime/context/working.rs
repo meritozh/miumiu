@@ -535,8 +535,8 @@ impl ContextTurn {
         &self,
         iteration: u64,
         system: Option<&str>,
-        history: &[rig_core::completion::Message],
-        tools: &[rig_core::completion::ToolDefinition],
+        history: &[miumiu_contracts::model::ModelMessage],
+        tools: &[miumiu_contracts::model::ModelToolDefinition],
         _input_budget: usize,
     ) -> Option<DispatchObservation> {
         let tool_bytes = serialized_len(tools).ok()?;
@@ -573,7 +573,7 @@ impl ContextTurn {
                                 }))?;
                                 ensure!(payload.len() <= CANDIDATE_MAX_BYTES, "shadow projection exceeds its byte budget");
                                 let candidate_bytes =
-                                    serialized_len(&[rig_core::completion::Message::user(payload)])?;
+                                    serialized_len(&[miumiu_contracts::model::ModelMessage::user(payload)])?;
                                 let candidate_tokens = super::window::estimate_window_tokens(
                                     system_tool_bytes,
                                     candidate_bytes,

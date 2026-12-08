@@ -15,7 +15,7 @@ pub(crate) struct ModelBinding {
 #[derive(Clone, Debug, thiserror::Error)]
 #[error("model configuration changed at step boundary")]
 pub(crate) struct RouteChanged {
-    pub history: Vec<RigMessage>,
+    pub history: Vec<ModelMessage>,
     pub epoch: u64,
     pub epoch_iterations: usize,
     pub compacted_messages: u64,
@@ -24,7 +24,7 @@ pub(crate) struct RouteChanged {
     pub recent_calls: Vec<(String, String)>,
 }
 
-pub(crate) struct ModelRequest {
+pub(crate) struct ModelAttemptGuard {
     native: NativeAttempt,
     id: String,
     recorded: bool,
@@ -37,7 +37,7 @@ fn hash_json(value: &impl Serialize) -> Result<String> {
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// The exact rig request is built once by the caller. Its digest, route and
+/// The exact model request is built once by the caller. Its digest, route and
 /// source set remain the same through each request attempt for this step.
 pub(crate) struct FrozenStep {
     native: NativeAttempt,
@@ -53,7 +53,7 @@ impl FrozenStep {
         route: Option<&ModelBinding>,
         kind: crate::runtime::execution::ModelCallKind,
         step: usize,
-        request: &rig_core::completion::CompletionRequest,
+        request: &miumiu_contracts::model::ModelRequest,
         estimated_input: u64,
         tools: Option<&crate::tools::registry::ToolSetSnapshot>,
     ) -> Result<Option<Self>> {
@@ -65,10 +65,14 @@ impl FrozenStep {
             sources.push(context.user.pin.clone());
         }
         let epoch = context.window_epoch.load(Ordering::SeqCst);
-        let system: Vec<_> = request
-            .chat_history
-            .iter()
-            .filter(|m| matches!(m, RigMessage::System { .. }))
+        let system: Vec<&str> = request
+            .system
+            .as_deref()
+            .into_iter()
+            .chain(request.messages.iter().filter_map(|m| match m {
+                ModelMessage::System { content } => Some(content.as_str()),
+                _ => None,
+            }))
             .collect();
         let execution_tools = tools.map(|set| {
             set.list_tools()
@@ -114,7 +118,7 @@ impl FrozenStep {
         context: &ContextTurn,
         ordinal: u32,
         claims: Vec<mmdb::NamespacedStateMutation>,
-    ) -> Result<ModelRequest> {
+    ) -> Result<ModelAttemptGuard> {
         let owner = &context.coordinator;
         let store = owner
             .database
@@ -124,7 +128,7 @@ impl FrozenStep {
         let mut binding = self.binding.clone();
         binding["request_attempt"] = json!(ordinal);
         self.native.model_intent(&id, binding, claims)?;
-        Ok(ModelRequest {
+        Ok(ModelAttemptGuard {
             native: self.native.clone(),
             id,
             recorded: false,
@@ -132,7 +136,7 @@ impl FrozenStep {
     }
 }
 
-impl ModelRequest {
+impl ModelAttemptGuard {
     pub fn failed(mut self, stage: &str, error: &anyhow::Error) -> Result<()> {
         let sum = blake3::hash(error.to_string().as_bytes())
             .to_hex()
@@ -163,29 +167,24 @@ impl ModelRequest {
 }
 
 pub(super) enum StreamFailure {
-    Provider(&'static str, rig_core::completion::CompletionError),
+    Provider(&'static str, miumiu_contracts::model::ModelError),
     Stopped(ControlledStop),
     Persistence(anyhow::Error),
 }
 
-pub(super) async fn stream_response<M: CompletionModel>(
-    model: &M,
+pub(super) async fn stream_response(
+    model: &dyn ModelClient,
     params: &AgentRunParams,
-    request: rig_core::completion::CompletionRequest,
+    request: miumiu_contracts::model::ModelRequest,
     mut observation: Option<&mut crate::runtime::context::working::DispatchObservation>,
     draft: bool,
-) -> std::result::Result<
-    (
-        rig_core::streaming::StreamingCompletionResponse<M::StreamingResponse>,
-        bool,
-    ),
-    StreamFailure,
-> {
+) -> std::result::Result<(ModelResponse, bool), StreamFailure> {
     let mut stream = await_before_deadline(&params.control, &params.aborted, model.stream(request))
         .await
         .map_err(StreamFailure::Stopped)?
         .map_err(|e| StreamFailure::Provider("open", e))?;
     let mut meaningful = false;
+    let mut completed = None;
     loop {
         if let Some(stop) = params
             .control
@@ -200,31 +199,32 @@ pub(super) async fn stream_response<M: CompletionModel>(
             break;
         };
         let item = item.map_err(|e| StreamFailure::Provider("stream", e))?;
-        if matches!(&item,StreamedAssistantContent::Text(t) if !t.text.is_empty())
-            || matches!(&item,StreamedAssistantContent::ReasoningDelta{reasoning,..} if !reasoning.is_empty())
-            || matches!(
-                &item,
-                StreamedAssistantContent::ToolCall { .. }
-                    | StreamedAssistantContent::ToolCallDelta { .. }
-            )
-        {
+        let first_token = match &item {
+            ModelStreamEvent::TextDelta(t) => !t.is_empty(),
+            ModelStreamEvent::ReasoningDelta(r) => !r.is_empty(),
+            ModelStreamEvent::ToolCallDelta | ModelStreamEvent::ToolCall(_) => true,
+            ModelStreamEvent::Completed(_) => false,
+        };
+        if first_token {
             if let Some(o) = observation.as_deref_mut() {
                 o.mark_first_token();
             }
         }
         let event = match item {
-            StreamedAssistantContent::Text(t) => {
-                meaningful |= !t.text.is_empty();
-                Some(AgentEvent::TextDelta { delta: t.text })
+            ModelStreamEvent::TextDelta(t) => {
+                meaningful |= !t.is_empty();
+                Some(AgentEvent::TextDelta { delta: t })
             }
-            StreamedAssistantContent::ReasoningDelta { reasoning, .. } => {
-                Some(AgentEvent::Reasoning { delta: reasoning })
-            }
-            StreamedAssistantContent::ToolCall { .. } => {
+            ModelStreamEvent::ReasoningDelta(delta) => Some(AgentEvent::Reasoning { delta }),
+            ModelStreamEvent::ToolCall(_) => {
                 meaningful = true;
                 None
             }
-            _ => None,
+            ModelStreamEvent::ToolCallDelta => None,
+            ModelStreamEvent::Completed(resp) => {
+                completed = Some(resp);
+                None
+            }
         };
         if let Some(event) = event {
             params.replay_guard.store(true, Ordering::SeqCst);
@@ -240,10 +240,18 @@ pub(super) async fn stream_response<M: CompletionModel>(
             }
         }
     }
-    Ok((stream, meaningful))
+    let response = completed.ok_or_else(|| {
+        StreamFailure::Provider(
+            "stream",
+            miumiu_contracts::model::ModelError::Stream(
+                "stream ended without completed response".into(),
+            ),
+        )
+    })?;
+    Ok((response, meaningful))
 }
 
-impl Drop for ModelRequest {
+impl Drop for ModelAttemptGuard {
     fn drop(&mut self) {
         if !self.recorded {
             // Never dispatch as part of error cleanup. A missing definitive

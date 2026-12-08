@@ -70,9 +70,12 @@ pub struct RoutedModel {
 
 /// Builds a model for the authenticated route. The provider owns the wire implementation.
 pub trait ProviderModel: Send + Sync + 'static {
-    type Model: Send + Sync + 'static;
     const ID: ProviderId;
-    fn model(&self, route: &RoutedModel, key: &str) -> anyhow::Result<Self::Model>;
+    fn model(
+        &self,
+        route: &RoutedModel,
+        key: &str,
+    ) -> anyhow::Result<std::sync::Arc<dyn ModelClient>>;
 }
 
 /// Single model completion, including configured route and fallback policy.
@@ -578,6 +581,21 @@ pub trait ModelClient: Send + Sync {
     fn model_id(&self) -> &str;
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError>;
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError>;
+}
+
+#[async_trait::async_trait]
+impl<T: ModelClient + ?Sized> ModelClient for std::sync::Arc<T> {
+    fn model_id(&self) -> &str {
+        (**self).model_id()
+    }
+
+    async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
+        (**self).complete(request).await
+    }
+
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
+        (**self).stream(request).await
+    }
 }
 
 #[cfg(test)]

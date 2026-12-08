@@ -6,7 +6,8 @@ use crate::work::{
     driver::WorkDriver,
     ContentKind, ResearchSpec, WorkCommandRequest, WorkCreateRequest, WorkRuntime, WorkUserAction,
 };
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+use miumiu_contracts::model::{ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream};
 use std::{path::PathBuf, sync::atomic::{AtomicUsize, Ordering}, time::Duration};
 
 pub(super) fn features() -> FeatureSnapshot {
@@ -25,8 +26,7 @@ async fn start_driver<M>(
     model: M,
 ) -> Arc<WorkDriver>
 where
-    M: rig_core::completion::CompletionModel + 'static,
-    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+    M: ModelClient + Clone + 'static,
 {
     let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), model).await;
     WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg).await.unwrap()
@@ -37,8 +37,7 @@ async fn boot_driver<M>(
     model: M,
 ) -> (Arc<WorkRuntime>, Arc<ContextCoordinator>, Arc<ToolRegistry>, Arc<RunEngine>, Arc<WorkDriver>)
 where
-    M: rig_core::completion::CompletionModel + 'static,
-    M::StreamingResponse: Clone + Unpin + Send + Sync + serde::Serialize + serde::de::DeserializeOwned + rig_core::completion::GetTokenUsage + 'static,
+    M: ModelClient + Clone + 'static,
 {
     let rt = runtime(f);
     let ctx = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
@@ -89,7 +88,7 @@ async fn wait_for(f: &Fixture, id: WorkId, phase: WorkPhase) -> WorkView {
 
 #[derive(Clone)]
 struct GateModel {
-    inner: MockCompletionModel,
+    inner: MockModel,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Semaphore>,
     active: Arc<std::sync::atomic::AtomicUsize>,
@@ -99,15 +98,15 @@ struct ActiveCall(Arc<std::sync::atomic::AtomicUsize>);
 impl Drop for ActiveCall {
     fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
 }
-impl rig_core::completion::CompletionModel for GateModel {
-    type Response = rig_core::test_utils::MockResponse;
-    type StreamingResponse = rig_core::test_utils::MockResponse;
-    type Client = ();
-    fn make(_: &(), _: impl Into<String>) -> Self { panic!("test model is injected") }
-    async fn completion(&self, request: rig_core::completion::CompletionRequest) -> Result<rig_core::completion::CompletionResponse<Self::Response>, rig_core::completion::CompletionError> {
-        self.inner.completion(request).await
+#[async_trait::async_trait]
+impl ModelClient for GateModel {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
     }
-    async fn stream(&self, request: rig_core::completion::CompletionRequest) -> Result<rig_core::streaming::StreamingCompletionResponse<Self::StreamingResponse>, rig_core::completion::CompletionError> {
+    async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
+        self.inner.complete(request).await
+    }
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let _lease = ActiveCall(self.active.clone());
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -208,7 +207,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     assert_eq!(catalog.items[0].pin, artifact.pin);
     assert!(rt.artifacts(id, Some("artifact/another-work/"), 1).is_err());
     let foreign = f.history(HistoryKind::Notice, None, vec![], "foreign transcript");
-    let model = MockCompletionModel::from_stream_turns([
+    let model = MockModel::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("bad-source", "work_save_artifact", json!({"artifact_id":"invalid-source","version":1,"title":"bad","body":"no","sources":[foreign]})),
             MockStreamEvent::tool_call("bad-note", "context", json!({"request":{"command":"save_note","text":"no","sources":[foreign]}})),
@@ -271,7 +270,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     start.run.complete().await.unwrap();
     h.finish_active(1).await.unwrap();
     drop((h, start));
-    let m2 = MockCompletionModel::default();
+    let m2 = MockModel::default();
     let d2 = start_driver(&f2, &rt2, ctx2, runs2, reg, 1, m2.clone()).await;
     let v2 = f2.view(wid);
     assert!(v2.attention.is_none() && v2.current_delivery.is_none() && v2.recovery.contains(&RecoveryReason::Interrupted) && m2.request_count() == 0);
@@ -281,7 +280,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
 #[tokio::test]
 async fn shutdown_timeout_reconcile_and_writer_draining() {
     let f = Fixture::new();
-    let model = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
+    let model = GateModel { inner: MockModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
     let (rt, ctx, reg, runs, driver) = boot_driver(&f, 1, model.clone()).await;
     let mut req = create_request(&f);
     req.spec.budget.max_tokens = Some(1_000_000);
@@ -296,7 +295,7 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     let original = ledger.current(&run).unwrap().unwrap();
     ledger.recover().unwrap();
     runs.recover_incomplete().await.unwrap();
-    let quiet = MockCompletionModel::default();
+    let quiet = MockModel::default();
     let restarted = start_driver(&f, &rt, ctx, runs, reg, 1, quiet.clone()).await;
     command(&rt, &f, id, WorkUserAction::Resume);
     let unresolved = ledger.current(&run).unwrap().unwrap();
@@ -312,7 +311,7 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     restarted.stop(Duration::from_secs(1)).await.unwrap();
 
     let f_fail = Fixture::new();
-    let m_fail = GateModel { inner: MockCompletionModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
+    let m_fail = GateModel { inner: MockModel::default(), entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Arc::new(AtomicUsize::new(0)), calls: Arc::new(AtomicUsize::new(0)) };
     let (rt_fail, _, _, _, d_fail) = boot_driver(&f_fail, 1, m_fail.clone()).await;
     rt_fail.create(features(), create_request(&f_fail)).unwrap();
     tokio::time::timeout(Duration::from_secs(15), m_fail.entered.notified()).await.unwrap();
@@ -327,7 +326,7 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
     use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
     use mmdb::native_memory::Actor;
     let f = Fixture::new();
-    let (rt, ctx, _, _, driver) = boot_driver(&f, 1, MockCompletionModel::default()).await;
+    let (rt, ctx, _, _, driver) = boot_driver(&f, 1, MockModel::default()).await;
     let wid = rt.create(features(), create_request(&f)).unwrap().work_id;
     let (w_in_tx, w_in_rx) = tokio::sync::oneshot::channel();
     let (w_rel_tx, w_rel_rx) = std::sync::mpsc::channel();
@@ -361,7 +360,7 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
 async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
     let f = Fixture::new();
     let model = GateModel {
-        inner: MockCompletionModel::from_stream_turns([continue_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![]), continue_turn(vec![2]), decision_turn(vec![]), decision_turn(vec![2])]),
+        inner: MockModel::from_stream_turns([continue_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![]), continue_turn(vec![2]), decision_turn(vec![]), decision_turn(vec![2])]),
         entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Semaphore::new(0)), active: Default::default(), calls: Default::default(),
     };
     let (rt, _, _, _, driver) = boot_driver(&f, 1, model.clone()).await;
@@ -382,7 +381,7 @@ async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
     wait_for(&f, b, WorkPhase::NeedsAnswer).await;
     assert_eq!(model.calls.load(Ordering::SeqCst), 6);
     for (request, expected) in model.inner.requests().iter().zip([a, b, a, a, a, b]) {
-        assert!(serde_json::to_string(&request.chat_history).unwrap().contains(&expected.to_string()));
+        assert!(serde_json::to_string(&request.messages).unwrap().contains(&expected.to_string()));
     }
     driver.stop(Duration::from_secs(2)).await.unwrap();
 }
@@ -391,7 +390,7 @@ async fn two_works_rotate_and_answer_priority_cannot_starve_the_other_work() {
 async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
     let f = Fixture::new();
     let model = GateModel {
-        inner: MockCompletionModel::from_stream_turns([decision_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![1])]),
+        inner: MockModel::from_stream_turns([decision_turn(vec![1]), decision_turn(vec![1]), decision_turn(vec![1])]),
         active: Default::default(), calls: Default::default(), entered: Default::default(), release: Arc::new(tokio::sync::Semaphore::new(0)),
     };
     let (rt, _, _, _, driver) = boot_driver(&f, 2, model.clone()).await;

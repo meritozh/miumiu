@@ -1354,7 +1354,7 @@ mod tests {
         let record = ConversationTurnRecord::new("default", &run.run_id, RunKind::Chat, user_text);
         let context = runtime.context.begin_turn(run, vec![ChatContentPart::text(user_text)], record, None).await.unwrap();
         context.emit(crate::agent::types::AgentEvent::TextDelta { delta: assistant_text.into() }).await.unwrap();
-        context.finish_model(&rig_core::message::Message::assistant(assistant_text)).await.unwrap();
+        context.finish_model(&miumiu_contracts::model::ModelMessage::assistant(assistant_text)).await.unwrap();
         context.emit(crate::agent::types::AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: Default::default() }).await.unwrap();
         let (record, _) = context.projected_turn().await;
         runtime.store.upsert_conversation_turn(&record).await.unwrap();

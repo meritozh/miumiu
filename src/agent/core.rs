@@ -4,12 +4,13 @@
 //! `AgentEvent`, `prompt`/`prompt_turn`, `messages`, `reset_history`,
 //! `tool_definitions` — and delegates the model→tool-call→result loop to
 //! `LlmRouterTrait::run_agent`. The driver awaits durable context boundaries
-//! while rig handles provider wire formats and streaming aggregation.
+//! while native provider clients own wire formats and streaming aggregation.
 //!
-//! Canonical conversation history is rig-native (`Vec<rig::Message>`) so the
-//! loop round-trips losslessly across turns; we convert to `ChatMessage` only
-//! at the `messages()` persistence boundary. The system prompt lives in
-//! `AgentConfig` and is passed to rig as the preamble (not stored in history).
+//! Canonical conversation history uses `ModelMessage` so the loop
+//! round-trips losslessly across turns; we convert to `ChatMessage` only at
+//! the `messages()` persistence boundary. The system prompt lives in
+//! `AgentConfig` and is passed to providers as system instructions (not stored
+//! in history).
 //!
 //! Tool execution flows through `tools::dispatch::dispatch_tool_call`, which
 //! delegates to a feature-scoped `ToolRegistry` snapshot.
@@ -17,19 +18,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use rig_core::completion::Message as RigMessage;
+use miumiu_contracts::model::{AssistantContent, ModelMessage};
 use tokio::sync::{broadcast, RwLock};
 
 use crate::agent::types::{AgentConfig, AgentEvent, AgentTool};
 use crate::llm::providers::agent_loop::{AgentRunControl, AgentRunParams};
-use crate::llm::providers::convert::{
-    chat_message_to_rig, is_orphan_tool_result, rig_messages_to_chat,
-};
 use crate::llm::router::LlmRouterTrait;
 use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::runtime::run::RunContext;
-use crate::tools::registry::ToolRegistry;
 use crate::tools::dispatch::list_tool_definitions;
+use crate::tools::registry::ToolRegistry;
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
 
@@ -113,7 +111,7 @@ pub struct TurnInput<'a> {
 }
 
 pub struct Agent {
-    history: Arc<RwLock<Vec<RigMessage>>>,
+    history: Arc<RwLock<Vec<ModelMessage>>>,
     router: Arc<dyn LlmRouterTrait>,
     registry: Arc<ToolRegistry>,
     config: AgentConfig,
@@ -220,7 +218,7 @@ impl Agent {
         .await
     }
 
-    pub async fn restore_model_window(&self, messages: Vec<rig_core::completion::Message>) {
+    pub async fn restore_model_window(&self, messages: Vec<ModelMessage>) {
         *self.history.write().await = messages;
         *self.conversation_summary.write().await = None;
     }
@@ -257,7 +255,7 @@ impl Agent {
                 }) => {}
             _ => anyhow::bail!("work execution requires its owning authority"),
         }
-        let convert_msg = |msg: &ChatMessage| match chat_message_to_rig(msg) {
+        let convert_msg = |msg: &ChatMessage| match ModelMessage::from_chat_message(msg) {
             Ok(message) => Ok(message),
             Err(error) => {
                 let _ = turn.event_sender.send(AgentEvent::Error {
@@ -320,7 +318,9 @@ impl Agent {
             replay_guard: Arc::new(AtomicBool::new(false)),
             model_context_limit: 0,
             model_input_limit: None,
-            additional_params: None,
+            model_id: String::new(),
+            reasoning_effort: None,
+            supports_reasoning: false,
         };
 
         match self.router.run_agent(params).await {
@@ -410,14 +410,14 @@ impl Agent {
     }
 
     /// Conversation history as `ChatMessage`s for persistence/display. Prepends
-    /// the configured system prompt; converts rig-native history.
+    /// the configured system prompt and converts canonical `ModelMessage` history.
     pub async fn messages(&self) -> Vec<ChatMessage> {
         let history = self.history.read().await;
         let mut out = Vec::new();
         if !self.config.system_prompt.is_empty() {
             out.push(ChatMessage::System(self.config.system_prompt.clone()));
         }
-        out.extend(rig_messages_to_chat(&history));
+        out.extend(ModelMessage::to_chat_messages(&history));
         out
     }
 }
@@ -425,51 +425,46 @@ impl Agent {
 /// Keep at most `max` history messages, dropping from the front. Then drop any
 /// leading orphaned tool-result messages so the trimmed history never starts
 /// with a tool result lacking its originating tool call.
-fn trim_history(history: &mut Vec<RigMessage>, max: usize) {
+fn trim_history(history: &mut Vec<ModelMessage>, max: usize) {
     if history.len() > max {
         let excess = history.len() - max;
         history.drain(0..excess);
     }
-    while history.first().is_some_and(is_orphan_tool_result) {
+    while history
+        .first()
+        .is_some_and(ModelMessage::is_orphan_tool_result)
+    {
         history.remove(0);
     }
 }
 
-fn is_user_message(message: &RigMessage) -> bool {
-    matches!(message, RigMessage::User { .. })
+fn is_user_message(message: &ModelMessage) -> bool {
+    matches!(message, ModelMessage::User { .. })
 }
 
-fn repair_tool_protocol_history(history: &mut Vec<RigMessage>) {
-    use rig_core::completion::message::{AssistantContent, UserContent};
+fn repair_tool_protocol_history(history: &mut Vec<ModelMessage>) {
     use std::collections::BTreeSet;
 
-    fn assistant_tool_calls(message: &RigMessage) -> BTreeSet<String> {
-        let RigMessage::Assistant { content, .. } = message else {
+    fn assistant_tool_calls(message: &ModelMessage) -> BTreeSet<String> {
+        let ModelMessage::Assistant { content, .. } = message else {
             return BTreeSet::new();
         };
         content
             .iter()
             .filter_map(|item| match item {
-                AssistantContent::ToolCall(call) => {
-                    Some(call.call_id.as_ref().unwrap_or(&call.id).clone())
-                }
+                AssistantContent::ToolCall(call) => Some(call.correlation_id().to_owned()),
                 _ => None,
             })
             .collect()
     }
 
-    fn tool_results(message: &RigMessage) -> Option<BTreeSet<String>> {
-        let RigMessage::User { content } = message else {
+    fn tool_results(message: &ModelMessage) -> Option<BTreeSet<String>> {
+        let ModelMessage::User { content } = message else {
             return None;
         };
         let results = content
             .iter()
-            .filter_map(|item| match item {
-                UserContent::ToolResult(result) => {
-                    Some(result.call_id.as_ref().unwrap_or(&result.id).clone())
-                }
-                _ => None,
-            })
+            .filter_map(|item| item.tool_result_correlation_id().map(str::to_owned))
             .collect::<BTreeSet<_>>();
         (!results.is_empty()).then_some(results)
     }
@@ -509,9 +504,9 @@ fn repair_tool_protocol_history(history: &mut Vec<RigMessage>) {
 /// prompt at the prior-history boundary. If a provider omits it, insert the
 /// canonical prompt at that boundary so history still records the user turn.
 pub(crate) fn restore_canonical_turn_prompt(
-    history: &mut Vec<RigMessage>,
+    history: &mut Vec<ModelMessage>,
     prior_history_len: usize,
-    canonical_prompt: RigMessage,
+    canonical_prompt: ModelMessage,
 ) {
     if history.get(prior_history_len).is_some_and(is_user_message) {
         history[prior_history_len] = canonical_prompt;
@@ -522,20 +517,20 @@ pub(crate) fn restore_canonical_turn_prompt(
     }
 }
 
-pub(crate) fn local_compact_summary(messages: &[RigMessage]) -> String {
+pub(crate) fn local_compact_summary(messages: &[ModelMessage]) -> String {
     let mut lines = vec![format!(
         "Local compact summary of {} earlier message(s):",
         messages.len()
     )];
     for message in messages.iter().take(12) {
         let role = match message {
-            RigMessage::User { .. } => "User",
-            RigMessage::Assistant { .. } => "Assistant",
-            RigMessage::System { .. } => "System",
+            ModelMessage::User { .. } => "User",
+            ModelMessage::Assistant { .. } => "Assistant",
+            ModelMessage::System { .. } => "System",
         };
         lines.push(format!(
             "- {role}: {}",
-            truncate_compact_text(&message_text_estimate(message), 200)
+            truncate_compact_text(&message.text_estimate(), 200)
         ));
     }
     if messages.len() > 12 {
@@ -557,34 +552,13 @@ fn truncate_compact_text(value: &str, max_chars: usize) -> String {
 }
 
 pub(crate) fn compact_history_with_policy(
-    history: &mut Vec<RigMessage>,
+    history: &mut Vec<ModelMessage>,
     max_messages: usize,
-) -> Vec<RigMessage> {
+) -> Vec<ModelMessage> {
     let before = history.clone();
     trim_history(history, max_messages.max(1));
     let dropped = before.len().saturating_sub(history.len());
     before.into_iter().take(dropped).collect()
-}
-
-fn message_text_estimate(msg: &RigMessage) -> String {
-    use rig_core::completion::message::{AssistantContent, ToolResultContent, UserContent};
-    use rig_core::completion::Message;
-    match msg {
-        Message::User { content } => content.iter().filter_map(|item| match item {
-            UserContent::Text(t) => Some(t.text.clone()),
-            UserContent::ToolResult(tr) => Some(tr.content.iter().filter_map(|c| match c {
-                ToolResultContent::Text(t) => Some(t.text.clone()),
-                _ => None,
-            }).collect::<Vec<_>>().join(" ")),
-            _ => None,
-        }).collect::<Vec<_>>().join(" "),
-        Message::Assistant { content, .. } => content.iter().filter_map(|item| match item {
-            AssistantContent::Text(t) => Some(t.text.clone()),
-            AssistantContent::ToolCall(tc) => Some(format!("{} {}", tc.function.name, tc.function.arguments)),
-            _ => None,
-        }).collect::<Vec<_>>().join(" "),
-        Message::System { content } => content.clone(),
-    }
 }
 
 #[cfg(test)]
@@ -600,8 +574,8 @@ mod tests {
 
     struct MockRouter {
         events: StdMutex<Vec<AgentEvent>>,
-        turn_messages: Vec<RigMessage>,
-        observed_prompts: Option<Arc<StdMutex<Vec<RigMessage>>>>,
+        turn_messages: Vec<ModelMessage>,
+        observed_prompts: Option<Arc<StdMutex<Vec<ModelMessage>>>>,
         fail: bool,
         stop_reason: StopReason,
     }
@@ -610,7 +584,10 @@ mod tests {
         fn new(events: Vec<AgentEvent>, turn_messages: Vec<ChatMessage>) -> Self {
             Self {
                 events: StdMutex::new(events),
-                turn_messages: turn_messages.iter().map(|m| chat_message_to_rig(m).unwrap()).collect(),
+                turn_messages: turn_messages
+                    .iter()
+                    .map(|m| ModelMessage::from_chat_message(m).unwrap())
+                    .collect(),
                 observed_prompts: None,
                 fail: false,
                 stop_reason: StopReason::Stop,
@@ -736,7 +713,7 @@ mod tests {
             ..Default::default()
         }).await.unwrap();
 
-        let model_prompt = message_text_estimate(&observed.lock().unwrap()[0]);
+        let model_prompt = observed.lock().unwrap()[0].text_estimate();
         assert!(model_prompt.contains("EPHEMERAL_TIME") && model_prompt.contains("canonical user request"));
         let stored_text = agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(stored_text.contains("canonical user request") && !stored_text.contains("EPHEMERAL_TIME"));
@@ -762,12 +739,12 @@ mod tests {
             async fn chat(&self, _: ChatRequest) -> anyhow::Result<AssistantMessage> { unimplemented!() }
             async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {
                 assert!(Arc::ptr_eq(&params.aborted, &self.turn.aborted));
-                let model_text = message_text_estimate(&params.prompt);
+                let model_text = params.prompt.text_estimate();
                 assert!(model_text.contains("EPHEMERAL_CONTEXT") && model_text.contains("canonical request"));
                 let ev = AgentEvent::TextDelta { delta: "saved answer".into() };
                 self.context.emit(ev.clone()).await?;
                 let _ = params.events.send(ev);
-                let answer = RigMessage::assistant("saved answer");
+                let answer = ModelMessage::assistant("saved answer");
                 self.context.finish_model(&answer).await?;
                 let mut history = params.history;
                 history.extend([params.prompt, answer]);
@@ -814,16 +791,24 @@ mod tests {
 
     #[test]
     fn history_repair_and_trim_drop_orphans() {
-        use rig_core::completion::message::{ToolCall, ToolFunction};
+        use miumiu_contracts::model::ModelToolCall;
         let mut history = vec![
-            RigMessage::user("inspect"),
-            RigMessage::from(ToolCall::new("tool-id".into(), ToolFunction { name: "read".into(), arguments: serde_json::json!({}) }).with_call_id("call-id".into())),
-            RigMessage::user("continue"),
+            ModelMessage::user("inspect"),
+            ModelMessage::Assistant {
+                id: None,
+                content: vec![AssistantContent::ToolCall(
+                    ModelToolCall::new("tool-id", "read", serde_json::json!({}))
+                        .with_call_id("call-id"),
+                )],
+            },
+            ModelMessage::user("continue"),
         ];
         repair_tool_protocol_history(&mut history);
         assert_eq!(history.len(), 2);
 
-        let mut oversized: Vec<RigMessage> = (0..MAX_CONTEXT_MESSAGES + 5).map(|i| RigMessage::user(format!("m{i}"))).collect();
+        let mut oversized: Vec<ModelMessage> = (0..MAX_CONTEXT_MESSAGES + 5)
+            .map(|i| ModelMessage::user(format!("m{i}")))
+            .collect();
         trim_history(&mut oversized, MAX_CONTEXT_MESSAGES);
         assert!(oversized.len() <= MAX_CONTEXT_MESSAGES);
     }
