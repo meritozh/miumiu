@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 #[derive(Clone)]
 pub(crate) struct NativeAttempt {
     pub profile: Option<super::HarnessProfile>,
-    pub grant: super::handoff::EffectiveGrant,
+    pub grant: super::ledger::AttemptScope,
     pub ledger: AttemptLedger,
     pub key: AttemptKey,
     pub tools: Option<ToolSetSnapshot>,

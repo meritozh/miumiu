@@ -9,7 +9,6 @@ pub mod inbox;
 pub mod ledger;
 pub(crate) mod native;
 mod routing;
-mod recovery;
 
 pub use coordinator::AttemptCoordinator;
 pub(crate) use coordinator::TurnRequest;

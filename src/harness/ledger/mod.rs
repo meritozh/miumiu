@@ -9,6 +9,7 @@ use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -38,6 +39,26 @@ impl AttemptPhase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct Spend {
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+}
+
+impl Spend {
+    pub(crate) fn zero() -> Self {
+        Self {
+            calls: Some(0),
+            tokens: Some(0),
+        }
+    }
+
+    pub(crate) fn add(&mut self, calls: Option<u64>, tokens: Option<u64>) {
+        self.calls = self.calls.zip(calls).and_then(|(a, b)| a.checked_add(b));
+        self.tokens = self.tokens.zip(tokens).and_then(|(a, b)| a.checked_add(b));
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttemptScope {
@@ -45,9 +66,19 @@ pub struct AttemptScope {
     pub external_driver: bool,
     pub checkout_revision: Option<String>,
     pub host: String,
-    pub(crate) effective_grant: Option<crate::harness::handoff::EffectiveGrant>,
     pub read_only: bool,
     pub approve_writes: bool,
+    pub tools: Option<BTreeSet<String>>,
+    pub calls: Option<u64>,
+    pub tokens: Option<u64>,
+    pub deadline_ms: Option<i64>,
+    pub prior: Spend,
+    pub explicit_workspace: bool,
+    pub work_root: Option<PathBuf>,
+    pub work_mutation: bool,
+    pub(crate) work_budget: crate::work::WorkBudget,
+    pub(crate) work_usage_at_dispatch: Option<crate::work::WorkUsage>,
+    pub external_exclusion: Option<String>,
     pub disclose_history: bool,
     pub disclose_preferences: bool,
     pub preferences_digest: Option<String>,
@@ -80,6 +111,26 @@ pub struct AttemptReport {
     pub action_id: Option<String>,
     pub source: Option<mmdb::context::RecordPin>,
     pub reconciliation: Option<ReconciliationNote>,
+}
+
+impl AttemptReport {
+    pub(crate) fn error(msg: impl Into<String>) -> Self {
+        Self { error: Some(msg.into()), ..Default::default() }
+    }
+
+    pub(crate) fn external_error(
+        msg: impl Into<String>,
+        observed: bool,
+        usage: Option<crate::agent::types::TokenUsage>,
+    ) -> Self {
+        Self {
+            projection: Some("external".into()),
+            error: Some(msg.into()),
+            observed,
+            usage,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
