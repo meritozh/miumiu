@@ -119,11 +119,7 @@ contributions live in `PromptRuntime` and are filtered by `FeatureSnapshot` when
 rendering a turn. An already frozen turn keeps its tool and prompt selection.
 The host rechecks execution authority before dispatch.
 
-The remaining direct dependencies between plugin packages share implementations.
-Extension discovery uses the skill loader. The LLM package and Codex provider
-share Codex credential handling from the config plugin. Working Context uses the
-context token estimator and supplies the trace plugin's default sink for standalone
-callers. The daemon injects its selected sink.
+Capability modules share implementations directly within the workspace: extension discovery uses the skill loader, LLM routing and the Codex adapter share Codex credential handling from `plugin-config`, and Working Context uses the context token estimator and supplies the default dispatch-trace sink for standalone callers while the daemon injects its selected sink.
 
 ## Plugin Composition
 

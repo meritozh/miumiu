@@ -21,7 +21,7 @@ A session goal names a Work and a pinned plan. The Work engine applies user revi
 ## LLM Runtime
 
 The host adapter registry maps each compiled `ProviderId` to its model factory.
-Provider packages implement the shared `ProviderModel` trait. The host adapts the
+Provider modules implement the shared `ProviderModel` trait. The host adapts the
 returned Rig model to single completions and streaming agent turns. See the
 [provider registry](../../src/llm/providers/mod.rs).
 
@@ -35,10 +35,10 @@ model steps in the same window.
 The router owns route selection, retries, fallback, and circuit breaking.
 Provider modules are compiled only when their Cargo feature is enabled.
 
-To add a provider, implement `ProviderModel` in its package, register the
+To add a provider, implement `ProviderModel`, register the
 adapter in the host provider table under its Cargo feature, and include its
-`ProviderId` in the intended Bundle. The [OpenAI provider](../../crates/plugin-provider-openai/src/lib.rs)
-shows the factory boundary.
+`ProviderId` in the intended Bundle. The [built-in provider adapters](../../src/llm/providers/builtin.rs)
+show the factory boundary.
 
 The standard bundle includes a Custom Responses adapter. Configure its
 `baseUrl`, API key and model ID explicitly. The adapter uses the Responses

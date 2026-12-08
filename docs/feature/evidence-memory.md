@@ -135,7 +135,7 @@ AssistantMemory startup. MiuMiu never deletes the quarantine automatically.
 
 ## Retention and ranking
 
-Exact evidence and confirmed claims have no TTL. Revision pins and content-free audit records survive payload removal. Query-local shadow ranking is separate from semantic relations; runtime model training and promotion are outside the implemented operator surface.
+Exact evidence and confirmed claims have no TTL. Revision pins and content-free audit records survive payload removal. Runtime model training and learned ranking promotion are outside the implemented operator surface.
 
 ## Operator commands
 
