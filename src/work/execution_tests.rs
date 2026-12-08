@@ -239,7 +239,7 @@ async fn snapshot_gates_nested_dispatch_and_context_grants() {
     assert_eq!(nsnap.execute("context", &json!({"request":{"command":"save_note","text":"nope"}}), &ninv).await.outcome, ToolOutcome::RejectedBeforeDispatch);
     let nested = nsnap.execute("nested", &json!({}), &ninv).await;
     assert!(nested.success && nested.output["nested_dispatched"] == false && reads.load(Ordering::SeqCst) == 0);
-    let dispatched = crate::tools::rig_bridge::dispatch_tool_call(crate::tools::rig_bridge::ToolCallDispatch {
+    let dispatched = crate::tools::dispatch::dispatch_tool_call(crate::tools::dispatch::ToolCallDispatch {
         snapshot: &nsnap,
         tool: &nsnap.get("read").unwrap(),
         call_id: "c1".into(),

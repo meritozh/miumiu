@@ -1,6 +1,6 @@
 pub mod implementations;
 pub(crate) mod process;
 pub mod registry;
-pub mod rig_bridge;
+pub mod dispatch;
 pub mod sandbox;
 pub mod types;

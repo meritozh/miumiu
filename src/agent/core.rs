@@ -11,7 +11,7 @@
 //! at the `messages()` persistence boundary. The system prompt lives in
 //! `AgentConfig` and is passed to rig as the preamble (not stored in history).
 //!
-//! Tool execution flows through `tools::rig_bridge::dispatch_tool_call`, which
+//! Tool execution flows through `tools::dispatch::dispatch_tool_call`, which
 //! delegates to a feature-scoped `ToolRegistry` snapshot.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,7 @@ use crate::llm::router::LlmRouterTrait;
 use crate::llm::types::{ChatContentPart, ChatMessage};
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::rig_bridge::list_tool_definitions;
+use crate::tools::dispatch::list_tool_definitions;
 
 const MAX_CONTEXT_MESSAGES: usize = 20;
 

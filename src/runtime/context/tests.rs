@@ -432,7 +432,7 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
 
 #[tokio::test]
 async fn inspected_context_revision_and_reference_properties_through_model_tool() {
-    use crate::tools::rig_bridge::{dispatch_tool_call, ToolCallDispatch};
+    use crate::tools::dispatch::{dispatch_tool_call, ToolCallDispatch};
     let (tmp, coordinator) = coordinator();
     let active = turn(&coordinator, "inspect-then-revise").await;
     let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();

@@ -146,7 +146,7 @@ async fn run_one(
     } else {
         let tool = tool.expect("matched available tool");
         params.replay_guard.store(true, Ordering::SeqCst);
-        crate::tools::rig_bridge::dispatch_tool_call(crate::tools::rig_bridge::ToolCallDispatch {
+        crate::tools::dispatch::dispatch_tool_call(crate::tools::dispatch::ToolCallDispatch {
             snapshot,
             tool: &tool,
             call_id: id.into(),
