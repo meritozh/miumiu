@@ -391,8 +391,7 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
 }
 
 #[tokio::test]
-async fn child_lease_creation_replay_and_graph_plan_revision() {
-    use crate::runtime::graph::{executor::*, model::*, planner::GraphPlannerError, GraphEngine, GraphPlanner, GraphRunRequest, GraphStore, InitialPlanRequest, ReplanRequest, ReplanResult};
+async fn child_lease_shares_limits_and_revocation() {
     let f = Fixture::new();
     let id = create(&f, WorkBudget { max_model_calls: Some(1), max_tokens: Some(500), ..Default::default() });
     let reg = ToolRegistry::new();
@@ -421,6 +420,12 @@ async fn child_lease_creation_replay_and_graph_plan_revision() {
     assert_eq!((f.view(id).usage.model_calls, f.view(id).usage.unsettled_calls), (1, 1));
     f.command(id, WorkUserAction::Pause).unwrap();
     assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
+}
+
+#[cfg(feature = "feature-workflow")]
+#[tokio::test]
+async fn child_graph_creation_replay_and_plan_revision() {
+    use crate::runtime::graph::{executor::*, model::*, planner::GraphPlannerError, GraphEngine, GraphPlanner, GraphRunRequest, GraphStore, InitialPlanRequest, ReplanRequest, ReplanResult};
 
     let f2 = Fixture::new();
     let mut user = f2.user("owned graph");
