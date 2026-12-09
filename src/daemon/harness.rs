@@ -123,54 +123,6 @@ pub struct SessionHarnessView {
     pub queued_request: Option<crate::harness::inbox::InputReceipt>,
 }
 
-impl SessionHarnessView {
-    pub(crate) fn draft_preview(
-        &self,
-        turns: &[crate::runtime::conversation::ConversationTurnRecord],
-    ) -> Option<String> {
-        use crate::runtime::conversation::{
-            ConversationDisposition, ConversationItemContent, ConversationStatus,
-        };
-        let draft = self.draft.as_ref()?;
-        let run = self.latest.as_ref()?;
-        if run.key.as_ref() != Some(&draft.key)
-            || run.phase != "running"
-            || draft.base_cursor > run.cursor
-        {
-            return None;
-        }
-        let turn = turns.iter().find(|t| t.run_id == draft.key.run_id)?;
-        if turn.status != ConversationStatus::Running
-            || turn.disposition != ConversationDisposition::Visible
-            || turn.items.iter().any(|i| {
-                matches!(&i.content, ConversationItemContent::AssistantMessage { text } if !text.is_empty())
-            })
-        {
-            return None;
-        }
-        let preview: String = draft
-            .text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        let preview = preview.trim();
-        if preview.is_empty() {
-            return None;
-        }
-        let tail = preview
-            .char_indices()
-            .rev()
-            .nth(159)
-            .map(|(start, _)| start)
-            .unwrap_or(0);
-        Some(format!(
-            "执行器草稿 · {}{}",
-            if draft.truncated || tail > 0 { "…" } else { "" },
-            &preview[tail..]
-        ))
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Preference {
@@ -182,22 +134,6 @@ struct Preference {
 pub struct BoundCommand {
     pub key: AttemptKey,
     pub command: ControlCommand,
-}
-
-impl BoundCommand {
-    pub(crate) fn observed(key: AttemptKey, control_revision: u64, action: ControlAction) -> Self {
-        let bytes = serde_json::to_vec(&(&key, control_revision, &action))
-            .expect("control request consists of serializable fields");
-        let command_id = blake3::hash(&bytes).to_hex().to_string();
-        Self {
-            key,
-            command: ControlCommand {
-                command_id,
-                control_revision,
-                action,
-            },
-        }
-    }
 }
 
 fn fail(code: StatusCode, reason: &str) -> ApiError {

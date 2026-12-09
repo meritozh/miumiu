@@ -1,5 +1,4 @@
 //! Model/tool driver with awaited history boundaries before dispatch and reuse.
-//! Provider wire formats and SSE aggregation remain in rig.
 
 mod request;
 mod tools;
@@ -12,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use anyhow::{ensure, Result};
 use futures::StreamExt;
 use miumiu_contracts::agent_loop::{AgentLoop, LoopTurn, TurnPhase};
-use rig_core::completion::{AssistantContent, CompletionModel, GetTokenUsage, Message as RigMessage, ToolDefinition};
-use rig_core::message::{ToolCall, ToolResult, ToolResultContent, UserContent};
-use rig_core::streaming::StreamedAssistantContent;
-use rig_core::OneOrMany;
-use serde::de::DeserializeOwned;
+use miumiu_contracts::llm::ReasoningEffort;
+use miumiu_contracts::model::{
+    AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
+    ModelStreamEvent, ModelToolCall, ModelToolDefinition,
+};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -49,17 +48,18 @@ impl From<crate::runtime::execution::ExecutionStop> for ControlledStop {
 
 enum Response {
     Complete,
-    RunTools(Vec<ToolCall>),
+    RunTools(Vec<ModelToolCall>),
 }
 
 impl Response {
-    fn classify(content: &OneOrMany<AssistantContent>, has_text: bool) -> Result<Self> {
+    fn classify(content: &[AssistantContent], has_text: bool) -> Result<Self> {
         let mut ids = HashSet::new();
         let mut calls = Vec::new();
-        for part in content.iter() {
+        for part in content {
             if let AssistantContent::ToolCall(call) = part {
+                let cid = call.correlation_id().to_owned();
                 ensure!(
-                    !call.id.trim().is_empty() && ids.insert(&call.id),
+                    !cid.trim().is_empty() && ids.insert(cid),
                     "missing or duplicate provider tool call id"
                 );
                 calls.push(call.clone());
@@ -69,8 +69,7 @@ impl Response {
             ensure!(
                 has_text
                     || content.iter().any(|c| {
-                        matches!(c, AssistantContent::Text(t) if !t.text.trim().is_empty())
-                            || matches!(c, AssistantContent::Image(_))
+                        matches!(c, AssistantContent::Text { text } if !text.trim().is_empty())
                     }),
                 "model returned no answer or tool calls"
             );
@@ -80,7 +79,7 @@ impl Response {
         }
     }
 
-    fn calls(&self) -> &[ToolCall] {
+    fn calls(&self) -> &[ModelToolCall] {
         match self {
             Self::Complete => &[],
             Self::RunTools(calls) => calls,
@@ -385,24 +384,22 @@ impl AbortHook {
     }
 }
 
-/// Inputs for one agent turn. `history` is rig-native (the canonical loop
-/// representation); the model is supplied separately by the per-provider entry
-/// point so the loop stays generic over `M`.
+/// Inputs for one agent turn. `history` uses canonical `ModelMessage`; the model
+/// is supplied separately as a trait object so routing and testing stay decoupled.
 #[derive(Clone)]
 pub struct AgentRunParams {
     pub(crate) binding: Option<ModelBinding>,
     pub(crate) continuation: Option<RouteChanged>,
     pub system_prompt: Option<String>,
-    pub history: Vec<RigMessage>,
-    pub prompt: RigMessage,
-    pub canonical_prompt: RigMessage,
+    pub history: Vec<ModelMessage>,
+    pub prompt: ModelMessage,
+    pub canonical_prompt: ModelMessage,
     pub registry: Arc<ToolRegistry>,
     pub(crate) control: Arc<AgentRunControl>,
     pub max_context_messages: usize,
     pub aborted: Arc<AtomicBool>,
     pub events: broadcast::Sender<AgentEvent>,
-    /// Model's max output tokens (from catalog), used to detect
-    /// `StopReason::Length` (truncation). 0 = unknown / don't check.
+    /// Model's max output tokens (from catalog). 0 = unknown.
     pub model_output_limit: u32,
     /// Feature scope whose immutable tool snapshot is exposed for this turn.
     pub feature_scope: FeatureScopeId,
@@ -416,7 +413,9 @@ pub struct AgentRunParams {
     pub replay_guard: Arc<AtomicBool>,
     pub model_context_limit: u32,
     pub model_input_limit: Option<u32>,
-    pub additional_params: Option<serde_json::Value>,
+    pub model_id: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub supports_reasoning: bool,
 }
 
 impl AgentRunParams {
@@ -455,8 +454,8 @@ impl AgentRunParams {
 pub struct AgentRunOutput {
     /// Full accumulated conversation history (prior history + this turn's user,
     /// assistant, and tool messages), excluding the preamble. The caller stores
-    /// this for the next turn's `with_history`.
-    pub history: Vec<RigMessage>,
+    /// this for the next turn.
+    pub history: Vec<ModelMessage>,
     pub stop_reason: StopReason,
     pub usage: TokenUsage,
     pub compaction_summary: Option<String>,
@@ -480,25 +479,18 @@ impl AgentLoop for BuiltinLoop {
     }
 }
 
-pub async fn run_agent_with_model<M>(model: M, params: AgentRunParams) -> Result<AgentRunOutput>
-where
-    M: CompletionModel + 'static,
-    M::StreamingResponse:
-        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
-{
-    run_with_driver(model, params, &BuiltinLoop).await
+pub async fn run_agent_with_model(
+    model: impl ModelClient + 'static,
+    params: AgentRunParams,
+) -> Result<AgentRunOutput> {
+    run_with_driver(Arc::new(model), params, &BuiltinLoop).await
 }
 
-pub(crate) async fn run_with_driver<M>(
-    model: M,
+pub(crate) async fn run_with_driver(
+    model: Arc<dyn ModelClient>,
     params: AgentRunParams,
     driver: &dyn AgentLoop,
-) -> Result<AgentRunOutput>
-where
-    M: CompletionModel + 'static,
-    M::StreamingResponse:
-        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
-{
+) -> Result<AgentRunOutput> {
     params.validate_execution()?;
     let guard = params.replay_guard.clone();
     let result = drive_model(model, params, driver).await;
@@ -528,16 +520,11 @@ async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
 
 /// Drive each model/tool boundary explicitly so persisted state is acknowledged
 /// before the next operation. Epoch rollover never completes the task by itself.
-async fn drive_model<M>(
-    model: M,
+async fn drive_model(
+    model: Arc<dyn ModelClient>,
     mut params: AgentRunParams,
     driver: &dyn AgentLoop,
-) -> Result<AgentRunOutput>
-where
-    M: CompletionModel + 'static,
-    M::StreamingResponse:
-        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
-{
+) -> Result<AgentRunOutput> {
     let budget = if params.context.is_some() {
         Some(WindowBudget::resolve(
             params.model_context_limit,
@@ -583,13 +570,13 @@ enum TurnState {
     Tools {
         cursor: RouteChanged,
         snapshot: crate::tools::registry::ToolSetSnapshot,
-        calls: Vec<rig_core::message::ToolCall>,
+        calls: Vec<ModelToolCall>,
         ids: Vec<String>,
     },
     Finished(AgentRunOutput),
 }
-struct BoundTurn<M> {
-    model: M,
+struct BoundTurn {
+    model: Arc<dyn ModelClient>,
     params: AgentRunParams,
     budget: Option<WindowBudget>,
     hook: AbortHook,
@@ -598,12 +585,7 @@ struct BoundTurn<M> {
 }
 
 #[async_trait::async_trait]
-impl<M> LoopTurn for BoundTurn<M>
-where
-    M: CompletionModel + 'static,
-    M::StreamingResponse:
-        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
-{
+impl LoopTurn for BoundTurn {
     fn phase(&self) -> TurnPhase {
         match &self.state {
             Some(TurnState::Model(cursor)) => TurnPhase::Model {
@@ -647,9 +629,7 @@ where
             &ids,
         )
         .await?;
-        cursor.history.push(RigMessage::User {
-            content: OneOrMany::many(results)?,
-        });
+        cursor.history.push(ModelMessage::User { content: results });
         self.state = Some(
             if self
                 .params
@@ -668,12 +648,7 @@ where
     }
 }
 
-impl<M> BoundTurn<M>
-where
-    M: CompletionModel + 'static,
-    M::StreamingResponse:
-        Clone + Unpin + Send + Sync + Serialize + DeserializeOwned + GetTokenUsage + 'static,
-{
+impl BoundTurn {
     async fn model_step(&self, mut cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
         let params = &self.params;
         let budget = &self.budget;
@@ -751,7 +726,7 @@ where
             let tools = snapshot
                 .list_tools()
                 .into_iter()
-                .map(|tool| ToolDefinition {
+                .map(|tool| ModelToolDefinition {
                     name: tool.name,
                     description: tool.description,
                     parameters: tool.input_schema,
@@ -762,7 +737,7 @@ where
                 let old_len = cursor.history.len();
                 let prepared = context
                     .prepare_window_with_control(
-                        model,
+                        model.as_ref(),
                         &mut cursor.history,
                         system.as_deref(),
                         &tools,
@@ -826,11 +801,7 @@ where
                 budget,
             )?;
         }
-        let prompt = cursor
-            .history
-            .last()
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("empty model window"))?;
+        anyhow::ensure!(!cursor.history.is_empty(), "empty model window");
         let estimated_input = WindowBudget::cost(&cursor.history, system.as_deref(), &tools)? as u64;
         let output_bound = budget
             .as_ref()
@@ -877,20 +848,22 @@ where
             },
             usage: None,
         };
-        let mut request = model
-            .completion_request(prompt)
-            .messages(cursor.history[..cursor.history.len() - 1].to_vec())
-            .tools(tools);
-        if let Some(system) = system {
-            request = request.preamble(system);
-        }
-        if output_bound > 0 {
-            request = request.max_tokens(output_bound);
-        }
-        if let Some(extra) = self.params.additional_params.clone() {
-            request = request.additional_params(extra);
-        }
-        let request = request.build();
+        let request = ModelRequest {
+            model: if params.model_id.is_empty() {
+                model.model_id().to_owned()
+            } else {
+                params.model_id.clone()
+            },
+            system,
+            messages: cursor.history.clone(),
+            tools,
+            max_tokens: (output_bound > 0).then_some(output_bound),
+            temperature: None,
+            reasoning_effort: params.reasoning_effort,
+            model_output_limit: (params.model_output_limit > 0)
+                .then_some(params.model_output_limit),
+            supports_reasoning: params.supports_reasoning,
+        };
         let frozen = match &params.context {
             Some(ctx) => {
                 FrozenStep::capture(
@@ -907,7 +880,7 @@ where
             None => None,
         };
         let mut ordinal = 1;
-        let (stream, meaningful, permit, request_receipt) = loop {
+        let (response, meaningful, permit, request_receipt) = loop {
             let permit = params
                 .control
                 .admit_model(
@@ -934,7 +907,7 @@ where
                 None
             };
             let dispatched = request::stream_response(
-                model,
+                model.as_ref(),
                 params,
                 request.clone(),
                 obs.inner.as_mut(),
@@ -942,7 +915,7 @@ where
             )
             .await;
             match dispatched {
-                Ok((stream, meaningful)) => break (stream, meaningful, permit, receipt),
+                Ok((response, meaningful)) => break (response, meaningful, permit, receipt),
                 Err(request::StreamFailure::Persistence(error)) => return Err(error),
                 Err(request::StreamFailure::Provider(stage, error)) => {
                     let error: anyhow::Error = error.into();
@@ -969,10 +942,15 @@ where
                         && params.control.external_stop(hook.aborted()).is_none()
                     {
                         ordinal += 1;
+                        let delay = error
+                            .downcast_ref::<ModelError>()
+                            .and_then(ModelError::retry_after_ms)
+                            .map(|ms| ms.min(10_000))
+                            .unwrap_or(500);
                         await_before_deadline(
                             &params.control,
                             &params.aborted,
-                            tokio::time::sleep(std::time::Duration::from_millis(500)),
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)),
                         )
                         .await?;
                         if let Some(stop) = params.control.external_stop(hook.aborted()) {
@@ -991,9 +969,7 @@ where
                 }
             }
         };
-        let actual_usage = stream.response.as_ref().and_then(|response| {
-            crate::llm::providers::helpers::observed_usage(response, response.token_usage())
-        });
+        let actual_usage = response.usage.clone();
         obs.usage = obs
             .inner
             .as_ref()
@@ -1011,12 +987,12 @@ where
             obs.finish(dispatch_status(stop));
             return cursor.finish(params, stop).await.map(TurnState::Finished);
         }
-        let outcome = Response::classify(&stream.choice, meaningful)?;
+        let outcome = Response::classify(&response.content, meaningful)?;
         let calls = outcome.calls();
         let call_ids = tools::call_ids(params, turn, calls);
-        let message = RigMessage::Assistant {
-            id: stream.message_id.clone(),
-            content: stream.choice.clone(),
+        let message = ModelMessage::Assistant {
+            id: response.message_id.clone(),
+            content: response.content.clone(),
         };
         if let Some(context) = &params.context {
             context
@@ -1038,13 +1014,10 @@ where
         canonicalize_model_prompt(params, &mut cursor.history);
         cursor.history.push(message);
         if matches!(outcome, Response::Complete) {
-            let stop_reason = determine_stop_reason(
-                &cursor.history,
-                cursor.last_output_tokens,
-                budget.as_ref().map_or(params.model_output_limit, |budget| {
-                    budget.output_tokens as u32
-                }),
-            );
+            let stop_reason = match response.stop_reason {
+                StopReason::Unknown => StopReason::Stop,
+                other => other,
+            };
             return cursor
                 .finish_output(params, stop_reason)
                 .await
@@ -1089,7 +1062,7 @@ impl Drop for ObsGuard {
 
 /// A durable checkpoint may have moved or removed the request boundary. Only
 /// replace the matching current request, never insert into a checkpoint window.
-fn canonicalize_model_prompt(params: &AgentRunParams, history: &mut [RigMessage]) {
+fn canonicalize_model_prompt(params: &AgentRunParams, history: &mut [ModelMessage]) {
     let expected = serde_json::to_value(&params.prompt).ok();
     let message = if params.context.is_some() {
         history
@@ -1155,23 +1128,22 @@ fn dispatch_status(stop: ControlledStop) -> crate::runtime::context::working::Di
     }
 }
 
+fn sum_opt(left: Option<u64>, right: Option<u64>) -> Option<u64> {
+    match (left, right) {
+        (Some(l), Some(r)) => Some(l.saturating_add(r)),
+        (Some(v), None) | (None, Some(v)) => Some(v),
+        (None, None) => None,
+    }
+}
+
 fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
     TokenUsage {
         input_tokens: left.input_tokens.saturating_add(right.input_tokens),
         output_tokens: left.output_tokens.saturating_add(right.output_tokens),
         total_tokens: left.total_tokens.saturating_add(right.total_tokens),
-        cached_input_tokens: left
-            .cached_input_tokens
-            .zip(right.cached_input_tokens)
-            .map(|(l, r)| l.saturating_add(r)),
-        cache_write_tokens: left
-            .cache_write_tokens
-            .zip(right.cache_write_tokens)
-            .map(|(l, r)| l.saturating_add(r)),
-        reasoning_tokens: left
-            .reasoning_tokens
-            .zip(right.reasoning_tokens)
-            .map(|(l, r)| l.saturating_add(r)),
+        cached_input_tokens: sum_opt(left.cached_input_tokens, right.cached_input_tokens),
+        cache_write_tokens: sum_opt(left.cache_write_tokens, right.cache_write_tokens),
+        reasoning_tokens: sum_opt(left.reasoning_tokens, right.reasoning_tokens),
     }
 }
 
@@ -1199,7 +1171,7 @@ fn merge_preamble(base: Option<&str>, summary: Option<&str>) -> Option<String> {
     }
 }
 
-fn merge_compaction_summary(summary: &mut Option<String>, dropped: &[RigMessage]) {
+fn merge_compaction_summary(summary: &mut Option<String>, dropped: &[ModelMessage]) {
     if dropped.is_empty() {
         return;
     }
@@ -1223,46 +1195,14 @@ fn merge_compaction_summary(summary: &mut Option<String>, dropped: &[RigMessage]
     *summary = Some(bounded);
 }
 
-/// Infer `StopReason` from the final conversation state.
-///
-/// Priority:
-/// 1. If the last assistant message has tool calls → `ToolCalls`
-/// 2. If output tokens are close to the model limit → `Length`
-/// 3. Otherwise → `Stop`
-fn determine_stop_reason(
-    history: &[RigMessage],
-    output_tokens: u64,
-    model_output_limit: u32,
-) -> StopReason {
-    // Check if last assistant message has tool calls.
-    if let Some(RigMessage::Assistant { content, .. }) = history
-        .iter()
-        .rev()
-        .find(|m| matches!(m, RigMessage::Assistant { .. }))
-    {
-        let has_tool_calls = content
-            .iter()
-            .any(|c| matches!(c, rig_core::completion::AssistantContent::ToolCall(_)));
-        if has_tool_calls {
-            return StopReason::ToolCalls;
-        }
-    }
-
-    // Check for truncation.
-    if crate::llm::providers::helpers::is_likely_truncated(output_tokens, model_output_limit) {
-        return StopReason::Length;
-    }
-
-    StopReason::Stop
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::features::{FeatureId, FeatureScopeId, WORKSPACE_READ};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     use crate::tools::registry::ToolRegistry;
     use crate::tools::types::{Tool, ToolEffectContract, ToolHandler};
-    use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+    use miumiu_contracts::model::UserContent;
     use serde_json::json;
 
     struct EchoHandler;
@@ -1300,8 +1240,8 @@ mod tests {
     }
 
     fn params(
-        history: Vec<RigMessage>,
-        prompt: RigMessage,
+        history: Vec<ModelMessage>,
+        prompt: ModelMessage,
         aborted: bool,
         events: broadcast::Sender<AgentEvent>,
     ) -> AgentRunParams {
@@ -1325,13 +1265,15 @@ mod tests {
             replay_guard: Arc::new(AtomicBool::new(false)),
             model_context_limit: 0,
             model_input_limit: None,
-            additional_params: None,
+            model_id: String::new(),
+            reasoning_effort: None,
+            supports_reasoning: false,
         }
     }
 
-    #[cfg(feature = "provider-custom")]
+    #[cfg(feature = "provider-openai")]
     #[tokio::test]
-    async fn registered_custom_provider_runs_with_an_independent_loop() {
+    async fn registered_openai_provider_runs_with_an_independent_loop() {
         use crate::llm::{
             providers::PROVIDERS,
             registry::Registry,
@@ -1340,8 +1282,8 @@ mod tests {
         };
         let mut server = mockito::Server::new_async().await;
         let config = serde_json::from_value(json!({
-            "providers": {"custom": {"apiKey":"test-key", "baseUrl":format!("{}/v1",server.url())}},
-            "routing":{"chat":{"provider":"custom", "model":"ark/seed-evolving"}}
+            "providers": {"openai": {"apiKey":"test-key", "baseUrl":format!("{}/v1",server.url())}},
+            "routing":{"chat":{"provider":"openai", "model":"gpt-4o"}}
         }))
         .unwrap();
         let registry = Registry::build(
@@ -1349,9 +1291,9 @@ mod tests {
             &config,
         )
         .unwrap();
-        let custom = PROVIDERS
+        let openai = PROVIDERS
             .iter()
-            .find(|p| p.id == ProviderId::Custom)
+            .find(|p| p.id == ProviderId::OpenAi)
             .unwrap();
         struct SingleCompletion(Arc<AtomicBool>);
         #[async_trait::async_trait]
@@ -1368,14 +1310,14 @@ mod tests {
         let observed = Arc::new(AtomicBool::new(false));
         let router = LlmRouter::with_agent_loop(
             Arc::new(registry),
-            [(custom.adapter)()],
+            [(openai.adapter)()],
             Arc::new(SingleCompletion(observed.clone())),
         );
-        assert!(router.has_provider(ProviderId::Custom));
+        assert!(router.has_provider(ProviderId::OpenAi));
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{
             "id":"resp_local", "object":"response", "created_at":0, "status":"completed",
-            "model":"ark/seed-evolving","output":[],"usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
+            "model":"gpt-4o","output":[],"usage":{"input_tokens":12,"output_tokens":5,"total_tokens":17,
                "input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}
         }});
         let endpoint = server
@@ -1388,7 +1330,7 @@ mod tests {
             .await;
         let (tx, mut rx) = broadcast::channel(32);
         let out = router
-            .run_agent(params(Vec::new(), RigMessage::user("hello"), false, tx))
+            .run_agent(params(Vec::new(), ModelMessage::user("hello"), false, tx))
             .await
             .unwrap();
         endpoint.assert_async().await;
@@ -1412,11 +1354,11 @@ mod tests {
             }
         }
         let model =
-            MockCompletionModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
+            MockModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
         let (events, mut receiver) = broadcast::channel(16);
         let result = run_with_driver(
-            model,
-            params(Vec::new(), RigMessage::user("hello"), false, events),
+            Arc::new(model),
+            params(Vec::new(), ModelMessage::user("hello"), false, events),
             &EarlyReturn,
         )
         .await;
@@ -1430,7 +1372,7 @@ mod tests {
 
     #[tokio::test]
     async fn drives_rig_loop_tool_then_text_and_emits_events() {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = MockModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call_1", "echo", json!({ "text": "hi" })),
                 MockStreamEvent::final_response_with_default_usage(),
@@ -1444,7 +1386,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<AgentEvent>(64);
         let out = run_agent_with_model(
             model,
-            params(Vec::new(), RigMessage::user("please echo"), false, tx),
+            params(Vec::new(), ModelMessage::user("please echo"), false, tx),
         )
         .await
         .expect("agent run");
@@ -1476,13 +1418,13 @@ mod tests {
 
     #[tokio::test]
     async fn accumulates_prior_history() {
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = MockModel::from_stream_turns([vec![
             MockStreamEvent::text("reply"),
             MockStreamEvent::final_response_with_default_usage(),
         ]]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(16);
-        let prior = vec![RigMessage::user("earlier turn")];
-        let out = run_agent_with_model(model, params(prior, RigMessage::user("new"), false, tx))
+        let prior = vec![ModelMessage::user("earlier turn")];
+        let out = run_agent_with_model(model, params(prior, ModelMessage::user("new"), false, tx))
             .await
             .unwrap();
         assert!(
@@ -1494,32 +1436,38 @@ mod tests {
 
     #[tokio::test]
     async fn abort_flag_terminates_before_first_call() {
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let model = MockModel::from_stream_turns([vec![
             MockStreamEvent::text("never reached"),
             MockStreamEvent::final_response_with_default_usage(),
         ]]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(64);
-        let out =
-            run_agent_with_model(model, params(Vec::new(), RigMessage::user("hi"), true, tx)).await;
+        let out = run_agent_with_model(
+            model,
+            params(Vec::new(), ModelMessage::user("hi"), true, tx),
+        )
+        .await;
         assert!(out.is_err());
     }
 
     #[tokio::test]
     async fn output_includes_usage() {
-        use rig_core::completion::Usage;
-        let mut usage = Usage::new();
-        usage.input_tokens = 10;
-        usage.output_tokens = 5;
-        usage.total_tokens = 15;
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let usage = TokenUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            ..Default::default()
+        };
+        let model = MockModel::from_stream_turns([vec![
             MockStreamEvent::text("hello"),
             MockStreamEvent::final_response(usage),
         ]]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(16);
-        let out =
-            run_agent_with_model(model, params(Vec::new(), RigMessage::user("hi"), false, tx))
-                .await
-                .unwrap();
+        let out = run_agent_with_model(
+            model,
+            params(Vec::new(), ModelMessage::user("hi"), false, tx),
+        )
+        .await
+        .unwrap();
         assert_eq!(out.usage.input_tokens, 10);
         assert_eq!(out.usage.output_tokens, 5);
         assert_eq!(out.usage.total_tokens, 15);
@@ -1543,16 +1491,16 @@ mod tests {
             MockStreamEvent::text("finished after rollover"),
             MockStreamEvent::final_response_with_default_usage(),
         ]);
-        let model = MockCompletionModel::from_stream_turns(turns);
+        let model = MockModel::from_stream_turns(turns);
         let (tx, mut rx) = broadcast::channel::<AgentEvent>(512);
 
         let mut params = params(
             Vec::new(),
-            RigMessage::user("EPHEMERAL_PRIVATE_PREFIX\nlong task"),
+            ModelMessage::user("EPHEMERAL_PRIVATE_PREFIX\nlong task"),
             false,
             tx,
         );
-        params.canonical_prompt = RigMessage::user("long task");
+        params.canonical_prompt = ModelMessage::user("long task");
         let out = run_agent_with_model(model, params).await.unwrap();
 
         assert_eq!(out.stop_reason, StopReason::Stop);
@@ -1583,7 +1531,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_iteration_budget_returns_typed_stop_reason() {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = MockModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call-1", "echo", json!({ "index": 1 })),
                 MockStreamEvent::final_response_with_default_usage(),
@@ -1594,7 +1542,7 @@ mod tests {
             ],
         ]);
         let (tx, _rx) = broadcast::channel::<AgentEvent>(64);
-        let mut params = params(Vec::new(), RigMessage::user("bounded task"), false, tx);
+        let mut params = params(Vec::new(), ModelMessage::user("bounded task"), false, tx);
         params.control = Arc::new(AgentRunControl::new(AgentRunBudget {
             max_model_iterations: std::num::NonZeroUsize::new(1),
             ..Default::default()
@@ -1604,23 +1552,25 @@ mod tests {
 
         assert_eq!(out.stop_reason, StopReason::IterationLimit);
         assert!(
-            matches!(out.history.last(), Some(RigMessage::User { content })
-            if content.iter().any(|item| matches!(item, UserContent::ToolResult(_))))
+            matches!(out.history.last(), Some(ModelMessage::User { content })
+            if content.iter().any(|item| matches!(item, UserContent::ToolResult { .. })))
         );
     }
 
     #[tokio::test]
     async fn token_budget_retains_tool_results_without_starting_another_model_request() {
-        let mut usage = rig_core::completion::Usage::new();
-        usage.input_tokens = 6;
-        usage.output_tokens = 4;
-        usage.total_tokens = 10;
-        let model = MockCompletionModel::from_stream_turns([vec![
+        let usage = TokenUsage {
+            input_tokens: 6,
+            output_tokens: 4,
+            total_tokens: 10,
+            ..Default::default()
+        };
+        let model = MockModel::from_stream_turns([vec![
             MockStreamEvent::tool_call("call-1", "echo", json!({"index": 1})),
             MockStreamEvent::final_response(usage),
         ]]);
         let (tx, mut rx) = broadcast::channel::<AgentEvent>(32);
-        let mut params = params(Vec::new(), RigMessage::user("bounded task"), false, tx);
+        let mut params = params(Vec::new(), ModelMessage::user("bounded task"), false, tx);
         params.control = Arc::new(AgentRunControl::new(AgentRunBudget {
             max_total_tokens: std::num::NonZeroU64::new(10),
             ..Default::default()
@@ -1646,14 +1596,14 @@ mod tests {
 
     #[tokio::test]
     async fn repetitive_stall_is_typed_and_blocks_whole_run_replay() {
-        let model = MockCompletionModel::from_stream_turns((0..4).map(|index| {
+        let model = MockModel::from_stream_turns((0..4).map(|index| {
             vec![
                 MockStreamEvent::tool_call(format!("call-{index}"), "echo", json!({"same": true})),
                 MockStreamEvent::final_response_with_default_usage(),
             ]
         }));
         let (tx, mut rx) = broadcast::channel::<AgentEvent>(64);
-        let params = params(Vec::new(), RigMessage::user("stuck task"), false, tx);
+        let params = params(Vec::new(), ModelMessage::user("stuck task"), false, tx);
         let guard = params.replay_guard.clone();
         let error = run_agent_with_model(model, params)
             .await
@@ -1674,7 +1624,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_feature_disabled_tool_is_not_dispatched() {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = MockModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call-1", "echo", json!({})),
                 MockStreamEvent::final_response_with_default_usage(),
@@ -1685,7 +1635,7 @@ mod tests {
             ],
         ]);
         let (tx, mut rx) = broadcast::channel::<AgentEvent>(32);
-        let mut params = params(Vec::new(), RigMessage::user("hidden tool"), false, tx);
+        let mut params = params(Vec::new(), ModelMessage::user("hidden tool"), false, tx);
         params.feature_snapshot = Arc::new(FeatureSnapshot::default());
         let result = run_agent_with_model(model, params).await.unwrap();
         assert_eq!(result.stop_reason, StopReason::Stop);
@@ -1759,7 +1709,7 @@ mod tests {
                 )
                 .unwrap(),
         );
-        let model = MockCompletionModel::from_stream_turns([
+        let model = MockModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("first", "echo", json!({"index":1})),
                 MockStreamEvent::tool_call("second", "echo", json!({"index":2})),
@@ -1773,7 +1723,7 @@ mod tests {
         let (tx, _) = broadcast::channel::<AgentEvent>(64);
         let mut params = params(
             Vec::new(),
-            RigMessage::user("same response, same definitions"),
+            ModelMessage::user("same response, same definitions"),
             false,
             tx,
         );

@@ -168,7 +168,7 @@ impl AttemptLedger {
                 run,
                 format!("{msg_id}:terminal"),
                 HistoryKind::AssistantTerminal { message_id: msg_id, status: MessageStatus::Completed },
-                json!({ "message": rig_core::completion::Message::assistant(answer) }),
+                json!({ "message": miumiu_contracts::model::ModelMessage::assistant(answer) }),
                 sources.clone(),
             )
             .await?;

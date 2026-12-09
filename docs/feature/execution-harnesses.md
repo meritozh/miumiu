@@ -20,9 +20,13 @@ A session goal names a Work and a pinned plan. The Work engine applies user revi
 
 ## LLM Runtime
 
-The host adapter registry maps each compiled `ProviderId` to its model factory.
-Provider modules implement the shared `ProviderModel` trait. The host adapts the
-returned Rig model to single completions and streaming agent turns. See the
+The host adapter registry maps each compiled `ProviderId` to its native model
+factory. Built-in adapters implement `ProviderModel` to construct an
+`Arc<dyn ModelClient>` backed by MiuMiu's native HTTP/SSE wire clients:
+`AnthropicModel` (Anthropic Messages API) and `OpenAiResponsesModel` (OpenAI
+Responses API and ChatGPT Codex subscription Responses). The host adapts that
+`ModelClient` to single completions and streaming agent turns over canonical
+`ModelMessage` / `ModelRequest` / `ModelStreamEvent` types. See the
 [provider registry](../../src/llm/providers/mod.rs).
 
 A custom Bundle overrides `agent_loop()` to select an `AgentLoop`. The Loop can
@@ -33,17 +37,14 @@ phase produces an error. The built-in Loop requests a checkpoint after 32
 model steps in the same window.
 
 The router owns route selection, retries, fallback, and circuit breaking.
-Provider modules are compiled only when their Cargo feature is enabled.
+Provider adapters are compiled only when their Cargo feature (`provider-codex`,
+`provider-anthropic`, `provider-openai`) is enabled.
 
-To add a provider, implement `ProviderModel`, register the
+To add a provider, implement `ModelClient` and `ProviderModel`, register the
 adapter in the host provider table under its Cargo feature, and include its
-`ProviderId` in the intended Bundle. The [built-in provider adapters](../../src/llm/providers/builtin.rs)
-show the factory boundary.
-
-The standard bundle includes a Custom Responses adapter. Configure its
-`baseUrl`, API key and model ID explicitly. The adapter uses the Responses
-stream on that endpoint. Reported cache hits and cache writes are optional
-usage fields; a provider that omits a counter leaves its value unknown.
+`ProviderId` in the intended Bundle. Reported cache hits, cache writes, and
+reasoning tokens are optional usage fields; a provider or endpoint that omits
+a counter leaves its value unknown.
 
 ## Run budgets
 

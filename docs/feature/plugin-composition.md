@@ -27,14 +27,9 @@ cargo build --no-default-features --features bundle-research
 Provider and feature implementations are separately gated:
 
 ```text
-provider-custom
 provider-codex
 provider-anthropic
 provider-openai
-provider-openrouter
-provider-deepseek
-provider-zai
-provider-zai-anthropic
 
 feature-workspace-read
 feature-workspace-write
@@ -208,6 +203,6 @@ packages define the shared types and provide their implementations.
 | [llm](../../src/llm/), [tools](../../src/tools/), [agent](../../src/agent/) and [mcp](../../src/mcp/) | Model routing, wire conversion, provider wrappers, built-in loop, rooted sandbox, file/shell/web tools, prompts, subagents and bounded MCP connections |
 | [runtime](../../src/runtime/), [memory](../../src/memory/), [workflow](../../src/workflow/), [skills](../../src/skills/) and [plugins](../../src/plugins/) | Durable runs, sessions, conversations, context coordination, working context, memory evidence disclosure, execution graphs, workflow compilation, validated extensions, skill scripts, tracing, metrics and task tracking |
 | [Work](../../src/work/) and [runtime](../../src/runtime/) | Issue execution leases, validate inputs, commit work-owned child graphs with the work format fence and settle effects |
-| [daemon](../../src/daemon/) and [transport](../../src/transport/) | Expose authenticated commands and state to desktop, CLI and TUI clients |
+| [daemon](../../src/daemon/) and [transport](../../src/transport/) | Expose authenticated commands and state to desktop and CLI clients |
 
 Model provider registration and loop selection are described in [Execution harnesses](execution-harnesses.md).

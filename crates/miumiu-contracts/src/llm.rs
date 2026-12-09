@@ -40,56 +40,6 @@ impl ReasoningEffort {
     }
 }
 
-pub fn reasoning_additional_params(
-    provider: ProviderId,
-    model: &ModelInfo,
-    effort: Option<ReasoningEffort>,
-) -> Option<serde_json::Value> {
-    let effort = effort?;
-    if !model.capabilities.reasoning {
-        return None;
-    }
-    match provider {
-        ProviderId::OpenAi | ProviderId::Codex | ProviderId::Custom => {
-            let wire = match effort {
-                ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium => "medium",
-                ReasoningEffort::High | ReasoningEffort::Max => "high",
-            };
-            Some(if provider == ProviderId::OpenAi {
-                serde_json::json!({ "reasoning_effort": wire })
-            } else {
-                serde_json::json!({ "reasoning": { "effort": wire } })
-            })
-        }
-        ProviderId::Anthropic | ProviderId::ZAiAnthropic => {
-            let requested = match effort {
-                ReasoningEffort::Low => 2_048_u32,
-                ReasoningEffort::Medium => 8_192_u32,
-                ReasoningEffort::High => 16_384_u32,
-                ReasoningEffort::Max => 32_768_u32,
-            };
-            let budget = if model.limit.output > 2_048 {
-                requested.min(model.limit.output.saturating_sub(1_024)).max(1_024)
-            } else if model.limit.output > 1_024 {
-                1_024
-            } else {
-                requested
-            };
-            Some(serde_json::json!({
-                "thinking": {
-                    "type": "enabled",
-                    "budget_tokens": budget,
-                }
-            }))
-        }
-        ProviderId::OpenRouter => Some(serde_json::json!({
-            "reasoning": { "effort": effort.as_str() }
-        })),
-        ProviderId::DeepSeek | ProviderId::ZAi => None,
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteConfig {
     pub provider: String,
@@ -170,28 +120,6 @@ pub struct MemoryInferenceConfig {
 }
 
 impl LlmConfig {
-    /// A Responses route may send private user content. Its destination must
-    /// be explicitly selected even when reachable only through fallback.
-    pub fn validate_endpoints(&self) -> Result<(), String> {
-        for route in self.routing.values() {
-            let mut current = Some(route);
-            while let Some(entry) = current {
-                if ProviderId::from_route_name(&entry.provider) == Some(ProviderId::Custom)
-                    && !self
-                        .providers
-                        .get("custom")
-                        .or_else(|| self.providers.get("openai-responses"))
-                        .and_then(|p| p.base_url.as_deref())
-                        .is_some_and(|v| !v.trim().is_empty())
-                {
-                    return Err("Custom Responses requires llm.providers.custom.baseUrl".into());
-                }
-                current = entry.fallback.as_deref();
-            }
-        }
-        Ok(())
-    }
-
     /// Enforce that background memory inference routes stay within the trusted
     /// provider boundary established by the chat route and `memoryInference.trustedProviders`.
     pub fn validate_memory_route_trust(&self) -> Result<(), String> {
@@ -256,31 +184,13 @@ pub enum ProviderId {
     Anthropic,
     #[serde(rename = "openai")]
     OpenAi,
-    #[serde(rename = "openrouter")]
-    OpenRouter,
-    #[serde(rename = "deepseek")]
-    DeepSeek,
-    #[serde(rename = "zai")]
-    ZAi,
-    #[serde(rename = "zai-anthropic", alias = "zai_anthropic")]
-    ZAiAnthropic,
-    /// OpenAI-compatible relay speaking the Responses API (`POST /responses`),
-    /// e.g. the internal super-relay. Route name accepts both `custom` and the
-    /// explicit `openai-responses`.
-    #[serde(rename = "custom", alias = "openai-responses")]
-    Custom,
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 8] = [
+    pub const ALL: [ProviderId; 3] = [
         ProviderId::Codex,
         ProviderId::Anthropic,
         ProviderId::OpenAi,
-        ProviderId::OpenRouter,
-        ProviderId::DeepSeek,
-        ProviderId::ZAi,
-        ProviderId::ZAiAnthropic,
-        ProviderId::Custom,
     ];
 
     /// Canonical string used in `RouteConfig::provider` and on the wire.
@@ -289,11 +199,6 @@ impl ProviderId {
             Self::Codex => "codex",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
-            Self::OpenRouter => "openrouter",
-            Self::DeepSeek => "deepseek",
-            Self::ZAi => "zai",
-            Self::ZAiAnthropic => "zai-anthropic",
-            Self::Custom => "custom",
         }
     }
 
@@ -302,11 +207,6 @@ impl ProviderId {
             "codex" => Self::Codex,
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
-            "openrouter" => Self::OpenRouter,
-            "deepseek" => Self::DeepSeek,
-            "zai" => Self::ZAi,
-            "zai-anthropic" | "zai_anthropic" => Self::ZAiAnthropic,
-            "custom" | "openai-responses" => Self::Custom,
             _ => return None,
         })
     }
@@ -318,23 +218,7 @@ impl ProviderId {
             Self::Codex => return None,
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
-            Self::OpenRouter => "OPENROUTER_API_KEY",
-            Self::DeepSeek => "DEEPSEEK_API_KEY",
-            // Both z.ai transports share one credential.
-            Self::ZAi | Self::ZAiAnthropic => "ZAI_API_KEY",
-            // The custom OpenAI-Responses relay. SUPER_RELAY_API_KEY is an
-            // accepted alias (see `Self::api_key_env_var_aliases`).
-            Self::Custom => "MIUMIU_CUSTOM_API_KEY",
         })
-    }
-
-    /// Additional environment variables accepted as a fallback for an API key
-    /// when the primary `Self::api_key_env_var` is unset.
-    pub fn api_key_env_var_aliases(self) -> &'static [&'static str] {
-        match self {
-            Self::Custom => &["SUPER_RELAY_API_KEY"],
-            _ => &[],
-        }
     }
 
     pub fn uses_subscription(self) -> bool {
@@ -346,11 +230,6 @@ impl ProviderId {
             Self::Codex => ProviderMeta { label: "Codex (ChatGPT)", default_base_url: "", default_model: "gpt-5.4" },
             Self::Anthropic => ProviderMeta { label: "Anthropic", default_base_url: "https://api.anthropic.com", default_model: "claude-sonnet-4-5" },
             Self::OpenAi => ProviderMeta { label: "OpenAI", default_base_url: "https://api.openai.com/v1", default_model: "gpt-4o" },
-            Self::OpenRouter => ProviderMeta { label: "OpenRouter", default_base_url: "https://openrouter.ai/api/v1", default_model: "z-ai/glm-4.5-air:free" },
-            Self::DeepSeek => ProviderMeta { label: "DeepSeek", default_base_url: "https://api.deepseek.com", default_model: "deepseek-chat" },
-            Self::ZAi => ProviderMeta { label: "Z.AI", default_base_url: "https://api.z.ai/api/paas/v4", default_model: "glm-4.7" },
-            Self::ZAiAnthropic => ProviderMeta { label: "Z.AI Anthropic", default_base_url: "https://api.z.ai/api/anthropic", default_model: "glm-4.7" },
-            Self::Custom => ProviderMeta { label: "Custom Responses", default_base_url: "", default_model: "ark/seed-evolving" },
         }
     }
 }
@@ -582,7 +461,7 @@ impl ChatContentPart {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "sourceType", rename_all = "camelCase")]
 pub enum ImageSource {
     LocalPath { path: String },
@@ -766,52 +645,4 @@ pub struct AgentRunBudget {
     pub max_model_iterations: Option<std::num::NonZeroUsize>,
     pub max_total_tokens: Option<std::num::NonZeroU64>,
     pub max_duration: Option<std::time::Duration>,
-}
-
-#[cfg(test)]
-mod reasoning_tests {
-    use super::*;
-
-    fn test_model(provider: ProviderId, reasoning: bool, output: u32) -> ModelInfo {
-        ModelInfo {
-            id: "m1".into(),
-            provider,
-            name: "Model 1".into(),
-            family: Some("test".into()),
-            limit: ModelLimit { context: 128_000, output, input: None },
-            capabilities: Capabilities {
-                tools: true,
-                reasoning,
-                attachment: true,
-                modalities: Modalities { input: vec![Modality::Text], output: vec![Modality::Text] },
-            },
-            cost: None,
-        }
-    }
-
-    #[test]
-    fn reasoning_params_map_per_provider_and_skip_non_reasoning() {
-        let non_reasoning = test_model(ProviderId::OpenAi, false, 16_384);
-        assert_eq!(reasoning_additional_params(ProviderId::OpenAi, &non_reasoning, Some(ReasoningEffort::High)), None);
-        assert_eq!(
-            reasoning_additional_params(ProviderId::OpenAi, &test_model(ProviderId::OpenAi, true, 16_384), Some(ReasoningEffort::Max)),
-            Some(serde_json::json!({ "reasoning_effort": "high" }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::Codex, &test_model(ProviderId::Codex, true, 16_384), Some(ReasoningEffort::Medium)),
-            Some(serde_json::json!({ "reasoning": { "effort": "medium" } }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::Anthropic, &test_model(ProviderId::Anthropic, true, 8_192), Some(ReasoningEffort::Max)),
-            Some(serde_json::json!({ "thinking": { "type": "enabled", "budget_tokens": 7_168 } }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::OpenRouter, &test_model(ProviderId::OpenRouter, true, 16_384), Some(ReasoningEffort::Max)),
-            Some(serde_json::json!({ "reasoning": { "effort": "max" } }))
-        );
-        assert_eq!(
-            reasoning_additional_params(ProviderId::DeepSeek, &test_model(ProviderId::DeepSeek, true, 16_384), Some(ReasoningEffort::High)),
-            None
-        );
-    }
 }

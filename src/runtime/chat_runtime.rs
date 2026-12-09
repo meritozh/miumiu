@@ -1676,12 +1676,12 @@ mod tests {
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
     use mmdb::native_memory::MemoryDatabase;
-    use rig_core::completion::Message as RigMessage;
+    use miumiu_contracts::model::ModelMessage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
     enum MockMode {
-        Ok { emit_tools: bool, capture_prompt: Option<Arc<StdMutex<Option<RigMessage>>>>, answer: Option<&'static str> },
+        Ok { emit_tools: bool, capture_prompt: Option<Arc<StdMutex<Option<ModelMessage>>>>, answer: Option<&'static str> },
         BudgetStop(StopReason),
         FailCapture(Arc<StdMutex<Option<RunContext>>>),
         AbortWait(Arc<tokio::sync::Notify>),
@@ -1728,7 +1728,7 @@ mod tests {
                         }
                     }
                     if let Some(text) = answer {
-                        let msg = RigMessage::assistant(*text);
+                        let msg = ModelMessage::assistant(*text);
                         if let Some(ctx) = &params.context {
                             ctx.emit(AgentEvent::TextDelta { delta: (*text).into() }).await?;
                             ctx.finish_model(&msg).await?;
@@ -1775,12 +1775,12 @@ mod tests {
     fn write_test_config(paths: &RuntimePaths, extra_plugins: Option<&str>) {
         let mut root = serde_json::json!({
             "llm": {
-                "providers": { "openrouter": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
+                "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
                 "routing": {
-                    "chat": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "memory_dream": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "memory_lawyer": { "provider": "openrouter", "model": "openai/gpt-5-chat" },
-                    "general": { "provider": "openrouter", "model": "openai/gpt-5-chat" }
+                    "chat": { "provider": "openai", "model": "gpt-4o" },
+                    "memory_dream": { "provider": "openai", "model": "gpt-4o" },
+                    "memory_lawyer": { "provider": "openai", "model": "gpt-4o" },
+                    "general": { "provider": "openai", "model": "gpt-4o" }
                 }
             },
             "agents": crate::runtime::config::AgentProfilesConfig::default()
@@ -2024,7 +2024,7 @@ mod tests {
             // History restore on reopen & drop
             let run = RunContext::chat("default", runtime.feature_snapshot());
             let ctx = runtime.context.begin_turn(run.clone(), vec![ChatContentPart::text("persisted")], ConversationTurnRecord::new("default", &run.run_id, RunKind::Chat, "persisted"), None).await.unwrap();
-            ctx.finish_model(&RigMessage::assistant("ok")).await.unwrap();
+            ctx.finish_model(&ModelMessage::assistant("ok")).await.unwrap();
             ctx.emit(AgentEvent::Done { stop_reason: StopReason::Stop, usage: Default::default() }).await.unwrap();
         }
         let runtime_state = runtime.store.shared_state();
@@ -2058,10 +2058,10 @@ mod tests {
         let prep = cap_sess.prepare_turn_with_attachments("What is my name?", vec![ChatContentPart::text("What is my name?")], vec![]);
         let run_id = prep.run_context().run_id.clone();
         cap_sess.run_test_prepared(prep, vec![ChatContentPart::text("What is my name?")]).await.unwrap();
-        let model_txt = crate::llm::providers::convert::rig_messages_to_chat(&[captured.lock().unwrap().clone().unwrap()])
+        let model_txt = ModelMessage::to_chat_messages(&[captured.lock().unwrap().clone().unwrap()])
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
         assert!(model_txt.contains("Context:") && model_txt.contains("What is my name?"));
-        let persisted_txt = crate::llm::providers::convert::rig_messages_to_chat(&runtime.context.restore_window("canonical-session").await.unwrap())
+        let persisted_txt = ModelMessage::to_chat_messages(&runtime.context.restore_window("canonical-session").await.unwrap())
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
         assert!(persisted_txt.contains("What is my name?") && persisted_txt.contains("canonical answer") && !persisted_txt.contains("Context:"));
         assert_eq!(runtime.store.tool_receipts(&run_id, None).unwrap().0.into_iter().filter(|r| r.outcome.is_some()).map(|r| r.id).collect::<Vec<_>>(), vec!["tool-outcome-1"]);
@@ -2094,7 +2094,7 @@ mod tests {
         let session = test_session(&runtime, "raw-user-memory", MockMode::Ok { emit_tools: false, capture_prompt: Some(observed.clone()), answer: Some("canonical answer") });
         let prep = session.prepare_turn_with_attachments("What time is it?", vec![ChatContentPart::text("What time is it?")], vec![]);
         session.run_test_prepared(prep, vec![ChatContentPart::text(format!("Active skill 'test':\n{SKILL_ONLY}\n\nWhat time is it?"))]).await.unwrap();
-        let model_txt = crate::llm::providers::convert::rig_messages_to_chat(&[observed.lock().unwrap().clone().unwrap()])[0].text_for_storage();
+        let model_txt = ModelMessage::to_chat_messages(&[observed.lock().unwrap().clone().unwrap()])[0].text_for_storage();
         assert!(model_txt.contains(SKILL_ONLY) && !model_txt.contains("Reference-only memories"));
         let canonical = session.agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(canonical.contains("What time is it?") && !canonical.contains(SKILL_ONLY));

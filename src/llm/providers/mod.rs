@@ -1,15 +1,89 @@
 pub mod agent_loop;
-mod builtin;
-pub mod convert;
-#[cfg(feature = "provider-custom")]
-mod custom;
-pub mod helpers;
+pub mod anthropic;
+#[cfg(test)]
+pub mod mock;
+pub mod openai_responses;
+pub(crate) mod sse;
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
 use crate::llm::registry::RoutedModel;
 use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId};
 use anyhow::Result;
 use async_trait::async_trait;
+use miumiu_contracts::model::{ModelClient, ModelRequest, ProviderModel};
 use std::sync::Arc;
+
+#[cfg(feature = "provider-anthropic")]
+pub struct AnthropicAdapter;
+#[cfg(feature = "provider-anthropic")]
+impl ProviderModel for AnthropicAdapter {
+    const ID: ProviderId = ProviderId::Anthropic;
+
+    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
+        let model = anthropic::AnthropicModel::new(
+            routed.provider.base_url.as_deref(),
+            api_key.to_owned(),
+            routed.route.model.clone(),
+            routed.provider.session_id.clone(),
+        )?;
+        Ok(Arc::new(model))
+    }
+}
+
+#[cfg(feature = "provider-openai")]
+const SESSION_ID_ENV: &str = "MIUMIU_CUSTOM_SESSION_ID";
+
+#[cfg(feature = "provider-openai")]
+fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
+    let from_config = routed
+        .provider
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if from_config.is_some() {
+        return from_config;
+    }
+    std::env::var(SESSION_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[cfg(feature = "provider-openai")]
+pub struct OpenAiAdapter;
+#[cfg(feature = "provider-openai")]
+impl ProviderModel for OpenAiAdapter {
+    const ID: ProviderId = ProviderId::OpenAi;
+
+    fn model(&self, routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
+        let model = openai_responses::OpenAiResponsesModel::openai(
+            routed.provider.base_url.as_deref(),
+            api_key.to_owned(),
+            routed.route.model.clone(),
+            resolve_session_id(routed),
+        )?;
+        Ok(Arc::new(model))
+    }
+}
+
+#[cfg(feature = "provider-codex")]
+pub struct CodexAdapter;
+#[cfg(feature = "provider-codex")]
+impl ProviderModel for CodexAdapter {
+    const ID: ProviderId = ProviderId::Codex;
+
+    fn model(&self, routed: &RoutedModel, _key: &str) -> Result<Arc<dyn ModelClient>> {
+        let credentials = plugin_config::codex::credentials()?;
+        let model = openai_responses::OpenAiResponsesModel::codex(
+            routed.provider.base_url.as_deref(),
+            credentials.access_token().to_string(),
+            credentials.account_id().map(str::to_owned),
+            routed.route.model.clone(),
+        )?;
+        Ok(Arc::new(model))
+    }
+}
 
 #[async_trait]
 pub trait LlmAdapter: Send + Sync {
@@ -33,10 +107,7 @@ pub trait LlmAdapter: Send + Sync {
 #[async_trait]
 impl<P> LlmAdapter for P
 where
-    P: miumiu_contracts::model::ProviderModel,
-    P::Model: rig_core::completion::CompletionModel,
-    <P::Model as rig_core::completion::CompletionModel>::StreamingResponse: 'static,
-    <P::Model as rig_core::completion::CompletionModel>::Response: 'static,
+    P: ProviderModel,
 {
     fn provider(&self) -> ProviderId {
         P::ID
@@ -48,15 +119,8 @@ where
         request: ChatRequest,
     ) -> Result<AssistantMessage> {
         let model = self.model(routed, key)?;
-        let mut rig_request = convert::chat_request_to_rig(&request, &routed.route.model)?;
-        if rig_request.additional_params.is_none() {
-            rig_request.additional_params = miumiu_contracts::llm::reasoning_additional_params(
-                routed.provider.id,
-                &routed.model.info,
-                request.reasoning_effort.or(routed.route.reasoning_effort),
-            );
-        }
-        helpers::run_chat(model, rig_request, routed.model.info.limit.output).await
+        let model_request = ModelRequest::from_chat_request(&request, routed)?;
+        Ok(model.complete(model_request).await?.into_assistant_message())
     }
     async fn run_agent(
         &self,
@@ -66,13 +130,11 @@ where
         driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
     ) -> Result<AgentRunOutput> {
         use tracing::Instrument;
-        if params.additional_params.is_none() {
-            params.additional_params = miumiu_contracts::llm::reasoning_additional_params(
-                routed.provider.id,
-                &routed.model.info,
-                routed.route.reasoning_effort,
-            );
+        if params.model_id.is_empty() {
+            params.model_id = routed.route.model.clone();
         }
+        params.supports_reasoning = routed.model.info.capabilities.reasoning;
+        params.reasoning_effort = params.reasoning_effort.or(routed.route.reasoning_effort);
         let span = model_run_span(
             P::ID.as_route_name(),
             &routed.route.model,
@@ -102,16 +164,12 @@ pub struct ProviderSpec {
 }
 
 macro_rules! provider_table {
-    ($(($feature:literal, $name:literal, $module:ident, $adapter:ident)),+ $(,)?) => {
-        $(
-            #[cfg(feature = $feature)]
-            pub use $module::$adapter;
-        )+
+    ($(($feature:literal, $name:literal, $adapter:ident)),+ $(,)?) => {
         pub const PROVIDERS: &[ProviderSpec] = &[
             $(
                 #[cfg(feature = $feature)]
                 ProviderSpec {
-                    id: <$adapter as miumiu_contracts::model::ProviderModel>::ID,
+                    id: <$adapter as ProviderModel>::ID,
                     name: concat!("miumiu.provider.", $name),
                     adapter: || Arc::new($adapter),
                 },
@@ -120,36 +178,16 @@ macro_rules! provider_table {
         pub const COMPILED_PROVIDERS: &[ProviderId] = &[
             $(
                 #[cfg(feature = $feature)]
-                <$adapter as miumiu_contracts::model::ProviderModel>::ID,
+                <$adapter as ProviderModel>::ID,
             )+
         ];
     }
 }
 
 provider_table!(
-    ("provider-codex", "codex", builtin, CodexAdapter),
-    (
-        "provider-anthropic",
-        "anthropic",
-        builtin,
-        AnthropicAdapter
-    ),
-    ("provider-openai", "openai", builtin, OpenAiAdapter),
-    (
-        "provider-openrouter",
-        "openrouter",
-        builtin,
-        OpenRouterAdapter
-    ),
-    ("provider-deepseek", "deepseek", builtin, DeepSeekAdapter),
-    ("provider-zai", "zai", builtin, ZAiAdapter),
-    (
-        "provider-zai-anthropic",
-        "zai-anthropic",
-        builtin,
-        ZAiAnthropicAdapter
-    ),
-    ("provider-custom", "custom", custom, CustomAdapter),
+    ("provider-codex", "codex", CodexAdapter),
+    ("provider-anthropic", "anthropic", AnthropicAdapter),
+    ("provider-openai", "openai", OpenAiAdapter),
 );
 
 pub fn builtin_adapters() -> Vec<Arc<dyn LlmAdapter>> {

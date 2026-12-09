@@ -15,7 +15,7 @@ use crate::memory::paths::RuntimePaths;
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Curated subset of openai/openrouter model ids to bundle. models.dev ships
+/// Curated subset of openai model ids to bundle. models.dev ships
 /// many more, but most are image/audio/legacy SKUs that don't apply to a
 /// chat-focused router. Users add more via `providers.<id>.models` overrides.
 const OPENAI_KEEP: &[&str] = &[
@@ -34,24 +34,6 @@ const OPENAI_KEEP: &[&str] = &[
     "o3",
     "o3-mini",
     "o4-mini",
-];
-
-const OPENROUTER_KEEP: &[&str] = &[
-    "anthropic/claude-sonnet-4",
-    "anthropic/claude-opus-4.7",
-    "anthropic/claude-opus-4.6",
-    "anthropic/claude-3.5-haiku",
-    "openai/gpt-5-chat",
-    "openai/o3-mini-high",
-    "openai/o4-mini-high",
-    "deepseek/deepseek-chat-v3.1",
-    "deepseek/deepseek-r1",
-    "deepseek/deepseek-v3.2",
-    "z-ai/glm-4.6",
-    "z-ai/glm-4.7",
-    "z-ai/glm-4.5-air:free",
-    "qwen/qwen3.5-plus-02-15",
-    "meta-llama/llama-3.3-70b-instruct",
 ];
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -115,9 +97,6 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
     for (key, target) in [
         ("anthropic", ProviderId::Anthropic),
         ("openai", ProviderId::OpenAi),
-        ("deepseek", ProviderId::DeepSeek),
-        ("zai", ProviderId::ZAi),
-        ("openrouter", ProviderId::OpenRouter),
     ] {
         let Some(provider) = root.get(key) else {
             continue;
@@ -127,7 +106,6 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
         };
         let filter: Option<BTreeSet<&str>> = match target {
             ProviderId::OpenAi => Some(OPENAI_KEEP.iter().copied().collect()),
-            ProviderId::OpenRouter => Some(OPENROUTER_KEEP.iter().copied().collect()),
             _ => None,
         };
         for (mid, raw_model) in models {
@@ -142,18 +120,6 @@ pub fn transform(raw: &serde_json::Value) -> Result<Vec<ModelInfo>> {
             }
         }
     }
-
-    // z.ai entries also surface under the Anthropic-compatible transport.
-    let zai_clones: Vec<ModelInfo> = entries
-        .iter()
-        .filter(|e| e.provider == ProviderId::ZAi)
-        .map(|e| {
-            let mut clone = e.clone();
-            clone.provider = ProviderId::ZAiAnthropic;
-            clone
-        })
-        .collect();
-    entries.extend(zai_clones);
 
     entries.sort_by(|a, b| {
         a.provider
@@ -327,7 +293,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transform_handles_minimal_model_and_clones_zai() {
+    fn transform_handles_anthropic_and_openai_models() {
         let raw = serde_json::json!({
             "anthropic": { "models": { "claude-test": {
                 "id": "claude-test", "name": "Claude Test",
@@ -336,19 +302,21 @@ mod tests {
                 "tool_call": true, "reasoning": false, "attachment": true,
                 "cost": { "input": 1.0, "output": 5.0 }
             }}},
-            "zai": { "models": { "glm-4.6": {
-                "id": "glm-4.6", "name": "GLM 4.6",
+            "openai": { "models": { "gpt-4o": {
+                "id": "gpt-4o", "name": "GPT-4o",
                 "limit": { "context": 128000, "output": 8192 },
                 "modalities": { "input": ["text"], "output": ["text"] }, "tool_call": true
+            }, "gpt-unlisted": {
+                "id": "gpt-unlisted", "name": "Unlisted",
+                "limit": { "context": 128000, "output": 8192 }
             }}}
         });
         let entries = transform(&raw).unwrap();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 2);
         let a = entries.iter().find(|e| e.provider == ProviderId::Anthropic).unwrap();
         assert_eq!((a.id.as_str(), a.limit.context, a.capabilities.tools, a.capabilities.modalities.input.len()), ("claude-test", 100000, true, 2));
         assert_eq!(a.cost.as_ref().unwrap().input, 1.0);
-        assert!(entries.iter().any(|e| e.provider == ProviderId::ZAi));
-        assert!(entries.iter().any(|e| e.provider == ProviderId::ZAiAnthropic));
+        assert!(entries.iter().any(|e| e.provider == ProviderId::OpenAi && e.id == "gpt-4o"));
     }
 
     #[test]

@@ -50,8 +50,6 @@ impl Registry {
             );
         }
 
-        cfg.validate_endpoints().map_err(anyhow::Error::msg)?;
-
         // 2. Apply user overrides per provider.
         for (raw_pid, pcfg) in &cfg.providers {
             let Some(pid) = ProviderId::from_route_name(raw_pid) else {
@@ -72,11 +70,7 @@ impl Registry {
 
         let mut providers: HashMap<ProviderId, ProviderEntry> = HashMap::new();
         for id in ProviderId::ALL {
-            let pcfg = cfg.providers.get(id.as_route_name()).or_else(|| match id {
-                ProviderId::Custom => cfg.providers.get("openai-responses"),
-                ProviderId::ZAiAnthropic => cfg.providers.get("zai_anthropic"),
-                _ => None,
-            });
+            let pcfg = cfg.providers.get(id.as_route_name());
             let enabled = match (&enabled_set, &disabled_set) {
                 (Some(allow), _) if !allow.contains(&id) => false,
                 (_, deny) if deny.contains(&id) => false,
@@ -102,9 +96,7 @@ impl Registry {
         }
 
         // 4. Validate routing: every TaskType in cfg.routing points to a model
-        //    that exists in the registry (or, for openrouter, is permissively
-        //    allowed since openrouter is a meta-provider with too many SKUs
-        //    to inventory).
+        //    that exists in the registry.
         for (task, route) in &cfg.routing {
             let Some(pid) = ProviderId::from_route_name(&route.provider) else {
                 bail!(
@@ -113,7 +105,7 @@ impl Registry {
                 );
             };
             let key = (pid, route.model.clone());
-            if !models.contains_key(&key) && pid != ProviderId::OpenRouter {
+            if !models.contains_key(&key) {
                 bail!(
                     "routing.{task:?} points at model {}/{} which is not in the catalog or any override",
                     route.provider,
@@ -171,8 +163,8 @@ impl Registry {
     }
 
     /// Swap the chat task's route at runtime (the `/model` command). Validates
-    /// that the target model exists (or the provider is OpenRouter, which is
-    /// permissive) and that the provider is authenticated, before committing.
+    /// that the target model exists and that the provider is authenticated,
+    /// before committing.
     pub fn set_chat_route(
         &self,
         provider: &str,
@@ -200,7 +192,7 @@ impl Registry {
             );
         }
         let catalog_model = state.models.get(&(pid, model.to_string()));
-        if catalog_model.is_none() && pid != ProviderId::OpenRouter {
+        if catalog_model.is_none() {
             bail!(
                 "model {pid}/{model} not in registry — add it under providers.{}.models",
                 pid.as_route_name()
@@ -466,11 +458,7 @@ fn resolve_key(
     if let Some(key) = pcfg.and_then(|c| c.api_key.as_ref()).filter(|k| !k.is_empty()) {
         return (Some(key.clone()), KeySource::Config);
     }
-    for env_name in id
-        .api_key_env_var()
-        .into_iter()
-        .chain(id.api_key_env_var_aliases().iter().copied())
-    {
+    if let Some(env_name) = id.api_key_env_var() {
         if let Some(value) = std::env::var(env_name).ok().filter(|v| !v.is_empty()) {
             return (Some(SecretString::from(value)), KeySource::Env(env_name.to_string()));
         }
@@ -528,8 +516,7 @@ mod tests {
         assert_eq!((routed.model.info.id.as_str(), routed.model.source), ("claude-sonnet-4-6", ModelSource::Catalog));
 
         assert!(Registry::build(catalog_sample(), &cfg_routed_to("anthropic", "ghost")).unwrap_err().to_string().contains("not in the catalog"));
-        let openrouter = Registry::build(catalog_sample(), &cfg_routed_to("openrouter", "weird/openrouter/model")).unwrap();
-        assert!(openrouter.resolve_route(TaskType::Chat).is_err());
+        assert!(Registry::build(catalog_sample(), &cfg_routed_to("openai", "weird/openai/model")).unwrap_err().to_string().contains("not in the catalog"));
 
         let mut disabled = cfg_routed_to("anthropic", "claude-sonnet-4-6");
         disabled.disabled_providers.push(ProviderId::Anthropic);
@@ -584,9 +571,14 @@ mod tests {
 
     #[test]
     fn set_chat_route_and_reload_behavior() {
-        std::env::remove_var("DEEPSEEK_API_KEY");
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        std::env::remove_var("OPENAI_API_KEY");
         let mut cfg = cfg_routed_to("anthropic", "claude-sonnet-4-6");
         cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("k1")), ..Default::default() });
+        let reg_no_openai = Registry::build(catalog_sample(), &cfg).unwrap();
+        assert!(reg_no_openai.set_chat_route("openai", "gpt-5.2", None).unwrap_err().to_string().contains("no API key"));
+
         cfg.providers.insert("openai".into(), LlmProviderConfig { api_key: Some(SecretString::from("k2")), ..Default::default() });
         let reg = Registry::build(catalog_sample(), &cfg).unwrap();
 
@@ -596,10 +588,8 @@ mod tests {
         assert_eq!(reg.resolve_route(TaskType::General).unwrap().model.info.id, "claude-sonnet-4-6");
         assert!(reg.set_chat_route("openai", "ghost", None).unwrap_err().to_string().contains("not in registry"));
         assert_eq!(reg.resolve_route(TaskType::Chat).unwrap().model.info.id, "gpt-5.2");
-        assert!(reg.set_chat_route("deepseek", "deepseek-chat", None).unwrap_err().to_string().contains("no API key"));
         assert!(reg.set_chat_route("nope", "x", None).unwrap_err().to_string().contains("unknown provider"));
 
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("ANTHROPIC_API_KEY");
         std::env::remove_var("ANTHROPIC_API_KEY");
         let empty = Registry::build(catalog_sample(), &empty_cfg()).unwrap();
@@ -612,6 +602,7 @@ mod tests {
         assert_eq!(empty.generation(), 2);
         assert_eq!(empty.provider(ProviderId::Anthropic).unwrap().base_url.as_deref(), Some("https://anthropic.example/v1"));
         if let Some(v) = prev { std::env::set_var("ANTHROPIC_API_KEY", v); }
+        if let Some(v) = prev_openai { std::env::set_var("OPENAI_API_KEY", v); }
 
         let mut seed_cfg = empty_cfg();
         seed_cfg.providers.insert("anthropic".into(), LlmProviderConfig { api_key: Some(SecretString::from("k1")), ..Default::default() });

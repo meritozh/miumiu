@@ -3,12 +3,12 @@
 //! in the order in which the provider requested them.
 use super::*;
 use crate::tools::registry::ToolSetSnapshot;
-use rig_core::message::ToolCall;
+use miumiu_contracts::model::{ModelToolCall, UserContent};
 use tokio::sync::oneshot;
 
 const MAX_READS: usize = 4;
 
-pub(super) fn call_ids(params: &AgentRunParams, turn: usize, calls: &[ToolCall]) -> Vec<String> {
+pub(super) fn call_ids(params: &AgentRunParams, turn: usize, calls: &[ModelToolCall]) -> Vec<String> {
     let attempt = params.context.as_ref().and_then(|c| c.native_attempt());
     calls
         .iter()
@@ -35,15 +35,15 @@ pub(super) async fn run(
     snapshot: &ToolSetSnapshot,
     hook: &AbortHook,
     budget: Option<&WindowBudget>,
-    calls: &[ToolCall],
+    calls: &[ModelToolCall],
     ids: &[String],
 ) -> Result<Vec<UserContent>> {
     let mut results = Vec::with_capacity(calls.len());
     let mut first = 0;
     while first < calls.len() {
-        let concurrent = |call: &ToolCall| {
+        let concurrent = |call: &ModelToolCall| {
             snapshot
-                .get(&call.function.name)
+                .get(&call.name)
                 .is_some_and(|t| t.effect.can_overlap_read())
         };
         let count = if concurrent(&calls[first]) {
@@ -84,12 +84,12 @@ async fn run_one(
     snapshot: &ToolSetSnapshot,
     hook: &AbortHook,
     cap: Option<usize>,
-    call: &ToolCall,
+    call: &ModelToolCall,
     id: &str,
     wait: Option<oneshot::Receiver<()>>,
 ) -> Result<UserContent> {
-    let name = &call.function.name;
-    let args = serde_json::to_string(&call.function.arguments)?;
+    let name = &call.name;
+    let args = serde_json::to_string(&call.arguments)?;
     let tool = snapshot.get(name);
     let reported = params.control.execution.as_ref().and_then(|e| e.stopped())
         == Some(crate::runtime::execution::ExecutionStop::Reported);
@@ -121,7 +121,7 @@ async fn run_one(
             AgentEvent::ToolStart {
                 tool_name: name.clone(),
                 tool_call_id: id.into(),
-                arguments: call.function.arguments.clone(),
+                arguments: call.arguments.clone(),
                 effect_contract: tool.as_ref().map(|t| t.effect).unwrap_or_default(),
                 memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             },
@@ -146,7 +146,7 @@ async fn run_one(
     } else {
         let tool = tool.expect("matched available tool");
         params.replay_guard.store(true, Ordering::SeqCst);
-        crate::tools::rig_bridge::dispatch_tool_call(crate::tools::rig_bridge::ToolCallDispatch {
+        crate::tools::dispatch::dispatch_tool_call(crate::tools::dispatch::ToolCallDispatch {
             snapshot,
             tool: &tool,
             call_id: id.into(),
@@ -162,9 +162,10 @@ async fn run_one(
     if let Some(cap) = cap {
         output = crate::runtime::context::bounded_tool_output(&output, cap);
     }
-    Ok(UserContent::ToolResult(ToolResult {
-        id: call.id.clone(),
-        call_id: call.call_id.clone(),
-        content: ToolResultContent::from_tool_output(output),
-    }))
+    Ok(UserContent::tool_result(
+        call.id.clone(),
+        call.call_id.clone(),
+        output,
+        false,
+    ))
 }

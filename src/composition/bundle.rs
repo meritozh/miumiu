@@ -121,7 +121,7 @@ impl Bundle for MinimalBundle {
     }
 
     fn compiled_providers() -> &'static [ProviderId] {
-        &[ProviderId::OpenRouter]
+        &[ProviderId::Anthropic, ProviderId::OpenAi]
     }
 }
 
@@ -147,7 +147,7 @@ impl Bundle for ResearchBundle {
     }
 
     fn compiled_providers() -> &'static [ProviderId] {
-        &[ProviderId::OpenRouter]
+        &[ProviderId::Anthropic, ProviderId::OpenAi]
     }
 }
 
@@ -1157,12 +1157,12 @@ mod tests {
             .id = crate::features::FeatureInstanceId::new("project-read").unwrap();
         let config = json!({
             "llm": {
-                "providers": {"openrouter": {"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
+                "providers": {"openai": {"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
                 "routing": {
-                    "chat": {"provider":"openrouter","model":"test/model"},
-                    "general": {"provider":"openrouter","model":"test/model"},
-                    "memory_dream": {"provider":"openrouter","model":"test/model"},
-                    "memory_lawyer": {"provider":"openrouter","model":"test/model"}
+                    "chat": {"provider":"openai","model":"gpt-4o"},
+                    "general": {"provider":"openai","model":"gpt-4o"},
+                    "memory_dream": {"provider":"openai","model":"gpt-4o"},
+                    "memory_lawyer": {"provider":"openai","model":"gpt-4o"}
                 }
             },
             "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile)
@@ -1190,10 +1190,10 @@ mod tests {
             .snapshot()
             .unwrap()
             .contains_feature_id(crate::features::ORCHESTRATION_WORK));
-        let route = json!({"provider":"openrouter","model":"test/model"});
+        let route = json!({"provider":"openai","model":"gpt-4o"});
         std::fs::write(&paths.config, json!({
             "agents":crate::runtime::config::AgentProfilesConfig::from_profile(profile),
-            "llm":{"providers":{"openrouter":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
+            "llm":{"providers":{"openai":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
                 "routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}
         }).to_string()).unwrap();
         let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
@@ -1240,16 +1240,16 @@ mod tests {
             json!({
                 "llm": {
                     "providers": {
-                        "openrouter": {
+                        "openai": {
                             "apiKey": "test",
                             "baseUrl": "http://127.0.0.1:1"
                         }
                     },
                     "routing": {
-                        "chat": { "provider": "openrouter", "model": "test/model" },
-                        "memory_dream": { "provider": "openrouter", "model": "test/model" },
-                        "memory_lawyer": { "provider": "openrouter", "model": "test/model" },
-                        "general": { "provider": "openrouter", "model": "test/model" }
+                        "chat": { "provider": "openai", "model": "gpt-4o" },
+                        "memory_dream": { "provider": "openai", "model": "gpt-4o" },
+                        "memory_lawyer": { "provider": "openai", "model": "gpt-4o" },
+                        "general": { "provider": "openai", "model": "gpt-4o" }
                     }
                 },
                 "agents": crate::runtime::config::AgentProfilesConfig::from_profile(

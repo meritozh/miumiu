@@ -6,6 +6,7 @@ description = "Public capability interfaces, execution facts and plugin registra
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
+futures-core = "0.3"
 tokio = { version = "1", features = ["sync"] }
 anyhow = "1"
 async-trait = "0.1"

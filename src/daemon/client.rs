@@ -265,18 +265,6 @@ impl DaemonClient {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn disconnected_for_test() -> Self {
-        Self::connected_for_test(0, "test-capability-0000000000000000".to_string())
-            .with_base_url("test://disconnected".to_string())
-    }
-
-    #[cfg(test)]
-    fn with_base_url(mut self, base_url: String) -> Self {
-        self.base_url = base_url;
-        self
-    }
-
     pub async fn connect_for_setup(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
         let status: crate::daemon::protocol::ControlStatus = client.get_json("/v1/setup/status", &[]).await?;
@@ -322,7 +310,7 @@ impl DaemonClient {
                 Ok(Err(error)) if fail_on_setup => {
                     if let Ok(resp) = self.client.get(format!("{}/health", self.base_url)).send().await {
                         if let Ok(val) = resp.json::<serde_json::Value>().await {
-                            anyhow::ensure!(val["status"] != "setup", "daemon requires configuration; run miumiu setup");
+                            anyhow::ensure!(val["status"] != "setup", "daemon requires configuration; configure via desktop settings or config.json");
                         }
                     }
                     if tokio::time::Instant::now() >= deadline {

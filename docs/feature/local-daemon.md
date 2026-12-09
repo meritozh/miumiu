@@ -2,14 +2,14 @@
 
 Status: shipped
 
-Desktop, CLI and TUI clients share one daemon per data root. Configuration, state and capability negotiation belong to that daemon.
+Desktop and CLI clients share one daemon per data root. Configuration, state and capability negotiation belong to that daemon.
 
 ## Architecture
 
 MiuMiu separates its control plane from its data plane.
 
 ```text
-Desktop / CLI / TUI / plain chat
+Desktop / CLI / plain chat
         |
         | versioned HTTP commands + SSE events
         v
@@ -45,11 +45,11 @@ services from the composition bundle and reconciles unfinished work.
 [`Runtime`](../../src/runtime/chat_runtime.rs) is a narrow facade over the mounted
 services. Optional bundle capabilities are accessed through methods that return
 an explicit unavailable error. The daemon is the only production owner allowed
-to construct this facade. CLI, plain chat, and TUI use `DaemonClient`, validate
+to construct this facade. CLI and plain chat use `DaemonClient`, validate
 the daemon API version and data root, and never fall back to an embedded
 Runtime.
 
-`service start/status/stop`, `setup`/`config`, and `memory reset` are bootstrap
+`service start/status/stop`, `config`, and `memory reset` are bootstrap
 or offline operations and therefore remain outside the daemon. All ordinary
 Memory, Workflow, Graph, MCP, Skills, Catalog, Logs, and Plugins operations run
 inside the daemon so the data root has one lifecycle owner and one set of store
@@ -88,13 +88,13 @@ built-in profile.
 {
   "llm": {
     "providers": {
-      "openrouter": { "apiKey": "sk-..." }
+      "openai": { "apiKey": "sk-..." }
     },
     "routing": {
-      "chat": { "provider": "openrouter", "model": "..." },
-      "memory_dream": { "provider": "openrouter", "model": "..." },
-      "memory_lawyer": { "provider": "openrouter", "model": "..." },
-      "general": { "provider": "openrouter", "model": "..." }
+      "chat": { "provider": "openai", "model": "..." },
+      "memory_dream": { "provider": "openai", "model": "..." },
+      "memory_lawyer": { "provider": "openai", "model": "..." },
+      "general": { "provider": "openai", "model": "..." }
     }
   },
   "agents": {

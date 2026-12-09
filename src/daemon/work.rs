@@ -335,9 +335,9 @@ mod tests {
         } else {
             crate::features::legacy_profile("research").unwrap()
         };
-        let route = json!({"provider":"openrouter","model":"openai/gpt-5-chat"});
+        let route = json!({"provider":"openai","model":"gpt-4o"});
         std::fs::write(&paths.config, json!({"workspaceRoot":dir.path(),"agents":AgentProfilesConfig::from_profile(profile),
-            "llm":{"providers":{"openrouter":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}}).to_string()).unwrap();
+            "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}}).to_string()).unwrap();
         let runtime = Arc::new(
             Runtime::start::<crate::composition::DefaultBundle>(&paths)
                 .await

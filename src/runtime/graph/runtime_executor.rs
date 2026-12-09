@@ -976,7 +976,7 @@ mod tests {
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
-    use rig_core::completion::Message;
+    use miumiu_contracts::model::ModelMessage;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -992,7 +992,7 @@ mod tests {
     #[async_trait]
     impl LlmAdapter for CapturingAdapter {
         fn provider(&self) -> ProviderId {
-            ProviderId::OpenRouter
+            ProviderId::OpenAi
         }
 
         async fn chat(&self, _: &RoutedModel, _: &str, req: ChatRequest) -> anyhow::Result<AssistantMessage> {
@@ -1016,7 +1016,7 @@ mod tests {
                 "prompt": params.prompt,
                 "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
             }));
-            let answer = Message::assistant(ANSWER);
+            let answer = ModelMessage::assistant(ANSWER);
             if let Some(context) = &params.context {
                 context.emit(AgentEvent::TextDelta { delta: ANSWER.into() }).await?;
                 context.finish_model(&answer).await?;
@@ -1060,11 +1060,11 @@ mod tests {
             assert!(context.recall(&seed_run, QUERY.into()).await.unwrap().hits.iter().any(|h| h.record.header.pin == knowledge));
 
             let config: LlmConfig = serde_json::from_value(json!({
-                "providers": {"openrouter": {"apiKey": "test-only"}},
-                "routing": {"chat": {"provider": "openrouter", "model": "capture"}, "general": {"provider": "openrouter", "model": "capture"}}
+                "providers": {"openai": {"apiKey": "test-only"}},
+                "routing": {"chat": {"provider": "openai", "model": "capture"}, "general": {"provider": "openai", "model": "capture"}}
             })).unwrap();
             let model: ModelInfo = serde_json::from_value(json!({
-                "id": "capture", "provider": "openrouter", "name": "Capture",
+                "id": "capture", "provider": "openai", "name": "Capture",
                 "limit": {"context": 100000, "output": 4096},
                 "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
             })).unwrap();

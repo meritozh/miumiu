@@ -11,20 +11,7 @@ pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
         .get("llm")
         .ok_or_else(|| anyhow::anyhow!("Config missing 'llm' section"))?;
 
-    let mut config: LlmConfig = serde_json::from_value(llm.clone())?;
-
-    for (alias, canonical) in [
-        ("openai-responses", "custom"),
-        ("zai_anthropic", "zai-anthropic"),
-    ] {
-        if let Some(value) = config.providers.remove(alias) {
-            anyhow::ensure!(
-                !config.providers.contains_key(canonical),
-                "duplicate provider configuration for {canonical} and {alias}"
-            );
-            config.providers.insert(canonical.to_owned(), value);
-        }
-    }
+    let config: LlmConfig = serde_json::from_value(llm.clone())?;
     if !config.routing.is_empty() {
         for task_type in REQUIRED_TASK_TYPES {
             if !config.routing.contains_key(&task_type) {
@@ -47,12 +34,12 @@ mod tests {
     fn valid_raw_config() -> serde_json::Value {
         serde_json::json!({
             "llm": {
-                "providers": { "openrouter": { "apiKey": "sk-test" } },
+                "providers": { "openai": { "apiKey": "sk-test" } },
                 "routing": {
-                    "chat": { "provider": "openrouter", "model": "test-model" },
-                    "memory_dream": { "provider": "openrouter", "model": "dream-model" },
-                    "memory_lawyer": { "provider": "openrouter", "model": "lawyer-model" },
-                    "general": { "provider": "openrouter", "model": "general-model" }
+                    "chat": { "provider": "openai", "model": "test-model" },
+                    "memory_dream": { "provider": "openai", "model": "dream-model" },
+                    "memory_lawyer": { "provider": "openai", "model": "lawyer-model" },
+                    "general": { "provider": "openai", "model": "general-model" }
                 }
             }
         })
@@ -61,7 +48,7 @@ mod tests {
     #[test]
     fn load_llm_config_validates_routing_and_missing_sections() {
         let config = load_llm_config(&valid_raw_config()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openrouter"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
+        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
 
         assert!(load_llm_config(&serde_json::json!({})).unwrap_err().to_string().contains("missing 'llm'"));
 

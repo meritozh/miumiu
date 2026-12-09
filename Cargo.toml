@@ -41,13 +41,8 @@ default = ["bundle-standard"]
 bundle-standard = [
     "plugin-config/bundle-standard",
     "provider-codex",
-    "provider-custom",
     "provider-anthropic",
     "provider-openai",
-    "provider-openrouter",
-    "provider-deepseek",
-    "provider-zai",
-    "provider-zai-anthropic",
     "feature-workspace-read",
     "feature-workspace-write",
     "feature-shell",
@@ -61,27 +56,24 @@ bundle-standard = [
 ]
 bundle-minimal = [
     "plugin-config/bundle-minimal",
-    "provider-openrouter",
+    "provider-anthropic",
+    "provider-openai",
     "feature-workspace-read",
     "feature-workspace-write",
 ]
 bundle-research = [
     "plugin-config/bundle-research",
-    "provider-openrouter",
+    "provider-anthropic",
+    "provider-openai",
     "feature-workspace-read",
     "feature-web",
     "feature-memory",
     "feature-skills",
     "feature-work",
 ]
-provider-custom = []
 provider-codex = []
 provider-anthropic = []
 provider-openai = []
-provider-openrouter = []
-provider-deepseek = []
-provider-zai = []
-provider-zai-anthropic = []
 feature-workspace-read = []
 feature-workspace-write = []
 feature-shell = []
@@ -115,10 +107,6 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 # Embedded state and agent memory
 mmdb = { workspace = true }
 
-# LLM clients — rig owns the wire protocol (SSE decoding, tool-call accumulation,
-# multimodal content). We layer miumiu-specific types and routing on top.
-rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image"] }
-
 # MCP
 rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 # rmcp 1.8 uses reqwest 0.13 for Streamable HTTP. Keep it explicitly aliased
@@ -130,10 +118,6 @@ sse-stream = "0.2"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
-ratatui = { version = "0.30", default-features = false, features = ["all-widgets", "crossterm_0_28", "layout-cache", "macros", "underline-color"] }
-crossterm = "0.28"
-pulldown-cmark = "0.13.4"
-unicode-width = "0.2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -189,10 +173,6 @@ nsh-testing = { version = "=0.8.1", features = ["bundle"] }
 assert_cmd = "2"
 predicates = "3"
 mockito = "1"
-# Enables rig-core's `test_utils` (MockCompletionModel) for the agent-loop
-# spike tests. Feature-unifies with the normal rig-core dep in test builds;
-# not present in release.
-rig-core = { version = "0.37", default-features = false, features = ["reqwest", "rustls", "image", "test-utils"] }
 
 [profile.release]
 opt-level = "z"

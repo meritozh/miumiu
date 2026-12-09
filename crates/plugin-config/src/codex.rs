@@ -1,6 +1,6 @@
 //! Read-only integration with Codex's local ChatGPT subscription state.
 //!
-//! Inference uses Rig's direct ChatGPT Responses provider. MiuMiu reads only
+//! Inference uses MiuMiu's native OpenAI/ChatGPT Responses client. MiuMiu reads only
 //! the access token and account id from Codex's auth file; it never writes or
 //! refreshes Codex credentials. The CLI is optional and used only to launch
 //! the user's explicit `codex login` setup flow.

@@ -211,10 +211,13 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     {
         return false;
     }
+    if let Some(model_err) = err.downcast_ref::<miumiu_contracts::model::ModelError>() {
+        return model_err.is_transient();
+    }
     let msg = err.to_string().to_lowercase();
     const PATTERNS: &[&str] = &[
         "timeout", "timed out", "connection", "rate limit", "429", "500", "502", "503", "504",
-        "unavailable", "eof", "reset by peer", "dns", "temporary failure",
+        "529", "overloaded", "unavailable", "eof", "reset by peer", "dns", "temporary failure",
     ];
     PATTERNS.iter().any(|p| msg.contains(p))
 }
@@ -249,7 +252,8 @@ fn resolve_fallback_route(
             route.provider
         )
     })?;
-    let routed = registry.resolve_provider_model(pid, &route.model)?;
+    let mut routed = registry.resolve_provider_model(pid, &route.model)?;
+    routed.route.reasoning_effort = route.reasoning_effort;
     let key = extract_api_key(&routed, task)?;
     Ok((routed, key))
 }
@@ -425,7 +429,7 @@ impl LlmRouter {
 
     async fn run_current_route(
         &self,
-        mut params: AgentRunParams,
+        params: AgentRunParams,
     ) -> anyhow::Result<AgentRunOutput> {
         params.validate_execution()?;
         let task = if params.control.execution.is_some() {
@@ -449,10 +453,7 @@ impl LlmRouter {
         let provider_name = routed.provider.id.as_route_name().to_string();
         let fallback_cfg = routed.route.fallback.clone();
 
-        // Set model output limit for stop_reason detection.
-        params.model_output_limit = routed.model.info.limit.output;
-        params.model_context_limit = routed.model.info.limit.context;
-        params.model_input_limit = routed.model.info.limit.input;
+        let request_reasoning_effort = params.reasoning_effort;
         let params = Arc::new(params);
 
         // Try primary with retry.
@@ -462,6 +463,7 @@ impl LlmRouter {
             self.get_circuit(&provider_name, task),
             || async {
                 let mut p = (*params).clone();
+                apply_route(&mut p, &routed, request_reasoning_effort);
                 let adapter = self.adapters.get(&routed.provider.id).ok_or_else(|| {
                     anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
                 })?;
@@ -501,13 +503,27 @@ impl LlmRouter {
                     fb.provider,
                     fb.model
                 );
-                self.agent_fallback(task, &fb, &params, primary_err).await
+                self.agent_fallback(task, &fb, &params, request_reasoning_effort, primary_err)
+                    .await
             }
         }
     }
 }
 
 // ── Fallback dispatchers ──────────────────────────────────────────────
+
+fn apply_route(
+    params: &mut AgentRunParams,
+    routed: &RoutedModel,
+    request_reasoning_effort: Option<miumiu_contracts::llm::ReasoningEffort>,
+) {
+    params.model_output_limit = routed.model.info.limit.output;
+    params.model_context_limit = routed.model.info.limit.context;
+    params.model_input_limit = routed.model.info.limit.input;
+    params.model_id = routed.route.model.clone();
+    params.supports_reasoning = routed.model.info.capabilities.reasoning;
+    params.reasoning_effort = request_reasoning_effort.or(routed.route.reasoning_effort);
+}
 
 impl LlmRouter {
     async fn run_fallback<T, F, Fut>(
@@ -572,13 +588,12 @@ impl LlmRouter {
         task: TaskType,
         fb: &RouteConfig,
         params: &Arc<AgentRunParams>,
+        request_reasoning_effort: Option<miumiu_contracts::llm::ReasoningEffort>,
         primary_err: anyhow::Error,
     ) -> anyhow::Result<AgentRunOutput> {
         self.run_fallback(task, fb, primary_err, |fb_routed, fb_key, adapter| async move {
             let mut p = (**params).clone();
-            p.model_output_limit = fb_routed.model.info.limit.output;
-            p.model_context_limit = fb_routed.model.info.limit.context;
-            p.model_input_limit = fb_routed.model.info.limit.input;
+            apply_route(&mut p, &fb_routed, request_reasoning_effort);
             let primary = self.registry.resolve_route(task)?;
             p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed));
             adapter
@@ -613,7 +628,12 @@ where
         }
 
         if attempt > 0 {
-            let backoff = RETRY_BASE_BACKOFF_MS * (1u64 << (attempt - 1));
+            let backoff = last_error
+                .as_ref()
+                .and_then(|e| e.downcast_ref::<miumiu_contracts::model::ModelError>())
+                .and_then(miumiu_contracts::model::ModelError::retry_after_ms)
+                .map(|ms| ms.min(10_000))
+                .unwrap_or_else(|| RETRY_BASE_BACKOFF_MS * (1u64 << (attempt - 1)));
             tracing::info!(
                 "retrying {task:?} on {provider_name} attempt {attempt}/{} after {backoff}ms",
                 MAX_RETRIES + 1
@@ -645,4 +665,272 @@ where
     }
 
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("all retry attempts failed")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::{FeatureScopeId, FeatureSnapshot};
+    use crate::llm::providers::agent_loop::AgentRunControl;
+    use crate::llm::types::{AgentRunBudget, ChatMessage, LlmConfig, ModelInfo, ReasoningEffort, StopReason};
+    use crate::tools::registry::ToolRegistry;
+    use miumiu_contracts::model::{ModelError, ModelMessage, ModelRequest};
+    use serde_json::json;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::broadcast;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedEffort {
+        effective: Option<ReasoningEffort>,
+        route: Option<ReasoningEffort>,
+    }
+
+    struct RecordingAdapter {
+        provider: ProviderId,
+        fail: bool,
+        recorded: Arc<Mutex<Vec<RecordedEffort>>>,
+    }
+
+    #[async_trait]
+    impl LlmAdapter for RecordingAdapter {
+        fn provider(&self) -> ProviderId {
+            self.provider
+        }
+
+        async fn chat(
+            &self,
+            routed: &RoutedModel,
+            _api_key: &str,
+            request: ChatRequest,
+        ) -> anyhow::Result<AssistantMessage> {
+            let wire_req = ModelRequest::from_chat_request(&request, routed)?;
+            self.recorded.lock().unwrap().push(RecordedEffort {
+                effective: wire_req.reasoning_effort,
+                route: routed.route.reasoning_effort,
+            });
+            if self.fail {
+                return Err(ModelError::InvalidRequest("primary failed".into()).into());
+            }
+            Ok(AssistantMessage {
+                usage: None,
+                content: Some("ok".into()),
+                tool_calls: Vec::new(),
+                stop_reason: StopReason::Stop,
+            })
+        }
+
+        async fn run_agent(
+            &self,
+            routed: &RoutedModel,
+            _api_key: &str,
+            params: AgentRunParams,
+            _driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
+        ) -> anyhow::Result<AgentRunOutput> {
+            self.recorded.lock().unwrap().push(RecordedEffort {
+                effective: params.reasoning_effort,
+                route: routed.route.reasoning_effort,
+            });
+            if self.fail {
+                return Err(ModelError::InvalidRequest("primary failed".into()).into());
+            }
+            Ok(AgentRunOutput {
+                history: params.history,
+                stop_reason: StopReason::Stop,
+                usage: Default::default(),
+                compaction_summary: None,
+            })
+        }
+    }
+
+    fn router_with_routes(
+        primary_effort: Option<ReasoningEffort>,
+        fallback_effort: Option<ReasoningEffort>,
+    ) -> (
+        LlmRouter,
+        Arc<Mutex<Vec<RecordedEffort>>>,
+        Arc<Mutex<Vec<RecordedEffort>>>,
+    ) {
+        let catalog: Vec<ModelInfo> = serde_json::from_value(json!([
+            {
+                "id": "claude-sonnet-4-5",
+                "provider": "anthropic",
+                "name": "Claude Sonnet",
+                "limit": { "context": 200_000, "output": 8_192 },
+                "capabilities": {
+                    "tools": true,
+                    "reasoning": true,
+                    "attachment": false,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }
+            },
+            {
+                "id": "gpt-5",
+                "provider": "openai",
+                "name": "GPT-5",
+                "limit": { "context": 200_000, "output": 8_192 },
+                "capabilities": {
+                    "tools": true,
+                    "reasoning": true,
+                    "attachment": false,
+                    "modalities": { "input": ["text"], "output": ["text"] }
+                }
+            }
+        ]))
+        .unwrap();
+        let config: LlmConfig = serde_json::from_value(json!({
+            "providers": {
+                "anthropic": { "apiKey": "k-anthropic" },
+                "openai": { "apiKey": "k-openai" }
+            },
+            "routing": {
+                "chat": {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-4-5",
+                    "reasoningEffort": primary_effort,
+                    "fallback": {
+                        "provider": "openai",
+                        "model": "gpt-5",
+                        "reasoningEffort": fallback_effort
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let registry = Arc::new(Registry::build(catalog, &config).unwrap());
+        let primary_calls = Arc::new(Mutex::new(Vec::new()));
+        let fallback_calls = Arc::new(Mutex::new(Vec::new()));
+        let router = LlmRouter::with_adapters(
+            registry,
+            [
+                Arc::new(RecordingAdapter {
+                    provider: ProviderId::Anthropic,
+                    fail: true,
+                    recorded: primary_calls.clone(),
+                }) as Arc<dyn LlmAdapter>,
+                Arc::new(RecordingAdapter {
+                    provider: ProviderId::OpenAi,
+                    fail: false,
+                    recorded: fallback_calls.clone(),
+                }) as Arc<dyn LlmAdapter>,
+            ],
+        );
+        (router, primary_calls, fallback_calls)
+    }
+
+    fn agent_params(reasoning_effort: Option<ReasoningEffort>) -> AgentRunParams {
+        let (events, _) = broadcast::channel(8);
+        AgentRunParams {
+            binding: None,
+            continuation: None,
+            system_prompt: None,
+            history: Vec::new(),
+            prompt: ModelMessage::user("hi"),
+            canonical_prompt: ModelMessage::user("hi"),
+            registry: Arc::new(ToolRegistry::new()),
+            control: Arc::new(AgentRunControl::new(AgentRunBudget::default())),
+            max_context_messages: 20,
+            aborted: Arc::new(AtomicBool::new(false)),
+            events,
+            model_output_limit: 0,
+            feature_scope: FeatureScopeId::GLOBAL,
+            feature_snapshot: Arc::new(FeatureSnapshot::default()),
+            run_context: None,
+            context: None,
+            replay_guard: Arc::new(AtomicBool::new(false)),
+            model_context_limit: 0,
+            model_input_limit: None,
+            model_id: String::new(),
+            reasoning_effort,
+            supports_reasoning: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_fallback_preserves_route_and_request_reasoning_effort() {
+        let (router, primary, fallback) =
+            router_with_routes(Some(ReasoningEffort::High), Some(ReasoningEffort::Low));
+        router.run_agent(agent_params(None)).await.unwrap();
+        assert_eq!(
+            *primary.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::High),
+                route: Some(ReasoningEffort::High),
+            }]
+        );
+        assert_eq!(
+            *fallback.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::Low),
+                route: Some(ReasoningEffort::Low),
+            }]
+        );
+
+        let (router, primary, fallback) = router_with_routes(Some(ReasoningEffort::High), None);
+        router.run_agent(agent_params(None)).await.unwrap();
+        assert_eq!(
+            *primary.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::High),
+                route: Some(ReasoningEffort::High),
+            }]
+        );
+        assert_eq!(
+            *fallback.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: None,
+                route: None,
+            }]
+        );
+
+        let (router, primary, fallback) =
+            router_with_routes(Some(ReasoningEffort::High), Some(ReasoningEffort::Low));
+        router
+            .run_agent(agent_params(Some(ReasoningEffort::Medium)))
+            .await
+            .unwrap();
+        assert_eq!(
+            *primary.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::Medium),
+                route: Some(ReasoningEffort::High),
+            }]
+        );
+        assert_eq!(
+            *fallback.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::Medium),
+                route: Some(ReasoningEffort::Low),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_fallback_preserves_fallback_route_reasoning_effort() {
+        let (router, primary, fallback) =
+            router_with_routes(Some(ReasoningEffort::High), Some(ReasoningEffort::Low));
+        let req = ChatRequest {
+            messages: vec![ChatMessage::User("hi".into())],
+            task_type: TaskType::Chat,
+            system_prompt: None,
+            max_tokens: None,
+            temperature: None,
+            tools: Vec::new(),
+            reasoning_effort: None,
+        };
+        router.chat(req).await.unwrap();
+        assert_eq!(
+            *primary.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::High),
+                route: Some(ReasoningEffort::High),
+            }]
+        );
+        assert_eq!(
+            *fallback.lock().unwrap(),
+            vec![RecordedEffort {
+                effective: Some(ReasoningEffort::Low),
+                route: Some(ReasoningEffort::Low),
+            }]
+        );
+    }
 }

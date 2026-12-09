@@ -291,13 +291,8 @@ fn run_sync_future<F: Future>(fut: F) -> F::Output {
 fn fallback_setup_providers() -> Vec<SetupProviderOption> {
     [
         ("codex", "Codex (ChatGPT)", true, "", "gpt-5.4"),
-        ("custom", "Custom Responses", false, "", "ark/seed-evolving"),
         ("anthropic", "Anthropic", false, "https://api.anthropic.com", "claude-sonnet-4-5"),
         ("openai", "OpenAI", false, "https://api.openai.com/v1", "gpt-4o"),
-        ("openrouter", "OpenRouter", false, "https://openrouter.ai/api/v1", "z-ai/glm-4.5-air:free"),
-        ("deepseek", "DeepSeek", false, "https://api.deepseek.com", "deepseek-chat"),
-        ("zai", "Z.AI", false, "https://api.z.ai/api/paas/v4", "glm-4.7"),
-        ("zai-anthropic", "Z.AI Anthropic", false, "https://api.z.ai/api/anthropic", "glm-4.7"),
     ]
     .into_iter()
     .map(|(id, label, uses_subscription, default_base_url, default_model)| SetupProviderOption {

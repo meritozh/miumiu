@@ -25,12 +25,8 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: super::work::WorkCommands,
     },
-    Chat {
-        #[arg(long)]
-        plain: bool,
-    },
-    /// Run the first-run setup wizard (configure provider, API key, model).
-    Setup,
+    /// Start an interactive plain-text chat session.
+    Chat,
     /// Open the native NSH desktop app.
     Desktop,
     Config,
@@ -569,6 +565,7 @@ mod tests {
     #[test]
     fn command_definition_and_operator_commands_parse() {
         Cli::command().debug_assert();
+        assert!(matches!(parse(&["miumiu", "chat"]).command, Commands::Chat));
         assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
         assert!(matches!(
             parse(&["miumiu", "plugins", "list"]).command,
@@ -654,6 +651,8 @@ mod tests {
             &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
             &["miumiu", "evolution", "history"],
             &["miumiu", "evolution", "dream"],
+            &["miumiu", "setup"],
+            &["miumiu", "chat", "--plain"],
             &["miumiu", "plugins", "install", "example"],
             &["miumiu", "plugins", "remove", "example"],
             &["miumiu", "plugins", "update", "example"],
