@@ -1,5 +1,5 @@
 use mmdb::context::*;
-use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, RecordState, Scope, TemporalFacts};
+use mmdb::{Actor, Database, OperationId, RecordState, Scope, TemporalFacts, DATABASE_FORMAT_ID};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Arc};
@@ -9,8 +9,8 @@ fn access(owner: &str) -> ContextAccess {
     ContextAccess::new(owner, Actor::System)
 }
 
-fn open_fresh(dir: &tempfile::TempDir, name: &str) -> MemoryDatabase {
-    MemoryDatabase::create_context(dir.path().join(name)).unwrap()
+fn open_fresh(dir: &tempfile::TempDir, name: &str) -> Database {
+    Database::create(dir.path().join(name)).unwrap()
 }
 
 fn history_input(session: &str, event: &str) -> HistoryInput {
@@ -127,7 +127,7 @@ fn independent_harnesses_share_types_history_relations_and_temporal_fields_after
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("context");
     let (paper, decision, link, type_pin, raw) = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         let research = db.context(access("owner")).unwrap();
         let raw = source(
             &research,
@@ -160,7 +160,7 @@ fn independent_harnesses_share_types_history_relations_and_temporal_fields_after
             .pin;
         (paper, decision, link, type_pin, raw)
     };
-    let db = MemoryDatabase::open_context(&root).unwrap();
+    let db = Database::open(&root).unwrap();
     let mut trader_access = access("owner");
     trader_access.actor = Actor::Assistant;
     trader_access.agent = Some("trading".into());
@@ -256,14 +256,14 @@ fn complete_large_history_is_searchable_across_chunks_and_query_pages() {
     let tail_at = bytes.len() - tail.len();
     bytes[tail_at..].copy_from_slice(tail);
     let pin = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         db.context(access("owner"))
             .unwrap()
             .append_history(OperationId::new(), history_input("long", "large"), bytes.as_slice())
             .unwrap()
             .pin
     };
-    let db = MemoryDatabase::open_context(&root).unwrap();
+    let db = Database::open(&root).unwrap();
     let context = db.context(access("owner")).unwrap();
     let mut restored = Vec::new();
     let mut offset = 0;
@@ -418,7 +418,7 @@ fn tool_call_and_result_pairing_follows_revisions_and_purge() {
 fn revision_updates_postings_blocks_cycles_and_preserves_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("context");
-    let db = MemoryDatabase::create_context(&root).unwrap();
+    let db = Database::create(&root).unwrap();
     let store = db.context(access("owner")).unwrap();
     let raw = source(&store, "raw", "A correction source");
     let kind = store.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
@@ -451,7 +451,7 @@ fn revision_updates_postings_blocks_cycles_and_preserves_history() {
 
     drop(store);
     drop(db);
-    let reopened = MemoryDatabase::open_context(&root).unwrap();
+    let reopened = Database::open(&root).unwrap();
     let store = reopened.context(access("owner")).unwrap();
     assert!(store.read(&b).is_ok());
     assert!(!store.recall(query("dependent")).unwrap().hits.iter().any(|h| h.record.header.pin == b));
@@ -468,7 +468,7 @@ fn purge_and_copy_availability_plus_session_catalog_survive_reopen() {
     let root = dir.path().join("context");
     let op = OperationId::new();
     let (raw, note, input, copy_pin) = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         let store = db.context(access("owner")).unwrap();
         let raw = source(&store, "raw", "sensitive observation");
         let type_pin = def_type(&store, "note");
@@ -489,7 +489,7 @@ fn purge_and_copy_availability_plus_session_catalog_survive_reopen() {
         assert!(matches!(store.read_payload(&copy.pin, 0, 100), Err(ContextError::Unavailable(_))));
         (raw, note, input, copy.pin)
     };
-    let db = MemoryDatabase::open_context(&root).unwrap();
+    let db = Database::open(&root).unwrap();
     let store = db.context(access("owner")).unwrap();
     assert_eq!(store.save_object(op, input).unwrap().pin, note);
     assert!(store.recall(query("sensitive")).unwrap().hits.is_empty());
@@ -623,27 +623,27 @@ fn reset_and_store_identity_isolate_context_eras() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("context");
     let old = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         source(&db.context(access("owner")).unwrap(), "old", "old source")
     };
-    let other = MemoryDatabase::create_context(dir.path().join("other")).unwrap();
+    let other = Database::create(dir.path().join("other")).unwrap();
     assert!(matches!(other.context(access("owner")).unwrap().read(&old), Err(ContextError::AccessDenied)));
 
     let safety = ResetSafety::for_current_process(Vec::new()).unwrap();
     let plan = ResetPlan::build(
         std::slice::from_ref(&root),
-        CONTEXT_STORE_FORMAT_ID,
+        DATABASE_FORMAT_ID,
         SystemTime::now(),
         Duration::from_secs(60),
         &safety,
     )
     .unwrap();
     let receipt = commit_reset(&plan, plan.digest().as_str(), StoreEraId::new(), &[]).unwrap();
-    let fresh_db = MemoryDatabase::open_context(&root).unwrap();
+    let fresh_db = Database::open(&root).unwrap();
     let fresh = fresh_db.context(access("owner")).unwrap();
     assert_eq!(fresh.history_position("session-a").unwrap(), 0);
     assert!(matches!(fresh.read(&old), Err(ContextError::AccessDenied)));
-    let prev = MemoryDatabase::open_context(receipt.quarantine_path()).unwrap();
+    let prev = Database::open(receipt.quarantine_path()).unwrap();
     assert_eq!(prev.context(access("owner")).unwrap().read_payload(&old, 0, 32).unwrap().bytes, b"old source");
 }
 
@@ -768,7 +768,7 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
     child.parent_run = parent.run.clone();
 
     let (base, s1, c1, omitted, first) = {
-        let db = MemoryDatabase::create_context(&path).unwrap();
+        let db = Database::create(&path).unwrap();
         let store = db.context(access("owner")).unwrap();
         let omitted = source(&store, "earlier", "summarized but unlisted");
         let anchor = source(&store, "anchor", "committed parent history");
@@ -792,7 +792,7 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
     };
 
     let s2 = {
-        let db = MemoryDatabase::open_context(&path).unwrap();
+        let db = Database::open(&path).unwrap();
         let store = db.context(access("owner")).unwrap();
         let p_store = db.context(parent.clone()).unwrap();
         let c_store = db.context(child.clone()).unwrap();
@@ -845,7 +845,7 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
         s2
     };
 
-    let db = MemoryDatabase::open_context(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     assert_eq!(db.context(parent).unwrap().latest_checkpoint("session-a").unwrap().unwrap().pin, s2);
     assert_eq!(
         db.context(child).unwrap().latest_run_checkpoint("session-a", "child-run").unwrap().unwrap().checkpoint.unwrap().window,
@@ -857,7 +857,7 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
 fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("context");
-    let db = MemoryDatabase::create_context(&path).unwrap();
+    let db = Database::create(&path).unwrap();
     let store = db.context(access("owner")).unwrap();
     let raw = source(&store, "original", "SQLite source text");
     let kind = def_type(&store, "test.history-snapshot");
@@ -891,7 +891,7 @@ fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
 
     drop(store);
     drop(db);
-    let db = MemoryDatabase::open_context(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let store = db.context(access("owner")).unwrap();
     for pin in [&checkpoint, &derived, &copies[0].0, &copies[1].0] {
         assert!(store.read(pin).is_ok());
@@ -922,7 +922,7 @@ fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
 #[test]
 fn current_sources_guard_blocks_retraction_and_enforces_epoch_and_bounds() {
     let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(MemoryDatabase::create_context(dir.path().join("context")).unwrap());
+    let db = Arc::new(Database::create(dir.path().join("context")).unwrap());
     let user = ContextAccess::new("owner", Actor::User);
     let context = db.context(user.clone()).unwrap();
     let pin = source(&context, "request", "source");

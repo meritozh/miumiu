@@ -22,11 +22,9 @@ use miumiu::transport::cli::{
     ServiceCommands, SkillsCommands, TemplateCommands, WorkflowCommands,
 };
 #[cfg(test)]
-use mmdb::native_memory::MemoryDatabase;
-use mmdb::native_memory::{
-    NewArtifactPassage, OperationId, ProposalDecision, RecallCaseId, RecallFeedbackKind,
-    RecordRef, RecordRevisionPin, MAX_ARTIFACT_PASSAGE_BATCH_BYTES,
-};
+use mmdb::Database;
+use mmdb::OperationId;
+use mmdb::memory::{NewArtifactPassage, ProposalDecision, RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin, MAX_ARTIFACT_PASSAGE_BATCH_BYTES};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -884,11 +882,11 @@ mod tests {
     async fn context_cli_reads_reopened_originals_and_rejects_unknown_positions() {
         use miumiu::transport::cli::ContextCommands;
         use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
-        use mmdb::native_memory::{Actor, Scope};
+        use mmdb::{Actor, Scope};
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let db = MemoryDatabase::create_context(&paths.memory_store_dir).unwrap();
+        let db = Database::create(&paths.memory_store_dir).unwrap();
         let store = db.context(ContextAccess::new("local-user", Actor::System)).unwrap();
         store.append_history(
             OperationId::new(),
@@ -936,7 +934,7 @@ mod tests {
         server.wait_for_shutdown(Duration::from_secs(2)).await.unwrap();
         runtime.shutdown(Duration::from_secs(2)).await.unwrap();
         drop(runtime);
-        let db2 = MemoryDatabase::open_context(&paths.memory_store_dir).unwrap();
+        let db2 = Database::open(&paths.memory_store_dir).unwrap();
         assert_eq!(db2.context(ContextAccess::new("local-user", Actor::System)).unwrap().history_position("cli-source").unwrap(), 1);
     }
 }

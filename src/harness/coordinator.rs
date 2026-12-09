@@ -27,7 +27,7 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use mmdb::native_memory::Actor;
+use mmdb::Actor;
 use serde_json::json;
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::mpsc;

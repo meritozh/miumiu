@@ -1,14 +1,13 @@
 //! Bounded, source-cited prompt material. The full canonical bytes remain
 //! reachable only through an operator-authorized evidence source read.
 use super::sources::{evidence_source_pin, CanonicalRuntimeSourcePin};
-use mmdb::native_memory::{
-    EvidenceId, RecallCitation, RecallEvidenceCitation, RecordRef, Scope, TemporalFacts,
-};
+use mmdb::{Scope, TemporalFacts};
+use mmdb::memory::{EvidenceId, RecallCitation, RecallEvidenceCitation, RecordRef};
 use mmdb::StateStore;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-pub const MAX_NATIVE_SOURCE_PROJECTION_BYTES: usize = mmdb::native_memory::MAX_EVIDENCE_TEXT_BYTES;
-pub const MAX_NATIVE_RECALL_QUERY_BYTES: usize = mmdb::native_memory::MAX_RECALL_QUERY_BYTES;
+pub const MAX_NATIVE_SOURCE_PROJECTION_BYTES: usize = mmdb::memory::MAX_EVIDENCE_TEXT_BYTES;
+pub const MAX_NATIVE_RECALL_QUERY_BYTES: usize = mmdb::memory::MAX_RECALL_QUERY_BYTES;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryCitation {

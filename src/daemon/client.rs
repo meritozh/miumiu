@@ -17,10 +17,8 @@ use miumiu_contracts::daemon::{
     sse_fields, verify_daemon_identity_proof, SseDecoder, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
 };
-use mmdb::native_memory::{
-    ArtifactCollectionId, ArtifactSnapshotId, EvidenceId, OperationId, RecordRef,
-    MAX_ARTIFACT_SNAPSHOT_BYTES, MAX_EVIDENCE_TEXT_BYTES,
-};
+use mmdb::OperationId;
+use mmdb::memory::{ArtifactCollectionId, ArtifactSnapshotId, EvidenceId, RecordRef, MAX_ARTIFACT_SNAPSHOT_BYTES, MAX_EVIDENCE_TEXT_BYTES};
 use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;

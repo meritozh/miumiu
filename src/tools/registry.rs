@@ -598,7 +598,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let database = Arc::new(
-            mmdb::native_memory::MemoryDatabase::create_context(temp.path().join("context"))
+            mmdb::Database::create(temp.path().join("context"))
                 .unwrap(),
         );
         let runtime = Arc::new(

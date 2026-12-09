@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, Scope, TemporalFacts};
+use crate::{Actor, OperationId, Scope, TemporalFacts};
 use super::storage::*;
 use super::*;
 
@@ -117,7 +117,7 @@ impl ContextStore<'_> {
             None,
             definition.sources,
             information,
-            TemporalFacts::observed_at(super::super::now_ms()),
+            TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
             self.content_digest(&bytes),
             None,
@@ -176,7 +176,7 @@ impl ContextStore<'_> {
             || !self
                 .header_locked(target)?
                 .temporal
-                .contains_valid_time(super::super::now_ms())
+                .contains_valid_time(crate::now_ms())
         {
             return Err(ContextError::Unavailable(target.record.clone()));
         }

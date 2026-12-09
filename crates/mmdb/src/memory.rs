@@ -1,30 +1,18 @@
-//! Clean-slate, evidence-first memory storage.
-//!
-//! This module deliberately does not share records or persisted formats with the
-//! legacy `MemoryNode` database. The manifest is checked before fjall is opened,
-//! so an old or otherwise unrecognised root is never adopted accidentally.
+//! Evidence-first memory storage.
 
-use crate::store_format::{
-    require_managed_store, StoreEraId, StoreFormatError, StoreLease,
-    StoreManifest as OuterStoreManifest,
-};
-use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
-use parking_lot::Mutex;
+use crate::database::{open_partition, Storage};
+use crate::lexical::tokenize;
+use crate::record::id_type;
+use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use fjall::PartitionHandle;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use crate::now_ms;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
-use std::fs;
 use std::io;
-use std::path::Path;
+use std::sync::Arc;
 use ulid::Ulid;
-
-#[path = "context/mod.rs"]
-pub mod context;
 
 const PART_REVISIONS: &str = "native_revisions_v2";
 const PART_HEADS: &str = "native_heads_v2";
-const PART_INDEXES: &str = "native_indexes_v2";
 const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
 const PART_PAYLOADS: &str = "native_erasable_payloads_v1";
 const PART_LEXICAL_POSTINGS: &str = "native_lexical_postings_v1";
@@ -37,7 +25,6 @@ const IDX_ARTIFACT_PASSAGE_ORDINALS: u8 = 0x05;
 const IDX_ARTIFACT_BY_EVIDENCE: u8 = 0x06;
 const IDX_RECALL_FEEDBACK: u8 = 0x07;
 const IDX_RECALL_CASES: u8 = 0x08;
-const IDX_NATIVE_METADATA: u8 = 0x09;
 const IDX_OPERATIONS: u8 = 0x0a;
 const IDX_AUDIT: u8 = 0x0b;
 const IDX_LEXICAL_DOCS: u8 = 0x0c;
@@ -46,7 +33,7 @@ const IDX_DEPENDENCY: u8 = 0x0d;
 const MAX_RECALL_LIMIT: usize = 100;
 const MAX_RECALL_TERMS: usize = 64;
 const MAX_RECALL_CANDIDATES: usize = 4_096;
-pub const MAX_RECALL_SCOPES: usize = 32;
+pub const MAX_RECALL_SCOPES: usize = crate::MAX_SCOPES;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Exact observations may be larger than derived semantic text. This keeps a
 /// normal long-form user turn lossless while retaining a hard per-record cap.
@@ -72,39 +59,6 @@ pub const MAX_ARTIFACT_PASSAGE_BATCH: usize = 512;
 pub const MAX_ARTIFACT_PASSAGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 pub const PURGE_PREVIEW_TTL_MS: i64 = 10 * 60 * 1_000;
 
-macro_rules! id_type {
-    ($name:ident) => {
-        #[derive(
-            Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-        )]
-        pub struct $name(pub Ulid);
-
-        impl $name {
-            pub fn new() -> Self {
-                Self(Ulid::new())
-            }
-
-            pub fn as_ulid(self) -> Ulid {
-                self.0
-            }
-        }
-
-        impl Default for $name {
-            fn default() -> Self {
-                Self::new()
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(f)
-            }
-        }
-    };
-}
-
-id_type!(EraId);
-id_type!(OperationId);
 id_type!(EvidenceId);
 id_type!(ClaimId);
 id_type!(RelationId);
@@ -124,8 +78,6 @@ id_type!(ArtifactPassageId);
 pub enum MemoryError {
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
-    #[error("{0}")]
-    StoreFormat(#[from] StoreFormatError),
     #[error("storage error: {0}")]
     Storage(String),
     #[error("codec error: {0}")]
@@ -145,14 +97,6 @@ pub enum MemoryError {
 pub type MemoryResult<T> = std::result::Result<T, MemoryError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Actor {
-    User,
-    Assistant,
-    System,
-    Operator,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationContext {
     pub id: OperationId,
     pub actor: Actor,
@@ -165,58 +109,6 @@ impl OperationContext {
             actor,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Scope {
-    Personal,
-    Session(Ulid),
-    Artifact(Ulid),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemporalFacts {
-    pub observed_at_ms: i64,
-    pub source_at_ms: Option<i64>,
-    pub valid_from_ms: Option<i64>,
-    pub valid_to_ms: Option<i64>,
-}
-
-impl TemporalFacts {
-    pub fn observed_at(observed_at_ms: i64) -> Self {
-        Self {
-            observed_at_ms,
-            source_at_ms: None,
-            valid_from_ms: None,
-            valid_to_ms: None,
-        }
-    }
-
-    fn validate(self) -> MemoryResult<()> {
-        if let (Some(from), Some(to)) = (self.valid_from_ms, self.valid_to_ms) {
-            if from >= to {
-                return Err(MemoryError::InvalidInput(
-                    "valid time must use a non-empty [from, to) interval".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn contains_valid_time(self, at_ms: i64) -> bool {
-        self.valid_from_ms.is_none_or(|from| at_ms >= from)
-            && self.valid_to_ms.is_none_or(|to| at_ms < to)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecordState {
-    Active,
-    Retracted,
-    Superseded,
-    Unsupported,
-    Purged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1047,12 +939,6 @@ pub struct RetractionReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct NativeMetadata {
-    store_era_id: String,
-    digest_key: [u8; 32],
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct HeadMeta {
     scope: Scope,
     state: RecordState,
@@ -1088,96 +974,35 @@ struct CandidateMatch {
     matched_terms: u32,
 }
 
-pub struct MemoryDatabase {
-    keyspace: Keyspace,
-    context: context::ContextPartitions,
-    era_id: EraId,
-    digest_key: [u8; 32],
+pub struct MemoryStore {
+    storage: Arc<Storage>,
     revisions: PartitionHandle,
     heads: PartitionHandle,
     indexes: PartitionHandle,
     artifact_snapshot_blobs: PartitionHandle,
     payloads: PartitionHandle,
     lexical_postings: PartitionHandle,
-    write_lock: Mutex<()>,
-    _lease: StoreLease,
 }
 
-impl MemoryDatabase {
-    /// Create a fresh context store. Existing roots are never adopted or reset.
-    pub fn create_context(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        let root = root.as_ref();
-        let lease = StoreLease::acquire(root)?;
-        match fs::symlink_metadata(root) {
-            Ok(_) => {
-                return Err(MemoryError::InvalidInput(format!(
-                    "refusing to initialize an existing store root: {}",
-                    root.display()
-                )));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(MemoryError::Io(error)),
-        }
-        fs::create_dir(root)?;
-        let store_era_id = StoreEraId::new();
-        OuterStoreManifest::new(context::CONTEXT_STORE_FORMAT_ID, store_era_id)?.write_new(root)?;
-        Self::open_with_lease(root, lease, true)
-    }
-
-    /// Open only an existing root with the exact clean-store marker and context
-    /// format without converting or modifying an older format.
-    /// The outer check happens before fjall sees the path.
-    pub fn open_context(root: impl AsRef<Path>) -> MemoryResult<Self> {
-        let root = root.as_ref();
-        let lease = StoreLease::acquire(root)?;
-        let allow_metadata_initialization = root_contains_only_outer_manifest(root)?;
-        Self::open_with_lease(root, lease, allow_metadata_initialization)
-    }
-
-    fn open_with_lease(
-        root: &Path,
-        lease: StoreLease,
-        allow_metadata_initialization: bool,
-    ) -> MemoryResult<Self> {
-        let managed = require_managed_store(root, context::CONTEXT_STORE_FORMAT_ID)?;
-        let outer_store_era_id = managed.manifest().store_era_id().as_str().to_owned();
-        let era_ulid = outer_store_era_id.parse::<Ulid>().map_err(|error| {
-            MemoryError::Corrupt(format!("outer store era is not a ULID: {error}"))
-        })?;
-        let keyspace = Config::new(managed.canonical_root())
-            .open()
-            .map_err(|error| MemoryError::Storage(error.to_string()))?;
-        let indexes = open_partition(&keyspace, PART_INDEXES)?;
-        let metadata = load_or_create_native_metadata(
-            &keyspace,
-            &indexes,
-            &outer_store_era_id,
-            allow_metadata_initialization,
-        )?;
-        if metadata.store_era_id != outer_store_era_id {
-            return Err(MemoryError::Corrupt(format!(
-                "native metadata era {} does not match outer store era {outer_store_era_id}",
-                metadata.store_era_id
-            )));
-        }
+impl MemoryStore {
+    pub(crate) fn open(
+        storage: Arc<Storage>,
+        indexes: PartitionHandle,
+    ) -> crate::database::Result<Self> {
+        let keyspace = &storage.keyspace;
         Ok(Self {
-            context: context::ContextPartitions::open(&keyspace)?,
-            revisions: open_partition(&keyspace, PART_REVISIONS)?,
-            heads: open_partition(&keyspace, PART_HEADS)?,
+            revisions: open_partition(keyspace, PART_REVISIONS)?,
+            heads: open_partition(keyspace, PART_HEADS)?,
             indexes,
-            artifact_snapshot_blobs: open_partition(&keyspace, PART_ARTIFACT_SNAPSHOT_BLOBS)?,
-            payloads: open_partition(&keyspace, PART_PAYLOADS)?,
-            lexical_postings: open_partition(&keyspace, PART_LEXICAL_POSTINGS)?,
-            keyspace,
-            era_id: EraId(era_ulid),
-            digest_key: metadata.digest_key,
-            write_lock: Mutex::new(()),
-            _lease: lease,
+            artifact_snapshot_blobs: open_partition(keyspace, PART_ARTIFACT_SNAPSHOT_BLOBS)?,
+            payloads: open_partition(keyspace, PART_PAYLOADS)?,
+            lexical_postings: open_partition(keyspace, PART_LEXICAL_POSTINGS)?,
+            storage,
         })
     }
 
     pub fn era_id(&self) -> EraId {
-        self.era_id
+        self.storage.era_id
     }
 
     /// Domain-separated, per-store keyed fingerprint for durable operational
@@ -1205,7 +1030,7 @@ impl MemoryDatabase {
         operation: OperationContext,
         input: NewEvidence,
     ) -> MemoryResult<EvidenceReceipt> {
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         self.capture_evidence_locked(operation, input)
     }
 
@@ -1214,7 +1039,7 @@ impl MemoryDatabase {
         operation: OperationContext,
         mut input: NewEvidence,
     ) -> MemoryResult<EvidenceReceipt> {
-        input.temporal.validate()?;
+        validate_temporal(input.temporal)?;
         input.text = validate_bounded_text(input.text, "evidence text", MAX_EVIDENCE_TEXT_BYTES, false)?;
         validate_evidence_capture(operation.actor, input.class, &input.lifecycle)?;
         let digest = self.mutation_digest("capture_evidence", operation.actor, &input)?;
@@ -1245,7 +1070,7 @@ impl MemoryDatabase {
             None,
             recorded_at_ms,
         );
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.stage_evidence(&mut batch, &header, &input.text)?;
         self.commit_op_with_audit(batch, operation.id, digest, &audit, &receipt)?;
         Ok(receipt)
@@ -1394,7 +1219,7 @@ impl MemoryDatabase {
         F: FnOnce(),
     {
         // Keep metadata, erasable payload, and blob observation on the same side of any retract/purge.
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         let Some(record) = self.inspect_artifact_snapshot_at(id, None)? else {
             return Ok(None);
         };
@@ -1478,7 +1303,7 @@ impl MemoryDatabase {
             false,
         )?;
         let digest = self.mutation_digest("create_artifact_collection", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1497,7 +1322,7 @@ impl MemoryDatabase {
             availability_revision: 1,
         };
         let record = RecordRef::ArtifactCollection(id);
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.put_initial_versioned(&mut batch, record, id, &header, scope, recorded_at_ms, operation.id)?;
         batch.insert(&self.payloads, payload_key(record), input.label.as_bytes());
         let audit = self.new_audit_event(
@@ -1517,7 +1342,7 @@ impl MemoryDatabase {
         mut input: NewArtifactSnapshot,
     ) -> MemoryResult<ArtifactSnapshotReceipt> {
         require_artifact_actor(operation.actor)?;
-        input.temporal.validate()?;
+        validate_temporal(input.temporal)?;
         input.media_type = validate_bounded_text(
             input.media_type,
             "artifact media type",
@@ -1541,7 +1366,7 @@ impl MemoryDatabase {
                 content_digest,
             ),
         )?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1571,7 +1396,7 @@ impl MemoryDatabase {
             },
         };
         let snapshot_ref = RecordRef::ArtifactSnapshot(id);
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.put_initial_versioned(
             &mut batch,
             snapshot_ref,
@@ -1639,7 +1464,7 @@ impl MemoryDatabase {
         require_artifact_actor(operation.actor)?;
         validate_artifact_passage_batch(&mut input)?;
         let digest = self.mutation_digest("create_artifact_passages", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1682,7 +1507,7 @@ impl MemoryDatabase {
             }
         }
         let recorded_at_ms = crate::now_ms();
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         let mut receipts = Vec::with_capacity(input.passages.len());
         let mut subjects = Vec::with_capacity(input.passages.len() * 2);
         for passage in &input.passages {
@@ -1780,7 +1605,7 @@ impl MemoryDatabase {
             return Err(MemoryError::Unauthorized);
         }
         let digest = self.mutation_digest("retract", operation.actor, &(record, expected_revision))?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1799,7 +1624,7 @@ impl MemoryDatabase {
         }
         let dependencies = self.dependency_closure(record, false)?;
         let recorded_at_ms = crate::now_ms();
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         let target = self.append_state_revision(
             &mut batch,
             record,
@@ -1838,11 +1663,11 @@ impl MemoryDatabase {
         if operation.actor != Actor::User || !is_user_claim_domain(input.domain) {
             return Err(MemoryError::Unauthorized);
         }
-        input.temporal.validate()?;
+        validate_temporal(input.temporal)?;
         input.evidence_text = validate_bounded_text(input.evidence_text, "evidence text", MAX_TEXT_BYTES, true)?;
         input.proposition = validate_bounded_text(input.proposition, "claim proposition", MAX_TEXT_BYTES, true)?;
         let digest = self.mutation_digest("remember_user_claim", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1861,7 +1686,7 @@ impl MemoryDatabase {
                 state: RecordState::Active,
             },
         };
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.stage_user_evidence_and_claim(
             &mut batch,
             operation.id,
@@ -1896,7 +1721,7 @@ impl MemoryDatabase {
         if operation.actor != Actor::User {
             return Err(MemoryError::Unauthorized);
         }
-        input.temporal.validate()?;
+        validate_temporal(input.temporal)?;
         input.evidence_text = validate_bounded_text(input.evidence_text, "evidence text", MAX_TEXT_BYTES, true)?;
         input.replacement_proposition = validate_bounded_text(
             input.replacement_proposition,
@@ -1905,7 +1730,7 @@ impl MemoryDatabase {
             true,
         )?;
         let digest = self.mutation_digest("correct_user_claim", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -1933,7 +1758,7 @@ impl MemoryDatabase {
         let replacement_id = ClaimId::new();
         let relation_id = RelationId::new();
 
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         let superseded = self.append_state_revision(
             &mut batch,
             RecordRef::Claim(input.target),
@@ -2295,7 +2120,7 @@ impl MemoryDatabase {
         {
             return Err(MemoryError::Unauthorized);
         }
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         let evidence = self.capture_evidence_locked(operation, evidence)?;
         let excluded = BTreeSet::from([RecordRef::Evidence(evidence.id)]);
         let recall = self.recall_locked(query, &excluded)?;
@@ -2303,7 +2128,7 @@ impl MemoryDatabase {
     }
 
     pub fn recall(&self, query: RecallQuery) -> MemoryResult<RecallResult> {
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         self.recall_locked(query, &BTreeSet::new())
     }
 
@@ -2385,7 +2210,7 @@ impl MemoryDatabase {
         let case = RecallCase {
             id: case_id,
             revision: 1,
-            era_id: self.era_id,
+            era_id: self.storage.era_id,
             query_digest: self.index_hash(0x03, &encode(&query)?),
             scopes: query.scopes,
             candidates: citations
@@ -2401,7 +2226,7 @@ impl MemoryDatabase {
                 .collect(),
             recorded_at_ms: crate::now_ms(),
         };
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         batch.insert(
             &self.indexes,
             index_id_key(IDX_RECALL_CASES, case_id.0),
@@ -2422,7 +2247,7 @@ impl MemoryDatabase {
     ) -> MemoryResult<ProposalReceipt> {
         let input = normalize_proposal_bundle(input)?;
         let digest = self.mutation_digest("submit_proposal", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -2441,7 +2266,7 @@ impl MemoryDatabase {
                 .inspect_proposal(existing.proposal_id)?
                 .ok_or_else(|| MemoryError::Corrupt("proposal source index is dangling".into()))?;
             let receipt = proposal_receipt(&proposal.header);
-            let mut batch = self.durable_batch();
+            let mut batch = self.storage.durable_batch();
             self.insert_operation(&mut batch, operation.id, digest, &receipt)?;
             commit(batch)?;
             return Ok(receipt);
@@ -2493,7 +2318,7 @@ impl MemoryDatabase {
             None,
             recorded_at_ms,
         );
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.put_rev(
             &mut batch,
             RecordRef::Proposal(id),
@@ -2545,7 +2370,7 @@ impl MemoryDatabase {
         }
         normalize_review(&mut input)?;
         let digest = self.mutation_digest("review_proposal", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -2648,7 +2473,7 @@ impl MemoryDatabase {
             review_revision: 1,
             proposal: proposal_receipt,
         };
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         self.put_rev(
             &mut batch,
             RecordRef::Proposal(input.proposal_id),
@@ -2726,7 +2551,7 @@ impl MemoryDatabase {
             return Err(MemoryError::Unauthorized);
         }
         let digest = self.mutation_digest("adjudicate_proposal", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -2850,7 +2675,7 @@ impl MemoryDatabase {
         }
 
         let recorded_at_ms = crate::now_ms();
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         batch.remove(
             &self.indexes,
             index_id_key(IDX_AWAITING_ADJUDICATION, proposal.header.id.0),
@@ -3128,7 +2953,7 @@ impl MemoryDatabase {
         input: &ProposalAdjudication,
     ) -> MemoryResult<ProposalAdjudicationReceipt> {
         let recorded_at_ms = crate::now_ms();
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         batch.remove(
             &self.indexes,
             index_id_key(IDX_AWAITING_ADJUDICATION, header.id.0),
@@ -3191,7 +3016,7 @@ impl MemoryDatabase {
             }
         }
         let digest = self.mutation_digest("record_recall_feedback", operation.actor, &input)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -3217,7 +3042,7 @@ impl MemoryDatabase {
         }
         let feedback = RecallFeedback {
             id: RecallFeedbackId::new(),
-            era_id: self.era_id,
+            era_id: self.storage.era_id,
             operation_id: operation.id,
             actor: operation.actor,
             recall_case_id: input.recall_case_id,
@@ -3226,7 +3051,7 @@ impl MemoryDatabase {
             kind: input.kind,
             recorded_at_ms: crate::now_ms(),
         };
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         batch.insert(
             &self.indexes,
             index_id_key(IDX_RECALL_FEEDBACK, feedback.id.0),
@@ -3247,7 +3072,7 @@ impl MemoryDatabase {
         if actor != Actor::Operator {
             return Err(MemoryError::Unauthorized);
         }
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         let issued_at_ms = crate::now_ms();
         let expires_at_ms = issued_at_ms
             .checked_add(PURGE_PREVIEW_TTL_MS)
@@ -3264,7 +3089,7 @@ impl MemoryDatabase {
             return Err(MemoryError::Unauthorized);
         }
         let digest = self.mutation_digest("commit_purge", operation.actor, &preview)?;
-        let _guard = self.write_lock.lock();
+        let _guard = self.storage.write_lock.lock();
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
@@ -3294,7 +3119,7 @@ impl MemoryDatabase {
         }
 
         let recorded_at_ms = crate::now_ms();
-        let mut batch = self.durable_batch();
+        let mut batch = self.storage.durable_batch();
         let target = self.append_state_revision(
             &mut batch,
             preview.target,
@@ -3371,7 +3196,7 @@ impl MemoryDatabase {
             input: &'a T,
         }
         let bytes = encode(&DigestInput { mutation, actor, input })?;
-        Ok(*blake3::keyed_hash(&self.digest_key, &bytes).as_bytes())
+        Ok(*blake3::keyed_hash(&self.storage.digest_key, &bytes).as_bytes())
     }
 
     fn replayed_operation<T: DeserializeOwned>(
@@ -3407,10 +3232,6 @@ impl MemoryDatabase {
         Ok(())
     }
 
-    pub(crate) fn durable_batch(&self) -> fjall::Batch {
-        self.keyspace.batch().durability(Some(PersistMode::SyncAll))
-    }
-
     fn new_audit_event(
         &self,
         operation: OperationContext,
@@ -3421,7 +3242,7 @@ impl MemoryDatabase {
     ) -> AuditEvent {
         AuditEvent {
             id: AuditEventId::new(),
-            era_id: self.era_id,
+            era_id: self.storage.era_id,
             operation_id: operation.id,
             actor: operation.actor,
             action,
@@ -3634,7 +3455,7 @@ impl MemoryDatabase {
         let mut input = Vec::with_capacity(value.len() + 1);
         input.push(domain);
         input.extend_from_slice(value);
-        *blake3::keyed_hash(&self.digest_key, &input).as_bytes()
+        *blake3::keyed_hash(&self.storage.digest_key, &input).as_bytes()
     }
 
     fn evidence_lifecycle_truth(&self, lifecycle: &EvidenceLifecycle) -> EvidenceLifecycleTruth {
@@ -3802,7 +3623,7 @@ impl MemoryDatabase {
         let token = self.index_hash(
             0x04,
             &encode(&PurgeTokenInput {
-                era_id: self.era_id,
+                era_id: self.storage.era_id,
                 target,
                 expected_revision: meta.revision,
                 payloads_to_make_unavailable,
@@ -4214,7 +4035,7 @@ fn normalize_proposal_bundle(mut input: NewProposalBundle) -> MemoryResult<NewPr
                 evidence_ids,
                 ..
             } => {
-                temporal.validate()?;
+                validate_temporal(*temporal)?;
                 *proposition = validate_bounded_text(std::mem::take(proposition), "claim proposition", MAX_TEXT_BYTES, true)?;
                 normalize_evidence_ids(evidence_ids, &source_ids)?;
                 edge_count += evidence_ids.len();
@@ -4228,7 +4049,7 @@ fn normalize_proposal_bundle(mut input: NewProposalBundle) -> MemoryResult<NewPr
                 evidence_ids,
                 ..
             } => {
-                temporal.validate()?;
+                validate_temporal(*temporal)?;
                 *canonical_name = validate_bounded_text(
                     std::mem::take(canonical_name),
                     "entity canonical name",
@@ -4604,6 +4425,15 @@ fn get_payload(partition: &PartitionHandle, record: RecordRef) -> MemoryResult<O
         .transpose()
 }
 
+fn validate_temporal(temporal: TemporalFacts) -> MemoryResult<()> {
+    if !temporal.has_valid_interval() {
+        return Err(MemoryError::InvalidInput(
+            "valid time must use a non-empty [from, to) interval".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn storage_error(error: fjall::Error) -> MemoryError {
     MemoryError::Storage(error.to_string())
 }
@@ -4735,95 +4565,16 @@ fn normalize_exact(input: &str) -> String {
     output
 }
 
-pub(crate) fn tokenize(input: &str, allow_underscore: bool) -> Vec<String> {
-    let is_cjk = |c: char| {
-        matches!(
-            c as u32,
-            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f
-        )
-    };
-    let mut tokens = Vec::new();
-    let mut word = String::new();
-    let mut cjk = Vec::new();
-    let flush_word = |word: &mut String, tokens: &mut Vec<String>| {
-        if !word.is_empty() {
-            tokens.push(std::mem::take(word).chars().take(128).collect());
-        }
-    };
-    let flush_cjk = |cjk: &mut Vec<char>, tokens: &mut Vec<String>| {
-        for ch in cjk.iter() {
-            tokens.push(ch.to_string());
-        }
-        for pair in cjk.windows(2) {
-            tokens.push(pair.iter().collect());
-        }
-        cjk.clear();
-    };
-    for ch in input.chars().flat_map(char::to_lowercase) {
-        if is_cjk(ch) {
-            flush_word(&mut word, &mut tokens);
-            cjk.push(ch);
-        } else if ch.is_alphanumeric() || (allow_underscore && ch == '_') {
-            flush_cjk(&mut cjk, &mut tokens);
-            word.push(ch);
-        } else {
-            flush_word(&mut word, &mut tokens);
-            flush_cjk(&mut cjk, &mut tokens);
-        }
-    }
-    flush_word(&mut word, &mut tokens);
-    flush_cjk(&mut cjk, &mut tokens);
-    tokens
-}
-
-fn load_or_create_native_metadata(
-    keyspace: &Keyspace,
-    indexes: &PartitionHandle,
-    outer_store_era_id: &str,
-    allow_initialization: bool,
-) -> MemoryResult<NativeMetadata> {
-    if let Some(metadata) = get_decoded(indexes, [IDX_NATIVE_METADATA])? {
-        return Ok(metadata);
-    }
-    if !allow_initialization {
-        return Err(MemoryError::Corrupt(
-            "native metadata is missing from a non-pristine store".into(),
-        ));
-    }
-    let first = Ulid::new().0.to_be_bytes();
-    let second = Ulid::new().0.to_be_bytes();
-    let mut digest_key = [0_u8; 32];
-    digest_key[..16].copy_from_slice(&first);
-    digest_key[16..].copy_from_slice(&second);
-    let metadata = NativeMetadata {
-        store_era_id: outer_store_era_id.to_owned(),
-        digest_key,
-    };
-    let mut batch = keyspace.batch().durability(Some(PersistMode::SyncAll));
-    batch.insert(indexes, [IDX_NATIVE_METADATA], encode(&metadata)?);
-    commit(batch)?;
-    Ok(metadata)
-}
-
-fn root_contains_only_outer_manifest(root: &Path) -> MemoryResult<bool> {
-    let mut entries = fs::read_dir(root).map_err(MemoryError::Io)?;
-    let Some(entry) = entries.next() else {
-        return Ok(false);
-    };
-    Ok(entry.map_err(MemoryError::Io)?.file_name() == crate::store_format::STORE_MANIFEST_FILE
-        && entries.next().is_none())
-}
-
-fn open_partition(keyspace: &Keyspace, name: &str) -> MemoryResult<PartitionHandle> {
-    keyspace
-        .open_partition(name, PartitionCreateOptions::default())
-        .map_err(|error| MemoryError::Storage(error.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store_format::{ResetPlan, ResetSafety, STORE_MANIFEST_FILE};
+    use crate::database::{DatabaseMetadata, DATABASE_METADATA_KEY, MEMORY_INDEX_PARTITION};
+    use crate::store_format::{
+        ResetPlan, ResetSafety, StoreEraId, StoreFormatError, StoreManifest, STORE_MANIFEST_FILE,
+    };
+    use crate::{Database, DatabaseError, DATABASE_FORMAT_ID};
+    use fjall::{Config, PersistMode};
+    use std::fs;
     use std::ops::Deref;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
@@ -4833,24 +4584,24 @@ mod tests {
     struct TestDb {
         _parent: tempfile::TempDir,
         root: PathBuf,
-        db: Option<MemoryDatabase>,
+        db: Option<Arc<MemoryStore>>,
     }
 
     impl TestDb {
         fn new() -> Self {
             let parent = tempfile::tempdir().unwrap();
             let root = parent.path().join("memory");
-            let db = MemoryDatabase::create_context(&root).unwrap();
+            let db = Database::create(&root).unwrap().memory();
             Self { _parent: parent, root, db: Some(db) }
         }
 
         fn reopen(&mut self) {
             self.db.take();
-            self.db = Some(MemoryDatabase::open_context(&self.root).unwrap());
+            self.db = Some(Database::open(&self.root).unwrap().memory());
         }
 
-        fn into_arc(mut self) -> (tempfile::TempDir, Arc<MemoryDatabase>) {
-            (self._parent, Arc::new(self.db.take().unwrap()))
+        fn into_arc(mut self) -> (tempfile::TempDir, Arc<MemoryStore>) {
+            (self._parent, self.db.take().unwrap())
         }
 
         fn ev(&self, actor: Actor, class: EvidenceClass, scope: Scope, at: i64, lifecycle: EvidenceLifecycle, text: &str) -> MemoryResult<EvidenceReceipt> {
@@ -5026,7 +4777,7 @@ mod tests {
     }
 
     impl Deref for TestDb {
-        type Target = MemoryDatabase;
+        type Target = MemoryStore;
         fn deref(&self) -> &Self::Target {
             self.db.as_ref().unwrap()
         }
@@ -5045,13 +4796,13 @@ mod tests {
         assert!(t.root.join(STORE_MANIFEST_FILE).is_file());
 
         // Exclusive lease blocks concurrent open and ResetPlan recognizes outer manifest.
-        assert!(matches!(MemoryDatabase::open_context(&t.root), Err(MemoryError::StoreFormat(StoreFormatError::Busy(_)))));
+        assert!(matches!(Database::open(&t.root), Err(DatabaseError::StoreFormat(StoreFormatError::Busy(_)))));
         t.db.take();
-        MemoryDatabase::open_context(&t.root).unwrap();
+        Database::open(&t.root).unwrap();
         let safety = ResetSafety::new(None, Vec::new()).unwrap();
         let plan = ResetPlan::build(
             std::slice::from_ref(&fs::canonicalize(&t.root).unwrap()),
-            context::CONTEXT_STORE_FORMAT_ID,
+            DATABASE_FORMAT_ID,
             UNIX_EPOCH + Duration::from_secs(1_000),
             Duration::from_secs(600),
             &safety,
@@ -5062,12 +4813,12 @@ mod tests {
         let parent = tempfile::tempdir().unwrap();
         let empty = parent.path().join("empty");
         fs::create_dir(&empty).unwrap();
-        assert!(matches!(MemoryDatabase::open_context(&empty), Err(MemoryError::StoreFormat(_))));
-        assert!(matches!(MemoryDatabase::create_context(&empty), Err(MemoryError::InvalidInput(_))));
+        assert!(matches!(Database::open(&empty), Err(DatabaseError::StoreFormat(_))));
+        assert!(matches!(Database::create(&empty), Err(DatabaseError::InvalidInput(_))));
         let wrong = parent.path().join("wrong");
         fs::create_dir(&wrong).unwrap();
-        OuterStoreManifest::new("some-other-format", StoreEraId::new()).unwrap().write_new(&wrong).unwrap();
-        assert!(matches!(MemoryDatabase::open_context(&wrong), Err(MemoryError::StoreFormat(StoreFormatError::FormatMismatch { .. }))));
+        StoreManifest::new("some-other-format", StoreEraId::new()).unwrap().write_new(&wrong).unwrap();
+        assert!(matches!(Database::open(&wrong), Err(DatabaseError::StoreFormat(StoreFormatError::FormatMismatch { .. }))));
         assert_eq!(fs::read_dir(&wrong).unwrap().count(), 1);
 
         // Wrong internal era id & missing internal metadata fail closed.
@@ -5075,18 +4826,18 @@ mod tests {
         t.user_ev(10, "metadata");
         t.db.take();
         let ks = Config::new(&t.root).open().unwrap();
-        let indexes = open_partition(&ks, PART_INDEXES).unwrap();
-        indexes.insert([IDX_NATIVE_METADATA], encode(&NativeMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
+        let indexes = open_partition(&ks, MEMORY_INDEX_PARTITION).unwrap();
+        indexes.insert([DATABASE_METADATA_KEY], encode(&DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((indexes, ks));
-        assert!(matches!(MemoryDatabase::open_context(&t.root), Err(MemoryError::Corrupt(m)) if m.contains("native metadata era")));
+        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("native metadata era")));
 
         let ks = Config::new(&t.root).open().unwrap();
-        let indexes = open_partition(&ks, PART_INDEXES).unwrap();
-        indexes.remove([IDX_NATIVE_METADATA]).unwrap();
+        let indexes = open_partition(&ks, MEMORY_INDEX_PARTITION).unwrap();
+        indexes.remove([DATABASE_METADATA_KEY]).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((indexes, ks));
-        assert!(matches!(MemoryDatabase::open_context(&t.root), Err(MemoryError::Corrupt(m)) if m.contains("native metadata")));
+        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("native metadata")));
     }
 
     #[test]

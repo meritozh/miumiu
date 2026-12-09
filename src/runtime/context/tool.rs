@@ -291,7 +291,7 @@ impl ToolHandler for ContextTool {
                         }
                         let type_pin = previous.as_ref().and_then(|h| h.type_pin.clone()).unwrap_or(type_pin);
                         let temporal = previous.map_or_else(
-                            || mmdb::native_memory::TemporalFacts::observed_at(chrono::Utc::now().timestamp_millis()),
+                            || mmdb::TemporalFacts::observed_at(chrono::Utc::now().timestamp_millis()),
                             |h| h.temporal,
                         );
                         serde_json::to_value(store.save_object(operation, ObjectInput {

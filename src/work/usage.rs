@@ -197,10 +197,10 @@ fn put(key: String, value: &impl Serialize, revision: u64) -> WorkResult<Namespa
     ))
 }
 
-pub(super) fn usage_operation(run: &str, call: &str) -> mmdb::native_memory::OperationId {
+pub(super) fn usage_operation(run: &str, call: &str) -> mmdb::OperationId {
     crate::runtime::context::operation_id(&format!("work-usage:{run}:{call}"))
 }
-pub(super) fn active_operation(run: &str) -> mmdb::native_memory::OperationId {
+pub(super) fn active_operation(run: &str) -> mmdb::OperationId {
     crate::runtime::context::operation_id(&format!("work-active:{run}"))
 }
 

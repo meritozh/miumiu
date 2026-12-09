@@ -4,7 +4,7 @@ use crate::runtime::store::RuntimeStore;
 use miumiu_core::{WorkBinding, WorkId};
 use mmdb::{
     context::*,
-    native_memory::{Actor, MemoryDatabase, OperationId, Scope},
+    Actor, Database, OperationId, Scope,
     StateMutation,
 };
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub(crate) struct SaveContent {
 pub(crate) struct WorkContext {
     pub store: WorkStore,
     runtime: Arc<RuntimeStore>,
-    database: Arc<MemoryDatabase>,
+    database: Arc<Database>,
     access: ContextAccess,
     write: Mutex<()>,
 }
@@ -45,7 +45,7 @@ impl WorkContext {
     pub fn new(
         store: WorkStore,
         runtime: Arc<RuntimeStore>,
-        database: Arc<MemoryDatabase>,
+        database: Arc<Database>,
         access: ContextAccess,
     ) -> Self {
         Self {

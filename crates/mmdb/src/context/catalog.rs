@@ -1,4 +1,4 @@
-use super::super::{OperationId, RecordState, Scope, TemporalFacts};
+use crate::{OperationId, RecordState, Scope, TemporalFacts};
 use super::storage::*;
 use super::*;
 use serde_json::Value;
@@ -40,7 +40,7 @@ impl ContextStore<'_> {
             None,
             Vec::new(),
             InformationKind::Observation,
-            TemporalFacts::observed_at(super::super::now_ms()),
+            TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
             self.content_digest(&bytes),
             None,

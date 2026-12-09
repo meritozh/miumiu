@@ -2876,9 +2876,9 @@ mod tests {
         assert_eq!((saved.value.version, saved.value.graph), (2, replacement));
 
         use mmdb::context::{InformationKind, ObjectInput, TypeDefinition};
-        use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
+        use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
         let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(MemoryDatabase::create_context(temp.path().join("ctx")).unwrap());
+        let db = Arc::new(Database::create(temp.path().join("ctx")).unwrap());
         let rt = Arc::new(crate::runtime::store::RuntimeStore::open(temp.path().join("rt")).unwrap());
         let ctx = crate::runtime::context::ContextCoordinator::new(db.clone(), rt.clone()).unwrap();
         let arun = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());

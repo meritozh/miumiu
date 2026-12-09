@@ -1,4 +1,4 @@
-use super::super::{OperationId, TemporalFacts};
+use crate::{OperationId, TemporalFacts};
 use super::storage::*;
 use super::*;
 
@@ -126,7 +126,7 @@ impl ContextStore<'_> {
             None,
             sources,
             InformationKind::Inference,
-            TemporalFacts::observed_at(super::super::now_ms()),
+            TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
             self.content_digest(&bytes),
             None,

@@ -975,7 +975,7 @@ mod tests {
     use crate::runtime::graph::{GraphEngine, GraphStore, LlmGraphPlanner};
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
-    use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope, TemporalFacts};
+    use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
     use miumiu_contracts::model::ModelMessage;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
@@ -1047,9 +1047,9 @@ mod tests {
     impl Fixture {
         async fn new(features: FeatureSnapshot, register_context_tool: bool) -> Self {
             let temp = tempfile::tempdir().unwrap();
-            let database = Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+            let database = Arc::new(Database::create(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-            let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state())).runtime_handle();
+            let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state())).runtime_handle();
             let context = ContextCoordinator::new(database, runtime).unwrap();
             let registry = Arc::new(ToolRegistry::new());
             let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());

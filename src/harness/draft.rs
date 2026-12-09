@@ -110,7 +110,7 @@ impl AttemptCoordinator {
         let context = self.context.get()?.upgrade()?;
         let store = context
             .database
-            .context(context.access(None, mmdb::native_memory::Actor::System))
+            .context(context.access(None, mmdb::Actor::System))
             .ok()?;
         let _current = store
             .validate_current_guard(&attempt.scope.sources, None, Some(epoch))

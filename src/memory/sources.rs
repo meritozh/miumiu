@@ -1,5 +1,6 @@
 //! Content-free bindings between native evidence and its canonical runtime original.
-use mmdb::native_memory::{EvidenceId, MemoryDatabase, PurgeReceipt, RecordRef, RecordState};
+use mmdb::RecordState;
+use mmdb::memory::{EvidenceId, MemoryStore, PurgeReceipt, RecordRef};
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -119,7 +120,7 @@ fn confirm_existing(
 /// Called under the host's evidence/session gate. Recheck native erasure after
 /// resolving storage-owned bytes even when a valid pin and original still exist.
 pub fn resolve_evidence(
-    memory: &MemoryDatabase,
+    memory: &MemoryStore,
     state: &StateStore,
     evidence_id: EvidenceId,
 ) -> anyhow::Result<(CanonicalRuntimeSourcePin, Vec<u8>)> {
@@ -127,7 +128,7 @@ pub fn resolve_evidence(
 }
 
 fn resolve_evidence_with(
-    memory: &MemoryDatabase,
+    memory: &MemoryStore,
     state: &StateStore,
     evidence_id: EvidenceId,
     read: impl FnOnce(&CanonicalRuntimeSourcePin) -> anyhow::Result<Vec<u8>>,
@@ -355,10 +356,8 @@ fn read_runtime_source(
 
 #[cfg(test)]
 mod operator_source_tests {
-    use mmdb::native_memory::{
-        Actor, EvidenceClass, EvidenceLifecycle, MemoryDatabase, NewEvidence, OperationContext,
-        RecordRef, Scope, TemporalFacts,
-    };
+    use mmdb::{Actor, Database, Scope, TemporalFacts};
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence, OperationContext, RecordRef};
     use mmdb::{StateStore, StoreFormatDescriptor};
     use super::{
         persist_evidence_source_pin, resolve_evidence_with, CanonicalRuntimeSourceKind,
@@ -374,7 +373,7 @@ mod operator_source_tests {
             &StoreFormatDescriptor::new("test-state-v1").unwrap(),
         )
         .unwrap();
-        let memory = MemoryDatabase::create_context(dir.path().join("memory")).unwrap();
+        let memory = Database::create(dir.path().join("memory")).unwrap().memory();
         let original = b"only accessible to the operator";
         let id = memory
             .capture_evidence(

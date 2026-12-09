@@ -323,7 +323,7 @@ async fn start_services<B: Bundle>(
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<CoreComposition> {
     let compiled = B::compiled_features();
-    let database = Arc::new(crate::runtime::context::open_native(&paths.memory_store_dir)?);
+    let database = Arc::new(crate::runtime::context::open_database(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.set_shadow_planner(config.shadow_planner_enabled);
 
@@ -761,7 +761,7 @@ async fn start_memory(
         .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
     let inference = Arc::new(LlmMemoryInference::from_config(router.clone(), &config.llm)?);
     let memory = Arc::new(AssistantMemory::with_inference(
-        coordinator.database.clone(),
+        coordinator.database.memory(),
         store.clone(),
         inference,
     ));

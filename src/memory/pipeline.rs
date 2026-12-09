@@ -3,14 +3,17 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use mmdb::native_memory::EvidenceClass;
-use mmdb::native_memory::{
-    Actor, EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth,
-    EvidenceRevisionPin, InspectedRecord, MemoryDatabase, NewEvidence, NewProposalBundle,
-    NewProposalReview, OperationContext, OperationId, ProposalChange, ProposalDraftId,
-    ProposalEndpoint, ProposalId, ProposalReceipt, ProposalReviewFinding, ProposalReviewReceipt,
-    ProposalReviewVerdict, ProposalSourceJobId, RecallCaseId, RecordRef, RecordRevisionPin,
-    RelationKind, ReviewFindingCode, RevisionSelector, Scope, TemporalFacts, TerminalTurnStatus,
+#[cfg(test)]
+use mmdb::Database;
+use mmdb::memory::EvidenceClass;
+use mmdb::{Actor, OperationId, Scope, TemporalFacts};
+use mmdb::memory::{
+    EvidenceId, EvidenceLifecycle, EvidenceLifecycleTruth, EvidenceRevisionPin, InspectedRecord,
+    MemoryStore, NewEvidence, NewProposalBundle, NewProposalReview, OperationContext,
+    ProposalChange, ProposalDraftId, ProposalEndpoint, ProposalId, ProposalReceipt,
+    ProposalReviewFinding, ProposalReviewReceipt, ProposalReviewVerdict, ProposalSourceJobId,
+    RecallCaseId, RecordRef, RecordRevisionPin, RelationKind, ReviewFindingCode, RevisionSelector,
+    TerminalTurnStatus,
 };
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
@@ -159,7 +162,7 @@ pub(crate) fn draft_id_for_source_job(
 }
 
 pub(crate) struct MemoryPipelineWorker {
-    memory: Arc<MemoryDatabase>,
+    memory: Arc<MemoryStore>,
     runtime: Arc<RuntimeStore>,
     inference: Arc<dyn MemoryInference>,
     scoped_gates: Arc<MemoryScopeGates>,
@@ -168,7 +171,7 @@ pub(crate) struct MemoryPipelineWorker {
 impl MemoryPipelineWorker {
     #[cfg(any(test, feature = "feature-memory"))]
     pub(crate) fn new(
-        memory: Arc<MemoryDatabase>,
+        memory: Arc<MemoryStore>,
         runtime: Arc<RuntimeStore>,
         inference: Arc<dyn MemoryInference>,
         scoped_gates: Arc<MemoryScopeGates>,
@@ -203,7 +206,7 @@ impl MemoryPipelineWorker {
             .inspect_evidence(job.user_evidence_id)?
             .ok_or_else(|| anyhow::anyhow!("terminal user evidence is unavailable"))?;
         anyhow::ensure!(
-            user_evidence.availability.state == mmdb::native_memory::RecordState::Active,
+            user_evidence.availability.state == mmdb::RecordState::Active,
             "terminal user evidence is not active"
         );
         anyhow::ensure!(
@@ -248,7 +251,7 @@ impl MemoryPipelineWorker {
                     .inspect_evidence(receipt.id)?
                     .ok_or_else(|| anyhow::anyhow!("captured terminal evidence is unavailable"))?;
                 anyhow::ensure!(
-                    captured.availability.state == mmdb::native_memory::RecordState::Active
+                    captured.availability.state == mmdb::RecordState::Active
                         && captured.text.is_some(),
                     "captured terminal evidence became unavailable before source pinning"
                 );
@@ -317,7 +320,7 @@ impl MemoryPipelineWorker {
                 .memory
                 .inspect_proposal(receipt.id)?
                 .ok_or_else(|| anyhow::anyhow!("submitted pipeline proposal is unavailable"))?;
-            if proposal.header.status == mmdb::native_memory::ProposalStatus::PendingReview {
+            if proposal.header.status == mmdb::memory::ProposalStatus::PendingReview {
                 anyhow::ensure!(
                     proposal.header.revision == receipt.revision,
                     "pipeline proposal is no longer pending at its pinned revision"
@@ -507,7 +510,7 @@ impl MemoryPipelineWorker {
                 .ok_or_else(|| anyhow::anyhow!("pipeline source evidence is unavailable"))?;
             anyhow::ensure!(
                 record.availability.revision == pin.revision
-                    && record.availability.state == mmdb::native_memory::RecordState::Active,
+                    && record.availability.state == mmdb::RecordState::Active,
                 "pipeline source evidence pin is stale"
             );
             let exact_text = record.text.ok_or_else(|| {
@@ -737,7 +740,7 @@ impl TokenizedInput {
 
     fn dream_output_for_native_proposal(
         &self,
-        proposal: &mmdb::native_memory::ProposalRecord,
+        proposal: &mmdb::memory::ProposalRecord,
     ) -> anyhow::Result<DreamOutput> {
         let changes = proposal
             .changes
@@ -1093,7 +1096,7 @@ fn canonical_tool_evidence_text(
         terminal_status: terminal_status.to_string(),
         tool,
     })?;
-    if exact.len() <= mmdb::native_memory::MAX_TEXT_BYTES {
+    if exact.len() <= mmdb::memory::MAX_TEXT_BYTES {
         return Ok(exact);
     }
     Ok(serde_json::to_string(&OversizedCanonicalToolEvidence {
@@ -1127,7 +1130,7 @@ fn tool_model_view(exact_text: &str) -> String {
     }
     if let Ok(stored) = serde_json::from_str::<OversizedCanonicalToolEvidence>(exact_text) {
         if !stored.meta.payload_values_withheld
-            || stored.original_bytes <= mmdb::native_memory::MAX_TEXT_BYTES
+            || stored.original_bytes <= mmdb::memory::MAX_TEXT_BYTES
             || stored.payload_digest.is_empty()
             || stored.memory_exposure.validate().is_err()
             || stored.meta.exposed.schema_version != stored.memory_exposure.schema_version()
@@ -1356,7 +1359,7 @@ fn dream_evidence_lifecycle(value: EvidenceLifecycleTruth) -> DreamEvidenceLifec
     }
 }
 
-fn proposal_receipt(header: &mmdb::native_memory::ProposalRevisionHeader) -> ProposalReceipt {
+fn proposal_receipt(header: &mmdb::memory::ProposalRevisionHeader) -> ProposalReceipt {
     ProposalReceipt {
         id: header.id,
         revision: header.revision,
@@ -1383,10 +1386,8 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
-    use mmdb::native_memory::{
-        Actor, EvidenceClass, EvidenceLifecycle, MemoryDatabase, NewEvidence, OperationContext,
-        RecallQuery, RecordRef, Scope, TemporalFacts,
-    };
+    use mmdb::{Actor, Scope, TemporalFacts};
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryStore, NewEvidence, OperationContext, RecallQuery, RecordRef};
     use mmdb::StateStore;
 
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason, TaskType};
@@ -1407,11 +1408,11 @@ mod tests {
     const ERROR_SECRET: &str = "ERROR_SECRET_b961409c";
     const SECRET_POINTER_VALUE: &str = "pointer-value-9281";
 
-    fn test_worker(memory: &Arc<MemoryDatabase>, runtime: &Arc<RuntimeStore>, inference: Arc<dyn MemoryInference>) -> MemoryPipelineWorker {
+    fn test_worker(memory: &Arc<MemoryStore>, runtime: &Arc<RuntimeStore>, inference: Arc<dyn MemoryInference>) -> MemoryPipelineWorker {
         MemoryPipelineWorker::new(memory.clone(), runtime.clone(), inference, Arc::new(MemoryScopeGates::default()))
     }
 
-    fn assert_no_semantic_hits(memory: &MemoryDatabase, query: &str) {
+    fn assert_no_semantic_hits(memory: &MemoryStore, query: &str) {
         assert!(memory
             .recall(RecallQuery { text: query.into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 })
             .unwrap()
@@ -1537,16 +1538,16 @@ mod tests {
         }
     }
 
-    async fn create_fixture(malformed: bool) -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
+    async fn create_fixture(malformed: bool) -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
         create_fixture_with_user_text(malformed, "I prefer jasmine tea").await
     }
 
     async fn create_fixture_with_user_text(
         malformed: bool,
         user_text: &str,
-    ) -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
+    ) -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
         let runtime = Arc::new(RuntimeStore::new(Arc::new(
             StateStore::open_path(temp.path().join("runtime"), 0, &crate::runtime::store::runtime_store_format()).unwrap(),
         )));
@@ -1609,7 +1610,7 @@ mod tests {
 
             worker.process(&job, &mut state, |_| Ok(())).await.unwrap();
             assert!(state.is_complete());
-            assert_eq!(memory.proposal_by_source_job(job.source_job_id()).unwrap().unwrap().header.status, mmdb::native_memory::ProposalStatus::NeedsUser);
+            assert_eq!(memory.proposal_by_source_job(job.source_job_id()).unwrap().unwrap().header.status, mmdb::memory::ProposalStatus::NeedsUser);
             assert!(inference.dream_calls.load(Ordering::SeqCst) == 1 && inference.lawyer_calls.load(Ordering::SeqCst) == 1);
             assert_no_semantic_hits(&memory, "user prefers jasmine tea");
         }
@@ -1655,13 +1656,13 @@ mod tests {
 
     #[test]
     fn relation_candidates_expose_tokenized_endpoints_and_temporal_state() {
-        use mmdb::native_memory::{
+        use mmdb::memory::{
             AdjudicationAuthority, AppliedRecord, EvidenceRevisionPin, NewProposalBundle, NewProposalReview,
             ProposalAdjudication, ProposalChange, ProposalDecision, ProposalDraftId, ProposalEndpoint,
             ProposalReviewVerdict, ProposalSourceJobId, RecallQuery, RecordRevisionPin, RememberUserClaim,
         };
         let temp = tempfile::tempdir().unwrap();
-        let memory = MemoryDatabase::create_context(temp.path().join("memory")).unwrap();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
         let claim = |text: &str, ts: i64| memory.remember_user_claim(OperationContext::new(Actor::User), RememberUserClaim {
             domain: ClaimDomain::UserNote, scope: Scope::Personal, temporal: TemporalFacts::observed_at(ts),
             evidence_text: text.into(), proposition: text.into(),
@@ -1768,7 +1769,7 @@ mod tests {
         for index in 0..70 {
             let id = format!("tool-many-{index:03}");
             let payload = if index == 69 {
-                format!("PAYLOAD_SECRET_{index:03}{}", "z".repeat(mmdb::native_memory::MAX_TEXT_BYTES + 1_024))
+                format!("PAYLOAD_SECRET_{index:03}{}", "z".repeat(mmdb::memory::MAX_TEXT_BYTES + 1_024))
             } else {
                 format!("PAYLOAD_SECRET_{index:03}")
             };
@@ -1804,7 +1805,7 @@ mod tests {
             .filter_map(|record| record.text)
             .find(|text| text.contains("\"payloadValuesWithheld\":true"))
             .unwrap();
-        assert!(oversized_projection.len() <= mmdb::native_memory::MAX_TEXT_BYTES && oversized_projection.contains("\"originalBytes\":"));
+        assert!(oversized_projection.len() <= mmdb::memory::MAX_TEXT_BYTES && oversized_projection.contains("\"originalBytes\":"));
         let proposal = memory.proposal_by_source_job(job.source_job_id()).unwrap().unwrap();
         assert!(proposal.source_evidence.len() == MAX_INFERENCE_EVIDENCE && proposal.source_evidence[0].id == user_id);
         assert!(proposal.source_evidence.contains(state.source_evidence.last().unwrap()));

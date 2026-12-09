@@ -1,10 +1,10 @@
-use super::super::{RecordState, Scope};
+use crate::{RecordState, Scope};
 use super::storage::*;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 fn terms(text: &str) -> BTreeSet<String> {
-    super::super::tokenize(text, false).into_iter().collect()
+    crate::lexical::tokenize(text, false).into_iter().collect()
 }
 
 fn posting_prefix(owner: &str, scope: &Scope, term: [u8; 32]) -> ContextResult<Vec<u8>> {

@@ -22,7 +22,7 @@ use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::run::RunContext;
 use crate::runtime::store::RuntimeStore;
 use mmdb::context::*;
-use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope};
+use mmdb::{Actor, Database, OperationId, Scope};
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +47,7 @@ pub(crate) struct ExecutionHistory {
 
 pub struct ContextCoordinator {
     presentations: broadcast::Sender<ConversationEvent>,
-    pub(crate) database: Arc<MemoryDatabase>,
+    pub(crate) database: Arc<Database>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
     write: Mutex<()>,
@@ -59,7 +59,7 @@ pub struct ContextCoordinator {
 
 impl ContextCoordinator {
     pub fn new(
-        database: Arc<MemoryDatabase>,
+        database: Arc<Database>,
         runtime: Arc<RuntimeStore>,
     ) -> anyhow::Result<Arc<Self>> {
         database.context(ContextAccess::new(OWNER, Actor::System))?;
@@ -500,11 +500,11 @@ pub(crate) fn bounded_text(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-pub(crate) fn open_native(path: impl AsRef<std::path::Path>) -> anyhow::Result<MemoryDatabase> {
+pub(crate) fn open_database(path: impl AsRef<std::path::Path>) -> anyhow::Result<Database> {
     let path = path.as_ref();
     Ok(match std::fs::symlink_metadata(path) {
-        Ok(_) => MemoryDatabase::open_context(path)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryDatabase::create_context(path)?,
+        Ok(_) => Database::open(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Database::create(path)?,
         Err(e) => return Err(e.into()),
     })
 }

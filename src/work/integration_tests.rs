@@ -156,7 +156,7 @@ fn ready_order_work_context_and_intake_boundaries() {
     drop(content);
     let f = f.reopen();
     assert_eq!(f.work.context.owned(id, &first.pin).unwrap().pin, first.pin);
-    let replacement = Arc::new(MemoryDatabase::create_context(f.dir.path().join("new-era")).unwrap());
+    let replacement = Arc::new(Database::create(f.dir.path().join("new-era")).unwrap());
     let switched = super::open_runtime(f.dir.path(), f.runtime.clone(), replacement, "local-user").unwrap();
     assert!(matches!(switched.context.owned(id, &first.pin), Err(WorkError::SourceUnavailable(_))));
 
@@ -324,7 +324,7 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_drains_disconnected_work_and_context_writers() {
     use mmdb::context::{ContextAccess, HistoryInput, HistoryKind};
-    use mmdb::native_memory::Actor;
+    use mmdb::Actor;
     let f = Fixture::new();
     let (rt, ctx, _, _, driver) = boot_driver(&f, 1, MockModel::default()).await;
     let wid = rt.create(features(), create_request(&f)).unwrap().work_id;
@@ -341,7 +341,7 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
     let ccaller = tokio::spawn(async move {
         cwriter.call(ContextAccess::new("local-user", Actor::System), move |store| {
             c_in_tx.send(()).unwrap(); c_rel_rx.recv().unwrap();
-            store.append_history(OperationId::new(), HistoryInput { session: "cancelled-writer".into(), event_id: "e".into(), scope: mmdb::native_memory::Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, sources: vec![], expected_sequence: None }, b"ok".as_slice())
+            store.append_history(OperationId::new(), HistoryInput { session: "cancelled-writer".into(), event_id: "e".into(), scope: mmdb::Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, sources: vec![], expected_sequence: None }, b"ok".as_slice())
         }).await
     });
     w_in_rx.await.unwrap(); c_in_rx.await.unwrap();

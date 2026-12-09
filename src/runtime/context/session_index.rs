@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 #[derive(Serialize, PartialEq, Eq, Clone)]
 struct Revision {
-    era: mmdb::native_memory::EraId,
+    era: mmdb::EraId,
     position: u64,
     availability: u64,
 }

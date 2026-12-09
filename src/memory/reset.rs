@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use mmdb::context::CONTEXT_STORE_FORMAT_ID;
+use mmdb::DATABASE_FORMAT_ID;
 use mmdb::store_format::{commit_reset, ResetCommitReceipt, ResetPlan, ResetSafety, StoreEraId};
 
 use crate::memory::paths::RuntimePaths;
@@ -63,7 +63,7 @@ pub fn preview_memory_reset(
     let safety = ResetSafety::for_current_process(workspace_roots.to_vec())?;
     let plan = ResetPlan::build(
         &[PathBuf::from(&paths.memory_store_dir)],
-        CONTEXT_STORE_FORMAT_ID,
+        DATABASE_FORMAT_ID,
         SystemTime::now(),
         RESET_PREVIEW_TTL,
         &safety,
@@ -125,7 +125,7 @@ pub fn commit_memory_reset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mmdb::native_memory::MemoryDatabase;
+    use mmdb::Database;
     use mmdb::StateStore;
 
     fn reset_fixture() -> (tempfile::TempDir, RuntimePaths, String) {
@@ -133,7 +133,7 @@ mod tests {
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let paths = RuntimePaths::resolve(root.join("client").to_str().unwrap());
         std::fs::create_dir_all(&paths.state_dir).unwrap();
-        let old_era = MemoryDatabase::create_context(&paths.memory_store_dir)
+        let old_era = Database::create(&paths.memory_store_dir)
             .unwrap()
             .era_id()
             .to_string();
@@ -163,7 +163,7 @@ mod tests {
             "{error}"
         );
         assert_eq!(
-            MemoryDatabase::open_context(&paths.memory_store_dir)
+            Database::open(&paths.memory_store_dir)
                 .unwrap()
                 .era_id()
                 .to_string(),
@@ -199,7 +199,7 @@ mod tests {
         assert_eq!(receipt.new_store_era_id(), preview.new_store_era_id());
         assert!(receipt.quarantine_path().is_dir());
         assert_eq!(
-            MemoryDatabase::open_context(&paths.memory_store_dir)
+            Database::open(&paths.memory_store_dir)
                 .unwrap()
                 .era_id()
                 .to_string(),

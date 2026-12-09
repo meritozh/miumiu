@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn coordinator() -> (tempfile::TempDir, Arc<ContextCoordinator>) {
     let tmp = tempfile::tempdir().unwrap();
-    let database = Arc::new(MemoryDatabase::create_context(tmp.path().join("context")).unwrap());
+    let database = Arc::new(Database::create(tmp.path().join("context")).unwrap());
     let runtime = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
     (tmp, ContextCoordinator::new(database, runtime).unwrap())
 }
@@ -69,7 +69,7 @@ fn note_input(type_pin: RecordPin, text: &str, sources: Vec<RecordPin>, info: In
         properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
         sources,
         information: info,
-        temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+        temporal: mmdb::TemporalFacts::observed_at(1),
     }
 }
 
@@ -448,7 +448,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
         type_pin: kind, scope: Scope::Personal,
         properties: std::collections::BTreeMap::from([("text".into(), json!("old decision")), ("evidence".into(), serde_json::to_value(&active.user.pin).unwrap())]),
         sources: vec![active.user.pin.clone()], information: InformationKind::Inference,
-        temporal: mmdb::native_memory::TemporalFacts::observed_at(1),
+        temporal: mmdb::TemporalFacts::observed_at(1),
     };
     let old = store.save_object(OperationId::new(), input.clone()).unwrap().pin;
     let reg = registry(32, Arc::new(AtomicUsize::new(0)));
@@ -487,7 +487,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
     drop(store);
     drop((snap, reg, tool, active, coordinator));
     let recovered = ContextCoordinator::new(
-        Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap()),
+        Arc::new(Database::open(tmp.path().join("context")).unwrap()),
         Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap()),
     ).unwrap();
     assert_eq!(recovered.recover_interrupted().await.unwrap(), 0);
@@ -700,7 +700,7 @@ async fn clear_and_undo_preserve_originals_and_advance_dialogue_revision() {
     let orig = coordinator.read_payload(second.user.pin.clone(), 0, 8192).await.unwrap().bytes;
     drop((first, second, coordinator));
     let reopened = ContextCoordinator::new(
-        Arc::new(MemoryDatabase::open_context(tmp.path().join("context")).unwrap()),
+        Arc::new(Database::open(tmp.path().join("context")).unwrap()),
         Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap()),
     ).unwrap();
     assert_eq!(reopened.dialogue_revision("undo-clear").unwrap(), after_undo_rev);

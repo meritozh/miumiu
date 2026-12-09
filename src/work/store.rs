@@ -2,7 +2,7 @@ use super::model::*;
 #[cfg(feature = "feature-work")]
 use miumiu_core::WorkId;
 #[cfg(feature = "feature-work")]
-use mmdb::native_memory::OperationId;
+use mmdb::OperationId;
 #[cfg(feature = "feature-work")]
 use mmdb::{StateMutation, StatePage};
 use mmdb::StateStore;

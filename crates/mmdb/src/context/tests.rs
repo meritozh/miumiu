@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, RecordState, Scope, TemporalFacts};
+use crate::{Actor, OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -46,7 +46,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
     let mut input = history_input("continuous-session", "message-1", HistoryKind::AssistantMessage);
     input.expected_sequence = Some(0);
     let expected = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         let store = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
         store.parts.fail_commit_ack.store(true, Ordering::SeqCst);
         let error = store
@@ -55,7 +55,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
         assert!(matches!(error, ContextError::CommitUnknown(id) if id == operation));
         store.operation_receipt(operation).unwrap().unwrap()
     };
-    let db = MemoryDatabase::open_context(&root).unwrap();
+    let db = Database::open(&root).unwrap();
     let store = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
     assert_eq!(store.operation_receipt(operation).unwrap(), Some(expected.clone()));
     assert_eq!(
@@ -71,7 +71,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
 #[test]
 fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(dir.path().join("context")).unwrap();
+    let db = Database::create(dir.path().join("context")).unwrap();
     let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
     let receipt = store
         .append_history(
@@ -93,7 +93,7 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
 #[test]
 fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(dir.path().join("context")).unwrap();
+    let db = Database::create(dir.path().join("context")).unwrap();
     let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
     let ty = def(&store, "fact", TypeKind::Object);
     let rel_ty = def(

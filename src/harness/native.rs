@@ -51,7 +51,7 @@ impl NativeAttempt {
         let owner = &ctx.coordinator;
         let store = owner
             .database
-            .context(owner.access(Some(&ctx.run), mmdb::native_memory::Actor::System))?;
+            .context(owner.access(Some(&ctx.run), mmdb::Actor::System))?;
         let _sources = store.validate_current_guard(&pins, None, Some(epoch))?;
         self.check()?;
         commit()

@@ -8,7 +8,7 @@ use crate::{
     tools::types::{DerivedToolOutput, Tool, ToolHandler, ToolInvocationContext},
 };
 use anyhow::{ensure, Context, Result};
-use mmdb::{context::RecordPin, native_memory::Actor};
+use mmdb::{context::RecordPin, Actor};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};

@@ -657,17 +657,16 @@ mod tests {
     use crate::memory::system::AssistantMemory;
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
-    use mmdb::native_memory::{
-        Actor, ClaimId, EvidenceId, MemoryDatabase, OperationId, RecordRef, Scope, TemporalFacts,
-    };
+    use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
+    use mmdb::memory::{ClaimId, EvidenceId, RecordRef};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sleeping_script_cannot_dispatch_after_its_graph_attempt_stops() {
         let temp = tempfile::tempdir().unwrap();
         let database =
-            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+            Arc::new(Database::create(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+        let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state()))
             .runtime_handle();
 
         let registry = Arc::new(ToolRegistry::new());
@@ -721,9 +720,9 @@ mod tests {
     async fn context_inspect_tool_call_original_and_script_output_follow_source_purge() {
         let temp = tempfile::tempdir().unwrap();
         let database =
-            Arc::new(MemoryDatabase::create_context(temp.path().join("context")).unwrap());
+            Arc::new(Database::create(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.clone(), runtime.shared_state()))
+        let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state()))
             .runtime_handle();
         let context = ContextCoordinator::new(database, runtime).unwrap();
         let registry = Arc::new(ToolRegistry::new());

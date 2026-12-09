@@ -1,4 +1,4 @@
-use super::super::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -243,7 +243,7 @@ impl ContextStore<'_> {
             provenance: self.provenance(),
             information,
             temporal,
-            recorded_at_ms: super::super::now_ms(),
+            recorded_at_ms: crate::now_ms(),
             payload: PayloadDescriptor {
                 revision: pin.revision,
                 bytes,

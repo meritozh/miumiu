@@ -146,7 +146,7 @@ impl Drop for DispatchObservation {
     }
 }
 
-fn working_identity(db: &MemoryDatabase, access: &ContextAccess) -> Result<String> {
+fn working_identity(db: &Database, access: &ContextAccess) -> Result<String> {
     let run = access.run.as_deref().context("working context requires a run")?;
     let session = access.session.as_deref().context("working context requires a session")?;
     let _ = db.context(access.clone())?;
@@ -157,7 +157,7 @@ fn working_identity(db: &MemoryDatabase, access: &ContextAccess) -> Result<Strin
     ))
 }
 
-fn check_snapshot(db: &MemoryDatabase, snapshot: &RunSnapshot, access: &ContextAccess) -> Result<()> {
+fn check_snapshot(db: &Database, snapshot: &RunSnapshot, access: &ContextAccess) -> Result<()> {
     ensure!(snapshot.schema == SCHEMA && snapshot.revision > 0, "unsupported working-context revision");
     ensure!(
         snapshot.era == db.era_id()
@@ -172,7 +172,7 @@ fn check_snapshot(db: &MemoryDatabase, snapshot: &RunSnapshot, access: &ContextA
     Ok(())
 }
 
-fn resolve_snapshot(db: &MemoryDatabase, access: &ContextAccess, snapshot: RunSnapshot) -> Result<WorkingView> {
+fn resolve_snapshot(db: &Database, access: &ContextAccess, snapshot: RunSnapshot) -> Result<WorkingView> {
     let ctx = db.context(access.clone())?;
     let confirmed_checkpoint = match &snapshot.checkpoint {
         Some(pin) => match ctx.read(pin)?.body {
@@ -186,7 +186,7 @@ fn resolve_snapshot(db: &MemoryDatabase, access: &ContextAccess, snapshot: RunSn
 }
 
 pub(super) fn load_snapshot(
-    db: &MemoryDatabase,
+    db: &Database,
     state: &StateStore,
     access: &ContextAccess,
     revision: Option<u64>,
@@ -209,7 +209,7 @@ pub(super) fn load_snapshot(
 }
 
 pub(super) fn apply_boundary(
-    db: &MemoryDatabase,
+    db: &Database,
     state: &StateStore,
     access: &ContextAccess,
     boundary: Boundary,

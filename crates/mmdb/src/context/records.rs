@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, RecordState, Scope};
+use crate::{Actor, OperationId, RecordState, Scope};
 use super::storage::*;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,7 +128,11 @@ impl ContextStore<'_> {
             RecordKind::Object
         };
         let revising = expected.as_ref().map(|p| &p.record);
-        input.temporal.validate()?;
+        if !input.temporal.has_valid_interval() {
+            return Err(ContextError::InvalidInput(
+                "valid time must use a non-empty [from, to) interval".into(),
+            ));
+        }
         self.validate_sources(&input.scope, &input.sources, input.information, revising)?;
         if definition.scope != input.scope && definition.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);
@@ -299,7 +303,7 @@ impl ContextStore<'_> {
         header.pin = pin.clone();
         header.state = state;
         header.provenance = self.provenance();
-        header.recorded_at_ms = super::super::now_ms();
+        header.recorded_at_ms = crate::now_ms();
         let mut batch = self.db.durable_batch();
         let epoch = self.advance_availability_epoch(&mut batch)?;
         if state == RecordState::Purged || header.history.is_some() {

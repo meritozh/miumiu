@@ -283,7 +283,7 @@ async fn tool_source(
         let id = call_id.to_owned();
         if let Ok((call, output)) = context
             .call(
-                context.access(None, mmdb::native_memory::Actor::System),
+                context.access(None, mmdb::Actor::System),
                 move |store| store.tool_history(&session_owned, &id),
             )
             .await

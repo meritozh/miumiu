@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-pub use mmdb::native_memory::{
-    ClaimDomain, EntityKind, EvidenceClass, RecordState, RelationKind, Scope, TemporalFacts,
+pub use mmdb::memory::{
+    ClaimDomain, EntityKind, EvidenceClass, RelationKind,
     TerminalTurnStatus,
 };
+pub use mmdb::{RecordState, Scope, TemporalFacts};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_INFERENCE_EVIDENCE: usize = 64;

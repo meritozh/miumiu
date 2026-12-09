@@ -2,7 +2,7 @@ use super::{model::*, WorkRuntime};
 use crate::runtime::store::RuntimeStore;
 use miumiu_core::{FeatureSnapshot, WorkBinding, WorkId};
 use mmdb::context::{ContextAccess, HistoryInput, HistoryKind, RecordPin};
-use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope};
+use mmdb::{Actor, Database, OperationId, Scope};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -13,7 +13,7 @@ struct Fixture {
     dir: tempfile::TempDir,
     work: Arc<WorkRuntime>,
     runtime: Arc<RuntimeStore>,
-    db: Arc<MemoryDatabase>,
+    db: Arc<Database>,
 }
 struct Round {
     binding: WorkBinding,
@@ -24,7 +24,7 @@ struct Round {
 pub(super) fn open_runtime(
     dir: &std::path::Path,
     runtime: Arc<RuntimeStore>,
-    db: Arc<MemoryDatabase>,
+    db: Arc<Database>,
     owner: &str,
 ) -> WorkResult<Arc<WorkRuntime>> {
     let sandbox = crate::tools::sandbox::Sandbox::new(dir.to_owned(), Default::default()).unwrap();
@@ -69,7 +69,7 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
-        let db = Arc::new(MemoryDatabase::create_context(dir.path().join("context")).unwrap());
+        let db = Arc::new(Database::create(dir.path().join("context")).unwrap());
         let work = open_runtime(dir.path(), runtime.clone(), db.clone(), "local-user").unwrap();
         Self { dir, work, runtime, db }
     }
@@ -81,7 +81,7 @@ impl Fixture {
         let Self { dir, work, runtime, db } = self;
         drop((work, runtime, db));
         let runtime = Arc::new(RuntimeStore::open(dir.path().join("state")).unwrap());
-        let db = Arc::new(MemoryDatabase::open_context(dir.path().join("context")).unwrap());
+        let db = Arc::new(Database::open(dir.path().join("context")).unwrap());
         let work = open_runtime(dir.path(), runtime.clone(), db.clone(), "local-user").unwrap();
         Self { dir, work, runtime, db }
     }

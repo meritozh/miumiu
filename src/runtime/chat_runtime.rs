@@ -1675,7 +1675,7 @@ mod tests {
     use crate::runtime::run::RunStatus;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
-    use mmdb::native_memory::MemoryDatabase;
+    use mmdb::Database;
     use miumiu_contracts::model::ModelMessage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -1865,7 +1865,7 @@ mod tests {
         let (wakeups, mut receiver) = mpsc::channel(1);
         wake_memory_worker_after_operator_response(
             &MemoryResponse::OutboxJobRetried {
-                operation_id: mmdb::native_memory::OperationId::new(),
+                operation_id: mmdb::OperationId::new(),
                 job: MemoryOutboxJob {
                     job_id: "job-1".into(), run_id: "run-1".into(), session_id: "session-1".into(),
                     state: MemoryOutboxJobState::PendingProcessing, outbox_revision: 2,
@@ -1891,12 +1891,12 @@ mod tests {
             async fn lawyer(&self, _: &LawyerInput) -> anyhow::Result<LawyerOutput> { anyhow::bail!("unused") }
         }
         let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let db = Arc::new(Database::create(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let done = Arc::new(tokio::sync::Notify::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let job_count = crate::memory::system::MAX_DRAIN_BATCH * 3 + 1;
-        let memory = Arc::new(AssistantMemory::with_inference(db, store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
+        let memory = Arc::new(AssistantMemory::with_inference(db.memory(), store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
         for i in 0..job_count {
             memory.enqueue_turn_job("session-1", &format!("startup-backlog-{i:03}"), &format!("item {i}"),
                 TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, Vec::new()).await.unwrap();
@@ -2033,7 +2033,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&runtime_state), 1);
         drop(runtime_state);
         assert_ne!(paths.runtime_store_dir, paths.memory_store_dir);
-        drop(mmdb::native_memory::MemoryDatabase::open_context(&paths.memory_store_dir).unwrap());
+        drop(mmdb::Database::open(&paths.memory_store_dir).unwrap());
 
         let reopened = build_runtime(&tmp).await;
         assert!(reopened.default_session().agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
@@ -2087,7 +2087,7 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         const SKILL_ONLY: &str = "skill-only-preference-x9q";
         runtime.execute_operator_memory(OperatorMemoryCommand::RememberUserClaim {
-            operation_id: mmdb::native_memory::OperationId::new(), domain: UserClaimDomain::Preference,
+            operation_id: mmdb::OperationId::new(), domain: UserClaimDomain::Preference,
             evidence_text: SKILL_ONLY.into(), proposition: SKILL_ONLY.into(), observed_at_ms: mmdb::now_ms(),
         }).await.unwrap();
         let observed = Arc::new(StdMutex::new(None));

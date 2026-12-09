@@ -10,7 +10,7 @@ use crate::runtime::{
     conversation::*,
 };
 use miumiu_core::WorkId;
-use mmdb::{context::WriteReceipt, native_memory::OperationId};
+use mmdb::{context::WriteReceipt, OperationId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 
