@@ -42,7 +42,7 @@ impl RuntimePaths {
             config: s(&root_path.join("config.json")),
             state_dir: s(&state_dir),
             runtime_store_dir: s(&state_dir.join("runtime-context-v1")),
-            memory_store_dir: s(&state_dir.join("context-v1")),
+            memory_store_dir: s(&state_dir.join("content-v2")),
             data_dir: s(&data_dir),
             plugins_data_dir: s(&data_dir.join("plugins")),
             agents_dir: s(&root_path.join("agents")),
@@ -104,7 +104,7 @@ mod tests {
             ],
             [
                 "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2",
-                "/tmp/miumiu/state-v2/runtime-context-v1", "/tmp/miumiu/state-v2/context-v1",
+                "/tmp/miumiu/state-v2/runtime-context-v1", "/tmp/miumiu/state-v2/content-v2",
                 "/tmp/miumiu/data", "/tmp/miumiu/data/plugins",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
                 "/tmp/miumiu/run/miumiu.pid", "/tmp/miumiu/run/daemon.log",

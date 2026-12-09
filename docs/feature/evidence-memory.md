@@ -114,7 +114,7 @@ Clearing a conversation view preserves the original history records.
 
 ### Reset
 
-`miumiu memory reset` replaces the entire closed `state-v2/context-v1` store, including
+`miumiu memory reset` replaces the entire closed `state-v2/content-v2` store, including
 original history, ontology records, checkpoints and actions. It preserves the
 physical `state-v2/runtime-context-v1` execution store, including run and effect
 identities, while invalidating old content projections and pending context writes. The
@@ -127,6 +127,11 @@ while the service owns the stores, then displays:
 - preview expiry;
 - the full confirmation digest; and
 - the quarantine behavior.
+
+The content store uses the `mmdb-content-v2` format. A previous
+`state-v2/context-v1` directory stays at its original path. Opening the new
+content store starts a fresh era, and the runtime store invalidates content
+references from earlier eras.
 
 The operator must type the complete digest. The MMDB store-format transaction uses a reset
 journal, acquires the store lease, revalidates the plan, moves the old era to a

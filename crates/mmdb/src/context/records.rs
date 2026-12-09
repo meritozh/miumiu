@@ -1,5 +1,5 @@
 use crate::{Actor, OperationId, RecordState};
-use super::storage::*;
+use super::storage::table_key;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -117,8 +117,9 @@ impl ContextStore<'_> {
         self.replace_postings(&mut batch, &header, None)?;
         self.replace_adjacency(&mut batch, Some(&previous), &header)?;
         if state == RecordState::Purged {
-            for entry in self.parts.payloads.prefix(record_key(&pin.record)) {
-                batch.remove(&self.parts.payloads, entry?.0);
+            let prefix = table_key(&pin.record).into_bytes();
+            for entry in self.db.records.payloads.prefix(prefix) {
+                batch.remove(&self.db.records.payloads, entry?.0);
             }
         }
         self.commit_operation(

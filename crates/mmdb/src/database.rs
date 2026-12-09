@@ -1,5 +1,6 @@
 use crate::context::ContextPartitions;
 use crate::memory::MemoryStore;
+use crate::record_table::RecordTable;
 use crate::store_format::{
     require_managed_store, StoreEraId, StoreFormatError, StoreLease, StoreManifest,
 };
@@ -11,7 +12,7 @@ use std::{fs, io, path::Path, sync::Arc};
 use ulid::Ulid;
 
 /// The on-disk format shared by Context and Memory.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-context-v1";
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v2";
 
 pub(crate) const MEMORY_INDEX_PARTITION: &str = "native_indexes_v2";
 pub(crate) const DATABASE_METADATA_KEY: u8 = 0x09;
@@ -104,9 +105,11 @@ impl Database {
             )));
         }
         let context = ContextPartitions::open(&keyspace)?;
+        let records = RecordTable::open(&keyspace)?;
         let storage = Arc::new(Storage {
             keyspace,
             context,
+            records,
             era_id: EraId(era_ulid),
             digest_key: metadata.digest_key,
             write_lock: Mutex::new(()),
@@ -131,6 +134,7 @@ impl Database {
 pub(crate) struct Storage {
     pub(crate) keyspace: Keyspace,
     pub(crate) context: ContextPartitions,
+    pub(crate) records: RecordTable,
     pub(crate) era_id: EraId,
     pub(crate) digest_key: [u8; 32],
     pub(crate) write_lock: Mutex<()>,

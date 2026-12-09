@@ -82,9 +82,9 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
         )
         .unwrap();
     let key = storage::payload_key(&receipt.pin, 0);
-    let mut bytes = store.parts.payloads.get(&key).unwrap().unwrap().to_vec();
+    let mut bytes = store.db.records.payloads.get(&key).unwrap().unwrap().to_vec();
     bytes[32] ^= 1;
-    store.parts.payloads.insert(key, bytes).unwrap();
+    store.db.records.payloads.insert(key, bytes).unwrap();
     assert!(matches!(
         store.read_payload(&receipt.pin, 0, 32),
         Err(ContextError::Corrupt(_))

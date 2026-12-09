@@ -14,6 +14,7 @@ use crate::context::{ContextAccess, ContextError, ContextResult, ContextStore, R
 use crate::database::{open_partition, Storage};
 use crate::lexical::tokenize;
 use crate::record::id_type;
+use crate::record_table::{Head as HeadMeta, RecordKey};
 use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
 use fjall::PartitionHandle;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -22,10 +23,7 @@ use std::io;
 use std::sync::Arc;
 use ulid::Ulid;
 
-const PART_REVISIONS: &str = "native_revisions_v2";
-const PART_HEADS: &str = "native_heads_v2";
 const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
-const PART_PAYLOADS: &str = "native_erasable_payloads_v1";
 const PART_LEXICAL_POSTINGS: &str = "native_lexical_postings_v1";
 
 const IDX_PROPOSAL_SOURCES: u8 = 0x01;
@@ -95,6 +93,8 @@ pub enum MemoryError {
     Codec(#[from] serde_json::Error),
     #[error(transparent)]
     Source(#[from] ContextError),
+    #[error(transparent)]
+    Database(#[from] crate::DatabaseError),
     #[error("corrupt native memory store: {0}")]
     Corrupt(String),
     #[error("record not found: {0:?}")]
@@ -958,13 +958,6 @@ pub struct RetractionReceipt {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct HeadMeta {
-    scope: Scope,
-    state: RecordState,
-    revision: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StoredOperation {
     digest: [u8; 32],
     receipt: serde_json::Value,
@@ -1019,11 +1012,8 @@ impl ScopedMemory<'_> {
 
 pub struct MemoryStore {
     storage: Arc<Storage>,
-    revisions: PartitionHandle,
-    heads: PartitionHandle,
     indexes: PartitionHandle,
     artifact_snapshot_blobs: PartitionHandle,
-    payloads: PartitionHandle,
     lexical_postings: PartitionHandle,
 }
 
@@ -1034,11 +1024,8 @@ impl MemoryStore {
     ) -> crate::database::Result<Self> {
         let keyspace = &storage.keyspace;
         Ok(Self {
-            revisions: open_partition(keyspace, PART_REVISIONS)?,
-            heads: open_partition(keyspace, PART_HEADS)?,
             indexes,
             artifact_snapshot_blobs: open_partition(keyspace, PART_ARTIFACT_SNAPSHOT_BLOBS)?,
-            payloads: open_partition(keyspace, PART_PAYLOADS)?,
             lexical_postings: open_partition(keyspace, PART_LEXICAL_POSTINGS)?,
             storage,
         })
@@ -1169,7 +1156,7 @@ impl MemoryStore {
         let text = if availability.state == RecordState::Purged || !self.original_available(&header, false)? {
             None
         } else {
-            get_payload(&self.payloads, RecordRef::Evidence(id))?
+            get_payload(&self.storage.records.payloads, RecordRef::Evidence(id))?
         };
         Ok(Some(EvidenceRecord {
             header,
@@ -1258,7 +1245,7 @@ impl MemoryStore {
     ) -> MemoryResult<Option<H>> {
         let (rev, strict) = match revision {
             Some(r) => (r, false),
-            None => match get_decoded::<HeadMeta>(&self.heads, record_key(record))? {
+            None => match self.storage.records.head(table_key(record))? {
                 Some(m) => (m.revision, true),
                 None => return Ok(None),
             },
@@ -1286,7 +1273,7 @@ impl MemoryStore {
         let label = if availability.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, record)?
+            get_payload(&self.storage.records.payloads, record)?
         };
         Ok(Some(ArtifactCollectionRecord {
             header,
@@ -1310,7 +1297,7 @@ impl MemoryStore {
             if availability.state == RecordState::Purged {
                 None
             } else {
-                get_decoded(&self.payloads, payload_key(record))?
+                get_decoded(&self.storage.records.payloads, payload_key(record))?
             };
         Ok(Some(ArtifactSnapshotRecord {
             header,
@@ -1401,7 +1388,7 @@ impl MemoryStore {
         let text = if availability.state == RecordState::Purged {
             None
         } else {
-            get_payload(&self.payloads, record)?
+            get_payload(&self.storage.records.payloads, record)?
         };
         Ok(Some(ArtifactPassageRecord {
             header,
@@ -1444,7 +1431,7 @@ impl MemoryStore {
         let record = RecordRef::ArtifactCollection(id);
         let mut batch = self.storage.durable_batch();
         self.put_initial_versioned(&mut batch, record, id, &header, scope, recorded_at_ms, operation.id)?;
-        batch.insert(&self.payloads, payload_key(record), input.label.as_bytes());
+        batch.insert(&self.storage.records.payloads, payload_key(record), input.label.as_bytes());
         let audit = self.new_audit_event(
             operation,
             AuditAction::ArtifactCollectionCreated,
@@ -1527,7 +1514,7 @@ impl MemoryStore {
             operation.id,
         )?;
         batch.insert(
-            &self.payloads,
+            &self.storage.records.payloads,
             payload_key(snapshot_ref),
             encode(&ArtifactSnapshotPayload {
                 media_type: input.media_type.clone(),
@@ -1655,7 +1642,7 @@ impl MemoryStore {
                 recorded_at_ms,
                 operation.id,
             )?;
-            batch.insert(&self.payloads, payload_key(passage_ref), passage.text.as_bytes());
+            batch.insert(&self.storage.records.payloads, payload_key(passage_ref), passage.text.as_bytes());
             self.stage_evidence(
                 &mut batch,
                 &EvidenceHeader {
@@ -2027,7 +2014,7 @@ impl MemoryStore {
         {
             None
         } else {
-            get_payload(&self.payloads, record)?
+            get_payload(&self.storage.records.payloads, record)?
         };
         Ok(Some(ClaimRecord {
             header,
@@ -2051,7 +2038,7 @@ impl MemoryStore {
         {
             None
         } else {
-            get_decoded::<RelationPayload>(&self.payloads, payload_key(record))?
+            get_decoded::<RelationPayload>(&self.storage.records.payloads, payload_key(record))?
         };
         Ok(Some(SemanticRelationRecord {
             header,
@@ -2072,7 +2059,7 @@ impl MemoryStore {
         let payload: Option<EntityPayload> = if self.evidence_originals_available(
             header.evidence_ids.iter().copied(), false,
         )? {
-            get_decoded(&self.payloads, payload_key(record))?
+            get_decoded(&self.storage.records.payloads, payload_key(record))?
         } else {
             None
         };
@@ -2097,7 +2084,7 @@ impl MemoryStore {
         let Some(header) = self.inspect_revisioned(record, revision, "proposal")? else {
             return Ok(None);
         };
-        let mut payload: Option<ProposalPayload> = get_decoded(&self.payloads, payload_key(record))?;
+        let mut payload: Option<ProposalPayload> = get_decoded(&self.storage.records.payloads, payload_key(record))?;
         if let Some(proposal) = &payload {
             if !self.evidence_originals_available(proposal.source_evidence.iter().map(|pin| pin.id), false)? {
                 payload = None;
@@ -2128,9 +2115,9 @@ impl MemoryStore {
     pub fn list_proposals(&self, limit: usize) -> MemoryResult<Vec<ProposalRevisionHeader>> {
         let limit = limit.min(MAX_OPERATOR_LIST_LIMIT);
         let mut proposals = Vec::with_capacity(limit);
-        for item in self.heads.prefix([0x05]).rev().take(limit) {
+        for item in self.storage.records.heads.prefix(RecordKey::operator_prefix(0x05)).rev().take(limit) {
             let (key, value) = item.map_err(storage_error)?;
-            let id = ProposalId(ulid_from_id_key(&key[1..])?);
+            let id = ProposalId(ulid_from_id_key(&key[2..])?);
             let meta: HeadMeta = decode(&value)?;
             let header = self
                 .get_rev(RecordRef::Proposal(id), meta.revision)?
@@ -2214,7 +2201,7 @@ impl MemoryStore {
         let payload: Option<ProposalReviewPayload> = match self.inspect_proposal_revision(
             header.proposal_id, Some(header.proposal_revision),
         )? {
-            Some(proposal) if proposal.changes.is_some() => get_decoded(&self.payloads, payload_key(record))?,
+            Some(proposal) if proposal.changes.is_some() => get_decoded(&self.storage.records.payloads, payload_key(record))?,
             _ => None,
         };
         let findings = match payload {
@@ -2247,7 +2234,7 @@ impl MemoryStore {
     ) -> MemoryResult<Option<InspectedRecord>> {
         let _guard = self.storage.write_lock.lock();
         let rev = match revision {
-            RevisionSelector::Head => match get_decoded::<HeadMeta>(&self.heads, record_key(record))? {
+            RevisionSelector::Head => match self.storage.records.head(table_key(record))? {
                 Some(meta) => meta.revision,
                 None => return Ok(None),
             },
@@ -2521,7 +2508,7 @@ impl MemoryStore {
             })?,
         );
         batch.insert(
-            &self.payloads,
+            &self.storage.records.payloads,
             payload_key(RecordRef::Proposal(id)),
             encode(&payload)?,
         );
@@ -2701,7 +2688,7 @@ impl MemoryStore {
             })?,
         );
         batch.insert(
-            &self.payloads,
+            &self.storage.records.payloads,
             payload_key(RecordRef::ProposalReview(review_id)),
             encode(&ProposalReviewPayload {
                 findings: input.findings.clone(),
@@ -2937,7 +2924,7 @@ impl MemoryStore {
                         }),
                     )?;
                     batch.insert(
-                        &self.payloads,
+                        &self.storage.records.payloads,
                         payload_key(entity_ref),
                         encode(&EntityPayload {
                             canonical_name: canonical_name.clone(),
@@ -3362,7 +3349,7 @@ impl MemoryStore {
     }
 
     fn remove_record_payload(&self, batch: &mut fjall::Batch, record: RecordRef) {
-        batch.remove(&self.payloads, payload_key(record));
+        batch.remove(&self.storage.records.payloads, payload_key(record));
         if let RecordRef::ArtifactSnapshot(id) = record {
             batch.remove(&self.artifact_snapshot_blobs, id_key(id.0));
         }
@@ -3451,11 +3438,11 @@ impl MemoryStore {
     }
 
     fn head_meta(&self, record: RecordRef) -> MemoryResult<HeadMeta> {
-        get_decoded(&self.heads, record_key(record))?.ok_or(MemoryError::NotFound(record))
+        self.storage.records.head(table_key(record))?.ok_or(MemoryError::NotFound(record))
     }
 
     fn get_rev<T: DeserializeOwned>(&self, record: RecordRef, revision: u64) -> MemoryResult<Option<T>> {
-        get_decoded(&self.revisions, record_rev_key(record, revision))
+        Ok(self.storage.records.revision(table_key(record), revision)?)
     }
 
     fn put_rev<T: Serialize>(
@@ -3466,10 +3453,7 @@ impl MemoryStore {
         value: &T,
         head: Option<&HeadMeta>,
     ) -> MemoryResult<()> {
-        batch.insert(&self.revisions, record_rev_key(record, revision), encode(value)?);
-        if let Some(head) = head {
-            batch.insert(&self.heads, record_key(record), encode(head)?);
-        }
+        self.storage.records.write(batch, table_key(record), revision, value, head)?;
         Ok(())
     }
 
@@ -3524,7 +3508,7 @@ impl MemoryStore {
             header.recorded_at_ms,
             header.operation_id,
         )?;
-        batch.insert(&self.payloads, payload_key(record), text.as_bytes());
+        batch.insert(&self.storage.records.payloads, payload_key(record), text.as_bytes());
         self.insert_lexical_document(batch, record, text)
     }
 
@@ -3546,7 +3530,7 @@ impl MemoryStore {
                 revision: header.revision,
             }),
         )?;
-        batch.insert(&self.payloads, payload_key(record), proposition.as_bytes());
+        batch.insert(&self.storage.records.payloads, payload_key(record), proposition.as_bytes());
         for evidence_id in &header.evidence_ids {
             self.insert_dependency(batch, RecordRef::Evidence(*evidence_id), record);
         }
@@ -3572,7 +3556,7 @@ impl MemoryStore {
             }),
         )?;
         batch.insert(
-            &self.payloads,
+            &self.storage.records.payloads,
             payload_key(record),
             encode(&RelationPayload { qualifier })?,
         );
@@ -3789,7 +3773,7 @@ impl MemoryStore {
         let mut payloads_to_make_unavailable = 0_u32;
         for record in std::iter::once(target).chain(invalidations.iter().map(|d| d.record)) {
             if self
-                .payloads
+                .storage.records.payloads
                 .get(payload_key(record))
                 .map_err(storage_error)?
                 .is_some()
@@ -3990,7 +3974,7 @@ impl MemoryStore {
     }
 
     fn check_evidence_pin(&self, pin: EvidenceRevisionPin, scope: &Scope) -> MemoryResult<Option<bool>> {
-        match get_decoded::<HeadMeta>(&self.heads, record_key(RecordRef::Evidence(pin.id)))? {
+        match self.storage.records.head(table_key(RecordRef::Evidence(pin.id)))? {
             Some(m) if m.state == RecordState::Active && m.revision == pin.revision => {
                 if !self.evidence_originals_available([pin.id], true)? {
                     return Ok(None);
@@ -4002,7 +3986,7 @@ impl MemoryStore {
     }
 
     fn pin_is_current(&self, pin: RecordRevisionPin, expected_scope: Option<&Scope>) -> MemoryResult<bool> {
-        let Some(head): Option<HeadMeta> = get_decoded(&self.heads, record_key(pin.record))? else {
+        let Some(head): Option<HeadMeta> = self.storage.records.head(table_key(pin.record))? else {
             return Ok(false);
         };
         if head.state != RecordState::Active
@@ -4659,12 +4643,6 @@ fn ulid_from_id_key(key: &[u8]) -> MemoryResult<Ulid> {
     Ok(Ulid(u128::from_be_bytes(bytes)))
 }
 
-fn record_rev_key(record: RecordRef, revision: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(25);
-    key.extend_from_slice(&record_key(record));
-    key.extend_from_slice(&revision.to_be_bytes());
-    key
-}
 
 fn artifact_passage_ordinal_key(snapshot_id: ArtifactSnapshotId, ordinal: u32) -> [u8; 21] {
     let mut key = [0_u8; 21];
@@ -4681,8 +4659,8 @@ fn lexical_doc_key(record: RecordRef) -> Vec<u8> {
     key
 }
 
-fn record_key(record: RecordRef) -> Vec<u8> {
-    let (tag, id) = match record {
+fn record_identity(record: RecordRef) -> (u8, Ulid) {
+    match record {
         RecordRef::Evidence(id) => (0x01, id.0),
         RecordRef::Claim(id) => (0x02, id.0),
         RecordRef::SemanticRelation(id) => (0x03, id.0),
@@ -4692,9 +4670,17 @@ fn record_key(record: RecordRef) -> Vec<u8> {
         RecordRef::ArtifactCollection(id) => (0x07, id.0),
         RecordRef::ArtifactSnapshot(id) => (0x08, id.0),
         RecordRef::ArtifactPassage(id) => (0x09, id.0),
-    };
-    let mut key = Vec::with_capacity(17);
-    key.push(tag);
+    }
+}
+
+fn table_key(record: RecordRef) -> RecordKey {
+    let (family, id) = record_identity(record);
+    RecordKey::operator(family, id)
+}
+
+fn record_key(record: RecordRef) -> Vec<u8> {
+    let (family, id) = record_identity(record);
+    let mut key = vec![family];
     key.extend_from_slice(&id_key(id));
     key
 }
@@ -4719,7 +4705,7 @@ fn record_from_key(key: &[u8]) -> MemoryResult<RecordRef> {
 }
 
 fn payload_key(record: RecordRef) -> Vec<u8> {
-    record_key(record)
+    table_key(record).into_bytes()
 }
 
 fn dependency_key(source: RecordRef, dependent: RecordRef) -> Vec<u8> {
