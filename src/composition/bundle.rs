@@ -432,18 +432,12 @@ async fn start_services<B: Bundle>(
     .iter()
     .any(|f| compiled.contains(f))
     {
-        let runtime_memory = memory
-            .as_ref()
-            .expect("memory must be enabled whenever graph features are compiled")
-            .runtime
-            .clone();
         Some(
             start_graph(
                 &store,
                 &llm_router,
                 &tools,
                 &context,
-                runtime_memory,
                 &default_features,
             )
             .await?,
@@ -797,14 +791,12 @@ async fn start_graph(
     router: &Arc<LlmRouter>,
     tools: &Arc<ToolRegistry>,
     coordinator: &Arc<ContextCoordinator>,
-    runtime_memory: RuntimeMemoryHandle,
     features: &Arc<crate::features::FeatureSnapshot>,
 ) -> anyhow::Result<Arc<GraphRuntimeServices>> {
     let executor = Arc::new(
         RuntimeGraphExecutor::new(
             tools.clone(),
             router.clone(),
-            runtime_memory,
             FeatureScopeId::GLOBAL,
             features.clone(),
         )

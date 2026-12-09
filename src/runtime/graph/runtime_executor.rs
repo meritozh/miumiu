@@ -10,7 +10,6 @@ use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{
     AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, StopReason, TaskType,
 };
-use crate::memory::system::RuntimeMemoryHandle;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::ConversationTurnRecord;
 use crate::runtime::execution::ExecutionHandle;
@@ -47,12 +46,10 @@ impl RuntimeGraphExecutor {
     pub fn new(
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
-        memory: RuntimeMemoryHandle,
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
         let rhai = RhaiWorkflowEngine::new(
-            memory,
             registry.clone(),
             router.clone(),
             feature_scope,
@@ -970,7 +967,6 @@ mod tests {
     use crate::llm::providers::LlmAdapter;
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
-    use crate::memory::system::AssistantMemory;
     use crate::runtime::graph::model::{GraphDefinition, GraphRunStatus};
     use crate::runtime::graph::{GraphEngine, GraphStore, LlmGraphPlanner};
     use crate::runtime::store::RuntimeStore;
@@ -1036,7 +1032,6 @@ mod tests {
         _temp: tempfile::TempDir,
         context: Arc<ContextCoordinator>,
         registry: Arc<ToolRegistry>,
-        memory: RuntimeMemoryHandle,
         features: Arc<FeatureSnapshot>,
         router: Arc<LlmRouter>,
         adapter: Arc<CapturingAdapter>,
@@ -1049,7 +1044,6 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let database = Arc::new(Database::create(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-            let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state())).runtime_handle();
             let context = ContextCoordinator::new(database, runtime).unwrap();
             let registry = Arc::new(ToolRegistry::new());
             let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());
@@ -1070,11 +1064,11 @@ mod tests {
             })).unwrap();
             let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()) });
             let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), [adapter.clone() as Arc<dyn LlmAdapter>]));
-            Self { _temp: temp, context, registry, memory, features: Arc::new(features), router, adapter, knowledge, _reg_tool }
+            Self { _temp: temp, context, registry, features: Arc::new(features), router, adapter, knowledge, _reg_tool }
         }
 
         fn executor(&self) -> RuntimeGraphExecutor {
-            RuntimeGraphExecutor::new(self.registry.clone(), self.router.clone(), self.memory.clone(), FeatureScopeId::GLOBAL, self.features.clone())
+            RuntimeGraphExecutor::new(self.registry.clone(), self.router.clone(), FeatureScopeId::GLOBAL, self.features.clone())
                 .with_context(self.context.clone())
         }
 

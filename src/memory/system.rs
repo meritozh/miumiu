@@ -259,11 +259,6 @@ pub enum PurgeSelector {
     Record { record: RecordRef },
 }
 
-#[derive(Clone)]
-pub enum RuntimeMemoryCommand {
-    Recall { query: String, limit: usize },
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum OperatorMemoryCommand {
@@ -507,15 +502,6 @@ impl From<ArtifactSnapshotBlob> for MaterializedArtifactSnapshot {
 pub struct RuntimeMemoryHandle(Arc<AssistantMemory>);
 
 impl RuntimeMemoryHandle {
-    pub async fn execute(&self, command: RuntimeMemoryCommand) -> anyhow::Result<MemoryResponse> {
-        self.0.ensure_runtime_era().await?;
-        match command {
-            RuntimeMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
-                batch: self.0.recall_scopes(query, vec![Scope::Personal], limit)?,
-            }),
-        }
-    }
-
     /// Clear canonical chat sources only while no unresolved memory job or
     /// pinned memory evidence still references `session_id`.
     pub(crate) async fn clear_chat_session_data(

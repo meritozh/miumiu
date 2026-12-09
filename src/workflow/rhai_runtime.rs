@@ -17,7 +17,6 @@ use crate::features::{
     FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY, WORKSPACE_READ, WORKSPACE_WRITE,
 };
 use crate::llm::router::LlmRouter;
-use crate::memory::system::{MemoryResponse, RuntimeMemoryCommand, RuntimeMemoryHandle};
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::run::RunContext;
 use crate::tools::registry::ToolRegistry;
@@ -91,7 +90,6 @@ impl RhaiWorkflowEngine {
     const MAX_AGENT_RECURSION: u32 = 3;
 
     pub fn new(
-        memory: RuntimeMemoryHandle,
         registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
         feature_scope: FeatureScopeId,
@@ -192,17 +190,15 @@ impl RhaiWorkflowEngine {
                     }
                     let rt = ScriptExecution::current();
                     let context = rt.context.clone();
-                    let memory = memory.clone();
                     let registry = registry.clone();
                     let feature_snapshot = feature_snapshot.clone();
                     rt.block_on(async move {
-                        if context.is_some() {
-                            anyhow::ensure!((1..=12).contains(&limit), "context recall limit must be 1..=12");
-                            run_tool_call(registry, "context", &json!({"command":"recall", "query": {
-                                "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
-                                "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
-                            }}), feature_scope, feature_snapshot, context).await
-                        } else { run_memory_search(memory, &query, limit as usize).await }
+                        let context = context.ok_or_else(|| anyhow::anyhow!("memory search requires a workflow run context"))?;
+                        anyhow::ensure!((1..=12).contains(&limit), "memory recall limit must be 1..=12");
+                        run_tool_call(registry, "context", &json!({"command":"recall", "query": {
+                            "text": query, "seeds": [], "valid_at_ms": chrono::Utc::now().timestamp_millis(),
+                            "budget": {"max_candidates":4096,"max_edges":512,"max_depth":2,"max_results":limit}
+                        }}), feature_scope, feature_snapshot, Some(context)).await
                     })
                     .map_err(|e| format!("memory_search() failed: {e}").into())
                 },
@@ -549,42 +545,6 @@ async fn run_tool_call(
     }
 }
 
-async fn run_memory_search(
-    memory: RuntimeMemoryHandle,
-    query: &str,
-    limit: usize,
-) -> anyhow::Result<Dynamic> {
-    match memory
-        .execute(RuntimeMemoryCommand::Recall {
-            query: query.to_string(),
-            limit,
-        })
-        .await?
-    {
-        MemoryResponse::Recall { batch } => Ok(json_to_dynamic(&json!(batch
-            .citations
-            .into_iter()
-            .map(rhai_memory_search_result_json)
-            .collect::<Vec<_>>()))),
-        _ => anyhow::bail!("native memory recall returned an unexpected response"),
-    }
-}
-
-fn rhai_memory_search_result_json(record: crate::memory::system::MemoryCitation) -> Value {
-    json!({
-        "id": crate::runtime::memory_record::record_ref_label(record.record),
-        "record": record.record,
-        "revision": record.revision,
-        "text": record.text,
-        "scope": record.scope,
-        "temporal": record.temporal,
-        "evidenceIds": record.evidence_ids,
-        "evidence": record.evidence,
-        "exactMatch": record.exact_match,
-        "matchedTermCount": record.matched_term_count,
-    })
-}
-
 // ── Conversion helpers ──────────────────────────────────────────────────
 
 fn rhai_map_to_json(map: &Map) -> Value {
@@ -654,21 +614,13 @@ mod tests {
     use super::*;
     use crate::llm::registry::Registry;
     use crate::llm::types::LlmConfig;
-    use crate::memory::system::AssistantMemory;
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
-    use mmdb::memory::{ClaimId, EvidenceId, RecordRef};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sleeping_script_cannot_dispatch_after_its_graph_attempt_stops() {
         let temp = tempfile::tempdir().unwrap();
-        let database =
-            Arc::new(Database::create(temp.path().join("context")).unwrap());
-        let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state()))
-            .runtime_handle();
-
         let registry = Arc::new(ToolRegistry::new());
         let features = Arc::new(crate::features::standard_snapshot());
         let root = temp.path().join("checkout");
@@ -690,12 +642,15 @@ mod tests {
             Registry::build(Vec::new(), &config).unwrap(),
         )));
         let engine = RhaiWorkflowEngine::new(
-            memory,
             registry,
             router,
             FeatureScopeId::GLOBAL,
             features.clone(),
         );
+        let error = engine.execute_script(r#"memory_search("query", 1)"#, "unscoped-search")
+            .await.unwrap_err();
+        assert!(error.to_string().contains("memory search requires a workflow run context"));
+
         let owner = crate::runtime::blocking::Attempt::default();
         let task_owner = owner.clone();
         let task = tokio::spawn(async move {
@@ -722,8 +677,6 @@ mod tests {
         let database =
             Arc::new(Database::create(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state()))
-            .runtime_handle();
         let context = ContextCoordinator::new(database, runtime).unwrap();
         let registry = Arc::new(ToolRegistry::new());
         let features = Arc::new(crate::features::standard_snapshot());
@@ -741,7 +694,6 @@ mod tests {
             Registry::build(Vec::new(), &config).unwrap(),
         )));
         let engine = RhaiWorkflowEngine::new(
-            memory,
             registry,
             router,
             FeatureScopeId::GLOBAL,
@@ -843,6 +795,12 @@ mod tests {
             .unwrap();
         let returned_header = store.inspect_header(&returned.pin).unwrap();
         assert_eq!(context.read_json(&returned_header).await.unwrap(), expected);
+        let search = r#"memory_search("private-script-copy", 4)"#;
+        let recalled = engine
+            .execute_script_output(search, "find-note", context.clone(), run.clone())
+            .await
+            .unwrap();
+        assert!(recalled.sources.contains(&source));
         context
             .database
             .context(context.access(None, Actor::User))
@@ -864,28 +822,15 @@ mod tests {
             serde_json::from_slice::<Value>(&seed_page.bytes).unwrap(),
             seed_payload
         );
+        let recalled = engine
+            .execute_script_output(search, "find-purged-note", context.clone(), run)
+            .await
+            .unwrap();
+        assert_eq!(recalled.value["hits"], json!([]));
     }
 
     #[test]
-    fn conversion_and_memory_citation_helpers() {
-        let claim_id = ClaimId::new();
-        let evidence_id = EvidenceId::new();
-        let result = dynamic_to_json(json_to_dynamic(&rhai_memory_search_result_json(
-            crate::memory::system::MemoryCitation {
-                record: RecordRef::Claim(claim_id),
-                revision: 4,
-                scope: Scope::Personal,
-                temporal: TemporalFacts::observed_at(20),
-                evidence_ids: vec![evidence_id],
-                evidence: Vec::new(),
-                text: "Alice".into(),
-                exact_match: false,
-                matched_term_count: 1,
-            },
-        )));
-        assert_eq!((result["id"].as_str(), result["revision"].as_i64(), result["text"].as_str()), (Some(format!("claim:{claim_id}").as_str()), Some(4), Some("Alice")));
-        assert_eq!(result["evidenceIds"], json!([evidence_id]));
-
+    fn json_conversion_preserves_nested_values() {
         let original = json!({
             "name": "test", "count": 42, "ratio": 3.125, "active": true,
             "tags": ["a", "b"], "nested": { "key": "value" }, "nothing": null,

@@ -1844,7 +1844,6 @@ mod tests {
         }).unwrap();
         let run = RunContext::chat("script-originals", runtime.feature_snapshot());
         let engine = crate::workflow::rhai_runtime::RhaiWorkflowEngine::new(
-            runtime.runtime_memory.clone().unwrap(),
             runtime.tool_registry.clone(),
             runtime.router.clone(),
             FeatureScopeId::GLOBAL,
