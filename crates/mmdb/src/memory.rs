@@ -547,7 +547,7 @@ pub enum InspectedRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecallQuery {
+struct RecallQuery {
     pub text: String,
     pub scopes: Vec<Scope>,
     pub valid_at_ms: Option<i64>,
@@ -578,14 +578,16 @@ pub struct RecallEvidenceCitation {
     pub original: Option<RecordPin>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecallResult {
+struct RecallResult {
     pub case_id: RecallCaseId,
     pub citations: Vec<RecallCitation>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BeginTurnRecallResult {
+struct BeginTurnRecallResult {
     pub evidence: EvidenceReceipt,
     pub recall: RecallResult,
 }
@@ -2265,7 +2267,8 @@ impl MemoryStore {
     }
 
     /// Durably capture raw user evidence, then recall the pre-turn view under `write_lock`.
-    pub fn begin_turn_recall(
+    #[cfg(test)]
+    fn begin_turn_recall(
         &self,
         operation: OperationContext,
         evidence: NewEvidence,
@@ -2286,11 +2289,13 @@ impl MemoryStore {
         Ok(BeginTurnRecallResult { evidence, recall })
     }
 
-    pub fn recall(&self, query: RecallQuery) -> MemoryResult<RecallResult> {
+    #[cfg(test)]
+    fn recall(&self, query: RecallQuery) -> MemoryResult<RecallResult> {
         let _guard = self.storage.write_lock.lock();
         self.recall_locked(query, &BTreeSet::new())
     }
 
+    #[cfg(test)]
     fn recall_locked(
         &self,
         mut query: RecallQuery,

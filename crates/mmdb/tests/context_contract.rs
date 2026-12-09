@@ -16,7 +16,7 @@ fn open_fresh(dir: &tempfile::TempDir, name: &str) -> Database {
 
 #[test]
 fn history_evidence_follows_source_visibility_after_reopen() {
-    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryError, NewEvidence, RecallQuery};
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryError, NewEvidence, OperatorMemoryHit};
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("history-evidence");
@@ -41,17 +41,15 @@ fn history_evidence_follows_source_visibility_after_reopen() {
     let operation = OperationId::new();
     let receipt = db.memory().scoped(owner).unwrap()
         .capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap();
-    let recall = || RecallQuery {
-        text: "polished amber".into(),
-        scopes: vec![Scope::Personal],
-        valid_at_ms: None,
-        limit: 10,
+    let recall = |db: &Database| {
+        db.memory().scoped(ContextAccess::new("owner", Actor::Operator)).unwrap()
+            .recall_for_operator(query("polished amber")).unwrap()
     };
-    let recalled = db.memory().recall(recall()).unwrap();
-    assert_eq!(recalled.citations.len(), 1);
-    assert_eq!(recalled.citations[0].evidence[0].original.as_ref(), Some(&raw));
+    let recalled = recall(&db);
+    assert!(matches!(recalled.hits.as_slice(), [OperatorMemoryHit::Evidence(citation)]
+        if citation.evidence[0].original.as_ref() == Some(&raw)));
     let retracted = context.retract(OperationId::new(), raw.clone()).unwrap();
-    assert!(db.memory().recall(recall()).unwrap().citations.is_empty());
+    assert!(recall(&db).hits.is_empty());
     assert!(db.memory().inspect_evidence(receipt.id).unwrap().unwrap().text.is_some());
     context.purge(OperationId::new(), retracted.pin).unwrap();
     drop(db);
@@ -60,7 +58,7 @@ fn history_evidence_follows_source_visibility_after_reopen() {
     let record = reopened.memory().inspect_evidence(receipt.id).unwrap().unwrap();
     assert_eq!(record.header.original.as_ref(), Some(&raw));
     assert!(record.text.is_none());
-    assert!(reopened.memory().recall(recall()).unwrap().citations.is_empty());
+    assert!(recall(&reopened).hits.is_empty());
     let memory = reopened.memory().scoped(ContextAccess::new("owner", Actor::User)).unwrap();
     assert_eq!(memory.capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap(), receipt);
     assert!(matches!(

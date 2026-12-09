@@ -1405,7 +1405,7 @@ mod tests {
 
     use async_trait::async_trait;
     use mmdb::{Actor, Scope, TemporalFacts};
-    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryStore, NewEvidence, OperationContext, RecallQuery, RecordRef};
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryStore, NewEvidence, OperationContext, RecordRef};
     use mmdb::StateStore;
 
     use crate::llm::types::{AssistantMessage, ChatRequest, StopReason, TaskType};
@@ -1430,13 +1430,21 @@ mod tests {
         MemoryPipelineWorker::new(memory.clone(), runtime.clone(), inference, Arc::new(MemoryScopeGates::default()))
     }
 
+    fn recall(memory: &MemoryStore, text: &str, limit: usize) -> mmdb::memory::OperatorMemoryRecall {
+        let access = mmdb::context::ContextAccess::new("local-user", Actor::Operator);
+        memory.scoped(access).unwrap().recall_for_operator(mmdb::memory::MemoryQuery {
+            text: text.into(),
+            seeds: Vec::new(),
+            valid_at_ms: None,
+            budget: mmdb::memory::RecallBudget { max_results: limit, ..Default::default() },
+        }).unwrap()
+    }
+
     fn assert_no_semantic_hits(memory: &MemoryStore, query: &str) {
-        assert!(memory
-            .recall(RecallQuery { text: query.into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 })
-            .unwrap()
-            .citations
+        assert!(!recall(memory, query, 25).hits
             .iter()
-            .all(|c| !matches!(c.record, RecordRef::Claim(_) | RecordRef::Entity(_) | RecordRef::SemanticRelation(_))));
+            .any(|hit| matches!(hit, mmdb::memory::OperatorMemoryHit::Evidence(citation)
+                if matches!(citation.record, RecordRef::Claim(_) | RecordRef::Entity(_) | RecordRef::SemanticRelation(_)))));
     }
 
     async fn seed_tool_call(
@@ -1573,7 +1581,7 @@ mod tests {
             class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(100),
             lifecycle: EvidenceLifecycle::Direct, text: user_text.into(),
         }).unwrap();
-        let recalled = memory.recall(RecallQuery { text: "jasmine tea".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 }).unwrap();
+        let recalled = recall(&memory, "jasmine tea", 25);
 
         seed_tool_call(
             &runtime, "tool-1", "secret_tool",
@@ -1677,7 +1685,7 @@ mod tests {
         use mmdb::memory::{
             AdjudicationAuthority, AppliedRecord, EvidenceRevisionPin, NewProposalBundle, NewProposalReview,
             ProposalAdjudication, ProposalChange, ProposalDecision, ProposalDraftId, ProposalEndpoint,
-            ProposalReviewVerdict, ProposalSourceJobId, RecallQuery, RecordRevisionPin, RememberUserClaim,
+            ProposalReviewVerdict, ProposalSourceJobId, RecordRevisionPin, RememberUserClaim,
         };
         let temp = tempfile::tempdir().unwrap();
         let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
@@ -1686,7 +1694,7 @@ mod tests {
             evidence_text: text.into(), proposition: text.into(),
         }).unwrap();
         let (first, second) = (claim("first note", 10), claim("second note", 20));
-        let recalled = memory.recall(RecallQuery { text: "first note".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 10 }).unwrap();
+        let recalled = recall(&memory, "first note", 10);
         let draft_id = ProposalDraftId::new();
         let proposal = memory.submit_proposal(OperationContext::new(Actor::Assistant), NewProposalBundle {
             source_job_id: ProposalSourceJobId::new(), scope: Scope::Personal,
