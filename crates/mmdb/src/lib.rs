@@ -12,6 +12,7 @@ mod lexical;
 pub mod memory;
 mod record;
 mod record_table;
+mod search_index;
 
 pub use database::{Database, DatabaseError, DATABASE_FORMAT_ID};
 pub use record::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};

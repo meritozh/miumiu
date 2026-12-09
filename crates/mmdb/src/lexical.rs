@@ -1,4 +1,4 @@
-pub(crate) fn tokenize(input: &str, allow_underscore: bool) -> Vec<String> {
+pub(crate) fn tokenize(input: &str) -> Vec<String> {
     let is_cjk = |c: char| {
         matches!(
             c as u32,
@@ -26,7 +26,7 @@ pub(crate) fn tokenize(input: &str, allow_underscore: bool) -> Vec<String> {
         if is_cjk(ch) {
             flush_word(&mut word, &mut tokens);
             cjk.push(ch);
-        } else if ch.is_alphanumeric() || (allow_underscore && ch == '_') {
+        } else if ch.is_alphanumeric() || ch == '_' {
             flush_cjk(&mut cjk, &mut tokens);
             word.push(ch);
         } else {

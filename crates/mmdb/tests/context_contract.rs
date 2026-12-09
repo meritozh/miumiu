@@ -68,10 +68,8 @@ fn history_evidence_follows_source_visibility_after_reopen() {
 }
 
 #[test]
-fn operator_recall_rank_contains_knowledge_and_evidence() {
-    use mmdb::memory::{
-        EvidenceClass, EvidenceLifecycle, NewEvidence, OperationContext, OperatorMemoryHit,
-    };
+fn one_recall_budget_covers_both_record_families_with_scope_isolation() {
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence, OperatorMemoryHit};
 
     let dir = tempfile::tempdir().unwrap();
     let db = open_fresh(&dir, "operator-recall");
@@ -82,8 +80,9 @@ fn operator_recall_rank_contains_knowledge_and_evidence() {
     let knowledge = stores.memory.save_object(
         OperationId::new(), object(&ty, &original, "amber explanation"),
     ).unwrap().pin;
-    let evidence = db.memory().capture_evidence(
-        OperationContext::new(Actor::User),
+    let author = db.memory().scoped(ContextAccess::new("owner", Actor::User)).unwrap();
+    let evidence = author.capture_history_evidence(
+        OperationId::new(), original.clone(),
         NewEvidence {
             class: EvidenceClass::UserAssertion,
             scope: Scope::Personal,
@@ -103,9 +102,26 @@ fn operator_recall_rank_contains_knowledge_and_evidence() {
     let mut bounded = query("amber");
     bounded.budget.max_results = 1;
     assert_eq!(stores.memory.recall_for_operator(bounded).unwrap().hits.len(), 1);
+    let mut one_candidate = query("amber");
+    one_candidate.budget.max_candidates = 1;
+    assert!(matches!(
+        stores.memory.recall_for_operator(one_candidate.clone()).unwrap().hits.as_slice(),
+        [OperatorMemoryHit::Evidence(citation)] if citation.evidence_ids == [evidence.id]
+    ));
+    let assistant = db.memory().scoped(ContextAccess::new("owner", Actor::Assistant)).unwrap();
+    let recalled = assistant.recall(one_candidate).unwrap();
+    assert_eq!(recalled.candidates_examined, 1);
+    assert_eq!(recalled.hits[0].record.header.pin, knowledge);
     let other = db.memory().scoped(ContextAccess::new("different-owner", Actor::Operator)).unwrap();
     assert!(matches!(other.recall_for_operator(query("amber")).unwrap().hits.as_slice(),
         [OperatorMemoryHit::Evidence(_)]));
+
+    drop(db);
+    let reopened = Database::open(dir.path().join("operator-recall")).unwrap();
+    let stores = Stores::new(&reopened, ContextAccess::new("owner", Actor::Operator));
+    assert_eq!(stores.memory.recall_for_operator(query("amber")).unwrap().hits.len(), 2);
+    stores.purge(OperationId::new(), original).unwrap();
+    assert!(stores.memory.recall_for_operator(query("amber")).unwrap().hits.is_empty());
 }
 
 fn history_input(session: &str, event: &str) -> HistoryInput {

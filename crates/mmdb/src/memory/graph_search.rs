@@ -1,11 +1,13 @@
-use crate::context::search::{posting_prefix, terms, validate_cursor};
+use crate::context::search::validate_cursor;
 use crate::context::storage::{decode, encode, record_key};
 use crate::context::*;
 use crate::memory::{
     MemoryError, MemoryResult, RecallCaseId, RecallCitation, RecallQuery, ScopedMemory,
     MAX_RECALL_QUERY_BYTES,
 };
+use crate::search_index::{Audience, Match, Matches, SearchRecord};
 use crate::Actor;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -78,19 +80,35 @@ enum OperatorCandidate {
 }
 
 impl OperatorCandidate {
-    fn score(&self) -> (bool, usize) {
+    fn score(&self) -> (bool, usize, Reverse<usize>, i64) {
         match self {
-            Self::Knowledge(hit) => (false, hit.matched_terms),
-            Self::Evidence(hit) => (hit.exact_match, hit.matched_term_count as usize),
+            Self::Knowledge(hit) => hit.score(),
+            Self::Evidence(hit) => (
+                hit.exact_match,
+                hit.matched_term_count as usize,
+                Reverse(0),
+                hit.temporal.observed_at_ms,
+            ),
         }
     }
 }
 
 struct RankedHit {
     pin: RecordPin,
-    matched_terms: usize,
+    matched: Match,
     path: Vec<RecordPin>,
     recorded_at_ms: i64,
+}
+
+impl RankedHit {
+    fn score(&self) -> (bool, usize, Reverse<usize>, i64) {
+        (
+            self.matched.exact,
+            self.matched.terms,
+            Reverse(self.path.len()),
+            self.recorded_at_ms,
+        )
+    }
 }
 
 impl ScopedMemory<'_> {
@@ -204,7 +222,7 @@ impl ScopedMemory<'_> {
             .map(|hit| {
                 Ok(MemoryHit {
                     record: self.records.read_locked(&hit.pin)?,
-                    matched_terms: hit.matched_terms,
+                    matched_terms: hit.matched.terms,
                     path: hit.path,
                 })
             })
@@ -222,23 +240,40 @@ impl ScopedMemory<'_> {
         if self.records.access.actor != Actor::Operator {
             return Err(MemoryError::Unauthorized);
         }
+        if query.text.trim().is_empty() {
+            return Err(MemoryError::InvalidInput(
+                "recall requires lexical text".into(),
+            ));
+        }
         let _guard = self.records.db.write_lock.lock();
-        let (knowledge, _, _, _) = self.rank_context(&query)?;
+        let mut audiences = self.owner_audience();
+        audiences.push(Audience::Operator);
+        let matches = self.find_candidates(&query, &audiences)?;
+        let (knowledge, _, _, _) = self.expand_graph(&query, &matches)?;
         let mut evidence_query = RecallQuery {
             text: query.text,
             scopes: self.records.access.scopes.clone(),
             valid_at_ms: query.valid_at_ms,
             limit: query.budget.max_results,
         };
-        let evidence = self
-            .evidence
-            .rank_evidence(&mut evidence_query, &BTreeSet::new())?;
+        evidence_query.scopes.sort();
+        evidence_query.scopes.dedup();
+
         let mut ranked: Vec<_> = knowledge
             .into_iter()
             .map(OperatorCandidate::Knowledge)
-            .chain(evidence.into_iter().map(OperatorCandidate::Evidence))
             .collect();
-        ranked.sort_by_key(|hit| std::cmp::Reverse(hit.score()));
+        for (record, matched) in matches.records {
+            if let SearchRecord::Evidence(record) = record {
+                if let Some(hit) =
+                    self.evidence
+                        .recall_evidence_match(record, matched, &evidence_query)?
+                {
+                    ranked.push(OperatorCandidate::Evidence(hit));
+                }
+            }
+        }
+        ranked.sort_by_key(|hit| Reverse(hit.score()));
         ranked.truncate(query.budget.max_results);
 
         let mut hits = Vec::with_capacity(ranked.len());
@@ -327,6 +362,28 @@ impl ScopedMemory<'_> {
         &self,
         query: &MemoryQuery,
     ) -> ContextResult<(Vec<RankedHit>, usize, usize, bool)> {
+        let matches = self.find_candidates(query, &self.owner_audience())?;
+        let (mut ranked, examined, edges, truncated) = self.expand_graph(query, &matches)?;
+        ranked.sort_by(|left, right| {
+            right
+                .score()
+                .cmp(&left.score())
+                .then(left.pin.cmp(&right.pin))
+        });
+        let result_limit = ranked.len() > query.budget.max_results;
+        ranked.truncate(query.budget.max_results);
+        Ok((ranked, examined, edges, truncated || result_limit))
+    }
+
+    fn owner_audience(&self) -> Vec<Audience> {
+        vec![Audience::Owner(self.records.access.owner.clone())]
+    }
+
+    fn find_candidates(
+        &self,
+        query: &MemoryQuery,
+        audiences: &[Audience],
+    ) -> ContextResult<Matches> {
         let budget = &query.budget;
         let max_query_bytes = if self.records.access.actor == Actor::Operator {
             MAX_RECALL_QUERY_BYTES
@@ -346,12 +403,27 @@ impl ScopedMemory<'_> {
                 "invalid bounded context query".into(),
             ));
         }
+        let remaining = budget.max_candidates.saturating_sub(query.seeds.len());
+        Ok(self.records.db.search.find(
+            &query.text,
+            audiences,
+            &self.records.access.scopes,
+            remaining,
+        )?)
+    }
+
+    fn expand_graph(
+        &self,
+        query: &MemoryQuery,
+        matches: &Matches,
+    ) -> ContextResult<(Vec<RankedHit>, usize, usize, bool)> {
+        let budget = &query.budget;
         let mut memo = BTreeMap::new();
-        let mut candidates: BTreeMap<ContextRef, (RecordPin, usize, Vec<RecordPin>)> =
+        let mut candidates: BTreeMap<ContextRef, (RecordPin, Match, Vec<RecordPin>)> =
             BTreeMap::new();
         let mut candidates_examined = 0;
         let mut edges_examined = 0;
-        let mut candidate_limit = false;
+        let mut candidate_limit = matches.truncated;
         let mut edge_limit = false;
 
         for reference in &query.seeds {
@@ -367,73 +439,25 @@ impl ScopedMemory<'_> {
                 .current_candidate(&head.pin, query.valid_at_ms, &mut memo)?
                 .is_some()
             {
-                candidates.insert(reference.clone(), (head.pin, 0, Vec::new()));
+                candidates.insert(reference.clone(), (head.pin, Match::default(), Vec::new()));
             }
         }
-        let tokens = terms(&query.text);
-        let streams = tokens
-            .len()
-            .saturating_mul(self.records.access.scopes.len())
-            .max(1);
-        let sample_limit = (4096 / streams).min(32);
-        let mut term_order = Vec::with_capacity(tokens.len());
-        for term in tokens {
-            let mut sampled_postings = 0;
-            let mut sample_capped = false;
-            for scope in &self.records.access.scopes {
-                let prefix = posting_prefix(
-                    &self.records.access.owner,
-                    scope,
-                    self.records.content_digest(term.as_bytes()),
-                )?;
-                let mut count = 0;
-                for entry in self
-                    .records
-                    .parts
-                    .postings
-                    .prefix(prefix)
-                    .take(sample_limit)
-                {
-                    entry?;
-                    count += 1;
-                }
-                sampled_postings += count;
-                sample_capped |= count == sample_limit;
-            }
-            term_order.push((sample_capped, sampled_postings, term));
-        }
-        term_order.sort_by_key(|(capped, count, _)| (*capped, *count));
-        'postings: for (_, _, term) in term_order {
-            for scope in &self.records.access.scopes {
-                for item in self.records.parts.postings.prefix(posting_prefix(
-                    &self.records.access.owner,
-                    scope,
-                    self.records.content_digest(term.as_bytes()),
-                )?) {
-                    if candidates_examined >= budget.max_candidates {
-                        candidate_limit = true;
-                        break 'postings;
-                    }
-                    let pin: RecordPin = decode(&item?.1)?;
-                    candidates_examined += 1;
-                    if self
-                        .records
-                        .current_candidate(&pin, query.valid_at_ms, &mut memo)?
-                        .is_none()
-                    {
-                        continue;
-                    }
-                    let entry =
-                        candidates
-                            .entry(pin.record.clone())
-                            .or_insert((pin, 0, Vec::new()));
-                    entry.1 += 1;
-                }
+        candidates_examined += matches.examined;
+        for (record, matched) in &matches.records {
+            let SearchRecord::Scoped(pin) = record else {
+                continue;
+            };
+            if self
+                .records
+                .current_candidate(pin, query.valid_at_ms, &mut memo)?
+                .is_some()
+            {
+                candidates.insert(pin.record.clone(), (pin.clone(), *matched, Vec::new()));
             }
         }
         let mut starts: Vec<_> = candidates
             .iter()
-            .map(|(reference, (_, score, _))| (reference.clone(), *score))
+            .map(|(reference, (_, score, _))| (reference.clone(), (score.exact, score.terms)))
             .collect();
         starts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut queue: VecDeque<_> = starts
@@ -487,36 +511,30 @@ impl ScopedMemory<'_> {
                 }
                 let mut next_path = path.clone();
                 next_path.push(edge);
-                candidates.insert(other.clone(), (head.pin, 0, next_path.clone()));
+                candidates.insert(
+                    other.clone(),
+                    (head.pin, Match::default(), next_path.clone()),
+                );
                 queue.push_back((other, next_path));
             }
         }
-        let mut ranked: Vec<_> = candidates
+        let ranked: Vec<_> = candidates
             .into_values()
             .map(|(pin, score, path)| {
                 let header = self.records.header_locked(&pin)?;
                 Ok(RankedHit {
                     pin,
-                    matched_terms: score,
+                    matched: score,
                     path,
                     recorded_at_ms: header.recorded_at_ms,
                 })
             })
             .collect::<ContextResult<_>>()?;
-        ranked.sort_by(|a, b| {
-            b.matched_terms
-                .cmp(&a.matched_terms)
-                .then(a.path.len().cmp(&b.path.len()))
-                .then(b.recorded_at_ms.cmp(&a.recorded_at_ms))
-                .then(a.pin.cmp(&b.pin))
-        });
-        let result_limit = ranked.len() > budget.max_results;
-        ranked.truncate(budget.max_results);
         Ok((
             ranked,
             candidates_examined,
             edges_examined,
-            candidate_limit || edge_limit || result_limit,
+            candidate_limit || edge_limit,
         ))
     }
 }

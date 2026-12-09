@@ -1,6 +1,7 @@
 use crate::context::ContextPartitions;
 use crate::memory::MemoryStore;
 use crate::record_table::RecordTable;
+use crate::search_index::SearchIndex;
 use crate::store_format::{
     require_managed_store, StoreEraId, StoreFormatError, StoreLease, StoreManifest,
 };
@@ -106,10 +107,12 @@ impl Database {
         }
         let context = ContextPartitions::open(&keyspace)?;
         let records = RecordTable::open(&keyspace)?;
+        let search = SearchIndex::open(&keyspace, metadata.digest_key)?;
         let storage = Arc::new(Storage {
             keyspace,
             context,
             records,
+            search,
             era_id: EraId(era_ulid),
             digest_key: metadata.digest_key,
             write_lock: Mutex::new(()),
@@ -135,6 +138,7 @@ pub(crate) struct Storage {
     pub(crate) keyspace: Keyspace,
     pub(crate) context: ContextPartitions,
     pub(crate) records: RecordTable,
+    pub(crate) search: SearchIndex,
     pub(crate) era_id: EraId,
     pub(crate) digest_key: [u8; 32],
     pub(crate) write_lock: Mutex<()>,

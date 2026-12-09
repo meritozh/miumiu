@@ -15,6 +15,9 @@ use crate::database::{open_partition, Storage};
 use crate::lexical::tokenize;
 use crate::record::id_type;
 use crate::record_table::{Head as HeadMeta, RecordKey};
+#[cfg(test)]
+use crate::search_index::Audience;
+use crate::search_index::{IndexedText, Match, SearchRecord, MAX_DOCUMENT_TERMS};
 use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
 use fjall::PartitionHandle;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -24,7 +27,6 @@ use std::sync::Arc;
 use ulid::Ulid;
 
 const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
-const PART_LEXICAL_POSTINGS: &str = "native_lexical_postings_v1";
 
 const IDX_PROPOSAL_SOURCES: u8 = 0x01;
 const IDX_PENDING_PROPOSALS: u8 = 0x02;
@@ -36,11 +38,11 @@ const IDX_RECALL_FEEDBACK: u8 = 0x07;
 const IDX_RECALL_CASES: u8 = 0x08;
 const IDX_OPERATIONS: u8 = 0x0a;
 const IDX_AUDIT: u8 = 0x0b;
-const IDX_LEXICAL_DOCS: u8 = 0x0c;
 const IDX_DEPENDENCY: u8 = 0x0d;
 
+#[cfg(test)]
 const MAX_RECALL_LIMIT: usize = 100;
-const MAX_RECALL_TERMS: usize = 64;
+#[cfg(test)]
 const MAX_RECALL_CANDIDATES: usize = 4_096;
 pub const MAX_RECALL_SCOPES: usize = crate::MAX_SCOPES;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -49,7 +51,6 @@ pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_EVIDENCE_TEXT_BYTES: usize = 1024 * 1024;
 pub const MAX_RECALL_QUERY_BYTES: usize = 32 * 1024;
 pub const MAX_EVIDENCE_SOURCES: usize = 64;
-const MAX_INDEX_TERMS_PER_RECORD: usize = 8_192;
 pub const MAX_PROPOSAL_CHANGES: usize = 128;
 pub const MAX_PROPOSAL_ENCODED_BYTES: usize = 1024 * 1024;
 pub const MAX_PROPOSAL_DEPENDENCY_EDGES: usize = 4_096;
@@ -963,11 +964,6 @@ struct StoredOperation {
     receipt: serde_json::Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct LexicalDocument {
-    term_hashes: Vec<[u8; 32]>,
-    exact_hash: [u8; 32],
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RelationPayload {
@@ -980,11 +976,6 @@ struct ArtifactSnapshotPayload {
     content_digest: [u8; 32],
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-struct CandidateMatch {
-    exact: bool,
-    matched_terms: u32,
-}
 
 /// Access to reusable, source-backed records for one owner and scope set.
 pub struct ScopedMemory<'a> {
@@ -1014,7 +1005,6 @@ pub struct MemoryStore {
     storage: Arc<Storage>,
     indexes: PartitionHandle,
     artifact_snapshot_blobs: PartitionHandle,
-    lexical_postings: PartitionHandle,
 }
 
 impl MemoryStore {
@@ -1026,7 +1016,6 @@ impl MemoryStore {
         Ok(Self {
             indexes,
             artifact_snapshot_blobs: open_partition(keyspace, PART_ARTIFACT_SNAPSHOT_BLOBS)?,
-            lexical_postings: open_partition(keyspace, PART_LEXICAL_POSTINGS)?,
             storage,
         })
     }
@@ -2293,6 +2282,7 @@ impl MemoryStore {
         Ok(RecallResult { case_id, citations })
     }
 
+    #[cfg(test)]
     fn rank_evidence(
         &self,
         query: &mut RecallQuery,
@@ -2305,69 +2295,48 @@ impl MemoryStore {
                 "recall requires 1..={MAX_RECALL_SCOPES} visible scopes"
             )));
         }
-        if query.text.len() > MAX_RECALL_QUERY_BYTES {
-            return Err(MemoryError::InvalidInput(format!(
-                "recall query exceeds {MAX_RECALL_QUERY_BYTES} bytes"
-            )));
+        if query.text.len() > MAX_RECALL_QUERY_BYTES || query.text.trim().is_empty() {
+            return Err(MemoryError::InvalidInput("invalid recall query text".into()));
         }
         query.limit = query.limit.min(MAX_RECALL_LIMIT);
-        let normalized = normalize_exact(&query.text);
-        if normalized.is_empty() {
-            return Err(MemoryError::InvalidInput(
-                "recall requires lexical text".into(),
-            ));
-        }
-
-        let mut candidates: BTreeMap<RecordRef, CandidateMatch> = BTreeMap::new();
-        let exact_hash = self.index_hash(0x02, normalized.as_bytes());
-        for record in self.posting_records(0x02, &exact_hash, excluded)? {
-            candidates.entry(record).or_default().exact = true;
-        }
-        let terms: Vec<_> = tokenize(&query.text, true)
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .take(MAX_RECALL_TERMS)
-            .collect();
-        for term in terms {
-            let hash = self.index_hash(0x01, term.as_bytes());
-            for record in self.posting_records(0x01, &hash, excluded)? {
-                if candidates.contains_key(&record) || candidates.len() < MAX_RECALL_CANDIDATES {
-                    candidates.entry(record).or_default().matched_terms += 1;
+        let matches = self.storage.search.find(
+            &query.text, &[Audience::Operator], &query.scopes, MAX_RECALL_CANDIDATES,
+        )?;
+        let mut citations = Vec::new();
+        for (record, matched) in matches.records {
+            if let SearchRecord::Evidence(record) = record {
+                if !excluded.contains(&record) {
+                    if let Some(citation) = self.recall_evidence_match(record, matched, query)? {
+                        citations.push(citation);
+                    }
                 }
             }
         }
-
-        let mut citations = Vec::new();
-        for (record, matched) in candidates {
-            if excluded.contains(&record) {
-                continue;
-            }
-            let Some(mut citation) = self.recallable_record(record)? else {
-                continue;
-            };
-            if !query.scopes.contains(&citation.scope)
-                || query
-                    .valid_at_ms
-                    .is_some_and(|at| !citation.temporal.contains_valid_time(at))
-            {
-                continue;
-            }
-            citation.exact_match = matched.exact;
-            citation.matched_term_count = matched.matched_terms;
-            citations.push(citation);
-        }
         citations.sort_by(|left, right| {
-            right
-                .exact_match
-                .cmp(&left.exact_match)
+            right.exact_match.cmp(&left.exact_match)
                 .then_with(|| right.matched_term_count.cmp(&left.matched_term_count))
                 .then_with(|| right.temporal.observed_at_ms.cmp(&left.temporal.observed_at_ms))
                 .then_with(|| left.record.cmp(&right.record))
         });
         citations.truncate(query.limit);
-
         Ok(citations)
+    }
+
+    fn recall_evidence_match(
+        &self,
+        record: RecordRef,
+        matched: Match,
+        query: &RecallQuery,
+    ) -> MemoryResult<Option<RecallCitation>> {
+        let Some(mut citation) = self.recallable_record(record)? else { return Ok(None); };
+        if !query.scopes.contains(&citation.scope)
+            || query.valid_at_ms.is_some_and(|at| !citation.temporal.contains_valid_time(at))
+        {
+            return Ok(None);
+        }
+        citation.exact_match = matched.exact;
+        citation.matched_term_count = matched.terms as u32;
+        Ok(Some(citation))
     }
 
     fn record_recall<'a>(
@@ -2940,7 +2909,7 @@ impl MemoryStore {
                         index_text.push(' ');
                         index_text.push_str(alias);
                     }
-                    self.insert_lexical_document(&mut batch, entity_ref, &index_text)?;
+                    self.insert_lexical_document(&mut batch, entity_ref, &header.scope, &index_text)?;
                     changed_records.push(RecordRevision {
                         record: entity_ref,
                         revision: 1,
@@ -3509,7 +3478,7 @@ impl MemoryStore {
             header.operation_id,
         )?;
         batch.insert(&self.storage.records.payloads, payload_key(record), text.as_bytes());
-        self.insert_lexical_document(batch, record, text)
+        self.insert_lexical_document(batch, record, &header.scope, text)
     }
 
     fn stage_claim(
@@ -3534,7 +3503,7 @@ impl MemoryStore {
         for evidence_id in &header.evidence_ids {
             self.insert_dependency(batch, RecordRef::Evidence(*evidence_id), record);
         }
-        self.insert_lexical_document(batch, record, proposition)
+        self.insert_lexical_document(batch, record, &header.scope, proposition)
     }
 
     fn stage_relation(
@@ -3573,50 +3542,19 @@ impl MemoryStore {
         &self,
         batch: &mut fjall::Batch,
         record: RecordRef,
+        scope: &Scope,
         text: &str,
     ) -> MemoryResult<()> {
-        let mut term_hashes = BTreeSet::new();
-        for term in tokenize(text, true) {
-            term_hashes.insert(self.index_hash(0x01, term.as_bytes()));
-            if term_hashes.len() == MAX_INDEX_TERMS_PER_RECORD {
-                break;
-            }
-        }
-        let term_hashes: Vec<_> = term_hashes.into_iter().collect();
-        let exact_hash = self.index_hash(0x02, normalize_exact(text).as_bytes());
-        let document = LexicalDocument {
-            term_hashes,
-            exact_hash,
-        };
-        batch.insert(&self.indexes, lexical_doc_key(record), encode(&document)?);
-        for term_hash in &document.term_hashes {
-            batch.insert(&self.lexical_postings, posting_key(0x01, term_hash, record), []);
-        }
-        batch.insert(
-            &self.lexical_postings,
-            posting_key(0x02, &document.exact_hash, record),
-            [],
-        );
+        self.storage.search.replace(batch, table_key(record), Some(IndexedText {
+            record: SearchRecord::Evidence(record),
+            scope,
+            text,
+        }))?;
         Ok(())
     }
 
-    fn remove_lexical_document(
-        &self,
-        batch: &mut fjall::Batch,
-        record: RecordRef,
-    ) -> MemoryResult<()> {
-        let key = lexical_doc_key(record);
-        let Some(document): Option<LexicalDocument> = get_decoded(&self.indexes, &key)? else {
-            return Ok(());
-        };
-        for term_hash in &document.term_hashes {
-            batch.remove(&self.lexical_postings, posting_key(0x01, term_hash, record));
-        }
-        batch.remove(
-            &self.lexical_postings,
-            posting_key(0x02, &document.exact_hash, record),
-        );
-        batch.remove(&self.indexes, key);
+    fn remove_lexical_document(&self, batch: &mut fjall::Batch, record: RecordRef) -> MemoryResult<()> {
+        self.storage.search.replace(batch, table_key(record), None)?;
         Ok(())
     }
 
@@ -3638,34 +3576,6 @@ impl MemoryStore {
                 status: *status,
             },
         }
-    }
-
-    fn posting_records(
-        &self,
-        domain: u8,
-        hash: &[u8; 32],
-        excluded: &BTreeSet<RecordRef>,
-    ) -> MemoryResult<Vec<RecordRef>> {
-        let mut prefix = Vec::with_capacity(33);
-        prefix.push(domain);
-        prefix.extend_from_slice(hash);
-        let mut upper = prefix.clone();
-        upper.push(0xff);
-        let mut records = Vec::new();
-        for item in self.lexical_postings.range(prefix.clone()..upper) {
-            let (key, _) = item.map_err(storage_error)?;
-            if key.len() != prefix.len() + 17 {
-                return Err(MemoryError::Corrupt("invalid lexical posting key".into()));
-            }
-            let record = record_from_key(&key[prefix.len()..])?;
-            if !excluded.contains(&record) {
-                records.push(record);
-                if records.len() == MAX_RECALL_CANDIDATES {
-                    break;
-                }
-            }
-        }
-        Ok(records)
     }
 
     fn recallable_record(&self, record: RecordRef) -> MemoryResult<Option<RecallCitation>> {
@@ -4495,9 +4405,9 @@ fn validate_artifact_passage_batch(input: &mut NewArtifactPassageBatch) -> Memor
                 }
             }
         }
-        if tokenize(&passage.text, true).len() > MAX_INDEX_TERMS_PER_RECORD {
+        if tokenize(&passage.text).len() > MAX_DOCUMENT_TERMS {
             return Err(MemoryError::InvalidInput(format!(
-                "indexed text exceeds {MAX_INDEX_TERMS_PER_RECORD} terms"
+                "indexed text exceeds {MAX_DOCUMENT_TERMS} terms"
             )));
         }
     }
@@ -4652,12 +4562,6 @@ fn artifact_passage_ordinal_key(snapshot_id: ArtifactSnapshotId, ordinal: u32) -
     key
 }
 
-fn lexical_doc_key(record: RecordRef) -> Vec<u8> {
-    let mut key = Vec::with_capacity(18);
-    key.push(IDX_LEXICAL_DOCS);
-    key.extend_from_slice(&record_key(record));
-    key
-}
 
 fn record_identity(record: RecordRef) -> (u8, Ulid) {
     match record {
@@ -4716,13 +4620,6 @@ fn dependency_key(source: RecordRef, dependent: RecordRef) -> Vec<u8> {
     key
 }
 
-fn posting_key(domain: u8, hash: &[u8; 32], record: RecordRef) -> Vec<u8> {
-    let mut key = Vec::with_capacity(50);
-    key.push(domain);
-    key.extend_from_slice(hash);
-    key.extend_from_slice(&record_key(record));
-    key
-}
 
 fn audit_key(event: &AuditEvent) -> Vec<u8> {
     let ordered = (event.recorded_at_ms as u64) ^ (1_u64 << 63);
@@ -4733,22 +4630,6 @@ fn audit_key(event: &AuditEvent) -> Vec<u8> {
     key
 }
 
-fn normalize_exact(input: &str) -> String {
-    let mut output = String::new();
-    let mut pending_space = false;
-    for ch in input.chars().flat_map(char::to_lowercase) {
-        if ch.is_whitespace() {
-            pending_space = !output.is_empty();
-        } else {
-            if pending_space {
-                output.push(' ');
-                pending_space = false;
-            }
-            output.push(ch);
-        }
-    }
-    output
-}
 
 #[cfg(test)]
 mod tests {
@@ -5042,7 +4923,7 @@ mod tests {
         assert!(matches!(t.ev(Actor::User, EvidenceClass::UserAssertion, Scope::Personal, 100, EvidenceLifecycle::Direct, &"x".repeat(MAX_EVIDENCE_TEXT_BYTES + 1)), Err(MemoryError::InvalidInput(m)) if m.contains("bytes")));
         assert_eq!(t.audit_events(10).unwrap().len(), 1);
 
-        let long: String = (0..(MAX_INDEX_TERMS_PER_RECORD + 64)).map(|i| format!("prefix_{i}")).collect::<Vec<_>>().join(" ");
+        let long: String = (0..(MAX_DOCUMENT_TERMS + 64)).map(|i| format!("prefix_{i}")).collect::<Vec<_>>().join(" ");
         let long_r = t.user_ev(200, &long);
         let rec = t.recall_personal("prefix_0");
         assert_eq!((rec.citations[0].record, rec.citations[0].text.as_str()), (RecordRef::Evidence(long_r.id), long.as_str()));

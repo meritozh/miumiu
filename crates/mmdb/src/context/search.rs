@@ -1,30 +1,8 @@
-use crate::{RecordState, Scope};
+use crate::search_index::{IndexedText, SearchRecord};
+use crate::RecordState;
 use super::storage::*;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-
-pub(crate) fn terms(text: &str) -> BTreeSet<String> {
-    crate::lexical::tokenize(text, false).into_iter().collect()
-}
-
-pub(crate) fn posting_prefix(owner: &str, scope: &Scope, term: [u8; 32]) -> ContextResult<Vec<u8>> {
-    let mut key = owner_key(owner);
-    segment(&mut key, &encode(scope)?);
-    key.extend_from_slice(&term);
-    Ok(key)
-}
-
-fn posting_key(
-    owner: &str,
-    scope: &Scope,
-    term: [u8; 32],
-    reference: &ContextRef,
-) -> ContextResult<Vec<u8>> {
-    let mut key = posting_prefix(owner, scope, term)?;
-    key.push(kind_byte(reference.kind));
-    key.extend_from_slice(&reference.id.0.to_be_bytes());
-    Ok(key)
-}
 
 fn adjacency_key(endpoint: &ContextRef, relation: &ContextRef) -> Vec<u8> {
     let mut key = record_key(endpoint);
@@ -88,32 +66,13 @@ impl ContextStore<'_> {
         header: &RecordHeader,
         properties: Option<&Properties>,
     ) -> ContextResult<()> {
-        let key = meta_key(TAG_RECORD_TERMS, &record_key(&header.pin.record));
-        if let Some(previous) = self.get_meta::<Vec<[u8; 32]>>(&key)? {
-            for term in previous {
-                batch.remove(
-                    &self.parts.postings,
-                    posting_key(&self.access.owner, &header.scope, term, &header.pin.record)?,
-                );
-            }
-        }
-        if let Some(properties) = properties {
-            let text = serde_json::to_string(properties)?;
-            let hashes: BTreeSet<_> = terms(&text)
-                .into_iter()
-                .map(|term| self.content_digest(term.as_bytes()))
-                .collect();
-            for hash in &hashes {
-                batch.insert(
-                    &self.parts.postings,
-                    posting_key(&self.access.owner, &header.scope, *hash, &header.pin.record)?,
-                    encode(&header.pin)?,
-                );
-            }
-            batch.insert(&self.parts.meta, key, encode(&hashes)?);
-        } else {
-            batch.remove(&self.parts.meta, key);
-        }
+        let text = properties.map(serde_json::to_string).transpose()?;
+        let input = text.as_deref().map(|text| IndexedText {
+            record: SearchRecord::Scoped(header.pin.clone()),
+            scope: &header.scope,
+            text,
+        });
+        self.db.search.replace(batch, table_key(&header.pin.record), input)?;
         Ok(())
     }
 

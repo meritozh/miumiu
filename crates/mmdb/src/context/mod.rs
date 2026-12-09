@@ -69,7 +69,6 @@ impl From<fjall::Error> for ContextError {
 pub type ContextResult<T> = Result<T, ContextError>;
 
 pub(crate) struct ContextPartitions {
-    pub(crate) postings: PartitionHandle,
     pub(crate) adjacency: PartitionHandle,
     pub(crate) meta: PartitionHandle,
     #[cfg(test)]
@@ -80,7 +79,6 @@ impl ContextPartitions {
     pub(crate) fn open(keyspace: &Keyspace) -> database::Result<Self> {
         let p = |name| open_partition(keyspace, name);
         Ok(Self {
-            postings: p("context_postings_v1")?,
             adjacency: p("context_adjacency_v1")?,
             meta: p("context_meta_v1")?,
             #[cfg(test)]

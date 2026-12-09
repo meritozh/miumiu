@@ -161,13 +161,9 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     assert!(before.contains(&(b.clone(), vec![edge.clone()])));
 
     let mut clear = store.db.durable_batch();
-    for part in [&store.parts.postings, &store.parts.adjacency] {
-        for entry in part.iter() {
-            clear.remove(part, entry.unwrap().0);
-        }
-    }
-    for entry in store.parts.meta.prefix([storage::TAG_RECORD_TERMS]) {
-        clear.remove(&store.parts.meta, entry.unwrap().0);
+    store.db.search.clear(&mut clear).unwrap();
+    for entry in store.parts.adjacency.iter() {
+        clear.remove(&store.parts.adjacency, entry.unwrap().0);
     }
     clear.commit().unwrap();
     assert!(result().is_empty());
