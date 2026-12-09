@@ -353,58 +353,6 @@ pub struct HistoryPage {
     pub next_sequence: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecallBudget {
-    pub max_candidates: usize,
-    pub max_edges: usize,
-    pub max_depth: usize,
-    pub max_results: usize,
-}
-
-impl Default for RecallBudget {
-    fn default() -> Self {
-        Self {
-            max_candidates: 4096,
-            max_edges: 512,
-            max_depth: 2,
-            max_results: 12,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextQuery {
-    pub text: String,
-    pub seeds: Vec<ContextRef>,
-    pub valid_at_ms: Option<i64>,
-    pub budget: RecallBudget,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextHit {
-    pub record: ContextRecord,
-    pub matched_terms: usize,
-    pub path: Vec<RecordPin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ContextRecall {
-    pub hits: Vec<ContextHit>,
-    pub candidates_examined: usize,
-    pub edges_examined: usize,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContextPreview {
-    pub pin: RecordPin,
-    pub information: InformationKind,
-    pub sources: Vec<RecordPin>,
-    pub path: Vec<RecordPin>,
-    pub excerpt: String,
-    pub truncated: bool,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RelationDirection {
@@ -415,8 +363,8 @@ pub enum RelationDirection {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelationCursor {
-    pub(super) query_digest: [u8; 32],
-    pub(super) key: Vec<u8>,
+    pub(crate) query_digest: [u8; 32],
+    pub(crate) key: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

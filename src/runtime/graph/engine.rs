@@ -2883,7 +2883,7 @@ mod tests {
         let ctx = crate::runtime::context::ContextCoordinator::new(db.clone(), rt.clone()).unwrap();
         let arun = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());
         let orig = ctx.append(&arun, "init".into(), mmdb::context::HistoryKind::UserMessage, json!("orig")).await.unwrap();
-        let native = db.context(ctx.access(Some(&arun), Actor::System)).unwrap();
+        let native = db.memory().scoped(ctx.access(Some(&arun), Actor::System)).unwrap();
         let kind = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
         let up = native.save_object(OperationId::new(), ObjectInput { type_pin: kind.clone(), scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("up"))]), sources: vec![orig.pin.clone()], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap().pin;
         let dep = native.save_object(OperationId::new(), ObjectInput { type_pin: kind.clone(), scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("dep"))]), sources: vec![up.clone()], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap().pin;

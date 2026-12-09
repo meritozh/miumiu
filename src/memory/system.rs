@@ -1665,7 +1665,7 @@ mod tests {
 
     fn test_env() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RuntimeStore>, AssistantMemory) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let system = AssistantMemory::new(memory.clone(), store.shared_state());
         (temp, memory, store, system)
@@ -1780,7 +1780,7 @@ mod tests {
         ).await else { panic!("unexpected purge preview response") };
         drop((system, memory, store));
 
-        let memory = Database::open(&memory_path).unwrap().memory();
+        let memory = Database::open(&memory_path).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
         let reopened = AssistantMemory::new(memory.clone(), store.shared_state());
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
@@ -1795,7 +1795,7 @@ mod tests {
     #[tokio::test]
     async fn zero_timeout_drain_is_bounded_and_independent_sessions_do_not_block() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
         for index in 0..(MAX_DRAIN_BATCH + 5) {
@@ -1822,7 +1822,7 @@ mod tests {
     #[tokio::test]
     async fn first_operation_finishes_a_deferred_runtime_era_cutover() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         state.put(NS_RUNTIME_ERA, RUNTIME_ERA_KEY, serde_json::to_value(RuntimeMemoryEra {
             schema_version: 1, memory_era_id: "old-memory-era".to_string(),
@@ -1841,7 +1841,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_retryable_and_dead_letter_jobs_never_starve_runnable_jobs() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let state = store.shared_state();
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
@@ -1872,7 +1872,7 @@ mod tests {
     #[tokio::test]
     async fn third_provider_timeout_and_unknown_pipeline_schema_park_as_dead_letter() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let hanging = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(HangingInference));
         let timeout_run = "permanently-hung-dream";
@@ -1915,7 +1915,7 @@ mod tests {
         let expected_retried;
 
         {
-            let memory = Database::create(&memory_path).unwrap().memory();
+            let memory = Database::create(&memory_path).unwrap().memory().clone();
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
             let system = Arc::new(AssistantMemory::new(memory.clone(), store.shared_state()));
             store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", run_id, RunKind::Chat, "canonical discard source")).await.unwrap();
@@ -1972,7 +1972,7 @@ mod tests {
             assert!(!store.state().get(NS_OUTBOX, op_key(discard_op)).unwrap().unwrap().value.to_string().contains("canonical discard source"));
         }
 
-        let reopened = AssistantMemory::new(Database::open(&memory_path).unwrap().memory(), Arc::new(open_test_state(&runtime_path)));
+        let reopened = AssistantMemory::new(Database::open(&memory_path).unwrap().memory().clone(), Arc::new(open_test_state(&runtime_path)));
         let MemoryResponse::OutboxJobRetried { job, .. } = op(
             &reopened, OperatorMemoryCommand::RetryDeadLetterJob { operation_id: retry_op, run_id: run_id.into(), expected_revision },
         ).await else { panic!("expected idempotent reopened retry") };
@@ -1982,7 +1982,7 @@ mod tests {
     #[tokio::test]
     async fn durable_outbox_worker_checkpoints_review_and_completes_without_activation() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let system = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(ApprovingInference));
         let run_id = "run-durable-pipeline";

@@ -1,5 +1,13 @@
 //! Evidence-first memory storage.
 
+mod actions;
+mod catalog;
+mod graph_records;
+mod graph_search;
+
+pub use graph_search::{MemoryHit, MemoryPreview, MemoryQuery, MemoryRecall, RecallBudget};
+
+use crate::context::{ContextAccess, ContextResult, ContextStore};
 use crate::database::{open_partition, Storage};
 use crate::lexical::tokenize;
 use crate::record::id_type;
@@ -974,6 +982,11 @@ struct CandidateMatch {
     matched_terms: u32,
 }
 
+/// Access to reusable, source-backed records for one owner and scope set.
+pub struct ScopedMemory<'a> {
+    pub(crate) records: ContextStore<'a>,
+}
+
 pub struct MemoryStore {
     storage: Arc<Storage>,
     revisions: PartitionHandle,
@@ -998,6 +1011,12 @@ impl MemoryStore {
             payloads: open_partition(keyspace, PART_PAYLOADS)?,
             lexical_postings: open_partition(keyspace, PART_LEXICAL_POSTINGS)?,
             storage,
+        })
+    }
+
+    pub fn scoped(&self, access: ContextAccess) -> ContextResult<ScopedMemory<'_>> {
+        Ok(ScopedMemory {
+            records: ContextStore::new(&self.storage, access)?,
         })
     }
 
@@ -4591,13 +4610,13 @@ mod tests {
         fn new() -> Self {
             let parent = tempfile::tempdir().unwrap();
             let root = parent.path().join("memory");
-            let db = Database::create(&root).unwrap().memory();
+            let db = Database::create(&root).unwrap().memory().clone();
             Self { _parent: parent, root, db: Some(db) }
         }
 
         fn reopen(&mut self) {
             self.db.take();
-            self.db = Some(Database::open(&self.root).unwrap().memory());
+            self.db = Some(Database::open(&self.root).unwrap().memory().clone());
         }
 
         fn into_arc(mut self) -> (tempfile::TempDir, Arc<MemoryStore>) {

@@ -4,12 +4,10 @@
 //! obtain an owner-scoped handle with [`Database::context`]. The handle
 //! shares the database lease, write lock and synchronous batch commit.
 
-mod actions;
-mod catalog;
 mod checkpoints;
 mod history;
 mod records;
-mod search;
+pub(crate) mod search;
 pub(crate) mod storage;
 mod types;
 
@@ -123,6 +121,12 @@ impl CurrentSourcesGuard<'_> {
 
 impl Database {
     pub fn context(&self, access: ContextAccess) -> ContextResult<ContextStore<'_>> {
+        ContextStore::new(&self.storage, access)
+    }
+}
+
+impl<'a> ContextStore<'a> {
+    pub(crate) fn new(db: &'a Storage, access: ContextAccess) -> ContextResult<Self> {
         storage::validate_name(&access.owner, "owner")?;
         for value in [
             &access.agent,
@@ -147,8 +151,8 @@ impl Database {
             ));
         }
         Ok(ContextStore {
-            db: &self.storage,
-            parts: &self.context,
+            db,
+            parts: &db.context,
             access,
         })
     }

@@ -1896,7 +1896,7 @@ mod tests {
         let done = Arc::new(tokio::sync::Notify::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let job_count = crate::memory::system::MAX_DRAIN_BATCH * 3 + 1;
-        let memory = Arc::new(AssistantMemory::with_inference(db.memory(), store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
+        let memory = Arc::new(AssistantMemory::with_inference(db.memory().clone(), store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
         for i in 0..job_count {
             memory.enqueue_turn_job("session-1", &format!("startup-backlog-{i:03}"), &format!("item {i}"),
                 TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, Vec::new()).await.unwrap();

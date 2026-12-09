@@ -22,6 +22,7 @@ use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::run::RunContext;
 use crate::runtime::store::RuntimeStore;
 use mmdb::context::*;
+use mmdb::memory::{MemoryQuery, MemoryRecall, RecallBudget};
 use mmdb::{Actor, Database, OperationId, Scope};
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,18 @@ impl ContextCoordinator {
         let database = self.database.clone();
         self.blocking
             .run(move || call(&database.context(access)?))
+            .await?
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn call_memory<T: Send + 'static>(
+        &self,
+        access: ContextAccess,
+        call: impl FnOnce(&mmdb::memory::ScopedMemory<'_>) -> ContextResult<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let memory = self.database.memory().clone();
+        self.blocking
+            .run(move || call(&memory.scoped(access)?))
             .await?
             .map_err(Into::into)
     }
@@ -378,18 +391,18 @@ impl ContextCoordinator {
         Ok(ctx_turn)
     }
 
-    pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<ContextRecall> {
+    pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<MemoryRecall> {
         let text = bounded_text(&text, 4096).to_owned();
         if text.trim().is_empty() {
-            return Ok(ContextRecall {
+            return Ok(MemoryRecall {
                 hits: Vec::new(),
                 candidates_examined: 0,
                 edges_examined: 0,
                 truncated: false,
             });
         }
-        self.call(self.access(Some(run), Actor::Assistant), move |store| {
-            store.recall(ContextQuery {
+        self.call_memory(self.access(Some(run), Actor::Assistant), move |store| {
+            store.recall(MemoryQuery {
                 text,
                 seeds: Vec::new(),
                 valid_at_ms: Some(chrono::Utc::now().timestamp_millis()),

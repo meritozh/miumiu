@@ -1,3 +1,4 @@
+use crate::memory::{MemoryQuery, RecallBudget};
 use crate::{Actor, OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
 use serde_json::json;
@@ -17,7 +18,7 @@ fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput 
     }
 }
 
-fn def(store: &ContextStore<'_>, name: &str, kind: TypeKind) -> RecordPin {
+fn def(store: &crate::memory::ScopedMemory<'_>, name: &str, kind: TypeKind) -> RecordPin {
     store
         .define_type(
             OperationId::new(),
@@ -94,10 +95,12 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
 fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::create(dir.path().join("context")).unwrap();
-    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
-    let ty = def(&store, "fact", TypeKind::Object);
+    let access = ContextAccess::new("owner", Actor::User);
+    let store = db.context(access.clone()).unwrap();
+    let memory = db.memory().scoped(access).unwrap();
+    let ty = def(&memory, "fact", TypeKind::Object);
     let rel_ty = def(
-        &store,
+        &memory,
         "near",
         TypeKind::Relation {
             from_types: Vec::new(),
@@ -120,10 +123,10 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
         information: InformationKind::Inference,
         temporal: TemporalFacts::observed_at(10),
     };
-    let a = store.save_object(OperationId::new(), obj("old token")).unwrap().pin;
-    let a = store.revise_object(OperationId::new(), a, obj("zircon")).unwrap().pin;
-    let b = store.save_object(OperationId::new(), obj("neighbor")).unwrap().pin;
-    let edge = store
+    let a = memory.save_object(OperationId::new(), obj("old token")).unwrap().pin;
+    let a = memory.revise_object(OperationId::new(), a, obj("zircon")).unwrap().pin;
+    let b = memory.save_object(OperationId::new(), obj("neighbor")).unwrap().pin;
+    let edge = memory
         .save_relation(
             OperationId::new(),
             RelationInput {
@@ -139,14 +142,14 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
         )
         .unwrap()
         .pin;
-    let query = ContextQuery {
+    let query = MemoryQuery {
         text: "zircon".into(),
         seeds: vec![],
         valid_at_ms: None,
         budget: RecallBudget::default(),
     };
     let result = || {
-        store
+        memory
             .recall(query.clone())
             .unwrap()
             .hits

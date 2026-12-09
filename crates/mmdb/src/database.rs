@@ -43,7 +43,6 @@ pub(crate) struct DatabaseMetadata {
 /// Owns the shared database for conversation context and evidence memory.
 pub struct Database {
     pub(crate) storage: Arc<Storage>,
-    pub(crate) context: ContextPartitions,
     memory: Arc<MemoryStore>,
 }
 
@@ -107,6 +106,7 @@ impl Database {
         let context = ContextPartitions::open(&keyspace)?;
         let storage = Arc::new(Storage {
             keyspace,
+            context,
             era_id: EraId(era_ulid),
             digest_key: metadata.digest_key,
             write_lock: Mutex::new(()),
@@ -115,7 +115,6 @@ impl Database {
         let memory = Arc::new(MemoryStore::open(storage.clone(), indexes)?);
         Ok(Self {
             storage,
-            context,
             memory,
         })
     }
@@ -124,13 +123,14 @@ impl Database {
         self.storage.era_id
     }
 
-    pub fn memory(&self) -> Arc<MemoryStore> {
-        self.memory.clone()
+    pub fn memory(&self) -> &Arc<MemoryStore> {
+        &self.memory
     }
 }
 
 pub(crate) struct Storage {
     pub(crate) keyspace: Keyspace,
+    pub(crate) context: ContextPartitions,
     pub(crate) era_id: EraId,
     pub(crate) digest_key: [u8; 32],
     pub(crate) write_lock: Mutex<()>,

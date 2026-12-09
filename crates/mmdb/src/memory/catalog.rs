@@ -1,29 +1,35 @@
+use crate::context::storage::*;
+use crate::context::*;
+use crate::memory::ScopedMemory;
 use crate::{OperationId, RecordState, Scope, TemporalFacts};
-use super::storage::*;
-use super::*;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-impl ContextStore<'_> {
+impl ScopedMemory<'_> {
     pub fn define_type(
         &self,
         operation: OperationId,
         definition: TypeDefinition,
     ) -> ContextResult<WriteReceipt> {
-        let _guard = self.db.write_lock.lock();
+        let _guard = self.records.db.write_lock.lock();
         self.validate_definition(&definition)?;
-        let digest = self.digest("define-type", &definition)?;
-        if let Some(receipt) = self.replay(operation, digest)? {
+        let digest = self.records.digest("define-type", &definition)?;
+        if let Some(receipt) = self.records.replay(operation, digest)? {
             return Ok(receipt);
         }
-        let key = name_key(TAG_TYPE_NAME, &self.access.owner, &definition.scope, &definition.name)?;
-        if let Some(record) = self.get_meta::<ContextRef>(&key)? {
-            let header = self.head_locked(&record)?;
+        let key = name_key(
+            TAG_TYPE_NAME,
+            &self.records.access.owner,
+            &definition.scope,
+            &definition.name,
+        )?;
+        if let Some(record) = self.records.get_meta::<ContextRef>(&key)? {
+            let header = self.records.head_locked(&record)?;
             if self.type_definition_locked(&header.pin)? != definition {
                 return Err(ContextError::TypeConflict(definition.name));
             }
-            return self.commit_operation(
-                self.db.durable_batch(),
+            return self.records.commit_operation(
+                self.records.db.durable_batch(),
                 operation,
                 digest,
                 WriteReceipt {
@@ -32,9 +38,9 @@ impl ContextStore<'_> {
                 },
             );
         }
-        let pin = self.fresh_pin(RecordKind::Type);
+        let pin = self.records.fresh_pin(RecordKind::Type);
         let bytes = encode(&definition)?;
-        let header = self.build_header(
+        let header = self.records.build_header(
             pin.clone(),
             definition.scope,
             None,
@@ -42,16 +48,16 @@ impl ContextStore<'_> {
             InformationKind::Observation,
             TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
-            self.content_digest(&bytes),
+            self.records.content_digest(&bytes),
             None,
             None,
             None,
         );
-        let mut batch = self.db.durable_batch();
-        self.put_payload(&mut batch, &pin, &bytes);
-        self.put_header(&mut batch, &header)?;
-        batch.insert(&self.parts.meta, key, encode(&pin.record)?);
-        self.commit_operation(
+        let mut batch = self.records.db.durable_batch();
+        self.records.put_payload(&mut batch, &pin, &bytes);
+        self.records.put_header(&mut batch, &header)?;
+        batch.insert(&self.records.parts.meta, key, encode(&pin.record)?);
+        self.records.commit_operation(
             batch,
             operation,
             digest,
@@ -67,14 +73,19 @@ impl ContextStore<'_> {
         scope: &Scope,
         name: &str,
     ) -> ContextResult<Option<(RecordPin, TypeDefinition)>> {
-        let _guard = self.db.write_lock.lock();
-        self.check_scope(scope)?;
+        let _guard = self.records.db.write_lock.lock();
+        self.records.check_scope(scope)?;
         validate_name(name, "type name")?;
-        let Some(reference) = self.get_meta(&name_key(TAG_TYPE_NAME, &self.access.owner, scope, name)?)?
+        let Some(reference) = self.records.get_meta(&name_key(
+            TAG_TYPE_NAME,
+            &self.records.access.owner,
+            scope,
+            name,
+        )?)?
         else {
             return Ok(None);
         };
-        let header = self.head_locked(&reference)?;
+        let header = self.records.head_locked(&reference)?;
         Ok(Some((
             header.pin.clone(),
             self.type_definition_locked(&header.pin)?,
@@ -82,13 +93,15 @@ impl ContextStore<'_> {
     }
 
     pub fn list_types(&self, limit: usize, after: Option<&ContextRef>) -> ContextResult<TypePage> {
-        let _guard = self.db.write_lock.lock();
-        let (definitions, next) = self.paginate_kind(RecordKind::Type, limit, after, "type", |header| {
-            Ok(Some((
-                header.pin.clone(),
-                self.type_definition_locked(&header.pin)?,
-            )))
-        })?;
+        let _guard = self.records.db.write_lock.lock();
+        let (definitions, next) =
+            self.records
+                .paginate_kind(RecordKind::Type, limit, after, "type", |header| {
+                    Ok(Some((
+                        header.pin.clone(),
+                        self.type_definition_locked(&header.pin)?,
+                    )))
+                })?;
         Ok(TypePage { definitions, next })
     }
 
@@ -98,11 +111,11 @@ impl ContextStore<'_> {
                 "expected a type reference".into(),
             ));
         }
-        let header = self.header_locked(pin)?;
+        let header = self.records.header_locked(pin)?;
         if header.state != RecordState::Active {
             return Err(ContextError::Unavailable(pin.record.clone()));
         }
-        decode(&self.small_payload_locked(&header)?)
+        decode(&self.records.small_payload_locked(&header)?)
     }
 
     pub(crate) fn validate_property_map(
@@ -122,7 +135,7 @@ impl ContextStore<'_> {
     }
 
     pub(crate) fn validate_definition(&self, definition: &TypeDefinition) -> ContextResult<()> {
-        self.check_scope(&definition.scope)?;
+        self.records.check_scope(&definition.scope)?;
         validate_name(&definition.name, "type name")?;
         if encode(definition)?.len() > MAX_RECORD_BYTES {
             return Err(ContextError::InvalidInput(
@@ -163,7 +176,7 @@ impl ContextStore<'_> {
     }
 
     fn validate_object_type_ref(&self, reference: &ContextRef) -> ContextResult<()> {
-        let header = self.head_locked(reference)?;
+        let header = self.records.head_locked(reference)?;
         if !matches!(
             self.type_definition_locked(&header.pin)?.kind,
             TypeKind::Object
@@ -223,11 +236,11 @@ impl ContextStore<'_> {
                         "reference property needs a versioned record reference".into(),
                     )
                 })?;
-                let header = self.header_locked(&pin)?;
+                let header = self.records.header_locked(&pin)?;
                 if header.scope != *scope && header.scope != Scope::Personal {
                     return Err(ContextError::AccessDenied);
                 }
-                if !self.available_locked(&pin, true)? {
+                if !self.records.available_locked(&pin, true)? {
                     return Err(ContextError::Unavailable(pin.record));
                 }
                 target_type.as_ref().is_none_or(|expected| {

@@ -761,7 +761,7 @@ async fn start_memory(
         .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
     let inference = Arc::new(LlmMemoryInference::from_config(router.clone(), &config.llm)?);
     let memory = Arc::new(AssistantMemory::with_inference(
-        coordinator.database.memory(),
+        coordinator.database.memory().clone(),
         store.clone(),
         inference,
     ));

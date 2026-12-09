@@ -1049,7 +1049,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let database = Arc::new(Database::create(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-            let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state())).runtime_handle();
+            let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state())).runtime_handle();
             let context = ContextCoordinator::new(database, runtime).unwrap();
             let registry = Arc::new(ToolRegistry::new());
             let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     async fn save_note(context: &ContextCoordinator, run: &RunContext, text: &str, sources: Vec<RecordPin>) -> RecordPin {
-        let native = context.database.context(context.access(Some(run), Actor::System)).unwrap();
+        let native = context.database.memory().scoped(context.access(Some(run), Actor::System)).unwrap();
         let type_pin = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
         native.save_object(OperationId::new(), ObjectInput {
             type_pin, scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!(text))]),

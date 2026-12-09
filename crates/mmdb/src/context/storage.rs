@@ -19,7 +19,7 @@ pub(crate) const TAG_AVAILABILITY_EPOCH: u8 = 12;
 pub(crate) const TAG_REDACTION_EPOCH: u8 = 13;
 
 #[derive(Clone, Copy)]
-pub(super) enum EvidenceView<'a> {
+pub(crate) enum EvidenceView<'a> {
     Historical,
     Current { revising: Option<&'a ContextRef> },
 }
@@ -118,7 +118,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> ContextResult<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
 }
 
-pub(super) fn parse_kind_cursor(
+pub(crate) fn parse_kind_cursor(
     era: EraId,
     owner: &str,
     kind: RecordKind,
@@ -143,7 +143,7 @@ pub(super) fn parse_kind_cursor(
     })
 }
 
-pub(super) fn paginate_prefix<K, T>(
+pub(crate) fn paginate_prefix<K, T>(
     partition: &PartitionHandle,
     prefix: &[u8],
     start: Vec<u8>,
@@ -255,7 +255,7 @@ impl ContextStore<'_> {
         }
     }
 
-    pub(super) fn paginate_kind<T>(
+    pub(crate) fn paginate_kind<T>(
         &self,
         kind: RecordKind,
         limit: usize,
@@ -367,7 +367,7 @@ impl ContextStore<'_> {
         )
     }
 
-    pub(super) fn available_walk(
+    pub(crate) fn available_walk(
         &self,
         pin: &RecordPin,
         view: EvidenceView<'_>,

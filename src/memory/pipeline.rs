@@ -1547,7 +1547,7 @@ mod tests {
         user_text: &str,
     ) -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RuntimeStore>, Arc<FakeInference>, PipelineJob, DurablePipelineState) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let runtime = Arc::new(RuntimeStore::new(Arc::new(
             StateStore::open_path(temp.path().join("runtime"), 0, &crate::runtime::store::runtime_store_format()).unwrap(),
         )));
@@ -1662,7 +1662,7 @@ mod tests {
             ProposalReviewVerdict, ProposalSourceJobId, RecallQuery, RecordRevisionPin, RememberUserClaim,
         };
         let temp = tempfile::tempdir().unwrap();
-        let memory = Database::create(temp.path().join("memory")).unwrap().memory();
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let claim = |text: &str, ts: i64| memory.remember_user_claim(OperationContext::new(Actor::User), RememberUserClaim {
             domain: ClaimDomain::UserNote, scope: Scope::Personal, temporal: TemporalFacts::observed_at(ts),
             evidence_text: text.into(), proposition: text.into(),

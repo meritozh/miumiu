@@ -1,3 +1,4 @@
+use mmdb::memory::{MemoryQuery, RecallBudget};
 use super::*;
 use crate::agent::types::{AgentEvent, TokenUsage};
 use crate::features::{standard_snapshot, FeatureId, FeatureScopeId, WORKSPACE_READ};
@@ -388,7 +389,7 @@ async fn utf8_paging_for_terminal_model_read_and_budgeted_output() {
 async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() {
     let (_tmp, coordinator) = coordinator();
     let active = turn(&coordinator, "copied-context").await;
-    let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
+    let store = coordinator.database.memory().scoped(coordinator.access(Some(&active.run), Actor::System)).unwrap();
     let kind = store.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
     let source = store.save_object(OperationId::new(), note_input(kind, "private-derived-text", vec![active.user.pin.clone()], InformationKind::Inference)).unwrap().pin;
     let reg = registry(32, Arc::new(AtomicUsize::new(0)));
@@ -436,7 +437,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
     use crate::tools::dispatch::{dispatch_tool_call, ToolCallDispatch};
     let (tmp, coordinator) = coordinator();
     let active = turn(&coordinator, "inspect-then-revise").await;
-    let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
+    let store = coordinator.database.memory().scoped(coordinator.access(Some(&active.run), Actor::System)).unwrap();
     let kind = store.define_type(OperationId::new(), TypeDefinition {
         name: "research.ref".into(), scope: Scope::Personal, kind: TypeKind::Object,
         properties: std::collections::BTreeMap::from([
@@ -480,6 +481,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
         context: Some(&active),
         result_gate: None,
     }).await.unwrap();
+    let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
     assert_eq!(store.head(&old.record).unwrap().pin.revision, 2);
     let (call, result) = store.tool_history(&active.run.thread_id, "revise-old").unwrap();
     assert!(call.unwrap().sources.contains(&old));
@@ -579,8 +581,8 @@ async fn cross_session_inference_recall_prefix_cap_and_minimal_isolation() {
     let mut next = RunContext::chat("other-session", &worker);
     next.parent_run_id = Some(t.run.run_id.clone());
     assert_eq!(coordinator.recall(&next, "zircon".into()).await.unwrap().hits.len(), 1);
-    let isolated = coordinator.database.context(ContextAccess::new("another-user", Actor::Assistant)).unwrap();
-    assert!(isolated.recall(ContextQuery { text: "zircon".into(), seeds: vec![], valid_at_ms: None, budget: RecallBudget::default() }).unwrap().hits.is_empty());
+    let isolated = coordinator.database.memory().scoped(ContextAccess::new("another-user", Actor::Assistant)).unwrap();
+    assert!(isolated.recall(MemoryQuery { text: "zircon".into(), seeds: vec![], valid_at_ms: None, budget: RecallBudget::default() }).unwrap().hits.is_empty());
 }
 
 #[tokio::test]
@@ -653,7 +655,7 @@ async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
             goal: "research".into(), constraints: vec![], progress: vec!["p".into()], next_step: "c".into(),
         }, a.checkpoint_anchor().await.unwrap()).await.unwrap();
     }
-    let sys = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
+    let sys = coordinator.database.memory().scoped(coordinator.access(None, Actor::System)).unwrap();
     let kind = sys.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
     let input = note_input(kind, "correction", vec![orig_src.unwrap()], InformationKind::Observation);
     let saved = sys.save_object(OperationId::new(), input.clone()).unwrap();

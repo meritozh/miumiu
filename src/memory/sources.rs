@@ -373,7 +373,7 @@ mod operator_source_tests {
             &StoreFormatDescriptor::new("test-state-v1").unwrap(),
         )
         .unwrap();
-        let memory = Database::create(dir.path().join("memory")).unwrap().memory();
+        let memory = Database::create(dir.path().join("memory")).unwrap().memory().clone();
         let original = b"only accessible to the operator";
         let id = memory
             .capture_evidence(

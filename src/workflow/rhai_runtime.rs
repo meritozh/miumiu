@@ -666,7 +666,7 @@ mod tests {
         let database =
             Arc::new(Database::create(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state()))
+        let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state()))
             .runtime_handle();
 
         let registry = Arc::new(ToolRegistry::new());
@@ -722,7 +722,7 @@ mod tests {
         let database =
             Arc::new(Database::create(temp.path().join("context")).unwrap());
         let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let memory = Arc::new(AssistantMemory::new(database.memory(), runtime.shared_state()))
+        let memory = Arc::new(AssistantMemory::new(database.memory().clone(), runtime.shared_state()))
             .runtime_handle();
         let context = ContextCoordinator::new(database, runtime).unwrap();
         let registry = Arc::new(ToolRegistry::new());
@@ -762,12 +762,13 @@ mod tests {
             .database
             .context(context.access(Some(&run), Actor::System))
             .unwrap();
-        let type_pin = store
+        let memory = context.database.memory().scoped(context.access(Some(&run), Actor::System)).unwrap();
+        let type_pin = memory
             .define_type(OperationId::new(), TypeDefinition::note(Scope::Personal))
             .unwrap()
             .pin;
         let text = "private-script-copy-完整原文;".repeat(2048);
-        let source = store
+        let source = memory
             .save_object(
                 OperationId::new(),
                 ObjectInput {
