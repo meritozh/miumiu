@@ -15,7 +15,7 @@ use ulid::Ulid;
 /// The on-disk format shared by Context and Memory.
 pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v2";
 
-pub(crate) const MEMORY_INDEX_PARTITION: &str = "native_indexes_v2";
+pub(crate) const MEMORY_INDEX_PARTITION: &str = "memory_metadata_v1";
 pub(crate) const DATABASE_METADATA_KEY: u8 = 0x09;
 
 #[derive(Debug, thiserror::Error)]
@@ -101,7 +101,7 @@ impl Database {
         )?;
         if metadata.store_era_id != outer_store_era_id {
             return Err(DatabaseError::Corrupt(format!(
-                "native metadata era {} does not match outer store era {outer_store_era_id}",
+                "database metadata era {} does not match outer store era {outer_store_era_id}",
                 metadata.store_era_id
             )));
         }
@@ -169,7 +169,7 @@ fn load_or_create_metadata(
     }
     if !allow_initialization {
         return Err(DatabaseError::Corrupt(
-            "native metadata is missing from a non-pristine store".into(),
+            "database metadata is missing from a non-pristine store".into(),
         ));
     }
     let first = Ulid::new().0.to_be_bytes();

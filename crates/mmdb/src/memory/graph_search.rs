@@ -2,8 +2,7 @@ use crate::context::search::validate_cursor;
 use crate::context::storage::{decode, encode, record_key};
 use crate::context::*;
 use crate::memory::{
-    MemoryError, MemoryResult, RecallCaseId, RecallCitation, RecallQuery, ScopedMemory,
-    MAX_RECALL_QUERY_BYTES,
+    MemoryError, MemoryResult, RecallCaseId, RecallCitation, ScopedMemory, MAX_RECALL_QUERY_BYTES,
 };
 use crate::search_index::{Audience, Match, Matches, SearchRecord};
 use crate::Actor;
@@ -250,14 +249,9 @@ impl ScopedMemory<'_> {
         audiences.push(Audience::Operator);
         let matches = self.find_candidates(&query, &audiences)?;
         let (knowledge, _, _, _) = self.expand_graph(&query, &matches)?;
-        let mut evidence_query = RecallQuery {
-            text: query.text,
-            scopes: self.records.access.scopes.clone(),
-            valid_at_ms: query.valid_at_ms,
-            limit: query.budget.max_results,
-        };
-        evidence_query.scopes.sort();
-        evidence_query.scopes.dedup();
+        let mut scopes = self.records.access.scopes.clone();
+        scopes.sort();
+        scopes.dedup();
 
         let mut ranked: Vec<_> = knowledge
             .into_iter()
@@ -265,10 +259,12 @@ impl ScopedMemory<'_> {
             .collect();
         for (record, matched) in matches.records {
             if let SearchRecord::Evidence(record) = record {
-                if let Some(hit) =
-                    self.evidence
-                        .recall_evidence_match(record, matched, &evidence_query)?
-                {
+                if let Some(hit) = self.evidence.recall_evidence_match(
+                    record,
+                    matched,
+                    &scopes,
+                    query.valid_at_ms,
+                )? {
                     ranked.push(OperatorCandidate::Evidence(hit));
                 }
             }
@@ -289,7 +285,7 @@ impl ScopedMemory<'_> {
             OperatorMemoryHit::Evidence(citation) => Some(citation),
             OperatorMemoryHit::Knowledge(_) => None,
         });
-        let case_id = self.evidence.record_recall(&evidence_query, citations)?;
+        let case_id = self.evidence.record_recall(&query, scopes, citations)?;
         Ok(OperatorMemoryRecall { case_id, hits })
     }
 

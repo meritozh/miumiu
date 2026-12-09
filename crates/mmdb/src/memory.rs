@@ -15,8 +15,6 @@ use crate::database::{open_partition, Storage};
 use crate::lexical::tokenize;
 use crate::record::id_type;
 use crate::record_table::{Head as HeadMeta, RecordKey};
-#[cfg(test)]
-use crate::search_index::Audience;
 use crate::search_index::{IndexedText, Match, SearchRecord, MAX_DOCUMENT_TERMS};
 use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
 use fjall::PartitionHandle;
@@ -26,7 +24,7 @@ use std::io;
 use std::sync::Arc;
 use ulid::Ulid;
 
-const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "native_artifact_snapshot_blobs_v1";
+const PART_ARTIFACT_SNAPSHOT_BLOBS: &str = "artifact_snapshot_blobs_v1";
 
 const IDX_PROPOSAL_SOURCES: u8 = 0x01;
 const IDX_PENDING_PROPOSALS: u8 = 0x02;
@@ -40,11 +38,6 @@ const IDX_OPERATIONS: u8 = 0x0a;
 const IDX_AUDIT: u8 = 0x0b;
 const IDX_DEPENDENCY: u8 = 0x0d;
 
-#[cfg(test)]
-const MAX_RECALL_LIMIT: usize = 100;
-#[cfg(test)]
-const MAX_RECALL_CANDIDATES: usize = 4_096;
-pub const MAX_RECALL_SCOPES: usize = crate::MAX_SCOPES;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Exact observations may be larger than derived semantic text. This keeps a
 /// normal long-form user turn lossless while retaining a hard per-record cap.
@@ -96,7 +89,7 @@ pub enum MemoryError {
     Source(#[from] ContextError),
     #[error(transparent)]
     Database(#[from] crate::DatabaseError),
-    #[error("corrupt native memory store: {0}")]
+    #[error("corrupt memory records: {0}")]
     Corrupt(String),
     #[error("record not found: {0:?}")]
     NotFound(RecordRef),
@@ -547,13 +540,6 @@ pub enum InspectedRecord {
     ArtifactPassage(ArtifactPassageRecord),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RecallQuery {
-    pub text: String,
-    pub scopes: Vec<Scope>,
-    pub valid_at_ms: Option<i64>,
-    pub limit: usize,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallCitation {
@@ -579,19 +565,7 @@ pub struct RecallEvidenceCitation {
     pub original: Option<RecordPin>,
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct RecallResult {
-    pub case_id: RecallCaseId,
-    pub citations: Vec<RecallCitation>,
-}
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BeginTurnRecallResult {
-    pub evidence: EvidenceReceipt,
-    pub recall: RecallResult,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallCaseCandidate {
@@ -2242,95 +2216,16 @@ impl MemoryStore {
         }
     }
 
-    /// Durably capture raw user evidence, then recall the pre-turn view under `write_lock`.
-    #[cfg(test)]
-    fn begin_turn_recall(
-        &self,
-        operation: OperationContext,
-        evidence: NewEvidence,
-        query: RecallQuery,
-    ) -> MemoryResult<BeginTurnRecallResult> {
-        if operation.actor != Actor::User
-            || !matches!(
-                evidence.class,
-                EvidenceClass::UserAssertion | EvidenceClass::UserCorrection
-            )
-        {
-            return Err(MemoryError::Unauthorized);
-        }
-        let _guard = self.storage.write_lock.lock();
-        let evidence = self.capture_evidence_locked(operation, evidence, None)?;
-        let excluded = BTreeSet::from([RecordRef::Evidence(evidence.id)]);
-        let recall = self.recall_locked(query, &excluded)?;
-        Ok(BeginTurnRecallResult { evidence, recall })
-    }
-
-    #[cfg(test)]
-    fn recall(&self, query: RecallQuery) -> MemoryResult<RecallResult> {
-        let _guard = self.storage.write_lock.lock();
-        self.recall_locked(query, &BTreeSet::new())
-    }
-
-    #[cfg(test)]
-    fn recall_locked(
-        &self,
-        mut query: RecallQuery,
-        excluded: &BTreeSet<RecordRef>,
-    ) -> MemoryResult<RecallResult> {
-        let citations = self.rank_evidence(&mut query, excluded)?;
-        let case_id = self.record_recall(&query, citations.iter())?;
-        Ok(RecallResult { case_id, citations })
-    }
-
-    #[cfg(test)]
-    fn rank_evidence(
-        &self,
-        query: &mut RecallQuery,
-        excluded: &BTreeSet<RecordRef>,
-    ) -> MemoryResult<Vec<RecallCitation>> {
-        query.scopes.sort();
-        query.scopes.dedup();
-        if query.scopes.is_empty() || query.scopes.len() > MAX_RECALL_SCOPES {
-            return Err(MemoryError::InvalidInput(format!(
-                "recall requires 1..={MAX_RECALL_SCOPES} visible scopes"
-            )));
-        }
-        if query.text.len() > MAX_RECALL_QUERY_BYTES || query.text.trim().is_empty() {
-            return Err(MemoryError::InvalidInput("invalid recall query text".into()));
-        }
-        query.limit = query.limit.min(MAX_RECALL_LIMIT);
-        let matches = self.storage.search.find(
-            &query.text, &[Audience::Operator], &query.scopes, MAX_RECALL_CANDIDATES,
-        )?;
-        let mut citations = Vec::new();
-        for (record, matched) in matches.records {
-            if let SearchRecord::Evidence(record) = record {
-                if !excluded.contains(&record) {
-                    if let Some(citation) = self.recall_evidence_match(record, matched, query)? {
-                        citations.push(citation);
-                    }
-                }
-            }
-        }
-        citations.sort_by(|left, right| {
-            right.exact_match.cmp(&left.exact_match)
-                .then_with(|| right.matched_term_count.cmp(&left.matched_term_count))
-                .then_with(|| right.temporal.observed_at_ms.cmp(&left.temporal.observed_at_ms))
-                .then_with(|| left.record.cmp(&right.record))
-        });
-        citations.truncate(query.limit);
-        Ok(citations)
-    }
-
     fn recall_evidence_match(
         &self,
         record: RecordRef,
         matched: Match,
-        query: &RecallQuery,
+        scopes: &[Scope],
+        valid_at_ms: Option<i64>,
     ) -> MemoryResult<Option<RecallCitation>> {
         let Some(mut citation) = self.recallable_record(record)? else { return Ok(None); };
-        if !query.scopes.contains(&citation.scope)
-            || query.valid_at_ms.is_some_and(|at| !citation.temporal.contains_valid_time(at))
+        if !scopes.contains(&citation.scope)
+            || valid_at_ms.is_some_and(|at| !citation.temporal.contains_valid_time(at))
         {
             return Ok(None);
         }
@@ -2341,7 +2236,8 @@ impl MemoryStore {
 
     fn record_recall<'a>(
         &self,
-        query: &RecallQuery,
+        query: &MemoryQuery,
+        scopes: Vec<Scope>,
         citations: impl Iterator<Item = &'a RecallCitation>,
     ) -> MemoryResult<RecallCaseId> {
         let case_id = RecallCaseId::new();
@@ -2349,8 +2245,8 @@ impl MemoryStore {
             id: case_id,
             revision: 1,
             era_id: self.storage.era_id,
-            query_digest: self.index_hash(0x03, &encode(query)?),
-            scopes: query.scopes.clone(),
+            query_digest: self.index_hash(0x03, &encode(&(query, &scopes))?),
+            scopes,
             candidates: citations
                 .enumerate()
                 .map(|(rank, c)| RecallCaseCandidate {
@@ -4645,7 +4541,16 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::{Duration, Instant, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    impl OperatorMemoryRecall {
+        fn evidence(&self) -> Vec<&RecallCitation> {
+            self.hits.iter().filter_map(|hit| match hit {
+                OperatorMemoryHit::Evidence(citation) => Some(citation),
+                OperatorMemoryHit::Knowledge(_) => None,
+            }).collect()
+        }
+    }
 
     struct TestDb {
         _parent: tempfile::TempDir,
@@ -4763,13 +4668,24 @@ mod tests {
             .unwrap()
         }
 
-        fn recall_personal(&self, text: &str) -> RecallResult {
-            self.recall(RecallQuery { text: text.into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 10 }).unwrap()
+        fn recall_personal(&self, text: &str) -> OperatorMemoryRecall {
+            self.recall_for_scope(text, Scope::Personal)
+        }
+
+        fn recall_for_scope(&self, text: &str, scope: Scope) -> OperatorMemoryRecall {
+            let mut access = ContextAccess::new("owner", Actor::Operator);
+            access.scopes = vec![scope];
+            self.scoped(access).unwrap().recall_for_operator(MemoryQuery {
+                text: text.into(),
+                seeds: Vec::new(),
+                valid_at_ms: None,
+                budget: RecallBudget::default(),
+            }).unwrap()
         }
 
         fn recall_case_for_scope(&self, text: &str, scope: Scope) -> RecallCase {
-            let r = self.recall(RecallQuery { text: text.into(), scopes: vec![scope], valid_at_ms: None, limit: 10 }).unwrap();
-            self.inspect_recall_case(r.case_id).unwrap().unwrap()
+            let recall = self.recall_for_scope(text, scope);
+            self.inspect_recall_case(recall.case_id).unwrap().unwrap()
         }
 
         fn recall_case_for(&self, text: &str) -> RecallCase {
@@ -4896,14 +4812,14 @@ mod tests {
         indexes.insert([DATABASE_METADATA_KEY], encode(&DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((indexes, ks));
-        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("native metadata era")));
+        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
 
         let ks = Config::new(&t.root).open().unwrap();
         let indexes = open_partition(&ks, MEMORY_INDEX_PARTITION).unwrap();
         indexes.remove([DATABASE_METADATA_KEY]).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((indexes, ks));
-        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("native metadata")));
+        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata")));
     }
 
     #[test]
@@ -4926,7 +4842,7 @@ mod tests {
         let long: String = (0..(MAX_DOCUMENT_TERMS + 64)).map(|i| format!("prefix_{i}")).collect::<Vec<_>>().join(" ");
         let long_r = t.user_ev(200, &long);
         let rec = t.recall_personal("prefix_0");
-        assert_eq!((rec.citations[0].record, rec.citations[0].text.as_str()), (RecordRef::Evidence(long_r.id), long.as_str()));
+        assert_eq!((rec.evidence()[0].record, rec.evidence()[0].text.as_str()), (RecordRef::Evidence(long_r.id), long.as_str()));
 
         // Replay, operation conflict, authority, commitment lifecycle, and content-free audit.
         let op = OperationContext::new(Actor::User);
@@ -4949,44 +4865,6 @@ mod tests {
         assert_eq!((ret.target.revision, ret.target.state), (2, RecordState::Retracted));
         let audit_json = serde_json::to_string(&t.audit_events(20).unwrap()).unwrap();
         assert!(!audit_json.contains("prefer Rust") && !audit_json.contains("proposition"));
-    }
-
-    #[test]
-    fn begin_turn_captures_raw_evidence_but_recalls_the_pre_turn_view() {
-        let t = TestDb::new();
-        for i in 0..8 {
-            t.ev(Actor::System, EvidenceClass::ToolObservation, Scope::Personal, 60 + i, EvidenceLifecycle::Direct, &format!("race_marker baseline {i}")).unwrap();
-        }
-        let (_parent, db) = t.into_arc();
-        let begin_op = OperationContext::new(Actor::User);
-        let db_begin = Arc::clone(&db);
-        let begin = thread::spawn(move || {
-            db_begin.begin_turn_recall(
-                begin_op,
-                NewEvidence { class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(100), lifecycle: EvidenceLifecycle::Direct, text: "race_marker raw current turn".into() },
-                RecallQuery { text: "race_marker".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 100 },
-            )
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !db.audit_events(usize::MAX).unwrap().iter().any(|e| e.operation_id == begin_op.id && e.action == AuditAction::EvidenceCaptured) {
-            assert!(Instant::now() < deadline);
-            thread::yield_now();
-        }
-        let db_write = Arc::clone(&db);
-        let writer = thread::spawn(move || {
-            db_write.remember_user_claim(OperationContext::new(Actor::User), RememberUserClaim {
-                domain: ClaimDomain::UserNote,
-                scope: Scope::Personal,
-                temporal: TemporalFacts::observed_at(101),
-                evidence_text: "race_marker CONCURRENT_WRITE".into(),
-                proposition: "race_marker CONCURRENT_WRITE".into(),
-            })
-        });
-        let result = begin.join().unwrap().unwrap();
-        let concurrent = writer.join().unwrap().unwrap();
-        assert!(!result.recall.citations.is_empty());
-        assert!(!result.recall.citations.iter().any(|c| c.record == RecordRef::Evidence(result.evidence.id) || c.record == RecordRef::Claim(concurrent.claim.id)));
-        assert_eq!(db.inspect_evidence(result.evidence.id).unwrap().unwrap().availability.state, RecordState::Active);
     }
 
     #[test]
@@ -5040,7 +4918,7 @@ mod tests {
             t.correct_user_claim(OperationContext::new(Actor::User), CorrectUserClaim { target: corr.replacement.id, expected_revision: 1, temporal: TemporalFacts::observed_at(202), evidence_text: "uncommitted".into(), replacement_proposition: " ".into() }),
             Err(MemoryError::InvalidInput(_))
         ));
-        assert!(t.recall_personal("uncommitted").citations.is_empty());
+        assert!(t.recall_personal("uncommitted").evidence().is_empty());
 
         let r_src = t.imported("generic_retract_marker");
         let rc = t.claim(500, "generic_retract_marker derived", vec![r_src.id]);
@@ -5048,7 +4926,7 @@ mod tests {
         let ret = t.retract(OperationContext::new(Actor::Operator), RecordRef::Evidence(r_src.id), 1).unwrap();
         assert_eq!((ret.target.revision, ret.invalidated.len()), (2, 6));
         assert_eq!(t.inspect_semantic_relation_at(rr.id, None).unwrap().unwrap().header.state, RecordState::Unsupported);
-        assert!(t.recall_personal("generic_retract_marker").citations.is_empty());
+        assert!(t.recall_personal("generic_retract_marker").evidence().is_empty());
     }
 
     #[test]
@@ -5057,25 +4935,26 @@ mod tests {
         let earlier = t.user_ev(100, "我喜欢本地记忆系统");
         t.user_ev(150, "Résumé notes");
         let recalled = t.recall_personal("记忆系统");
-        assert_eq!((recalled.citations.len(), recalled.citations[0].record), (1, RecordRef::Evidence(earlier.id)));
-        assert!(t.recall_personal("我喜欢本地记忆系统").citations[0].exact_match);
-        assert_eq!(t.recall_personal("RÉSUMÉ").citations[0].text, "Résumé notes");
+        assert_eq!((recalled.evidence().len(), recalled.evidence()[0].record), (1, RecordRef::Evidence(earlier.id)));
+        assert!(t.recall_personal("我喜欢本地记忆系统").evidence()[0].exact_match);
+        assert_eq!(t.recall_personal("RÉSUMÉ").evidence()[0].text, "Résumé notes");
 
         let case = t.inspect_recall_case(recalled.case_id).unwrap().unwrap();
         let case_json = serde_json::to_string(&case).unwrap();
         assert!(!case_json.contains("记忆系统") && !case_json.contains("text"));
 
         // Bounds on visible scopes & typed TerminalTurn digest hiding raw source_event_id.
-        let scopes = (0..=MAX_RECALL_SCOPES).map(|_| Scope::Session(Ulid::new())).collect();
-        assert!(matches!(t.recall(RecallQuery { text: "b".into(), scopes, valid_at_ms: None, limit: 10 }), Err(MemoryError::InvalidInput(_))));
+        let mut access = ContextAccess::new("owner", Actor::Operator);
+        access.scopes = (0..=crate::MAX_SCOPES).map(|_| Scope::Session(Ulid::new())).collect();
+        assert!(matches!(t.scoped(access), Err(ContextError::InvalidInput(_))));
         let sess = Scope::Session(Ulid::new());
         let raw_id = "run-018f-private-linkage";
         let out = t.ev(Actor::System, EvidenceClass::ActionOutcome, sess.clone(), 100, EvidenceLifecycle::TerminalTurn { source_event_id: raw_id.into(), status: TerminalTurnStatus::Failed }, "terminal_marker").unwrap();
         t.ev(Actor::Assistant, EvidenceClass::AssistantUtterance, sess.clone(), 101, EvidenceLifecycle::Direct, "terminal_marker spec").unwrap();
-        let sess_rec = t.recall(RecallQuery { text: "terminal_marker".into(), scopes: vec![sess], valid_at_ms: None, limit: 10 }).unwrap();
-        assert_eq!((sess_rec.citations.len(), sess_rec.citations[0].record), (1, RecordRef::Evidence(out.id)));
+        let sess_rec = t.recall_for_scope("terminal_marker", sess);
+        assert_eq!((sess_rec.evidence().len(), sess_rec.evidence()[0].record), (1, RecordRef::Evidence(out.id)));
         let stored = t.inspect_evidence(out.id).unwrap().unwrap();
-        assert!(!serde_json::to_string(&(stored, sess_rec)).unwrap().contains(raw_id));
+        assert!(!serde_json::to_string(&(stored, sess_rec.evidence())).unwrap().contains(raw_id));
 
         // Recall feedback is validated and non-mutating.
         let rem = t.remember(500, "feedback_marker fact");
@@ -5122,7 +5001,7 @@ mod tests {
         let op = OperationContext::new(Actor::Operator);
         let applied = t.accept_op(op, prop.id, review.proposal.revision, &review, review.review_revision).unwrap();
         let AppliedRecord::Entity(eid) = applied.draft_mappings.iter().find(|m| m.draft_id == ed).unwrap().record else { panic!() };
-        assert!(t.recall_personal("Ada Lovelace").citations.iter().any(|c| c.record == RecordRef::Entity(eid)));
+        assert!(t.recall_personal("Ada Lovelace").evidence().iter().any(|c| c.record == RecordRef::Entity(eid)));
         t.reopen();
         assert_eq!(t.proposal_by_source_job(job_id).unwrap().unwrap().header.id, prop.id);
         assert_eq!(t.accept_op(op, prop.id, review.proposal.revision, &review, review.review_revision).unwrap(), applied);
@@ -5204,7 +5083,7 @@ mod tests {
         assert_eq!((receipt.target.state, receipt.invalidated.len(), receipt.payloads_made_unavailable), (RecordState::Purged, 6, 7));
         assert!(t.inspect_claim_at(c.id, None).unwrap().unwrap().proposition.is_none());
         assert!(!t.inspect_semantic_relation_at(r.id, None).unwrap().unwrap().payload_available);
-        assert!(t.recall_personal("secret preference").citations.is_empty());
+        assert!(t.recall_personal("secret preference").evidence().is_empty());
 
         // Retraction and purge past 4,096 reverse edges.
         let big_src = t.imported("large fanout");
@@ -5231,8 +5110,8 @@ mod tests {
         assert_eq!(t.materialize_artifact_snapshot(snap.id).unwrap().unwrap().bytes, vec![0, 255, 7, 42, 1, 2, 3, 4]);
         let batch = t.pass(snap.id, 0, "  exact passage artifact_recall_marker ");
         let p0 = &batch.passages[0];
-        let recalled = t.recall(RecallQuery { text: "artifact_recall_marker".into(), scopes: vec![Scope::Artifact(col.id.0)], valid_at_ms: None, limit: 10 }).unwrap();
-        assert!(matches!(recalled.citations[0].evidence[0].artifact, Some(ArtifactEvidenceProvenance::Passage { passage_id, .. }) if passage_id == p0.id));
+        let recalled = t.recall_for_scope("artifact_recall_marker", Scope::Artifact(col.id.0));
+        assert!(matches!(recalled.evidence()[0].evidence[0].artifact, Some(ArtifactEvidenceProvenance::Passage { passage_id, .. }) if passage_id == p0.id));
 
         // Ordinal uniqueness + reopen + metadata ops never read blob.
         t.reopen();

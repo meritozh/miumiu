@@ -128,10 +128,9 @@ while the service owns the stores, then displays:
 - the full confirmation digest; and
 - the quarantine behavior.
 
-The content store uses the `mmdb-content-v2` format. A previous
-`state-v2/context-v1` directory stays at its original path. Opening the new
-content store starts a fresh era, and the runtime store invalidates content
-references from earlier eras.
+The content store uses the `mmdb-content-v2` format. A fresh content store
+starts a new era, and the runtime store invalidates content references from
+earlier eras.
 
 The operator must type the complete digest. The MMDB store-format transaction uses a reset
 journal, acquires the store lease, revalidates the plan, moves the old era to a
