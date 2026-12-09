@@ -125,7 +125,7 @@ impl RuntimeStore {
         *self.context.write().expect("context attachment lock poisoned") = Arc::downgrade(context);
     }
 
-    fn context(&self) -> Option<Arc<crate::runtime::context::ContextCoordinator>> {
+    pub(crate) fn context(&self) -> Option<Arc<crate::runtime::context::ContextCoordinator>> {
         self.context.read().expect("context attachment lock poisoned").upgrade()
     }
 

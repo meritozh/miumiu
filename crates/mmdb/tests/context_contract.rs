@@ -14,6 +14,61 @@ fn open_fresh(dir: &tempfile::TempDir, name: &str) -> Database {
     Database::create(dir.path().join(name)).unwrap()
 }
 
+#[test]
+fn history_evidence_follows_source_visibility_after_reopen() {
+    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryError, NewEvidence, RecallQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("history-evidence");
+    let db = Database::create(&root).unwrap();
+    let owner = ContextAccess::new("owner", Actor::User);
+    let context = db.context(owner.clone()).unwrap();
+    let raw = source(&context, "original", "polished amber");
+    let evidence = NewEvidence {
+        class: EvidenceClass::UserAssertion,
+        scope: Scope::Personal,
+        temporal: TemporalFacts::observed_at(1),
+        lifecycle: EvidenceLifecycle::Direct,
+        text: "polished amber".into(),
+    };
+    assert!(matches!(
+        db.memory()
+            .scoped(ContextAccess::new("another-owner", Actor::User))
+            .unwrap()
+            .capture_history_evidence(OperationId::new(), raw.clone(), evidence.clone()),
+        Err(MemoryError::Source(ContextError::AccessDenied))
+    ));
+    let operation = OperationId::new();
+    let receipt = db.memory().scoped(owner).unwrap()
+        .capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap();
+    let recall = || RecallQuery {
+        text: "polished amber".into(),
+        scopes: vec![Scope::Personal],
+        valid_at_ms: None,
+        limit: 10,
+    };
+    let recalled = db.memory().recall(recall()).unwrap();
+    assert_eq!(recalled.citations.len(), 1);
+    assert_eq!(recalled.citations[0].evidence[0].original.as_ref(), Some(&raw));
+    let retracted = context.retract(OperationId::new(), raw.clone()).unwrap();
+    assert!(db.memory().recall(recall()).unwrap().citations.is_empty());
+    assert!(db.memory().inspect_evidence(receipt.id).unwrap().unwrap().text.is_some());
+    context.purge(OperationId::new(), retracted.pin).unwrap();
+    drop(db);
+
+    let reopened = Database::open(&root).unwrap();
+    let record = reopened.memory().inspect_evidence(receipt.id).unwrap().unwrap();
+    assert_eq!(record.header.original.as_ref(), Some(&raw));
+    assert!(record.text.is_none());
+    assert!(reopened.memory().recall(recall()).unwrap().citations.is_empty());
+    let memory = reopened.memory().scoped(ContextAccess::new("owner", Actor::User)).unwrap();
+    assert_eq!(memory.capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap(), receipt);
+    assert!(matches!(
+        memory.capture_history_evidence(OperationId::new(), raw, evidence),
+        Err(MemoryError::Source(ContextError::Unavailable(_)))
+    ));
+}
+
 fn history_input(session: &str, event: &str) -> HistoryInput {
     HistoryInput {
         sources: Vec::new(),

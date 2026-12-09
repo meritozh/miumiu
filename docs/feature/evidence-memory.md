@@ -106,9 +106,11 @@ database API while preserving content-free structural and audit records. The
 underlying LSM engine writes tombstones, so this contract does not claim immediate
 physical byte erasure from storage media. Purging evidence also revokes and removes
 its runtime source pin, so source export cannot rematerialize the purged payload.
-This legacy evidence purge does not select the separate original context record.
-Original context records and their dependent copies are governed by `mmdb::context`
-availability; clearing a conversation view does not remove those originals.
+Evidence projected from conversation history carries an exact Context record pin.
+Retraction of the original excludes the projection from recall. Purging the
+original also hides the linked evidence payload and derived memory content from
+inspection. An evidence purge selects the evidence record and its dependents.
+Clearing a conversation view preserves the original history records.
 
 ### Reset
 

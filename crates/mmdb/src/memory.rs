@@ -7,7 +7,7 @@ mod graph_search;
 
 pub use graph_search::{MemoryHit, MemoryPreview, MemoryQuery, MemoryRecall, RecallBudget};
 
-use crate::context::{ContextAccess, ContextResult, ContextStore};
+use crate::context::{ContextAccess, ContextError, ContextResult, ContextStore, RecordKind, RecordPin};
 use crate::database::{open_partition, Storage};
 use crate::lexical::tokenize;
 use crate::record::id_type;
@@ -90,6 +90,8 @@ pub enum MemoryError {
     Storage(String),
     #[error("codec error: {0}")]
     Codec(#[from] serde_json::Error),
+    #[error(transparent)]
+    Source(#[from] ContextError),
     #[error("corrupt native memory store: {0}")]
     Corrupt(String),
     #[error("record not found: {0:?}")]
@@ -214,6 +216,8 @@ pub struct EvidenceHeader {
     pub lifecycle: EvidenceLifecycleTruth,
     pub recorded_at_ms: i64,
     pub operation_id: OperationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<RecordPin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -560,13 +564,15 @@ pub struct RecallCitation {
     pub matched_term_count: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallEvidenceCitation {
     pub id: EvidenceId,
     pub revision: u64,
     pub class: EvidenceClass,
     pub lifecycle: EvidenceLifecycleTruth,
     pub artifact: Option<ArtifactEvidenceProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<RecordPin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,6 +991,25 @@ struct CandidateMatch {
 /// Access to reusable, source-backed records for one owner and scope set.
 pub struct ScopedMemory<'a> {
     pub(crate) records: ContextStore<'a>,
+    evidence: &'a MemoryStore,
+}
+
+impl ScopedMemory<'_> {
+    /// Retain an evidence projection of an exact history record. The
+    /// projection follows the original's visibility and availability.
+    pub fn capture_history_evidence(
+        &self,
+        operation: OperationId,
+        original: RecordPin,
+        input: NewEvidence,
+    ) -> MemoryResult<EvidenceReceipt> {
+        let _guard = self.records.db.write_lock.lock();
+        self.evidence.capture_evidence_locked(
+            OperationContext { id: operation, actor: self.records.access.actor },
+            input,
+            Some((&self.records, original)),
+        )
+    }
 }
 
 pub struct MemoryStore {
@@ -1017,6 +1042,7 @@ impl MemoryStore {
     pub fn scoped(&self, access: ContextAccess) -> ContextResult<ScopedMemory<'_>> {
         Ok(ScopedMemory {
             records: ContextStore::new(&self.storage, access)?,
+            evidence: self,
         })
     }
 
@@ -1050,21 +1076,47 @@ impl MemoryStore {
         input: NewEvidence,
     ) -> MemoryResult<EvidenceReceipt> {
         let _guard = self.storage.write_lock.lock();
-        self.capture_evidence_locked(operation, input)
+        self.capture_evidence_locked(operation, input, None)
     }
 
     fn capture_evidence_locked(
         &self,
         operation: OperationContext,
         mut input: NewEvidence,
+        source: Option<(&ContextStore<'_>, RecordPin)>,
     ) -> MemoryResult<EvidenceReceipt> {
         validate_temporal(input.temporal)?;
         input.text = validate_bounded_text(input.text, "evidence text", MAX_EVIDENCE_TEXT_BYTES, false)?;
         validate_evidence_capture(operation.actor, input.class, &input.lifecycle)?;
-        let digest = self.mutation_digest("capture_evidence", operation.actor, &input)?;
+        if let Some((context, original)) = &source {
+            context.header_locked(original)?;
+            context.check_scope(&input.scope)?;
+        }
+        let digest = match &source {
+            None => self.mutation_digest("capture_evidence", operation.actor, &input)?,
+            Some((_, original)) => {
+                self.mutation_digest("capture_history_evidence", operation.actor, &(&input, original))?
+            }
+        };
         if let Some(receipt) = self.replayed_operation(operation.id, digest)? {
             return Ok(receipt);
         }
+
+        let original = source
+            .map(|(context, original)| {
+                let header = context.header_locked(&original)?;
+                if original.record.kind != RecordKind::History {
+                    return Err(ContextError::InvalidInput("expected an original history record".into()));
+                }
+                if header.scope != input.scope && header.scope != Scope::Personal {
+                    return Err(ContextError::AccessDenied);
+                }
+                if !context.available_locked(&original, true)? {
+                    return Err(ContextError::Unavailable(original.record));
+                }
+                Ok(original)
+            })
+            .transpose()?;
 
         let recorded_at_ms = crate::now_ms();
         let id = EvidenceId::new();
@@ -1077,6 +1129,7 @@ impl MemoryStore {
             lifecycle: self.evidence_lifecycle_truth(&input.lifecycle),
             recorded_at_ms,
             operation_id: operation.id,
+            original,
         };
         let receipt = EvidenceReceipt {
             id,
@@ -1096,6 +1149,7 @@ impl MemoryStore {
     }
 
     pub fn inspect_evidence(&self, id: EvidenceId) -> MemoryResult<Option<EvidenceRecord>> {
+        let _guard = self.storage.write_lock.lock();
         self.inspect_evidence_at(id, None)
     }
 
@@ -1107,7 +1161,7 @@ impl MemoryStore {
         let Some((header, availability)) = self.inspect_versioned(RecordRef::Evidence(id), revision, "evidence")? else {
             return Ok(None);
         };
-        let text = if availability.state == RecordState::Purged {
+        let text = if availability.state == RecordState::Purged || !self.original_available(&header, false)? {
             None
         } else {
             get_payload(&self.payloads, RecordRef::Evidence(id))?
@@ -1117,6 +1171,48 @@ impl MemoryStore {
             availability,
             text,
         }))
+    }
+
+    fn original_available(&self, evidence: &EvidenceHeader, active: bool) -> MemoryResult<bool> {
+        let Some(original) = &evidence.original else {
+            return Ok(true);
+        };
+        let mut access = ContextAccess::new(&original.record.owner, Actor::System);
+        if evidence.scope != Scope::Personal {
+            access.scopes.push(evidence.scope.clone());
+        }
+        Ok(ContextStore::new(&self.storage, access)?.available_locked(original, active)?)
+    }
+
+    fn evidence_originals_available(
+        &self,
+        ids: impl IntoIterator<Item = EvidenceId>,
+        active: bool,
+    ) -> MemoryResult<bool> {
+        for id in ids {
+            let header: EvidenceHeader = self
+                .get_rev(RecordRef::Evidence(id), 0)?
+                .ok_or_else(|| MemoryError::Corrupt(format!("missing evidence {id}")))?;
+            if !self.original_available(&header, active)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn record_originals_available(&self, pin: RecordRevisionPin, active: bool) -> MemoryResult<bool> {
+        let revision = pin.revision;
+        let ids = match pin.record {
+            RecordRef::Evidence(id) => return self.evidence_originals_available([id], active),
+            RecordRef::Claim(_) => self.get_rev::<ClaimRevisionHeader>(pin.record, revision)?.map(|h| h.evidence_ids),
+            RecordRef::Entity(_) => self.get_rev::<EntityRevisionHeader>(pin.record, revision)?.map(|h| h.evidence_ids),
+            RecordRef::SemanticRelation(_) => self.get_rev::<SemanticRelationRevisionHeader>(pin.record, revision)?.map(|h| h.evidence_ids),
+            _ => return Ok(true),
+        };
+        let Some(ids) = ids else {
+            return Ok(false);
+        };
+        self.evidence_originals_available(ids, active)
     }
 
     fn inspect_versioned<H: DeserializeOwned, I: DeserializeOwned>(
@@ -1445,6 +1541,7 @@ impl MemoryStore {
                 lifecycle: EvidenceLifecycleTruth::Direct,
                 recorded_at_ms,
                 operation_id: operation.id,
+                original: None,
             },
             &input.media_type,
         )?;
@@ -1565,6 +1662,7 @@ impl MemoryStore {
                     lifecycle: EvidenceLifecycleTruth::Direct,
                     recorded_at_ms,
                     operation_id: operation.id,
+                    original: None,
                 },
                 &passage.text,
             )?;
@@ -1886,6 +1984,7 @@ impl MemoryStore {
                 lifecycle: EvidenceLifecycleTruth::Direct,
                 recorded_at_ms,
                 operation_id,
+                original: None,
             },
             evidence_text,
         )?;
@@ -1918,7 +2017,9 @@ impl MemoryStore {
         else {
             return Ok(None);
         };
-        let proposition = if header.state == RecordState::Purged {
+        let proposition = if header.state == RecordState::Purged
+            || !self.evidence_originals_available(header.evidence_ids.iter().copied(), false)?
+        {
             None
         } else {
             get_payload(&self.payloads, record)?
@@ -1940,7 +2041,9 @@ impl MemoryStore {
         else {
             return Ok(None);
         };
-        let payload = if header.state == RecordState::Purged {
+        let payload = if header.state == RecordState::Purged
+            || !self.evidence_originals_available(header.evidence_ids.iter().copied(), false)?
+        {
             None
         } else {
             get_decoded::<RelationPayload>(&self.payloads, payload_key(record))?
@@ -1958,10 +2061,16 @@ impl MemoryStore {
         revision: Option<u64>,
     ) -> MemoryResult<Option<EntityRecord>> {
         let record = RecordRef::Entity(id);
-        let Some(header) = self.inspect_revisioned(record, revision, "entity")? else {
+        let Some(header): Option<EntityRevisionHeader> = self.inspect_revisioned(record, revision, "entity")? else {
             return Ok(None);
         };
-        let payload: Option<EntityPayload> = get_decoded(&self.payloads, payload_key(record))?;
+        let payload: Option<EntityPayload> = if self.evidence_originals_available(
+            header.evidence_ids.iter().copied(), false,
+        )? {
+            get_decoded(&self.payloads, payload_key(record))?
+        } else {
+            None
+        };
         Ok(Some(EntityRecord {
             header,
             canonical_name: payload.as_ref().map(|p| p.canonical_name.clone()),
@@ -1970,6 +2079,7 @@ impl MemoryStore {
     }
 
     pub fn inspect_proposal(&self, id: ProposalId) -> MemoryResult<Option<ProposalRecord>> {
+        let _guard = self.storage.write_lock.lock();
         self.inspect_proposal_revision(id, None)
     }
 
@@ -1982,7 +2092,12 @@ impl MemoryStore {
         let Some(header) = self.inspect_revisioned(record, revision, "proposal")? else {
             return Ok(None);
         };
-        let payload: Option<ProposalPayload> = get_decoded(&self.payloads, payload_key(record))?;
+        let mut payload: Option<ProposalPayload> = get_decoded(&self.payloads, payload_key(record))?;
+        if let Some(proposal) = &payload {
+            if !self.evidence_originals_available(proposal.source_evidence.iter().map(|pin| pin.id), false)? {
+                payload = None;
+            }
+        }
         Ok(Some(ProposalRecord {
             header,
             source_evidence: payload
@@ -2071,6 +2186,7 @@ impl MemoryStore {
         &self,
         proposal_id: ProposalId,
     ) -> MemoryResult<Option<ProposalReviewCase>> {
+        let _guard = self.storage.write_lock.lock();
         let Some(pointer): Option<ProposalReviewPointer> = get_decoded(
             &self.indexes,
             index_id_key(IDX_LATEST_PROPOSAL_REVIEW, proposal_id.0),
@@ -2087,15 +2203,35 @@ impl MemoryStore {
         revision: Option<u64>,
     ) -> MemoryResult<Option<ProposalReviewCase>> {
         let record = RecordRef::ProposalReview(id);
-        let Some(header) = self.inspect_revisioned(record, revision, "proposal review")? else {
+        let Some(header): Option<ProposalReviewCaseHeader> = self.inspect_revisioned(record, revision, "proposal review")? else {
             return Ok(None);
         };
-        let payload: Option<ProposalReviewPayload> =
-            get_decoded(&self.payloads, payload_key(record))?;
+        let payload: Option<ProposalReviewPayload> = match self.inspect_proposal_revision(
+            header.proposal_id, Some(header.proposal_revision),
+        )? {
+            Some(proposal) if proposal.changes.is_some() => get_decoded(&self.payloads, payload_key(record))?,
+            _ => None,
+        };
+        let findings = match payload {
+            Some(payload) if self.review_sources_available(&header)? => Some(payload.findings),
+            _ => None,
+        };
         Ok(Some(ProposalReviewCase {
             header,
-            findings: payload.map(|p| p.findings),
+            findings,
         }))
+    }
+
+    fn review_sources_available(&self, header: &ProposalReviewCaseHeader) -> MemoryResult<bool> {
+        let case = self.inspect_recall_case(header.recall_case_id)?
+            .ok_or_else(|| MemoryError::Corrupt(format!("missing recall case {}", header.recall_case_id)))?;
+        for candidate in case.candidates {
+            let pin = RecordRevisionPin { record: candidate.record, revision: candidate.revision };
+            if !self.record_originals_available(pin, false)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Inspect any native record at its head or exact durable revision.
@@ -2104,6 +2240,7 @@ impl MemoryStore {
         record: RecordRef,
         revision: RevisionSelector,
     ) -> MemoryResult<Option<InspectedRecord>> {
+        let _guard = self.storage.write_lock.lock();
         let rev = match revision {
             RevisionSelector::Head => match get_decoded::<HeadMeta>(&self.heads, record_key(record))? {
                 Some(meta) => meta.revision,
@@ -2140,7 +2277,7 @@ impl MemoryStore {
             return Err(MemoryError::Unauthorized);
         }
         let _guard = self.storage.write_lock.lock();
-        let evidence = self.capture_evidence_locked(operation, evidence)?;
+        let evidence = self.capture_evidence_locked(operation, evidence, None)?;
         let excluded = BTreeSet::from([RecordRef::Evidence(evidence.id)]);
         let recall = self.recall_locked(query, &excluded)?;
         Ok(BeginTurnRecallResult { evidence, recall })
@@ -2282,7 +2419,7 @@ impl MemoryStore {
                 )));
             }
             let proposal = self
-                .inspect_proposal(existing.proposal_id)?
+                .inspect_proposal_revision(existing.proposal_id, None)?
                 .ok_or_else(|| MemoryError::Corrupt("proposal source index is dangling".into()))?;
             let receipt = proposal_receipt(&proposal.header);
             let mut batch = self.storage.durable_batch();
@@ -2395,7 +2532,7 @@ impl MemoryStore {
         }
 
         let proposal = self
-            .inspect_proposal(input.proposal_id)?
+            .inspect_proposal_revision(input.proposal_id, None)?
             .ok_or(MemoryError::NotFound(RecordRef::Proposal(input.proposal_id)))?;
         if proposal.header.revision != input.proposal_revision {
             return Err(MemoryError::RevisionConflict {
@@ -2406,6 +2543,10 @@ impl MemoryStore {
         if proposal.header.state != RecordState::Active
             || proposal.header.status != ProposalStatus::PendingReview
             || proposal.changes.is_none()
+            || !self.evidence_originals_available(
+                proposal.source_evidence.iter().map(|pin| pin.id),
+                true,
+            )?
         {
             return Err(MemoryError::InvalidInput(
                 "only an available pending proposal can be reviewed".into(),
@@ -2576,7 +2717,7 @@ impl MemoryStore {
         }
 
         let proposal = self
-            .inspect_proposal(input.proposal_id)?
+            .inspect_proposal_revision(input.proposal_id, None)?
             .ok_or(MemoryError::NotFound(RecordRef::Proposal(input.proposal_id)))?;
         if proposal.header.revision != input.expected_proposal_revision {
             return Err(MemoryError::RevisionConflict {
@@ -3521,8 +3662,9 @@ impl MemoryStore {
     fn recallable_record(&self, record: RecordRef) -> MemoryResult<Option<RecallCitation>> {
         let (revision, scope, temporal, evidence_ids, text, single_evidence) = match record {
             RecordRef::Evidence(id) => {
-                let Some(ev) = self.inspect_evidence(id)? else { return Ok(None); };
+                let Some(ev) = self.inspect_evidence_at(id, None)? else { return Ok(None); };
                 if ev.availability.state != RecordState::Active
+                    || !self.original_available(&ev.header, true)?
                     || ev.header.class == EvidenceClass::AssistantUtterance
                 {
                     return Ok(None);
@@ -3540,6 +3682,7 @@ impl MemoryStore {
                         class: ev.header.class,
                         lifecycle: ev.header.lifecycle,
                         artifact: self.artifact_provenance_for_evidence(id)?,
+                        original: ev.header.original,
                     }),
                 )
             }
@@ -3583,10 +3726,11 @@ impl MemoryStore {
     ) -> MemoryResult<Option<Vec<RecallEvidenceCitation>>> {
         let mut citations = Vec::with_capacity(evidence_ids.len());
         for id in evidence_ids {
-            let Some(evidence) = self.inspect_evidence(*id)? else {
+            let Some(evidence) = self.inspect_evidence_at(*id, None)? else {
                 return Ok(None);
             };
             if evidence.availability.state != RecordState::Active
+                || !self.original_available(&evidence.header, true)?
                 || evidence.text.is_none()
                 || evidence.header.class == EvidenceClass::AssistantUtterance
             {
@@ -3598,6 +3742,7 @@ impl MemoryStore {
                 class: evidence.header.class,
                 lifecycle: evidence.header.lifecycle,
                 artifact: self.artifact_provenance_for_evidence(*id)?,
+                original: evidence.header.original,
             });
         }
         Ok(Some(citations))
@@ -3821,18 +3966,27 @@ impl MemoryStore {
 
     fn check_evidence_pin(&self, pin: EvidenceRevisionPin, scope: &Scope) -> MemoryResult<Option<bool>> {
         match get_decoded::<HeadMeta>(&self.heads, record_key(RecordRef::Evidence(pin.id)))? {
-            Some(m) if m.state == RecordState::Active && m.revision == pin.revision => Ok(Some(m.scope == *scope)),
+            Some(m) if m.state == RecordState::Active && m.revision == pin.revision => {
+                if !self.evidence_originals_available([pin.id], true)? {
+                    return Ok(None);
+                }
+                Ok(Some(m.scope == *scope))
+            }
             _ => Ok(None),
         }
     }
 
     fn pin_is_current(&self, pin: RecordRevisionPin, expected_scope: Option<&Scope>) -> MemoryResult<bool> {
-        match get_decoded::<HeadMeta>(&self.heads, record_key(pin.record))? {
-            Some(m) => Ok(m.state == RecordState::Active
-                && m.revision == pin.revision
-                && expected_scope.is_none_or(|s| m.scope == *s)),
-            None => Ok(false),
+        let Some(head): Option<HeadMeta> = get_decoded(&self.heads, record_key(pin.record))? else {
+            return Ok(false);
+        };
+        if head.state != RecordState::Active
+            || head.revision != pin.revision
+            || expected_scope.is_some_and(|scope| head.scope != *scope)
+        {
+            return Ok(false);
         }
+        self.record_originals_available(pin, true)
     }
 
     fn proposal_evidence_classes(
@@ -3843,11 +3997,12 @@ impl MemoryStore {
         let mut classes = BTreeMap::new();
         for pin in pins {
             let evidence = self
-                .inspect_evidence(pin.id)?
+                .inspect_evidence_at(pin.id, None)?
                 .ok_or_else(|| MemoryError::InvalidInput(format!("evidence {} is unavailable", pin.id)))?;
             if evidence.header.scope != *scope
                 || evidence.availability.state != RecordState::Active
                 || evidence.availability.revision != pin.revision
+                || !self.original_available(&evidence.header, true)?
             {
                 return Err(MemoryError::InvalidInput(format!(
                     "evidence {} is unavailable",

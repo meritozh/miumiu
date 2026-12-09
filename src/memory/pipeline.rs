@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 use mmdb::Database;
+use mmdb::context::RecordPin;
 use mmdb::memory::EvidenceClass;
 use mmdb::{Actor, OperationId, Scope, TemporalFacts};
 use mmdb::memory::{
@@ -232,19 +233,24 @@ impl MemoryPipelineWorker {
                     ),
                     actor: Actor::System,
                 };
-                let receipt = self.memory.capture_evidence(
-                    operation,
-                    NewEvidence {
-                        class: source.class,
-                        scope: Scope::Personal,
-                        temporal: TemporalFacts::observed_at(source.observed_at_ms),
-                        lifecycle: EvidenceLifecycle::TerminalTurn {
-                            source_event_id: source_event_id(job.source_job_id, &source.key),
-                            status: source.lifecycle_status,
-                        },
-                        text: source.text,
+                let evidence = NewEvidence {
+                    class: source.class,
+                    scope: Scope::Personal,
+                    temporal: TemporalFacts::observed_at(source.observed_at_ms),
+                    lifecycle: EvidenceLifecycle::TerminalTurn {
+                        source_event_id: source_event_id(job.source_job_id, &source.key),
+                        status: source.lifecycle_status,
                     },
-                )?;
+                    text: source.text,
+                };
+                let receipt = match source.original {
+                    Some(pin) => {
+                        let context = self.runtime.context().ok_or_else(|| anyhow::anyhow!("history source requires a context coordinator"))?;
+                        self.memory.scoped(context.access(None, Actor::System))?
+                            .capture_history_evidence(operation.id, pin, evidence)?
+                    }
+                    None => self.memory.capture_evidence(operation, evidence)?,
+                };
                 let _evidence_guard = self.scoped_gates.lock_evidence(receipt.id).await;
                 let captured = self
                     .memory
@@ -394,8 +400,18 @@ impl MemoryPipelineWorker {
                 .outcome
                 .ok_or_else(|| anyhow::anyhow!("tool receipt `{tool_call_id}` is not terminal"))?;
             let text = canonical_tool_evidence_text(&tool, terminal_status)?;
+            let original = if let Some(context) = self.runtime.context() {
+                let session = job.session_id.clone();
+                let tool_call_id = tool_call_id.clone();
+                context.call(context.access(None, Actor::System), move |store| {
+                    Ok(store.tool_history(&session, &tool_call_id)?.1.map(|header| header.pin))
+                }).await?
+            } else {
+                None
+            };
             planned.push(PlannedEvidence {
                 key: format!("tool:{tool_call_id}"),
+                original,
                 origin: PlannedEvidenceOrigin::ToolCall {
                     tool_call_id: tool_call_id.clone(),
                 },
@@ -431,6 +447,7 @@ impl MemoryPipelineWorker {
             };
             planned.push(PlannedEvidence {
                 key: format!("assistant:{item_id}"),
+                original: item.source.clone(),
                 origin: PlannedEvidenceOrigin::ConversationItem {
                     item_id: item_id.clone(),
                 },
@@ -606,6 +623,7 @@ impl MemoryPipelineWorker {
 }
 
 struct PlannedEvidence {
+    original: Option<RecordPin>,
     key: String,
     origin: PlannedEvidenceOrigin,
     class: EvidenceClass,
