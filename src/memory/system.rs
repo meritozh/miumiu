@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use mmdb::Database;
+use mmdb::context::ContextAccess;
+use mmdb::memory::{MemoryPreview, MemoryQuery, OperatorMemoryHit, RecallBudget};
 use mmdb::{Actor, OperationId, Scope, TemporalFacts};
 use mmdb::memory::{
     AdjudicationAuthority, ArtifactCollectionId, ArtifactCollectionReceipt,
@@ -239,7 +241,14 @@ pub struct DrainReport {
 pub struct MemoryRecallBatch {
     pub case_id: RecallCaseId,
     pub case_revision: u64,
-    pub citations: Vec<MemoryCitation>,
+    pub hits: Vec<MemoryRecallHit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemoryRecallHit {
+    Knowledge { preview: MemoryPreview },
+    Evidence { citation: MemoryCitation },
 }
 
 impl fmt::Debug for MemoryRecallBatch {
@@ -248,7 +257,7 @@ impl fmt::Debug for MemoryRecallBatch {
             .debug_struct("MemoryRecallBatch")
             .field("case_id", &self.case_id)
             .field("case_revision", &self.case_revision)
-            .field("citations", &self.citations)
+            .field("hit_count", &self.hits.len())
             .finish()
     }
 }
@@ -722,12 +731,14 @@ impl AssistantMemory {
 
     pub async fn execute_operator(
         &self,
+        access: ContextAccess,
         command: OperatorMemoryCommand,
     ) -> anyhow::Result<MemoryResponse> {
+        anyhow::ensure!(access.actor == Actor::Operator, "memory operator access is required");
         self.ensure_runtime_era().await?;
         match command {
             OperatorMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
-                batch: self.recall_scopes(query, vec![Scope::Personal], limit)?,
+                batch: self.recall_knowledge(access, query, limit)?,
             }),
             OperatorMemoryCommand::RememberUserClaim {
                 operation_id,
@@ -1197,37 +1208,57 @@ impl AssistantMemory {
         response_from_outbox_operator_receipt(receipt, action, &run_id, expected_revision)
     }
 
+    fn recall_knowledge(
+        &self,
+        access: ContextAccess,
+        query: String,
+        limit: usize,
+    ) -> anyhow::Result<MemoryRecallBatch> {
+        validate_recall_request(&query, limit)?;
+        let recalled = self.memory.scoped(access)?.recall_for_operator(MemoryQuery {
+            text: query,
+            seeds: Vec::new(),
+            valid_at_ms: None,
+            budget: RecallBudget { max_results: limit, ..RecallBudget::default() },
+        })?;
+        let hits = recalled.hits.into_iter().map(|hit| match hit {
+            OperatorMemoryHit::Knowledge(preview) => Ok(MemoryRecallHit::Knowledge { preview }),
+            OperatorMemoryHit::Evidence(citation) => Ok(MemoryRecallHit::Evidence {
+                citation: memory_citation_from_native(citation, &self.runtime_state)?,
+            }),
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.recall_batch(recalled.case_id, hits)
+    }
+
     fn recall_scopes(
         &self,
         query: String,
         scopes: Vec<Scope>,
         limit: usize,
     ) -> anyhow::Result<MemoryRecallBatch> {
-        anyhow::ensure!(!query.trim().is_empty(), "recall query must not be empty");
-        anyhow::ensure!(limit > 0, "recall limit must be positive");
-        anyhow::ensure!(
-            limit <= DEFAULT_RECALL_CANDIDATES,
-            "recall limit must not exceed {DEFAULT_RECALL_CANDIDATES}"
-        );
+        validate_recall_request(&query, limit)?;
         let recalled = self.memory.recall(RecallQuery {
             text: query,
             scopes,
             valid_at_ms: None,
             limit,
         })?;
-        let recall_case = self
-            .memory
-            .inspect_recall_case(recalled.case_id)?
+        let hits = recalled.citations.into_iter().map(|citation| {
+            Ok(MemoryRecallHit::Evidence {
+                citation: memory_citation_from_native(citation, &self.runtime_state)?,
+            })
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.recall_batch(recalled.case_id, hits)
+    }
+
+    fn recall_batch(
+        &self,
+        case_id: RecallCaseId,
+        hits: Vec<MemoryRecallHit>,
+    ) -> anyhow::Result<MemoryRecallBatch> {
+        let recall_case = self.memory.inspect_recall_case(case_id)?
             .ok_or_else(|| anyhow::anyhow!("new recall case is unavailable"))?;
-        Ok(MemoryRecallBatch {
-            case_id: recalled.case_id,
-            case_revision: recall_case.revision,
-            citations: recalled
-                .citations
-                .into_iter()
-                .map(|citation| memory_citation_from_native(citation, &self.runtime_state))
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        })
+        Ok(MemoryRecallBatch { case_id, case_revision: recall_case.revision, hits })
     }
 
     pub async fn drain(&self, timeout: Duration) -> anyhow::Result<DrainReport> {
@@ -1572,6 +1603,16 @@ fn evidence_gate_key(evidence_id: EvidenceId) -> String {
     format!("evidence:{evidence_id}")
 }
 
+fn validate_recall_request(query: &str, limit: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(!query.trim().is_empty(), "recall query must not be empty");
+    anyhow::ensure!(limit > 0, "recall limit must be positive");
+    anyhow::ensure!(
+        limit <= DEFAULT_RECALL_CANDIDATES,
+        "recall limit must not exceed {DEFAULT_RECALL_CANDIDATES}"
+    );
+    Ok(())
+}
+
 fn validate_job_identity(
     job: &DurableMemoryJob,
     run_id: &str,
@@ -1658,7 +1699,7 @@ mod tests {
     }
 
     async fn op(system: &AssistantMemory, command: OperatorMemoryCommand) -> MemoryResponse {
-        system.execute_operator(command).await.unwrap()
+        system.execute_operator(ContextAccess::new("local-user", Actor::Operator), command).await.unwrap()
     }
 
     async fn enqueue_completed(system: &AssistantMemory, session: &str, run_id: &str, text: &str, tools: Vec<String>) -> EvidenceId {
@@ -1739,7 +1780,11 @@ mod tests {
         assert!(projected.is_char_boundary(projected.len()));
 
         let recalled = system.recall_scopes("CANONICAL_SOURCE_SENTINEL".to_string(), vec![Scope::Personal], 5).unwrap();
-        let source = recalled.citations.iter().find(|c| c.evidence_ids.contains(&evidence_id)).unwrap().evidence[0]
+        let citation = recalled.hits.iter().find_map(|hit| match hit {
+            MemoryRecallHit::Evidence { citation } if citation.evidence_ids.contains(&evidence_id) => Some(citation),
+            _ => None,
+        }).unwrap();
+        let source = citation.evidence[0]
             .canonical_source.clone().expect("citation should retain a canonical runtime source pin");
         assert_eq!(resolve_canonical_runtime_source(store.state(), &source).unwrap(), exact.as_bytes());
 
@@ -1771,7 +1816,7 @@ mod tests {
         let reopened = AssistantMemory::new(memory.clone(), store.shared_state());
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
 
-        assert!(reopened.execute_operator(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
+        assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
         assert!(evidence_source_pin(store.state(), evidence_id).unwrap().is_none());
         assert!(store.state().scan_prefix(NS_EVIDENCE_SOURCES_BY_SESSION, evidence_source_session_prefix("session-1"), 1).unwrap().is_empty());
         assert!(store.get_conversation_turn("session-1", "purge-source").await.unwrap().is_some());
@@ -1929,7 +1974,7 @@ mod tests {
             assert!(operation_id == retry_op && retried.state == MemoryOutboxJobState::PendingProcessing && retried.outbox_revision == expected_revision + 1);
             expected_retried = retried;
 
-            let stale = system.execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
+            let stale = system.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::RetryDeadLetterJob {
                 operation_id: OperationId::new(), run_id: run_id.into(), expected_revision,
             }).await.err().unwrap();
             assert!(stale.to_string().contains("revision conflict"));

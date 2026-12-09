@@ -5,7 +5,10 @@ mod catalog;
 mod graph_records;
 mod graph_search;
 
-pub use graph_search::{MemoryHit, MemoryPreview, MemoryQuery, MemoryRecall, RecallBudget};
+pub use graph_search::{
+    MemoryHit, MemoryPreview, MemoryQuery, MemoryRecall, OperatorMemoryHit, OperatorMemoryRecall,
+    RecallBudget,
+};
 
 use crate::context::{ContextAccess, ContextError, ContextResult, ContextStore, RecordKind, RecordPin};
 use crate::database::{open_partition, Storage};
@@ -2293,6 +2296,16 @@ impl MemoryStore {
         mut query: RecallQuery,
         excluded: &BTreeSet<RecordRef>,
     ) -> MemoryResult<RecallResult> {
+        let citations = self.rank_evidence(&mut query, excluded)?;
+        let case_id = self.record_recall(&query, citations.iter())?;
+        Ok(RecallResult { case_id, citations })
+    }
+
+    fn rank_evidence(
+        &self,
+        query: &mut RecallQuery,
+        excluded: &BTreeSet<RecordRef>,
+    ) -> MemoryResult<Vec<RecallCitation>> {
         query.scopes.sort();
         query.scopes.dedup();
         if query.scopes.is_empty() || query.scopes.len() > MAX_RECALL_SCOPES {
@@ -2362,15 +2375,22 @@ impl MemoryStore {
         });
         citations.truncate(query.limit);
 
+        Ok(citations)
+    }
+
+    fn record_recall<'a>(
+        &self,
+        query: &RecallQuery,
+        citations: impl Iterator<Item = &'a RecallCitation>,
+    ) -> MemoryResult<RecallCaseId> {
         let case_id = RecallCaseId::new();
         let case = RecallCase {
             id: case_id,
             revision: 1,
             era_id: self.storage.era_id,
-            query_digest: self.index_hash(0x03, &encode(&query)?),
-            scopes: query.scopes,
+            query_digest: self.index_hash(0x03, &encode(query)?),
+            scopes: query.scopes.clone(),
             candidates: citations
-                .iter()
                 .enumerate()
                 .map(|(rank, c)| RecallCaseCandidate {
                     record: c.record,
@@ -2389,7 +2409,7 @@ impl MemoryStore {
             encode(&case)?,
         );
         commit(batch)?;
-        Ok(RecallResult { case_id, citations })
+        Ok(case_id)
     }
 
     pub fn inspect_recall_case(&self, id: RecallCaseId) -> MemoryResult<Option<RecallCase>> {

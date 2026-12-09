@@ -1,7 +1,11 @@
 use crate::context::search::{posting_prefix, terms, validate_cursor};
 use crate::context::storage::{decode, encode, record_key};
 use crate::context::*;
-use crate::memory::ScopedMemory;
+use crate::memory::{
+    MemoryError, MemoryResult, RecallCaseId, RecallCitation, RecallQuery, ScopedMemory,
+    MAX_RECALL_QUERY_BYTES,
+};
+use crate::Actor;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -48,7 +52,7 @@ pub struct MemoryRecall {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPreview {
     pub pin: RecordPin,
     pub information: InformationKind,
@@ -56,6 +60,30 @@ pub struct MemoryPreview {
     pub path: Vec<RecordPin>,
     pub excerpt: String,
     pub truncated: bool,
+}
+
+pub enum OperatorMemoryHit {
+    Knowledge(MemoryPreview),
+    Evidence(RecallCitation),
+}
+
+pub struct OperatorMemoryRecall {
+    pub case_id: RecallCaseId,
+    pub hits: Vec<OperatorMemoryHit>,
+}
+
+enum OperatorCandidate {
+    Knowledge(RankedHit),
+    Evidence(RecallCitation),
+}
+
+impl OperatorCandidate {
+    fn score(&self) -> (bool, usize) {
+        match self {
+            Self::Knowledge(hit) => (false, hit.matched_terms),
+            Self::Evidence(hit) => (hit.exact_match, hit.matched_term_count as usize),
+        }
+    }
 }
 
 struct RankedHit {
@@ -189,6 +217,47 @@ impl ScopedMemory<'_> {
         })
     }
 
+    /// Query reusable knowledge and operator-visible evidence under one snapshot.
+    pub fn recall_for_operator(&self, query: MemoryQuery) -> MemoryResult<OperatorMemoryRecall> {
+        if self.records.access.actor != Actor::Operator {
+            return Err(MemoryError::Unauthorized);
+        }
+        let _guard = self.records.db.write_lock.lock();
+        let (knowledge, _, _, _) = self.rank_context(&query)?;
+        let mut evidence_query = RecallQuery {
+            text: query.text,
+            scopes: self.records.access.scopes.clone(),
+            valid_at_ms: query.valid_at_ms,
+            limit: query.budget.max_results,
+        };
+        let evidence = self
+            .evidence
+            .rank_evidence(&mut evidence_query, &BTreeSet::new())?;
+        let mut ranked: Vec<_> = knowledge
+            .into_iter()
+            .map(OperatorCandidate::Knowledge)
+            .chain(evidence.into_iter().map(OperatorCandidate::Evidence))
+            .collect();
+        ranked.sort_by_key(|hit| std::cmp::Reverse(hit.score()));
+        ranked.truncate(query.budget.max_results);
+
+        let mut hits = Vec::with_capacity(ranked.len());
+        for hit in ranked {
+            match hit {
+                OperatorCandidate::Knowledge(hit) => {
+                    hits.push(OperatorMemoryHit::Knowledge(self.preview(hit, 512)?));
+                }
+                OperatorCandidate::Evidence(hit) => hits.push(OperatorMemoryHit::Evidence(hit)),
+            }
+        }
+        let citations = hits.iter().filter_map(|hit| match hit {
+            OperatorMemoryHit::Evidence(citation) => Some(citation),
+            OperatorMemoryHit::Knowledge(_) => None,
+        });
+        let case_id = self.evidence.record_recall(&evidence_query, citations)?;
+        Ok(OperatorMemoryRecall { case_id, hits })
+    }
+
     /// Return ranked evidence previews. The compact JSON array (including delimiters)
     /// fits byte_budget; callers may expand a pin separately.
     pub fn recall_previews(
@@ -206,21 +275,7 @@ impl ScopedMemory<'_> {
         let mut remaining = byte_budget - 2;
         let mut previews = Vec::new();
         for hit in ranked {
-            let header = self.records.header_locked(&hit.pin)?;
-            let size = 512.min(remaining);
-            let bytes = if size > 0 && header.pin.record.kind != RecordKind::History {
-                self.records.payload_slice_locked(&header, 0, size)?.bytes
-            } else {
-                Vec::new()
-            };
-            let mut preview = MemoryPreview {
-                truncated: (bytes.len() as u64) < header.payload.bytes,
-                pin: hit.pin,
-                information: header.information,
-                sources: header.sources,
-                path: hit.path,
-                excerpt: String::from_utf8_lossy(&bytes).into_owned(),
-            };
+            let mut preview = self.preview(hit, 512.min(remaining))?;
             let allowance = remaining.saturating_sub(usize::from(!previews.is_empty()));
             // Keep a reference even when the excerpt or its list of citations cannot fit.
             loop {
@@ -251,12 +306,34 @@ impl ScopedMemory<'_> {
         Ok(previews)
     }
 
+    fn preview(&self, hit: RankedHit, size: usize) -> ContextResult<MemoryPreview> {
+        let header = self.records.header_locked(&hit.pin)?;
+        let bytes = if size > 0 && header.pin.record.kind != RecordKind::History {
+            self.records.payload_slice_locked(&header, 0, size)?.bytes
+        } else {
+            Vec::new()
+        };
+        Ok(MemoryPreview {
+            truncated: (bytes.len() as u64) < header.payload.bytes,
+            pin: hit.pin,
+            information: header.information,
+            sources: header.sources,
+            path: hit.path,
+            excerpt: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
     fn rank_context(
         &self,
         query: &MemoryQuery,
     ) -> ContextResult<(Vec<RankedHit>, usize, usize, bool)> {
         let budget = &query.budget;
-        if query.text.len() > 4096
+        let max_query_bytes = if self.records.access.actor == Actor::Operator {
+            MAX_RECALL_QUERY_BYTES
+        } else {
+            4096
+        };
+        if query.text.len() > max_query_bytes
             || query.seeds.len() > 64
             || budget.max_candidates == 0
             || budget.max_candidates > 4096

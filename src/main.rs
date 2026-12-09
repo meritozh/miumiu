@@ -216,24 +216,36 @@ fn print_recall_batch(
     if json {
         return print_json(batch);
     }
-    if batch.citations.is_empty() {
+    if batch.hits.is_empty() {
         println!("{empty_msg}");
         return Ok(());
     }
     println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
-    for c in &batch.citations {
-        println!(
-            "{}@{} [{} term(s){}] {}",
-            record_ref_label(c.record),
-            c.revision,
-            c.matched_term_count,
-            if c.exact_match { ", exact" } else { "" },
-            terminal_safe_bounded(&c.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
-        );
-        if show_provenance {
-            let provenance: Vec<_> = c.evidence.iter().filter_map(|e| e.citation.artifact).collect();
-            if !provenance.is_empty() {
-                println!("  artifact-provenance: {}", terminal_safe(&serde_json::to_string(&provenance)?));
+    for hit in &batch.hits {
+        use miumiu::memory::system::MemoryRecallHit;
+        match hit {
+            MemoryRecallHit::Knowledge { preview } => println!(
+                "knowledge:{}@{} {}",
+                preview.pin.record.id,
+                preview.pin.revision,
+                terminal_safe_bounded(&preview.excerpt, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+            ),
+            MemoryRecallHit::Evidence { citation: c } => {
+                println!(
+                    "{}@{} [{} term(s){}] {}",
+                    record_ref_label(c.record),
+                    c.revision,
+                    c.matched_term_count,
+                    if c.exact_match { ", exact" } else { "" },
+                    terminal_safe_bounded(&c.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+                );
+                if show_provenance {
+                    let provenance: Vec<_> =
+                        c.evidence.iter().filter_map(|e| e.citation.artifact).collect();
+                    if !provenance.is_empty() {
+                        println!("  artifact-provenance: {}", terminal_safe(&serde_json::to_string(&provenance)?));
+                    }
+                }
             }
         }
     }

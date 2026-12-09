@@ -1200,7 +1200,8 @@ impl Runtime {
             .memory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))?;
-        let response = memory.execute_operator(command).await?;
+        let access = self.context.access(None, mmdb::Actor::Operator);
+        let response = memory.execute_operator(access, command).await?;
         if let Some(wakeup) = &self.memory_wakeup_tx {
             wake_memory_worker_after_operator_response(&response, wakeup);
         }
@@ -2097,8 +2098,26 @@ mod tests {
         assert!(model_txt.contains(SKILL_ONLY) && !model_txt.contains("Reference-only memories"));
         let canonical = session.agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(canonical.contains("What time is it?") && !canonical.contains(SKILL_ONLY));
+        let run = RunContext::chat("operator-knowledge", runtime.feature_snapshot());
+        let original = runtime.context.append(&run, "seed".into(), mmdb::context::HistoryKind::Notice, serde_json::json!("verified source")).await.unwrap().pin;
+        let knowledge = runtime.context.database.memory().scoped(runtime.context.access(Some(&run), mmdb::Actor::System)).unwrap();
+        let type_pin = knowledge.define_type(mmdb::OperationId::new(), mmdb::context::TypeDefinition::note(mmdb::Scope::Personal)).unwrap().pin;
+        let saved = knowledge.save_object(mmdb::OperationId::new(), mmdb::context::ObjectInput {
+            type_pin,
+            scope: mmdb::Scope::Personal,
+            properties: std::collections::BTreeMap::from([("text".into(), serde_json::json!(format!("a saved note about {SKILL_ONLY}")))]),
+            sources: vec![original],
+            information: mmdb::context::InformationKind::Observation,
+            temporal: mmdb::TemporalFacts::observed_at(1),
+        }).unwrap().pin;
         let MemoryResponse::Recall { batch } = runtime.execute_operator_memory(OperatorMemoryCommand::Recall { query: SKILL_ONLY.into(), limit: 25 }).await.unwrap() else { panic!() };
-        assert!(batch.citations.iter().any(|c| c.text == SKILL_ONLY) && batch.citations.iter().all(|c| !c.text.contains("Active skill")));
+        assert!(batch.hits.iter().any(|hit| matches!(hit,
+            crate::memory::system::MemoryRecallHit::Knowledge { preview } if preview.pin == saved)));
+        let citations: Vec<_> = batch.hits.iter().filter_map(|hit| match hit {
+            crate::memory::system::MemoryRecallHit::Evidence { citation } => Some(citation),
+            _ => None,
+        }).collect();
+        assert!(citations.iter().any(|c| c.text == SKILL_ONLY) && citations.iter().all(|c| !c.text.contains("Active skill")));
         runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
     }
 

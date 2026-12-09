@@ -69,6 +69,47 @@ fn history_evidence_follows_source_visibility_after_reopen() {
     ));
 }
 
+#[test]
+fn operator_recall_rank_contains_knowledge_and_evidence() {
+    use mmdb::memory::{
+        EvidenceClass, EvidenceLifecycle, NewEvidence, OperationContext, OperatorMemoryHit,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fresh(&dir, "operator-recall");
+    let access = ContextAccess::new("owner", Actor::Operator);
+    let stores = Stores::new(&db, access);
+    let original = source(&stores, "seed", "amber reference");
+    let ty = def_type(&stores, "note");
+    let knowledge = stores.memory.save_object(
+        OperationId::new(), object(&ty, &original, "amber explanation"),
+    ).unwrap().pin;
+    let evidence = db.memory().capture_evidence(
+        OperationContext::new(Actor::User),
+        NewEvidence {
+            class: EvidenceClass::UserAssertion,
+            scope: Scope::Personal,
+            temporal: TemporalFacts::observed_at(1),
+            lifecycle: EvidenceLifecycle::Direct,
+            text: "amber".into(),
+        },
+    ).unwrap();
+
+    let result = stores.memory.recall_for_operator(query("amber")).unwrap();
+    assert!(matches!(result.hits.as_slice(), [
+        OperatorMemoryHit::Evidence(citation), OperatorMemoryHit::Knowledge(preview)
+    ] if citation.evidence_ids == [evidence.id] && preview.pin == knowledge));
+    let case = db.memory().inspect_recall_case(result.case_id).unwrap().unwrap();
+    assert_eq!(case.candidates.len(), 1);
+
+    let mut bounded = query("amber");
+    bounded.budget.max_results = 1;
+    assert_eq!(stores.memory.recall_for_operator(bounded).unwrap().hits.len(), 1);
+    let other = db.memory().scoped(ContextAccess::new("different-owner", Actor::Operator)).unwrap();
+    assert!(matches!(other.recall_for_operator(query("amber")).unwrap().hits.as_slice(),
+        [OperatorMemoryHit::Evidence(_)]));
+}
+
 fn history_input(session: &str, event: &str) -> HistoryInput {
     HistoryInput {
         sources: Vec::new(),

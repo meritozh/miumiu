@@ -179,8 +179,12 @@ miumiu memory reset
 
 Remember, correct, and snapshot import derive their stable observation time from the
 caller-supplied operation ULID, so rerunning the same command after an unknown result
-replays the original receipt. Human-readable search output is control-escaped and
-bounded; `--json` emits the complete structured batch and artifact provenance.
+replays the original receipt. `memory recall` searches reusable knowledge and operator-visible evidence in a
+single database snapshot. The limit applies to their combined ranking.
+Structured hits carry the exact knowledge pin or evidence citation.
+Artifact collection recall is scoped to the selected collection.
+Human-readable search output is control-escaped and bounded; `--json` emits
+the structured hits and artifact provenance.
 
 When the service is running, the CLI forwards metadata-only memory commands through
 the versioned `POST /memory/operator` protocol instead of reopening leased stores.
