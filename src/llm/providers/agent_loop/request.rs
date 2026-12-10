@@ -122,7 +122,7 @@ impl FrozenStep {
         let owner = &context.coordinator;
         let store = owner
             .database
-            .context(owner.access(Some(&context.run), mmdb::native_memory::Actor::System))?;
+            .context(owner.access(Some(&context.run), mmdb::Actor::System))?;
         let _sources = store.validate_current_guard(&self.sources, None, Some(self.epoch))?;
         let id = self.id(ordinal);
         let mut binding = self.binding.clone();

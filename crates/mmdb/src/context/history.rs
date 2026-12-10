@@ -1,4 +1,4 @@
-use super::super::{Actor, OperationId, Scope, TemporalFacts};
+use crate::{Actor, OperationId, Scope, TemporalFacts};
 use super::storage::*;
 use super::*;
 use serde::{Deserialize, Serialize};

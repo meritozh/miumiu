@@ -1,4 +1,5 @@
-use super::super::{Actor, OperationId, RecordState, Scope, TemporalFacts};
+use crate::memory::{MemoryQuery, RecallBudget};
+use crate::{Actor, OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput 
     }
 }
 
-fn def(store: &ContextStore<'_>, name: &str, kind: TypeKind) -> RecordPin {
+fn def(store: &crate::memory::ScopedMemory<'_>, name: &str, kind: TypeKind) -> RecordPin {
     store
         .define_type(
             OperationId::new(),
@@ -46,7 +47,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
     let mut input = history_input("continuous-session", "message-1", HistoryKind::AssistantMessage);
     input.expected_sequence = Some(0);
     let expected = {
-        let db = MemoryDatabase::create_context(&root).unwrap();
+        let db = Database::create(&root).unwrap();
         let store = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
         store.parts.fail_commit_ack.store(true, Ordering::SeqCst);
         let error = store
@@ -55,7 +56,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
         assert!(matches!(error, ContextError::CommitUnknown(id) if id == operation));
         store.operation_receipt(operation).unwrap().unwrap()
     };
-    let db = MemoryDatabase::open_context(&root).unwrap();
+    let db = Database::open(&root).unwrap();
     let store = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
     assert_eq!(store.operation_receipt(operation).unwrap(), Some(expected.clone()));
     assert_eq!(
@@ -71,7 +72,7 @@ fn committed_history_survives_a_lost_acknowledgement_without_duplication() {
 #[test]
 fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(dir.path().join("context")).unwrap();
+    let db = Database::create(dir.path().join("context")).unwrap();
     let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
     let receipt = store
         .append_history(
@@ -81,9 +82,9 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
         )
         .unwrap();
     let key = storage::payload_key(&receipt.pin, 0);
-    let mut bytes = store.parts.payloads.get(&key).unwrap().unwrap().to_vec();
+    let mut bytes = store.db.records.payloads.get(&key).unwrap().unwrap().to_vec();
     bytes[32] ^= 1;
-    store.parts.payloads.insert(key, bytes).unwrap();
+    store.db.records.payloads.insert(key, bytes).unwrap();
     assert!(matches!(
         store.read_payload(&receipt.pin, 0, 32),
         Err(ContextError::Corrupt(_))
@@ -93,11 +94,13 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
 #[test]
 fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let db = MemoryDatabase::create_context(dir.path().join("context")).unwrap();
-    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
-    let ty = def(&store, "fact", TypeKind::Object);
+    let db = Database::create(dir.path().join("context")).unwrap();
+    let access = ContextAccess::new("owner", Actor::User);
+    let store = db.context(access.clone()).unwrap();
+    let memory = db.memory().scoped(access).unwrap();
+    let ty = def(&memory, "fact", TypeKind::Object);
     let rel_ty = def(
-        &store,
+        &memory,
         "near",
         TypeKind::Relation {
             from_types: Vec::new(),
@@ -120,10 +123,10 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
         information: InformationKind::Inference,
         temporal: TemporalFacts::observed_at(10),
     };
-    let a = store.save_object(OperationId::new(), obj("old token")).unwrap().pin;
-    let a = store.revise_object(OperationId::new(), a, obj("zircon")).unwrap().pin;
-    let b = store.save_object(OperationId::new(), obj("neighbor")).unwrap().pin;
-    let edge = store
+    let a = memory.save_object(OperationId::new(), obj("old token")).unwrap().pin;
+    let a = memory.revise_object(OperationId::new(), a, obj("zircon")).unwrap().pin;
+    let b = memory.save_object(OperationId::new(), obj("neighbor")).unwrap().pin;
+    let edge = memory
         .save_relation(
             OperationId::new(),
             RelationInput {
@@ -139,14 +142,14 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
         )
         .unwrap()
         .pin;
-    let query = ContextQuery {
+    let query = MemoryQuery {
         text: "zircon".into(),
         seeds: vec![],
         valid_at_ms: None,
         budget: RecallBudget::default(),
     };
     let result = || {
-        store
+        memory
             .recall(query.clone())
             .unwrap()
             .hits
@@ -158,13 +161,9 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     assert!(before.contains(&(b.clone(), vec![edge.clone()])));
 
     let mut clear = store.db.durable_batch();
-    for part in [&store.parts.postings, &store.parts.adjacency] {
-        for entry in part.iter() {
-            clear.remove(part, entry.unwrap().0);
-        }
-    }
-    for entry in store.parts.meta.prefix([storage::TAG_RECORD_TERMS]) {
-        clear.remove(&store.parts.meta, entry.unwrap().0);
+    store.db.search.clear(&mut clear).unwrap();
+    for entry in store.parts.adjacency.iter() {
+        clear.remove(&store.parts.adjacency, entry.unwrap().0);
     }
     clear.commit().unwrap();
     assert!(result().is_empty());

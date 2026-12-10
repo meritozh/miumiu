@@ -35,7 +35,7 @@ use miumiu_contracts::daemon::{
     daemon_identity_proof, is_valid_health_nonce, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER,
 };
-use mmdb::native_memory::RecordRef;
+use mmdb::memory::RecordRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -55,8 +55,8 @@ const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MEMORY_OPERATOR_JSON_BYTES: usize =
-    mmdb::native_memory::MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
-const MAX_ARTIFACT_UPLOAD_BYTES: usize = mmdb::native_memory::MAX_ARTIFACT_SNAPSHOT_BYTES;
+    mmdb::memory::MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
+const MAX_ARTIFACT_UPLOAD_BYTES: usize = mmdb::memory::MAX_ARTIFACT_SNAPSHOT_BYTES;
 const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
@@ -3672,7 +3672,7 @@ mod tests {
         assert_eq!(runtime.store.list_recent_tool_calls(3).await.unwrap().len(), 2);
 
         let (orig_call, orig_res) = runtime.context
-            .call(runtime.context.access(None, mmdb::native_memory::Actor::System), |s| s.tool_history("default", "direct-read-1"))
+            .call(runtime.context.access(None, mmdb::Actor::System), |s| s.tool_history("default", "direct-read-1"))
             .await.unwrap();
         let call_ev: AgentEvent = serde_json::from_value(runtime.context.read_json(&orig_call.unwrap()).await.unwrap()).unwrap();
         assert!(matches!(call_ev, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "direct-read-1"));
@@ -3772,12 +3772,12 @@ mod tests {
         if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
             assert_eq!(accepted.status(), StatusCode::OK);
             let MemoryResponse::ArtifactCollectionCreated { receipt: collection } = test_client.execute_memory(&OperatorMemoryCommand::CreateArtifactCollection {
-                operation_id: mmdb::native_memory::OperationId::new(), label: "stream test".into(),
+                operation_id: mmdb::OperationId::new(), label: "stream test".into(),
             }).await.unwrap() else { panic!("expected artifact collection") };
             let (input, exact) = (temp.path().join("snapshot.input"), b"streamed exact artifact bytes");
             std::fs::write(&input, exact).unwrap();
             let MemoryResponse::ArtifactSnapshotImported { receipt: snap } = test_client.post_artifact_snapshot(
-                mmdb::native_memory::OperationId::new(), collection.id, collection.availability_revision, 1_700_000_000_000, "text/plain", &input,
+                mmdb::OperationId::new(), collection.id, collection.availability_revision, 1_700_000_000_000, "text/plain", &input,
             ).await.unwrap() else { panic!("expected artifact snapshot import") };
             let out_snap = temp.path().join("snap.out");
             let snap_dl = test_client.download_artifact_snapshot(snap.id, &out_snap).await.unwrap();

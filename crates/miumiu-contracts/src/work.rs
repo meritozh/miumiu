@@ -1,7 +1,7 @@
 //! Work commands, declared grants, versioned results and reconciliation facts.
 use chrono::{DateTime, FixedOffset};
 use miumiu_core::{FeatureSnapshot, WorkId};
-use mmdb::{context::RecordPin, native_memory::OperationId};
+use mmdb::{context::RecordPin, OperationId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 pub const DEFAULT_PAGE_SIZE: usize = 50;

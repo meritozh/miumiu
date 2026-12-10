@@ -2,12 +2,22 @@
 //!
 //! `mmdb` provides:
 //! - [`StateStore`]: namespaced JSON key-value store with optimistic CAS and multi-namespace batches.
-//! - [`native_memory`] & [`context`]: evidence-backed semantic memory and durable conversation context.
+//! - [`memory`] & [`context`]: evidence-backed semantic memory and durable conversation context.
 //! - [`store_format`]: managed-store format verification, exclusive leases, and recoverable reset.
 
 pub mod core;
-pub mod native_memory;
-pub use native_memory::context;
+pub mod context;
+mod database;
+mod lexical;
+pub mod memory;
+mod record;
+mod record_table;
+mod search_index;
+
+pub use database::{Database, DatabaseError, DATABASE_FORMAT_ID};
+pub use record::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+
+const MAX_SCOPES: usize = 32;
 mod state;
 pub mod store_format;
 

@@ -1,5 +1,5 @@
 //! Exact source revisions and roles retained across model steps.
-use mmdb::{context::RecordPin, native_memory::EraId};
+use mmdb::{context::RecordPin, EraId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 /// Sources are role-tagged, never copies of user messages or tool output.

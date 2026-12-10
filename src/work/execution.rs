@@ -15,7 +15,7 @@ use crate::{
     tools::registry::ToolRegistry,
 };
 use miumiu_core::WorkId;
-use mmdb::{context::RecordPin, native_memory::OperationId};
+use mmdb::{context::RecordPin, OperationId};
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
@@ -460,7 +460,7 @@ impl WorkAuthority {
     }
     fn settle_op(
         control: &mut WorkControl,
-        operation: mmdb::native_memory::OperationId,
+        operation: mmdb::OperationId,
         result: WorkResult<()>,
     ) -> anyhow::Result<()> {
         if result.is_err() {

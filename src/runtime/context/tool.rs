@@ -1,5 +1,6 @@
 //! Model-facing context tool contract (schema validation, strict normalization,
 //! single-pass MMDB execution, and 8 KiB recall prefix).
+use mmdb::memory::{MemoryQuery, RecallBudget};
 use super::*;
 use crate::tools::types::{
     DerivedToolOutput, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler,
@@ -23,7 +24,7 @@ pub(super) enum Command {
     Relate { input: RelationInput },
     ReviseRelation { expected: RecordPin, input: RelationInput },
     Relations { query: RelationQuery },
-    Recall { query: ContextQuery },
+    Recall { query: MemoryQuery },
     SearchHistory { query: HistoryQuery },
     History { session: String, after: u64, limit: usize },
     Inspect { pin: RecordPin },
@@ -118,7 +119,7 @@ pub(super) fn input_schema() -> Value {
             ]}))),
             ("sources", array(pin.clone())),
         ]),
-        "ContextQuery": object([
+        "MemoryQuery": object([
             ("text", text.clone()), ("seeds", array(cref.clone())), ("valid_at_ms", nullable(ts.clone())),
             ("budget", object([("max_candidates", integer(1,4096)), ("max_edges", integer(0,4096)), ("max_depth", integer(0,8)), ("max_results", integer(1,100))])),
         ]),
@@ -145,7 +146,7 @@ pub(super) fn input_schema() -> Value {
         op("relate", [("input", reference("RelationInput"))]),
         op("revise_relation", [("expected", pin.clone()), ("input", reference("RelationInput"))]),
         op("relations", [("query", reference("RelationQuery"))]),
-        op("recall", [("query", reference("ContextQuery"))]),
+        op("recall", [("query", reference("MemoryQuery"))]),
         op("search_history", [("query", reference("HistoryQuery"))]),
         op("history", [("session", text.clone()), ("after", integer(0, u64::MAX)), ("limit", integer(1, 100))]),
         op("inspect", [("pin", pin.clone())]),
@@ -214,45 +215,48 @@ impl ToolHandler for ContextTool {
         let operation = operation_id(&format!("context:{identity}"));
         let command: Command = serde_json::from_value(normalize(input)?)?;
         let access = self.0.access(Some(run), Actor::Assistant);
+        let memory = self.0.database.memory().clone();
+        let memory_access = access.clone();
         let (value, sources) = self
             .0
             .call(access, move |store| -> ContextResult<(Value, Vec<RecordPin>)> {
+                let memory = memory.scoped(memory_access)?;
                 let mut sources = Vec::new();
                 let res = match command {
-                    Command::DefineAction { definition } => serde_json::to_value(store.define_action(operation, definition)?),
-                    Command::ReviseAction { expected, definition } => serde_json::to_value(store.revise_action(operation, expected, definition)?),
+                    Command::DefineAction { definition } => serde_json::to_value(memory.define_action(operation, definition)?),
+                    Command::ReviseAction { expected, definition } => serde_json::to_value(memory.revise_action(operation, expected, definition)?),
                     Command::FindAction { name } => {
-                        let out = store.find_action(&Scope::Personal, &name)?;
+                        let out = memory.find_action(&Scope::Personal, &name)?;
                         sources.extend(out.iter().map(|(p, _)| p.clone()));
                         serde_json::to_value(out)
                     }
                     Command::ActionsFor { target, limit, after } => {
-                        let out = store.actions_for(&target, limit, after.as_ref())?;
+                        let out = memory.actions_for(&target, limit, after.as_ref())?;
                         sources.extend(out.actions.iter().map(|a| a.pin.clone()));
                         serde_json::to_value(out)
                     }
-                    Command::DefineType { definition } => serde_json::to_value(store.define_type(operation, definition)?),
+                    Command::DefineType { definition } => serde_json::to_value(memory.define_type(operation, definition)?),
                     Command::FindType { name } => {
-                        let out = store.find_type(&Scope::Personal, &name)?;
+                        let out = memory.find_type(&Scope::Personal, &name)?;
                         sources.extend(out.iter().map(|(p, _)| p.clone()));
                         serde_json::to_value(out)
                     }
                     Command::ListTypes { limit, after } => {
-                        let out = store.list_types(limit, after.as_ref())?;
+                        let out = memory.list_types(limit, after.as_ref())?;
                         sources.extend(out.definitions.iter().map(|(p, _)| p.clone()));
                         serde_json::to_value(out)
                     }
-                    Command::Save { input } => serde_json::to_value(store.save_object(operation, input)?),
-                    Command::Revise { expected, input } => serde_json::to_value(store.revise_object(operation, expected, input)?),
-                    Command::Relate { input } => serde_json::to_value(store.save_relation(operation, input)?),
-                    Command::ReviseRelation { expected, input } => serde_json::to_value(store.revise_relation(operation, expected, input)?),
+                    Command::Save { input } => serde_json::to_value(memory.save_object(operation, input)?),
+                    Command::Revise { expected, input } => serde_json::to_value(memory.revise_object(operation, expected, input)?),
+                    Command::Relate { input } => serde_json::to_value(memory.save_relation(operation, input)?),
+                    Command::ReviseRelation { expected, input } => serde_json::to_value(memory.revise_relation(operation, expected, input)?),
                     Command::Relations { query } => {
-                        let out = store.relations(query)?;
+                        let out = memory.relations(query)?;
                         sources.extend(out.relations.iter().map(|r| r.header.pin.clone()));
                         serde_json::to_value(out)
                     }
                     Command::Recall { query } => {
-                        let out = store.recall(query)?;
+                        let out = memory.recall(query)?;
                         sources.extend(out.hits.iter().map(|h| h.record.header.pin.clone()));
                         serde_json::to_value(out)
                     }
@@ -281,9 +285,9 @@ impl ToolHandler for ContextTool {
                             .operation_receipt(operation)?
                             .map(|r| store.inspect_header(&r.pin))
                             .transpose()?;
-                        let type_pin = match store.find_type(&Scope::Personal, "mmdb.note")? {
+                        let type_pin = match memory.find_type(&Scope::Personal, "mmdb.note")? {
                             Some((pin, _)) => pin,
-                            None => store.define_type(operation_id("context:bootstrap:mmdb.note"), TypeDefinition::note(Scope::Personal))?.pin,
+                            None => memory.define_type(operation_id("context:bootstrap:mmdb.note"), TypeDefinition::note(Scope::Personal))?.pin,
                         };
                         let mut properties = std::collections::BTreeMap::from([("text".into(), Value::String(text))]);
                         if let Some(title) = title {
@@ -291,10 +295,10 @@ impl ToolHandler for ContextTool {
                         }
                         let type_pin = previous.as_ref().and_then(|h| h.type_pin.clone()).unwrap_or(type_pin);
                         let temporal = previous.map_or_else(
-                            || mmdb::native_memory::TemporalFacts::observed_at(chrono::Utc::now().timestamp_millis()),
+                            || mmdb::TemporalFacts::observed_at(chrono::Utc::now().timestamp_millis()),
                             |h| h.temporal,
                         );
-                        serde_json::to_value(store.save_object(operation, ObjectInput {
+                        serde_json::to_value(memory.save_object(operation, ObjectInput {
                             type_pin,
                             scope: Scope::Personal,
                             properties,
@@ -350,9 +354,9 @@ impl ContextCoordinator {
         let mut sources: Vec<_> = user.into_iter().collect();
         if !text.trim().is_empty() && byte_budget >= 2 {
             let selected = self
-                .call(self.access(Some(run), Actor::Assistant), move |store| {
-                    store.recall_previews(
-                        ContextQuery {
+                .call_memory(self.access(Some(run), Actor::Assistant), move |memory| {
+                    memory.recall_previews(
+                        MemoryQuery {
                             text,
                             seeds: vec![],
                             valid_at_ms: Some(chrono::Utc::now().timestamp_millis()),

@@ -426,7 +426,7 @@ pub enum WorkEventKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkEvent {
-    pub operation_id: mmdb::native_memory::OperationId,
+    pub operation_id: mmdb::OperationId,
     pub work_id: WorkId,
     pub sequence: u64,
     pub revision: u64,

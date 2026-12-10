@@ -323,7 +323,7 @@ async fn start_services<B: Bundle>(
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<CoreComposition> {
     let compiled = B::compiled_features();
-    let database = Arc::new(crate::runtime::context::open_native(&paths.memory_store_dir)?);
+    let database = Arc::new(crate::runtime::context::open_database(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.set_shadow_planner(config.shadow_planner_enabled);
 
@@ -432,18 +432,12 @@ async fn start_services<B: Bundle>(
     .iter()
     .any(|f| compiled.contains(f))
     {
-        let runtime_memory = memory
-            .as_ref()
-            .expect("memory must be enabled whenever graph features are compiled")
-            .runtime
-            .clone();
         Some(
             start_graph(
                 &store,
                 &llm_router,
                 &tools,
                 &context,
-                runtime_memory,
                 &default_features,
             )
             .await?,
@@ -761,7 +755,7 @@ async fn start_memory(
         .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
     let inference = Arc::new(LlmMemoryInference::from_config(router.clone(), &config.llm)?);
     let memory = Arc::new(AssistantMemory::with_inference(
-        coordinator.database.clone(),
+        coordinator.database.memory().clone(),
         store.clone(),
         inference,
     ));
@@ -797,14 +791,12 @@ async fn start_graph(
     router: &Arc<LlmRouter>,
     tools: &Arc<ToolRegistry>,
     coordinator: &Arc<ContextCoordinator>,
-    runtime_memory: RuntimeMemoryHandle,
     features: &Arc<crate::features::FeatureSnapshot>,
 ) -> anyhow::Result<Arc<GraphRuntimeServices>> {
     let executor = Arc::new(
         RuntimeGraphExecutor::new(
             tools.clone(),
             router.clone(),
-            runtime_memory,
             FeatureScopeId::GLOBAL,
             features.clone(),
         )

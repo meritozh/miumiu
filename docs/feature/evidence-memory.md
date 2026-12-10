@@ -106,13 +106,15 @@ database API while preserving content-free structural and audit records. The
 underlying LSM engine writes tombstones, so this contract does not claim immediate
 physical byte erasure from storage media. Purging evidence also revokes and removes
 its runtime source pin, so source export cannot rematerialize the purged payload.
-This legacy evidence purge does not select the separate original context record.
-Original context records and their dependent copies are governed by `mmdb::context`
-availability; clearing a conversation view does not remove those originals.
+Evidence projected from conversation history carries an exact Context record pin.
+Retraction of the original excludes the projection from recall. Purging the
+original also hides the linked evidence payload and derived memory content from
+inspection. An evidence purge selects the evidence record and its dependents.
+Clearing a conversation view preserves the original history records.
 
 ### Reset
 
-`miumiu memory reset` replaces the entire closed `state-v2/context-v1` store, including
+`miumiu memory reset` replaces the entire closed `state-v2/content-v2` store, including
 original history, ontology records, checkpoints and actions. It preserves the
 physical `state-v2/runtime-context-v1` execution store, including run and effect
 identities, while invalidating old content projections and pending context writes. The
@@ -125,6 +127,10 @@ while the service owns the stores, then displays:
 - preview expiry;
 - the full confirmation digest; and
 - the quarantine behavior.
+
+The content store uses the `mmdb-content-v2` format. A fresh content store
+starts a new era, and the runtime store invalidates content references from
+earlier eras.
 
 The operator must type the complete digest. The MMDB store-format transaction uses a reset
 journal, acquires the store lease, revalidates the plan, moves the old era to a
@@ -177,8 +183,13 @@ miumiu memory reset
 
 Remember, correct, and snapshot import derive their stable observation time from the
 caller-supplied operation ULID, so rerunning the same command after an unknown result
-replays the original receipt. Human-readable search output is control-escaped and
-bounded; `--json` emits the complete structured batch and artifact provenance.
+replays the original receipt. `memory search` searches reusable knowledge and operator-visible evidence through
+one scope-aware lexicon in a single database snapshot. The limit applies across
+all candidates. Records share identity, revision, head and payload storage.
+Structured hits carry the exact knowledge pin or evidence citation.
+Artifact collection recall is scoped to the selected collection.
+Human-readable search output is control-escaped and bounded; `--json` emits
+the structured hits and artifact provenance.
 
 When the service is running, the CLI forwards metadata-only memory commands through
 the versioned `POST /memory/operator` protocol instead of reopening leased stores.

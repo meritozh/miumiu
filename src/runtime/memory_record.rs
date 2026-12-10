@@ -1,4 +1,4 @@
-use mmdb::native_memory::{
+use mmdb::memory::{
     ArtifactCollectionId, ArtifactPassageId, ArtifactSnapshotId, ClaimId, EntityId, EvidenceId,
     InspectedRecord, ProposalId, ProposalReviewCaseId, RecordRef, RelationId,
 };

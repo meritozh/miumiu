@@ -323,7 +323,7 @@ mod tests {
         runtime::{chat_runtime::Runtime, config::AgentProfilesConfig},
         work::*,
     };
-    use mmdb::native_memory::OperationId;
+    use mmdb::OperationId;
     use std::time::Duration;
 
     async fn setup(enabled: bool) -> (tempfile::TempDir, Arc<Runtime>) {

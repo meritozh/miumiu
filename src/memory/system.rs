@@ -5,19 +5,24 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use mmdb::native_memory::{
-    Actor, AdjudicationAuthority, ArtifactCollectionId, ArtifactCollectionReceipt,
-    ArtifactPassageBatchReceipt, ArtifactSnapshotBlob, ArtifactSnapshotId, ArtifactSnapshotReceipt,
-    ClaimDomain, ClaimId, CorrectUserClaim, EvidenceId, InspectedRecord, MemoryDatabase,
-    NewArtifactCollection, NewArtifactPassage, NewArtifactPassageBatch, NewArtifactSnapshot,
-    NewRecallFeedback, OperationContext, OperationId, ProposalAdjudication,
+#[cfg(test)]
+use mmdb::Database;
+use mmdb::context::ContextAccess;
+use mmdb::memory::{MemoryPreview, MemoryQuery, OperatorMemoryHit, RecallBudget};
+use mmdb::{Actor, OperationId, Scope, TemporalFacts};
+use mmdb::memory::{
+    AdjudicationAuthority, ArtifactCollectionId, ArtifactCollectionReceipt,
+    ArtifactPassageBatchReceipt, ArtifactSnapshotBlob, ArtifactSnapshotId,
+    ArtifactSnapshotReceipt, ClaimDomain, ClaimId, CorrectUserClaim, EvidenceId, InspectedRecord,
+    MemoryStore, NewArtifactCollection, NewArtifactPassage, NewArtifactPassageBatch,
+    NewArtifactSnapshot, NewRecallFeedback, OperationContext, ProposalAdjudication,
     ProposalAdjudicationReceipt, ProposalDecision, ProposalId, ProposalReviewCase,
-    ProposalReviewCaseId, ProposalRevisionHeader, PurgePreview as NativePurgePreview, RecallCaseId,
-    RecallFeedback, RecallFeedbackKind, RecallQuery, RecordRef, RecordRevisionPin,
-    RememberUserClaim, RevisionSelector, Scope, TemporalFacts, MAX_OPERATOR_LIST_LIMIT,
+    ProposalReviewCaseId, ProposalRevisionHeader, PurgePreview as NativePurgePreview,
+    RecallCaseId, RecallFeedback, RecallFeedbackKind, RecordRef, RecordRevisionPin,
+    RememberUserClaim, RevisionSelector, MAX_OPERATOR_LIST_LIMIT,
 };
 #[cfg(test)]
-use mmdb::native_memory::{EvidenceClass, EvidenceLifecycle, NewEvidence};
+use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence};
 use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
@@ -186,7 +191,7 @@ struct DurableMemoryJob {
     job_id: String,
     run_id: String,
     session_id: String,
-    memory_era_id: mmdb::native_memory::EraId,
+    memory_era_id: mmdb::EraId,
     state: MemoryOutboxJobState,
     pipeline_attempts: u32,
     next_attempt_at_ms: Option<i64>,
@@ -236,7 +241,14 @@ pub struct DrainReport {
 pub struct MemoryRecallBatch {
     pub case_id: RecallCaseId,
     pub case_revision: u64,
-    pub citations: Vec<MemoryCitation>,
+    pub hits: Vec<MemoryRecallHit>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MemoryRecallHit {
+    Knowledge { preview: MemoryPreview },
+    Evidence { citation: MemoryCitation },
 }
 
 impl fmt::Debug for MemoryRecallBatch {
@@ -245,7 +257,7 @@ impl fmt::Debug for MemoryRecallBatch {
             .debug_struct("MemoryRecallBatch")
             .field("case_id", &self.case_id)
             .field("case_revision", &self.case_revision)
-            .field("citations", &self.citations)
+            .field("hit_count", &self.hits.len())
             .finish()
     }
 }
@@ -254,11 +266,6 @@ impl fmt::Debug for MemoryRecallBatch {
 #[serde(tag = "selector", rename_all = "snake_case")]
 pub enum PurgeSelector {
     Record { record: RecordRef },
-}
-
-#[derive(Clone)]
-pub enum RuntimeMemoryCommand {
-    Recall { query: String, limit: usize },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -419,7 +426,7 @@ pub enum MemoryResponse {
         superseded_claim_revision: u64,
         replacement_claim_id: ClaimId,
         replacement_claim_revision: u64,
-        supersedes_relation_id: mmdb::native_memory::RelationId,
+        supersedes_relation_id: mmdb::memory::RelationId,
         supersedes_relation_revision: u64,
         invalidation_count: usize,
     },
@@ -504,15 +511,6 @@ impl From<ArtifactSnapshotBlob> for MaterializedArtifactSnapshot {
 pub struct RuntimeMemoryHandle(Arc<AssistantMemory>);
 
 impl RuntimeMemoryHandle {
-    pub async fn execute(&self, command: RuntimeMemoryCommand) -> anyhow::Result<MemoryResponse> {
-        self.0.ensure_runtime_era().await?;
-        match command {
-            RuntimeMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
-                batch: self.0.recall_scopes(query, vec![Scope::Personal], limit)?,
-            }),
-        }
-    }
-
     /// Clear canonical chat sources only while no unresolved memory job or
     /// pinned memory evidence still references `session_id`.
     pub(crate) async fn clear_chat_session_data(
@@ -580,7 +578,7 @@ impl MemoryScopeGates {
 }
 
 pub struct AssistantMemory {
-    memory: Arc<MemoryDatabase>,
+    memory: Arc<MemoryStore>,
     runtime_state: Arc<StateStore>,
     era_ready: OnceCell<()>,
     scoped_gates: Arc<MemoryScopeGates>,
@@ -589,7 +587,7 @@ pub struct AssistantMemory {
 }
 
 impl AssistantMemory {
-    pub fn new(memory: Arc<MemoryDatabase>, runtime_state: Arc<StateStore>) -> Self {
+    pub fn new(memory: Arc<MemoryStore>, runtime_state: Arc<StateStore>) -> Self {
         Self {
             memory,
             runtime_state,
@@ -602,7 +600,7 @@ impl AssistantMemory {
 
     #[cfg(any(test, feature = "feature-memory"))]
     pub(crate) fn with_inference(
-        memory: Arc<MemoryDatabase>,
+        memory: Arc<MemoryStore>,
         runtime: Arc<RuntimeStore>,
         inference: Arc<dyn MemoryInference>,
     ) -> Self {
@@ -670,7 +668,12 @@ impl AssistantMemory {
         if let Some((_, existing)) = get_job(&self.runtime_state, run_id)? {
             return Ok(existing.evidence_id);
         }
-        let recalled = self.memory.begin_turn_recall(
+        let recall = self.recall(
+            ContextAccess::new("local-user", Actor::Operator),
+            bounded_native_text(user_text, MAX_NATIVE_RECALL_QUERY_BYTES, "recall query"),
+            DEFAULT_RECALL_CANDIDATES,
+        )?;
+        let evidence = self.memory.capture_evidence(
             OperationContext {
                 id: deterministic_operation_id(b"miumiu.assistant-memory.begin.v1\0", run_id),
                 actor: Actor::User,
@@ -682,15 +685,9 @@ impl AssistantMemory {
                 lifecycle: EvidenceLifecycle::Direct,
                 text: bounded_native_source_text(user_text),
             },
-            RecallQuery {
-                text: bounded_native_text(user_text, MAX_NATIVE_RECALL_QUERY_BYTES, "recall query"),
-                scopes: vec![Scope::Personal],
-                valid_at_ms: None,
-                limit: DEFAULT_RECALL_CANDIDATES,
-            },
         )?;
         {
-            let _evidence_guard = self.scoped_gates.lock_evidence(recalled.evidence.id).await;
+            let _evidence_guard = self.scoped_gates.lock_evidence(evidence.id).await;
             if let Some(source) = RuntimeStore::conversation_source(
                 &self.runtime_state,
                 session_id,
@@ -698,7 +695,7 @@ impl AssistantMemory {
                 &format!("{run_id}:0"),
             )? {
                 if source.bytes == user_text.as_bytes() {
-                    pin_runtime_source_snapshot(&self.runtime_state, recalled.evidence.id, source)?;
+                    pin_runtime_source_snapshot(&self.runtime_state, evidence.id, source)?;
                 }
             }
         }
@@ -712,8 +709,8 @@ impl AssistantMemory {
             pipeline_attempts: 0,
             next_attempt_at_ms: None,
             dead_letter_reason: None,
-            evidence_id: recalled.evidence.id,
-            recall_case_id: recalled.recall.case_id,
+            evidence_id: evidence.id,
+            recall_case_id: recall.case_id,
             terminal_outcome: outcome,
             tool_outcome_ids,
             pipeline: serde_json::to_value(DurablePipelineState::new(source_job_id_for_run(
@@ -728,17 +725,19 @@ impl AssistantMemory {
                 expected_revision: Some(0),
             }],
         )?;
-        Ok(recalled.evidence.id)
+        Ok(evidence.id)
     }
 
     pub async fn execute_operator(
         &self,
+        access: ContextAccess,
         command: OperatorMemoryCommand,
     ) -> anyhow::Result<MemoryResponse> {
+        anyhow::ensure!(access.actor == Actor::Operator, "memory operator access is required");
         self.ensure_runtime_era().await?;
         match command {
             OperatorMemoryCommand::Recall { query, limit } => Ok(MemoryResponse::Recall {
-                batch: self.recall_scopes(query, vec![Scope::Personal], limit)?,
+                batch: self.recall(access, query, limit)?,
             }),
             OperatorMemoryCommand::RememberUserClaim {
                 operation_id,
@@ -948,7 +947,7 @@ impl AssistantMemory {
                             proposal,
                         })
                     })
-                    .collect::<Result<Vec<_>, mmdb::native_memory::MemoryError>>()?;
+                    .collect::<Result<Vec<_>, mmdb::memory::MemoryError>>()?;
                 Ok(MemoryResponse::Proposals { queue, entries })
             }
             OperatorMemoryCommand::AdjudicateProposal {
@@ -1028,9 +1027,11 @@ impl AssistantMemory {
                 query,
                 collection_id,
                 limit,
-            } => Ok(MemoryResponse::Recall {
-                batch: self.recall_scopes(query, vec![Scope::Artifact(collection_id.0)], limit)?,
-            }),
+            } => {
+                let mut access = access;
+                access.scopes = vec![Scope::Artifact(collection_id.0)];
+                Ok(MemoryResponse::Recall { batch: self.recall(access, query, limit)? })
+            }
             OperatorMemoryCommand::ImportArtifactSnapshot {
                 operation_id,
                 collection_id,
@@ -1208,37 +1209,36 @@ impl AssistantMemory {
         response_from_outbox_operator_receipt(receipt, action, &run_id, expected_revision)
     }
 
-    fn recall_scopes(
+    fn recall(
         &self,
+        access: ContextAccess,
         query: String,
-        scopes: Vec<Scope>,
         limit: usize,
     ) -> anyhow::Result<MemoryRecallBatch> {
-        anyhow::ensure!(!query.trim().is_empty(), "recall query must not be empty");
-        anyhow::ensure!(limit > 0, "recall limit must be positive");
-        anyhow::ensure!(
-            limit <= DEFAULT_RECALL_CANDIDATES,
-            "recall limit must not exceed {DEFAULT_RECALL_CANDIDATES}"
-        );
-        let recalled = self.memory.recall(RecallQuery {
+        validate_recall_request(&query, limit)?;
+        let recalled = self.memory.scoped(access)?.recall_for_operator(MemoryQuery {
             text: query,
-            scopes,
+            seeds: Vec::new(),
             valid_at_ms: None,
-            limit,
+            budget: RecallBudget { max_results: limit, ..RecallBudget::default() },
         })?;
-        let recall_case = self
-            .memory
-            .inspect_recall_case(recalled.case_id)?
+        let hits = recalled.hits.into_iter().map(|hit| match hit {
+            OperatorMemoryHit::Knowledge(preview) => Ok(MemoryRecallHit::Knowledge { preview }),
+            OperatorMemoryHit::Evidence(citation) => Ok(MemoryRecallHit::Evidence {
+                citation: memory_citation_from_native(citation, &self.runtime_state)?,
+            }),
+        }).collect::<anyhow::Result<Vec<_>>>()?;
+        self.recall_batch(recalled.case_id, hits)
+    }
+
+    fn recall_batch(
+        &self,
+        case_id: RecallCaseId,
+        hits: Vec<MemoryRecallHit>,
+    ) -> anyhow::Result<MemoryRecallBatch> {
+        let recall_case = self.memory.inspect_recall_case(case_id)?
             .ok_or_else(|| anyhow::anyhow!("new recall case is unavailable"))?;
-        Ok(MemoryRecallBatch {
-            case_id: recalled.case_id,
-            case_revision: recall_case.revision,
-            citations: recalled
-                .citations
-                .into_iter()
-                .map(|citation| memory_citation_from_native(citation, &self.runtime_state))
-                .collect::<anyhow::Result<Vec<_>>>()?,
-        })
+        Ok(MemoryRecallBatch { case_id, case_revision: recall_case.revision, hits })
     }
 
     pub async fn drain(&self, timeout: Duration) -> anyhow::Result<DrainReport> {
@@ -1583,10 +1583,20 @@ fn evidence_gate_key(evidence_id: EvidenceId) -> String {
     format!("evidence:{evidence_id}")
 }
 
+fn validate_recall_request(query: &str, limit: usize) -> anyhow::Result<()> {
+    anyhow::ensure!(!query.trim().is_empty(), "recall query must not be empty");
+    anyhow::ensure!(limit > 0, "recall limit must be positive");
+    anyhow::ensure!(
+        limit <= DEFAULT_RECALL_CANDIDATES,
+        "recall limit must not exceed {DEFAULT_RECALL_CANDIDATES}"
+    );
+    Ok(())
+}
+
 fn validate_job_identity(
     job: &DurableMemoryJob,
     run_id: &str,
-    memory_era_id: mmdb::native_memory::EraId,
+    memory_era_id: mmdb::EraId,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         job.schema_version == JOB_SCHEMA_VERSION,
@@ -1660,16 +1670,16 @@ mod tests {
         StateStore::open_path(path, 0, &crate::runtime::store::runtime_store_format()).unwrap()
     }
 
-    fn test_env() -> (tempfile::TempDir, Arc<MemoryDatabase>, Arc<RuntimeStore>, AssistantMemory) {
+    fn test_env() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<RuntimeStore>, AssistantMemory) {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let system = AssistantMemory::new(memory.clone(), store.shared_state());
         (temp, memory, store, system)
     }
 
     async fn op(system: &AssistantMemory, command: OperatorMemoryCommand) -> MemoryResponse {
-        system.execute_operator(command).await.unwrap()
+        system.execute_operator(ContextAccess::new("local-user", Actor::Operator), command).await.unwrap()
     }
 
     async fn enqueue_completed(system: &AssistantMemory, session: &str, run_id: &str, text: &str, tools: Vec<String>) -> EvidenceId {
@@ -1681,7 +1691,7 @@ mod tests {
 
     fn insert_test_job(
         state: &StateStore,
-        memory: &MemoryDatabase,
+        memory: &MemoryStore,
         session_id: &str,
         run_id: &str,
         job_state: MemoryOutboxJobState,
@@ -1739,18 +1749,22 @@ mod tests {
     async fn oversized_user_text_uses_a_nonfatal_marked_native_projection() {
         let (temp, memory, store, system) = test_env();
         let exact = format!("CANONICAL_SOURCE_SENTINEL {}", "大🫖".repeat(160_000));
-        assert!(exact.len() > mmdb::native_memory::MAX_EVIDENCE_TEXT_BYTES);
+        assert!(exact.len() > mmdb::memory::MAX_EVIDENCE_TEXT_BYTES);
         store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", "oversized-user", RunKind::Chat, &exact)).await.unwrap();
 
         let evidence_id = enqueue_completed(&system, "session-1", "oversized-user", &exact, Vec::new()).await;
         let projected = memory.inspect_evidence(evidence_id).unwrap().unwrap().text.unwrap();
-        assert!(projected.len() <= mmdb::native_memory::MAX_EVIDENCE_TEXT_BYTES);
+        assert!(projected.len() <= mmdb::memory::MAX_EVIDENCE_TEXT_BYTES);
         assert!(projected.contains("truncated for native evidence"));
         assert!(projected.contains(&format!("original_bytes={}", exact.len())));
         assert!(projected.is_char_boundary(projected.len()));
 
-        let recalled = system.recall_scopes("CANONICAL_SOURCE_SENTINEL".to_string(), vec![Scope::Personal], 5).unwrap();
-        let source = recalled.citations.iter().find(|c| c.evidence_ids.contains(&evidence_id)).unwrap().evidence[0]
+        let recalled = system.recall(ContextAccess::new("local-user", Actor::Operator), "CANONICAL_SOURCE_SENTINEL".to_string(), 5).unwrap();
+        let citation = recalled.hits.iter().find_map(|hit| match hit {
+            MemoryRecallHit::Evidence { citation } if citation.evidence_ids.contains(&evidence_id) => Some(citation),
+            _ => None,
+        }).unwrap();
+        let source = citation.evidence[0]
             .canonical_source.clone().expect("citation should retain a canonical runtime source pin");
         assert_eq!(resolve_canonical_runtime_source(store.state(), &source).unwrap(), exact.as_bytes());
 
@@ -1777,12 +1791,12 @@ mod tests {
         ).await else { panic!("unexpected purge preview response") };
         drop((system, memory, store));
 
-        let memory = Arc::new(MemoryDatabase::open_context(&memory_path).unwrap());
+        let memory = Database::open(&memory_path).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
         let reopened = AssistantMemory::new(memory.clone(), store.shared_state());
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
 
-        assert!(reopened.execute_operator(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
+        assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
         assert!(evidence_source_pin(store.state(), evidence_id).unwrap().is_none());
         assert!(store.state().scan_prefix(NS_EVIDENCE_SOURCES_BY_SESSION, evidence_source_session_prefix("session-1"), 1).unwrap().is_empty());
         assert!(store.get_conversation_turn("session-1", "purge-source").await.unwrap().is_some());
@@ -1792,7 +1806,7 @@ mod tests {
     #[tokio::test]
     async fn zero_timeout_drain_is_bounded_and_independent_sessions_do_not_block() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
         for index in 0..(MAX_DRAIN_BATCH + 5) {
@@ -1819,7 +1833,7 @@ mod tests {
     #[tokio::test]
     async fn first_operation_finishes_a_deferred_runtime_era_cutover() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let state = Arc::new(open_test_state(temp.path().join("runtime")));
         state.put(NS_RUNTIME_ERA, RUNTIME_ERA_KEY, serde_json::to_value(RuntimeMemoryEra {
             schema_version: 1, memory_era_id: "old-memory-era".to_string(),
@@ -1838,7 +1852,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_retryable_and_dead_letter_jobs_never_starve_runnable_jobs() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let state = store.shared_state();
         reconcile_runtime_memory_era(&state, &memory.era_id().to_string()).unwrap();
@@ -1869,7 +1883,7 @@ mod tests {
     #[tokio::test]
     async fn third_provider_timeout_and_unknown_pipeline_schema_park_as_dead_letter() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let hanging = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(HangingInference));
         let timeout_run = "permanently-hung-dream";
@@ -1912,7 +1926,7 @@ mod tests {
         let expected_retried;
 
         {
-            let memory = Arc::new(MemoryDatabase::create_context(&memory_path).unwrap());
+            let memory = Database::create(&memory_path).unwrap().memory().clone();
             let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
             let system = Arc::new(AssistantMemory::new(memory.clone(), store.shared_state()));
             store.upsert_conversation_turn(&ConversationTurnRecord::new("session-1", run_id, RunKind::Chat, "canonical discard source")).await.unwrap();
@@ -1940,7 +1954,7 @@ mod tests {
             assert!(operation_id == retry_op && retried.state == MemoryOutboxJobState::PendingProcessing && retried.outbox_revision == expected_revision + 1);
             expected_retried = retried;
 
-            let stale = system.execute_operator(OperatorMemoryCommand::RetryDeadLetterJob {
+            let stale = system.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::RetryDeadLetterJob {
                 operation_id: OperationId::new(), run_id: run_id.into(), expected_revision,
             }).await.err().unwrap();
             assert!(stale.to_string().contains("revision conflict"));
@@ -1969,7 +1983,7 @@ mod tests {
             assert!(!store.state().get(NS_OUTBOX, op_key(discard_op)).unwrap().unwrap().value.to_string().contains("canonical discard source"));
         }
 
-        let reopened = AssistantMemory::new(Arc::new(MemoryDatabase::open_context(&memory_path).unwrap()), Arc::new(open_test_state(&runtime_path)));
+        let reopened = AssistantMemory::new(Database::open(&memory_path).unwrap().memory().clone(), Arc::new(open_test_state(&runtime_path)));
         let MemoryResponse::OutboxJobRetried { job, .. } = op(
             &reopened, OperatorMemoryCommand::RetryDeadLetterJob { operation_id: retry_op, run_id: run_id.into(), expected_revision },
         ).await else { panic!("expected idempotent reopened retry") };
@@ -1979,7 +1993,7 @@ mod tests {
     #[tokio::test]
     async fn durable_outbox_worker_checkpoints_review_and_completes_without_activation() {
         let temp = tempfile::tempdir().unwrap();
-        let memory = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let memory = Database::create(temp.path().join("memory")).unwrap().memory().clone();
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let system = AssistantMemory::with_inference(memory.clone(), store.clone(), Arc::new(ApprovingInference));
         let run_id = "run-durable-pipeline";
@@ -1990,9 +2004,11 @@ mod tests {
         let (_, job) = get_job(store.state(), run_id).unwrap().unwrap();
         assert_eq!(job.state, MemoryOutboxJobState::Completed);
         assert_eq!(DurablePipelineState::from_value(&job.pipeline).unwrap().stage(), crate::memory::pipeline::PipelineStage::Reviewed);
-        assert_eq!(memory.proposal_by_source_job(source_job_id_for_run(run_id)).unwrap().unwrap().header.status, mmdb::native_memory::ProposalStatus::ReviewedApprove);
-        assert!(memory.recall(RecallQuery { text: "user prefers oolong tea".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 25 })
-            .unwrap().citations.iter().all(|c| !matches!(c.record, RecordRef::Claim(_))));
+        assert_eq!(memory.proposal_by_source_job(source_job_id_for_run(run_id)).unwrap().unwrap().header.status, mmdb::memory::ProposalStatus::ReviewedApprove);
+        let recalled = system.recall(ContextAccess::new("local-user", Actor::Operator), "user prefers oolong tea".into(), 25).unwrap();
+        assert!(!recalled.hits.iter().any(|hit| matches!(hit,
+            MemoryRecallHit::Evidence { citation } if matches!(citation.record, RecordRef::Claim(_))
+        )));
     }
 
     #[tokio::test]
@@ -2021,13 +2037,13 @@ mod tests {
 
     #[tokio::test]
     async fn operator_adjudication_feedback_and_artifact_commands_use_native_authority() {
-        use mmdb::native_memory::{EvidenceRevisionPin, NewProposalBundle, NewProposalReview, ProposalChange, ProposalDraftId, ProposalReviewVerdict, ProposalSourceJobId};
+        use mmdb::memory::{EvidenceRevisionPin, NewProposalBundle, NewProposalReview, ProposalChange, ProposalDraftId, ProposalReviewVerdict, ProposalSourceJobId};
         let (_temp, memory, _store, system) = test_env();
         let evidence = memory.capture_evidence(OperationContext::new(Actor::User), NewEvidence {
             class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(1_700_000_000_000),
             lifecycle: EvidenceLifecycle::Direct, text: "I prefer hand-picked oolong".into(),
         }).unwrap();
-        let recalled = memory.recall(RecallQuery { text: "hand-picked oolong".into(), scopes: vec![Scope::Personal], valid_at_ms: None, limit: 5 }).unwrap();
+        let recalled = system.recall(ContextAccess::new("local-user", Actor::Operator), "hand-picked oolong".into(), 5).unwrap();
         let recall_case = memory.inspect_recall_case(recalled.case_id).unwrap().unwrap();
         let proposal = memory.submit_proposal(OperationContext::new(Actor::Assistant), NewProposalBundle {
             source_job_id: ProposalSourceJobId::new(), scope: Scope::Personal,
@@ -2047,7 +2063,7 @@ mod tests {
         assert!(matches!(op(&system, OperatorMemoryCommand::AdjudicateProposal {
             operation_id: OperationId::new(), proposal_id: proposal.id, expected_proposal_revision: review.proposal.revision,
             review_case_id: review.review_case_id, expected_review_revision: review.review_revision, decision: ProposalDecision::Accept,
-        }).await, MemoryResponse::ProposalAdjudicated { receipt } if receipt.proposal.status == mmdb::native_memory::ProposalStatus::Applied && receipt.draft_mappings.len() == 1));
+        }).await, MemoryResponse::ProposalAdjudicated { receipt } if receipt.proposal.status == mmdb::memory::ProposalStatus::Applied && receipt.draft_mappings.len() == 1));
 
         let candidate = recall_case.candidates.first().unwrap();
         assert!(matches!(op(&system, OperatorMemoryCommand::RecordRecallFeedback {
@@ -2065,7 +2081,7 @@ mod tests {
         assert!(matches!(op(&system, OperatorMemoryCommand::CreateArtifactPassages {
             operation_id: OperationId::new(), snapshot_id: snapshot.id, expected_snapshot_revision: snapshot.availability_revision,
             passages: vec![NewArtifactPassage {
-                locator: mmdb::native_memory::ArtifactLocator { ordinal: 0, byte_range: Some(mmdb::native_memory::ArtifactRange { start: 0, end_exclusive: 6 }), page_range: None, time_range_ms: None },
+                locator: mmdb::memory::ArtifactLocator { ordinal: 0, byte_range: Some(mmdb::memory::ArtifactRange { start: 0, end_exclusive: 6 }), page_range: None, time_range_ms: None },
                 text: "oolong".into(),
             }],
         }).await, MemoryResponse::ArtifactPassagesCreated { receipt } if receipt.passages.len() == 1));

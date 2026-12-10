@@ -1,7 +1,7 @@
-use super::super::{Actor, OperationId, RecordState, Scope};
-use super::storage::*;
+use crate::{Actor, OperationId, RecordState};
+use super::storage::table_key;
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 impl ContextStore<'_> {
     /// Validate a bounded planning/dispatch snapshot against current heads,
@@ -54,201 +54,6 @@ impl ContextStore<'_> {
         })
     }
 
-    pub fn save_object(
-        &self,
-        operation: OperationId,
-        input: ObjectInput,
-    ) -> ContextResult<WriteReceipt> {
-        self.write_data(operation, None, input, None)
-    }
-
-    pub fn revise_object(
-        &self,
-        operation: OperationId,
-        expected: RecordPin,
-        input: ObjectInput,
-    ) -> ContextResult<WriteReceipt> {
-        self.write_data(operation, Some(expected), input, None)
-    }
-
-    pub fn save_relation(
-        &self,
-        operation: OperationId,
-        input: RelationInput,
-    ) -> ContextResult<WriteReceipt> {
-        self.write_relation(operation, None, input)
-    }
-
-    pub fn revise_relation(
-        &self,
-        operation: OperationId,
-        expected: RecordPin,
-        input: RelationInput,
-    ) -> ContextResult<WriteReceipt> {
-        self.write_relation(operation, Some(expected), input)
-    }
-
-    fn write_relation(
-        &self,
-        operation: OperationId,
-        expected: Option<RecordPin>,
-        input: RelationInput,
-    ) -> ContextResult<WriteReceipt> {
-        let endpoints = Endpoints {
-            from: input.from,
-            to: input.to,
-        };
-        let object = ObjectInput {
-            type_pin: input.type_pin,
-            scope: input.scope,
-            properties: input.properties,
-            sources: input.sources,
-            information: input.information,
-            temporal: input.temporal,
-        };
-        self.write_data(operation, expected, object, Some(endpoints))
-    }
-
-    fn write_data(
-        &self,
-        operation: OperationId,
-        expected: Option<RecordPin>,
-        input: ObjectInput,
-        endpoints: Option<Endpoints>,
-    ) -> ContextResult<WriteReceipt> {
-        let _guard = self.db.write_lock.lock();
-        let digest = self.digest("save-context-record", &(&expected, &input, &endpoints))?;
-        if let Some(receipt) = self.replay(operation, digest)? {
-            return Ok(receipt);
-        }
-        let definition = self.type_definition_locked(&input.type_pin)?;
-        let kind = if endpoints.is_some() {
-            RecordKind::Relation
-        } else {
-            RecordKind::Object
-        };
-        let revising = expected.as_ref().map(|p| &p.record);
-        input.temporal.validate()?;
-        self.validate_sources(&input.scope, &input.sources, input.information, revising)?;
-        if definition.scope != input.scope && definition.scope != Scope::Personal {
-            return Err(ContextError::AccessDenied);
-        }
-        match (&definition.kind, &endpoints) {
-            (TypeKind::Object, None) => {}
-            (
-                TypeKind::Relation {
-                    from_types,
-                    to_types,
-                },
-                Some(endpoints),
-            ) => {
-                self.validate_endpoint(&endpoints.from, from_types, &input.scope, revising)?;
-                self.validate_endpoint(&endpoints.to, to_types, &input.scope, revising)?;
-            }
-            _ => {
-                return Err(ContextError::InvalidInput(
-                    "record and type categories disagree".into(),
-                ))
-            }
-        }
-        self.validate_properties(&definition, &input.properties, &input.scope)?;
-        let (previous, pin) = if let Some(expected) = expected.as_ref() {
-            if expected.record.kind != kind {
-                return Err(ContextError::InvalidInput(
-                    "record family cannot change".into(),
-                ));
-            }
-            let (head, pin) = self.next_revision(expected)?;
-            if head.information == InformationKind::Instruction
-                && !matches!(self.access.actor, Actor::User | Actor::Operator)
-            {
-                return Err(ContextError::AccessDenied);
-            }
-            if head.scope != input.scope
-                || head.type_pin.as_ref().map(|pin| &pin.record) != Some(&input.type_pin.record)
-            {
-                return Err(ContextError::InvalidInput(
-                    "record scope and type identity cannot change".into(),
-                ));
-            }
-            (Some(head), pin)
-        } else {
-            (None, self.fresh_pin(kind))
-        };
-        let bytes = encode(&input.properties)?;
-        let header = self.build_header(
-            pin.clone(),
-            input.scope,
-            Some(input.type_pin),
-            input.sources,
-            input.information,
-            input.temporal,
-            bytes.len() as u64,
-            self.content_digest(&bytes),
-            endpoints,
-            None,
-            None,
-        );
-        let mut batch = self.db.durable_batch();
-        if previous.is_some() {
-            self.advance_availability_epoch(&mut batch)?;
-        }
-        self.put_payload(&mut batch, &pin, &bytes);
-        self.put_header(&mut batch, &header)?;
-        self.replace_postings(&mut batch, &header, Some(&input.properties))?;
-        self.replace_adjacency(&mut batch, previous.as_ref(), &header)?;
-        self.commit_operation(
-            batch,
-            operation,
-            digest,
-            WriteReceipt {
-                pin,
-                history_sequence: None,
-            },
-        )
-    }
-
-    fn validate_endpoint(
-        &self,
-        reference: &ContextRef,
-        types: &[ContextRef],
-        scope: &Scope,
-        revising: Option<&ContextRef>,
-    ) -> ContextResult<()> {
-        if reference.kind == RecordKind::Type {
-            return Err(ContextError::InvalidInput(
-                "a type definition cannot be a relation endpoint".into(),
-            ));
-        }
-        let header = self.head_locked(reference)?;
-        if header.scope != *scope && header.scope != Scope::Personal {
-            return Err(ContextError::AccessDenied);
-        }
-        if revising.is_none_or(|r| r != reference)
-            && !self.available_walk(
-                &header.pin,
-                EvidenceView::Current { revising },
-                0,
-                &mut 0,
-                &mut BTreeSet::new(),
-                &mut BTreeMap::new(),
-            )?
-        {
-            return Err(ContextError::Unavailable(reference.clone()));
-        }
-        if !types.is_empty()
-            && !header
-                .type_pin
-                .as_ref()
-                .is_some_and(|pin| types.contains(&pin.record))
-        {
-            return Err(ContextError::InvalidInput(
-                "relation endpoint has an incompatible type".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub fn retract(
         &self,
         operation: OperationId,
@@ -299,7 +104,7 @@ impl ContextStore<'_> {
         header.pin = pin.clone();
         header.state = state;
         header.provenance = self.provenance();
-        header.recorded_at_ms = super::super::now_ms();
+        header.recorded_at_ms = crate::now_ms();
         let mut batch = self.db.durable_batch();
         let epoch = self.advance_availability_epoch(&mut batch)?;
         if state == RecordState::Purged || header.history.is_some() {
@@ -312,8 +117,9 @@ impl ContextStore<'_> {
         self.replace_postings(&mut batch, &header, None)?;
         self.replace_adjacency(&mut batch, Some(&previous), &header)?;
         if state == RecordState::Purged {
-            for entry in self.parts.payloads.prefix(record_key(&pin.record)) {
-                batch.remove(&self.parts.payloads, entry?.0);
+            let prefix = table_key(&pin.record).into_bytes();
+            for entry in self.db.records.payloads.prefix(prefix) {
+                batch.remove(&self.db.records.payloads, entry?.0);
             }
         }
         self.commit_operation(

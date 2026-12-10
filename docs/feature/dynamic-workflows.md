@@ -12,7 +12,7 @@ Status: shipped
 
 ## 脚本扩展
 
-工作流运行时从配置的工作流目录发现 `.rhai` 文件。已启用工作流能力时，可经 daemon 的 `POST /rhai/{name}/run` 运行脚本。脚本使用 `agent(prompt)` 发起模型调用，使用 `tool_call(name, args)` 调用当前作用域内的工具；Rhai 自带的 `call` 用于函数指针。脚本读取或写入记忆还需要对应能力。脚本继承执行快照和工具权限。
+工作流运行时从配置的工作流目录发现 `.rhai` 文件。已启用工作流能力时，可经 daemon 的 `POST /rhai/{name}/run` 运行脚本。脚本使用 `agent(prompt)` 发起模型调用，使用 `tool_call(name, args)` 调用当前作用域内的工具；Rhai 自带的 `call` 用于函数指针。脚本继承执行快照和工具权限。启用记忆能力时，`memory_search(query, limit)` 在脚本的运行作用域内使用与聊天相同的记忆召回。脚本可以通过 `tool_call("context", …)` 写入带来源的记忆。
 
 ## 恢复边界
 

@@ -1,15 +1,13 @@
-//! Harness-independent context on the native memory transaction kernel.
+//! Durable conversation context.
 //!
-//! Open a fresh context format with [`MemoryDatabase::create_context`], then
-//! obtain an owner-scoped handle with [`MemoryDatabase::context`]. The handle
-//! shares the native lease, write lock, keyspace and synchronous batch commit.
+//! Open a fresh context format with [`Database::create`], then
+//! obtain an owner-scoped handle with [`Database::context`]. The handle
+//! shares the database lease, write lock and synchronous batch commit.
 
-mod actions;
-mod catalog;
 mod checkpoints;
 mod history;
 mod records;
-mod search;
+pub(crate) mod search;
 pub(crate) mod storage;
 mod types;
 
@@ -18,10 +16,10 @@ mod tests;
 
 pub use types::*;
 
-use super::{MemoryDatabase, MemoryError, MemoryResult, OperationId};
+use crate::database::{self, open_partition, Storage};
+use crate::{Database, DatabaseError, OperationId};
 use fjall::{Keyspace, PartitionHandle};
 
-pub const CONTEXT_STORE_FORMAT_ID: &str = "mmdb-context-v1";
 pub const PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_PAYLOAD_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_RECORD_BYTES: usize = 128 * 1024;
@@ -31,7 +29,7 @@ pub const MAX_CONTEXT_SOURCES: usize = 64;
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
     #[error("{0}")]
-    Native(#[from] MemoryError),
+    Database(#[from] DatabaseError),
     #[error("context input I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("context serialization: {0}")]
@@ -64,17 +62,13 @@ pub enum ContextError {
 
 impl From<fjall::Error> for ContextError {
     fn from(e: fjall::Error) -> Self {
-        Self::Native(super::storage_error(e))
+        Self::Database(DatabaseError::Storage(e.to_string()))
     }
 }
 
 pub type ContextResult<T> = Result<T, ContextError>;
 
 pub(crate) struct ContextPartitions {
-    pub(crate) headers: PartitionHandle,
-    pub(crate) heads: PartitionHandle,
-    pub(crate) payloads: PartitionHandle,
-    pub(crate) postings: PartitionHandle,
     pub(crate) adjacency: PartitionHandle,
     pub(crate) meta: PartitionHandle,
     #[cfg(test)]
@@ -82,13 +76,9 @@ pub(crate) struct ContextPartitions {
 }
 
 impl ContextPartitions {
-    pub(super) fn open(keyspace: &Keyspace) -> MemoryResult<Self> {
-        let p = |name| super::open_partition(keyspace, name);
+    pub(crate) fn open(keyspace: &Keyspace) -> database::Result<Self> {
+        let p = |name| open_partition(keyspace, name);
         Ok(Self {
-            headers: p("context_headers_v1")?,
-            heads: p("context_heads_v1")?,
-            payloads: p("context_payloads_v1")?,
-            postings: p("context_postings_v1")?,
             adjacency: p("context_adjacency_v1")?,
             meta: p("context_meta_v1")?,
             #[cfg(test)]
@@ -98,7 +88,7 @@ impl ContextPartitions {
 }
 
 pub struct ContextStore<'a> {
-    pub(crate) db: &'a MemoryDatabase,
+    pub(crate) db: &'a Storage,
     pub(crate) parts: &'a ContextPartitions,
     pub(crate) access: ContextAccess,
 }
@@ -121,8 +111,14 @@ impl CurrentSourcesGuard<'_> {
     }
 }
 
-impl MemoryDatabase {
+impl Database {
     pub fn context(&self, access: ContextAccess) -> ContextResult<ContextStore<'_>> {
+        ContextStore::new(&self.storage, access)
+    }
+}
+
+impl<'a> ContextStore<'a> {
+    pub(crate) fn new(db: &'a Storage, access: ContextAccess) -> ContextResult<Self> {
         storage::validate_name(&access.owner, "owner")?;
         for value in [
             &access.agent,
@@ -141,14 +137,14 @@ impl MemoryDatabase {
                 "a child run requires a distinct parent identity".into(),
             ));
         }
-        if access.scopes.is_empty() || access.scopes.len() > super::MAX_RECALL_SCOPES {
+        if access.scopes.is_empty() || access.scopes.len() > crate::MAX_SCOPES {
             return Err(ContextError::InvalidInput(
                 "provide 1..=32 allowed scopes".into(),
             ));
         }
         Ok(ContextStore {
-            db: self,
-            parts: &self.context,
+            db,
+            parts: &db.context,
             access,
         })
     }

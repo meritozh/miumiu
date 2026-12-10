@@ -754,7 +754,7 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let coordinator = ContextCoordinator::new(
-            Arc::new(mmdb::native_memory::MemoryDatabase::create_context(temp.path().join("context")).unwrap()),
+            Arc::new(mmdb::Database::create(temp.path().join("context")).unwrap()),
             Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap()),
         ).unwrap();
         let run = RunContext::chat("durable-prepared-turn", &FeatureSnapshot::default());

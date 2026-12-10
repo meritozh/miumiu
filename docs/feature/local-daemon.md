@@ -64,7 +64,7 @@ Version 2 state is isolated from older binaries:
 |-- config.json
 |-- catalog/catalog.json
 |-- state-v2/runtime-context-v1/
-|-- state-v2/context-v1/
+|-- state-v2/content-v2/
 |-- data/plugins/<instance-id>/
 |-- run/
 |-- skills/

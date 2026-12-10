@@ -1,8 +1,9 @@
-use super::super::{Actor, OperationId, Scope, TemporalFacts};
-use super::storage::*;
-use super::*;
+use crate::context::storage::*;
+use crate::context::*;
+use crate::memory::ScopedMemory;
+use crate::{Actor, OperationId, Scope, TemporalFacts};
 
-impl ContextStore<'_> {
+impl ScopedMemory<'_> {
     pub fn define_action(
         &self,
         operation: OperationId,
@@ -26,12 +27,14 @@ impl ContextStore<'_> {
         expected: Option<RecordPin>,
         definition: ActionDefinition,
     ) -> ContextResult<WriteReceipt> {
-        let _guard = self.db.write_lock.lock();
-        let digest = self.digest("define-action", &(&expected, &definition))?;
-        if let Some(receipt) = self.replay(operation, digest)? {
+        let _guard = self.records.db.write_lock.lock();
+        let digest = self
+            .records
+            .digest("define-action", &(&expected, &definition))?;
+        if let Some(receipt) = self.records.replay(operation, digest)? {
             return Ok(receipt);
         }
-        self.check_scope(&definition.scope)?;
+        self.records.check_scope(&definition.scope)?;
         validate_name(&definition.name, "action name")?;
         if definition.description.trim().is_empty()
             || definition.description.len() > 4096
@@ -65,12 +68,12 @@ impl ContextStore<'_> {
                 self.validate_value(&property_type.value_type, value, &definition.scope)?;
             }
         }
-        let information = match self.access.actor {
+        let information = match self.records.access.actor {
             Actor::Assistant => InformationKind::Inference,
             Actor::User | Actor::Operator => InformationKind::Instruction,
             _ => InformationKind::Observation,
         };
-        self.validate_sources(
+        self.records.validate_sources(
             &definition.scope,
             &definition.sources,
             information,
@@ -78,7 +81,7 @@ impl ContextStore<'_> {
         )?;
         let key = name_key(
             TAG_ACTION_NAME,
-            &self.access.owner,
+            &self.records.access.owner,
             &definition.scope,
             &definition.name,
         )?;
@@ -89,14 +92,14 @@ impl ContextStore<'_> {
                     "action identity and scope cannot change".into(),
                 ));
             }
-            self.next_revision(&expected)?.1
-        } else if let Some(reference) = self.get_meta::<ContextRef>(&key)? {
-            let previous = self.head_locked(&reference)?;
+            self.records.next_revision(&expected)?.1
+        } else if let Some(reference) = self.records.get_meta::<ContextRef>(&key)? {
+            let previous = self.records.head_locked(&reference)?;
             if self.action_locked(&previous.pin)? != definition {
                 return Err(ContextError::TypeConflict(definition.name));
             }
-            return self.commit_operation(
-                self.db.durable_batch(),
+            return self.records.commit_operation(
+                self.records.db.durable_batch(),
                 operation,
                 digest,
                 WriteReceipt {
@@ -105,33 +108,33 @@ impl ContextStore<'_> {
                 },
             );
         } else {
-            self.fresh_pin(RecordKind::Action)
+            self.records.fresh_pin(RecordKind::Action)
         };
         let bytes = encode(&definition)?;
         if bytes.len() > MAX_RECORD_BYTES {
             return Err(ContextError::BudgetExceeded);
         }
-        let header = self.build_header(
+        let header = self.records.build_header(
             pin.clone(),
             definition.scope,
             None,
             definition.sources,
             information,
-            TemporalFacts::observed_at(super::super::now_ms()),
+            TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
-            self.content_digest(&bytes),
+            self.records.content_digest(&bytes),
             None,
             None,
             None,
         );
-        let mut batch = self.db.durable_batch();
+        let mut batch = self.records.db.durable_batch();
         if pin.revision > 1 {
-            self.advance_availability_epoch(&mut batch)?;
+            self.records.advance_availability_epoch(&mut batch)?;
         }
-        self.put_payload(&mut batch, &pin, &bytes);
-        self.put_header(&mut batch, &header)?;
-        batch.insert(&self.parts.meta, key, encode(&pin.record)?);
-        self.commit_operation(
+        self.records.put_payload(&mut batch, &pin, &bytes);
+        self.records.put_header(&mut batch, &header)?;
+        batch.insert(&self.records.parts.meta, key, encode(&pin.record)?);
+        self.records.commit_operation(
             batch,
             operation,
             digest,
@@ -147,15 +150,19 @@ impl ContextStore<'_> {
         scope: &Scope,
         name: &str,
     ) -> ContextResult<Option<(RecordPin, ActionDefinition)>> {
-        let _guard = self.db.write_lock.lock();
-        self.check_scope(scope)?;
+        let _guard = self.records.db.write_lock.lock();
+        self.records.check_scope(scope)?;
         validate_name(name, "action name")?;
-        let Some(reference) =
-            self.get_meta(&name_key(TAG_ACTION_NAME, &self.access.owner, scope, name)?)?
+        let Some(reference) = self.records.get_meta(&name_key(
+            TAG_ACTION_NAME,
+            &self.records.access.owner,
+            scope,
+            name,
+        )?)?
         else {
             return Ok(None);
         };
-        let header = self.head_locked(&reference)?;
+        let header = self.records.head_locked(&reference)?;
         Ok(Some((header.pin.clone(), self.action_locked(&header.pin)?)))
     }
 
@@ -166,50 +173,54 @@ impl ContextStore<'_> {
         limit: usize,
         after: Option<&ContextRef>,
     ) -> ContextResult<ActionPage> {
-        let _guard = self.db.write_lock.lock();
-        if target.record.kind != RecordKind::Object || self.head_locked(&target.record)?.pin != *target {
+        let _guard = self.records.db.write_lock.lock();
+        if target.record.kind != RecordKind::Object
+            || self.records.head_locked(&target.record)?.pin != *target
+        {
             return Err(ContextError::InvalidInput(
                 "action target must be the current object version".into(),
             ));
         }
-        if !self.available_locked(target, true)?
+        if !self.records.available_locked(target, true)?
             || !self
+                .records
                 .header_locked(target)?
                 .temporal
-                .contains_valid_time(super::super::now_ms())
+                .contains_valid_time(crate::now_ms())
         {
             return Err(ContextError::Unavailable(target.record.clone()));
         }
-        let target_record = self.read_locked(target)?;
+        let target_record = self.records.read_locked(target)?;
         let RecordBody::Object(properties) = target_record.body else {
             return Err(ContextError::InvalidInput(
                 "action target must be an object".into(),
             ));
         };
         let (actions, next) =
-            self.paginate_kind(RecordKind::Action, limit, after, "action", |header| {
-                if !self.available_locked(&header.pin, true)? {
-                    return Ok(None);
-                }
-                let definition = self.action_locked(&header.pin)?;
-                if target_record.header.type_pin.as_ref() != Some(&definition.target_type)
-                    || (definition.scope != Scope::Personal
-                        && definition.scope != target_record.header.scope)
-                {
-                    return Ok(None);
-                }
-                let preconditions_met = definition.preconditions.iter().all(|c| match c {
-                    ActionCondition::Equals { property, value } => {
-                        properties.get(property) == Some(value)
+            self.records
+                .paginate_kind(RecordKind::Action, limit, after, "action", |header| {
+                    if !self.records.available_locked(&header.pin, true)? {
+                        return Ok(None);
                     }
-                    ActionCondition::Exists { property } => properties.contains_key(property),
-                });
-                Ok(Some(ActionOffer {
-                    pin: header.pin,
-                    definition,
-                    preconditions_met,
-                }))
-            })?;
+                    let definition = self.action_locked(&header.pin)?;
+                    if target_record.header.type_pin.as_ref() != Some(&definition.target_type)
+                        || (definition.scope != Scope::Personal
+                            && definition.scope != target_record.header.scope)
+                    {
+                        return Ok(None);
+                    }
+                    let preconditions_met = definition.preconditions.iter().all(|c| match c {
+                        ActionCondition::Equals { property, value } => {
+                            properties.get(property) == Some(value)
+                        }
+                        ActionCondition::Exists { property } => properties.contains_key(property),
+                    });
+                    Ok(Some(ActionOffer {
+                        pin: header.pin,
+                        definition,
+                        preconditions_met,
+                    }))
+                })?;
         Ok(ActionPage { actions, next })
     }
 
@@ -219,9 +230,13 @@ impl ContextStore<'_> {
                 "expected an action definition".into(),
             ));
         }
-        if !self.available_locked(pin, false)? {
+        if !self.records.available_locked(pin, false)? {
             return Err(ContextError::Unavailable(pin.record.clone()));
         }
-        decode(&self.small_payload_locked(&self.header_locked(pin)?)?)
+        decode(
+            &self
+                .records
+                .small_payload_locked(&self.records.header_locked(pin)?)?,
+        )
     }
 }

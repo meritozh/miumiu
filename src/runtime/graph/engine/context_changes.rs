@@ -5,7 +5,7 @@ use super::super::planner::validate_generated_graph;
 use super::*;
 use crate::runtime::run::RunContext;
 use mmdb::context::{HistoryKind, RecordPin};
-use mmdb::native_memory::Actor;
+use mmdb::Actor;
 
 impl GraphEngine {
     pub(super) async fn planner_context(

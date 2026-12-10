@@ -11,7 +11,7 @@ use crate::{
 use anyhow::Context;
 use clap::{Args, Subcommand, ValueEnum};
 use miumiu_core::WorkId;
-use mmdb::native_memory::OperationId;
+use mmdb::OperationId;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};

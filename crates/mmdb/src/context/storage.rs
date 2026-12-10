@@ -1,5 +1,6 @@
-use super::super::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
+use crate::record_table::{Head, RecordKey};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
@@ -12,14 +13,13 @@ pub(crate) const TAG_HISTORY_HEAD: u8 = 5;
 pub(crate) const TAG_EVENT: u8 = 6;
 pub(crate) const TAG_CALL: u8 = 7;
 pub(crate) const TAG_RESULT: u8 = 8;
-pub(crate) const TAG_RECORD_TERMS: u8 = 9;
 pub(crate) const TAG_MESSAGE: u8 = 10;
 pub(crate) const TAG_CHECKPOINT: u8 = 11;
 pub(crate) const TAG_AVAILABILITY_EPOCH: u8 = 12;
 pub(crate) const TAG_REDACTION_EPOCH: u8 = 13;
 
 #[derive(Clone, Copy)]
-pub(super) enum EvidenceView<'a> {
+pub(crate) enum EvidenceView<'a> {
     Historical,
     Current { revising: Option<&'a ContextRef> },
 }
@@ -97,14 +97,12 @@ pub(crate) fn record_key(record: &ContextRef) -> Vec<u8> {
     key
 }
 
-pub(crate) fn revision_key(pin: &RecordPin) -> Vec<u8> {
-    let mut key = record_key(&pin.record);
-    key.extend_from_slice(&pin.revision.to_be_bytes());
-    key
+pub(crate) fn table_key(record: &ContextRef) -> RecordKey {
+    RecordKey::scoped(&record.owner, kind_byte(record.kind), record.id)
 }
 
 pub(crate) fn payload_key(pin: &RecordPin, chunk: u64) -> Vec<u8> {
-    let mut key = revision_key(pin);
+    let mut key = table_key(&pin.record).revision(pin.revision);
     key.extend_from_slice(&chunk.to_be_bytes());
     key
 }
@@ -118,16 +116,15 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> ContextResult<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
 }
 
-pub(super) fn parse_kind_cursor(
+pub(crate) fn parse_kind_cursor(
     era: EraId,
     owner: &str,
     kind: RecordKind,
     prefix_len: usize,
     key: &[u8],
-    value: &[u8],
     label: &str,
 ) -> ContextResult<ContextRef> {
-    if key.len() != prefix_len + 16 || value.len() != 8 {
+    if key.len() != prefix_len + 16 {
         return Err(ContextError::Corrupt(format!("invalid {label} index")));
     }
     let id = u128::from_be_bytes(
@@ -143,7 +140,7 @@ pub(super) fn parse_kind_cursor(
     })
 }
 
-pub(super) fn paginate_prefix<K, T>(
+pub(crate) fn paginate_prefix<K, T>(
     partition: &PartitionHandle,
     prefix: &[u8],
     start: Vec<u8>,
@@ -243,7 +240,7 @@ impl ContextStore<'_> {
             provenance: self.provenance(),
             information,
             temporal,
-            recorded_at_ms: super::super::now_ms(),
+            recorded_at_ms: crate::now_ms(),
             payload: PayloadDescriptor {
                 revision: pin.revision,
                 bytes,
@@ -255,7 +252,7 @@ impl ContextStore<'_> {
         }
     }
 
-    pub(super) fn paginate_kind<T>(
+    pub(crate) fn paginate_kind<T>(
         &self,
         kind: RecordKind,
         limit: usize,
@@ -263,8 +260,7 @@ impl ContextStore<'_> {
         label: &str,
         mut visit: impl FnMut(RecordHeader) -> ContextResult<Option<T>>,
     ) -> ContextResult<(Vec<T>, Option<ContextRef>)> {
-        let mut prefix = owner_key(&self.access.owner);
-        prefix.push(kind_byte(kind));
+        let prefix = RecordKey::scoped_prefix(&self.access.owner, kind_byte(kind));
         let start = if let Some(after) = after {
             self.check_ref(after)?;
             if after.kind != kind {
@@ -272,25 +268,24 @@ impl ContextStore<'_> {
                     "{label} cursor has the wrong family"
                 )));
             }
-            record_key(after)
+            table_key(after).into_bytes()
         } else {
             prefix.clone()
         };
         paginate_prefix(
-            &self.parts.heads,
+            &self.db.records.heads,
             &prefix,
             start,
             after.is_some(),
             limit,
             &format!("{label} page limit must be 1..=100"),
-            |key, value| {
+            |key, _| {
                 parse_kind_cursor(
                     self.db.era_id,
                     &self.access.owner,
                     kind,
                     prefix.len(),
                     key,
-                    value,
                     label,
                 )
             },
@@ -304,19 +299,14 @@ impl ContextStore<'_> {
 
     pub(crate) fn head_locked(&self, record: &ContextRef) -> ContextResult<RecordHeader> {
         self.check_ref(record)?;
-        let revision = self
-            .parts
-            .heads
-            .get(record_key(record))?
+        let head = self.db.records.head(table_key(record))?
             .ok_or_else(|| ContextError::NotFound(record.clone()))?;
-        let revision: [u8; 8] = revision
-            .as_ref()
-            .try_into()
-            .map_err(|_| ContextError::Corrupt("invalid head revision".into()))?;
-        self.header_locked(&RecordPin {
-            record: record.clone(),
-            revision: u64::from_be_bytes(revision),
-        })
+        self.check_scope(&head.scope)?;
+        let header = self.header_locked(&RecordPin { record: record.clone(), revision: head.revision })?;
+        if header.scope != head.scope || header.state != head.state {
+            return Err(ContextError::Corrupt("head and record revision disagree".into()));
+        }
+        Ok(header)
     }
 
     pub(crate) fn header_locked(&self, pin: &RecordPin) -> ContextResult<RecordHeader> {
@@ -326,12 +316,9 @@ impl ContextStore<'_> {
                 "revision must be positive".into(),
             ));
         }
-        let bytes = self
-            .parts
-            .headers
-            .get(revision_key(pin))?
-            .ok_or_else(|| ContextError::NotFound(pin.record.clone()))?;
-        let header: RecordHeader = decode(&bytes)?;
+        let header: RecordHeader = self.db.records.revision(
+            table_key(&pin.record), pin.revision,
+        )?.ok_or_else(|| ContextError::NotFound(pin.record.clone()))?;
         if header.pin != *pin {
             return Err(ContextError::Corrupt(
                 "record key and identity disagree".into(),
@@ -367,7 +354,7 @@ impl ContextStore<'_> {
         )
     }
 
-    pub(super) fn available_walk(
+    pub(crate) fn available_walk(
         &self,
         pin: &RecordPin,
         view: EvidenceView<'_>,
@@ -524,7 +511,8 @@ impl ContextStore<'_> {
 
     pub(crate) fn digest<T: Serialize>(&self, domain: &str, input: &T) -> ContextResult<[u8; 32]> {
         let mut h = blake3::Hasher::new_keyed(&self.db.digest_key);
-        h.update(b"mmdb-context-v1\0");
+        h.update(crate::DATABASE_FORMAT_ID.as_bytes());
+        h.update(&[0]);
         h.update(domain.as_bytes());
         h.update(&encode(&(&self.access.owner, self.provenance(), input))?);
         Ok(*h.finalize().as_bytes())
@@ -599,16 +587,14 @@ impl ContextStore<'_> {
         batch: &mut fjall::Batch,
         header: &RecordHeader,
     ) -> ContextResult<()> {
-        batch.insert(
-            &self.parts.headers,
-            revision_key(&header.pin),
-            encode(header)?,
-        );
-        batch.insert(
-            &self.parts.heads,
-            record_key(&header.pin.record),
-            header.pin.revision.to_be_bytes(),
-        );
+        let head = Head {
+            scope: header.scope.clone(),
+            state: header.state,
+            revision: header.pin.revision,
+        };
+        self.db.records.write(
+            batch, table_key(&header.pin.record), head.revision, header, Some(&head),
+        )?;
         Ok(())
     }
 
@@ -622,7 +608,7 @@ impl ContextStore<'_> {
         let mut value = Vec::with_capacity(32 + bytes.len());
         value.extend_from_slice(&self.content_digest(bytes));
         value.extend_from_slice(bytes);
-        batch.insert(&self.parts.payloads, payload_key(pin, chunk), value);
+        batch.insert(&self.db.records.payloads, payload_key(pin, chunk), value);
     }
 
     pub(crate) fn put_payload(&self, batch: &mut fjall::Batch, pin: &RecordPin, bytes: &[u8]) {
@@ -655,7 +641,7 @@ impl ContextStore<'_> {
         while at < end {
             let chunk_index = at / PAYLOAD_CHUNK_BYTES as u64;
             let value = self
-                .parts
+                .db.records
                 .payloads
                 .get(payload_key(&payload_pin, chunk_index))?
                 .ok_or_else(|| ContextError::Corrupt("missing committed payload chunk".into()))?;

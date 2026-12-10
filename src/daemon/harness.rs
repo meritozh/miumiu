@@ -339,7 +339,7 @@ async fn artifact(
         .with_verified_attempt_sources(
             &runtime.context,
             None,
-            mmdb::native_memory::Actor::System,
+            mmdb::Actor::System,
             &attempt,
             move |ledger| ledger.read_artifact(&bound),
         )

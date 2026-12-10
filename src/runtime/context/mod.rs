@@ -22,7 +22,8 @@ use crate::runtime::conversation::{ConversationEvent, ConversationTurnRecord};
 use crate::runtime::run::RunContext;
 use crate::runtime::store::RuntimeStore;
 use mmdb::context::*;
-use mmdb::native_memory::{Actor, MemoryDatabase, OperationId, Scope};
+use mmdb::memory::{MemoryQuery, MemoryRecall, RecallBudget};
+use mmdb::{Actor, Database, OperationId, Scope};
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,7 +48,7 @@ pub(crate) struct ExecutionHistory {
 
 pub struct ContextCoordinator {
     presentations: broadcast::Sender<ConversationEvent>,
-    pub(crate) database: Arc<MemoryDatabase>,
+    pub(crate) database: Arc<Database>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
     write: Mutex<()>,
@@ -59,7 +60,7 @@ pub struct ContextCoordinator {
 
 impl ContextCoordinator {
     pub fn new(
-        database: Arc<MemoryDatabase>,
+        database: Arc<Database>,
         runtime: Arc<RuntimeStore>,
     ) -> anyhow::Result<Arc<Self>> {
         database.context(ContextAccess::new(OWNER, Actor::System))?;
@@ -116,6 +117,18 @@ impl ContextCoordinator {
         let database = self.database.clone();
         self.blocking
             .run(move || call(&database.context(access)?))
+            .await?
+            .map_err(Into::into)
+    }
+
+    pub(crate) async fn call_memory<T: Send + 'static>(
+        &self,
+        access: ContextAccess,
+        call: impl FnOnce(&mmdb::memory::ScopedMemory<'_>) -> ContextResult<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let memory = self.database.memory().clone();
+        self.blocking
+            .run(move || call(&memory.scoped(access)?))
             .await?
             .map_err(Into::into)
     }
@@ -378,18 +391,18 @@ impl ContextCoordinator {
         Ok(ctx_turn)
     }
 
-    pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<ContextRecall> {
+    pub async fn recall(&self, run: &RunContext, text: String) -> anyhow::Result<MemoryRecall> {
         let text = bounded_text(&text, 4096).to_owned();
         if text.trim().is_empty() {
-            return Ok(ContextRecall {
+            return Ok(MemoryRecall {
                 hits: Vec::new(),
                 candidates_examined: 0,
                 edges_examined: 0,
                 truncated: false,
             });
         }
-        self.call(self.access(Some(run), Actor::Assistant), move |store| {
-            store.recall(ContextQuery {
+        self.call_memory(self.access(Some(run), Actor::Assistant), move |store| {
+            store.recall(MemoryQuery {
                 text,
                 seeds: Vec::new(),
                 valid_at_ms: Some(chrono::Utc::now().timestamp_millis()),
@@ -500,11 +513,11 @@ pub(crate) fn bounded_text(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-pub(crate) fn open_native(path: impl AsRef<std::path::Path>) -> anyhow::Result<MemoryDatabase> {
+pub(crate) fn open_database(path: impl AsRef<std::path::Path>) -> anyhow::Result<Database> {
     let path = path.as_ref();
     Ok(match std::fs::symlink_metadata(path) {
-        Ok(_) => MemoryDatabase::open_context(path)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryDatabase::create_context(path)?,
+        Ok(_) => Database::open(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Database::create(path)?,
         Err(e) => return Err(e.into()),
     })
 }

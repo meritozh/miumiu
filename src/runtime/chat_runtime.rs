@@ -1200,7 +1200,8 @@ impl Runtime {
             .memory
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))?;
-        let response = memory.execute_operator(command).await?;
+        let access = self.context.access(None, mmdb::Actor::Operator);
+        let response = memory.execute_operator(access, command).await?;
         if let Some(wakeup) = &self.memory_wakeup_tx {
             wake_memory_worker_after_operator_response(&response, wakeup);
         }
@@ -1675,7 +1676,7 @@ mod tests {
     use crate::runtime::run::RunStatus;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
-    use mmdb::native_memory::MemoryDatabase;
+    use mmdb::Database;
     use miumiu_contracts::model::ModelMessage;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
@@ -1844,7 +1845,6 @@ mod tests {
         }).unwrap();
         let run = RunContext::chat("script-originals", runtime.feature_snapshot());
         let engine = crate::workflow::rhai_runtime::RhaiWorkflowEngine::new(
-            runtime.runtime_memory.clone().unwrap(),
             runtime.tool_registry.clone(),
             runtime.router.clone(),
             FeatureScopeId::GLOBAL,
@@ -1865,7 +1865,7 @@ mod tests {
         let (wakeups, mut receiver) = mpsc::channel(1);
         wake_memory_worker_after_operator_response(
             &MemoryResponse::OutboxJobRetried {
-                operation_id: mmdb::native_memory::OperationId::new(),
+                operation_id: mmdb::OperationId::new(),
                 job: MemoryOutboxJob {
                     job_id: "job-1".into(), run_id: "run-1".into(), session_id: "session-1".into(),
                     state: MemoryOutboxJobState::PendingProcessing, outbox_revision: 2,
@@ -1891,12 +1891,12 @@ mod tests {
             async fn lawyer(&self, _: &LawyerInput) -> anyhow::Result<LawyerOutput> { anyhow::bail!("unused") }
         }
         let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(MemoryDatabase::create_context(temp.path().join("memory")).unwrap());
+        let db = Arc::new(Database::create(temp.path().join("memory")).unwrap());
         let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let done = Arc::new(tokio::sync::Notify::new());
         let calls = Arc::new(AtomicUsize::new(0));
         let job_count = crate::memory::system::MAX_DRAIN_BATCH * 3 + 1;
-        let memory = Arc::new(AssistantMemory::with_inference(db, store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
+        let memory = Arc::new(AssistantMemory::with_inference(db.memory().clone(), store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
         for i in 0..job_count {
             memory.enqueue_turn_job("session-1", &format!("startup-backlog-{i:03}"), &format!("item {i}"),
                 TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, Vec::new()).await.unwrap();
@@ -2033,7 +2033,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&runtime_state), 1);
         drop(runtime_state);
         assert_ne!(paths.runtime_store_dir, paths.memory_store_dir);
-        drop(mmdb::native_memory::MemoryDatabase::open_context(&paths.memory_store_dir).unwrap());
+        drop(mmdb::Database::open(&paths.memory_store_dir).unwrap());
 
         let reopened = build_runtime(&tmp).await;
         assert!(reopened.default_session().agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
@@ -2087,7 +2087,7 @@ mod tests {
         let runtime = build_runtime(&tmp).await;
         const SKILL_ONLY: &str = "skill-only-preference-x9q";
         runtime.execute_operator_memory(OperatorMemoryCommand::RememberUserClaim {
-            operation_id: mmdb::native_memory::OperationId::new(), domain: UserClaimDomain::Preference,
+            operation_id: mmdb::OperationId::new(), domain: UserClaimDomain::Preference,
             evidence_text: SKILL_ONLY.into(), proposition: SKILL_ONLY.into(), observed_at_ms: mmdb::now_ms(),
         }).await.unwrap();
         let observed = Arc::new(StdMutex::new(None));
@@ -2098,8 +2098,26 @@ mod tests {
         assert!(model_txt.contains(SKILL_ONLY) && !model_txt.contains("Reference-only memories"));
         let canonical = session.agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(canonical.contains("What time is it?") && !canonical.contains(SKILL_ONLY));
+        let run = RunContext::chat("operator-knowledge", runtime.feature_snapshot());
+        let original = runtime.context.append(&run, "seed".into(), mmdb::context::HistoryKind::Notice, serde_json::json!("verified source")).await.unwrap().pin;
+        let knowledge = runtime.context.database.memory().scoped(runtime.context.access(Some(&run), mmdb::Actor::System)).unwrap();
+        let type_pin = knowledge.define_type(mmdb::OperationId::new(), mmdb::context::TypeDefinition::note(mmdb::Scope::Personal)).unwrap().pin;
+        let saved = knowledge.save_object(mmdb::OperationId::new(), mmdb::context::ObjectInput {
+            type_pin,
+            scope: mmdb::Scope::Personal,
+            properties: std::collections::BTreeMap::from([("text".into(), serde_json::json!(format!("a saved note about {SKILL_ONLY}")))]),
+            sources: vec![original],
+            information: mmdb::context::InformationKind::Observation,
+            temporal: mmdb::TemporalFacts::observed_at(1),
+        }).unwrap().pin;
         let MemoryResponse::Recall { batch } = runtime.execute_operator_memory(OperatorMemoryCommand::Recall { query: SKILL_ONLY.into(), limit: 25 }).await.unwrap() else { panic!() };
-        assert!(batch.citations.iter().any(|c| c.text == SKILL_ONLY) && batch.citations.iter().all(|c| !c.text.contains("Active skill")));
+        assert!(batch.hits.iter().any(|hit| matches!(hit,
+            crate::memory::system::MemoryRecallHit::Knowledge { preview } if preview.pin == saved)));
+        let citations: Vec<_> = batch.hits.iter().filter_map(|hit| match hit {
+            crate::memory::system::MemoryRecallHit::Evidence { citation } => Some(citation),
+            _ => None,
+        }).collect();
+        assert!(citations.iter().any(|c| c.text == SKILL_ONLY) && citations.iter().all(|c| !c.text.contains("Active skill")));
         runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
     }
 

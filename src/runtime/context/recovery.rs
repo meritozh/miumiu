@@ -68,7 +68,7 @@ fn push_tool_pair(
 impl ContextCoordinator {
     /// Read an event payload only if its source is available and small enough for projection.
     pub(super) async fn event_value(&self, header: &RecordHeader) -> anyhow::Result<Option<Value>> {
-        if header.state != mmdb::native_memory::RecordState::Active {
+        if header.state != mmdb::RecordState::Active {
             return Err(ContextError::Unavailable(header.pin.record.clone()).into());
         }
         let non_json = header.history.as_ref().is_some_and(|h| {

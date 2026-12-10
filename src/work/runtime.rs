@@ -13,7 +13,7 @@ use crate::{runtime::store::RuntimeStore, tools::sandbox::Sandbox};
 use miumiu_core::{FeatureSnapshot, WorkId};
 use mmdb::{
     context::{ContextAccess, HistoryKind, InformationKind, RecordPin, MAX_CONTEXT_SOURCES},
-    native_memory::{Actor, MemoryDatabase, OperationId},
+    Actor, Database, OperationId,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -55,7 +55,7 @@ pub struct WorkRuntime {
     pub(super) graph_services: std::sync::OnceLock<super::graphs::GraphServices>,
     pub(crate) store: WorkStore,
     pub(crate) runtime: Arc<RuntimeStore>,
-    pub(crate) database: Arc<MemoryDatabase>,
+    pub(crate) database: Arc<Database>,
     pub(crate) access: ContextAccess,
     pub(super) control: Mutex<HashMap<WorkId, Arc<Mutex<WorkControl>>>>,
     prepare_gates: Mutex<HashMap<WorkId, std::sync::Weak<Mutex<()>>>>,
@@ -73,7 +73,7 @@ pub struct WorkRuntime {
 impl WorkRuntime {
     pub fn with_options(
         runtime: Arc<RuntimeStore>,
-        database: Arc<MemoryDatabase>,
+        database: Arc<Database>,
         owner: &str,
         defaults: WorkBudget,
         sandbox: Arc<Sandbox>,

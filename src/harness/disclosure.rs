@@ -84,7 +84,7 @@ impl Package {
             "invalid personal memory disclosure grant"
         );
         let mut memory = Vec::new();
-        let access = owner.access(Some(&context.run), mmdb::native_memory::Actor::Assistant);
+        let access = owner.access(Some(&context.run), mmdb::Actor::Assistant);
         for pin in &selection.preference_sources {
             ensure!(
                 pin.record.owner == access.owner
@@ -101,7 +101,7 @@ impl Package {
                 .await?;
             let now = chrono::Utc::now().timestamp_millis();
             ensure!(
-                header.scope == mmdb::native_memory::Scope::Personal
+                header.scope == mmdb::Scope::Personal
                     && page.next_offset.is_none()
                     && header.temporal.valid_from_ms.is_none_or(|v| v <= now)
                     && header.temporal.valid_to_ms.is_none_or(|v| v > now),
