@@ -2,7 +2,7 @@
 
 本文是 MiuMiu 所有贡献者共同遵循的工程准则，适用于架构设计、功能开发、缺陷修复、重构和代码评审。代理在本仓库的工作约定见 [AGENTS.md](AGENTS.md)。
 
-产品目标与功能索引见[个人智能体](docs/polaris/personal-agent.md)。插件与宿主的职责见[插件组合](docs/feature/plugin-composition.md)。
+功能说明见[Features](docs/features/README.md)，系统架构与模块契约见[Architectures](docs/architectures/README.md)。
 
 ## 验证入口
 

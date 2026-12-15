@@ -1,0 +1,48 @@
+# Daemon 协议与客户端架构
+
+MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储）**。每个数据根目录仅允许一个 daemon 实例持有 `Runtime` 外观与 MMDB 租约；桌面端与 CLI 均经由受认证的本地 HTTP + SSE 协议访问，`DaemonClient` 永不降级为嵌入式 `Runtime`。
+
+## 控制面鉴权与安全边界
+
+实现见 `src/daemon/server.rs` 与 `src/daemon/client.rs`：
+
+1. **监听者身份挑战（免凭证泄露）**：客户端发送任何凭证前，先向 `GET /health` 发送新鲜的 `x-miumiu-health-nonce`（禁用 HTTP 重定向），并用本地 `0600` 能力令牌校验 daemon 返回的 keyed `x-miumiu-identity-proof`、API 版本与数据根目录。未通过校验的监听进程直接拒绝。
+2. **本地能力与版本校验**：所有非 `/health` 请求均需携带每安装独立的 `0600` 本地能力令牌；客户端控制、聊天、上下文、图与工作流路由同时校验 API 版本头；配置了 `daemon.authToken` 时叠加 Bearer 令牌校验。
+3. **特权记忆能力隔离**：`/memory/operator` 与产物/原文原始字节流路由额外要求 `state-v2/memory-operator.capability`（无符号链接创建、`0600` 权限）。快照上传与原文下载采用有界原始字节流路由（避免 JSON base64 膨胀），下载先写入 `0600` 暂存文件，校验声明长度与 BLAKE3 摘要后再原子落盘。
+
+## HTTP 与 SSE 路由总览
+
+| 分组 | 主要端点 | 说明 |
+| --- | --- | --- |
+| 生命周期与引导 | `GET /health`, `POST /reload`, `GET /v1/bootstrap`, `GET /v1/setup/status`, `POST /v1/setup`, `POST /v1/setup/skip`, `GET/POST /v1/settings` | 身份校验、启动引导、设置读写与模型注册表热重载。 |
+| 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更、任务与子 Agent 更新；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。 |
+| 项目、会话与话题 | `GET/POST /v1/projects`, `PATCH/DELETE /v1/projects/{project_id}`, `GET/PATCH/DELETE /v1/sessions/{session_id}`, `GET /v1/sessions/{session_id}/topics`, `PATCH /v1/sessions/{session_id}/topics/{topic_id}`, `POST /v1/sessions/{session_id}/commands\|notices\|clear\|history\|fork` | 项目管理、分页会话快照（`nextCursor`）、话题管理、历史截断重提与分叉。 |
+| 对话与路由 | `POST /chat`, `POST /chat/new`, `POST /chat/{session_id}/cancel`, `POST /v1/models/chat-route`, `GET /v1/workspace/files` | 幂等聊天提交与 SSE 流式响应、显式取消、实时模型/推理强度切换、按会话或话题解析工作区文件。 |
+| 上下文与记忆 | `POST /context/read`, `POST /context/source-text`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `POST /memory/operator`, `POST /memory/artifacts/snapshots`, `GET /memory/artifacts/snapshots/{snapshot_id}/content`, `GET /memory/evidence/{evidence_id}/source` | 源码分页、工作上下文检查、证据记忆运维与原始字节传输。 |
+| 持续工作 | `/v1/work-items*`, `/v1/attention`, `/v1/sessions/{session}/goals` | Work 列表、创建、版本化命令、事件/输入/待决关注/交付/周期/产物读取。 |
+| 执行 Harness | `/v1/harness/*`, `/v1/sessions/{session}/harness`, `/v1/sessions/{session}/receipts/{message}` | 候选检查、只读审阅提交、回执与事件查询、Attempt 控制/观测、产物读取与本地 Profile 保存。 |
+| 工作流与图 | `/graph/runs*`, `/graph/templates*`, `POST /rhai/{name}/run` | 动态图运行与控制（约束、取消、挂起、恢复、审批、效果核对）、模板版本管理与 Rhai 脚本触发。 |
+| 工具与系统观测 | `/v1/tools/execute`, `/v1/tools/calls/{tool_call_id}`, `/v1/catalog*`, `/v1/plugins`, `/v1/logs` | 工具执行查询、模型清单维护、插件与日志检视。 |
+
+- **未启用能力显式拒绝**：当前 Bundle 或 profile 未启用的可选能力端点统一返回 `feature_unavailable`，不构造隐式兜底服务。
+- **引导态平滑切换**：未初始化配置时，`src/daemon/setup.rs` 在绑定端口上提供引导服务；配置落盘后保留同一监听套接字直接移交生产路由，无需客户端重连新端口。
+
+## macOS 桌面端架构（NSH + `miumiu-native`）
+
+```text
+desktop/App.tsx + desktop/src/{store.ts, bridge.ts, components/*}   (NSH 0.8.1 TSX)
+        |
+        | JS <-> Native module `"miumiu/native"` (declared in nsh.json)
+        v
+crates/miumiu-native/src/{lib.rs, daemon.rs, host.rs}
+        |-- DaemonHost trait (test seam; overrideable via install_host)
+        |-- LocalDaemonHost (default: discovers or spawns local `miumiu` daemon)
+        `-- DaemonHttpClient (authenticated HTTP + SSE, attachments, image data URLs, macOS pick/open/clipboard)
+        |
+        | HTTP + SSE (127.0.0.1:<port>)
+        v
+miumiu daemon (`src/daemon/server.rs`)
+```
+
+- **解耦设计**：`crates/miumiu-native` 不依赖根包 `miumiu`，通过 `DaemonHost` trait 解耦宿主发现/拉起逻辑。使用 `nsh run` / `nsh dev` 启动时，默认 `LocalDaemonHost` 按 `MIUMIU_BIN`、当前可执行路径或 `target/{debug,release}/miumiu` 查找并按需拉起本地 daemon；通过 `cargo run --features desktop --bin miumiu-desktop` 或 `miumiu desktop` 启动时，由 `src/transport/desktop/mod.rs` 注入宿主桥接。
+- **状态与视图**：所有持久化会话、项目、话题、模型路由与设置均以 daemon 为单一事实源；`desktop/src/store.ts` 持有前端响应式信号，通过 `/v1/bootstrap`、分页会话快照与 `/v1/events` SSE 保持同步。

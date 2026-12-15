@@ -1,0 +1,50 @@
+# 执行引擎与模型层
+
+MiuMiu 将“任务编排与权限归属”保留在宿主内部，把“模型调用”和“具体执行循环/外部驱动”封装为可组合的运行时组件。
+
+## 执行 Harness 与 `AttemptCoordinator`（`src/harness/`）
+
+```text
+Chat turn / Claimed Work round
+        |
+        v
+AttemptCoordinator (`coordinator.rs`)
+  |-- Routing (`routing.rs`): session preference -> harnessAdvisor -> recent success -> builtin
+  |-- Admission & Budget check (hard budget vs driver capabilities)
+  |-- Ledger (`ledger/`): persist Attempt, fence, control revision, artifact versions, cursor
+  `-- Dispatch to Driver (`drivers/`)
+        |-- Builtin driver (`BuiltinLoop` + frozen `ToolSetSnapshot`)
+        |-- Codex driver (`drivers/codex.rs`: app-server stdio 0.167.2 + Git checkout broker)
+        `-- Claude Code driver (`drivers/claude.rs`: Node SDK 0.3.337 stdio + Git checkout broker)
+```
+
+- **统一回执账本（`src/harness/ledger/`）**：所有 Harness 均向同一 MMDB 账本写入 Attempt、fence、控制修订、事件游标与冻结产物版本。`handoff.rs` 在切换驱动时关闭旧 Attempt、继承已验证效果与产物引用，并在同一 `Run` 下签发新 fence；`ledger/recovery.rs` 支持重启后通过 `harness observe` 对齐外部原生回执，未决效果保持租约直至核对完成。
+- **Git Checkout Broker（`src/harness/drivers/checkout.rs`）**：外部只读审阅驱动（`codex`、`claude-code`）不直接获得宿主文件写权限，而是通过宿主受控的 Git broker 读取授权修订的文件列表与 UTF-8 内容，审阅报告与 Git 摘录经 `evidence.rs` 冻结为可追溯产物，供后续轮次通过 `review_evidence` 工具核查。
+- **队列与纠偏（`src/harness/inbox.rs`）**：管理排队 `Followup`、运行中 `Steer` 与注入输入，并在持久回执中记录消费每条输入的确切执行步。
+
+## LLM 运行时与协议适配（`src/llm/`）
+
+- **Provider 注册表与原生 Wire 客户端（`src/llm/providers/`）**：
+  - 每个编译期启用的 `ProviderId` 映射到对应的 `ProviderModel` 工厂，构造 `Arc<dyn ModelClient>`：
+    - `anthropic.rs`：`AnthropicModel`，对接 Anthropic Messages API（原生 HTTP/SSE）；
+    - `openai_responses.rs`：`OpenAiResponsesModel`，对接 OpenAI Responses API 与 ChatGPT Codex 订阅 Responses 接口；
+    - `sse.rs`：保留空行与前导空白的 SSE 流解析。
+  - 所有 Provider 统一收敛为规范的 `ModelMessage`、`ModelRequest`、`ModelStreamEvent` 与可选用量字段（缓存命中、缓存写入、推理 token）。
+- **路由器与注册表（`registry.rs`, `router.rs`）**：
+  - `LlmRegistry` 持有已校验的 Provider 实例与任务路由（`chat`、`memory_dream`、`memory_lawyer`、`general`、`topic_router`），支持经 `/v1/settings` 与 `/v1/models/chat-route` 在线热重载。
+  - `LlmRouter` 封装路由解析、瞬态失败重试、备选回退与熔断，并联动模型清单（`src/llm/catalog/`）。
+
+## `AgentLoop` 与内置执行循环（`src/llm/providers/agent_loop.rs`）
+
+- `Bundle::agent_loop()` 允许不同 Bundle 替换自定义 `AgentLoop`，但预算预留、路由切换、取消与持久回执始终由宿主掌控；若 Loop 在宿主进入终态前返回，宿主视为错误。
+- 内置 `BuiltinLoop` 驱动“请求单步模型推理 -> 执行该响应冻结的工具批次 -> 持久化结果”的循环：
+  - 同一窗口每累计 32 个模型步自动请求一次检查点，由宿主压缩/持久化进度并在同一 `Run` 内继续；
+  - 支持可选 `AgentRunBudget`（`max_model_iterations`、`max_total_tokens`、`max_duration`），触达时保留已完成工具结果并返回类型化终止原因；
+  - 独立运行协作式取消检查与重复相同工具调用检测。
+
+## 沙箱与安全执行边界（`src/tools/`, `src/rooted_file.rs`）
+
+- **文件系统沙箱（`src/tools/sandbox.rs`, `src/rooted_file.rs`）**：所有文件工具（`read`、`write`、`edit`、`glob`、`grep`）按当前焦点 `Topic`（或 `Work` 副本）冻结的根目录执行路径禁锢与资源限制，防止路径穿越与符号链接越界。
+- **网络工具防护（`src/tools/implementations/search_tools.rs`）**：`web_fetch` 强制校验重定向目标并拦截私有/环回网络地址。
+- **进程与命令执行（`src/tools/process.rs`, `shell_tools.rs`）**：统一管理子进程超时、信号终止与输出截断。
+- **工具派发闭环（`src/tools/dispatch.rs`）**：先校验冻结快照的 `FeatureScopeId` 与 `feature_digest`，再按 `ToolEffectContract` 持久化调用意图与执行结果，确保崩溃后可根据副作用等级安全重试或挂起待核对。

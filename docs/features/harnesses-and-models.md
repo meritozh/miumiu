@@ -1,0 +1,42 @@
+# 执行 Harness 与模型路由
+
+MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptCoordinator` 调度不同执行 Harness，并通过 `LlmRouter` 管理模型路由与运行预算。
+
+## 执行 Harness
+
+每轮新对话或 `Work` 轮次进入 `AttemptCoordinator` 后，宿主先持久化候选 profile、能力列表、选定版本、输入来源与工作区，再启动选定驱动，并在 MMDB 中记录 `Attempt`、fence、控制修订、产物版本与事件游标。
+
+| Harness | 执行方式与范围 |
+| --- | --- |
+| `builtin` 与已保存的本地 Profile | 使用已配置模型、冻结工具快照与宿主权限校验；本地 Profile 可进一步限制模型、工具集、调用次数与 token 预算。写操作审批绑定到确切 Attempt 与目标。 |
+| `codex` | 通过 app-server stdio 驱动 Codex `0.167.2`。私密原生会话经由宿主 Git broker 读取已授权 Git 修订中的文件列表与 UTF-8 内容。 |
+| `claude-code` | 通过 stdio 驱动 `@anthropic-ai/claude-agent-sdk` `0.3.337` 适配器（清单见 `src/harness/drivers/claude-sdk/package.json`），复用同一宿主 Git broker。需配置 `MIUMIU_CLAUDE_SDK_DIR`（指向固定 Node 依赖的绝对路径）及 daemon 的 Anthropic 凭据。 |
+
+- **路由优先级**：自动选择按“会话偏好 -> 启用的 `harnessAdvisor` 建议 -> 近期成功记录 -> `builtin` 默认”依次决定；`disabledHarnesses` 可禁用指定外部适配器。
+- **只读审阅与预算门控**：外部适配器用于只读代码审阅；若请求要求的硬预算超出适配器可强制执行的范围，记录阻塞决策而不放行。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
+- **队列、纠偏、交接与恢复**：
+  - 排队的 `Followup` 启动新轮次；`Steer` 可进入下一个符合条件的原生执行步，回执记录消费各输入的确切步次。
+  - 交接（handoff）关闭旧 Attempt，携带已验证效果与产物引用，在同一 `Run` 下绑定新 fence。
+  - 重启后可通过 `miumiu harness observe` 核对原生回执；效果仍未知的记录保持租约直至核对完成。
+- **Session Goal**：会话目标绑定 `Work` 与固定计划，由 Work 引擎结合人工审阅、有限轮次上限、待办状态与周期计划（带稳定 occurrence ID）逐轮受理。
+- **CLI 入口**：`miumiu harness candidates|submit|receipt|show|events|artifact|observe|profiles|save-profile`。
+
+## LLM Provider 与任务路由
+
+- **内置 Provider（按 Cargo Feature 编译）**：
+  - `provider-anthropic`：`AnthropicModel`（Anthropic Messages API）
+  - `provider-openai`：`OpenAiResponsesModel`（OpenAI Responses API）
+  - `provider-codex`：`OpenAiResponsesModel`（ChatGPT Codex 订阅 Responses 接口）
+- **任务路由（`llm.routing`）**：
+  - 必填路由（配置任意路由后四项及其凭据必须通过校验）：`chat`、`memory_dream`、`memory_lawyer`、`general`。
+  - 可选路由：`topic_router`（未配置时回退至 `general`）。
+  - 首次使用跳过向导时允许 `llm.routing` 为空对象 `{}`，待用户后续在设置中配置。
+- **实时切换与推理强度**：`POST /v1/models/chat-route` 支持运行时切换聊天模型与可选 `reasoningEffort`（`low` / `medium` / `high` / `max`）。
+- **容错与模型清单**：`LlmRouter` 负责路由选择、重试、回退与熔断；内置模型清单（`assets/catalog-default.json` 及 `~/.miumiu/catalog/catalog.json`）支持通过 `miumiu catalog` 与 `/v1/catalog/*` 查看、刷新、对比与重置。
+
+## 运行预算与检查点
+
+- Agent 运行默认由任务完成驱动，无硬性轮次、token 或时长上限。
+- 内置 `BuiltinLoop` 在同一窗口累计执行 32 个模型步后主动请求检查点，由宿主持久化进度并在同一 `Run` 内继续推进。
+- 可通过 `agents.runBudget`（`maxModelIterations`、`maxTotalTokens`、`maxDurationSecs`，省略维度即不限制）配置硬预算，触达后保留已完成工具结果，并以类型化终止原因（`iteration_limit`、`token_budget`、`deadline`）结束未完成轮次。
+- 协作式取消与重复相同工具调用检测作为独立安全机制持续生效。

@@ -1,0 +1,109 @@
+# 客户端与本地服务
+
+MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进程，原生 macOS 桌面端与 CLI 均作为受认证客户端连接该 daemon。
+
+## 本地 Daemon 与配置
+
+- **服务管理**：
+  - `miumiu service start|status|stop`、`miumiu config`、`miumiu memory reset` 为引导或离线命令，在 daemon 外执行。
+  - 其余聊天、上下文、记忆、工作、Harness、工作流、MCP、Skills、模型清单、日志与插件操作均经由运行中的 daemon 执行。
+- **首次引导与热重载**：
+  - 未配置模型凭据或 agent profile 时，daemon 先提供 `/v1/setup/status`、`/v1/setup` 与 `/v1/setup/skip`（写入空 `llm.routing: {}` 以便先进入工作区）。校验通过后在同一已绑定监听套接字上直接切换至生产服务。
+  - 通过 `POST /v1/settings` 更新供应商凭据、端点、外观或模型路由时，配置校验落盘并即时热重载 live `LlmRegistry`，无需重启 daemon；修改全局 `workspaceRoot` 需重启 daemon（`miumiu service stop` 后 `miumiu service start`）。
+- **核心配置（`~/.miumiu/config.json`）**：
+
+```json
+{
+  "llm": {
+    "providers": {
+      "openai": { "apiKey": "sk-..." }
+    },
+    "routing": {
+      "chat": { "provider": "openai", "model": "..." },
+      "memory_dream": { "provider": "openai", "model": "..." },
+      "memory_lawyer": { "provider": "openai", "model": "..." },
+      "general": { "provider": "openai", "model": "..." }
+    }
+  },
+  "agents": {
+    "defaultProfile": "standard",
+    "profiles": {
+      "standard": {
+        "id": "standard",
+        "revision": 2,
+        "features": [
+          { "id": "workspace/read", "feature": "workspace/read" },
+          { "id": "workspace/write", "feature": "workspace/write" },
+          { "id": "process/shell", "feature": "process/shell" },
+          { "id": "network/web", "feature": "network/web" },
+          { "id": "knowledge/memory", "feature": "knowledge/memory" },
+          { "id": "extension/skills", "feature": "extension/skills" },
+          { "id": "extension/mcp", "feature": "extension/mcp" },
+          { "id": "orchestration/delegate", "feature": "orchestration/delegate" },
+          { "id": "orchestration/workflow", "feature": "orchestration/workflow" },
+          { "id": "orchestration/work", "feature": "orchestration/work" }
+        ]
+      }
+    },
+    "runBudget": {
+      "maxModelIterations": 200,
+      "maxTotalTokens": 500000,
+      "maxDurationSecs": 7200
+    }
+  },
+  "workspaceRoot": null,
+  "desktop": { "appearance": "system" },
+  "work": { "maxActiveWork": 1 },
+  "harnessAdvisor": false,
+  "disabledHarnesses": [],
+  "shadowPlannerEnabled": false,
+  "mcp": { "servers": {} },
+  "skills": { "roots": [] },
+  "plugins": { "paths": [] },
+  "workflows": { "paths": [], "tickIntervalSecs": 60 },
+  "standingOrders": [],
+  "daemon": {
+    "port": 3141,
+    "maxSessions": 50,
+    "sessionIdleTimeoutSecs": 3600,
+    "sessionCleanupIntervalSecs": 300
+  }
+}
+```
+
+## 原生 macOS 桌面端（NSH）
+
+MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.8.1`)** 项目布局（根目录 `nsh.json` + `nsh.lock`，前端入口 `desktop/App.tsx`，主题 `desktop/theme.json`，原生桥接 `crates/miumiu-native`）。
+
+- **启动与构建**：
+  - NSH CLI：`nsh run` / `nsh dev` / `nsh check` / `nsh build` / `nsh test`（运行 `miumiu-native` Rust 单测与 `desktop/App.test.tsx`）。
+  - Cargo / CLI 入口：`cargo run --locked --features desktop --bin miumiu-desktop` 或 `miumiu desktop`。
+- **窗口与主题**：隐藏式 macOS 标题栏与可拖拽顶部区域，支持 `System`（跟随系统）、`Light`、`Dark` 三种外观。
+- **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻 `Settings` 入口，输入框下方显示当前激活项目提示。
+- **消息流与操作**：
+  - 用户气泡右对齐，支持图片与本地文件附件，提供 `Reply`、`Edit`（`TruncateFrom` 并重提）与 `Copy`。
+  - 助手回复左对齐，提供可折叠的 `Worked for Xs >` 思考/工具摘要、流式 Markdown 渲染、可点击的文件产物标签（调用系统打开）、圆角图片预览卡、`Copy`、`Fork` 与 `Reply to topic`。
+  - 每轮展示简洁 `Topic` 标签（点击按话题过滤视图），工作通知卡支持点击 `Reply to topic`。
+- **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。
+- **右侧 Inspector 抽屉**：默认收起，可从右上角切换展开，包含：
+  - **Topics**：通过 SSE `topic_updated` 实时更新，显示状态（`Active` / `Needs reply` / `Suspended` / `Resolved`）、待决关注与关联 `Work`，支持过滤、定向回复、挂起/恢复及单话题工作区覆盖。
+  - **Artifacts**：当前会话产物列表。
+  - **Workspace Files**：可搜索的工作区文件浏览器（按当前焦点或选中 `Topic` 的工作区解析）。
+  - **Activity**：近期工具调用与运行活动摘要。
+- **引导与设置页**：首次启动可立即配置供应商或选择 **Skip for now** 直接进入工作区（未配置时显示内联设置提示）；设置页支持外观、默认 `workspaceRoot`、默认模型路由与脱敏显示的供应商凭据/端点实时更新。
+
+## CLI 命令总览
+
+| 命令组 | 用途 |
+| --- | --- |
+| `miumiu chat` / 交互会话 | 通过 daemon 进行交互或纯文本对话，支持 `--topic`、`--reply-to` 与终端斜杠命令 |
+| `miumiu desktop` | 启动 macOS 原生桌面端（需编译 `--features desktop`） |
+| `miumiu service` | 启动、查询状态或停止本地 daemon |
+| `miumiu config` | 查看或初始化本地配置 |
+| `miumiu context` | 查询会话原文历史、Topic 列表及按字节分页读取源码 |
+| `miumiu memory` | 检索、记录、修正、撤回、清除、裁决提案、管理产物、查看死信与离线重置 |
+| `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
+| `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
+| `miumiu workflow` | 提交动态图目标、检查图状态、更新约束、管理模板与触发 Rhai 脚本 |
+| `miumiu mcp` / `skills` / `plugins` | 检查与管理 MCP 服务器、Skills 与已装配插件 |
+| `miumiu catalog` / `logs` | 维护模型清单与查看运行日志 |
