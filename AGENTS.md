@@ -24,7 +24,6 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 - `crates/mmdb` 为工作区内嵌的记忆/上下文与运行时状态存储。
 - `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.8.1`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
 - `src/workflow/rhai_runtime.rs` 实现工作流脚本可调用的宿主函数。
-- [个人智能体](docs/polaris/personal-agent.md)列出产品目标和现行功能契约。[术语表](docs/GLOSSARY.md)统一会话、运行、工作与插件术语。
 
 ### Gotchas
 
@@ -45,28 +44,6 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。用户可以编写 
 | `release-solo` | Same as `startup`. | Must migrate. Do not reset. |
 | `release` | Allowed for long-term better design, but also prefer the smallest compatible change when it does not trap the design. | Must migrate. Do not reset. |
 
-### Docs
-
-`docs/` holds the current state of the work, not a history of changes. One subject is one file: `docs/<category>/<slug>.md`, with `slug` lowercase and hyphenated. The one file outside a category is `docs/GLOSSARY.md`. The one history is `docs/spec/archived/`.
-
-| Category | Holds | Updated when |
-| --- | --- | --- |
-| `polaris` | One long-range goal: what will be true when it is reached, the signal that shows it, the route and its parts, and the features cut from them | The user sets, reviews, or reroutes the goal, a feature on its list is decided, or the goal is reached. A dropped goal is deleted |
-| `feature` | One feature: what a user can do, its limits, what it is not, and the decisions that shaped it with the option each rejected | The user confirms a new feature or a change to one, and when the code ships, changes, or removes it |
-| `spec` | How the code will deliver one feature, under the same slug as its feature doc: the owner of each behavior, the interfaces of the modules it adds or changes, seams, stored data and its migration, and the steps to land it. Open only while that work is unfinished | Its feature changes, or the work finishes and the spec moves to `docs/spec/archived/` |
-
-- `docs/GLOSSARY.md` is the project's one glossary: one term per concept, with the words to avoid. One word never names two things.
-- A goal says `Status: active` while it is pursued, and `Status: reached` once its signal holds. A feature doc says `Status: decided` while it is ahead of the code, and `Status: shipped` once the code does what it says.
-- Three kinds of doc describe what is not true yet: an active goal says where the project is going, a `decided` feature says what it will do, and an open spec says how the code will do it. An open spec, `docs/spec/<slug>.md`, means its feature is not done. A spec holds nothing that must outlive the work: decisions go in the feature doc, terms in the glossary.
-- Work a spec step by step, in the order its `After` lines allow, and do not edit it while working it; only `to-implement-spec` changes a spec. Before work starts or resumes, check that the feature-doc hash in its header still matches `git hash-object docs/feature/<slug>.md`; when it does not, stop, because the spec must catch up with the feature first. Each step is one commit whose message ends with the trailer `Spec-Step: <slug>#<n>`. The commit that lands the last step sets the feature doc to `shipped` and moves the spec to `docs/spec/archived/<YYYY-MM-DD>-<slug>.md` with `git mv`, dated that day.
-- `docs/spec/archived/` is a record, not a source. Nothing reads, searches, or updates it, except a review of the branch that archived a spec, or a user who asks. Its `.ignore` keeps ripgrep out. The feature doc and the code say what is true now.
-- Find the existing file before writing: `ls docs/*/` and `rg -il '<subject>' docs`. Update that file. If more than one file covers the subject, ask which one stays. Create a file only when none exists.
-- State what is true now: what it is and what it is not. Replace statements that stopped being true. Do not append how it changed, and do not write a plan (goals, steps, or future work) outside a goal or a spec.
-- A code change that makes a doc untrue updates the doc in the same commit. A removed feature removes its doc.
-- Outside `docs/spec/archived/`, no dated files, changelogs, or second files for one subject. History lives in git.
-- The current state must be allowed by Project status for breaking changes and persisted data.
-- Rules for agents live in `AGENTS.md`, not in `docs/`.
-
 ### Commits
 
 Commit locally as the work goes, one verified step at a time. Do not leave a task as one large uncommitted change, and do not end it with one commit that mixes everything.
@@ -76,7 +53,6 @@ Commit locally as the work goes, one verified step at a time. Do not leave a tas
 - Before each commit, run the check for the surface you touched. Do not commit a red step. When a hook fails, fix the cause; never skip it with `--no-verify`.
 - Stage only the files of this step: `git add <paths>`, then `git diff --cached --stat`. Never use `git add -A`, `git add .`, or `git commit -a` while the tree holds work you did not do.
 - Subject: imperative, under 72 characters, says what changed. Body: why, and how it was verified when that is not obvious. A bug fix names the root cause.
-- A change that makes a doc untrue updates that doc in the same commit.
 - Never commit secrets, scratch files, debug lines, or build output.
 - Commit on the current branch. Amending your own unpushed commit from this task is fine. Do not create or switch branches, rebase, or rewrite pushed history unless asked.
 - Commits stay local. Push, tag, publish, or open a pull request only when asked.
@@ -120,7 +96,7 @@ Design and change code by these rules. Each is a judgment a reader makes on this
 - **Explicit over implicit.** A reader can trace where behavior comes from at the call site. Nothing runs because of a file name, an annotation scan, an import-time side effect, a global hook, or a naming convention.
 - **Errors stop where someone can act.** Define error cases out of existence where the interface allows. The failures that remain are explicit in the signature, detected early, and handled where recovery is possible or passed up with context; never swallowed, never logged and carried on. A step that can fail leaves state consistent: transactions, idempotent retries, write-to-temp-then-rename for files.
 - **Testable through the interface.** The core's tests run with no network, database, or UI, and drive a module's public entry; they never mock its own internals. A seam exists only where something varies, and a test double counts as the second adapter.
-- **One name per concept.** Use the terms in `docs/GLOSSARY.md`. One word never names two things, and a name says what, not how.
+- **One name per concept.** One word never names two things, and a name says what, not how.
 
 How far a change may break existing interfaces and data follows Project status.
 
