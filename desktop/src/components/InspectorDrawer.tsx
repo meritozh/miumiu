@@ -90,7 +90,14 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
         <Text class="line-clamp-1 text-[12px] font-medium text-foreground flex-1">
           {props.topic.title}
         </Text>
-        <Text class="text-[10px] text-muted-foreground">
+        <Text
+          testID={
+            isFocus()
+              ? `inspector-topic-focused-${props.topic.topicId}`
+              : `inspector-topic-unfocused-${props.topic.topicId}`
+          }
+          class="text-[10px] text-muted-foreground"
+        >
           {isFocus() ? `${statusLabel()} • Focus` : statusLabel()}
         </Text>
       </View>

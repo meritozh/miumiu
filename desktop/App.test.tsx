@@ -434,7 +434,7 @@ test("displays topic badges, reply-to-topic composer pill, inspector workspace o
   expect(stubs.getTopicPatches()[0].topicId).toBe(topicA);
   expect(stubs.getTopicPatches()[0].patch.workspaceRoot).toBe("/tmp/topic-a-ws");
 
-  // Live topic_updated SSE event updates title immediately
+  // Live topic_updated SSE event with routing source updates title and focus
   stubs.emitRuntimeEvent({
     event: "topic_updated",
     value: {
@@ -450,8 +450,33 @@ test("displays topic badges, reply-to-topic composer pill, inspector workspace o
         updatedAtTs: 300,
       },
       source: "model_router",
+      focusTopicId: topicA,
     },
   });
   await app.waitFor("Storage Refactor v2");
   expect(app.texts()).toContain("Storage Refactor v2");
+  await app.waitFor(`id:inspector-topic-focused-${topicA}`);
+
+  // Non-routing topic_updated on another active topic updates its record WITHOUT stealing focus from topicA
+  stubs.emitRuntimeEvent({
+    event: "topic_updated",
+    value: {
+      sessionId: "sess-1",
+      topic: {
+        topicId: topicB,
+        sessionId: "sess-1",
+        revision: 4,
+        title: "UI Polish Renamed",
+        status: "active",
+        workspaceRoot: "/tmp/topic-b-ws",
+        createdAtTs: 150,
+        updatedAtTs: 400,
+      },
+      source: null,
+      focusTopicId: topicA,
+    },
+  });
+  await app.waitFor("UI Polish Renamed");
+  await app.waitFor(`id:inspector-topic-focused-${topicA}`);
+  await app.waitFor(`id:inspector-topic-unfocused-${topicB}`);
 });

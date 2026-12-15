@@ -238,6 +238,7 @@ export interface TopicUpdatedEvent {
   sessionId: string;
   topic: TopicRecord;
   source?: string | null;
+  focusTopicId?: string | null;
 }
 
 export interface ComposerReplyTarget {

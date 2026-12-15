@@ -4237,6 +4237,12 @@ mod tests {
             if let Ok(Some(Ok(ev))) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
                 if let DaemonEventPayload::TopicUpdated(update) = ev.payload {
                     if update.topic.topic_id == topic_a.topic_id && update.topic.title == "Alpha v2" {
+                        assert!(update.source.is_none(), "non-routing patch must omit routing source");
+                        assert_eq!(
+                            update.focus_topic_id,
+                            Some(topic_b.topic_id),
+                            "patching non-focused topic_a must preserve authoritative focus on topic_b"
+                        );
                         saw_alpha_patch = true;
                         break;
                     }

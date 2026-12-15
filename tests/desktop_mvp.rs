@@ -565,6 +565,7 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
 
     let topic_a = "11111111-1111-4111-8111-111111111111";
     let topic_b = "22222222-2222-4222-8222-222222222222";
+    let topic_c = "33333333-3333-4333-8333-333333333333";
     {
         let mut s = h.state.lock().unwrap();
         s.topics_by_session.insert(
@@ -581,6 +582,12 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
                     "title": "UI Polish", "status": "waiting_user",
                     "linkedWorks": [], "pendingAttention": { "prompt": "Confirm contrast" },
                     "createdAtTs": 150, "updatedAtTs": 250
+                }),
+                json!({
+                    "topicId": topic_c, "sessionId": "sess-default", "revision": 1,
+                    "title": "Docs Cleanup", "status": "active",
+                    "linkedWorks": [], "pendingAttention": null,
+                    "createdAtTs": 120, "updatedAtTs": 180
                 }),
             ],
         );
@@ -636,8 +643,20 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
     h.app.wait_type(&format!("id:inspector-topic-ws-input-{topic_a}"), "/tmp/topic-a-ws");
     h.app.press(&format!("id:inspector-topic-ws-save-{topic_a}")).unwrap();
     h.app.wait_for(&format!("id:inspector-topic-ws-label-{topic_a}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-focused-{topic_a}")).unwrap();
+
+    // Patching non-focused active topic_c updates its workspace without stealing focus from topic_a
+    h.app.press(&format!("id:inspector-topic-ws-toggle-{topic_c}")).unwrap();
+    h.app.wait_type(&format!("id:inspector-topic-ws-input-{topic_c}"), "/tmp/topic-c-ws");
+    h.app.press(&format!("id:inspector-topic-ws-save-{topic_c}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-ws-label-{topic_c}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-focused-{topic_a}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-unfocused-{topic_c}")).unwrap();
+
     let patches = h.state.lock().unwrap().topic_patches.clone();
-    assert_eq!(patches.len(), 1);
+    assert_eq!(patches.len(), 2);
     assert_eq!(patches[0].1, topic_a);
     assert_eq!(patches[0].2["workspaceRoot"], "/tmp/topic-a-ws");
+    assert_eq!(patches[1].1, topic_c);
+    assert_eq!(patches[1].2["workspaceRoot"], "/tmp/topic-c-ws");
 }

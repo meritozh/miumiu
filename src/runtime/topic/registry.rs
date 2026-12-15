@@ -155,7 +155,7 @@ impl TopicRegistry {
         source: TopicRouteSource,
     ) -> Result<TopicRecord> {
         let normalized_title = normalize_title(&title);
-        let (created, changed) = self.mutate_session(session_id, |state| {
+        let (created, changed, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             state.turn_counter = state.turn_counter.saturating_add(1);
             let record = TopicRecord {
@@ -179,9 +179,14 @@ impl TopicRegistry {
             state.topics.push(record.clone());
             let mut suspended = enforce_active_policy(state, focus_id, None, now);
             suspended.push(record.clone());
-            Ok((record, suspended))
+            Ok((record, suspended, state.focus_topic_id))
         })?;
-        self.emit_events(session_id, changed, Some(source));
+        self.emit_events(
+            session_id,
+            changed,
+            Some((created.topic_id, source)),
+            focus_id,
+        );
         Ok(created)
     }
 
@@ -201,7 +206,7 @@ impl TopicRegistry {
         source: TopicRouteSource,
         active_works: Option<&HashSet<WorkId>>,
     ) -> Result<TopicRecord> {
-        let (updated, changed) = self.mutate_session(session_id, |state| {
+        let (updated, changed, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             state.turn_counter = state.turn_counter.saturating_add(1);
             let turn_seq = state.turn_counter;
@@ -218,9 +223,9 @@ impl TopicRegistry {
             state.focus_topic_id = Some(topic_id);
             let mut changed = enforce_active_policy(state, topic_id, active_works, now);
             changed.push(snapshot.clone());
-            Ok((snapshot, changed))
+            Ok((snapshot, changed, state.focus_topic_id))
         })?;
-        self.emit_events(session_id, changed, Some(source));
+        self.emit_events(session_id, changed, Some((topic_id, source)), focus_id);
         Ok(updated)
     }
 
@@ -230,7 +235,7 @@ impl TopicRegistry {
         topic_id: TopicId,
         patch: TopicPatch,
     ) -> Result<TopicRecord> {
-        let (updated, changed) = self.mutate_session(session_id, |state| {
+        let (updated, changed, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
                 bail!("topic '{topic_id}' does not belong to session '{session_id}'");
@@ -255,12 +260,13 @@ impl TopicRegistry {
             let snapshot = topic.clone();
             let mut changed = Vec::new();
             if snapshot.status == TopicStatus::Active {
-                changed.extend(enforce_active_policy(state, topic_id, None, now));
+                let cap_anchor = state.focus_topic_id.unwrap_or(topic_id);
+                changed.extend(enforce_active_policy(state, cap_anchor, None, now));
             }
             changed.push(snapshot.clone());
-            Ok((snapshot, changed))
+            Ok((snapshot, changed, state.focus_topic_id))
         })?;
-        self.emit_events(session_id, changed, None);
+        self.emit_events(session_id, changed, None, focus_id);
         Ok(updated)
     }
 
@@ -271,7 +277,7 @@ impl TopicRegistry {
         pin: RecordPin,
         compacted_through_seq: u64,
     ) -> Result<TopicRecord> {
-        let updated = self.mutate_session(session_id, |state| {
+        let (updated, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
                 bail!("topic '{topic_id}' does not belong to session '{session_id}'");
@@ -280,9 +286,9 @@ impl TopicRegistry {
             topic.compacted_through_seq = compacted_through_seq;
             topic.revision = topic.revision.saturating_add(1);
             topic.updated_at_ts = now;
-            Ok(topic.clone())
+            Ok((topic.clone(), state.focus_topic_id))
         })?;
-        self.emit_events(session_id, vec![updated.clone()], None);
+        self.emit_events(session_id, vec![updated.clone()], None, focus_id);
         Ok(updated)
     }
 
@@ -292,7 +298,7 @@ impl TopicRegistry {
         topic_id: TopicId,
         work_id: WorkId,
     ) -> Result<TopicRecord> {
-        let updated = self.mutate_session(session_id, |state| {
+        let (updated, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
                 bail!("topic '{topic_id}' does not belong to session '{session_id}'");
@@ -302,9 +308,9 @@ impl TopicRegistry {
                 topic.revision = topic.revision.saturating_add(1);
                 topic.updated_at_ts = now;
             }
-            Ok(topic.clone())
+            Ok((topic.clone(), state.focus_topic_id))
         })?;
-        self.emit_events(session_id, vec![updated.clone()], None);
+        self.emit_events(session_id, vec![updated.clone()], None, focus_id);
         Ok(updated)
     }
 
@@ -315,7 +321,7 @@ impl TopicRegistry {
         attention: Option<TopicAttention>,
         status_override: Option<TopicStatus>,
     ) -> Result<TopicRecord> {
-        let updated = self.mutate_session(session_id, |state| {
+        let (updated, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
                 bail!("topic '{topic_id}' does not belong to session '{session_id}'");
@@ -330,9 +336,9 @@ impl TopicRegistry {
             }
             topic.revision = topic.revision.saturating_add(1);
             topic.updated_at_ts = now;
-            Ok(topic.clone())
+            Ok((topic.clone(), state.focus_topic_id))
         })?;
-        self.emit_events(session_id, vec![updated.clone()], None);
+        self.emit_events(session_id, vec![updated.clone()], None, focus_id);
         Ok(updated)
     }
 
@@ -558,13 +564,17 @@ impl TopicRegistry {
         &self,
         session_id: &str,
         topics: Vec<TopicRecord>,
-        source: Option<TopicRouteSource>,
+        routed_topic: Option<(TopicId, TopicRouteSource)>,
+        focus_topic_id: Option<TopicId>,
     ) {
         for topic in topics {
+            let source = routed_topic
+                .and_then(|(routed_id, src)| (topic.topic_id == routed_id).then_some(src));
             let _ = self.events.send(TopicEvent {
                 session_id: session_id.to_string(),
                 topic,
                 source,
+                focus_topic_id,
             });
         }
     }

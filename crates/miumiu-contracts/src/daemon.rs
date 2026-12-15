@@ -265,6 +265,8 @@ pub struct TopicUpdatedEvent {
     pub topic: TopicRecord,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<TopicRouteSource>,
+    #[serde(default)]
+    pub focus_topic_id: Option<TopicId>,
 }
 
 /// Reads and validates the per-install local capability token from `path`.

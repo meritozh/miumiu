@@ -354,7 +354,9 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
     const ev = payload.value as TopicUpdatedEvent;
     if (ev.sessionId === activeSessionId() && ev.topic?.topicId) {
       upsertSorted(sessionTopics, ev.topic, (t) => t.topicId, sortTopics);
-      if (ev.source || ev.topic.status === "active") {
+      if (ev.focusTopicId !== undefined) {
+        focusTopicId.set(ev.focusTopicId);
+      } else if (ev.source) {
         focusTopicId.set(ev.topic.topicId);
       }
     }
@@ -680,7 +682,6 @@ export function updateTopic(
   return withErrorToast(async () => {
     const updated = await bridge.updateTopic(sid, topicId, patch);
     upsertSorted(sessionTopics, updated, (t) => t.topicId, sortTopics);
-    if (updated.status === "active") focusTopicId.set(updated.topicId);
     if (inspectorOpen()) await refreshWorkspaceFiles();
     return updated;
   });
