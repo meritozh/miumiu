@@ -132,7 +132,10 @@ impl RuntimeGraphExecutor {
         let run = execution
             .as_ref()
             .map(|e| e.run().clone())
-            .unwrap_or_else(|| RunContext::external(&request.thread_id, &request.run_id, features));
+            .unwrap_or_else(|| {
+                RunContext::external(&request.session_id, &request.run_id, features)
+                    .with_topic(request.topic_id)
+            });
         let context = ToolInvocationContext::new(feature_scope, features)
             .with_run(run)
             .with_execution(execution)
@@ -176,7 +179,8 @@ impl RuntimeGraphExecutor {
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
-        let run = RunContext::external(&request.thread_id, &request.run_id, &self.feature_snapshot);
+        let run = RunContext::external(&request.session_id, &request.run_id, &self.feature_snapshot)
+            .with_topic(request.topic_id);
         let (prefix, sources) = if let Some(context) = self
             .context
             .as_ref()
@@ -255,7 +259,12 @@ impl RuntimeGraphExecutor {
             })?;
             let name = config.get("name").and_then(Value::as_str).unwrap_or("inline");
             let output = if let Some(context) = &self.context {
-                let mut run = RunContext::external(&request.thread_id, &request.execution_id, &self.feature_snapshot);
+                let mut run = RunContext::external(
+                    &request.session_id,
+                    &request.execution_id,
+                    &self.feature_snapshot,
+                )
+                .with_topic(request.topic_id);
                 run.parent_run_id = Some(request.run_id.clone());
                 self.rhai.execute_script_output(script, name, context.clone(), run).await
             } else {
@@ -285,7 +294,12 @@ impl RuntimeGraphExecutor {
                 NodeExecutionFailure::permanent("invalid_legacy_adapter", "agent adapter config is missing prompt")
             })?
             .to_string();
-        let mut run_context = RunContext::external(&request.thread_id, &request.execution_id, &self.worker_feature_snapshot);
+        let mut run_context = RunContext::external(
+            &request.session_id,
+            &request.execution_id,
+            &self.worker_feature_snapshot,
+        )
+        .with_topic(request.topic_id);
         run_context.parent_run_id = Some(request.run_id.clone());
         let recall_memory = self.worker_feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
         let config = AgentConfig {
@@ -411,7 +425,8 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let run = RunContext::external(&request.thread_id, &request.run_id, &self.feature_snapshot);
+        let run = RunContext::external(&request.session_id, &request.run_id, &self.feature_snapshot)
+            .with_topic(request.topic_id);
         let call_id = request.execution_id.clone();
         let name = match &request.node.kind {
             NodeKind::Tool { tool_name, .. } => tool_name.clone(),
@@ -578,7 +593,7 @@ pub(crate) async fn run_durable_subagent_turn(
                 .begin_turn(
                     run.clone(),
                     parts.clone(),
-                    ConversationTurnRecord::new(&run.thread_id, &run.run_id, RunKind::Subagent, prompt),
+                    ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Subagent, prompt),
                     None,
                 )
                 .await
@@ -709,7 +724,7 @@ pub(crate) async fn record_durable_tool_start(
     context
         .runtime
         .record_tool_call_start(
-            &run.thread_id,
+            &run.session_id,
             &run.run_id,
             call_id,
             tool_name,
@@ -1074,7 +1089,7 @@ mod tests {
 
         async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
             let output = self.executor().execute(NodeExecutionRequest {
-                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), thread_id: "recall-session".into(),
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), session_id: "recall-session".into(), topic_id: None,
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -1111,7 +1126,7 @@ mod tests {
                 json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"})
             };
             let out = f.executor().execute(NodeExecutionRequest {
-                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), thread_id: run.thread_id.clone(),
+                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), session_id: run.session_id.clone(), topic_id: run.topic_id,
                 plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: if through_rhai { json!({}) } else { input }, attempt: 1, idempotency_key: None,
             }).await.unwrap();

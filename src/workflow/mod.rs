@@ -54,7 +54,7 @@ impl WorkflowRunner {
         // in-process, then consult durable graph history so a cancelled request
         // cannot start duplicate effects while the graph driver is active.
         let _lock_guard = WorkflowLockGuard::acquire(self.locks.clone(), format!("rhai:{name}"))?;
-        let thread_id = format!("workflow:rhai:{name}");
+        let session_id = format!("workflow:rhai:{name}");
         if let Some(unresolved) = self
             .graph_engine
             .store()
@@ -62,7 +62,7 @@ impl WorkflowRunner {
             .into_iter()
             .map(|stored| stored.value)
             .find(|run| {
-                run.thread_id == thread_id && graph_workflow_status_is_unresolved(run.status)
+                run.session_id == session_id && graph_workflow_status_is_unresolved(run.status)
             })
         {
             anyhow::bail!(
@@ -77,7 +77,7 @@ impl WorkflowRunner {
         let created = self
             .graph_engine
             .create_run(GraphRunRequest::new(
-                thread_id,
+                session_id,
                 graph,
                 json!({"name": name}),
             ))

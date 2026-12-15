@@ -11,6 +11,7 @@ pub enum TaskType {
     MemoryDream,
     MemoryLawyer,
     General,
+    TopicRouter,
 }
 
 pub const REQUIRED_TASK_TYPES: [TaskType; 4] = [

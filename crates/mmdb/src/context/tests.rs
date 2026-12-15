@@ -9,6 +9,7 @@ fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput 
     HistoryInput {
         sources: Vec::new(),
         session: session.into(),
+        topic_id: None,
         event_id: event.into(),
         scope: Scope::Personal,
         kind,
@@ -180,4 +181,164 @@ fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
     }
     rebuild.commit().unwrap();
     assert_eq!(before, result());
+}
+
+#[test]
+fn topic_history_search_and_checkpoints_isolate_sibling_topics_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("topic-context");
+    let (a_pin, b_pin, cp_a_pin, cp_b_pin) = {
+        let db = Database::create(&root).unwrap();
+        let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+
+        let mut in_a = history_input("s1", "ev-a1", HistoryKind::UserMessage);
+        in_a.topic_id = Some("topic-a".into());
+        let a1 = store
+            .append_history(OperationId::new(), in_a, b"deploy migration alpha".as_slice())
+            .unwrap();
+        assert_eq!(a1.history_sequence, Some(1));
+
+        let mut in_b = history_input("s1", "ev-b1", HistoryKind::UserMessage);
+        in_b.topic_id = Some("topic-b".into());
+        let b1 = store
+            .append_history(OperationId::new(), in_b, b"deploy migration beta".as_slice())
+            .unwrap();
+        assert_eq!(b1.history_sequence, Some(2));
+
+        let page = store.history("s1", 0, 10).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].topic_id(), Some("topic-a"));
+        assert_eq!(page.entries[1].topic_id(), Some("topic-b"));
+
+        let filtered = store
+            .search_history(HistoryQuery {
+                text: "migration".into(),
+                session: Some("s1".into()),
+                topic_id: Some("topic-a".into()),
+                cursor: None,
+                max_events: 10,
+                max_bytes: 64 * 1024,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(filtered.matches.len(), 1);
+        assert_eq!(filtered.matches[0].header.pin, a1.pin);
+
+        let epoch = store.availability_epoch().unwrap();
+        let cp_a = store
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Topic {
+                        topic_id: "topic-a".into(),
+                    },
+                    session: "s1".into(),
+                    run: "run-1".into(),
+                    history_sequence: 1,
+                    expected_previous: None,
+                    expected_availability_epoch: epoch,
+                    sources: vec![a1.pin.clone()],
+                    payload: json!({ "topic": "a" }),
+                },
+            )
+            .unwrap();
+        let cp_b = store
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Topic {
+                        topic_id: "topic-b".into(),
+                    },
+                    session: "s1".into(),
+                    run: "run-2".into(),
+                    history_sequence: 2,
+                    expected_previous: None,
+                    expected_availability_epoch: epoch,
+                    sources: vec![b1.pin.clone()],
+                    payload: json!({ "topic": "b" }),
+                },
+            )
+            .unwrap();
+        // A run checkpoint with the same id as a topic does not collide with the topic checkpoint.
+        let cp_run = store
+            .save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Run,
+                    session: "s1".into(),
+                    run: "topic-a".into(),
+                    history_sequence: 1,
+                    expected_previous: None,
+                    expected_availability_epoch: epoch,
+                    sources: vec![a1.pin.clone()],
+                    payload: json!({ "run": "topic-a" }),
+                },
+            )
+            .unwrap();
+        assert_ne!(cp_a.pin, cp_run.pin);
+        assert_eq!(
+            store.latest_topic_checkpoint("s1", "topic-a").unwrap().unwrap().pin,
+            cp_a.pin
+        );
+        assert_eq!(
+            store.latest_topic_checkpoint("s1", "topic-b").unwrap().unwrap().pin,
+            cp_b.pin
+        );
+        assert_eq!(
+            store.latest_run_checkpoint("s1", "topic-a").unwrap().unwrap().pin,
+            cp_run.pin
+        );
+        assert!(store.latest_checkpoint("s1").unwrap().is_none());
+
+        // Child runs cannot save topic checkpoints.
+        let mut child_access = ContextAccess::new("owner", Actor::Assistant);
+        child_access.session = Some("s1".into());
+        child_access.run = Some("child-run".into());
+        child_access.parent_run = Some("run-1".into());
+        let child_store = db.context(child_access).unwrap();
+        assert!(matches!(
+            child_store.save_checkpoint(
+                OperationId::new(),
+                CheckpointInput {
+                    scope: CheckpointScope::Topic {
+                        topic_id: "topic-a".into(),
+                    },
+                    session: "s1".into(),
+                    run: "child-run".into(),
+                    history_sequence: 1,
+                    expected_previous: Some(cp_a.pin.clone()),
+                    expected_availability_epoch: epoch,
+                    sources: vec![a1.pin.clone()],
+                    payload: json!({ "topic": "a-child" }),
+                },
+            ),
+            Err(ContextError::AccessDenied)
+        ));
+
+        (a1.pin, b1.pin, cp_a.pin, cp_b.pin)
+    };
+
+    // Reopen and verify persistence + retraction invalidation.
+    let db = Database::open(&root).unwrap();
+    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    let recovered_a = store.latest_topic_checkpoint("s1", "topic-a").unwrap().unwrap();
+    assert_eq!(recovered_a.pin, cp_a_pin);
+    assert_eq!(recovered_a.topic_id(), Some("topic-a"));
+    assert_eq!(
+        store.latest_topic_checkpoint("s1", "topic-b").unwrap().unwrap().pin,
+        cp_b_pin
+    );
+    assert!(store.validate_current(&[cp_a_pin.clone()], None).is_ok());
+
+    // Retracting the underlying original invalidates dependent topic checkpoints.
+    store.retract(OperationId::new(), a_pin).unwrap();
+    assert!(matches!(
+        store.validate_current(&[cp_a_pin.clone()], None),
+        Err(ContextError::Unavailable(_))
+    ));
+    assert!(matches!(
+        store.read(&cp_a_pin),
+        Err(ContextError::Unavailable(_))
+    ));
+    assert!(store.read(&b_pin).is_ok());
 }

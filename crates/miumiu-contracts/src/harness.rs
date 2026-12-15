@@ -116,7 +116,7 @@ pub struct Probe {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeBinding {
-    pub thread_id: String,
+    pub native_thread_id: String,
     pub turn_id: String,
     pub profile_rev: String,
     pub storage_id: String,

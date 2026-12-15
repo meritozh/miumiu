@@ -239,7 +239,7 @@ fn schema_strict_parity_all_18_commands_and_envelope_validation() {
         json!({"command":"revise_relation","expected":pin,"input":relation}),
         json!({"command":"relations","query":{"endpoint":record,"direction":"both","type_filter":null,"valid_at_ms":null,"cursor":null,"max_edges":100,"limit":10}}),
         json!({"command":"recall","query":{"text":"evidence","seeds":[record],"valid_at_ms":null,"budget":{"max_candidates":100,"max_edges":100,"max_depth":2,"max_results":10}}}),
-        json!({"command":"search_history","query":{"text":"detail","session":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
+        json!({"command":"search_history","query":{"text":"detail","session":null,"topic_id":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
         json!({"command":"history","session":"research","after":0,"limit":10}),
         json!({"command":"inspect","pin":pin}),
         json!({"command":"read","pin":pin,"offset":0,"limit":65536}),
@@ -483,7 +483,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
     }).await.unwrap();
     let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
     assert_eq!(store.head(&old.record).unwrap().pin.revision, 2);
-    let (call, result) = store.tool_history(&active.run.thread_id, "revise-old").unwrap();
+    let (call, result) = store.tool_history(&active.run.session_id, "revise-old").unwrap();
     assert!(call.unwrap().sources.contains(&old));
     let result = result.unwrap();
     drop(store);
@@ -537,7 +537,7 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let expected = serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap();
     let sys = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
     let raw = sys.append_history(OperationId::new(), HistoryInput {
-        sources: vec![], session: "lagged".into(), event_id: "raw-notice".into(), scope: Scope::Personal,
+        sources: vec![], session: "lagged".into(), topic_id: None, event_id: "raw-notice".into(), scope: Scope::Personal,
         kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
     }, br#"{"session_clear":true}"#.as_slice()).unwrap();
     assert_eq!(serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap(), expected);
@@ -672,7 +672,7 @@ async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
     // Child checkpoint stays isolated from parent session restore_window.
     let parent = turn(&coordinator, "nested").await;
     let child_run = parent.run.child(RunKind::Subagent, &standard_snapshot());
-    let child_rec = ConversationTurnRecord::new(&child_run.thread_id, &child_run.run_id, RunKind::Subagent, "child-inst");
+    let child_rec = ConversationTurnRecord::new(&child_run.session_id, &child_run.run_id, RunKind::Subagent, "child-inst");
     let child = coordinator.begin_turn(child_run.clone(), vec![ChatContentPart::text("child-inst")], child_rec, None).await.unwrap();
     emit_assistant(&child, "child-progress").await;
     finish(&child).await;
@@ -734,7 +734,7 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     let ctx = coordinator.database.context(access.clone()).unwrap();
     for i in 1..=12 {
         let r = ctx.append_history(OperationId::new(), HistoryInput {
-            sources: vec![], session: "wc-session".into(), event_id: format!("ev-{i}"),
+            sources: vec![], session: "wc-session".into(), topic_id: None, event_id: format!("ev-{i}"),
             scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
             occurred_at_ms: i, expected_sequence: None,
         }, b"PRIVATE PAYLOAD".as_slice()).unwrap();

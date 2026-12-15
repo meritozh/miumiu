@@ -309,7 +309,7 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
     public_json(&json!({
         "storeRevision": stored.revision,
         "runId": stored.value.run_id,
-        "threadId": stored.value.thread_id,
+        "sessionId": stored.value.session_id,
         "parentRunId": stored.value.parent_run_id,
         "template": stored.value.template,
         "activePlanRevision": stored.value.active_plan_revision,
@@ -392,7 +392,7 @@ struct GraphRunDetailQuery {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DynamicGraphRunRequest {
-    thread_id: String,
+    session_id: String,
     goal: String,
     #[serde(default = "empty_json_object")]
     inputs: Value,
@@ -435,7 +435,7 @@ enum TemplateInvocationSelector {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TemplateInvocationBody {
-    thread_id: String,
+    session_id: String,
     #[serde(default = "empty_json_object")]
     inputs: Value,
     #[serde(flatten)]
@@ -2218,14 +2218,14 @@ async fn graph_dynamic_run_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(body): Json<DynamicGraphRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("threadId", &body.thread_id)?;
+    validate_identifier("sessionId", &body.session_id)?;
     validate_text("goal", &body.goal, MAX_GRAPH_GOAL_BYTES)?;
     validate_json_object("inputs", &body.inputs)?;
     let graph = runtime
         .graph_engine()
         .map_err(|e| ApiError::feature_unavailable(&e))?;
     let run = graph
-        .plan_and_run(body.thread_id, body.goal, body.inputs)
+        .plan_and_run(body.session_id, body.goal, body.inputs)
         .await
         .map_err(|e| ApiError::graph("dynamicPlanAndRun", &e))?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true, "run": public_json(&run) }))))
@@ -2525,7 +2525,7 @@ async fn graph_template_run_handler(
     Json(body): Json<TemplateInvocationBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_identifier("templateId", &template_id)?;
-    validate_identifier("threadId", &body.thread_id)?;
+    validate_identifier("sessionId", &body.session_id)?;
     validate_json_object("inputs", &body.inputs)?;
     let selector = match body.selector {
         TemplateInvocationSelector::Latest => TemplateSelector::Latest,
@@ -2538,7 +2538,7 @@ async fn graph_template_run_handler(
         .map_err(|e| ApiError::graph("resolveTemplateForRun", &e))?;
     let template_version = template.value.version;
     let mut request =
-        GraphRunRequest::new(body.thread_id, template.value.graph.clone(), body.inputs);
+        GraphRunRequest::new(body.session_id, template.value.graph.clone(), body.inputs);
     request.template = Some(TemplateRef {
         template_id: template_id.clone(),
         version: template_version,
@@ -3826,8 +3826,8 @@ mod tests {
 
         assert!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true })).unwrap().output.is_none());
         assert_eq!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true, "output": null })).unwrap().output, Some(None));
-        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({ "threadId": "t1" })).is_err());
-        assert_eq!(serde_json::from_value::<TemplateInvocationBody>(json!({ "threadId": "t1", "selector": "latest" })).unwrap().selector, TemplateInvocationSelector::Latest);
+        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1" })).is_err());
+        assert_eq!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1", "selector": "latest" })).unwrap().selector, TemplateInvocationSelector::Latest);
 
         let err = crate::runtime::graph::templates::validate_schema_instance(
             "inputs", &json!({ "type": "object", "properties": { "token": { "type": "integer" } } }), &json!({ "token": "secret-leak-value" }),

@@ -66,6 +66,9 @@ impl ContextStore<'_> {
     ) -> ContextResult<WriteReceipt> {
         validate_name(&input.session, "checkpoint session")?;
         validate_name(&input.run, "checkpoint run")?;
+        if let CheckpointScope::Topic { topic_id } = &input.scope {
+            validate_name(topic_id, "checkpoint topic")?;
+        }
         if self
             .access
             .session
@@ -76,7 +79,7 @@ impl ContextStore<'_> {
                 .run
                 .as_ref()
                 .is_some_and(|run| *run != input.run)
-            || (self.access.parent_run.is_some() && input.scope != CheckpointScope::Run)
+            || (self.access.parent_run.is_some() && !matches!(input.scope, CheckpointScope::Run))
         {
             return Err(ContextError::AccessDenied);
         }
@@ -96,7 +99,7 @@ impl ContextStore<'_> {
                 "context changed while checkpoint was being generated".into(),
             ));
         }
-        let key = checkpoint_key(&self.access.owner, &input.session, input.scope, &input.run);
+        let key = checkpoint_key(&self.access.owner, &input.session, &input.scope, &input.run);
         let previous: Option<RecordPin> = self.get_meta(&key)?;
         if previous != input.expected_previous {
             return Err(ContextError::InvalidInput(
@@ -157,7 +160,7 @@ impl ContextStore<'_> {
     }
 
     pub fn latest_checkpoint(&self, session: &str) -> ContextResult<Option<RecordHeader>> {
-        self.latest_checkpoint_for(session, None)
+        self.latest_checkpoint_for(session, CheckpointScope::Session, "")
     }
 
     /// A run-local summary cannot advance another model window's session cursor.
@@ -166,34 +169,54 @@ impl ContextStore<'_> {
         session: &str,
         run: &str,
     ) -> ContextResult<Option<RecordHeader>> {
-        self.latest_checkpoint_for(session, Some(run))
+        self.latest_checkpoint_for(session, CheckpointScope::Run, run)
+    }
+
+    pub fn latest_topic_checkpoint(
+        &self,
+        session: &str,
+        topic_id: &str,
+    ) -> ContextResult<Option<RecordHeader>> {
+        validate_name(topic_id, "topic")?;
+        self.latest_checkpoint_for(
+            session,
+            CheckpointScope::Topic {
+                topic_id: topic_id.to_string(),
+            },
+            "",
+        )
     }
 
     fn latest_checkpoint_for(
         &self,
         session: &str,
-        run: Option<&str>,
+        scope: CheckpointScope,
+        run: &str,
     ) -> ContextResult<Option<RecordHeader>> {
         validate_name(session, "session")?;
-        if let Some(run) = run {
+        if matches!(scope, CheckpointScope::Run) {
             validate_name(run, "run")?;
         }
         let _guard = self.db.write_lock.lock();
-        let (scope, run) = match run {
-            Some(run) => (CheckpointScope::Run, run),
-            None => (CheckpointScope::Session, ""),
-        };
-        let key = checkpoint_key(&self.access.owner, session, scope, run);
+        let key = checkpoint_key(&self.access.owner, session, &scope, run);
         self.get_meta::<RecordPin>(&key)?
             .map(|pin| self.header_locked(&pin))
             .transpose()
     }
 }
 
-fn checkpoint_key(owner: &str, session: &str, scope: CheckpointScope, run: &str) -> Vec<u8> {
+fn checkpoint_key(owner: &str, session: &str, scope: &CheckpointScope, run: &str) -> Vec<u8> {
     let mut key = meta_key(TAG_CHECKPOINT, &session_key(owner, session));
-    if scope == CheckpointScope::Run {
-        segment(&mut key, run.as_bytes());
+    match scope {
+        CheckpointScope::Session => key.push(0),
+        CheckpointScope::Run => {
+            key.push(1);
+            segment(&mut key, run.as_bytes());
+        }
+        CheckpointScope::Topic { topic_id } => {
+            key.push(2);
+            segment(&mut key, topic_id.as_bytes());
+        }
     }
     key
 }

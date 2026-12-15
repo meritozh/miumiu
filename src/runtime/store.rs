@@ -507,7 +507,7 @@ impl RuntimeStore {
             .filter(|run| run.kind == RunKind::Chat)
             .map(|run| ChatTurnEntry {
                 turn_id: run.run_id,
-                session_id: run.thread_id,
+                session_id: run.session_id,
                 status: run.status.legacy_status().to_string(),
                 error: run.error,
                 started_at_ts: run.started_at_ts,

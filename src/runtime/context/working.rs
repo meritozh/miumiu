@@ -358,7 +358,7 @@ impl ContextCoordinator {
         let Some(meta) = RunEngine::new(self.runtime.clone()).get_run(run)? else {
             return Ok(None);
         };
-        if meta.thread_id != session
+        if meta.session_id != session
             || meta.kind != RunKind::Chat
             || meta.work.is_some()
             || meta.parent_run_id.is_some()
@@ -509,7 +509,7 @@ fn chat_sources(
             let Some(run) = runs.get_run(id)? else {
                 return Ok(false);
             };
-            if Some(&run.thread_id) != access.session.as_ref()
+            if Some(&run.session_id) != access.session.as_ref()
                 || run.kind != RunKind::Chat
                 || run.work.is_some()
                 || run.parent_run_id.is_some()

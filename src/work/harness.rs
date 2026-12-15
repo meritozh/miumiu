@@ -347,7 +347,7 @@ impl WorkRuntime {
             let runs = crate::runtime::run::RunEngine::new(self.runtime.clone());
             let frame = runs.reserved_input(&attempt.key.run_id)?;
             anyhow::ensure!(
-                frame.run.thread_id == attempt.session_id,
+                frame.run.session_id == attempt.session_id,
                 "work attempt owner changed"
             );
             self.submit_review(&frame, &attempt.key.attempt_id, draft)?;

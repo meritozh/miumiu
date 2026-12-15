@@ -141,7 +141,7 @@ impl GraphEngine {
                 .get_node_execution(&run.run_id, execution_id)?
                 .ok_or_else(|| anyhow::anyhow!("evidence execution is missing"))?
                 .value;
-            let session = run.thread_id.clone();
+            let session = run.session_id.clone();
             let call_id = execution_id.to_owned();
             let (_, original) = context
                 .call(context.access(Some(&run_context), Actor::System), move |store| {

@@ -269,7 +269,8 @@ impl ChildTool {
             return Ok(child_result(&found.value));
         }
         let create_explicit = |graph| {
-            let mut request = GraphRunRequest::new(&self.input.run.thread_id, graph, json!({}));
+            let mut request = GraphRunRequest::new(&self.input.run.session_id, graph, json!({}));
+            request.topic_id = self.input.run.topic_id;
             request.run_id = Some(id.clone());
             engine.create_run(request)
         };

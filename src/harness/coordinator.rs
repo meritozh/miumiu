@@ -230,9 +230,9 @@ impl AttemptCoordinator {
     /// execution writes through ContextTurn as events arrive.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
         if req.work.is_none() && req.selection.preference.is_none() {
-            req.selection.preference = self.preference(&req.run.thread_id)?;
+            req.selection.preference = self.preference(&req.run.session_id)?;
         }
-        let recent = self.ledger.recent_success(&req.run.thread_id)?;
+        let recent = self.ledger.recent_success(&req.run.session_id)?;
         let recent_id = recent.as_ref().and_then(|r| r.decision.selected.as_deref());
         let mut prior: Option<AttemptRecord> = None;
         let mut refreshes = 0;
@@ -472,7 +472,7 @@ impl AttemptCoordinator {
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = Vec::new();
         if req.work.is_none() {
-            let prompt = req.prompts.render(req.features, &PromptRequest { session_id: req.run.thread_id.clone() });
+            let prompt = req.prompts.render(req.features, &PromptRequest { session_id: req.run.session_id.clone() });
             prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
             if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
                 let (prefix, sources) = req

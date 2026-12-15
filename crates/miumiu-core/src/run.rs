@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{FeatureSnapshot, WorkBinding};
+use crate::{FeatureSnapshot, TopicId, WorkBinding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,7 +27,9 @@ pub enum RunPhase {
 #[serde(rename_all = "camelCase")]
 pub struct RunContext {
     pub run_id: String,
-    pub thread_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<TopicId>,
     pub parent_run_id: Option<String>,
     pub step_id: u64,
     pub profile_id: String,
@@ -42,7 +44,8 @@ pub struct RunContext {
 impl RunContext {
     fn build(
         run_id: String,
-        thread_id: String,
+        session_id: String,
+        topic_id: Option<TopicId>,
         parent_run_id: Option<String>,
         kind: RunKind,
         features: &FeatureSnapshot,
@@ -50,7 +53,8 @@ impl RunContext {
     ) -> Self {
         Self {
             run_id,
-            thread_id,
+            session_id,
+            topic_id,
             parent_run_id,
             step_id: 0,
             profile_id: features.profile_id.clone(),
@@ -62,10 +66,11 @@ impl RunContext {
         }
     }
 
-    pub fn root(thread_id: impl Into<String>, kind: RunKind, features: &FeatureSnapshot) -> Self {
+    pub fn root(session_id: impl Into<String>, kind: RunKind, features: &FeatureSnapshot) -> Self {
         Self::build(
             uuid::Uuid::new_v4().to_string(),
-            thread_id.into(),
+            session_id.into(),
+            None,
             None,
             kind,
             features,
@@ -73,27 +78,42 @@ impl RunContext {
         )
     }
 
-    pub fn chat(thread_id: impl Into<String>, features: &FeatureSnapshot) -> Self {
-        Self::root(thread_id, RunKind::Chat, features)
+    pub fn chat(session_id: impl Into<String>, features: &FeatureSnapshot) -> Self {
+        Self::root(session_id, RunKind::Chat, features)
     }
 
     pub fn external(
-        thread_id: impl Into<String>,
+        session_id: impl Into<String>,
         run_id: impl Into<String>,
         features: &FeatureSnapshot,
     ) -> Self {
-        Self::build(run_id.into(), thread_id.into(), None, RunKind::Task, features, None)
+        Self::build(
+            run_id.into(),
+            session_id.into(),
+            None,
+            None,
+            RunKind::Task,
+            features,
+            None,
+        )
     }
 
     pub fn child(&self, kind: RunKind, features: &FeatureSnapshot) -> Self {
         Self::build(
             uuid::Uuid::new_v4().to_string(),
-            self.thread_id.clone(),
+            self.session_id.clone(),
+            self.topic_id,
             Some(self.run_id.clone()),
             kind,
             features,
             self.work,
         )
+    }
+
+    pub fn with_topic(&self, topic_id: Option<TopicId>) -> Self {
+        let mut context = self.clone();
+        context.topic_id = topic_id;
+        context
     }
 
     pub fn with_step(&self, step_id: u64) -> Self {
@@ -112,11 +132,13 @@ mod tests {
     fn child_run_carries_an_attenuated_feature_identity() {
         let parent_features = FeatureSnapshot::default();
         let child_features = parent_features.attenuate("child", &[]).unwrap();
-        let parent = RunContext::chat("thread", &parent_features);
+        let topic_id = TopicId::new();
+        let parent = RunContext::chat("session-1", &parent_features).with_topic(Some(topic_id));
         let child = parent.child(RunKind::Subagent, &child_features);
 
         assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
-        assert_eq!(child.thread_id, parent.thread_id);
+        assert_eq!(child.session_id, parent.session_id);
+        assert_eq!(child.topic_id, Some(topic_id));
         assert_eq!(child.profile_id, "child");
         assert_eq!(child.feature_digest, child_features.digest);
     }

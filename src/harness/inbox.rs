@@ -204,7 +204,7 @@ pub(crate) fn enqueue(
         );
     }
     let session = &admission.session_id;
-    ensure!(admission.run.thread_id == *session && !admission.request_id.is_empty(), "invalid human admission");
+    ensure!(admission.run.session_id == *session && !admission.request_id.is_empty(), "invalid human admission");
     cas_session(state, session, "input queue changed repeatedly", |q, rev| {
         if let Some((row, _)) = read(state, session, &admission.message_id)? {
             ensure!(row.admission.content_digest == admission.content_digest, "idempotency_conflict");
@@ -324,7 +324,7 @@ impl StepBatch {
             let mut item = item.clone();
             item.receipt.delivery = Delivery::Step { run_id: run.run_id.clone(), step: self.step };
             let r = &item.receipt;
-            ensure!(r.session_id == run.thread_id, "step crosses session");
+            ensure!(r.session_id == run.session_id, "step crosses session");
             claimed.insert(r.sequence);
             writes.push(put(id_key(&r.session_id, &r.message_id), &item, *rev)?);
             writes.push(put(projection_key(r), Projection::new(run, r, &item.canonical), 0)?);

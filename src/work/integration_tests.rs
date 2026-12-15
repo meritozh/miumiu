@@ -341,7 +341,7 @@ async fn shutdown_drains_disconnected_work_and_context_writers() {
     let ccaller = tokio::spawn(async move {
         cwriter.call(ContextAccess::new("local-user", Actor::System), move |store| {
             c_in_tx.send(()).unwrap(); c_rel_rx.recv().unwrap();
-            store.append_history(OperationId::new(), HistoryInput { session: "cancelled-writer".into(), event_id: "e".into(), scope: mmdb::Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, sources: vec![], expected_sequence: None }, b"ok".as_slice())
+            store.append_history(OperationId::new(), HistoryInput { session: "cancelled-writer".into(), topic_id: None, event_id: "e".into(), scope: mmdb::Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, sources: vec![], expected_sequence: None }, b"ok".as_slice())
         }).await
     });
     w_in_rx.await.unwrap(); c_in_rx.await.unwrap();

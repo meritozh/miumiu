@@ -57,15 +57,17 @@ impl ToolHandler for DelegateToolHandler {
         handle.mark_running();
         let agent_id = handle.id().to_string();
         let graph = delegate_graph(&label, &task, &self.system_prompt);
-        let thread_id = context
+        let session_id = context
             .run
             .as_ref()
-            .map(|run| run.thread_id.clone())
+            .map(|run| run.session_id.clone())
             .unwrap_or_else(|| format!("delegate:{agent_id}"));
+        let topic_id = context.run.as_ref().and_then(|run| run.topic_id);
         let request = GraphRunRequest {
             context: Default::default(),
             run_id: None,
-            thread_id,
+            session_id,
+            topic_id,
             parent_run_id: if context.graph.is_some() {
                 Some(
                     context

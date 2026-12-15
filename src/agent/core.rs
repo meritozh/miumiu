@@ -759,7 +759,7 @@ mod tests {
         ).unwrap();
         let run = RunContext::chat("durable-prepared-turn", &FeatureSnapshot::default());
         let canonical = vec![ChatContentPart::text("canonical request")];
-        let context = coordinator.begin_turn(run.clone(), canonical.clone(), ConversationTurnRecord::new(&run.thread_id, &run.run_id, RunKind::Chat, "canonical request"), None).await.unwrap();
+        let context = coordinator.begin_turn(run.clone(), canonical.clone(), ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Chat, "canonical request"), None).await.unwrap();
         let prepared = AgentTurn::new();
         let mut request_events = prepared.subscribe();
         let agent = Agent::new(Arc::new(DurableRouter { turn: prepared.clone(), context: context.clone() }), empty_registry(), AgentConfig::default());

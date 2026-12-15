@@ -51,3 +51,16 @@ pub struct CheckpointSummary {
     pub progress: Vec<String>,
     pub next_step: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicCheckpoint {
+    pub topic_id: miumiu_core::TopicId,
+    pub title: String,
+    pub goal: String,
+    pub decisions_and_constraints: Vec<String>,
+    pub progress: Vec<String>,
+    pub next_step: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_question: Option<String>,
+}

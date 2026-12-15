@@ -748,7 +748,7 @@ mod tests {
         let expected = json!({"copied": text});
         assert_eq!(output.value, expected);
 
-        let originals = context.history(&run.thread_id, 0, 100).await.unwrap();
+        let originals = context.history(&run.session_id, 0, 100).await.unwrap();
         assert!(originals.next_sequence.is_none());
         let results = originals
             .entries

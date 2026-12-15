@@ -115,13 +115,13 @@ impl AttemptLedger {
         ensure!(
             key.run_id == run.run_id
                 && a.handoff.is_none()
-                && a.session_id == run.thread_id
+                && a.session_id == run.session_id
                 && self.current(&key.run_id)?.is_some_and(|v| {
                     v.key == *key && v.phase == a.phase && v.handoff.is_none() && v.phase.is_terminal()
                 }),
             "uncommitted attempt projection"
         );
-        let prior = ctx.runtime.get_conversation_turn(&run.thread_id, &run.run_id).await?.context("original turn is unavailable")?;
+        let prior = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("original turn is unavailable")?;
         ensure!(prior.disposition == ConversationDisposition::Visible, "original turn withdrawn");
         let report = a.report.as_ref().context("terminal report missing")?;
         let mut sources: Vec<RecordPin> = a.scope.sources.clone();
@@ -180,7 +180,7 @@ impl AttemptLedger {
         };
         ctx.append_with_sources(run, format!("{prefix}:terminal"), HistoryKind::Notice, serde_json::to_value(event)?, sources)
             .await?;
-        let mut turn = ctx.runtime.get_conversation_turn(&run.thread_id, &run.run_id).await?.context("turn projection missing")?;
+        let mut turn = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")?;
         finish_turn(&mut turn, a);
         Ok(turn)
     }
@@ -246,7 +246,7 @@ impl AttemptLedger {
         }
         let turn = if projection == Some("external") {
             Some(self.project_external(ctx, &run, a).await?)
-        } else if let Some(mut turn) = store.cached_conversation_turn(&run.thread_id, &run.run_id).await? {
+        } else if let Some(mut turn) = store.cached_conversation_turn(&run.session_id, &run.run_id).await? {
             finish_turn(&mut turn, a);
             Some(turn)
         } else {
@@ -266,7 +266,8 @@ impl AttemptLedger {
 fn run_context(record: &RunRecord) -> RunContext {
     RunContext {
         run_id: record.run_id.clone(),
-        thread_id: record.thread_id.clone(),
+        session_id: record.session_id.clone(),
+        topic_id: record.topic_id,
         parent_run_id: record.parent_run_id.clone(),
         step_id: 0,
         profile_id: record.profile_id.clone(),

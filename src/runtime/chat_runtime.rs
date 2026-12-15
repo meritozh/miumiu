@@ -189,7 +189,7 @@ pub(crate) async fn run_work(
             scope,
             started_at,
         } = start;
-        let session_id = input.run.thread_id.clone();
+        let session_id = input.run.session_id.clone();
         let run_id = input.run.run_id.clone();
         let session = build_session_agent(
             &self.harness,
@@ -1929,7 +1929,7 @@ mod tests {
         drop(guard);
         runtime.store.put_state("runtime.runs", run.run_id.as_bytes(), &running).unwrap();
         let active = runtime.context.begin_turn(run.clone(), vec![ChatContentPart::text("retain")],
-            ConversationTurnRecord::new(&run.thread_id, &run.run_id, RunKind::Chat, "retain"), None).await.unwrap();
+            ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Chat, "retain"), None).await.unwrap();
         active.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
         for id in ["native-finished", "native-uncertain"] {
             active.emit(AgentEvent::ToolStart {
@@ -1954,7 +1954,7 @@ mod tests {
         let uncertain: crate::runtime::store::ToolCallEntry = restarted.store.get_state("runtime.tool_calls", b"native-uncertain").unwrap().unwrap();
         let finished: crate::runtime::store::ToolCallEntry = restarted.store.get_state("runtime.tool_calls", b"native-finished").unwrap().unwrap();
         assert_eq!((uncertain.outcome, finished.outcome, finished.result_json.as_deref()), (Some(ToolOutcome::EffectUnknown), Some(ToolOutcome::Succeeded), Some("durable result before projection")));
-        let history = restarted.context.history(&run.thread_id, 0, 100).await.unwrap();
+        let history = restarted.context.history(&run.session_id, 0, 100).await.unwrap();
         assert!(history.entries.iter().any(|h| matches!(h.history.as_ref().unwrap().kind, HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. })));
         assert!(!restarted.context.read_payload(orig, 0, 8192).await.unwrap().bytes.is_empty());
         assert_eq!(restarted.context.recover_interrupted().await.unwrap(), 0);

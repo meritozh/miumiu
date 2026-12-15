@@ -128,6 +128,7 @@ fn history_input(session: &str, event: &str) -> HistoryInput {
     HistoryInput {
         sources: Vec::new(),
         session: session.into(),
+        topic_id: None,
         event_id: event.into(),
         scope: Scope::Personal,
         kind: HistoryKind::UserMessage,
@@ -417,6 +418,7 @@ fn complete_large_history_is_searchable_across_chunks_and_query_pages() {
                 .search_history(HistoryQuery {
                     text: text.into(),
                     session: None,
+                    topic_id: None,
                     cursor,
                     max_events: 10,
                     max_bytes: 64 * 1024,

@@ -631,9 +631,9 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let seg = miumiu::daemon::protocol::path_segment;
     let value: Value = match subcommand {
         WorkflowCommands::PlanRun { goal, inputs, thread } => {
-            let thread_id = thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
+            let session_id = thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
             client
-                .post_json("/graph/runs/dynamic", &json!({ "threadId": thread_id, "goal": goal, "inputs": parse_json_object_argument("inputs", &inputs)? }))
+                .post_json("/graph/runs/dynamic", &json!({ "sessionId": session_id, "goal": goal, "inputs": parse_json_object_argument("inputs", &inputs)? }))
                 .await?
         }
         WorkflowCommands::Graph { subcommand } => match subcommand {
@@ -695,13 +695,13 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
                 client.get_json(&path, &[("limit", limit.to_string())]).await?
             }
             TemplateCommands::Run { template_id, latest, version, inputs, thread } => {
-                let thread_id = thread.unwrap_or_else(|| format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4()));
+                let session_id = thread.unwrap_or_else(|| format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4()));
                 let mut body = if latest {
                     json!({ "selector": "latest" })
                 } else {
                     json!({ "selector": "version", "version": version.context("template run requires --latest or --version")? })
                 };
-                body["threadId"] = json!(thread_id);
+                body["sessionId"] = json!(session_id);
                 body["inputs"] = parse_json_object_argument("inputs", &inputs)?;
                 client.post_json(&format!("/graph/templates/{}/runs", seg(&template_id)?), &body).await?
             }
@@ -903,7 +903,7 @@ mod tests {
         store.append_history(
             OperationId::new(),
             HistoryInput {
-                sources: Vec::new(), session: "cli-source".into(), event_id: "cli-original".into(),
+                sources: Vec::new(), session: "cli-source".into(), topic_id: None, event_id: "cli-original".into(),
                 scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
                 occurred_at_ms: 1, expected_sequence: None,
             },

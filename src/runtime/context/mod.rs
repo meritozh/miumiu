@@ -102,7 +102,7 @@ impl ContextCoordinator {
         let mut access = ContextAccess::new(OWNER, actor);
         if let Some(run) = run {
             access.agent = Some(run.profile_id.clone());
-            access.session = Some(run.thread_id.clone());
+            access.session = Some(run.session_id.clone());
             access.run = Some(run.run_id.clone());
             access.parent_run = run.parent_run_id.clone();
         }
@@ -174,7 +174,8 @@ impl ContextCoordinator {
                 || payload.get("disposition").is_some());
         let access = self.access(Some(run), Actor::System);
         let operation = operation_id(&event_id);
-        let session = run.thread_id.clone();
+        let session = run.session_id.clone();
+        let topic_id = run.topic_id.map(|id| id.to_string());
         let bytes = serde_json::to_vec(&payload)?;
         let database = self.database.clone();
         let (receipt, occurred_at_ms) = self
@@ -192,6 +193,7 @@ impl ContextCoordinator {
                 let input = HistoryInput {
                     sources,
                     session,
+                    topic_id,
                     event_id,
                     scope: Scope::Personal,
                     kind,
@@ -204,7 +206,7 @@ impl ContextCoordinator {
             })
             .await??;
         if is_view_change {
-            self.bump_dialogue_revision(&run.thread_id, receipt.history_sequence.unwrap_or(0))?;
+            self.bump_dialogue_revision(&run.session_id, receipt.history_sequence.unwrap_or(0))?;
         }
         Ok((receipt, occurred_at_ms))
     }
@@ -242,13 +244,13 @@ impl ContextCoordinator {
             run.work.is_none() && run.kind != crate::runtime::run::RunKind::Work,
             "work input requires its authority"
         );
-        self.runtime.claim_chat_session(&run.thread_id)?;
+        self.runtime.claim_chat_session(&run.session_id)?;
         let parts = self.snapshot_parts(parts).await?;
         let payload = serde_json::to_value(UserHistory {
             parts: parts.clone(),
             turn: turn.clone(),
         })?;
-        self.runtime.ensure_chat_session(&run.thread_id, "chat").await?;
+        self.runtime.ensure_chat_session(&run.session_id, "chat").await?;
         let receipt = self
             .append_with_sources(
                 &run,
@@ -277,7 +279,8 @@ impl ContextCoordinator {
             run.kind == crate::runtime::run::RunKind::Subagent && run.work.is_some(),
             "child work lease required"
         );
-        let mut turn = ConversationTurnRecord::new(&run.thread_id, &run.run_id, run.kind, prompt);
+        let mut turn = ConversationTurnRecord::new(&run.session_id, &run.run_id, run.kind, prompt);
+        turn.topic_id = run.topic_id;
         turn.items[0].content = ConversationItemContent::Notice {
             level: NoticeLevel::Info,
             text: prompt.into(),

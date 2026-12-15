@@ -64,9 +64,9 @@ fn scope_ws(ws: Option<&Path>, read_only: bool) -> AttemptScope {
     }
 }
 
-fn native_binding(thread_id: &str) -> NativeBinding {
+fn native_binding(native_thread_id: &str) -> NativeBinding {
     NativeBinding {
-        thread_id: thread_id.into(),
+        native_thread_id: native_thread_id.into(),
         turn_id: "turn-1".into(),
         profile_rev: "rev".into(),
         storage_id: "0".repeat(64),

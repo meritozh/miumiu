@@ -138,21 +138,21 @@ async fn input_notice_recovers_lost_ack_and_uncertain_grants_cannot_start_model(
     f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     assert!(context.begin_execution(&input, &start.scope.handle(), turn, None).await.is_err());
     start.scope.handle().inputs_delivered(f.work.store.require::<ExecutionRound>(&super::super::store::round_key(id, &input.run.run_id)).unwrap().history.unwrap()).await.unwrap();
-    let history = context.history(&input.run.thread_id, 0, 10).await.unwrap();
+    let history = context.history(&input.run.session_id, 0, 10).await.unwrap();
     assert_eq!(history.entries[0].history.as_ref().unwrap().kind, HistoryKind::Notice);
     let worker_user = UserAuthority::from_local_input(history.entries[0].pin.clone(), crate::features::standard_snapshot());
     assert!(matches!(f.command_as(id, &worker_user, WorkUserAction::Pause), Err(WorkError::Unauthorized)));
     assert_eq!(f.inputs(id)[0].status, InputStatus::Pending);
-    assert_eq!(context.restore_window(&input.run.thread_id).await.unwrap().len(), 1);
-    assert!(matches!(context.conversation(&input.run.thread_id).await.unwrap()[0].items[0].content, crate::runtime::conversation::ConversationItemContent::Notice { .. }));
-    assert!(f.runtime.ensure_chat_session(&input.run.thread_id, "chat").await.is_err());
-    assert!(f.runtime.clear_chat_session_data_unchecked(&input.run.thread_id).await.is_err());
-    assert!(f.runtime.commit_session_undo(&input.run.thread_id, &input.run.run_id).await.is_err());
+    assert_eq!(context.restore_window(&input.run.session_id).await.unwrap().len(), 1);
+    assert!(matches!(context.conversation(&input.run.session_id).await.unwrap()[0].items[0].content, crate::runtime::conversation::ConversationItemContent::Notice { .. }));
+    assert!(f.runtime.ensure_chat_session(&input.run.session_id, "chat").await.is_err());
+    assert!(f.runtime.clear_chat_session_data_unchecked(&input.run.session_id).await.is_err());
+    assert!(f.runtime.commit_session_undo(&input.run.session_id, &input.run.run_id).await.is_err());
     start.scope.handle().finish_active(12).await.unwrap();
     drop((start, context));
     let f = f.reopen();
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-    assert_eq!(context.restore_window(&input.run.thread_id).await.unwrap().len(), 1);
+    assert_eq!(context.restore_window(&input.run.session_id).await.unwrap().len(), 1);
     assert_eq!((f.view(id).usage.active_ms, f.view(id).usage.finished_segments.get(&input.run.run_id).copied()), (12, Some(12)));
 
     let u_id = create(&f, WorkBudget::default());
@@ -334,10 +334,10 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     let tools = Arc::new(ToolRegistry::new());
     let start = claim(&f, &tools, input.clone(), vec![]);
     context.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
-    assert!(context.request_compaction(&input.run.thread_id).await.unwrap());
+    assert!(context.request_compaction(&input.run.session_id).await.unwrap());
     let work = f.work_runtime();
     let sessions = sessions(&f, &work, context.clone(), tools, model.clone()).await;
-    assert!(sessions.try_create_session(&input.run.thread_id).await.is_err());
+    assert!(sessions.try_create_session(&input.run.session_id).await.is_err());
     sessions.run_work(start).await.unwrap();
     assert_eq!((model.request_count(), f.view(id).usage.model_calls, f.view(id).usage.total_tokens, f.view(id).usage.open_segments), (2, 2, 180, 0));
     assert!(model.requests().iter().all(|r| r.max_tokens.is_some()) && f.view(id).outcome.is_none());
@@ -348,9 +348,9 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     f.command(id, WorkUserAction::Retry).unwrap();
     let (rid, rrev, rop, raction) = reservation(&f, id);
     assert!(matches!(f.work.reserve_execution(&RunEngine::new(f.runtime.clone()), rid, rrev, rop, raction), Err(WorkError::BudgetExhausted)));
-    let projected = context.conversation(&input.run.thread_id).await.unwrap();
+    let projected = context.conversation(&input.run.session_id).await.unwrap();
     assert!(projected.len() == 1 && projected[0].run_kind == RunKind::Work && matches!(projected[0].items[0].content, crate::runtime::conversation::ConversationItemContent::Notice { .. }));
-    assert!(serde_json::to_string(&context.restore_window(&input.run.thread_id).await.unwrap()).unwrap().contains("research result for review"));
+    assert!(serde_json::to_string(&context.restore_window(&input.run.session_id).await.unwrap()).unwrap().contains("research result for review"));
 
     let normal = sessions.try_create_session("normal").await.unwrap();
     assert!(

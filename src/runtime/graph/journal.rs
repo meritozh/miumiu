@@ -101,7 +101,7 @@ impl GraphStore {
         event: &RunEvent,
     ) -> Result<Vec<StateMutation>> {
         anyhow::ensure!(!run.run_id.is_empty(), "run_id must not be empty");
-        anyhow::ensure!(!run.thread_id.is_empty(), "thread_id must not be empty");
+        anyhow::ensure!(!run.session_id.is_empty(), "session_id must not be empty");
         anyhow::ensure!(plan.run_id == run.run_id, "initial plan run_id mismatch");
         anyhow::ensure!(event.run_id == run.run_id, "initial event run_id mismatch");
         let mut mutations = vec![
@@ -542,7 +542,8 @@ mod tests {
             context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
-            thread_id: "thread-1".to_string(),
+            session_id: "session-1".to_string(),
+            topic_id: None,
             profile_id: "default".to_string(),
             profile_revision: 1,
             feature_digest: miumiu_core::FeatureSnapshot::default().digest,

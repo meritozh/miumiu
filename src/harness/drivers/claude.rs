@@ -64,7 +64,7 @@ impl Session {
             .arg(&sdk);
         let mut wire = Connection::spawn(cmd)?;
         let session = resume
-            .map(|b| b.thread_id.clone())
+            .map(|b| b.native_thread_id.clone())
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let turn = Uuid::new_v4().to_string();
         wire.send(
@@ -108,7 +108,7 @@ pub(super) async fn run(
         }
     };
     let binding = NativeBinding {
-        thread_id: peer.session.clone(),
+        native_thread_id: peer.session.clone(),
         turn_id: peer.turn.clone(),
         storage_id: state.id.clone(),
         profile_rev: req.profile_rev.clone(),
@@ -150,7 +150,7 @@ async fn drive(
     events: mpsc::Sender<ExternalEvent>,
 ) -> Result<ExternalOutcome> {
     wire.send(
-        &json!({"kind":"start","session":binding.thread_id,"turn":binding.turn_id,"prompt":prompt}),
+        &json!({"kind":"start","session":binding.native_thread_id,"turn":binding.turn_id,"prompt":prompt}),
     )
     .await?;
     let mut accepted = false;
@@ -160,7 +160,7 @@ async fn drive(
     loop {
         if stop.is_cancelled() && stop_deadline.is_none() {
             wire.send(
-                &json!({"kind":"interrupt","session":binding.thread_id,"turn":binding.turn_id}),
+                &json!({"kind":"interrupt","session":binding.native_thread_id,"turn":binding.turn_id}),
             )
             .await?;
             stop_deadline = Some(Instant::now() + Duration::from_secs(10));
@@ -171,7 +171,7 @@ async fn drive(
             m = wire.recv_until(stop_deadline.or(receipt_deadline), "Claude SDK outcome unknown") => m?,
         };
         ensure!(
-            msg["session"] == binding.thread_id && msg["turn"] == binding.turn_id,
+            msg["session"] == binding.native_thread_id && msg["turn"] == binding.turn_id,
             "Claude returned no bound outcome"
         );
         match msg["kind"].as_str() {
@@ -230,7 +230,7 @@ async fn drive(
 fn outcome(msg: &Value, binding: &NativeBinding) -> Result<ExternalOutcome> {
     ensure!(
         msg["kind"] == "result"
-            && msg["session"] == binding.thread_id
+            && msg["session"] == binding.native_thread_id
             && msg["turn"] == binding.turn_id
             && msg["result_id"]
                 .as_str()

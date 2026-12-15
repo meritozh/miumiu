@@ -236,14 +236,14 @@ impl ContextCoordinator {
         run: &RunContext,
     ) -> anyhow::Result<(Vec<ModelMessage>, u64)> {
         let child = run.parent_run_id.as_ref().map(|_| run.run_id.as_str());
-        self.restore_at_stable_epoch(&run.thread_id, child, None).await
+        self.restore_at_stable_epoch(&run.session_id, child, None).await
     }
 
     pub(crate) async fn restore_before_execution(
         &self,
         run: &RunContext,
     ) -> anyhow::Result<(Vec<ModelMessage>, u64)> {
-        self.restore_at_stable_epoch(&run.thread_id, None, Some(&run.run_id)).await
+        self.restore_at_stable_epoch(&run.session_id, None, Some(&run.run_id)).await
     }
 
     async fn restore_at_stable_epoch(
@@ -611,7 +611,7 @@ impl ContextCoordinator {
                     };
                     self.runtime
                         .record_tool_call_start(
-                            &run.thread_id,
+                            &run.session_id,
                             &run.run_id,
                             call_id,
                             tool_name,
@@ -656,7 +656,12 @@ impl ContextCoordinator {
         }
         Ok(Some(RunContext {
             run_id: run_id.clone(),
-            thread_id: header.history.as_ref().expect("history header").session.clone(),
+            session_id: header.history.as_ref().expect("history header").session.clone(),
+            topic_id: stored.as_ref().and_then(|r| r.topic_id).or_else(|| {
+                header
+                    .topic_id()
+                    .and_then(|raw| raw.parse::<miumiu_core::TopicId>().ok())
+            }),
             parent_run_id: header.provenance.parent_run.clone(),
             step_id: 0,
             profile_id: stored

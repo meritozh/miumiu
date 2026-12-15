@@ -217,7 +217,7 @@ impl ContextTurn {
         let requested = self
             .coordinator
             .state
-            .get("context.compact", &self.run.thread_id)?
+            .get("context.compact", &self.run.session_id)?
             .is_some();
         if cost <= threshold && !requested {
             return Ok(());
@@ -232,7 +232,7 @@ impl ContextTurn {
                 bytes >= 1024,
                 "system instructions leave no checkpoint recovery space"
             );
-            candidate = recovery_view(history, bytes, &self.run.thread_id, Some(&self.user.pin))?;
+            candidate = recovery_view(history, bytes, &self.run.session_id, Some(&self.user.pin))?;
             &candidate
         } else {
             &*history
@@ -326,7 +326,7 @@ impl ContextTurn {
         self.coordinator.state.apply(
             "context.compact",
             vec![StateMutation::Delete {
-                key: self.run.thread_id.as_bytes().to_vec(),
+                key: self.run.session_id.as_bytes().to_vec(),
                 expected_revision: None,
             }],
         )?;
@@ -335,7 +335,7 @@ impl ContextTurn {
 
     pub async fn checkpoint_anchor(&self) -> anyhow::Result<CheckpointAnchor> {
         let access = self.coordinator.access(Some(&self.run), Actor::Assistant);
-        let session = self.run.thread_id.clone();
+        let session = self.run.session_id.clone();
         let child = self.run.parent_run_id.as_ref().map(|_| self.run.run_id.clone());
         let (previous, epoch) = self
             .coordinator
@@ -384,7 +384,7 @@ impl ContextTurn {
             } else {
                 CheckpointScope::Session
             },
-            session: self.run.thread_id.clone(),
+            session: self.run.session_id.clone(),
             run: self.run.run_id.clone(),
             history_sequence: sequence,
             expected_previous: previous,

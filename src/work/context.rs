@@ -161,6 +161,7 @@ impl WorkContext {
                 HistoryInput {
                     sources: request.sources.clone(),
                     session,
+                    topic_id: None,
                     event_id: operation.to_string(),
                     scope: Scope::Personal,
                     kind: if request.kind == ContentKind::Input {
