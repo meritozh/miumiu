@@ -6,6 +6,7 @@ import type {
   AttachmentRef,
   ChatSessionSummary,
   ChatStreamEvent,
+  ComposerReplyTarget,
   ConversationEvent,
   DaemonBootstrap,
   EnrichedTurn,
@@ -18,7 +19,10 @@ import type {
   SettingsSnapshot,
   SetupProviderOption,
   StreamingToolEntry,
+  TopicRecord,
+  TopicUpdatedEvent,
   UpdateSettingsRequest,
+  UpdateTopicRequest,
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
@@ -80,6 +84,10 @@ export const settingsSnapshot = signal<SettingsSnapshot | null>(null);
 
 export const activeSessionId = signal<string | null>(null);
 export const turns = signal<EnrichedTurn[]>([]);
+export const sessionTopics = signal<TopicRecord[]>([]);
+export const focusTopicId = signal<string | null>(null);
+export const selectedTopicFilterId = signal<string | null>(null);
+export const replyTarget = signal<ComposerReplyTarget | null>(null);
 export const imageDataUrls = signal<Record<string, string | null>>({});
 
 // Dedicated streaming signals for fine-grained reactivity during token deltas
@@ -121,7 +129,32 @@ export const activeProject = computed<ProjectRecord | null>(() => {
   return pid ? projects().find((p) => p.id === pid) ?? null : null;
 });
 
-export const activeWorkspaceRoot = computed(() => activeProject()?.workspaceRoot || workspaceRoot() || ".");
+export const topicById = computed<Record<string, TopicRecord>>(() => {
+  const map: Record<string, TopicRecord> = {};
+  for (const t of sessionTopics()) map[t.topicId] = t;
+  return map;
+});
+
+export const activeTopic = computed<TopicRecord | null>(() => {
+  const targetId = replyTarget()?.topicId ?? selectedTopicFilterId() ?? focusTopicId();
+  return targetId ? topicById()[targetId] ?? null : null;
+});
+
+export const visibleTurns = computed<EnrichedTurn[]>(() => {
+  const filterId = selectedTopicFilterId();
+  if (!filterId) return turns();
+  return turns().filter((t) => t.topicId === filterId);
+});
+
+export const activeWorkspaceRoot = computed(() => {
+  const topic = activeTopic();
+  if (topic?.workspaceRoot) return topic.workspaceRoot;
+  if (topic?.projectId) {
+    const topicProject = projects().find((p) => p.id === topic.projectId);
+    if (topicProject?.workspaceRoot) return topicProject.workspaceRoot;
+  }
+  return activeProject()?.workspaceRoot || workspaceRoot() || ".";
+});
 export const ungroupedSessions = computed(() => sessions().filter((s) => !s.project_id));
 export const selectableModels = computed(() => models().filter((m) => m.selectable));
 
@@ -278,6 +311,9 @@ const sortSessions = (list: ChatSessionSummary[]) =>
 const sortProjects = (list: ProjectRecord[]) =>
   [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
 
+const sortTopics = (list: TopicRecord[]) =>
+  [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
+
 function upsertSorted<T>(
   sig: { update: (fn: (prev: T[]) => T[]) => void },
   item: T,
@@ -314,14 +350,39 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
     projects.set(sortProjects(payload.value as ProjectRecord[]));
   } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
     sessions.set(sortSessions(payload.value as ChatSessionSummary[]));
+  } else if (payload.event === "topic_updated" && payload.value) {
+    const ev = payload.value as TopicUpdatedEvent;
+    if (ev.sessionId === activeSessionId() && ev.topic?.topicId) {
+      upsertSorted(sessionTopics, ev.topic, (t) => t.topicId, sortTopics);
+      if (ev.source || ev.topic.status === "active") {
+        focusTopicId.set(ev.topic.topicId);
+      }
+    }
   } else if (payload.event === "resync_required") {
     const sid = activeSessionId();
-    if (sid) void loadSessionTurns(sid);
+    if (sid) {
+      void loadSessionTurns(sid);
+      void loadSessionTopics(sid);
+    }
   } else if (payload.event === "conversation" && payload.value) {
     const conv = payload.value as ConversationEvent;
     if (conv.session_id === activeSessionId() && conv.event === "turn_completed" && streamingSessionId() !== conv.session_id) {
       void loadSessionTurns(conv.session_id);
+      void loadSessionTopics(conv.session_id);
     }
+  }
+}
+
+async function loadSessionTopics(sessionId: string): Promise<void> {
+  try {
+    const res = await bridge.listTopics(sessionId);
+    if (activeSessionId() !== sessionId) return;
+    batch(() => {
+      sessionTopics.set(sortTopics(res.topics ?? []));
+      focusTopicId.set(res.focusTopicId ?? null);
+    });
+  } catch {
+    // Keep current view if topic snapshot fails transiently
   }
 }
 
@@ -383,7 +444,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
   if (initialSessionId) {
     stopEventStream?.();
     stopEventStream = bridge.subscribeEvents(initialSessionId, handleRuntimeBridgeEvent);
-    await loadSessionTurns(initialSessionId);
+    await Promise.all([loadSessionTurns(initialSessionId), loadSessionTopics(initialSessionId)]);
   }
 }
 
@@ -417,14 +478,20 @@ export async function selectSession(sessionId: string): Promise<void> {
     settingsOpen.set(false);
     editingRunId.set(null);
     editingText.set("");
-    if (changed) turns.set([]);
+    if (changed) {
+      turns.set([]);
+      sessionTopics.set([]);
+      focusTopicId.set(null);
+      selectedTopicFilterId.set(null);
+      replyTarget.set(null);
+    }
   });
   if (changed) {
     stopEventStream?.();
     stopEventStream = bridge.subscribeEvents(sessionId, handleRuntimeBridgeEvent);
   }
   await withErrorToast(async () => {
-    await loadSessionTurns(sessionId);
+    await Promise.all([loadSessionTurns(sessionId), loadSessionTopics(sessionId)]);
     if (inspectorOpen()) await refreshWorkspaceFiles();
   });
 }
@@ -570,17 +637,60 @@ async function runStreamingTurn(
     resetStreamingState();
     if (activeSessionId() === sid) {
       await withErrorToast(async () => {
-        await loadSessionTurns(sid);
+        await Promise.all([loadSessionTurns(sid), loadSessionTopics(sid)]);
         if (inspectorOpen()) await refreshWorkspaceFiles();
       });
     }
   }
 }
 
+export function setReplyTarget(target: ComposerReplyTarget | null): void {
+  replyTarget.set(target);
+}
+
+export function clearReplyTarget(): void {
+  replyTarget.set(null);
+}
+
+export function replyToTopic(
+  topicId?: string | null,
+  replyToItemId?: string | null,
+  fallbackLabel?: string,
+): void {
+  const topic = topicId ? topicById()[topicId] : undefined;
+  const label = topic?.title || fallbackLabel || topicId || "Referenced message";
+  replyTarget.set({
+    topicId: topicId ?? undefined,
+    replyToItemId: replyToItemId ?? undefined,
+    label,
+  });
+}
+
+export function selectTopicFilter(topicId: string | null): void {
+  selectedTopicFilterId.set(selectedTopicFilterId() === topicId ? null : topicId);
+  if (inspectorOpen()) void refreshWorkspaceFiles();
+}
+
+export function updateTopic(
+  topicId: string,
+  patch: UpdateTopicRequest,
+): Promise<TopicRecord | null> {
+  const sid = activeSessionId();
+  if (!sid) return Promise.resolve(null);
+  return withErrorToast(async () => {
+    const updated = await bridge.updateTopic(sid, topicId, patch);
+    upsertSorted(sessionTopics, updated, (t) => t.topicId, sortTopics);
+    if (updated.status === "active") focusTopicId.set(updated.topicId);
+    if (inspectorOpen()) await refreshWorkspaceFiles();
+    return updated;
+  });
+}
+
 export async function sendMessage(): Promise<void> {
   const sid = activeSessionId();
   const text = composerText().trim();
   const attachments = pendingAttachments();
+  const target = replyTarget();
   if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
 
   await runStreamingTurn(
@@ -590,9 +700,18 @@ export async function sendMessage(): Promise<void> {
     () => {
       composerText.set("");
       pendingAttachments.set([]);
+      replyTarget.set(null);
     },
     async () => {
-      await bridge.sendMessage(sid, { text, attachments }, handleChatStreamEvent);
+      const payload: {
+        text: string;
+        attachments: AttachmentRef[];
+        topicId?: string;
+        replyToItemId?: string;
+      } = { text, attachments };
+      if (target?.topicId) payload.topicId = target.topicId;
+      if (target?.replyToItemId) payload.replyToItemId = target.replyToItemId;
+      await bridge.sendMessage(sid, payload, handleChatStreamEvent);
       const now = Date.now();
       sessions.update((prev) =>
         sortSessions(
@@ -734,11 +853,13 @@ export async function toggleInspector(): Promise<void> {
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {
   if (queryOverride !== undefined) workspaceFileQuery.set(queryOverride);
   await withErrorToast(async () => {
+    const topic = activeTopic();
     workspaceFiles.set(
       await bridge.listWorkspaceFiles(
-        activeProject()?.id ?? null,
+        topic?.workspaceRoot ? null : activeProject()?.id ?? null,
         activeSessionId(),
         workspaceFileQuery().trim() || null,
+        topic?.topicId ?? null,
       ),
     );
   });

@@ -184,6 +184,7 @@ pub(crate) struct Admission {
     pub fresh: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn enqueue(
     _origin: crate::daemon::HumanMessageOrigin,
     state: &StateStore,

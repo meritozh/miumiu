@@ -6,6 +6,9 @@ interface StubOptions {
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
   settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
+  initialTurns?: Record<string, unknown>[];
+  initialTopics?: Record<string, unknown>[];
+  initialFocusTopicId?: string | null;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -30,7 +33,17 @@ function createNativeStubs(opts: StubOptions) {
   let needsSetup = opts.needsSetup;
   let skippedSetup = false;
   let submittedSetup: Record<string, unknown> | null = null;
-  const sentMessages: { sessionId: string; text: string; attachments?: unknown[] }[] = [];
+  const sentMessages: {
+    sessionId: string;
+    text: string;
+    attachments?: unknown[];
+    topicId?: string;
+    replyToItemId?: string;
+  }[] = [];
+  const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
+  let topics = [...(opts.initialTopics ?? [])];
+  let focusTopicId = opts.initialFocusTopicId ?? (topics[0]?.topicId as string | undefined) ?? null;
+  let eventListener: ((evJson: string) => void) | null = null;
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
@@ -81,6 +94,25 @@ function createNativeStubs(opts: StubOptions) {
 
   const daemonRequest = (method: string, path: string, payloadJson?: string | null) => {
     const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
+    if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
+      return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
+    }
+    const patchTopicMatch = path.match(/^\/v1\/sessions\/[^/]+\/topics\/([^/]+)$/);
+    if (method === "PATCH" && patchTopicMatch) {
+      const topicId = decodeURIComponent(patchTopicMatch[1]);
+      topicPatches.push({ topicId, patch: body });
+      topics = topics.map((t) => {
+        if (t.topicId !== topicId) return t;
+        const next: Record<string, unknown> = { ...t, revision: Number(t.revision ?? 1) + 1 };
+        if (body.title !== undefined) next.title = body.title;
+        if (body.workspaceRoot !== undefined) next.workspaceRoot = body.workspaceRoot;
+        if (body.projectId !== undefined) next.projectId = body.projectId;
+        if (body.status !== undefined) next.status = body.status;
+        return next;
+      });
+      const updated = topics.find((t) => t.topicId === topicId);
+      return JSON.stringify(updated ?? { topicId });
+    }
     if (method === "GET" && path.startsWith("/v1/workspace/files")) {
       return JSON.stringify({ files: ["README.md"] });
     }
@@ -138,11 +170,22 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.connectBootstrap": () => JSON.stringify({ bootstrap, settings }),
         "MiuMiuNative.daemonRequest": daemonRequest,
-        "MiuMiuNative.loadSession": (sessionId: string) => JSON.stringify({ sessionId, turns: [] }),
-        "MiuMiuNative.subscribeEvents": () => null,
+        "MiuMiuNative.loadSession": (sessionId: string) =>
+          JSON.stringify({ sessionId, turns: opts.initialTurns ?? [] }),
+        "MiuMiuNative.subscribeEvents": (_sessionId: string, onEvent: (ev: string) => void) => {
+          eventListener = onEvent;
+          return () => {
+            if (eventListener === onEvent) eventListener = null;
+          };
+        },
         "MiuMiuNative.readImageDataUrl": () => null,
         "MiuMiuNative.sendMessage": (sessionId: string, payloadJson: string, onEvent: (ev: string) => void) => {
-          const payload = JSON.parse(payloadJson) as { text: string; attachments?: unknown[] };
+          const payload = JSON.parse(payloadJson) as {
+            text: string;
+            attachments?: unknown[];
+            topicId?: string;
+            replyToItemId?: string;
+          };
           sentMessages.push({ sessionId, ...payload });
           onEvent(JSON.stringify({ type: "done", requestId: "req-1" }));
           return JSON.stringify({ requestId: "req-1", replay: false });
@@ -152,6 +195,10 @@ function createNativeStubs(opts: StubOptions) {
     getSubmittedSetup: () => submittedSetup,
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
+    getTopicPatches: () => topicPatches,
+    emitRuntimeEvent: (payload: Record<string, unknown>) => {
+      eventListener?.(JSON.stringify({ type: "runtime", data: { sequence: 1, payload } }));
+    },
   };
 }
 
@@ -268,4 +315,143 @@ test("blocks message submission without clearing composer when provider is authe
   await app.press("id:send-btn");
   expect(stubs.getSentMessages().length).toBe(1);
   expect(stubs.getSentMessages()[0].text).toBe("Hello before route");
+});
+
+test("displays topic badges, reply-to-topic composer pill, inspector workspace override, and live topic_updated events", async () => {
+  const topicA = "11111111-1111-4111-8111-111111111111";
+  const topicB = "22222222-2222-4222-8222-222222222222";
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    initialTopics: [
+      {
+        topicId: topicA,
+        sessionId: "sess-1",
+        revision: 1,
+        title: "Storage Refactor",
+        status: "active",
+        linkedWorks: ["work_1"],
+        pendingAttention: null,
+        createdAtTs: 100,
+        updatedAtTs: 200,
+      },
+      {
+        topicId: topicB,
+        sessionId: "sess-1",
+        revision: 1,
+        title: "UI Polish",
+        status: "waiting_user",
+        linkedWorks: [],
+        pendingAttention: { prompt: "Confirm dark theme contrast" },
+        createdAtTs: 150,
+        updatedAtTs: 250,
+      },
+    ],
+    initialFocusTopicId: topicA,
+    initialTurns: [
+      {
+        schemaVersion: 1,
+        sessionId: "sess-1",
+        runId: "run-a",
+        runKind: "chat",
+        topicId: topicA,
+        status: "completed",
+        disposition: "visible",
+        startedAtTs: 100,
+        completedAtTs: 110,
+        items: [
+          {
+            itemId: "item-a-user",
+            sequence: 1,
+            revision: 1,
+            status: "completed",
+            startedAtTs: 100,
+            content: { type: "user_message", text: "Refactor storage layer" },
+          },
+          {
+            itemId: "item-a-assistant",
+            sequence: 2,
+            revision: 1,
+            status: "completed",
+            startedAtTs: 105,
+            content: { type: "assistant_message", text: "Storage plan ready." },
+          },
+        ],
+        artifacts: [],
+      },
+      {
+        schemaVersion: 1,
+        sessionId: "sess-1",
+        runId: "run-b-notice",
+        runKind: "chat",
+        topicId: topicB,
+        status: "completed",
+        disposition: "visible",
+        startedAtTs: 200,
+        completedAtTs: 201,
+        items: [
+          {
+            itemId: "item-b-notice",
+            sequence: 3,
+            revision: 1,
+            status: "completed",
+            startedAtTs: 200,
+            content: { type: "notice", level: "info", text: "Work needs answer on theme contrast" },
+          },
+        ],
+        artifacts: [],
+      },
+    ],
+  });
+
+  await app.waitFor(`id:turn-topic-badge-run-a`);
+  expect(app.texts()).toContain("Storage Refactor");
+  expect(app.texts()).toContain("UI Polish");
+
+  // Click Reply to topic on the work notice card -> populates composer reply pill
+  await app.press("id:reply-notice-item-b-notice");
+  await app.waitFor("id:composer-reply-pill");
+  expect(app.texts()).toContain("Replying to: UI Polish");
+
+  // Submit message -> sends explicit topicId + replyToItemId and clears pill
+  await app.type("id:composer-input", "Use high contrast");
+  await app.press("id:send-btn");
+  await app.waitFor("id:composer-reply-pill", { state: "gone" });
+  expect(stubs.getSentMessages().length).toBe(1);
+  expect(stubs.getSentMessages()[0].topicId).toBe(topicB);
+  expect(stubs.getSentMessages()[0].replyToItemId).toBe("item-b-notice");
+
+  // Open inspector -> filter by Topic A and set workspace override
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("id:inspector-topics-section");
+  expect(app.texts()).toContain("Attention: Confirm dark theme contrast");
+
+  await app.press(`id:inspector-topic-ws-toggle-${topicA}`);
+  await app.waitFor(`id:inspector-topic-ws-input-${topicA}`);
+  await app.type(`id:inspector-topic-ws-input-${topicA}`, "/tmp/topic-a-ws");
+  await app.press(`id:inspector-topic-ws-save-${topicA}`);
+  await app.waitFor(`id:inspector-topic-ws-label-${topicA}`);
+  expect(stubs.getTopicPatches().length).toBe(1);
+  expect(stubs.getTopicPatches()[0].topicId).toBe(topicA);
+  expect(stubs.getTopicPatches()[0].patch.workspaceRoot).toBe("/tmp/topic-a-ws");
+
+  // Live topic_updated SSE event updates title immediately
+  stubs.emitRuntimeEvent({
+    event: "topic_updated",
+    value: {
+      sessionId: "sess-1",
+      topic: {
+        topicId: topicA,
+        sessionId: "sess-1",
+        revision: 3,
+        title: "Storage Refactor v2",
+        status: "active",
+        workspaceRoot: "/tmp/topic-a-ws",
+        createdAtTs: 100,
+        updatedAtTs: 300,
+      },
+      source: "model_router",
+    },
+  });
+  await app.waitFor("Storage Refactor v2");
+  expect(app.texts()).toContain("Storage Refactor v2");
 });

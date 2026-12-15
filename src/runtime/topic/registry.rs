@@ -19,24 +19,9 @@ pub const MAX_ACTIVE_TOPICS_BOARD_BYTES: usize = 2048;
 const MAX_TITLE_BYTES: usize = 80;
 const CAS_MAX_RETRIES: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionTopicsSnapshot {
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_topic_id: Option<TopicId>,
-    #[serde(default)]
-    pub topics: Vec<TopicRecord>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TopicEvent {
-    pub session_id: String,
-    pub topic: TopicRecord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<TopicRouteSource>,
-}
+pub use miumiu_contracts::daemon::{
+    SessionTopicsResponse as SessionTopicsSnapshot, TopicUpdatedEvent as TopicEvent,
+};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicPatch {

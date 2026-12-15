@@ -84,6 +84,7 @@ pub(crate) struct DispatchObservation {
 }
 
 impl DispatchObservation {
+    #[cfg(test)]
     pub(crate) fn candidate_delta_tokens(&self) -> Option<i64> {
         self.candidate_delta_tokens
     }

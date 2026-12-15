@@ -101,7 +101,12 @@ async fn run(cli: Cli) -> Result<()> {
         .init();
 
     match cli.command {
-        Commands::Chat => run_chat().await,
+        Commands::Chat {
+            session,
+            topic,
+            reply_to,
+            message,
+        } => run_chat(session, topic, reply_to, message).await,
         Commands::Desktop => {
             unreachable!("handled before tokio runtime starts")
         }
@@ -126,14 +131,81 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn run_chat() -> Result<()> {
+fn print_session_topics(snapshot: &miumiu::daemon::protocol::SessionTopicsResponse) {
+    if snapshot.topics.is_empty() {
+        println!("No topics in session {}.", snapshot.session_id);
+        return;
+    }
+    for topic in &snapshot.topics {
+        let focus = if snapshot.focus_topic_id == Some(topic.topic_id) {
+            "*"
+        } else {
+            " "
+        };
+        let status = match topic.status {
+            miumiu_contracts::topic::TopicStatus::Active => "active",
+            miumiu_contracts::topic::TopicStatus::WaitingUser => "waiting_user",
+            miumiu_contracts::topic::TopicStatus::Suspended => "suspended",
+            miumiu_contracts::topic::TopicStatus::Resolved => "resolved",
+        };
+        let mut extras = Vec::new();
+        if !topic.linked_works.is_empty() {
+            extras.push(format!("works={}", topic.linked_works.len()));
+        }
+        if let Some(ref ws) = topic.workspace_root {
+            extras.push(format!("ws={ws}"));
+        }
+        if let Some(ref attn) = topic.pending_attention {
+            extras.push(format!("attention={}", attn.prompt));
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", extras.join(", "))
+        };
+        println!("{focus} {} [{status}] {}{suffix}", topic.topic_id, topic.title);
+    }
+}
+
+async fn run_chat(
+    session_override: Option<String>,
+    topic_override: Option<String>,
+    mut reply_to_override: Option<String>,
+    one_shot_message: Option<String>,
+) -> Result<()> {
+    let mut pinned_topic = topic_override
+        .as_deref()
+        .map(|raw| raw.parse::<miumiu_core::TopicId>())
+        .transpose()
+        .context("invalid --topic value")?;
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
     let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-    let session_id = client.bootstrap().await?.default_session_id;
+    let session_id = match session_override {
+        Some(sid) => sid,
+        None => client.bootstrap().await?.default_session_id,
+    };
+
+    if let Some(message) = one_shot_message {
+        let mut submission = daemon_client::ChatSubmission::new(message.clone(), message);
+        submission.topic_id = pinned_topic;
+        submission.reply_to_item_id = reply_to_override;
+        match client.submit_chat(&session_id, &submission).await? {
+            daemon_client::ChatResponse::Stream { events, .. } => {
+                print_daemon_agent_output(events).await?;
+            }
+            daemon_client::ChatResponse::Existing(_) => {
+                anyhow::bail!("unexpected replay receipt for new chat turn");
+            }
+        }
+        return Ok(());
+    }
 
     println!("miumiu chat — session {session_id}");
-    println!("Type your message and press Enter. Ctrl+C to exit.\n");
+    if let Some(tid) = pinned_topic {
+        println!("pinned topic: {tid}");
+    }
+    println!("Type your message and press Enter. Commands: /topics, /topic <id|auto>, /reply <item_id>, /quit.\n");
 
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
@@ -147,7 +219,41 @@ async fn run_chat() -> Result<()> {
         if matches!(input, "/quit" | "/exit") {
             break;
         }
-        let submission = daemon_client::ChatSubmission::new(input.into(), input.into());
+        if input == "/topics" {
+            let snapshot = client.list_topics(&session_id).await?;
+            print_session_topics(&snapshot);
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/topic ") {
+            let target = rest.trim();
+            if target.eq_ignore_ascii_case("auto") || target.is_empty() {
+                pinned_topic = None;
+                println!("topic routing set to auto");
+            } else {
+                match target.parse::<miumiu_core::TopicId>() {
+                    Ok(tid) => {
+                        pinned_topic = Some(tid);
+                        println!("pinned topic: {tid}");
+                    }
+                    Err(e) => eprintln!("invalid topic id: {e}"),
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = input.strip_prefix("/reply ") {
+            let target = rest.trim();
+            if target.is_empty() || target.eq_ignore_ascii_case("clear") {
+                reply_to_override = None;
+                println!("cleared reply-to anchor");
+            } else {
+                reply_to_override = Some(target.to_string());
+                println!("next message will reply to item {target}");
+            }
+            continue;
+        }
+        let mut submission = daemon_client::ChatSubmission::new(input.into(), input.into());
+        submission.topic_id = pinned_topic;
+        submission.reply_to_item_id = reply_to_override.take();
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
                 print_daemon_agent_output(events).await?;
@@ -607,11 +713,19 @@ async fn run_context_at(
 ) -> Result<()> {
     use miumiu::runtime::context::{ContextReadRequest, ContextSourcePage};
     use miumiu::transport::cli::ContextCommands;
+    let client = daemon_client::DaemonClient::connect_or_start(paths).await?;
     let request = match subcommand {
         ContextCommands::History { session, after, limit } => ContextReadRequest::History { session, after, limit },
         ContextCommands::Source { session, sequence, offset, limit } => ContextReadRequest::Source { session, sequence, offset, limit },
+        ContextCommands::Topics { session, json } => {
+            let snapshot = client.list_topics(&session).await?;
+            if json {
+                return print_json(&snapshot);
+            }
+            print_session_topics(&snapshot);
+            return Ok(());
+        }
     };
-    let client = daemon_client::DaemonClient::connect_or_start(paths).await?;
     let result: Value = client.post_json("/context/read", &request).await?;
     if let Ok(source) = serde_json::from_value::<ContextSourcePage>(result.clone()) {
         print_json(&json!({
