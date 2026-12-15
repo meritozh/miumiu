@@ -164,6 +164,7 @@ pub(crate) struct WorkIntake {
     pub(super) runtime: Arc<WorkRuntime>,
     pub(super) context: Arc<ContextCoordinator>,
     pub(super) gate: tokio::sync::Mutex<()>,
+    pub(super) notice_gate: tokio::sync::Mutex<()>,
 }
 impl WorkIntake {
     pub(crate) fn new(runtime: Arc<WorkRuntime>, context: Arc<ContextCoordinator>) -> Arc<Self> {
@@ -173,6 +174,7 @@ impl WorkIntake {
             runtime,
             context,
             gate: tokio::sync::Mutex::new(()),
+            notice_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -701,14 +703,28 @@ impl WorkIntake {
     }
 
     /// Synchronizes `TopicRecord.pending_attention` when a background `Work`
-    /// enters `NeedsAnswer`, `Reviewable`, or `NeedsRecovery`. Delivers the
-    /// structured `Notice` immediately when `session_busy` is false, or buffers
-    /// it durably until the active foreground turn commits when busy.
+    /// enters `NeedsAnswer`, `Reviewable`, or `NeedsRecovery`. Evaluates session
+    /// busyness under `notice_gate` so busy-to-idle transitions cannot strand a
+    /// buffered `PendingWorkNotice` after a foreground flush completes.
     pub(crate) async fn notify_work_state(
         &self,
         work_id: WorkId,
         session_busy: bool,
     ) -> anyhow::Result<bool> {
+        self.notify_work_state_with(work_id, |_| async move { session_busy })
+            .await
+    }
+
+    pub(crate) async fn notify_work_state_with<F, Fut>(
+        &self,
+        work_id: WorkId,
+        is_session_busy: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let _notice_guard = self.notice_gate.lock().await;
         let state = &self.runtime.store.state;
         let Some(entry) = state.get(DIALOGUE_NS, work_origin_key(work_id))? else {
             return Ok(false);
@@ -772,6 +788,7 @@ impl WorkIntake {
             ))
         );
         let at_ts = super::runtime::now_ms();
+        let session_busy = is_session_busy(binding.session_id.clone()).await;
 
         if session_busy {
             let pending_key = pending_return_key(&binding.session_id, work_id);
@@ -815,8 +832,25 @@ impl WorkIntake {
     }
 
     /// Delivers all buffered work return notices for `session_id` after a busy
-    /// foreground turn commits.
+    /// foreground turn releases its active guards and transitions to idle.
     pub(crate) async fn flush_pending_notices(&self, session_id: &str) -> anyhow::Result<usize> {
+        let _notice_guard = self.notice_gate.lock().await;
+        self.flush_pending_notices_locked(session_id).await
+    }
+
+    pub(crate) async fn flush_pending_notices_if_idle(
+        &self,
+        session_id: &str,
+        is_busy: impl FnOnce() -> bool,
+    ) -> anyhow::Result<usize> {
+        let _notice_guard = self.notice_gate.lock().await;
+        if is_busy() {
+            return Ok(0);
+        }
+        self.flush_pending_notices_locked(session_id).await
+    }
+
+    async fn flush_pending_notices_locked(&self, session_id: &str) -> anyhow::Result<usize> {
         let state = &self.runtime.store.state;
         let prefix = pending_return_prefix(session_id);
         let entries = state.scan_prefix(DIALOGUE_NS, prefix.as_bytes(), 32)?;

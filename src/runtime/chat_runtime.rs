@@ -658,8 +658,14 @@ impl SessionAgent {
         model_parts: Vec<ChatContentPart>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.execution.is_none(), "ordinary chat cannot start work execution");
-        let guard = self.prompt_lock.lock().await;
-        self.run_prepared_locked(prepared, model_parts, guard).await
+        let mut idle_flush = IdleNoticeFlushGuard::new(self);
+        let outcome = {
+            let guard = self.prompt_lock.lock().await;
+            self.run_prepared_locked(prepared, model_parts, guard).await
+        };
+        idle_flush.disarm();
+        self.flush_deferred_work_notices_if_idle().await;
+        outcome
     }
 
     pub(crate) fn try_lock_history(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
@@ -672,6 +678,22 @@ impl SessionAgent {
     }
 
     pub(crate) async fn run_queued(
+        &self,
+        prepared: PreparedChatTurn,
+        input: crate::harness::inbox::InputEnvelope,
+        stop: tokio_util::sync::CancellationToken,
+        change: tokio::sync::watch::Receiver<u64>,
+    ) -> anyhow::Result<()> {
+        let mut idle_flush = IdleNoticeFlushGuard::new(self);
+        let outcome = self
+            .run_queued_inner(prepared, input, stop, change)
+            .await;
+        idle_flush.disarm();
+        self.flush_deferred_work_notices_if_idle().await;
+        outcome
+    }
+
+    async fn run_queued_inner(
         &self,
         mut prepared: PreparedChatTurn,
         input: crate::harness::inbox::InputEnvelope,
@@ -717,6 +739,24 @@ impl SessionAgent {
                 biased;
                 _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
                 status = change.changed() => status?,
+            }
+        }
+    }
+
+    async fn flush_deferred_work_notices_if_idle(&self) {
+        #[cfg(feature = "feature-work")]
+        if self.execution.is_none() {
+            if let Some(intake) = self.work_intake.get() {
+                if let Err(error) = intake
+                    .flush_pending_notices_if_idle(&self.session_id, || self.is_busy())
+                    .await
+                {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        %error,
+                        "failed to flush deferred work return notices"
+                    );
+                }
             }
         }
     }
@@ -869,14 +909,6 @@ impl SessionAgent {
             }
         }
         let _ = self.conversation_tx.send(terminal_event);
-        #[cfg(feature = "feature-work")]
-        if self.execution.is_none() {
-            if let Some(intake) = self.work_intake.get() {
-                if let Err(error) = intake.flush_pending_notices(&self.session_id).await {
-                    tracing::warn!(session = %self.session_id, %error, "failed to flush deferred work return notices");
-                }
-            }
-        }
         match (execution_error, finalization.err()) {
             (None, None) => Ok(()),
             (Some(e), None) | (None, Some(e)) => Err(e),
@@ -1151,6 +1183,50 @@ impl Drop for ActiveTurnGuard<'_> {
         let mut active = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         if active.as_ref().is_some_and(|a| Arc::ptr_eq(&a.turn.abort_handle(), &self.abort_handle)) {
             *active = None;
+        }
+    }
+}
+
+struct IdleNoticeFlushGuard<'a> {
+    session: &'a SessionAgent,
+    armed: bool,
+}
+
+impl<'a> IdleNoticeFlushGuard<'a> {
+    fn new(session: &'a SessionAgent) -> Self {
+        Self {
+            session,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for IdleNoticeFlushGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(feature = "feature-work")]
+        if self.session.execution.is_none() && !self.session.is_busy() {
+            if let (Some(intake), Ok(handle)) = (
+                self.session.work_intake.get().cloned(),
+                tokio::runtime::Handle::try_current(),
+            ) {
+                let sid = self.session.session_id.clone();
+                handle.spawn(async move {
+                    if let Err(error) = intake.flush_pending_notices(&sid).await {
+                        tracing::warn!(
+                            session = %sid,
+                            %error,
+                            "failed to flush deferred work return notices on turn drop"
+                        );
+                    }
+                });
+            }
         }
     }
 }

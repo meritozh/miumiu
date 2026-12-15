@@ -81,23 +81,16 @@ impl WorkDriver {
         let Some(intake) = self.intake.get() else {
             return;
         };
-        let session_busy = match self
-            .runtime
-            .store
-            .state
-            .get(super::intake::DIALOGUE_NS, format!("origin/{work_id}"))
-        {
-            Ok(Some(entry)) => match entry.value.get("session_id").and_then(|v| v.as_str()) {
-                Some(session_id) => self
-                    .sessions
-                    .get_session(session_id)
+        let sessions = self.sessions.clone();
+        if let Err(error) = intake
+            .notify_work_state_with(work_id, move |session_id| async move {
+                sessions
+                    .get_session(&session_id)
                     .await
-                    .is_some_and(|s| s.is_busy()),
-                None => false,
-            },
-            _ => false,
-        };
-        if let Err(error) = intake.notify_work_state(work_id, session_busy).await {
+                    .is_some_and(|s| s.is_busy())
+            })
+            .await
+        {
             tracing::warn!(%work_id, %error, "failed to deliver work attention return notice");
         }
     }

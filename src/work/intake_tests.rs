@@ -431,3 +431,122 @@ async fn multi_topic_work_dialogue_v2_preserves_sibling_associations_and_busy_re
         .as_ref()
         .is_some_and(|a| a.prompt.contains("needs recovery")));
 }
+
+#[tokio::test]
+async fn busy_to_idle_handoff_never_strands_deferred_work_return_notices() {
+    use crate::daemon::testing::human_turn_with_topic;
+
+    let f = Fixture::new();
+    let (runtime, context, intake) = setup(&f);
+    let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+    context.attach_topics(topics.clone());
+    let features = integration_tests::features();
+    let dir = f.dir.path().canonicalize().unwrap();
+
+    let topic_a = topics
+        .create_topic(
+            "race-sess",
+            "Background Audit".into(),
+            None,
+            None,
+            miumiu_contracts::topic::TopicRouteSource::ColdStart,
+        )
+        .unwrap();
+
+    let h = human_turn_with_topic(
+        &context,
+        "race-sess",
+        Some(topic_a.topic_id),
+        &format!("Run the background audit in `{}`", dir.display()),
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    let work_id = success(
+        &intake
+            .submit(
+                h.turn.user_turn().unwrap(),
+                IntakeProposal {
+                    items: vec![creation(&f, "audit")],
+                },
+            )
+            .await
+            .unwrap()[0],
+    )
+    .work_id;
+    drop(h);
+
+    let round = f.start(work_id);
+    f.propose(
+        &round,
+        f.report(
+            &round,
+            ReportNext::NeedDecision {
+                child: None,
+                question: "Approve schema lock?".into(),
+                choices: vec!["yes".into(), "no".into()],
+            },
+            vec![],
+        ),
+    )
+    .unwrap();
+    f.finish(&round, RoundOutcome::Succeeded).unwrap();
+    assert_eq!(f.view(work_id).phase, WorkPhase::NeedsAnswer);
+
+    // 1. Simulate the race where WorkDriver starts notifying while `busy` is true,
+    // and the foreground turn simultaneously flips `busy` -> false and calls
+    // `flush_pending_notices_if_idle`. Even if `notify_task` buffers using a stale
+    // `busy = true` snapshot captured inside `notice_gate`, `flush_task` runs strictly
+    // after `notify_task` releases `notice_gate` and drains the buffered notice.
+    let busy_for_notify = true;
+    let busy_for_flush = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let entered_check = Arc::new(tokio::sync::Notify::new());
+    let release_check = Arc::new(tokio::sync::Notify::new());
+
+    let intake_bg = intake.clone();
+    let entered_bg = entered_check.clone();
+    let release_bg = release_check.clone();
+    let notify_task = tokio::spawn(async move {
+        intake_bg
+            .notify_work_state_with(work_id, move |_| async move {
+                entered_bg.notify_one();
+                release_bg.notified().await;
+                busy_for_notify
+            })
+            .await
+            .unwrap()
+    });
+
+    entered_check.notified().await;
+
+    let intake_fg = intake.clone();
+    let busy_fg = busy_for_flush.clone();
+    let flush_task = tokio::spawn(async move {
+        busy_fg.store(false, std::sync::atomic::Ordering::SeqCst);
+        intake_fg
+            .flush_pending_notices_if_idle("race-sess", || {
+                busy_fg.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .await
+            .unwrap()
+    });
+    tokio::task::yield_now().await;
+
+    release_check.notify_one();
+    let delivered_direct = notify_task.await.unwrap();
+    let flushed_count = flush_task.await.unwrap();
+    assert!(!delivered_direct, "notify observed busy=true and buffered");
+    assert_eq!(
+        flushed_count, 1,
+        "serialized idle flush must drain the buffered notice immediately after notice_gate releases"
+    );
+
+    let _ = runtime;
+    let turns = context.conversation("race-sess").await.unwrap();
+    assert!(
+        turns
+            .iter()
+            .any(|t| t.topic_id == Some(topic_a.topic_id) && t.run_id.starts_with("work-return-")),
+        "foreground session must contain the delivered work return notice with none left stranded"
+    );
+}

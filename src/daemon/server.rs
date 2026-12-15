@@ -2785,11 +2785,11 @@ async fn chat_handler(
     }
     let input = admitted.record;
     let stop = runtime.queue_stop.clone();
-    let wake = session.subscribe_queue();
     if kind != InputKind::Followup {
         let mut response = (StatusCode::ACCEPTED, Json(json!({ "input": input.receipt }))).into_response();
         let _ = insert_header(response.headers_mut(), DAEMON_REQUEST_ID_HEADER, &input.receipt.request_id);
         if kind == InputKind::Steer && admitted.fresh {
+            let wake = session.subscribe_queue();
             runtime.spawn_tracked(async move {
                 let _permit = _permit;
                 if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
@@ -2799,6 +2799,7 @@ async fn chat_handler(
         }
         return response;
     }
+    let wake = session.subscribe_queue();
     let accepted = receipt_only.then(|| json!({ "request": receipt, "input": input.receipt, "phase": "accepted" }));
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let (run_id, subscriber, transport_context) = (prepared.run_context().run_id.clone(), prepared.subscribe(), runtime.context.clone());
