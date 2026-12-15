@@ -2,6 +2,7 @@
 //! holds ephemeral execution state and caches, never a second history.
 mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};
+pub(crate) mod planner;
 mod recovery;
 mod session_index;
 #[cfg(test)]
@@ -477,6 +478,14 @@ impl ContextCoordinator {
     }
 
     pub async fn request_compaction(&self, session: &str) -> anyhow::Result<bool> {
+        self.request_topic_compaction(session, None).await
+    }
+
+    pub async fn request_topic_compaction(
+        &self,
+        session: &str,
+        topic_id: Option<miumiu_core::TopicId>,
+    ) -> anyhow::Result<bool> {
         let session_owned = session.to_owned();
         let position = self
             .call(self.access(None, Actor::System), move |store| {
@@ -486,7 +495,11 @@ impl ContextCoordinator {
         if position == 0 {
             return Ok(false);
         }
-        self.state.put("context.compact", session, serde_json::json!(true))?;
+        let key = match topic_id {
+            Some(tid) => format!("{session}:{tid}"),
+            None => session.to_owned(),
+        };
+        self.state.put("context.compact", key, serde_json::json!(true))?;
         Ok(true)
     }
 

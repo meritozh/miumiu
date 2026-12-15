@@ -9,6 +9,7 @@ use miumiu_contracts::model::{ModelMessage, ModelToolDefinition};
 pub struct ContextTurn {
     step_inputs: std::sync::Mutex<Option<crate::harness::inbox::StepBatch>>,
     pub(crate) attempt: std::sync::RwLock<Option<crate::harness::native::NativeAttempt>>,
+    route_decision: std::sync::RwLock<Option<miumiu_contracts::topic::TopicRouteDecision>>,
     pub(super) user_turn: std::sync::OnceLock<super::UserTurnHandle>,
     pub(crate) coordinator: Arc<ContextCoordinator>,
     pub run: RunContext,
@@ -139,6 +140,20 @@ impl ContextTurn {
         self.attempt.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub(crate) fn set_route_decision(
+        &self,
+        decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+    ) {
+        *self.route_decision.write().unwrap_or_else(|e| e.into_inner()) = decision;
+    }
+
+    pub(crate) fn route_decision(&self) -> Option<miumiu_contracts::topic::TopicRouteDecision> {
+        self.route_decision
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(super) fn new(
         coordinator: Arc<ContextCoordinator>,
         run: RunContext,
@@ -152,6 +167,7 @@ impl ContextTurn {
         let last_source = Some(user.pin.clone());
         Arc::new(Self {
             attempt: Default::default(),
+            route_decision: Default::default(),
             step_inputs: Default::default(),
             user_turn: std::sync::OnceLock::new(),
             coordinator,

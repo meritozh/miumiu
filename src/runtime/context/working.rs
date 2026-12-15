@@ -84,6 +84,10 @@ pub(crate) struct DispatchObservation {
 }
 
 impl DispatchObservation {
+    pub(crate) fn candidate_delta_tokens(&self) -> Option<i64> {
+        self.candidate_delta_tokens
+    }
+
     pub(crate) fn mark_first_token(&mut self) {
         self.ttft_ms
             .get_or_insert_with(|| self.started.elapsed().as_millis() as u64);
@@ -550,13 +554,41 @@ impl ContextTurn {
         let generation = self.coordinator.dispatch_generation;
         let shadow = self.coordinator.shadow_planner.load(Ordering::Relaxed);
         let access = self.coordinator.access(Some(&self.run), Actor::System);
+        let shadow_legacy_tokens = if shadow && self.run.topic_id.is_some() {
+            self.coordinator
+                .restore_available_window(
+                    &self.run.session_id,
+                    super::recovery::MAX_RESTORE_BYTES,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .ok()
+                .and_then(|legacy| {
+                    let legacy_bytes = serialized_len(&legacy).ok()?;
+                    Some(super::window::estimate_window_tokens(
+                        system_tool_bytes,
+                        legacy_bytes,
+                        legacy.len(),
+                    ) as u64)
+                })
+        } else {
+            None
+        };
         match self
             .coordinator
             .blocking
             .run(move || -> Result<DispatchObservation> {
                 let prefix = working_identity(&db, &access)?;
                 let dispatch_key = format!("{prefix}/dispatch");
-                let candidate_delta_tokens = if shadow {
+                let candidate_delta_tokens = if let Some(legacy_tokens) = shadow_legacy_tokens {
+                    Some(
+                        (i128::from(estimated_tokens) - i128::from(legacy_tokens))
+                            .clamp(i64::MIN.into(), i64::MAX.into())
+                            as i64,
+                    )
+                } else if shadow {
                     load_snapshot(&db, &state, &access, None)
                         .and_then(|opt| {
                             opt.map(|snap| -> Result<i64> {

@@ -231,6 +231,7 @@ pub(crate) async fn run_work(
                     model_parts: parts.clone(),
                     canonical_user_parts: parts,
                     initial_turn,
+                    route_decision: None,
                     work: Some(input),
                 },
                 &turn,
@@ -339,6 +340,7 @@ struct TurnExecutionInput {
     model_parts: Vec<ChatContentPart>,
     canonical_user_parts: Vec<ChatContentPart>,
     initial_turn: ConversationTurnRecord,
+    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
 }
 
 impl PreparedChatTurn {
@@ -730,17 +732,20 @@ impl SessionAgent {
             route_decision,
             ..
         } = prepared;
-        if context.topic_id.is_none() {
+        let resolved_decision = if context.topic_id.is_none() {
             let user_text = content_parts_text(&canonical_user_parts);
             let decision = self
                 .route_inbound_topic(&user_text, None, initial_turn.reply_to_item_id.clone())
                 .await?;
             context.topic_id = Some(decision.focus_topic_id);
             initial_turn.topic_id = Some(decision.focus_topic_id);
-        } else if initial_turn.topic_id.is_none() {
-            initial_turn.topic_id = context.topic_id;
-        }
-        let _ = route_decision;
+            Some(decision)
+        } else {
+            if initial_turn.topic_id.is_none() {
+                initial_turn.topic_id = context.topic_id;
+            }
+            route_decision
+        };
         if let (Some(topic_id), Some(first_item)) = (initial_turn.topic_id, initial_turn.items.first()) {
             let _ = self
                 .topics
@@ -797,6 +802,7 @@ impl SessionAgent {
                 model_parts: parts,
                 canonical_user_parts,
                 initial_turn,
+                route_decision: resolved_decision,
             },
             &agent_turn,
         )
@@ -863,6 +869,10 @@ impl SessionAgent {
         ensure_turn_not_aborted(agent_turn)?;
         let (history, epoch) = if input.work.is_some() {
             self.context.restore_before_execution(run.context()).await?
+        } else if run.context().topic_id.is_some() {
+            self.context
+                .restore_turn_window_with_topic(run.context(), input.route_decision.as_ref())
+                .await?
         } else {
             self.context.restore_window_at_epoch(&self.session_id).await?
         };
@@ -877,14 +887,17 @@ impl SessionAgent {
                 .begin_execution(frame, &execution_handle, input.initial_turn, Some(self.conversation_tx.clone()))
                 .await?
         } else {
-            self.context
+            let ctx = self
+                .context
                 .begin_turn(
                     run.context().clone(),
                     input.canonical_user_parts.clone(),
                     input.initial_turn,
                     Some(self.conversation_tx.clone()),
                 )
-                .await?
+                .await?;
+            ctx.set_route_decision(input.route_decision);
+            ctx
         };
         context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
         let _human_lease = input

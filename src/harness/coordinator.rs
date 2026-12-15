@@ -490,6 +490,15 @@ impl AttemptCoordinator {
                     topic_id: req.run.topic_id,
                 },
             );
+            if let Some(focus_topic_id) = req.run.topic_id {
+                if let Some(board) = req.context.coordinator.render_ephemeral_topics_board(
+                    &req.run.session_id,
+                    focus_topic_id,
+                    &std::collections::HashMap::new(),
+                ) {
+                    prefixes.push(ChatContentPart::text(board));
+                }
+            }
             prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
             if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
                 let (prefix, sources) = req
