@@ -931,10 +931,22 @@ impl RuntimeStore {
                 !slice.iter().any(|t| t.status == ConversationStatus::Running),
                 "cannot fork while a selected turn is still running"
             );
+            let topics_reg = crate::runtime::topic::TopicRegistry::new(self.shared_state());
+            let topic_plan = topics_reg.fork_session_topics(
+                source_session,
+                &new_session_id,
+                slice,
+                up_to_run_id.is_none(),
+            )?;
             for (index, orig) in slice.iter().enumerate() {
                 let mut cloned = (*orig).clone();
                 cloned.session_id = new_session_id.clone();
                 cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
+                cloned.topic_id = topic_plan.map_topic(cloned.topic_id);
+                if let Some(tid) = cloned.topic_id {
+                    let item_ids: Vec<String> = cloned.items.iter().map(|i| i.item_id.clone()).collect();
+                    topics_reg.bind_items(&new_session_id, &item_ids, tid)?;
+                }
                 self.upsert_conversation_turn(&cloned).await?;
             }
         }

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use miumiu_contracts::session::{ConversationItemContent, ConversationTurnRecord};
 use miumiu_contracts::topic::{TopicAttention, TopicRecord, TopicRouteSource, TopicStatus};
 use miumiu_core::{TopicId, WorkId};
 use mmdb::context::RecordPin;
@@ -22,6 +23,26 @@ const CAS_MAX_RETRIES: usize = 8;
 pub use miumiu_contracts::daemon::{
     SessionTopicsResponse as SessionTopicsSnapshot, TopicUpdatedEvent as TopicEvent,
 };
+
+#[derive(Debug, Clone, Default)]
+pub struct ForkTopicPlan {
+    pub remapped_topics: HashMap<TopicId, TopicId>,
+    pub fallback_topic_id: Option<TopicId>,
+    pub focus_topic_id: Option<TopicId>,
+}
+
+impl ForkTopicPlan {
+    pub fn map_topic(&self, source_topic: Option<TopicId>) -> Option<TopicId> {
+        match source_topic {
+            Some(tid) => self
+                .remapped_topics
+                .get(&tid)
+                .copied()
+                .or(self.fallback_topic_id),
+            None => self.fallback_topic_id,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicPatch {
@@ -322,6 +343,182 @@ impl TopicRegistry {
         self.state
             .replace_prefix(NS_SESSION_TOPICS, format!("item/{hash}/"), Vec::new())?;
         Ok(())
+    }
+
+    /// Initializes `target_session`'s topic registry from `source_session` across
+    /// `slice_turns`, minting fresh `TopicId`s (plus a fallback topic if `slice_turns`
+    /// includes legacy turns without a `topic_id`) so topic-filtered window restoration
+    /// in the fork retains all copied history and tool results.
+    pub fn fork_session_topics(
+        &self,
+        source_session: &str,
+        target_session: &str,
+        slice_turns: &[&ConversationTurnRecord],
+        include_unreferenced_source_topics: bool,
+    ) -> Result<ForkTopicPlan> {
+        let source_state = self.load_session(source_session)?.0;
+        let source_by_id: HashMap<TopicId, &TopicRecord> = source_state
+            .topics
+            .iter()
+            .map(|t| (t.topic_id, t))
+            .collect();
+
+        let mut ordered_old_ids: Vec<TopicId> = Vec::new();
+        let mut remapped_topics: HashMap<TopicId, TopicId> = HashMap::new();
+        let mut first_text_by_old: HashMap<TopicId, String> = HashMap::new();
+        let mut fallback_topic_id: Option<TopicId> = None;
+        let mut fallback_first_text: Option<String> = None;
+        let mut last_turn_topic: Option<TopicId> = None;
+
+        for turn in slice_turns {
+            let prompt_excerpt = turn.items.iter().find_map(|item| match &item.content {
+                ConversationItemContent::UserMessage { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                ConversationItemContent::Notice { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            });
+            match turn.topic_id {
+                Some(old_tid) => {
+                    let new_tid = *remapped_topics.entry(old_tid).or_insert_with(|| {
+                        ordered_old_ids.push(old_tid);
+                        TopicId::new()
+                    });
+                    if let Some(text) = prompt_excerpt {
+                        first_text_by_old.entry(old_tid).or_insert(text);
+                    }
+                    last_turn_topic = Some(new_tid);
+                }
+                None => {
+                    let fb_id = *fallback_topic_id.get_or_insert_with(TopicId::new);
+                    if fallback_first_text.is_none() {
+                        fallback_first_text = prompt_excerpt;
+                    }
+                    last_turn_topic = Some(fb_id);
+                }
+            }
+        }
+
+        if include_unreferenced_source_topics {
+            for src in &source_state.topics {
+                remapped_topics.entry(src.topic_id).or_insert_with(|| {
+                    ordered_old_ids.push(src.topic_id);
+                    TopicId::new()
+                });
+            }
+        }
+
+        let focus_topic_id = if include_unreferenced_source_topics {
+            source_state
+                .focus_topic_id
+                .and_then(|old_focus| remapped_topics.get(&old_focus).copied())
+                .or(last_turn_topic)
+        } else {
+            last_turn_topic.or_else(|| {
+                source_state
+                    .focus_topic_id
+                    .and_then(|old_focus| remapped_topics.get(&old_focus).copied())
+            })
+        };
+
+        let now = now_u64();
+        let mut seq = 0u64;
+        let mut forked_topics: Vec<TopicRecord> = Vec::new();
+
+        if let Some(fb_id) = fallback_topic_id {
+            seq = seq.saturating_add(1);
+            let title = fallback_first_text
+                .as_deref()
+                .map(format_title_from_input)
+                .unwrap_or_else(|| "Forked Topic".to_string());
+            forked_topics.push(TopicRecord {
+                topic_id: fb_id,
+                session_id: target_session.to_string(),
+                revision: 1,
+                title,
+                status: TopicStatus::Active,
+                project_id: None,
+                workspace_root: None,
+                linked_works: Vec::new(),
+                pending_attention: None,
+                checkpoint_pin: None,
+                compacted_through_seq: 0,
+                last_turn_seq: seq,
+                created_at_ts: now,
+                updated_at_ts: now,
+            });
+        }
+
+        for old_tid in ordered_old_ids {
+            seq = seq.saturating_add(1);
+            let new_tid = remapped_topics[&old_tid];
+            let record = match source_by_id.get(&old_tid) {
+                Some(src) => {
+                    let status = if Some(new_tid) == focus_topic_id
+                        || src.status == TopicStatus::WaitingUser
+                    {
+                        TopicStatus::Active
+                    } else {
+                        src.status
+                    };
+                    TopicRecord {
+                        topic_id: new_tid,
+                        session_id: target_session.to_string(),
+                        revision: 1,
+                        title: src.title.clone(),
+                        status,
+                        project_id: src.project_id.clone(),
+                        workspace_root: src.workspace_root.clone(),
+                        linked_works: Vec::new(),
+                        pending_attention: None,
+                        checkpoint_pin: None,
+                        compacted_through_seq: 0,
+                        last_turn_seq: seq,
+                        created_at_ts: now,
+                        updated_at_ts: now,
+                    }
+                }
+                None => {
+                    let title = first_text_by_old
+                        .get(&old_tid)
+                        .map(|s| format_title_from_input(s))
+                        .unwrap_or_else(|| "Forked Topic".to_string());
+                    TopicRecord {
+                        topic_id: new_tid,
+                        session_id: target_session.to_string(),
+                        revision: 1,
+                        title,
+                        status: TopicStatus::Active,
+                        project_id: None,
+                        workspace_root: None,
+                        linked_works: Vec::new(),
+                        pending_attention: None,
+                        checkpoint_pin: None,
+                        compacted_through_seq: 0,
+                        last_turn_seq: seq,
+                        created_at_ts: now,
+                        updated_at_ts: now,
+                    }
+                }
+            };
+            forked_topics.push(record);
+        }
+
+        self.mutate_session(target_session, |state| {
+            state.session_id = target_session.to_string();
+            state.focus_topic_id = focus_topic_id;
+            state.turn_counter = seq;
+            state.topics = forked_topics.clone();
+            Ok(())
+        })?;
+
+        Ok(ForkTopicPlan {
+            remapped_topics,
+            fallback_topic_id,
+            focus_topic_id,
+        })
     }
 
     fn load_session(&self, session_id: &str) -> Result<(PersistedSessionTopics, u64)> {

@@ -1000,3 +1000,168 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         .unwrap();
     assert!(obs.candidate_delta_tokens().is_some());
 }
+
+#[tokio::test]
+async fn forking_session_preserves_topic_registry_history_and_tool_results() {
+    let (_tmp, coordinator) = coordinator();
+    let topics = crate::runtime::topic::TopicRegistry::new(coordinator.runtime.shared_state());
+    coordinator.attach_topics(topics.clone());
+    let features = standard_snapshot();
+
+    coordinator
+        .runtime
+        .create_session_metadata("src-sess", "chat", Some("Source Chat".into()), None)
+        .await
+        .unwrap();
+
+    let topic_a = topics
+        .create_topic(
+            "src-sess",
+            "Auth refactor".into(),
+            None,
+            Some("/tmp/auth-ws".into()),
+            miumiu_contracts::topic::TopicRouteSource::ColdStart,
+        )
+        .unwrap();
+
+    // Turn 1 on Topic A with a tool call + result that would be dropped if only Fresh Tail survived.
+    let run_1 = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
+    let mut rec_1 = ConversationTurnRecord::new(
+        "src-sess",
+        &run_1.run_id,
+        RunKind::Chat,
+        "Inspect token rotation config",
+    );
+    rec_1.topic_id = Some(topic_a.topic_id);
+    let turn_1 = coordinator
+        .begin_turn(
+            run_1.clone(),
+            vec![ChatContentPart::text("Inspect token rotation config")],
+            rec_1,
+            None,
+        )
+        .await
+        .unwrap();
+    let call_id = format!("{}:1:c1", run_1.run_id);
+    turn_1
+        .emit(AgentEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    turn_1
+        .emit(AgentEvent::ToolStart {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            arguments: json!({"path": "rotation.toml"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+        })
+        .await
+        .unwrap();
+    turn_1
+        .emit(AgentEvent::ToolEnd {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
+            result: "ROTATION_INTERVAL_HOURS=12".into(),
+            error: None,
+        })
+        .await
+        .unwrap();
+    turn_1
+        .finish_model_with_calls(
+            &ModelMessage::Assistant {
+                id: None,
+                content: vec![miumiu_contracts::model::AssistantContent::ToolCall(
+                    miumiu_contracts::model::ModelToolCall {
+                        id: "c1".into(),
+                        call_id: Some("c1".into()),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "rotation.toml"}),
+                    },
+                )],
+            },
+            std::slice::from_ref(&call_id),
+            None,
+        )
+        .await
+        .unwrap();
+    turn_1
+        .finish_model(&ModelMessage::assistant("Rotation interval is currently 12 hours."))
+        .await
+        .unwrap();
+    let mut done_1 = turn_1.projected_turn().await.0;
+    done_1.status = ConversationStatus::Completed;
+    coordinator.runtime.upsert_conversation_turn(&done_1).await.unwrap();
+
+    // Add 7 more turns on Topic A so Turn 1 falls outside the 6-turn Fresh Tail window.
+    let mut last_a_run_id = run_1.run_id.clone();
+    for idx in 2..=8 {
+        let run_i = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
+        last_a_run_id = run_i.run_id.clone();
+        let mut rec_i = ConversationTurnRecord::new(
+            "src-sess",
+            &run_i.run_id,
+            RunKind::Chat,
+            format!("Follow-up step {idx}"),
+        );
+        rec_i.topic_id = Some(topic_a.topic_id);
+        let turn_i = coordinator
+            .begin_turn(
+                run_i,
+                vec![ChatContentPart::text(format!("Follow-up step {idx}"))],
+                rec_i,
+                None,
+            )
+            .await
+            .unwrap();
+        turn_i
+            .finish_model(&ModelMessage::assistant(format!("Ack step {idx}")))
+            .await
+            .unwrap();
+        let mut done_i = turn_i.projected_turn().await.0;
+        done_i.status = ConversationStatus::Completed;
+        coordinator.runtime.upsert_conversation_turn(&done_i).await.unwrap();
+    }
+
+    // Fork the session up to `last_a_run_id`.
+    let forked = coordinator
+        .runtime
+        .fork_session("src-sess", Some(&last_a_run_id), Some("Forked Auth".into()))
+        .await
+        .unwrap();
+    let forked_snap = topics.list_topics(&forked.session_id).unwrap();
+    assert_eq!(forked_snap.topics.len(), 1);
+    let forked_topic = &forked_snap.topics[0];
+    assert_ne!(forked_topic.topic_id, topic_a.topic_id);
+    assert_eq!(forked_topic.title, "Auth refactor");
+    assert_eq!(forked_topic.workspace_root.as_deref(), Some("/tmp/auth-ws"));
+    assert_eq!(forked_snap.focus_topic_id, Some(forked_topic.topic_id));
+
+    // Reply-to-item lookup also resolves copied turn items in the fork.
+    let forked_turns = coordinator.conversation(&forked.session_id).await.unwrap();
+    assert_eq!(forked_turns.len(), 8);
+    let first_item_id = &forked_turns[0].items[0].item_id;
+    assert_eq!(
+        topics.lookup_item_topic(&forked.session_id, first_item_id).unwrap(),
+        Some(forked_topic.topic_id)
+    );
+
+    // Restoring the model window for a follow-up turn on the forked topic preserves
+    // Turn 1's instruction AND its copied tool call/result (well beyond Fresh Tail).
+    let followup_run =
+        RunContext::chat(&forked.session_id, &features).with_topic(Some(forked_topic.topic_id));
+    let (restored, _) = coordinator
+        .restore_turn_window_with_topic(&followup_run, None)
+        .await
+        .unwrap();
+    let rendered = serde_json::to_string(&restored).unwrap();
+    assert!(
+        rendered.contains("Inspect token rotation config"),
+        "older pre-tail user turn must survive topic-filtered restoration after fork"
+    );
+    assert!(
+        rendered.contains("ROTATION_INTERVAL_HOURS=12"),
+        "copied tool call and tool result must survive topic-filtered restoration after fork"
+    );
+}
