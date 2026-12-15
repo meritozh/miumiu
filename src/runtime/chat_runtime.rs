@@ -63,6 +63,8 @@ pub struct SessionAgent {
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
+    #[cfg(feature = "feature-work")]
+    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     last_active: std::sync::atomic::AtomicU64,
 }
 
@@ -77,6 +79,8 @@ pub struct SessionRuntime {
     prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
+    #[cfg(feature = "feature-work")]
+    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     default_session: Arc<SessionAgent>,
     sessions: crate::runtime::session_pool::SessionPool,
 }
@@ -112,6 +116,8 @@ impl SessionRuntime {
         } = dependencies;
         let memory_wakeup_tx =
             memory_wakeup_tx.filter(|_| builder.default_features().contains_feature_id(KNOWLEDGE_MEMORY));
+        #[cfg(feature = "feature-work")]
+        let work_intake = Arc::new(std::sync::OnceLock::new());
         let default_session = Arc::new(build_session_agent(
             &harness,
             None,
@@ -125,6 +131,8 @@ impl SessionRuntime {
             &prompts,
             &metrics,
             memory_wakeup_tx.clone(),
+            #[cfg(feature = "feature-work")]
+            work_intake.clone(),
             builder.default_features().clone(),
         ));
         Self {
@@ -138,9 +146,16 @@ impl SessionRuntime {
             prompts,
             metrics,
             memory_wakeup_tx,
+            #[cfg(feature = "feature-work")]
+            work_intake,
             default_session,
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
         }
+    }
+
+    #[cfg(feature = "feature-work")]
+    pub(crate) fn attach_work_intake(&self, intake: Arc<crate::work::intake::WorkIntake>) {
+        let _ = self.work_intake.set(intake);
     }
 
     pub fn default_session(&self) -> &Arc<SessionAgent> {
@@ -176,6 +191,8 @@ impl SessionRuntime {
                     &self.prompts,
                     &self.metrics,
                     self.memory_wakeup_tx.clone(),
+                    #[cfg(feature = "feature-work")]
+                    self.work_intake.clone(),
                     self.builder.default_features().clone(),
                 ));
                 session.restore_messages().await?;
@@ -216,6 +233,8 @@ pub(crate) async fn run_work(
             &self.prompts,
             &self.metrics,
             None,
+            #[cfg(feature = "feature-work")]
+            self.work_intake.clone(),
             scope.handle().features().clone(),
         );
         let initial_turn = ConversationTurnRecord::for_execution(&input)?;
@@ -290,6 +309,8 @@ fn build_session_agent(
     prompts: &Arc<PromptRuntime>,
     metrics: &Arc<Metrics>,
     memory_wakeup_tx: Option<mpsc::Sender<()>>,
+    #[cfg(feature = "feature-work")]
+    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     feature_snapshot: Arc<FeatureSnapshot>,
 ) -> SessionAgent {
     SessionAgent {
@@ -310,6 +331,8 @@ fn build_session_agent(
         prompt_lock: Mutex::new(()),
         inbox_change: tokio::sync::watch::channel(0).0,
         active_turn: std::sync::Mutex::new(None),
+        #[cfg(feature = "feature-work")]
+        work_intake,
         last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
     }
 }
@@ -846,6 +869,14 @@ impl SessionAgent {
             }
         }
         let _ = self.conversation_tx.send(terminal_event);
+        #[cfg(feature = "feature-work")]
+        if self.execution.is_none() {
+            if let Some(intake) = self.work_intake.get() {
+                if let Err(error) = intake.flush_pending_notices(&self.session_id).await {
+                    tracing::warn!(session = %self.session_id, %error, "failed to flush deferred work return notices");
+                }
+            }
+        }
         match (execution_error, finalization.err()) {
             (None, None) => Ok(()),
             (Some(e), None) | (None, Some(e)) => Err(e),
@@ -1932,6 +1963,8 @@ mod tests {
             runtime.prompts(),
             &runtime.metrics,
             runtime.memory_wakeup_tx.clone(),
+            #[cfg(feature = "feature-work")]
+            Arc::new(std::sync::OnceLock::new()),
             Arc::new(crate::features::standard_snapshot()),
         )
     }

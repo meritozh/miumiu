@@ -45,6 +45,8 @@ pub struct AttemptCoordinator {
     pub(crate) work: std::sync::OnceLock<std::sync::Weak<crate::work::driver::WorkDriver>>,
     #[cfg(feature = "feature-work")]
     pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
+    #[cfg(feature = "feature-work")]
+    pub(crate) work_intake: std::sync::OnceLock<std::sync::Weak<crate::work::intake::WorkIntake>>,
     standing_orders: String,
 }
 
@@ -116,6 +118,8 @@ impl AttemptCoordinator {
             work: Default::default(),
             #[cfg(feature = "feature-work")]
             work_runtime: Default::default(),
+            #[cfg(feature = "feature-work")]
+            work_intake: Default::default(),
             standing_orders: orders,
         })
     }
@@ -491,10 +495,19 @@ impl AttemptCoordinator {
                 },
             );
             if let Some(focus_topic_id) = req.run.topic_id {
+                #[cfg(feature = "feature-work")]
+                let presented_works = self
+                    .work_intake
+                    .get()
+                    .and_then(|w| w.upgrade())
+                    .map(|intake| intake.presented_work_tags(&req.run.session_id))
+                    .unwrap_or_default();
+                #[cfg(not(feature = "feature-work"))]
+                let presented_works = std::collections::HashMap::new();
                 if let Some(board) = req.context.coordinator.render_ephemeral_topics_board(
                     &req.run.session_id,
                     focus_topic_id,
-                    &std::collections::HashMap::new(),
+                    &presented_works,
                 ) {
                     prefixes.push(ChatContentPart::text(board));
                 }

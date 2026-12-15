@@ -213,3 +213,221 @@ async fn queried_delivery_guard_and_clear_undo_invalidate_dialogue() {
     let h4 = human(&ctx2, "Accept it.").await;
     assert!(intake2.basis(h4.turn.user_turn().unwrap()).unwrap().presented.is_empty() && f2.view(created).revision == before.revision && total(&f2) == 1);
 }
+
+#[tokio::test]
+async fn multi_topic_work_dialogue_v2_preserves_sibling_associations_and_busy_return_notices() {
+    use crate::daemon::testing::human_turn_with_topic;
+    use miumiu_contracts::topic::{TopicRouteSource, TopicStatus};
+
+    let f = Fixture::new();
+    let (_rt, context, intake) = setup(&f);
+    let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+    context.attach_topics(topics.clone());
+    let features = integration_tests::features();
+    let dir = f.dir.path().canonicalize().unwrap();
+
+    let topic_a = topics
+        .create_topic("front", "Research A".into(), None, None, TopicRouteSource::ColdStart)
+        .unwrap();
+    let topic_b = topics
+        .create_topic("front", "Research B".into(), None, None, TopicRouteSource::ModelRouter)
+        .unwrap();
+
+    // Create Work A in Topic A.
+    let ha1 = human_turn_with_topic(
+        &context,
+        "front",
+        Some(topic_a.topic_id),
+        &format!("Research topic A in `{}`", dir.display()),
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    let work_a = success(
+        &intake
+            .submit(
+                ha1.turn.user_turn().unwrap(),
+                IntakeProposal {
+                    items: vec![creation(&f, "alpha-in-a")],
+                },
+            )
+            .await
+            .unwrap()[0],
+    )
+    .work_id;
+    drop(ha1);
+
+    // Create Work B in Topic B.
+    let hb1 = human_turn_with_topic(
+        &context,
+        "front",
+        Some(topic_b.topic_id),
+        &format!("Research topic B in `{}`", dir.display()),
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    let work_b = success(
+        &intake
+            .submit(
+                hb1.turn.user_turn().unwrap(),
+                IntakeProposal {
+                    items: vec![creation(&f, "beta-in-b")],
+                },
+            )
+            .await
+            .unwrap()[0],
+    )
+    .work_id;
+    drop(hb1);
+
+    // Both topics retain their own linked_works and isolated DialogueBasis associations.
+    assert_eq!(
+        topics.get_topic("front", topic_a.topic_id).unwrap().unwrap().linked_works,
+        vec![work_a]
+    );
+    assert_eq!(
+        topics.get_topic("front", topic_b.topic_id).unwrap().unwrap().linked_works,
+        vec![work_b]
+    );
+
+    let ha2 = human_turn_with_topic(
+        &context,
+        "front",
+        Some(topic_a.topic_id),
+        "Check topic A",
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    assert_eq!(intake.basis(ha2.turn.user_turn().unwrap()).unwrap().associated, vec![work_a]);
+    drop(ha2);
+
+    let hb2 = human_turn_with_topic(
+        &context,
+        "front",
+        Some(topic_b.topic_id),
+        "Check topic B",
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    assert_eq!(intake.basis(hb2.turn.user_turn().unwrap()).unwrap().associated, vec![work_b]);
+    drop(hb2);
+
+    // Transition Work A into NeedsAnswer while the session is BUSY on Topic B:
+    // Topic A's pending_attention updates immediately, while Notice delivery is deferred.
+    let round_a = f.start(work_a);
+    f.propose(
+        &round_a,
+        f.report(
+            &round_a,
+            ReportNext::NeedDecision {
+                child: None,
+                question: "Pick option 1 or 2?".into(),
+                choices: vec!["1".into(), "2".into()],
+            },
+            vec![],
+        ),
+    )
+    .unwrap();
+    f.finish(&round_a, RoundOutcome::Succeeded).unwrap();
+    assert_eq!(f.view(work_a).phase, WorkPhase::NeedsAnswer);
+
+    let count_before_busy = context.conversation("front").await.unwrap().len();
+    assert!(!intake.notify_work_state(work_a, true).await.unwrap());
+    let rec_a = topics.get_topic("front", topic_a.topic_id).unwrap().unwrap();
+    assert_eq!(rec_a.status, TopicStatus::WaitingUser);
+    assert_eq!(
+        rec_a.pending_attention.as_ref().and_then(|a| a.work_id),
+        Some(work_a)
+    );
+    assert_eq!(
+        rec_a.pending_attention.as_ref().map(|a| a.prompt.as_str()),
+        Some("Pick option 1 or 2?")
+    );
+    // Deferred notice did not interrupt the busy session.
+    assert_eq!(context.conversation("front").await.unwrap().len(), count_before_busy);
+
+    // Once the active turn finishes, flushing delivers the topic-tagged Notice and records PresentedWork.
+    assert_eq!(intake.flush_pending_notices("front").await.unwrap(), 1);
+    let turns_after_flush = context.conversation("front").await.unwrap();
+    let notice_turn = turns_after_flush
+        .iter()
+        .rev()
+        .find(|t| t.topic_id == Some(topic_a.topic_id) && t.run_id.starts_with("work-return-"))
+        .expect("deferred work return notice should be present");
+    assert_eq!(
+        topics.lookup_item_topic("front", &notice_turn.items[0].item_id).unwrap(),
+        Some(topic_a.topic_id)
+    );
+
+    // User can now answer Work A using the presented AttentionVersion (exact version check passes!).
+    let expected_att = rec_a.pending_attention.unwrap().attention_version.unwrap();
+    let ha3 = human_turn_with_topic(
+        &context,
+        "front",
+        Some(topic_a.topic_id),
+        "Go with option 2.",
+        &features,
+        FeatureScopeId::GLOBAL,
+    )
+    .await;
+    let ans = intake
+        .submit(
+            ha3.turn.user_turn().unwrap(),
+            IntakeProposal {
+                items: vec![IntakeItem {
+                    basis: "User answered the presented question".into(),
+                    work_id: None, // implicitly resolves to work_a in Topic A!
+                    expected_revision: Some(f.view(work_a).revision),
+                    action: IntakeAction::FollowUp {
+                        amendment: None,
+                        purpose: InputPurpose::Instruction,
+                        resume: false,
+                        answer: Some(expected_att),
+                    },
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ans[0], IntakeOutcome::Succeeded { .. }));
+    drop(ha3);
+
+    // Transition Work B into Reviewable while session is IDLE -> immediate delivery!
+    let round_b = f.start(work_b);
+    let mut rep_b = f.report(&round_b, ReportNext::Deliver, vec![]);
+    rep_b.artifacts[0].requirement = f.view(work_b).spec.definition.requirements[0].key.clone();
+    f.propose(&round_b, rep_b).unwrap();
+    f.finish(&round_b, RoundOutcome::Succeeded).unwrap();
+    assert_eq!(f.view(work_b).phase, WorkPhase::Reviewable);
+    assert!(intake.notify_work_state(work_b, false).await.unwrap());
+    let rec_b = topics.get_topic("front", topic_b.topic_id).unwrap().unwrap();
+    assert_eq!(rec_b.status, TopicStatus::WaitingUser);
+    assert_eq!(
+        rec_b.pending_attention.as_ref().and_then(|a| a.delivery_version),
+        f.view(work_b).current_delivery
+    );
+    let turns_after_idle = context.conversation("front").await.unwrap();
+    assert!(turns_after_idle
+        .iter()
+        .any(|t| t.topic_id == Some(topic_b.topic_id) && t.run_id.starts_with("work-return-")));
+
+    // Transition Work B into NeedsRecovery -> updates pending_attention with recovery notice.
+    f.internal(
+        work_b,
+        InternalAction::RequireRecovery {
+            reason: RecoveryReason::AwaitingResume,
+        },
+    )
+    .unwrap();
+    assert_eq!(f.view(work_b).phase, WorkPhase::NeedsRecovery);
+    assert!(intake.notify_work_state(work_b, false).await.unwrap());
+    let rec_b_recovery = topics.get_topic("front", topic_b.topic_id).unwrap().unwrap();
+    assert_eq!(rec_b_recovery.status, TopicStatus::WaitingUser);
+    assert!(rec_b_recovery
+        .pending_attention
+        .as_ref()
+        .is_some_and(|a| a.prompt.contains("needs recovery")));
+}

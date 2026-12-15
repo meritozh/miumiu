@@ -36,6 +36,7 @@ pub(crate) struct WorkDriver {
     runs: Arc<RunEngine>,
     sessions: Arc<SessionRuntime>,
     tools: Arc<ToolRegistry>,
+    intake: std::sync::OnceLock<Arc<super::intake::WorkIntake>>,
     max_active: usize,
     graph_recovered: bool,
     stopping: AtomicBool,
@@ -60,6 +61,7 @@ impl WorkDriver {
             runs,
             sessions,
             tools,
+            intake: std::sync::OnceLock::new(),
             stopping: AtomicBool::new(false),
             force_stop: AtomicBool::new(false),
             task: Mutex::new(None),
@@ -69,6 +71,35 @@ impl WorkDriver {
         let owner = driver.clone();
         *driver.task.lock().await = Some(tokio::spawn(async move { owner.run().await }));
         Ok(driver)
+    }
+
+    pub(crate) fn attach_intake(&self, intake: Arc<super::intake::WorkIntake>) {
+        let _ = self.intake.set(intake);
+    }
+
+    async fn notify_attention_return(&self, work_id: WorkId) {
+        let Some(intake) = self.intake.get() else {
+            return;
+        };
+        let session_busy = match self
+            .runtime
+            .store
+            .state
+            .get(super::intake::DIALOGUE_NS, format!("origin/{work_id}"))
+        {
+            Ok(Some(entry)) => match entry.value.get("session_id").and_then(|v| v.as_str()) {
+                Some(session_id) => self
+                    .sessions
+                    .get_session(session_id)
+                    .await
+                    .is_some_and(|s| s.is_busy()),
+                None => false,
+            },
+            _ => false,
+        };
+        if let Err(error) = intake.notify_work_state(work_id, session_busy).await {
+            tracing::warn!(%work_id, %error, "failed to deliver work attention return notice");
+        }
     }
 
     pub async fn stop(&self, timeout: Duration) -> anyhow::Result<()> {
@@ -585,6 +616,7 @@ impl Slots {
         let (id, tracker) = self.owners.remove(&task).expect("joined owned work");
         tracker.wait().await;
         driver.settle(id)?;
+        driver.notify_attention_return(id).await;
         outcome
     }
     async fn shutdown(&mut self, driver: &WorkDriver) -> anyhow::Result<()> {

@@ -701,7 +701,8 @@ impl ContextCoordinator {
             &turn.session_id,
             &turn.run_id,
             &crate::features::FeatureSnapshot::default(),
-        );
+        )
+        .with_topic(turn.topic_id);
         let receipt = self
             .append_with_sources(
                 &run,

@@ -985,6 +985,7 @@ async fn start_work(
         Some(features.as_ref().clone()),
     )?;
     let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
+    sessions.attach_work_intake(intake.clone());
     runtime.install_graph_services(context.clone(), tools.clone(), router.clone());
     for tool in crate::work::front_tools::tools(intake.clone()) {
         cleanup
@@ -1008,7 +1009,9 @@ async fn start_work(
         tools.clone(),
     )
     .await?;
+    driver.attach_intake(intake.clone());
     harness.work.get_or_init(|| Arc::downgrade(&driver));
+    harness.work_intake.get_or_init(|| Arc::downgrade(&intake));
     cleanup.work_driver = Some(driver.clone());
     Ok(Arc::new(WorkRuntimeServices {
         intake,
