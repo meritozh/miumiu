@@ -68,7 +68,12 @@ impl ContextCoordinator {
         let era = serde_json::to_value(database.era_id())?;
         if let Some(previous) = state.get("context.era", "current")? {
             if previous.value != era {
-                for namespace in ["context.compact", "context.dialogue_revision"] {
+                for namespace in [
+                    "context.compact",
+                    "context.dialogue_revision",
+                    "runtime.session_topics_v1",
+                    "runtime.work_dialogue_v2",
+                ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
                 runtime.invalidate_context_projections()?;
