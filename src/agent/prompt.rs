@@ -196,7 +196,7 @@ mod tests {
             .unwrap();
         assert!(runtime.add("core", 0, PromptTarget::System, None, |_| "dup".into()).is_err());
 
-        let request = PromptRequest { session_id: "test".into() };
+        let request = PromptRequest { session_id: "test".into(), topic_id: None };
         let standard = runtime.render(&standard_snapshot(), &request);
         assert!(standard.system.starts_with("core:test\n\n"));
         assert!(standard.system.contains("exact current RecordPins"));

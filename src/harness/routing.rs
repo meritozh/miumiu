@@ -167,6 +167,7 @@ pub(super) struct HarnessRouter {
 
 pub(super) struct Requirements<'a> {
     pub work_root: Option<&'a Path>,
+    pub chat_workspace_root: Option<&'a Path>,
     pub is_work: bool,
     pub needs_work_mutation: bool,
     pub hard_model_budget: bool,
@@ -245,9 +246,14 @@ impl HarnessRouter {
     }
 
     pub async fn evaluate(&self, selection: &HarnessSelection, req: Requirements<'_>) -> RoutingDecision {
-        let root = if req.is_work { req.work_root } else { Some(self.workspace.as_path()) };
+        let root = if req.is_work {
+            req.work_root
+        } else {
+            req.chat_workspace_root.or(Some(self.workspace.as_path()))
+        };
+        let canonical_root = root.and_then(|r| r.canonicalize().ok());
         let workspace = selection.workspace.as_deref().or(root).and_then(|p| {
-            let root = root?.canonicalize().ok()?;
+            let root = canonical_root.as_deref()?;
             let path = if p.is_absolute() { p.to_owned() } else { root.join(p) }.canonicalize().ok()?;
             (path.is_dir() && path.starts_with(root)).then_some(path)
         });
@@ -301,7 +307,7 @@ impl HarnessRouter {
             };
             if let Some((code, detail)) = candidate_exclusion(
                 self.read_feature,
-                &self.workspace,
+                canonical_root.as_deref().unwrap_or(&self.workspace),
                 selection,
                 &req,
                 native,

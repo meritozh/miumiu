@@ -821,9 +821,6 @@ async fn execute_tool_handler(
     validate_identifier("operationId", &request.operation_id)?;
     let session = open_history_session(&runtime, &request.session_id, false).await?;
     let _operation_guard = session.lock_operation().await;
-    session
-        .sync_project_workspace_tools()
-        .map_err(|e| ApiError::internal("syncWorkspaceTools", &e))?;
     execute_tool_request(&runtime, &session, request)
         .await
         .map(Json)
@@ -881,7 +878,9 @@ async fn execute_tool_request(
     }
 
     let features = session.feature_snapshot();
-    let snapshot = runtime.tool_registry.snapshot(session.feature_scope(), features);
+    let snapshot = session
+        .frozen_tool_snapshot(None)
+        .map_err(|e| ApiError::internal("freezeWorkspaceTools", &e))?;
     let run = crate::runtime::run::RunContext::external(&request.session_id, &request.operation_id, features);
     let context = ToolInvocationContext::new(session.feature_scope(), features)
         .with_run(run.clone())
@@ -2623,9 +2622,17 @@ async fn chat_handler(
         tracing::warn!(session_id = %session_id, request_id = %request_id, "SSE connection limit reached — rejecting with 503");
         return ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too many concurrent connections — please retry later" })).into_response();
     };
+    let decision = match session
+        .route_inbound_topic(&display_text, None, None)
+        .await
+    {
+        Ok(decision) => decision,
+        Err(error) => return ApiError::bad_request(error.to_string()).into_response(),
+    };
     let mut prepared = session.prepare_turn_with_attachments(display_text, canonical_parts.clone(), resolved_attachments);
     prepared.bind_request_id(request_id.clone());
     prepared.bind_harness(harness.clone());
+    prepared.bind_topic(decision.clone(), None);
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
         schema_version: 1,
         session_id: session_id.clone(),
@@ -2636,7 +2643,17 @@ async fn chat_handler(
     };
     let receipt_only = headers.get("prefer").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("respond-async")));
-    let admitted = match inbox::enqueue(super::HumanMessageOrigin(()), &state, kind, receipt.clone(), canonical_parts, model_parts, harness) {
+    let admitted = match inbox::enqueue_with_anchors(
+        super::HumanMessageOrigin(()),
+        &state,
+        kind,
+        receipt.clone(),
+        canonical_parts,
+        model_parts,
+        harness,
+        Some(decision.focus_topic_id),
+        None,
+    ) {
         Ok(v) => v,
         Err(error) => {
             let msg = error.to_string();

@@ -50,6 +50,7 @@ pub struct AttemptCoordinator {
 
 pub(crate) struct TurnRequest<'a> {
     pub selection: HarnessSelection,
+    pub chat_workspace_root: Option<PathBuf>,
     pub run: RunContext,
     pub turn: &'a AgentTurn,
     pub agent: &'a Agent,
@@ -168,6 +169,7 @@ impl AttemptCoordinator {
                 selection,
                 Requirements {
                     work_root: None,
+                    chat_workspace_root: None,
                     is_work: false,
                     needs_work_mutation: false,
                     hard_model_budget: self.registry.hard_chat_budget,
@@ -276,6 +278,7 @@ impl AttemptCoordinator {
                     &req.selection,
                     Requirements {
                         work_root,
+                        chat_workspace_root: req.chat_workspace_root.as_deref(),
                         is_work: req.work.is_some(),
                         needs_work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
                         hard_model_budget: hard_budget,
@@ -457,6 +460,14 @@ impl AttemptCoordinator {
             }
         } else if read_only || approve_writes {
             Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
+        } else if req.work.is_none() {
+            match req.chat_workspace_root.as_deref() {
+                Some(workspace) => Some(
+                    req.agent
+                        .workspace_tools_snapshot(workspace, req.context.user_turn())?,
+                ),
+                None => None,
+            }
         } else {
             None
         };
@@ -472,7 +483,13 @@ impl AttemptCoordinator {
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = Vec::new();
         if req.work.is_none() {
-            let prompt = req.prompts.render(req.features, &PromptRequest { session_id: req.run.session_id.clone() });
+            let prompt = req.prompts.render(
+                req.features,
+                &PromptRequest {
+                    session_id: req.run.session_id.clone(),
+                    topic_id: req.run.topic_id,
+                },
+            );
             prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
             if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
                 let (prefix, sources) = req

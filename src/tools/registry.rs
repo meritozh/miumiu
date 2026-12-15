@@ -149,6 +149,15 @@ impl ToolSetSnapshot {
         snapshot.user_turn = None;
         Ok(snapshot)
     }
+    pub(crate) fn replace_if_present(&mut self, tool: Tool) {
+        let tools = Arc::make_mut(&mut self.tools);
+        if let Some(entry) = tools.get_mut(&tool.name) {
+            if entry.tool.feature == tool.feature {
+                entry.tool = tool;
+            }
+        }
+    }
+
     pub(crate) fn for_graph_tool(&self, name: &str) -> anyhow::Result<Self> {
         let mut snapshot = self.clone();
         if let Some(execution) = &self.execution {

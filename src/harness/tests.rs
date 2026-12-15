@@ -240,7 +240,7 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record).unwrap(), Claim::Start(_)));
     assert!(!inbox::withdraw(&env.state, "s1", "req-2").unwrap());
 
-    let batch = StepBatch::select(&env.state, "s1", 1).unwrap();
+    let batch = StepBatch::select(&env.state, "s1", None, 1).unwrap();
     assert_eq!(batch.rows().count(), 1);
     env.state.apply_namespaced(batch.mutations(&run_ctx("r2", "s1")).unwrap()).unwrap();
     let (projs, _) = inbox::projection_page(&env.state, None).unwrap();
@@ -257,4 +257,114 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(matches!(claimed_m2.receipt.delivery, Delivery::Turn { .. }));
     inbox::recover_claim(&env.state, &claimed_m2, false).unwrap();
     assert_eq!(inbox::receipt(&env.state, "s1", "m2").unwrap().unwrap().delivery, Delivery::Pending);
+}
+
+#[test]
+fn cross_topic_steer_is_demoted_to_followup_while_same_topic_steer_injects() {
+    let env = HarnessEnv::new();
+    let default_sel = HarnessSelection::default();
+    let topic_a = miumiu_core::TopicId::new();
+    let topic_b = miumiu_core::TopicId::new();
+
+    // Enqueue a same-topic steer (topic_a) and a cross-topic steer (topic_b).
+    let mut r_same = receipt("r-same", "s1", "m-same", "req-same", "refine topic A");
+    r_same.run.topic_id = Some(topic_a);
+    let mut r_cross = receipt("r-cross", "s1", "m-cross", "req-cross", "meanwhile in topic B");
+    r_cross.run.topic_id = Some(topic_b);
+
+    let adm_same = inbox::enqueue_with_anchors(
+        HumanMessageOrigin::for_test(),
+        &env.state,
+        InputKind::Steer,
+        r_same,
+        vec![ChatContentPart::text("refine topic A")],
+        vec![ChatContentPart::text("refine topic A")],
+        default_sel.clone(),
+        Some(topic_a),
+        None,
+    )
+    .unwrap();
+    let adm_cross = inbox::enqueue_with_anchors(
+        HumanMessageOrigin::for_test(),
+        &env.state,
+        InputKind::Steer,
+        r_cross,
+        vec![ChatContentPart::text("meanwhile in topic B")],
+        vec![ChatContentPart::text("meanwhile in topic B")],
+        default_sel,
+        Some(topic_b),
+        None,
+    )
+    .unwrap();
+    assert_eq!(adm_same.record.receipt.kind, InputKind::Steer);
+    assert_eq!(adm_cross.record.receipt.kind, InputKind::Steer);
+
+    // Active turn is running on topic_a: only m-same is consumed in StepBatch;
+    // m-cross is excluded and demoted to InputKind::Followup.
+    let batch = StepBatch::select(&env.state, "s1", Some(topic_a), 1).unwrap();
+    let selected_ids: Vec<&str> = batch
+        .rows()
+        .map(|row| row.receipt.message_id.as_str())
+        .collect();
+    assert_eq!(selected_ids, vec!["m-same"]);
+
+    let cross_receipt = inbox::receipt(&env.state, "s1", "m-cross").unwrap().unwrap();
+    assert_eq!(cross_receipt.kind, InputKind::Followup);
+    assert_eq!(cross_receipt.delivery, Delivery::Pending);
+
+    // Commit step mutations for active run on topic_a.
+    let active_run = run_ctx("r-active", "s1").with_topic(Some(topic_a));
+    env.state
+        .apply_namespaced(batch.mutations(&active_run).unwrap())
+        .unwrap();
+    assert!(matches!(
+        inbox::receipt(&env.state, "s1", "m-same").unwrap().unwrap().delivery,
+        Delivery::Step { .. }
+    ));
+
+    // After the active turn finishes, the demoted cross-topic steer is claimed as a standalone turn.
+    assert!(matches!(
+        inbox::claim_turn(env.state.clone(), &adm_cross.record).unwrap(),
+        Claim::Start(_)
+    ));
+}
+
+#[tokio::test]
+async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_shared_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let default_ws = dir.path().join("default_ws");
+    let topic_ws = dir.path().join("topic_ws");
+    std::fs::create_dir_all(&default_ws).unwrap();
+    std::fs::create_dir_all(&topic_ws).unwrap();
+
+    let env = HarnessEnv::new();
+    let coord = crate::harness::AttemptCoordinator::new(
+        env._store.clone(),
+        dir.path().join("state"),
+        default_ws.clone(),
+        &crate::features::standard_snapshot(),
+        false,
+        String::new(),
+        &["codex".into(), "claude-code".into()],
+    );
+    let decision = coord
+        .registry
+        .evaluate(
+            &HarnessSelection::default(),
+            crate::harness::routing::Requirements {
+                work_root: None,
+                chat_workspace_root: Some(topic_ws.as_path()),
+                is_work: false,
+                needs_work_mutation: false,
+                hard_model_budget: false,
+                external_exclusion: None,
+                recent_success: None,
+            },
+        )
+        .await;
+    assert_eq!(decision.selected.as_deref(), Some(super::routing::BUILTIN));
+    assert_eq!(
+        decision.workspace.as_deref(),
+        Some(topic_ws.canonicalize().unwrap().as_path())
+    );
 }

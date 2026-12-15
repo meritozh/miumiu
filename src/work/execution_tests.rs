@@ -88,9 +88,11 @@ where
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
     harness.restore(&context, &runs, Some(work)).await.unwrap();
+    let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+    let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     crate::runtime::chat_runtime::SessionRuntime::new(
         builder,
-        crate::runtime::chat_runtime::SessionRuntimeDependencies { harness, store: f.runtime.clone(), context, run_engine: runs, prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()), memory_wakeup_tx: None },
+        crate::runtime::chat_runtime::SessionRuntimeDependencies { harness, store: f.runtime.clone(), context, topics, topic_router, run_engine: runs, prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()), memory_wakeup_tx: None },
         4,
     )
 }

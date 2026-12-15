@@ -52,6 +52,8 @@ pub struct SessionAgent {
     pub agent: Arc<Agent>,
     store: Arc<RuntimeStore>,
     context: Arc<ContextCoordinator>,
+    topics: Arc<crate::runtime::topic::TopicRegistry>,
+    topic_router: Arc<crate::runtime::topic::TopicRouter>,
     run_engine: Arc<RunEngine>,
     prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
@@ -61,8 +63,6 @@ pub struct SessionAgent {
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
-    scoped_workspace_tools:
-        std::sync::Mutex<(Option<String>, Vec<crate::tools::registry::ToolRegistration>)>,
     last_active: std::sync::atomic::AtomicU64,
 }
 
@@ -71,6 +71,8 @@ pub struct SessionRuntime {
     builder: Arc<AgentFactory>,
     store: Arc<RuntimeStore>,
     context: Arc<ContextCoordinator>,
+    topics: Arc<crate::runtime::topic::TopicRegistry>,
+    topic_router: Arc<crate::runtime::topic::TopicRouter>,
     run_engine: Arc<RunEngine>,
     prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
@@ -83,6 +85,8 @@ pub(crate) struct SessionRuntimeDependencies {
     pub harness: Arc<crate::harness::AttemptCoordinator>,
     pub store: Arc<RuntimeStore>,
     pub context: Arc<ContextCoordinator>,
+    pub topics: Arc<crate::runtime::topic::TopicRegistry>,
+    pub topic_router: Arc<crate::runtime::topic::TopicRouter>,
     pub run_engine: Arc<RunEngine>,
     pub prompts: Arc<PromptRuntime>,
     pub metrics: Arc<Metrics>,
@@ -99,6 +103,8 @@ impl SessionRuntime {
             harness,
             store,
             context,
+            topics,
+            topic_router,
             run_engine,
             prompts,
             metrics,
@@ -113,6 +119,8 @@ impl SessionRuntime {
             Arc::new(builder.build("default")),
             &store,
             &context,
+            &topics,
+            &topic_router,
             &run_engine,
             &prompts,
             &metrics,
@@ -124,6 +132,8 @@ impl SessionRuntime {
             builder,
             store,
             context,
+            topics,
+            topic_router,
             run_engine,
             prompts,
             metrics,
@@ -160,6 +170,8 @@ impl SessionRuntime {
                     Arc::new(self.builder.build(id)),
                     &self.store,
                     &self.context,
+                    &self.topics,
+                    &self.topic_router,
                     &self.run_engine,
                     &self.prompts,
                     &self.metrics,
@@ -198,6 +210,8 @@ pub(crate) async fn run_work(
             Arc::new(self.builder.build_for_execution(&session_id, &scope)),
             &self.store,
             &self.context,
+            &self.topics,
+            &self.topic_router,
             &self.run_engine,
             &self.prompts,
             &self.metrics,
@@ -269,6 +283,8 @@ fn build_session_agent(
     agent: Arc<Agent>,
     store: &Arc<RuntimeStore>,
     context: &Arc<ContextCoordinator>,
+    topics: &Arc<crate::runtime::topic::TopicRegistry>,
+    topic_router: &Arc<crate::runtime::topic::TopicRouter>,
     run_engine: &Arc<RunEngine>,
     prompts: &Arc<PromptRuntime>,
     metrics: &Arc<Metrics>,
@@ -282,6 +298,8 @@ fn build_session_agent(
         agent,
         store: store.clone(),
         context: context.clone(),
+        topics: topics.clone(),
+        topic_router: topic_router.clone(),
         run_engine: run_engine.clone(),
         prompts: prompts.clone(),
         metrics: metrics.clone(),
@@ -291,7 +309,6 @@ fn build_session_agent(
         prompt_lock: Mutex::new(()),
         inbox_change: tokio::sync::watch::channel(0).0,
         active_turn: std::sync::Mutex::new(None),
-        scoped_workspace_tools: std::sync::Mutex::new((None, Vec::new())),
         last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
     }
 }
@@ -304,6 +321,7 @@ pub struct PreparedChatTurn {
     agent_turn: AgentTurn,
     request_id: Option<String>,
     canonical_user_parts: Vec<ChatContentPart>,
+    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
 }
 
 #[derive(Default)]
@@ -348,6 +366,27 @@ impl PreparedChatTurn {
         self.request_id = Some(request_id);
     }
 
+    pub(crate) fn bind_topic(
+        &mut self,
+        decision: miumiu_contracts::topic::TopicRouteDecision,
+        reply_to_item_id: Option<String>,
+    ) {
+        self.context.topic_id = Some(decision.focus_topic_id);
+        self.initial_turn.topic_id = Some(decision.focus_topic_id);
+        self.initial_turn.reply_to_item_id = reply_to_item_id;
+        self.route_decision = Some(decision);
+    }
+
+    pub(crate) fn bind_topic_id(
+        &mut self,
+        topic_id: Option<miumiu_core::TopicId>,
+        reply_to_item_id: Option<String>,
+    ) {
+        self.context.topic_id = topic_id;
+        self.initial_turn.topic_id = topic_id;
+        self.initial_turn.reply_to_item_id = reply_to_item_id;
+    }
+
     #[cfg(test)]
     pub(crate) fn is_aborted(&self) -> bool {
         self.agent_turn.is_aborted()
@@ -375,45 +414,63 @@ impl SessionAgent {
         self.last_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn sync_project_workspace_tools(&self) -> anyhow::Result<()> {
-        if self.feature_scope() == FeatureScopeId::GLOBAL {
-            return Ok(());
-        }
-        let desired_root = self
+    pub(crate) async fn route_inbound_topic(
+        &self,
+        user_text: &str,
+        explicit_topic_id: Option<miumiu_core::TopicId>,
+        reply_to_item_id: Option<String>,
+    ) -> anyhow::Result<miumiu_contracts::topic::TopicRouteDecision> {
+        let projects = self
             .store
-            .session_project_sync(&self.session_id)?
-            .and_then(|project| project.workspace_root);
-        let mut guard = self.scoped_workspace_tools.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0 == desired_root {
-            return Ok(());
+            .list_projects_sync()?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let recent_turns = self
+            .context
+            .recent_turn_excerpts(&self.session_id, crate::runtime::topic::MAX_RECENT_TURNS)
+            .await
+            .unwrap_or_default();
+        self.topic_router
+            .route(crate::runtime::topic::TopicRouteRequest {
+                session_id: self.session_id.clone(),
+                user_text: user_text.to_string(),
+                explicit_topic_id,
+                reply_to_item_id,
+                projects,
+                recent_turns,
+            })
+            .await
+    }
+
+    /// Resolves the effective workspace override for a turn via the cascade:
+    /// `TopicRecord -> Session Project -> Daemon Default (None)`.
+    pub(crate) fn resolve_effective_workspace(
+        &self,
+        topic_id: Option<miumiu_core::TopicId>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        crate::runtime::topic::resolve_effective_workspace_and_project(
+            &self.topics,
+            &self.store,
+            &self.session_id,
+            topic_id,
+        )
+        .map(|(workspace, _)| workspace)
+    }
+
+    /// Freezes a per-call tool snapshot bound to the effective workspace for
+    /// this session/topic without mutating shared `ToolRegistry` state.
+    pub(crate) fn frozen_tool_snapshot(
+        &self,
+        topic_id: Option<miumiu_core::TopicId>,
+    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+        if let Some(workspace) = self.resolve_effective_workspace(topic_id)? {
+            return self.agent.workspace_tools_snapshot(&workspace, None);
         }
-        guard.1.clear();
-        guard.0 = None;
-        if let Some(ref root) = desired_root {
-            let sandbox = crate::tools::sandbox::Sandbox::new(
-                PathBuf::from(root),
-                crate::tools::sandbox::SandboxLimits::default(),
-            )?;
-            let mut registrations = Vec::new();
-            let registry = self.agent.registry();
-            let scope = self.feature_scope();
-            for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
-                let feature = tool.feature.as_str();
-                if (feature == crate::features::WORKSPACE_READ && cfg!(feature = "feature-workspace-read"))
-                    || (feature == crate::features::WORKSPACE_WRITE && cfg!(feature = "feature-workspace-write"))
-                {
-                    registrations.push(registry.replace_scoped(scope, tool));
-                }
-            }
-            #[cfg(feature = "feature-shell")]
-            registrations.push(registry.replace_scoped(
-                scope,
-                crate::tools::implementations::shell_tools::shell_tool(sandbox),
-            ));
-            guard.0 = desired_root;
-            guard.1 = registrations;
-        }
-        Ok(())
+        Ok(self
+            .agent
+            .registry()
+            .snapshot(self.feature_scope(), &self.feature_snapshot))
     }
 
     pub async fn restore_messages(&self) -> anyhow::Result<()> {
@@ -476,6 +533,10 @@ impl SessionAgent {
         );
         prepared.bind_request_id(input.receipt.request_id.clone());
         prepared.bind_harness(input.selection.clone());
+        prepared.bind_topic_id(
+            input.topic_id.or(input.admission.run.topic_id),
+            input.reply_to_item_id.clone(),
+        );
         prepared
     }
 
@@ -488,6 +549,7 @@ impl SessionAgent {
     ) -> PreparedChatTurn {
         let mut initial_turn =
             ConversationTurnRecord::new(&self.session_id, &context.run_id, RunKind::Chat, &display_text);
+        initial_turn.topic_id = context.topic_id;
         if !attachments.is_empty() {
             if let Some(ConversationItemContent::UserMessage { attachments: slot, .. }) =
                 initial_turn.items.first_mut().map(|item| &mut item.content)
@@ -503,6 +565,7 @@ impl SessionAgent {
             agent_turn: self.agent.new_turn(),
             request_id: None,
             canonical_user_parts: canonical_parts,
+            route_decision: None,
         }
     }
 
@@ -660,12 +723,29 @@ impl SessionAgent {
         let PreparedChatTurn {
             selection,
             human_input,
-            context,
+            mut context,
             mut initial_turn,
             agent_turn,
             canonical_user_parts,
+            route_decision,
             ..
         } = prepared;
+        if context.topic_id.is_none() {
+            let user_text = content_parts_text(&canonical_user_parts);
+            let decision = self
+                .route_inbound_topic(&user_text, None, initial_turn.reply_to_item_id.clone())
+                .await?;
+            context.topic_id = Some(decision.focus_topic_id);
+            initial_turn.topic_id = Some(decision.focus_topic_id);
+        } else if initial_turn.topic_id.is_none() {
+            initial_turn.topic_id = context.topic_id;
+        }
+        let _ = route_decision;
+        if let (Some(topic_id), Some(first_item)) = (initial_turn.topic_id, initial_turn.items.first()) {
+            let _ = self
+                .topics
+                .bind_item(&self.session_id, &first_item.item_id, topic_id);
+        }
         let turn_id = context.run_id.clone();
         self.metrics.turn_started();
         let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
@@ -774,9 +854,11 @@ impl SessionAgent {
         agent_turn: &AgentTurn,
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
-        if input.work.is_none() {
-            self.sync_project_workspace_tools()?;
-        }
+        let chat_workspace_root = if input.work.is_none() {
+            self.resolve_effective_workspace(run.context().topic_id)?
+        } else {
+            None
+        };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
         let (history, epoch) = if input.work.is_some() {
@@ -825,6 +907,7 @@ impl SessionAgent {
             .harness
             .execute(crate::harness::TurnRequest {
                 selection: input.selection,
+                chat_workspace_root,
                 run: model_context,
                 turn: agent_turn,
                 agent: &self.agent,
@@ -899,6 +982,11 @@ impl SessionAgent {
             ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
         };
         finalize_conversation_projection(&mut turn, status, completed_at_ts, terminal_error.clone());
+        if let Some(topic_id) = turn.topic_id.or(durable_run.topic_id) {
+            turn.topic_id = Some(topic_id);
+            let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
+            let _ = self.topics.bind_items(&self.session_id, &item_ids, topic_id);
+        }
         self.store.upsert_conversation_turn(&turn).await?;
         if let Some(wakeup) = &self.memory_wakeup_tx {
             let _ = wakeup.try_send(());
@@ -1073,6 +1161,8 @@ async fn drain_tasks(tasks: &tokio::sync::Mutex<JoinSet<()>>, timeout: std::time
 
 pub struct Runtime {
     pub(crate) context: Arc<ContextCoordinator>,
+    pub(crate) topics: Arc<crate::runtime::topic::TopicRegistry>,
+    pub(crate) topic_router: Arc<crate::runtime::topic::TopicRouter>,
     router: Arc<crate::llm::router::LlmRouter>,
     composition_cleanup: Mutex<Option<crate::composition::CompositionCleanup>>,
     bundle_name: &'static str,
@@ -1122,6 +1212,14 @@ impl Runtime {
 
     pub fn context(&self) -> &Arc<ContextCoordinator> {
         &self.context
+    }
+
+    pub fn topics(&self) -> &Arc<crate::runtime::topic::TopicRegistry> {
+        &self.topics
+    }
+
+    pub fn topic_router(&self) -> &Arc<crate::runtime::topic::TopicRouter> {
+        &self.topic_router
     }
 
     pub fn router(&self) -> &Arc<crate::llm::router::LlmRouter> {
@@ -1209,6 +1307,7 @@ impl Runtime {
     }
 
     pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
+        self.topics.clear_session(session_id)?;
         match &self.runtime_memory {
             Some(memory) => memory.clear_chat_session_data(&self.store, session_id).await,
             None => self.store.clear_chat_session_data_unchecked(session_id).await,
@@ -1227,6 +1326,8 @@ impl Runtime {
         let crate::composition::CoreComposition {
             store,
             context,
+            topics,
+            topic_router,
             llm_registry,
             llm_router,
             sandbox,
@@ -1263,6 +1364,8 @@ impl Runtime {
             compiled_features: B::compiled_features(),
             store,
             context,
+            topics,
+            topic_router,
             router: llm_router,
             memory,
             runtime_memory,
@@ -1810,6 +1913,8 @@ mod tests {
             agent,
             &runtime.store,
             &runtime.context,
+            &runtime.topics,
+            &crate::runtime::topic::TopicRouter::new(runtime.topics.clone(), None),
             &Arc::new(RunEngine::new(runtime.store.clone())),
             runtime.prompts(),
             &runtime.metrics,
@@ -2006,6 +2111,7 @@ mod tests {
                 runtime.session_runtime.builder.clone(),
                 SessionRuntimeDependencies {
                     harness: runtime.harness().clone(), context: runtime.context.clone(), store: runtime.store.clone(),
+                    topics: runtime.topics.clone(), topic_router: runtime.topic_router.clone(),
                     run_engine: Arc::new(RunEngine::new(runtime.store.clone())), prompts: runtime.prompts().clone(),
                     metrics: runtime.metrics.clone(), memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
                 },

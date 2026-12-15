@@ -204,6 +204,37 @@ impl Agent {
         Ok(snapshot)
     }
 
+    /// Freezes a per-turn tool snapshot rebound to `workspace` for enabled
+    /// workspace/shell tools without mutating the shared `ToolRegistry`.
+    pub(crate) fn workspace_tools_snapshot(
+        &self,
+        workspace: &std::path::Path,
+        user_turn: Option<&crate::runtime::context::UserTurnHandle>,
+    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+        let mut snapshot = match user_turn {
+            Some(handle) => self.registry.snapshot_for_user(
+                self.config.feature_scope,
+                &self.config.feature_snapshot,
+                Some(handle),
+            ),
+            None => self
+                .registry
+                .snapshot(self.config.feature_scope, &self.config.feature_snapshot),
+        };
+        let sandbox = crate::tools::sandbox::Sandbox::new(
+            workspace.to_path_buf(),
+            crate::tools::sandbox::SandboxLimits::default(),
+        )?;
+        for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
+            snapshot.replace_if_present(tool);
+        }
+        #[cfg(feature = "feature-shell")]
+        snapshot.replace_if_present(crate::tools::implementations::shell_tools::shell_tool(
+            sandbox,
+        ));
+        Ok(snapshot)
+    }
+
     pub fn new_turn(&self) -> AgentTurn {
         AgentTurn::new()
     }

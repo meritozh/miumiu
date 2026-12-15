@@ -51,6 +51,7 @@ pub struct ContextCoordinator {
     pub(crate) database: Arc<Database>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
+    pub(crate) topics: std::sync::OnceLock<Arc<crate::runtime::topic::TopicRegistry>>,
     write: Mutex<()>,
     session_cache: std::sync::Mutex<HashMap<String, Arc<session_index::CachedSession>>>,
     shadow_planner: AtomicBool,
@@ -85,6 +86,7 @@ impl ContextCoordinator {
             database,
             state: runtime.shared_state(),
             runtime,
+            topics: std::sync::OnceLock::new(),
             write: Mutex::new(()),
             session_cache: Default::default(),
             shadow_planner: AtomicBool::new(false),
@@ -93,6 +95,60 @@ impl ContextCoordinator {
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)
+    }
+
+    pub(crate) fn attach_topics(&self, topics: Arc<crate::runtime::topic::TopicRegistry>) {
+        let _ = self.topics.set(topics);
+    }
+
+    pub(crate) fn topics(&self) -> Option<&Arc<crate::runtime::topic::TopicRegistry>> {
+        self.topics.get()
+    }
+
+    /// Collects the last `limit` visible foreground turns as pure user/assistant
+    /// text excerpts (excluding tool payloads) for lightweight inbound topic routing.
+    pub(crate) async fn recent_turn_excerpts(
+        &self,
+        session: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::runtime::topic::RecentTurnExcerpt>> {
+        let turns = self.conversation(session).await?;
+        let mut excerpts = Vec::new();
+        for turn in turns
+            .into_iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+                    && t.run_kind == crate::runtime::run::RunKind::Chat
+            })
+            .rev()
+            .take(limit)
+        {
+            let mut user = String::new();
+            let mut assistant = String::new();
+            for item in &turn.items {
+                match &item.content {
+                    crate::runtime::conversation::ConversationItemContent::UserMessage {
+                        text,
+                        ..
+                    } if user.is_empty() => {
+                        user = text.clone();
+                    }
+                    crate::runtime::conversation::ConversationItemContent::AssistantMessage {
+                        text,
+                    } if !text.is_empty() => {
+                        assistant = text.clone();
+                    }
+                    _ => {}
+                }
+            }
+            excerpts.push(crate::runtime::topic::RecentTurnExcerpt {
+                topic_id: turn.topic_id,
+                user,
+                assistant,
+            });
+        }
+        excerpts.reverse();
+        Ok(excerpts)
     }
 
     pub(crate) fn subscribe_presentations(&self) -> broadcast::Receiver<ConversationEvent> {

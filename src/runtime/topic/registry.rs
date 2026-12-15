@@ -541,6 +541,46 @@ pub fn render_active_topics_board(
     Some(out)
 }
 
+/// Resolves the effective workspace root override and project record for a turn
+/// using the single cascade rule: `TopicRecord -> Session Project -> Daemon Default`.
+pub fn resolve_effective_workspace_and_project(
+    topics: &TopicRegistry,
+    store: &crate::runtime::store::RuntimeStore,
+    session_id: &str,
+    topic_id: Option<TopicId>,
+) -> Result<(Option<std::path::PathBuf>, Option<miumiu_contracts::session::ProjectRecord>)> {
+    let topic = match topic_id {
+        Some(tid) => topics.get_topic(session_id, tid)?,
+        None => None,
+    };
+    let topic_project = match topic.as_ref().and_then(|t| t.project_id.as_deref()) {
+        Some(pid) => store.get_project_sync(pid)?,
+        None => None,
+    };
+    let session_project = store.session_project_sync(session_id)?;
+    let workspace = topic
+        .as_ref()
+        .and_then(|t| t.workspace_root.as_deref())
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            topic_project
+                .as_ref()
+                .and_then(|p| p.workspace_root.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .or_else(|| {
+            session_project
+                .as_ref()
+                .and_then(|p| p.workspace_root.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+        });
+    let effective_project = topic_project.or(session_project);
+    Ok((workspace, effective_project))
+}
+
 pub fn format_title_from_input(text: &str) -> String {
     let first_line = text
         .lines()
