@@ -45,11 +45,14 @@ pub struct AttemptCoordinator {
     pub(crate) work: std::sync::OnceLock<std::sync::Weak<crate::work::driver::WorkDriver>>,
     #[cfg(feature = "feature-work")]
     pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
+    #[cfg(feature = "feature-work")]
+    pub(crate) work_intake: std::sync::OnceLock<std::sync::Weak<crate::work::intake::WorkIntake>>,
     standing_orders: String,
 }
 
 pub(crate) struct TurnRequest<'a> {
     pub selection: HarnessSelection,
+    pub chat_workspace_root: Option<PathBuf>,
     pub run: RunContext,
     pub turn: &'a AgentTurn,
     pub agent: &'a Agent,
@@ -115,6 +118,8 @@ impl AttemptCoordinator {
             work: Default::default(),
             #[cfg(feature = "feature-work")]
             work_runtime: Default::default(),
+            #[cfg(feature = "feature-work")]
+            work_intake: Default::default(),
             standing_orders: orders,
         })
     }
@@ -168,6 +173,7 @@ impl AttemptCoordinator {
                 selection,
                 Requirements {
                     work_root: None,
+                    chat_workspace_root: None,
                     is_work: false,
                     needs_work_mutation: false,
                     hard_model_budget: self.registry.hard_chat_budget,
@@ -230,9 +236,9 @@ impl AttemptCoordinator {
     /// execution writes through ContextTurn as events arrive.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
         if req.work.is_none() && req.selection.preference.is_none() {
-            req.selection.preference = self.preference(&req.run.thread_id)?;
+            req.selection.preference = self.preference(&req.run.session_id)?;
         }
-        let recent = self.ledger.recent_success(&req.run.thread_id)?;
+        let recent = self.ledger.recent_success(&req.run.session_id)?;
         let recent_id = recent.as_ref().and_then(|r| r.decision.selected.as_deref());
         let mut prior: Option<AttemptRecord> = None;
         let mut refreshes = 0;
@@ -276,6 +282,7 @@ impl AttemptCoordinator {
                     &req.selection,
                     Requirements {
                         work_root,
+                        chat_workspace_root: req.chat_workspace_root.as_deref(),
                         is_work: req.work.is_some(),
                         needs_work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
                         hard_model_budget: hard_budget,
@@ -457,6 +464,14 @@ impl AttemptCoordinator {
             }
         } else if read_only || approve_writes {
             Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
+        } else if req.work.is_none() {
+            match req.chat_workspace_root.as_deref() {
+                Some(workspace) => Some(
+                    req.agent
+                        .workspace_tools_snapshot(workspace, req.context.user_turn())?,
+                ),
+                None => None,
+            }
         } else {
             None
         };
@@ -472,7 +487,31 @@ impl AttemptCoordinator {
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = Vec::new();
         if req.work.is_none() {
-            let prompt = req.prompts.render(req.features, &PromptRequest { session_id: req.run.thread_id.clone() });
+            let prompt = req.prompts.render(
+                req.features,
+                &PromptRequest {
+                    session_id: req.run.session_id.clone(),
+                    topic_id: req.run.topic_id,
+                },
+            );
+            if let Some(focus_topic_id) = req.run.topic_id {
+                #[cfg(feature = "feature-work")]
+                let presented_works = self
+                    .work_intake
+                    .get()
+                    .and_then(|w| w.upgrade())
+                    .map(|intake| intake.presented_work_tags(&req.run.session_id))
+                    .unwrap_or_default();
+                #[cfg(not(feature = "feature-work"))]
+                let presented_works = std::collections::HashMap::new();
+                if let Some(board) = req.context.coordinator.render_ephemeral_topics_board(
+                    &req.run.session_id,
+                    focus_topic_id,
+                    &presented_works,
+                ) {
+                    prefixes.push(ChatContentPart::text(board));
+                }
+            }
             prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
             if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
                 let (prefix, sources) = req

@@ -42,7 +42,8 @@ const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub struct GraphRunRequest {
     pub context: super::model::GraphContextState,
     pub run_id: Option<String>,
-    pub thread_id: String,
+    pub session_id: String,
+    pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
     pub template: Option<TemplateRef>,
     pub graph: GraphDefinition,
@@ -50,14 +51,15 @@ pub struct GraphRunRequest {
 }
 
 impl GraphRunRequest {
-    pub fn new(thread_id: impl Into<String>, graph: GraphDefinition, inputs: Value) -> Self {
+    pub fn new(session_id: impl Into<String>, graph: GraphDefinition, inputs: Value) -> Self {
         Self {
             context: super::model::GraphContextState {
                 goal: graph.graph_id.clone(),
                 ..Default::default()
             },
             run_id: None,
-            thread_id: thread_id.into(),
+            session_id: session_id.into(),
+            topic_id: None,
             parent_run_id: None,
             template: None,
             graph,
@@ -198,8 +200,8 @@ impl GraphEngine {
             encoded_inputs.len()
         );
         anyhow::ensure!(
-            !request.thread_id.trim().is_empty(),
-            "graph run thread_id must not be empty"
+            !request.session_id.trim().is_empty(),
+            "graph run session_id must not be empty"
         );
 
         let run_id = request
@@ -228,10 +230,10 @@ impl GraphEngine {
                 parent.status
             );
             anyhow::ensure!(
-                parent.thread_id == request.thread_id,
-                "child graph thread '{}' does not match parent thread '{}'",
-                request.thread_id,
-                parent.thread_id
+                parent.session_id == request.session_id,
+                "child graph session '{}' does not match parent session '{}'",
+                request.session_id,
+                parent.session_id
             );
             Some(token)
         } else {
@@ -243,7 +245,8 @@ impl GraphEngine {
             request.context.goal = request.graph.graph_id.clone();
         }
         let context_run =
-            crate::runtime::run::RunContext::external(&request.thread_id, &run_id, &features);
+            crate::runtime::run::RunContext::external(&request.session_id, &run_id, &features)
+                .with_topic(request.topic_id);
         if self.context.is_some() && request.context.references.is_empty() {
             let selected = self.planner_context(&context_run, &request.context).await?;
             request.context.references = selected
@@ -273,7 +276,8 @@ impl GraphEngine {
             context: request.context,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
-            thread_id: request.thread_id,
+            session_id: request.session_id,
+            topic_id: request.topic_id,
             profile_id: features.profile_id,
             profile_revision: features.profile_revision,
             feature_digest: features.digest,
@@ -349,13 +353,13 @@ impl GraphEngine {
 
     pub async fn plan_and_run(
         &self,
-        thread_id: impl Into<String>,
+        session_id: impl Into<String>,
         goal: impl Into<String>,
         inputs: Value,
     ) -> anyhow::Result<GraphRun> {
         let features = self.feature_snapshot.read().await.clone();
         let run_context = crate::runtime::run::RunContext::external(
-            &thread_id.into(),
+            &session_id.into(),
             &uuid::Uuid::new_v4().to_string(),
             &features,
         );
@@ -419,7 +423,8 @@ impl GraphEngine {
                 available_tools: contracts.clone(),
             })
             .await?;
-        let mut request = GraphRunRequest::new(run.thread_id, graph, inputs);
+        let mut request = GraphRunRequest::new(run.session_id, graph, inputs);
+        request.topic_id = run.topic_id;
         request.run_id = Some(run.run_id);
         request.context = state;
         Ok((request, contracts))
@@ -1451,7 +1456,8 @@ impl GraphEngine {
                 let request = NodeExecutionRequest {
                     execution_id: attempt.execution.execution_id.clone(),
                     run_id: attempt.run.run_id.clone(),
-                    thread_id: attempt.run.thread_id.clone(),
+                    session_id: attempt.run.session_id.clone(),
+                    topic_id: attempt.run.topic_id,
                     plan_revision: attempt.run.active_plan_revision,
                     tool_snapshot_digest: attempt.run.tool_snapshot_digest.clone(),
                     node: attempt.node.clone(),
@@ -2290,7 +2296,8 @@ fn retry_backoff(policy: &super::model::RetryPolicy, attempt: u32) -> Duration {
 fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
     crate::runtime::run::RunContext {
         run_id: run.run_id.clone(),
-        thread_id: run.thread_id.clone(),
+        session_id: run.session_id.clone(),
+        topic_id: run.topic_id,
         parent_run_id: run.parent_run_id.clone(),
         step_id: 0,
         profile_id: run.profile_id.clone(),

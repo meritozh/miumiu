@@ -181,6 +181,7 @@ impl ContextStore<'_> {
         } = self.prepare_history(&input)?;
         let history = HistoryEntry {
             session: input.session.clone(),
+            topic_id: input.topic_id.clone(),
             event_id: input.event_id,
             sequence: next_sequence,
             kind: input.kind.clone(),
@@ -280,6 +281,9 @@ impl ContextStore<'_> {
     fn validate_history_input(&self, input: &HistoryInput) -> ContextResult<()> {
         self.check_scope(&input.scope)?;
         validate_name(&input.session, "session")?;
+        if let Some(topic_id) = &input.topic_id {
+            validate_name(topic_id, "topic")?;
+        }
         validate_name(&input.event_id, "event identity")?;
         validate_name(&input.media_type, "media type")?;
         if self

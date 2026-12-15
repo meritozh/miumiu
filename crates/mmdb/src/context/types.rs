@@ -225,6 +225,8 @@ pub struct HistoryInput {
     #[serde(default)]
     pub sources: Vec<RecordPin>,
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
     pub event_id: String,
     pub scope: Scope,
     pub kind: HistoryKind,
@@ -238,6 +240,8 @@ pub struct HistoryInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
     pub event_id: String,
     pub sequence: u64,
     pub kind: HistoryKind,
@@ -275,6 +279,15 @@ pub struct RecordHeader {
     pub checkpoint: Option<CheckpointMetadata>,
 }
 
+impl RecordHeader {
+    pub fn topic_id(&self) -> Option<&str> {
+        self.history
+            .as_ref()
+            .and_then(|h| h.topic_id.as_deref())
+            .or_else(|| self.checkpoint.as_ref().and_then(|c| c.scope.topic_id()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordBody {
@@ -287,12 +300,24 @@ pub enum RecordBody {
     Action(ActionDefinition),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckpointScope {
     #[default]
     Session,
     Run,
+    Topic {
+        topic_id: String,
+    },
+}
+
+impl CheckpointScope {
+    pub fn topic_id(&self) -> Option<&str> {
+        match self {
+            Self::Topic { topic_id } => Some(topic_id.as_str()),
+            Self::Session | Self::Run => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +421,8 @@ pub struct HistorySearchCursor {
 pub struct HistoryQuery {
     pub text: String,
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<String>,
     pub cursor: Option<HistorySearchCursor>,
     pub max_events: usize,
     pub max_bytes: usize,

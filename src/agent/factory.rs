@@ -79,6 +79,7 @@ impl AgentFactory {
             &feature_snapshot,
             &PromptRequest {
                 session_id: session_id.to_string(),
+                topic_id: None,
             },
         );
         Agent::new(

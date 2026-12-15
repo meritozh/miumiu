@@ -9,13 +9,16 @@ use crate::runtime::{
     context::{ContextCoordinator, UserTurnHandle},
     conversation::*,
 };
-use miumiu_core::WorkId;
+use miumiu_core::{TopicId, WorkId};
 use mmdb::{context::WriteReceipt, OperationId};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 const NS: &str = "runtime.work_front_intake_v1";
-const DIALOGUE_NS: &str = "runtime.work_dialogue_v1";
+pub(crate) const DIALOGUE_NS: &str = "runtime.work_dialogue_v2";
 const MAX_ITEMS: usize = 8;
 const MAX_REFERENCES: usize = 32;
 
@@ -113,9 +116,39 @@ pub enum IntakeOutcome {
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkTopicBinding {
+    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic_id: Option<TopicId>,
+    original: mmdb::context::RecordPin,
+    epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingWorkNotice {
+    session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic_id: Option<TopicId>,
+    work_id: WorkId,
+    revision: u64,
+    phase: WorkPhase,
+    identity: String,
+    notice_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attention: Option<AttentionVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delivery: Option<u64>,
+    original: mmdb::context::RecordPin,
+    epoch: u64,
+    at_ts: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrozenProposal {
     dialogue_revision: u64,
     session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topic_id: Option<TopicId>,
     epoch: u64,
     version: u32,
     digest: String,
@@ -131,6 +164,7 @@ pub(crate) struct WorkIntake {
     pub(super) runtime: Arc<WorkRuntime>,
     pub(super) context: Arc<ContextCoordinator>,
     pub(super) gate: tokio::sync::Mutex<()>,
+    pub(super) notice_gate: tokio::sync::Mutex<()>,
 }
 impl WorkIntake {
     pub(crate) fn new(runtime: Arc<WorkRuntime>, context: Arc<ContextCoordinator>) -> Arc<Self> {
@@ -140,6 +174,7 @@ impl WorkIntake {
             runtime,
             context,
             gate: tokio::sync::Mutex::new(()),
+            notice_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -252,6 +287,7 @@ impl WorkIntake {
             let frozen = FrozenProposal {
                 dialogue_revision: handle.dialogue_revision(),
                 session: handle.session_id().into(),
+                topic_id: handle.run().topic_id,
                 epoch: handle.epoch(),
                 version: 2,
                 digest,
@@ -336,6 +372,7 @@ impl WorkIntake {
             {
                 self.present_original(
                     handle.session_id(),
+                    handle.run().topic_id,
                     handle.original(),
                     handle.epoch(),
                     &format!("work-receipt-{}", frozen.resolved[index].operation()),
@@ -410,6 +447,7 @@ impl WorkIntake {
                 {
                     self.present_original(
                         &frozen.session,
+                        frozen.topic_id,
                         &frozen.original,
                         frozen.epoch,
                         &format!("work-receipt-{}", frozen.resolved[index].operation()),
@@ -501,13 +539,12 @@ impl WorkIntake {
     pub(super) fn basis(&self, handle: &UserTurnHandle) -> WorkResult<DialogueBasis> {
         let state = &self.runtime.store.state;
         let entries: Vec<DialogueEntry> = state
-            .get(DIALOGUE_NS, dialogue_key(handle.session_id()))
+            .get(DIALOGUE_NS, dialogue_key(handle.session_id(), handle.run().topic_id))
             .map_err(WorkError::Storage)?
             .map(|e| serde_json::from_value(e.value))
             .transpose()?
             .unwrap_or_default();
         let mut basis = DialogueBasis::default();
-        let mut associated_original = None;
         for entry in entries {
             if entry.dialogue_revision != handle.dialogue_revision()
                 || entry.epoch != handle.epoch()
@@ -521,18 +558,38 @@ impl WorkIntake {
             {
                 continue;
             }
-            if entry.association {
-                if associated_original.as_ref() != Some(&entry.original) {
-                    basis.associated.clear();
-                    associated_original = Some(entry.original.clone());
-                }
-                if !basis.associated.contains(&entry.reference.work_id) {
-                    basis.associated.push(entry.reference.work_id);
-                }
+            if entry.association && !basis.associated.contains(&entry.reference.work_id) {
+                basis.associated.push(entry.reference.work_id);
             }
             basis.presented.push(entry.reference);
         }
         Ok(basis)
+    }
+
+    pub(crate) fn presented_work_tags(&self, session: &str) -> HashMap<WorkId, String> {
+        let state = &self.runtime.store.state;
+        let prefix = format!("session/{}/", operation(session));
+        let Ok(entries) = state.scan_prefix(DIALOGUE_NS, prefix.as_bytes(), 64) else {
+            return HashMap::new();
+        };
+        let mut tags = HashMap::new();
+        for entry in entries {
+            let Ok(list) = serde_json::from_value::<Vec<DialogueEntry>>(entry.value) else {
+                continue;
+            };
+            for item in list {
+                let p = item.reference;
+                let mut tag = format!("cycle={} spec={}", p.cycle_no, p.spec_revision);
+                if let Some(d) = p.delivery {
+                    tag.push_str(&format!(" delivery={d}"));
+                }
+                if let Some(a) = p.attention {
+                    tag.push_str(&format!(" attention={}:{}", a.attention, a.revision));
+                }
+                tags.insert(p.work_id, tag);
+            }
+        }
+        tags
     }
 
     pub(super) async fn present_query(
@@ -545,6 +602,7 @@ impl WorkIntake {
     ) -> anyhow::Result<()> {
         self.present_original(
             handle.session_id(),
+            handle.run().topic_id,
             handle.original(),
             handle.epoch(),
             identity,
@@ -561,6 +619,7 @@ impl WorkIntake {
     async fn present_original(
         &self,
         session: &str,
+        topic_id: Option<TopicId>,
         original: &mmdb::context::RecordPin,
         epoch: u64,
         identity: &str,
@@ -580,6 +639,7 @@ impl WorkIntake {
         };
         let mut turn =
             ConversationTurnRecord::new(session, identity, crate::runtime::run::RunKind::Task, "");
+        turn.topic_id = topic_id;
         turn.started_at_ts = at_ts;
         turn.completed_at_ts = Some(at_ts);
         turn.status = ConversationStatus::Completed;
@@ -593,14 +653,21 @@ impl WorkIntake {
             .context
             .present_receipt(&turn, vec![original.clone()])
             .await?;
+        if let (Some(tid), Some(topics)) = (topic_id, self.context.topics()) {
+            let _ = topics.bind_item(session, &turn.items[0].item_id, tid);
+            if association {
+                let _ = topics.link_work(session, tid, view.work_id);
+            }
+        }
         let state = &self.runtime.store.state;
-        let key = dialogue_key(session);
+        let key = dialogue_key(session, topic_id);
         let old = state.get(DIALOGUE_NS, &key)?;
         let mut entries: Vec<DialogueEntry> = old
             .as_ref()
             .map(|e| serde_json::from_value(e.value.clone()))
             .transpose()?
             .unwrap_or_default();
+        let mut mutations = Vec::new();
         if !entries.iter().any(|e| e.presentation.pin == source.pin) {
             entries.push(DialogueEntry {
                 dialogue_revision: self.context.dialogue_revision(session)?,
@@ -613,12 +680,290 @@ impl WorkIntake {
             if entries.len() > MAX_REFERENCES {
                 entries.drain(..entries.len() - MAX_REFERENCES);
             }
-            state.apply(
-                DIALOGUE_NS,
-                vec![put(key, &entries, old.map_or(0, |e| e.revision))?],
-            )?;
+            mutations.push(put(key, &entries, old.map_or(0, |e| e.revision))?);
+        }
+        if association {
+            let origin_key = work_origin_key(view.work_id);
+            let old_origin = state.get(DIALOGUE_NS, &origin_key)?;
+            mutations.push(put(
+                origin_key,
+                &WorkTopicBinding {
+                    session_id: session.to_string(),
+                    topic_id,
+                    original: original.clone(),
+                    epoch,
+                },
+                old_origin.map_or(0, |e| e.revision),
+            )?);
+        }
+        if !mutations.is_empty() {
+            state.apply(DIALOGUE_NS, mutations)?;
         }
         Ok(())
+    }
+
+    /// Synchronizes `TopicRecord.pending_attention` when a background `Work`
+    /// enters `NeedsAnswer`, `Reviewable`, or `NeedsRecovery`. Evaluates session
+    /// busyness under `notice_gate` so busy-to-idle transitions cannot strand a
+    /// buffered `PendingWorkNotice` after a foreground flush completes.
+    pub(crate) async fn notify_work_state(
+        &self,
+        work_id: WorkId,
+        session_busy: bool,
+    ) -> anyhow::Result<bool> {
+        self.notify_work_state_with(work_id, |_| async move { session_busy })
+            .await
+    }
+
+    pub(crate) async fn notify_work_state_with<F, Fut>(
+        &self,
+        work_id: WorkId,
+        is_session_busy: F,
+    ) -> anyhow::Result<bool>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let _notice_guard = self.notice_gate.lock().await;
+        let state = &self.runtime.store.state;
+        let Some(entry) = state.get(DIALOGUE_NS, work_origin_key(work_id))? else {
+            return Ok(false);
+        };
+        let binding: WorkTopicBinding = serde_json::from_value(entry.value)?;
+        let view = match self.runtime.query(WorkQuery::Get(work_id))? {
+            WorkQueryResult::Work(v) => v,
+            _ => unreachable!(),
+        };
+
+        let is_attention_phase = matches!(
+            view.phase,
+            WorkPhase::NeedsAnswer | WorkPhase::Reviewable | WorkPhase::NeedsRecovery
+        );
+        if !is_attention_phase {
+            if let (Some(tid), Some(topics)) = (binding.topic_id, self.context.topics()) {
+                if let Ok(Some(topic)) = topics.get_topic(&binding.session_id, tid) {
+                    if topic
+                        .pending_attention
+                        .as_ref()
+                        .and_then(|a| a.work_id)
+                        == Some(work_id)
+                    {
+                        let _ = topics.set_pending_attention(&binding.session_id, tid, None, None);
+                    }
+                }
+            }
+            let pending_key = pending_return_key(&binding.session_id, work_id);
+            if let Some(old) = state.get(DIALOGUE_NS, &pending_key)? {
+                state.apply(
+                    DIALOGUE_NS,
+                    vec![mmdb::StateMutation::Delete {
+                        key: pending_key.into_bytes(),
+                        expected_revision: Some(old.revision),
+                    }],
+                )?;
+            }
+            return Ok(false);
+        }
+
+        let (attention_version, prompt, notice_text) = self.build_return_notice(&view)?;
+        if let (Some(tid), Some(topics)) = (binding.topic_id, self.context.topics()) {
+            let _ = topics.set_pending_attention(
+                &binding.session_id,
+                tid,
+                Some(miumiu_contracts::topic::TopicAttention {
+                    work_id: Some(work_id),
+                    attention_version: attention_version.clone(),
+                    delivery_version: view.current_delivery,
+                    prompt: prompt.clone(),
+                }),
+                Some(miumiu_contracts::topic::TopicStatus::WaitingUser),
+            );
+        }
+
+        let identity = format!(
+            "work-return-{}",
+            operation(&format!(
+                "{}/{}/{:?}/{:?}/{:?}",
+                work_id, view.revision, view.phase, view.current_delivery, view.attention
+            ))
+        );
+        let at_ts = super::runtime::now_ms();
+        let session_busy = is_session_busy(binding.session_id.clone()).await;
+
+        if session_busy {
+            let pending_key = pending_return_key(&binding.session_id, work_id);
+            let old = state.get(DIALOGUE_NS, &pending_key)?;
+            let pending = PendingWorkNotice {
+                session_id: binding.session_id,
+                topic_id: binding.topic_id,
+                work_id,
+                revision: view.revision,
+                phase: view.phase,
+                identity,
+                notice_text,
+                attention: attention_version,
+                delivery: view.current_delivery,
+                original: binding.original,
+                epoch: binding.epoch,
+                at_ts,
+            };
+            state.apply(
+                DIALOGUE_NS,
+                vec![put(pending_key, &pending, old.map_or(0, |e| e.revision))?],
+            )?;
+            return Ok(false);
+        }
+
+        let current_epoch = self.context.availability_epoch().await?;
+        self.present_original(
+            &binding.session_id,
+            binding.topic_id,
+            &binding.original,
+            current_epoch,
+            &identity,
+            &view,
+            notice_text,
+            false,
+            at_ts,
+            attention_version,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Delivers all buffered work return notices for `session_id` after a busy
+    /// foreground turn releases its active guards and transitions to idle.
+    pub(crate) async fn flush_pending_notices(&self, session_id: &str) -> anyhow::Result<usize> {
+        let _notice_guard = self.notice_gate.lock().await;
+        self.flush_pending_notices_locked(session_id).await
+    }
+
+    pub(crate) async fn flush_pending_notices_if_idle(
+        &self,
+        session_id: &str,
+        is_busy: impl FnOnce() -> bool,
+    ) -> anyhow::Result<usize> {
+        let _notice_guard = self.notice_gate.lock().await;
+        if is_busy() {
+            return Ok(0);
+        }
+        self.flush_pending_notices_locked(session_id).await
+    }
+
+    async fn flush_pending_notices_locked(&self, session_id: &str) -> anyhow::Result<usize> {
+        let state = &self.runtime.store.state;
+        let prefix = pending_return_prefix(session_id);
+        let entries = state.scan_prefix(DIALOGUE_NS, prefix.as_bytes(), 32)?;
+        let mut delivered = 0usize;
+        for entry in entries {
+            let pending: PendingWorkNotice = serde_json::from_value(entry.value)?;
+            let view = match self.runtime.query(WorkQuery::Get(pending.work_id)) {
+                Ok(WorkQueryResult::Work(v)) => v,
+                _ => {
+                    let _ = state.apply(
+                        DIALOGUE_NS,
+                        vec![mmdb::StateMutation::Delete {
+                            key: entry.key,
+                            expected_revision: Some(entry.revision),
+                        }],
+                    );
+                    continue;
+                }
+            };
+            let current_epoch = self.context.availability_epoch().await?;
+            self.present_original(
+                &pending.session_id,
+                pending.topic_id,
+                &pending.original,
+                current_epoch,
+                &pending.identity,
+                &view,
+                pending.notice_text,
+                false,
+                pending.at_ts,
+                pending.attention,
+            )
+            .await?;
+            let _ = state.apply(
+                DIALOGUE_NS,
+                vec![mmdb::StateMutation::Delete {
+                    key: entry.key,
+                    expected_revision: Some(entry.revision),
+                }],
+            );
+            delivered += 1;
+        }
+        Ok(delivered)
+    }
+
+    fn build_return_notice(
+        &self,
+        view: &WorkView,
+    ) -> anyhow::Result<(Option<AttentionVersion>, String, String)> {
+        let work_id = view.work_id;
+        match view.phase {
+            WorkPhase::NeedsAnswer => {
+                let mut attention_version = None;
+                let mut prompt = format!("Work {work_id} needs your answer");
+                let mut text = format!(
+                    "工作 {work_id} 等待回复\n{}\ncycle={} spec={}",
+                    view.spec.definition.goal, view.cycle_no, view.spec.revision
+                );
+                if let Some(id) = view.attention {
+                    if let Some(attention) = self.runtime.store.get::<Attention>(
+                        &super::store::numbered(work_id, "attention", id),
+                    )? {
+                        prompt = attention.question.clone();
+                        attention_version = Some(AttentionVersion {
+                            attention: attention.id,
+                            revision: attention.revision,
+                        });
+                        text.push_str(&format!(
+                            "\n待回答：{}\n{}\n{work_id} attention={} revision={}",
+                            attention.question,
+                            attention.choices.join("\n"),
+                            attention.id,
+                            attention.revision
+                        ));
+                    }
+                }
+                Ok((attention_version, prompt, text))
+            }
+            WorkPhase::Reviewable => {
+                let delivery_v = view.current_delivery.unwrap_or(0);
+                let prompt = format!("Work {work_id} delivery v{delivery_v} is ready for review");
+                let mut text = format!(
+                    "工作 {work_id} 已产出交付待验收\n{}\n{work_id} cycle={} spec={} delivery={}",
+                    view.spec.definition.goal, view.cycle_no, view.spec.revision, delivery_v
+                );
+                if let Some(version) = view.current_delivery {
+                    if let Some(report) = self.runtime.store.get::<Delivery>(
+                        &super::store::numbered(work_id, "delivery", version),
+                    )? {
+                        if let Ok(body) = self.read_text(work_id, &report.report) {
+                            let excerpt = crate::runtime::topic::truncate_utf8_bytes(&body, 512);
+                            text.push_str(&format!("\n交付摘要：\n{excerpt}"));
+                        }
+                    }
+                }
+                Ok((None, prompt, text))
+            }
+            WorkPhase::NeedsRecovery => {
+                let reasons: Vec<String> =
+                    view.recovery.iter().map(|r| format!("{r:?}")).collect();
+                let prompt = format!("Work {work_id} needs recovery ({})", reasons.join(", "));
+                let text = format!(
+                    "工作 {work_id} 需要恢复确认\n{}\ncycle={} spec={} revision={}\n原因：{}",
+                    view.spec.definition.goal,
+                    view.cycle_no,
+                    view.spec.revision,
+                    view.revision,
+                    reasons.join("、")
+                );
+                Ok((None, prompt, text))
+            }
+            _ => Ok((None, String::new(), String::new())),
+        }
     }
 
     fn validate_version(
@@ -726,8 +1071,20 @@ pub(super) fn source_origin(value: &str) -> WorkResult<String> {
         .map_err(|_| WorkError::Invalid("invalid HTTP source URL"))
 }
 
-fn dialogue_key(session: &str) -> String {
-    format!("session/{}", operation(session))
+fn dialogue_key(session: &str, topic_id: Option<TopicId>) -> String {
+    match topic_id {
+        Some(tid) => format!("session/{}/topic/{tid}", operation(session)),
+        None => format!("session/{}/default", operation(session)),
+    }
+}
+fn work_origin_key(work_id: WorkId) -> String {
+    format!("origin/{work_id}")
+}
+fn pending_return_prefix(session: &str) -> String {
+    format!("pending_return/{}/", operation(session))
+}
+fn pending_return_key(session: &str, work_id: WorkId) -> String {
+    format!("pending_return/{}/{work_id}", operation(session))
 }
 fn session_index(session: &str) -> String {
     format!("session/{}", operation(session))

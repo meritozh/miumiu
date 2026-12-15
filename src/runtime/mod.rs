@@ -11,3 +11,4 @@ pub mod metrics;
 pub mod run;
 pub mod session_pool;
 pub mod store;
+pub mod topic;

@@ -507,7 +507,7 @@ impl RuntimeStore {
             .filter(|run| run.kind == RunKind::Chat)
             .map(|run| ChatTurnEntry {
                 turn_id: run.run_id,
-                session_id: run.thread_id,
+                session_id: run.session_id,
                 status: run.status.legacy_status().to_string(),
                 error: run.error,
                 started_at_ts: run.started_at_ts,
@@ -747,6 +747,14 @@ impl RuntimeStore {
         Ok(true)
     }
 
+    pub fn get_project_sync(&self, project_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
+        self.get_state(NS_PROJECTS, project_id.as_bytes())
+    }
+
+    pub fn list_projects_sync(&self) -> anyhow::Result<Vec<ProjectRecord>> {
+        self.scan_state(NS_PROJECTS)
+    }
+
     pub fn session_project_sync(&self, session_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
         let Some(session) = self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())? else {
             return Ok(None);
@@ -923,10 +931,22 @@ impl RuntimeStore {
                 !slice.iter().any(|t| t.status == ConversationStatus::Running),
                 "cannot fork while a selected turn is still running"
             );
+            let topics_reg = crate::runtime::topic::TopicRegistry::new(self.shared_state());
+            let topic_plan = topics_reg.fork_session_topics(
+                source_session,
+                &new_session_id,
+                slice,
+                up_to_run_id.is_none(),
+            )?;
             for (index, orig) in slice.iter().enumerate() {
                 let mut cloned = (*orig).clone();
                 cloned.session_id = new_session_id.clone();
                 cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
+                cloned.topic_id = topic_plan.map_topic(cloned.topic_id);
+                if let Some(tid) = cloned.topic_id {
+                    let item_ids: Vec<String> = cloned.items.iter().map(|i| i.item_id.clone()).collect();
+                    topics_reg.bind_items(&new_session_id, &item_ids, tid)?;
+                }
                 self.upsert_conversation_turn(&cloned).await?;
             }
         }

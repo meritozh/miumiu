@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use miumiu_core::TopicId;
 use serde::{Deserialize, Serialize};
+
+use crate::topic::{TopicRecord, TopicRouteSource, TopicStatus};
 
 pub const DAEMON_API_VERSION: u32 = 2;
 pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
@@ -16,6 +19,7 @@ pub const DAEMON_REQUEST_ID_HEADER: &str = "x-miumiu-request-id";
 pub const DAEMON_HEALTH_NONCE_HEADER: &str = "x-miumiu-health-nonce";
 pub const DAEMON_IDENTITY_PROOF_HEADER: &str = "x-miumiu-identity-proof";
 pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-capability";
+pub const TOPIC_UPDATED_EVENT: &str = "topic_updated";
 pub const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 pub const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
 /// Graceful stop budget accommodating the daemon's 10s HTTP server drain,
@@ -213,6 +217,56 @@ pub struct SetupProviderOption {
     pub uses_subscription: bool,
     pub default_base_url: String,
     pub default_model: String,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTopicsResponse {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_topic_id: Option<TopicId>,
+    #[serde(default)]
+    pub topics: Vec<TopicRecord>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateTopicRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub project_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub workspace_root: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TopicStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicUpdatedEvent {
+    pub session_id: String,
+    pub topic: TopicRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<TopicRouteSource>,
+    #[serde(default)]
+    pub focus_topic_id: Option<TopicId>,
 }
 
 /// Reads and validates the per-install local capability token from `path`.

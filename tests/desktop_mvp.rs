@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream;
 use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
@@ -85,6 +85,9 @@ struct MockDaemonState {
     projects: Vec<Value>,
     sessions: Vec<Value>,
     turns_by_session: HashMap<String, Vec<Value>>,
+    topics_by_session: HashMap<String, Vec<Value>>,
+    chat_requests: Vec<Value>,
+    topic_patches: Vec<(String, String, Value)>,
     chat_route: Value,
     models: Vec<Value>,
     providers_settings: Vec<Value>,
@@ -107,6 +110,9 @@ impl MockDaemonState {
             projects: vec![],
             sessions: vec![session_json("sess-default", "Welcome chat", "", 1000, 0, Value::Null)],
             turns_by_session: HashMap::from([("sess-default".into(), vec![])]),
+            topics_by_session: HashMap::new(),
+            chat_requests: vec![],
+            topic_patches: vec![],
             chat_route: if unconfigured { Value::Null } else { json!({ "provider": "moonshot", "model": "kimi-k3", "reasoningEffort": "high" }) },
             models: vec![model_json("kimi-k3", "moonshot", "Kimi K3", true, !unconfigured), model_json("gpt-4o-mini", "openai", "GPT-4o mini", false, !unconfigured)],
             providers_settings: vec![
@@ -267,6 +273,40 @@ async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>
     Json(json!({ "ok": true, "route": route }))
 }
 
+async fn session_topics_handler(
+    State(state): State<Arc<Mutex<MockDaemonState>>>,
+    AxumPath(session_id): AxumPath<String>,
+) -> Json<Value> {
+    let s = state.lock().unwrap();
+    let topics = s.topics_by_session.get(&session_id).cloned().unwrap_or_default();
+    let focus = topics.first().and_then(|t| t.get("topicId").cloned()).unwrap_or(Value::Null);
+    Json(json!({ "sessionId": session_id, "focusTopicId": focus, "topics": topics }))
+}
+
+async fn update_session_topic_handler(
+    State(state): State<Arc<Mutex<MockDaemonState>>>,
+    AxumPath((session_id, topic_id)): AxumPath<(String, String)>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    s.topic_patches.push((session_id.clone(), topic_id.clone(), req.clone()));
+    let topics = s.topics_by_session.entry(session_id).or_default();
+    if let Some(topic) = topics.iter_mut().find(|t| t["topicId"] == topic_id) {
+        if let Some(ws) = req.get("workspaceRoot") {
+            topic["workspaceRoot"] = ws.clone();
+        }
+        if let Some(status) = req.get("status") {
+            topic["status"] = status.clone();
+        }
+        if let Some(title) = req.get("title") {
+            topic["title"] = title.clone();
+        }
+        topic["revision"] = json!(topic["revision"].as_u64().unwrap_or(1) + 1);
+        return Json(topic.clone());
+    }
+    Json(json!({ "topicId": topic_id }))
+}
+
 async fn workspace_files_handler(Query(query): Query<HashMap<String, String>>) -> Json<Value> {
     let q = query.get("query").map(|v| v.to_lowercase()).unwrap_or_default();
     let mut files = vec!["A week in Paris.pdf", "paris_map.png", "notes.md"];
@@ -283,6 +323,7 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
 
     let (run_id, reply_text) = {
         let mut s = state.lock().unwrap();
+        s.chat_requests.push(req.clone());
         s.run_seq += 1;
         let run_id = format!("run-{}", s.run_seq);
         let ws = Path::new(&s.workspace_root);
@@ -369,6 +410,8 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
         .route("/chat/new", post(chat_new_handler))
         .route("/chat", post(chat_handler))
         .route("/v1/sessions/{session_id}", get(load_session_handler))
+        .route("/v1/sessions/{session_id}/topics", get(session_topics_handler))
+        .route("/v1/sessions/{session_id}/topics/{topic_id}", patch(update_session_topic_handler))
         .route("/v1/sessions/{session_id}/history", post(session_history_handler))
         .route("/v1/sessions/{session_id}/fork", post(fork_session_handler))
         .route("/v1/models/chat-route", post(set_chat_route_handler))
@@ -513,4 +556,107 @@ fn onboarding_skip_enters_workspace_and_configures_provider_in_settings() {
     h.app.press("id:settings-back-btn").unwrap();
     h.app.wait_for("GPT-4o mini").unwrap();
     assert!(!h.app.screen().matches("id:open-settings-cta").unwrap());
+}
+
+#[test]
+fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+
+    let topic_a = "11111111-1111-4111-8111-111111111111";
+    let topic_b = "22222222-2222-4222-8222-222222222222";
+    let topic_c = "33333333-3333-4333-8333-333333333333";
+    {
+        let mut s = h.state.lock().unwrap();
+        s.topics_by_session.insert(
+            "sess-default".into(),
+            vec![
+                json!({
+                    "topicId": topic_a, "sessionId": "sess-default", "revision": 1,
+                    "title": "Storage Refactor", "status": "active",
+                    "linkedWorks": ["work_1"], "pendingAttention": null,
+                    "createdAtTs": 100, "updatedAtTs": 200
+                }),
+                json!({
+                    "topicId": topic_b, "sessionId": "sess-default", "revision": 1,
+                    "title": "UI Polish", "status": "waiting_user",
+                    "linkedWorks": [], "pendingAttention": { "prompt": "Confirm contrast" },
+                    "createdAtTs": 150, "updatedAtTs": 250
+                }),
+                json!({
+                    "topicId": topic_c, "sessionId": "sess-default", "revision": 1,
+                    "title": "Docs Cleanup", "status": "active",
+                    "linkedWorks": [], "pendingAttention": null,
+                    "createdAtTs": 120, "updatedAtTs": 180
+                }),
+            ],
+        );
+        s.turns_by_session.insert(
+            "sess-default".into(),
+            vec![
+                json!({
+                    "schemaVersion": 1, "sessionId": "sess-default", "runId": "run-a", "runKind": "chat",
+                    "topicId": topic_a, "status": "completed", "disposition": "visible",
+                    "startedAtTs": 100, "completedAtTs": 110, "elapsedMs": 1000, "error": null,
+                    "items": [
+                        turn_item("run-a", "user", 1, 100, 100, json!({ "type": "user_message", "text": "Refactor storage" })),
+                        turn_item("run-a", "assistant", 2, 105, 110, json!({ "type": "assistant_message", "text": "Storage plan ready." }))
+                    ]
+                }),
+                json!({
+                    "schemaVersion": 1, "sessionId": "sess-default", "runId": "run-b-notice", "runKind": "chat",
+                    "topicId": topic_b, "status": "completed", "disposition": "visible",
+                    "startedAtTs": 200, "completedAtTs": 201, "elapsedMs": 100, "error": null,
+                    "items": [
+                        turn_item("run-b-notice", "notice", 3, 200, 201, json!({ "type": "notice", "level": "info", "text": "Work needs answer on contrast" }))
+                    ]
+                }),
+            ],
+        );
+    }
+
+    // Trigger session reload by selecting the session in sidebar
+    h.app.wait_press("id:session-row-sess-default");
+    h.app.wait_for("id:turn-topic-badge-run-a").unwrap();
+    assert!(h.app.screen().shows("Storage Refactor"));
+    assert!(h.app.screen().shows("UI Polish"));
+
+    // Click Reply to topic on notice card -> composer pill shows -> send includes topicId & replyToItemId
+    h.app.wait_press("id:reply-notice-run-b-notice-notice");
+    h.app.wait_for("id:composer-reply-pill").unwrap();
+    assert!(h.app.screen().shows("Replying to: UI Polish"));
+    h.app.wait_type("id:composer-input", "Use high contrast");
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_until("targeted chat recorded", Duration::from_secs(3), |_| {
+        !h.state.lock().unwrap().chat_requests.is_empty()
+    }).unwrap();
+    let req = h.state.lock().unwrap().chat_requests[0].clone();
+    assert_eq!(req["topicId"], topic_b);
+    assert_eq!(req["replyToItemId"], "run-b-notice-notice");
+
+    // Open Inspector -> verify topics + pending attention + workspace override PATCH
+    h.app.press("id:inspector-toggle-btn").unwrap();
+    h.app.wait_for("id:inspector-topics-section").unwrap();
+    assert!(h.app.screen().shows("Attention: Confirm contrast"));
+
+    h.app.press(&format!("id:inspector-topic-ws-toggle-{topic_a}")).unwrap();
+    h.app.wait_type(&format!("id:inspector-topic-ws-input-{topic_a}"), "/tmp/topic-a-ws");
+    h.app.press(&format!("id:inspector-topic-ws-save-{topic_a}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-ws-label-{topic_a}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-focused-{topic_a}")).unwrap();
+
+    // Patching non-focused active topic_c updates its workspace without stealing focus from topic_a
+    h.app.press(&format!("id:inspector-topic-ws-toggle-{topic_c}")).unwrap();
+    h.app.wait_type(&format!("id:inspector-topic-ws-input-{topic_c}"), "/tmp/topic-c-ws");
+    h.app.press(&format!("id:inspector-topic-ws-save-{topic_c}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-ws-label-{topic_c}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-focused-{topic_a}")).unwrap();
+    h.app.wait_for(&format!("id:inspector-topic-unfocused-{topic_c}")).unwrap();
+
+    let patches = h.state.lock().unwrap().topic_patches.clone();
+    assert_eq!(patches.len(), 2);
+    assert_eq!(patches[0].1, topic_a);
+    assert_eq!(patches[0].2["workspaceRoot"], "/tmp/topic-a-ws");
+    assert_eq!(patches[1].1, topic_c);
+    assert_eq!(patches[1].2["workspaceRoot"], "/tmp/topic-c-ws");
 }

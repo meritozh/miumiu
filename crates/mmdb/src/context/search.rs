@@ -121,12 +121,15 @@ impl ContextStore<'_> {
         if let Some(session) = &query.session {
             validate_name(session, "session")?;
         }
+        if let Some(topic_id) = &query.topic_id {
+            validate_name(topic_id, "topic")?;
+        }
         let _guard = self.db.write_lock.lock();
         let needle = query.text.as_bytes().to_ascii_lowercase();
         let table = prefix_table(&needle);
         let digest = self.digest(
             "history-search-cursor",
-            &(&query.text, &query.session, &self.access.scopes),
+            &(&query.text, &query.session, &query.topic_id, &self.access.scopes),
         )?;
         let prefix = meta_key(
             TAG_HISTORY_ORDER,
@@ -180,6 +183,13 @@ impl ContextStore<'_> {
             };
             if !self.available_locked(&header.pin, false)? {
                 continue;
+            }
+            if let Some(expected_topic) = &query.topic_id {
+                if header.history.as_ref().and_then(|h| h.topic_id.as_deref())
+                    != Some(expected_topic.as_str())
+                {
+                    continue;
+                }
             }
             if offset > header.payload.bytes {
                 return Err(ContextError::InvalidInput(

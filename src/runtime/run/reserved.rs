@@ -60,18 +60,18 @@ impl RunEngine {
         let work = run.work.expect("validated work input");
         let state = self.store.shared_state();
         let mut mutations = Vec::new();
-        if let Some(owner) = self.work_session_owner(&run.thread_id)? {
+        if let Some(owner) = self.work_session_owner(&run.session_id)? {
             anyhow::ensure!(owner == work.work_id, "session belongs to another work");
         } else {
             anyhow::ensure!(
-                state.get(NS_WORK_SESSIONS, &run.thread_id)?.is_none(),
+                state.get(NS_WORK_SESSIONS, &run.session_id)?.is_none(),
                 "session is already claimed by chat"
             );
             anyhow::ensure!(
-                state.get("runtime.chat_sessions", &run.thread_id)?.is_none(),
+                state.get("runtime.chat_sessions", &run.session_id)?.is_none(),
                 "session already belongs to chat"
             );
-            mutations.push(put(NS_WORK_SESSIONS, &run.thread_id, &work.work_id, 0)?);
+            mutations.push(put(NS_WORK_SESSIONS, &run.session_id, &work.work_id, 0)?);
         }
         mutations.push(put(NS_RUNS, &run.run_id, &initial_record(run), 0)?);
         mutations.push(put(
@@ -150,7 +150,7 @@ impl RunEngine {
             .ok_or_else(|| anyhow::anyhow!("reserved run is missing"))?;
         anyhow::ensure!(
             record.work == input.run.work
-                && record.thread_id == input.run.thread_id
+                && record.session_id == input.run.session_id
                 && record.feature_digest == input.run.feature_digest,
             "reserved run identity is inconsistent"
         );

@@ -673,7 +673,7 @@ impl BoundTurn {
             if let Some(context) = &params.context {
                 context
                     .coordinator
-                    .request_compaction(&context.run.thread_id)
+                    .request_compaction(&context.run.session_id)
                     .await?;
             } else {
                 let dropped = crate::agent::core::compact_history_with_policy(

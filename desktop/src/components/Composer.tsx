@@ -4,6 +4,7 @@ import {
   activeProject,
   cancelActiveRun,
   chatRoute,
+  clearReplyTarget,
   composerText,
   formatReasoningEffort,
   hasConfiguredProvider,
@@ -11,6 +12,7 @@ import {
   pendingAttachments,
   pickAttachments,
   removePendingAttachment,
+  replyTarget,
   selectableModels,
   selectedModelSummary,
   selectedModelSupportsReasoning,
@@ -59,6 +61,27 @@ export function Composer() {
     <View class="px-8 pb-5 pt-2 bg-background items-center">
       <View class="w-full max-w-[760px]">
         <View class="rounded-2xl border border-border bg-card px-4 py-3 gap-3 shadow-sm">
+          <If when={replyTarget()}>
+            {(target) => (
+              <View
+                testID="composer-reply-pill"
+                class="flex-row items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1.5"
+              >
+                <Text class="line-clamp-1 text-[12px] font-medium text-foreground flex-1">
+                  Replying to: {target().label}
+                </Text>
+                <IconButton
+                  testID="composer-reply-clear-btn"
+                  accessibilityLabel="Clear reply topic"
+                  class="p-0.5 rounded hover:bg-background"
+                  onPress={() => clearReplyTarget()}
+                >
+                  <CloseIcon size={12} />
+                </IconButton>
+              </View>
+            )}
+          </If>
+
           <If when={pendingAttachments().length > 0}>
             <View class="flex-row flex-wrap gap-1.5">
               <Each of={pendingAttachments()} key={(a) => a.path}>

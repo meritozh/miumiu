@@ -572,7 +572,7 @@ impl AttemptLedger {
                     ensure!(head.schema_version == VERSION && head.run_id == run_id, "unsupported harness run");
                     if let Some(seed) = seed {
                         ensure!(
-                            head.session_id == seed.thread_id && head.parent_run_id == seed.parent_run_id,
+                            head.session_id == seed.session_id && head.parent_run_id == seed.parent_run_id,
                             "run identity conflict"
                         );
                     }
@@ -584,7 +584,7 @@ impl AttemptLedger {
                         StoredRunHead {
                             schema_version: VERSION,
                             run_id: run_id.into(),
-                            session_id: seed.thread_id.clone(),
+                            session_id: seed.session_id.clone(),
                             parent_run_id: seed.parent_run_id.clone(),
                             current_key: None,
                             blocked: None,
@@ -716,7 +716,7 @@ impl AttemptLedger {
             let attempt = AttemptRecord {
                 schema_version: VERSION,
                 key: key.clone(),
-                session_id: run.thread_id.clone(),
+                session_id: run.session_id.clone(),
                 previous: expected.cloned(),
                 work: run.work,
                 work_report_applicable: None,

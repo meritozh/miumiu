@@ -64,7 +64,7 @@ impl RunEngine {
             context.work.is_none() && context.kind != RunKind::Work,
             "work runs require a durable reservation and execution authority"
         );
-        self.store.claim_chat_session(&context.thread_id)?;
+        self.store.claim_chat_session(&context.session_id)?;
         anyhow::ensure!(
             self.get_run(&context.run_id)?.is_none_or(|r| r.work.is_none()),
             "ordinary run cannot replace a work run"
@@ -365,7 +365,8 @@ fn initial_record(context: &RunContext) -> RunRecord {
     RunRecord {
         schema_version: RUN_SCHEMA_VERSION,
         run_id: context.run_id.clone(),
-        thread_id: context.thread_id.clone(),
+        session_id: context.session_id.clone(),
+        topic_id: context.topic_id,
         parent_run_id: context.parent_run_id.clone(),
         kind: context.kind,
         work: context.work,
@@ -448,7 +449,7 @@ mod tests {
 
         let parent = RunContext::chat("thread-1", &FeatureSnapshot::default());
         let child = parent.child(RunKind::Subagent, &FeatureSnapshot { profile_id: "worker".into(), ..FeatureSnapshot::default() });
-        assert_eq!(child.thread_id, parent.thread_id);
+        assert_eq!(child.session_id, parent.session_id);
         assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
         assert_ne!(child.run_id, parent.run_id);
         assert_eq!(child.profile_id, "worker");

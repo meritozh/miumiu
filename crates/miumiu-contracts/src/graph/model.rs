@@ -366,7 +366,9 @@ pub struct GraphRun {
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub run_id: String,
-    pub thread_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<miumiu_core::TopicId>,
     pub profile_id: String,
     pub profile_revision: u64,
     pub feature_digest: String,

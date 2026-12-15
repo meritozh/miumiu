@@ -48,7 +48,18 @@ pub(crate) async fn human_turn(
     features: &crate::features::FeatureSnapshot,
     scope: crate::features::FeatureScopeId,
 ) -> TestHumanTurn {
-    let run = crate::runtime::run::RunContext::chat(session, features);
+    human_turn_with_topic(context, session, None, text, features, scope).await
+}
+
+pub(crate) async fn human_turn_with_topic(
+    context: &Arc<crate::runtime::context::ContextCoordinator>,
+    session: &str,
+    topic_id: Option<miumiu_core::TopicId>,
+    text: &str,
+    features: &crate::features::FeatureSnapshot,
+    scope: crate::features::FeatureScopeId,
+) -> TestHumanTurn {
+    let run = crate::runtime::run::RunContext::chat(session, features).with_topic(topic_id);
     let parts = vec![crate::llm::types::ChatContentPart::text(text)];
     let receipt = crate::runtime::chat_requests::accept(
         super::HumanMessageOrigin(()),
@@ -63,12 +74,13 @@ pub(crate) async fn human_turn(
         },
     )
     .unwrap();
-    let initial = crate::runtime::conversation::ConversationTurnRecord::new(
+    let mut initial = crate::runtime::conversation::ConversationTurnRecord::new(
         session,
         &run.run_id,
         crate::runtime::run::RunKind::Chat,
         text,
     );
+    initial.topic_id = topic_id;
     let turn = context.begin_turn(run, parts, initial, None).await.unwrap();
     let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lease = turn

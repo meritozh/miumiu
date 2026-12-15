@@ -9,6 +9,7 @@ pub enum PromptTarget {
 #[derive(Debug, Clone)]
 pub struct PromptRequest {
     pub session_id: String,
+    pub topic_id: Option<miumiu_core::TopicId>,
 }
 
 pub type PromptRenderer = Arc<dyn Fn(&PromptRequest) -> String + Send + Sync>;

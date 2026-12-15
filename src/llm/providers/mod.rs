@@ -139,7 +139,7 @@ where
             P::ID.as_route_name(),
             &routed.route.model,
             params.run_context.as_ref().map(|r| r.run_id.as_str()),
-            params.run_context.as_ref().map(|r| r.thread_id.as_str()),
+            params.run_context.as_ref().map(|r| r.session_id.as_str()),
         );
         agent_loop::run_with_driver(self.model(routed, key)?, params, driver)
             .instrument(span)

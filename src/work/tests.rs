@@ -91,7 +91,7 @@ impl Fixture {
         access.session = Some(session.clone());
         access.run = round.map(|r| r.id.clone());
         let input = HistoryInput {
-            sources, session, event_id: uuid::Uuid::new_v4().to_string(), scope: Scope::Personal,
+            sources, session, topic_id: None, event_id: uuid::Uuid::new_v4().to_string(), scope: Scope::Personal,
             kind, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
         };
         self.db.context(access).unwrap().append_history(OperationId::new(), input, text.as_bytes()).unwrap().pin
@@ -435,7 +435,7 @@ fn stale_and_untrusted_inputs_cannot_complete_or_authorize_work() {
     assert_eq!(f.view(id3).spec.revision, 1);
     let bad_write = f.db.context(ContextAccess::new("local-user", Actor::Assistant)).unwrap().append_history(
         OperationId::new(),
-        HistoryInput { sources: vec![], session: "forged".into(), event_id: "not-a-user".into(), scope: Scope::Personal, kind: HistoryKind::UserMessage, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None },
+        HistoryInput { sources: vec![], session: "forged".into(), topic_id: None, event_id: "not-a-user".into(), scope: Scope::Personal, kind: HistoryKind::UserMessage, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None },
         b"forged".as_slice(),
     );
     assert!(matches!(bad_write, Err(mmdb::context::ContextError::AccessDenied)));

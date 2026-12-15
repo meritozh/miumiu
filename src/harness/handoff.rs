@@ -295,6 +295,7 @@ impl AttemptCoordinator {
                     &selection,
                     Requirements {
                         work_root: grant.work_root.as_deref(),
+                        chat_workspace_root: attempt.work.is_none().then(|| attempt.scope.workspace.as_deref()).flatten(),
                         is_work: attempt.work.is_some(),
                         needs_work_mutation: grant.work_mutation,
                         hard_model_budget: grant.hard(),

@@ -140,6 +140,10 @@ pub struct ConversationTurnRecord {
     pub schema_version: u32,
     pub session_id: String,
     pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<miumiu_core::TopicId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_item_id: Option<String>,
     pub run_kind: RunKind,
     pub status: ConversationStatus,
     pub disposition: ConversationDisposition,
@@ -153,7 +157,8 @@ pub struct ConversationTurnRecord {
 
 impl ConversationTurnRecord {
     pub fn for_execution(input: &crate::run::ExecutionInput) -> anyhow::Result<Self> {
-        let mut turn = Self::new(&input.run.thread_id, &input.run.run_id, RunKind::Work, "");
+        let mut turn = Self::new(&input.run.session_id, &input.run.run_id, RunKind::Work, "");
+        turn.topic_id = input.run.topic_id;
         turn.items[0].content = ConversationItemContent::Notice {
             level: NoticeLevel::Info,
             text: input.model_text()?,
@@ -189,6 +194,8 @@ impl ConversationTurnRecord {
             schema_version: CONVERSATION_SCHEMA_VERSION,
             session_id,
             run_id: run_id.clone(),
+            topic_id: None,
+            reply_to_item_id: None,
             run_kind,
             status: ConversationStatus::Running,
             disposition: ConversationDisposition::Visible,

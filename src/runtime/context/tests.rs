@@ -239,7 +239,7 @@ fn schema_strict_parity_all_18_commands_and_envelope_validation() {
         json!({"command":"revise_relation","expected":pin,"input":relation}),
         json!({"command":"relations","query":{"endpoint":record,"direction":"both","type_filter":null,"valid_at_ms":null,"cursor":null,"max_edges":100,"limit":10}}),
         json!({"command":"recall","query":{"text":"evidence","seeds":[record],"valid_at_ms":null,"budget":{"max_candidates":100,"max_edges":100,"max_depth":2,"max_results":10}}}),
-        json!({"command":"search_history","query":{"text":"detail","session":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
+        json!({"command":"search_history","query":{"text":"detail","session":null,"topic_id":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
         json!({"command":"history","session":"research","after":0,"limit":10}),
         json!({"command":"inspect","pin":pin}),
         json!({"command":"read","pin":pin,"offset":0,"limit":65536}),
@@ -483,7 +483,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
     }).await.unwrap();
     let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
     assert_eq!(store.head(&old.record).unwrap().pin.revision, 2);
-    let (call, result) = store.tool_history(&active.run.thread_id, "revise-old").unwrap();
+    let (call, result) = store.tool_history(&active.run.session_id, "revise-old").unwrap();
     assert!(call.unwrap().sources.contains(&old));
     let result = result.unwrap();
     drop(store);
@@ -537,7 +537,7 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let expected = serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap();
     let sys = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
     let raw = sys.append_history(OperationId::new(), HistoryInput {
-        sources: vec![], session: "lagged".into(), event_id: "raw-notice".into(), scope: Scope::Personal,
+        sources: vec![], session: "lagged".into(), topic_id: None, event_id: "raw-notice".into(), scope: Scope::Personal,
         kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
     }, br#"{"session_clear":true}"#.as_slice()).unwrap();
     assert_eq!(serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap(), expected);
@@ -672,7 +672,7 @@ async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
     // Child checkpoint stays isolated from parent session restore_window.
     let parent = turn(&coordinator, "nested").await;
     let child_run = parent.run.child(RunKind::Subagent, &standard_snapshot());
-    let child_rec = ConversationTurnRecord::new(&child_run.thread_id, &child_run.run_id, RunKind::Subagent, "child-inst");
+    let child_rec = ConversationTurnRecord::new(&child_run.session_id, &child_run.run_id, RunKind::Subagent, "child-inst");
     let child = coordinator.begin_turn(child_run.clone(), vec![ChatContentPart::text("child-inst")], child_rec, None).await.unwrap();
     emit_assistant(&child, "child-progress").await;
     finish(&child).await;
@@ -734,7 +734,7 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     let ctx = coordinator.database.context(access.clone()).unwrap();
     for i in 1..=12 {
         let r = ctx.append_history(OperationId::new(), HistoryInput {
-            sources: vec![], session: "wc-session".into(), event_id: format!("ev-{i}"),
+            sources: vec![], session: "wc-session".into(), topic_id: None, event_id: format!("ev-{i}"),
             scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
             occurred_at_ms: i, expected_sequence: None,
         }, b"PRIVATE PAYLOAD".as_slice()).unwrap();
@@ -777,4 +777,391 @@ async fn session_reader_cache_pagination_and_purge_invalidation() {
     coordinator.database.context(coordinator.access(None, Actor::User)).unwrap().purge(OperationId::new(), pin).unwrap();
     assert!(!view.current().await.unwrap());
     assert_eq!(coordinator.session_reader("pages").await.unwrap().len(), 69);
+}
+
+#[tokio::test]
+async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals_expandable() {
+    let (_tmp, coordinator) = coordinator();
+    let topics = crate::runtime::topic::TopicRegistry::new(coordinator.runtime.shared_state());
+    coordinator.attach_topics(topics.clone());
+    let features = standard_snapshot();
+
+    let topic_a = topics
+        .create_topic(
+            "multi-topic",
+            "Database migration".into(),
+            None,
+            None,
+            miumiu_contracts::topic::TopicRouteSource::ColdStart,
+        )
+        .unwrap();
+    let topic_b = topics
+        .create_topic(
+            "multi-topic",
+            "Frontend theme".into(),
+            None,
+            None,
+            miumiu_contracts::topic::TopicRouteSource::ModelRouter,
+        )
+        .unwrap();
+
+    // Turn 1 on Topic A with a distinctive original fact that will be compacted.
+    let run_a1 = RunContext::chat("multi-topic", &features).with_topic(Some(topic_a.topic_id));
+    let mut rec_a1 = ConversationTurnRecord::new(
+        "multi-topic",
+        &run_a1.run_id,
+        RunKind::Chat,
+        "Topic A secret constraint: zero-downtime blue-green swap",
+    );
+    rec_a1.topic_id = Some(topic_a.topic_id);
+    let turn_a1 = coordinator
+        .begin_turn(
+            run_a1.clone(),
+            vec![ChatContentPart::text(
+                "Topic A secret constraint: zero-downtime blue-green swap",
+            )],
+            rec_a1,
+            None,
+        )
+        .await
+        .unwrap();
+    turn_a1
+        .finish_model(&ModelMessage::assistant("Understood: zero-downtime blue-green swap."))
+        .await
+        .unwrap();
+    let mut done_a1 = turn_a1.projected_turn().await.0;
+    done_a1.status = ConversationStatus::Completed;
+    coordinator.runtime.upsert_conversation_turn(&done_a1).await.unwrap();
+
+    // Turn 2 on Topic B with a large tool payload that must stay untouched when Topic A compacts.
+    let run_b1 = RunContext::chat("multi-topic", &features).with_topic(Some(topic_b.topic_id));
+    let mut rec_b1 = ConversationTurnRecord::new(
+        "multi-topic",
+        &run_b1.run_id,
+        RunKind::Chat,
+        "Topic B constraint: preserve high-contrast palette",
+    );
+    rec_b1.topic_id = Some(topic_b.topic_id);
+    let turn_b1 = coordinator
+        .begin_turn(
+            run_b1.clone(),
+            vec![ChatContentPart::text(
+                "Topic B constraint: preserve high-contrast palette",
+            )],
+            rec_b1,
+            None,
+        )
+        .await
+        .unwrap();
+    let large_tool_payload = format!("TOPIC_B_TOOL_PAYLOAD_{}", "x".repeat(4000));
+    turn_b1
+        .emit(AgentEvent::ToolStart {
+            tool_call_id: "b-tool-1".into(),
+            tool_name: "read".into(),
+            arguments: json!({"path": "theme.json"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+        })
+        .await
+        .unwrap();
+    turn_b1
+        .emit(AgentEvent::ToolEnd {
+            tool_call_id: "b-tool-1".into(),
+            tool_name: "read".into(),
+            success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
+            result: large_tool_payload.clone(),
+            error: None,
+        })
+        .await
+        .unwrap();
+    turn_b1
+        .finish_model(&ModelMessage::assistant("Keeping high-contrast palette intact."))
+        .await
+        .unwrap();
+    let mut done_b1 = turn_b1.projected_turn().await.0;
+    done_b1.status = ConversationStatus::Completed;
+    coordinator.runtime.upsert_conversation_turn(&done_b1).await.unwrap();
+
+    // Request compaction on Topic A and run prepare_window_with_control.
+    assert!(coordinator
+        .request_topic_compaction("multi-topic", Some(topic_a.topic_id))
+        .await
+        .unwrap());
+    let mut history_a = coordinator
+        .restore_turn_window_with_topic(&run_a1, None)
+        .await
+        .unwrap()
+        .0;
+    let model = MockModel::from_stream_turns([vec![
+        MockStreamEvent::text(
+            json!({
+                "goal": "Complete database migration",
+                "decisions_and_constraints": ["zero-downtime blue-green swap"],
+                "progress": ["initial planning done"],
+                "next_step": "draft migration script",
+                "open_question": null
+            })
+            .to_string(),
+        ),
+        MockStreamEvent::stop_reason(StopReason::Stop),
+        MockStreamEvent::final_response(TokenUsage {
+            input_tokens: 120,
+            output_tokens: 45,
+            total_tokens: 165,
+            ..Default::default()
+        }),
+    ]]);
+    let budget = WindowBudget::resolve(8192, None, 1024, None).unwrap();
+    turn_a1
+        .prepare_window_with_control(
+            &model,
+            &mut history_a,
+            Some("static system"),
+            &[],
+            &budget,
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            &crate::llm::providers::agent_loop::AgentRunControl::new(Default::default()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Verify Topic A's TopicRecord advanced checkpoint_pin and compacted_through_seq,
+    // while Topic B's TopicRecord was NOT compacted.
+    let updated_a = topics
+        .get_topic("multi-topic", topic_a.topic_id)
+        .unwrap()
+        .unwrap();
+    let updated_b = topics
+        .get_topic("multi-topic", topic_b.topic_id)
+        .unwrap()
+        .unwrap();
+    assert!(updated_a.checkpoint_pin.is_some());
+    assert!(updated_a.compacted_through_seq > 0);
+    assert!(updated_b.checkpoint_pin.is_none());
+    assert_eq!(updated_b.compacted_through_seq, 0);
+
+    // Restoring Topic A shows the TopicCheckpoint + cross-topic Fresh Tail (WITHOUT Topic B tool payload).
+    let (restored_a, _) = coordinator
+        .restore_turn_window_with_topic(
+            &run_a1,
+            Some(&miumiu_contracts::topic::TopicRouteDecision {
+                focus_topic_id: topic_a.topic_id,
+                referenced_topic_ids: vec![topic_b.topic_id],
+                kind: miumiu_contracts::topic::TopicRouteKind::Continue,
+                source: miumiu_contracts::topic::TopicRouteSource::ModelRouter,
+            }),
+        )
+        .await
+        .unwrap();
+    let rendered_a = serde_json::to_string(&restored_a).unwrap();
+    assert!(rendered_a.contains("Complete database migration"));
+    assert!(rendered_a.contains("Frontend theme"));
+    assert!(!rendered_a.contains("TOPIC_B_TOOL_PAYLOAD_"));
+
+    // Restoring Topic B still has Topic B's full uncompacted turns and constraint.
+    let (restored_b, _) = coordinator
+        .restore_turn_window_with_topic(&run_b1, None)
+        .await
+        .unwrap();
+    let rendered_b = serde_json::to_string(&restored_b).unwrap();
+    assert!(rendered_b.contains("preserve high-contrast palette"));
+    assert!(!rendered_b.contains("Complete database migration"));
+
+    // Folded Topic A original remains losslessly searchable & readable via context search_history(topic_id=...).
+    let store = coordinator
+        .database
+        .context(coordinator.access(Some(&run_a1), Actor::Assistant))
+        .unwrap();
+    let found = store
+        .search_history(HistoryQuery {
+            text: "blue-green swap".into(),
+            session: Some("multi-topic".into()),
+            topic_id: Some(topic_a.topic_id.to_string()),
+            cursor: None,
+            max_events: 50,
+            max_bytes: 256 * 1024,
+            limit: 10,
+        })
+        .unwrap();
+    assert!(!found.matches.is_empty());
+    let payload = store
+        .read_payload(&found.matches[0].header.pin, 0, 8192)
+        .unwrap();
+    assert!(String::from_utf8_lossy(&payload.bytes).contains("zero-downtime blue-green swap"));
+
+    // Verify shadow_planner records token delta telemetry comparing asymmetric window vs full window.
+    coordinator.set_shadow_planner(true);
+    let obs = turn_a1
+        .observe_model_dispatch(1, Some("static system"), &restored_a, &[], 8192)
+        .await
+        .unwrap();
+    assert!(obs.candidate_delta_tokens().is_some());
+}
+
+#[tokio::test]
+async fn forking_session_preserves_topic_registry_history_and_tool_results() {
+    let (_tmp, coordinator) = coordinator();
+    let topics = crate::runtime::topic::TopicRegistry::new(coordinator.runtime.shared_state());
+    coordinator.attach_topics(topics.clone());
+    let features = standard_snapshot();
+
+    coordinator
+        .runtime
+        .create_session_metadata("src-sess", "chat", Some("Source Chat".into()), None)
+        .await
+        .unwrap();
+
+    let topic_a = topics
+        .create_topic(
+            "src-sess",
+            "Auth refactor".into(),
+            None,
+            Some("/tmp/auth-ws".into()),
+            miumiu_contracts::topic::TopicRouteSource::ColdStart,
+        )
+        .unwrap();
+
+    // Turn 1 on Topic A with a tool call + result that would be dropped if only Fresh Tail survived.
+    let run_1 = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
+    let mut rec_1 = ConversationTurnRecord::new(
+        "src-sess",
+        &run_1.run_id,
+        RunKind::Chat,
+        "Inspect token rotation config",
+    );
+    rec_1.topic_id = Some(topic_a.topic_id);
+    let turn_1 = coordinator
+        .begin_turn(
+            run_1.clone(),
+            vec![ChatContentPart::text("Inspect token rotation config")],
+            rec_1,
+            None,
+        )
+        .await
+        .unwrap();
+    let call_id = format!("{}:1:c1", run_1.run_id);
+    turn_1
+        .emit(AgentEvent::TurnStart { turn: 1 })
+        .await
+        .unwrap();
+    turn_1
+        .emit(AgentEvent::ToolStart {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            arguments: json!({"path": "rotation.toml"}),
+            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
+            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+        })
+        .await
+        .unwrap();
+    turn_1
+        .emit(AgentEvent::ToolEnd {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            success: true,
+            outcome: crate::tools::types::ToolOutcome::Succeeded,
+            result: "ROTATION_INTERVAL_HOURS=12".into(),
+            error: None,
+        })
+        .await
+        .unwrap();
+    turn_1
+        .finish_model_with_calls(
+            &ModelMessage::Assistant {
+                id: None,
+                content: vec![miumiu_contracts::model::AssistantContent::ToolCall(
+                    miumiu_contracts::model::ModelToolCall {
+                        id: "c1".into(),
+                        call_id: Some("c1".into()),
+                        name: "read_file".into(),
+                        arguments: json!({"path": "rotation.toml"}),
+                    },
+                )],
+            },
+            std::slice::from_ref(&call_id),
+            None,
+        )
+        .await
+        .unwrap();
+    turn_1
+        .finish_model(&ModelMessage::assistant("Rotation interval is currently 12 hours."))
+        .await
+        .unwrap();
+    let mut done_1 = turn_1.projected_turn().await.0;
+    done_1.status = ConversationStatus::Completed;
+    coordinator.runtime.upsert_conversation_turn(&done_1).await.unwrap();
+
+    // Add 7 more turns on Topic A so Turn 1 falls outside the 6-turn Fresh Tail window.
+    let mut last_a_run_id = run_1.run_id.clone();
+    for idx in 2..=8 {
+        let run_i = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
+        last_a_run_id = run_i.run_id.clone();
+        let mut rec_i = ConversationTurnRecord::new(
+            "src-sess",
+            &run_i.run_id,
+            RunKind::Chat,
+            format!("Follow-up step {idx}"),
+        );
+        rec_i.topic_id = Some(topic_a.topic_id);
+        let turn_i = coordinator
+            .begin_turn(
+                run_i,
+                vec![ChatContentPart::text(format!("Follow-up step {idx}"))],
+                rec_i,
+                None,
+            )
+            .await
+            .unwrap();
+        turn_i
+            .finish_model(&ModelMessage::assistant(format!("Ack step {idx}")))
+            .await
+            .unwrap();
+        let mut done_i = turn_i.projected_turn().await.0;
+        done_i.status = ConversationStatus::Completed;
+        coordinator.runtime.upsert_conversation_turn(&done_i).await.unwrap();
+    }
+
+    // Fork the session up to `last_a_run_id`.
+    let forked = coordinator
+        .runtime
+        .fork_session("src-sess", Some(&last_a_run_id), Some("Forked Auth".into()))
+        .await
+        .unwrap();
+    let forked_snap = topics.list_topics(&forked.session_id).unwrap();
+    assert_eq!(forked_snap.topics.len(), 1);
+    let forked_topic = &forked_snap.topics[0];
+    assert_ne!(forked_topic.topic_id, topic_a.topic_id);
+    assert_eq!(forked_topic.title, "Auth refactor");
+    assert_eq!(forked_topic.workspace_root.as_deref(), Some("/tmp/auth-ws"));
+    assert_eq!(forked_snap.focus_topic_id, Some(forked_topic.topic_id));
+
+    // Reply-to-item lookup also resolves copied turn items in the fork.
+    let forked_turns = coordinator.conversation(&forked.session_id).await.unwrap();
+    assert_eq!(forked_turns.len(), 8);
+    let first_item_id = &forked_turns[0].items[0].item_id;
+    assert_eq!(
+        topics.lookup_item_topic(&forked.session_id, first_item_id).unwrap(),
+        Some(forked_topic.topic_id)
+    );
+
+    // Restoring the model window for a follow-up turn on the forked topic preserves
+    // Turn 1's instruction AND its copied tool call/result (well beyond Fresh Tail).
+    let followup_run =
+        RunContext::chat(&forked.session_id, &features).with_topic(Some(forked_topic.topic_id));
+    let (restored, _) = coordinator
+        .restore_turn_window_with_topic(&followup_run, None)
+        .await
+        .unwrap();
+    let rendered = serde_json::to_string(&restored).unwrap();
+    assert!(
+        rendered.contains("Inspect token rotation config"),
+        "older pre-tail user turn must survive topic-filtered restoration after fork"
+    );
+    assert!(
+        rendered.contains("ROTATION_INTERVAL_HOURS=12"),
+        "copied tool call and tool result must survive topic-filtered restoration after fork"
+    );
 }

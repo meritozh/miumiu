@@ -38,7 +38,7 @@ impl HumanInputReceipt {
         );
         anyhow::ensure!(
             run.run_id == self.receipt.run.run_id
-                && run.thread_id == self.receipt.session_id
+                && run.session_id == self.receipt.session_id
                 && run.feature_digest == self.receipt.run.feature_digest
                 && run.kind == crate::runtime::run::RunKind::Chat
                 && run.parent_run_id.is_none()

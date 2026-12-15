@@ -61,7 +61,7 @@ impl ContextTurn {
             original: self.user.pin.clone(),
             text: crate::llm::types::content_parts_text(&self.user_parts).into(),
             epoch: self.window_epoch.load(Ordering::SeqCst),
-            dialogue_revision: self.coordinator.dialogue_revision(&self.run.thread_id)?,
+            dialogue_revision: self.coordinator.dialogue_revision(&self.run.session_id)?,
             presentation_boundary: self.user.history_sequence.unwrap_or(0).saturating_sub(1),
         };
         self.user_turn
@@ -86,7 +86,7 @@ impl UserTurnHandle {
         anyhow::ensure!(
             scope == self.scope
                 && run.run_id == self.run.run_id
-                && run.thread_id == self.run.thread_id
+                && run.session_id == self.run.session_id
                 && run.feature_digest == self.run.feature_digest
                 && run.kind == RunKind::Chat
                 && run.parent_run_id.is_none()
@@ -96,7 +96,7 @@ impl UserTurnHandle {
         let coordinator = self.coordinator.upgrade().ok_or_else(|| anyhow::anyhow!("context closed"))?;
         anyhow::ensure!(coordinator.availability_epoch().await? == self.epoch, "human context changed");
         anyhow::ensure!(
-            coordinator.dialogue_revision(&self.run.thread_id)? == self.dialogue_revision,
+            coordinator.dialogue_revision(&self.run.session_id)? == self.dialogue_revision,
             "conversation was cleared or undone"
         );
         coordinator.read_payload(self.original.clone(), 0, 4).await?;
@@ -106,7 +106,7 @@ impl UserTurnHandle {
 
     pub(crate) fn scope(&self) -> FeatureScopeId { self.scope }
     pub(crate) fn features(&self) -> &crate::features::FeatureSnapshot { &self.features }
-    pub(crate) fn session_id(&self) -> &str { &self.run.thread_id }
+    pub(crate) fn session_id(&self) -> &str { &self.run.session_id }
     pub(crate) fn message_id(&self) -> &str { &self.message_id }
     pub(crate) fn run(&self) -> &RunContext { &self.run }
     pub(crate) fn original(&self) -> &RecordPin { &self.original }

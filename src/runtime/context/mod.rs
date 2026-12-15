@@ -2,6 +2,7 @@
 //! holds ephemeral execution state and caches, never a second history.
 mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};
+pub(crate) mod planner;
 mod recovery;
 mod session_index;
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub struct ContextCoordinator {
     pub(crate) database: Arc<Database>,
     pub(crate) runtime: Arc<RuntimeStore>,
     pub(crate) state: Arc<StateStore>,
+    pub(crate) topics: std::sync::OnceLock<Arc<crate::runtime::topic::TopicRegistry>>,
     write: Mutex<()>,
     session_cache: std::sync::Mutex<HashMap<String, Arc<session_index::CachedSession>>>,
     shadow_planner: AtomicBool,
@@ -68,7 +70,12 @@ impl ContextCoordinator {
         let era = serde_json::to_value(database.era_id())?;
         if let Some(previous) = state.get("context.era", "current")? {
             if previous.value != era {
-                for namespace in ["context.compact", "context.dialogue_revision"] {
+                for namespace in [
+                    "context.compact",
+                    "context.dialogue_revision",
+                    "runtime.session_topics_v1",
+                    "runtime.work_dialogue_v2",
+                ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
                 runtime.invalidate_context_projections()?;
@@ -80,6 +87,7 @@ impl ContextCoordinator {
             database,
             state: runtime.shared_state(),
             runtime,
+            topics: std::sync::OnceLock::new(),
             write: Mutex::new(()),
             session_cache: Default::default(),
             shadow_planner: AtomicBool::new(false),
@@ -88,6 +96,60 @@ impl ContextCoordinator {
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)
+    }
+
+    pub(crate) fn attach_topics(&self, topics: Arc<crate::runtime::topic::TopicRegistry>) {
+        let _ = self.topics.set(topics);
+    }
+
+    pub(crate) fn topics(&self) -> Option<&Arc<crate::runtime::topic::TopicRegistry>> {
+        self.topics.get()
+    }
+
+    /// Collects the last `limit` visible foreground turns as pure user/assistant
+    /// text excerpts (excluding tool payloads) for lightweight inbound topic routing.
+    pub(crate) async fn recent_turn_excerpts(
+        &self,
+        session: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::runtime::topic::RecentTurnExcerpt>> {
+        let turns = self.conversation(session).await?;
+        let mut excerpts = Vec::new();
+        for turn in turns
+            .into_iter()
+            .filter(|t| {
+                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
+                    && t.run_kind == crate::runtime::run::RunKind::Chat
+            })
+            .rev()
+            .take(limit)
+        {
+            let mut user = String::new();
+            let mut assistant = String::new();
+            for item in &turn.items {
+                match &item.content {
+                    crate::runtime::conversation::ConversationItemContent::UserMessage {
+                        text,
+                        ..
+                    } if user.is_empty() => {
+                        user = text.clone();
+                    }
+                    crate::runtime::conversation::ConversationItemContent::AssistantMessage {
+                        text,
+                    } if !text.is_empty() => {
+                        assistant = text.clone();
+                    }
+                    _ => {}
+                }
+            }
+            excerpts.push(crate::runtime::topic::RecentTurnExcerpt {
+                topic_id: turn.topic_id,
+                user,
+                assistant,
+            });
+        }
+        excerpts.reverse();
+        Ok(excerpts)
     }
 
     pub(crate) fn subscribe_presentations(&self) -> broadcast::Receiver<ConversationEvent> {
@@ -102,7 +164,7 @@ impl ContextCoordinator {
         let mut access = ContextAccess::new(OWNER, actor);
         if let Some(run) = run {
             access.agent = Some(run.profile_id.clone());
-            access.session = Some(run.thread_id.clone());
+            access.session = Some(run.session_id.clone());
             access.run = Some(run.run_id.clone());
             access.parent_run = run.parent_run_id.clone();
         }
@@ -174,7 +236,8 @@ impl ContextCoordinator {
                 || payload.get("disposition").is_some());
         let access = self.access(Some(run), Actor::System);
         let operation = operation_id(&event_id);
-        let session = run.thread_id.clone();
+        let session = run.session_id.clone();
+        let topic_id = run.topic_id.map(|id| id.to_string());
         let bytes = serde_json::to_vec(&payload)?;
         let database = self.database.clone();
         let (receipt, occurred_at_ms) = self
@@ -192,6 +255,7 @@ impl ContextCoordinator {
                 let input = HistoryInput {
                     sources,
                     session,
+                    topic_id,
                     event_id,
                     scope: Scope::Personal,
                     kind,
@@ -204,7 +268,7 @@ impl ContextCoordinator {
             })
             .await??;
         if is_view_change {
-            self.bump_dialogue_revision(&run.thread_id, receipt.history_sequence.unwrap_or(0))?;
+            self.bump_dialogue_revision(&run.session_id, receipt.history_sequence.unwrap_or(0))?;
         }
         Ok((receipt, occurred_at_ms))
     }
@@ -242,13 +306,13 @@ impl ContextCoordinator {
             run.work.is_none() && run.kind != crate::runtime::run::RunKind::Work,
             "work input requires its authority"
         );
-        self.runtime.claim_chat_session(&run.thread_id)?;
+        self.runtime.claim_chat_session(&run.session_id)?;
         let parts = self.snapshot_parts(parts).await?;
         let payload = serde_json::to_value(UserHistory {
             parts: parts.clone(),
             turn: turn.clone(),
         })?;
-        self.runtime.ensure_chat_session(&run.thread_id, "chat").await?;
+        self.runtime.ensure_chat_session(&run.session_id, "chat").await?;
         let receipt = self
             .append_with_sources(
                 &run,
@@ -277,7 +341,8 @@ impl ContextCoordinator {
             run.kind == crate::runtime::run::RunKind::Subagent && run.work.is_some(),
             "child work lease required"
         );
-        let mut turn = ConversationTurnRecord::new(&run.thread_id, &run.run_id, run.kind, prompt);
+        let mut turn = ConversationTurnRecord::new(&run.session_id, &run.run_id, run.kind, prompt);
+        turn.topic_id = run.topic_id;
         turn.items[0].content = ConversationItemContent::Notice {
             level: NoticeLevel::Info,
             text: prompt.into(),
@@ -413,6 +478,14 @@ impl ContextCoordinator {
     }
 
     pub async fn request_compaction(&self, session: &str) -> anyhow::Result<bool> {
+        self.request_topic_compaction(session, None).await
+    }
+
+    pub async fn request_topic_compaction(
+        &self,
+        session: &str,
+        topic_id: Option<miumiu_core::TopicId>,
+    ) -> anyhow::Result<bool> {
         let session_owned = session.to_owned();
         let position = self
             .call(self.access(None, Actor::System), move |store| {
@@ -422,7 +495,11 @@ impl ContextCoordinator {
         if position == 0 {
             return Ok(false);
         }
-        self.state.put("context.compact", session, serde_json::json!(true))?;
+        let key = match topic_id {
+            Some(tid) => format!("{session}:{tid}"),
+            None => session.to_owned(),
+        };
+        self.state.put("context.compact", key, serde_json::json!(true))?;
         Ok(true)
     }
 

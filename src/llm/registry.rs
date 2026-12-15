@@ -22,6 +22,7 @@ struct RegistryState {
     providers: HashMap<ProviderId, ProviderEntry>,
     models: BTreeMap<(ProviderId, String), ResolvedModel>,
     routing: HashMap<TaskType, RouteConfig>,
+    trusted_memory_providers: Vec<ProviderId>,
 }
 
 #[derive(Debug)]
@@ -119,6 +120,7 @@ impl Registry {
             providers,
             models,
             routing: cfg.routing.clone(),
+            trusted_memory_providers: cfg.memory_inference.trusted_providers.clone(),
         })
     }
 
@@ -291,6 +293,15 @@ impl Registry {
             .routing
             .get(&task)
             .cloned()
+    }
+
+    /// Explicitly trusted non-chat providers configured under `llm.memoryInference.trustedProviders`.
+    pub fn trusted_memory_providers(&self) -> Vec<ProviderId> {
+        self.state
+            .read()
+            .expect("registry lock poisoned")
+            .trusted_memory_providers
+            .clone()
     }
 }
 

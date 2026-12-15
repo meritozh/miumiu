@@ -1,9 +1,9 @@
 use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
-    path_segment, read_capability, DaemonBootstrap, DaemonEvent, SessionSnapshot, DAEMON_API_VERSION,
-    DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MEMORY_CONTENT_DIGEST_HEADER,
-    MEMORY_OPERATOR_CAPABILITY_HEADER, MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER,
-    MEMORY_SOURCE_STATE_REVISION_HEADER,
+    path_segment, read_capability, DaemonBootstrap, DaemonEvent, SessionSnapshot,
+    SessionTopicsResponse, UpdateTopicRequest, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER,
+    DAEMON_REQUEST_ID_HEADER, MEMORY_CONTENT_DIGEST_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
+    MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
 };
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
@@ -45,6 +45,10 @@ pub struct ChatSubmission {
     pub model_message: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<miumiu_core::TopicId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_item_id: Option<String>,
 }
 
 impl ChatSubmission {
@@ -56,6 +60,8 @@ impl ChatSubmission {
             canonical_message,
             model_message,
             attachments: Vec::new(),
+            topic_id: None,
+            reply_to_item_id: None,
         }
     }
 }
@@ -506,18 +512,50 @@ impl DaemonClient {
         session: &str,
         submission: &ChatSubmission,
     ) -> reqwest::RequestBuilder {
+        let mut payload = serde_json::json!({
+            "sessionId": session,
+            "messageId": submission.message_id,
+            "inputKind": submission.input_kind,
+            "canonicalMessage": submission.canonical_message,
+            "modelMessage": submission.model_message,
+            "harness": submission.harness,
+            "attachments": submission.attachments,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(topic_id) = submission.topic_id {
+                obj.insert("topicId".into(), serde_json::json!(topic_id));
+            }
+            if let Some(reply_to) = submission.reply_to_item_id.as_deref() {
+                obj.insert("replyToItemId".into(), serde_json::json!(reply_to));
+            }
+        }
         self.client
             .post(format!("{}/chat", self.base_url))
             .header("x-miumiu-harness-drafts", "1")
-            .json(&serde_json::json!({
-                "sessionId": session,
-                "messageId": submission.message_id,
-                "inputKind": submission.input_kind,
-                "canonicalMessage": submission.canonical_message,
-                "modelMessage": submission.model_message,
-                "harness": submission.harness,
-                "attachments": submission.attachments,
-            }))
+            .json(&payload)
+    }
+
+    pub async fn list_topics(&self, session: &str) -> anyhow::Result<SessionTopicsResponse> {
+        self.get_json(&format!("/v1/sessions/{}/topics", path_segment(session)?), &[])
+            .await
+    }
+
+    pub async fn update_topic(
+        &self,
+        session: &str,
+        topic_id: miumiu_core::TopicId,
+        patch: &UpdateTopicRequest,
+    ) -> anyhow::Result<miumiu_contracts::topic::TopicRecord> {
+        let path = format!(
+            "/v1/sessions/{}/topics/{}",
+            path_segment(session)?,
+            path_segment(&topic_id.to_string())?
+        );
+        self.send_json(
+            self.client.patch(format!("{}{path}", self.base_url)).json(patch),
+            MAX_CONTROL_RESPONSE_BYTES,
+        )
+        .await
     }
 
     pub async fn session_harness(

@@ -3,9 +3,10 @@ use crate::daemon::protocol::{
     capability_matches, deserialize_double_option, ArtifactUploadQuery, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
     DaemonEventPayload, ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary,
     ProviderSettingsView, ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest,
-    SessionHistoryResponse, SessionPageQuery, SessionSnapshot, SettingsSnapshot,
-    ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest, UpdateSessionRequest,
-    UpdateSettingsRequest, UpdateSettingsResponse, WorkspaceFiles, WorkspaceFilesQuery,
+    SessionHistoryResponse, SessionPageQuery, SessionSnapshot, SessionTopicsResponse,
+    SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
+    UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse, UpdateTopicRequest,
+    WorkspaceFiles, WorkspaceFilesQuery,
     DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
     MEMORY_CONTENT_DIGEST_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER, MEMORY_SOURCE_RUN_HEADER,
     MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
@@ -309,7 +310,7 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
     public_json(&json!({
         "storeRevision": stored.revision,
         "runId": stored.value.run_id,
-        "threadId": stored.value.thread_id,
+        "sessionId": stored.value.session_id,
         "parentRunId": stored.value.parent_run_id,
         "template": stored.value.template,
         "activePlanRevision": stored.value.active_plan_revision,
@@ -378,6 +379,10 @@ struct ChatRequest {
     attachments: Vec<crate::runtime::conversation::AttachmentRef>,
     #[serde(default, rename = "sessionId")]
     session_id: Option<String>,
+    #[serde(default, rename = "topicId", alias = "topic_id")]
+    topic_id: Option<miumiu_core::TopicId>,
+    #[serde(default, rename = "replyToItemId", alias = "reply_to_item_id")]
+    reply_to_item_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -392,7 +397,7 @@ struct GraphRunDetailQuery {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DynamicGraphRunRequest {
-    thread_id: String,
+    session_id: String,
     goal: String,
     #[serde(default = "empty_json_object")]
     inputs: Value,
@@ -435,7 +440,7 @@ enum TemplateInvocationSelector {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TemplateInvocationBody {
-    thread_id: String,
+    session_id: String,
     #[serde(default = "empty_json_object")]
     inputs: Value,
     #[serde(flatten)]
@@ -821,9 +826,6 @@ async fn execute_tool_handler(
     validate_identifier("operationId", &request.operation_id)?;
     let session = open_history_session(&runtime, &request.session_id, false).await?;
     let _operation_guard = session.lock_operation().await;
-    session
-        .sync_project_workspace_tools()
-        .map_err(|e| ApiError::internal("syncWorkspaceTools", &e))?;
     execute_tool_request(&runtime, &session, request)
         .await
         .map(Json)
@@ -881,7 +883,9 @@ async fn execute_tool_request(
     }
 
     let features = session.feature_snapshot();
-    let snapshot = runtime.tool_registry.snapshot(session.feature_scope(), features);
+    let snapshot = session
+        .frozen_tool_snapshot(None)
+        .map_err(|e| ApiError::internal("freezeWorkspaceTools", &e))?;
     let run = crate::runtime::run::RunContext::external(&request.session_id, &request.operation_id, features);
     let context = ToolInvocationContext::new(session.feature_scope(), features)
         .with_run(run.clone())
@@ -1347,6 +1351,91 @@ async fn delete_session_handler(
     Ok(Json(json!({ "ok": true, "deleted": true })))
 }
 
+async fn list_session_topics_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<SessionTopicsResponse>, ApiError> {
+    validate_identifier("sessionId", &session_id)?;
+    let _session = runtime
+        .try_create_session(&session_id)
+        .await
+        .map_err(|e| ApiError::graph("openTopicSession", &e))?;
+    runtime
+        .topics()
+        .list_topics(&session_id)
+        .map(Json)
+        .map_err(|e| ApiError::internal("listSessionTopics", &e))
+}
+
+async fn update_session_topic_handler(
+    State(runtime): State<Arc<Runtime>>,
+    Path((session_id, topic_id_raw)): Path<(String, String)>,
+    Json(request): Json<UpdateTopicRequest>,
+) -> Result<Json<miumiu_contracts::topic::TopicRecord>, ApiError> {
+    validate_identifier("sessionId", &session_id)?;
+    let topic_id = topic_id_raw
+        .parse::<miumiu_core::TopicId>()
+        .map_err(|e| ApiError::bad_request(format!("invalid topicId: {e}")))?;
+    if let Some(ref title) = request.title {
+        if title.trim().is_empty() {
+            return Err(ApiError::bad_request("topic title must not be empty"));
+        }
+    }
+    let project_id = match request.project_id {
+        Some(Some(pid)) => {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let exists = runtime
+                    .store
+                    .get_project(trimmed)
+                    .await
+                    .map_err(|e| ApiError::internal("loadTopicProject", &e))?
+                    .is_some();
+                if !exists {
+                    return Err(ApiError::not_found(format!("unknown project {trimmed}")));
+                }
+                Some(Some(trimmed.to_string()))
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+    let workspace_root = match request.workspace_root {
+        Some(Some(root)) => {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                let canonical = crate::runtime::config::validate_workspace_root(trimmed)
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+                Some(Some(canonical.to_string_lossy().into_owned()))
+            }
+        }
+        Some(None) => Some(None),
+        None => None,
+    };
+    let patch = crate::runtime::topic::TopicPatch {
+        title: request.title,
+        project_id,
+        workspace_root,
+        status: request.status,
+    };
+    let updated = runtime
+        .topics()
+        .patch_topic(&session_id, topic_id, patch)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("does not belong") {
+                ApiError::not_found(msg)
+            } else {
+                ApiError::bad_request(msg)
+            }
+        })?;
+    Ok(Json(updated))
+}
+
 async fn workspace_files_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<WorkspaceFilesQuery>,
@@ -1382,7 +1471,30 @@ async fn workspace_files_handler(
         }
     }
 
-    let root = if let Some(pid) = query.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let root = if let Some(tid_raw) = query
+        .topic_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let sid = query
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad_request("topicId requires sessionId"))?;
+        let topic_id = tid_raw
+            .parse::<miumiu_core::TopicId>()
+            .map_err(|e| ApiError::bad_request(format!("invalid topicId: {e}")))?;
+        let (ws, _) = crate::runtime::topic::resolve_effective_workspace_and_project(
+            runtime.topics(),
+            &runtime.store,
+            sid,
+            Some(topic_id),
+        )
+        .map_err(|e| ApiError::internal("loadTopicWorkspace", &e))?;
+        ws.unwrap_or_else(|| runtime.workspace_root().to_path_buf())
+    } else if let Some(pid) = query.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         runtime
             .store
             .get_project(pid)
@@ -1835,6 +1947,7 @@ async fn event_stream_handler(
         .map_err(|e| ApiError::internal("openEventSession", &e))?;
     let mut conversation = session.subscribe_conversation();
     let mut presentations = runtime.context.subscribe_presentations();
+    let mut topics = runtime.topics().subscribe();
     let mut sub_agents = runtime.subagent_registry.subscribe();
     let mut control = runtime.subscribe_control_events();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
@@ -1879,6 +1992,7 @@ async fn event_stream_handler(
                     _ = tx.closed() => break,
                     e = conversation.recv() => map_broadcast(e, |v| Some(DaemonEventPayload::Conversation(v))),
                     e = presentations.recv() => map_broadcast(e, |v| (v.session_id() == _session_guard.session_id()).then_some(DaemonEventPayload::Conversation(v))),
+                    e = topics.recv() => map_broadcast(e, |v| (v.session_id == _session_guard.session_id()).then_some(DaemonEventPayload::TopicUpdated(v))),
                     e = sub_agents.recv() => map_broadcast(e, |v| Some(DaemonEventPayload::SubAgent(v))),
                     e = control.recv() => map_broadcast(e, Some),
                 };
@@ -2218,14 +2332,14 @@ async fn graph_dynamic_run_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(body): Json<DynamicGraphRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("threadId", &body.thread_id)?;
+    validate_identifier("sessionId", &body.session_id)?;
     validate_text("goal", &body.goal, MAX_GRAPH_GOAL_BYTES)?;
     validate_json_object("inputs", &body.inputs)?;
     let graph = runtime
         .graph_engine()
         .map_err(|e| ApiError::feature_unavailable(&e))?;
     let run = graph
-        .plan_and_run(body.thread_id, body.goal, body.inputs)
+        .plan_and_run(body.session_id, body.goal, body.inputs)
         .await
         .map_err(|e| ApiError::graph("dynamicPlanAndRun", &e))?;
     Ok((StatusCode::CREATED, Json(json!({ "ok": true, "run": public_json(&run) }))))
@@ -2525,7 +2639,7 @@ async fn graph_template_run_handler(
     Json(body): Json<TemplateInvocationBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_identifier("templateId", &template_id)?;
-    validate_identifier("threadId", &body.thread_id)?;
+    validate_identifier("sessionId", &body.session_id)?;
     validate_json_object("inputs", &body.inputs)?;
     let selector = match body.selector {
         TemplateInvocationSelector::Latest => TemplateSelector::Latest,
@@ -2538,7 +2652,7 @@ async fn graph_template_run_handler(
         .map_err(|e| ApiError::graph("resolveTemplateForRun", &e))?;
     let template_version = template.value.version;
     let mut request =
-        GraphRunRequest::new(body.thread_id, template.value.graph.clone(), body.inputs);
+        GraphRunRequest::new(body.session_id, template.value.graph.clone(), body.inputs);
     request.template = Some(TemplateRef {
         template_id: template_id.clone(),
         version: template_version,
@@ -2623,9 +2737,17 @@ async fn chat_handler(
         tracing::warn!(session_id = %session_id, request_id = %request_id, "SSE connection limit reached — rejecting with 503");
         return ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too many concurrent connections — please retry later" })).into_response();
     };
+    let decision = match session
+        .route_inbound_topic(&display_text, body.topic_id, body.reply_to_item_id.clone())
+        .await
+    {
+        Ok(decision) => decision,
+        Err(error) => return ApiError::bad_request(error.to_string()).into_response(),
+    };
     let mut prepared = session.prepare_turn_with_attachments(display_text, canonical_parts.clone(), resolved_attachments);
     prepared.bind_request_id(request_id.clone());
     prepared.bind_harness(harness.clone());
+    prepared.bind_topic(decision.clone(), body.reply_to_item_id.clone());
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
         schema_version: 1,
         session_id: session_id.clone(),
@@ -2636,7 +2758,17 @@ async fn chat_handler(
     };
     let receipt_only = headers.get("prefer").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("respond-async")));
-    let admitted = match inbox::enqueue(super::HumanMessageOrigin(()), &state, kind, receipt.clone(), canonical_parts, model_parts, harness) {
+    let admitted = match inbox::enqueue_with_anchors(
+        super::HumanMessageOrigin(()),
+        &state,
+        kind,
+        receipt.clone(),
+        canonical_parts,
+        model_parts,
+        harness,
+        Some(decision.focus_topic_id),
+        body.reply_to_item_id,
+    ) {
         Ok(v) => v,
         Err(error) => {
             let msg = error.to_string();
@@ -2653,11 +2785,11 @@ async fn chat_handler(
     }
     let input = admitted.record;
     let stop = runtime.queue_stop.clone();
-    let wake = session.subscribe_queue();
     if kind != InputKind::Followup {
         let mut response = (StatusCode::ACCEPTED, Json(json!({ "input": input.receipt }))).into_response();
         let _ = insert_header(response.headers_mut(), DAEMON_REQUEST_ID_HEADER, &input.receipt.request_id);
         if kind == InputKind::Steer && admitted.fresh {
+            let wake = session.subscribe_queue();
             runtime.spawn_tracked(async move {
                 let _permit = _permit;
                 if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
@@ -2667,6 +2799,7 @@ async fn chat_handler(
         }
         return response;
     }
+    let wake = session.subscribe_queue();
     let accepted = receipt_only.then(|| json!({ "request": receipt, "input": input.receipt, "phase": "accepted" }));
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let (run_id, subscriber, transport_context) = (prepared.run_context().run_id.clone(), prepared.subscribe(), runtime.context.clone());
@@ -3031,6 +3164,8 @@ impl ChatServer {
             .route("/v1/projects", get(list_projects_handler).post(create_project_handler))
             .route("/v1/projects/{project_id}", patch(update_project_handler).delete(delete_project_handler))
             .route("/v1/sessions/{session_id}", get(session_snapshot_handler).patch(update_session_handler).delete(delete_session_handler))
+            .route("/v1/sessions/{session_id}/topics", get(list_session_topics_handler))
+            .route("/v1/sessions/{session_id}/topics/{topic_id}", patch(update_session_topic_handler))
             .route("/v1/sessions/{session_id}/runs/{run_id}/working-context", get(working_context_handler))
             .route("/v1/sessions/{session_id}/commands", post(session_command_handler))
             .route("/v1/sessions/{session_id}/notices", post(session_notice_handler))
@@ -3826,8 +3961,8 @@ mod tests {
 
         assert!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true })).unwrap().output.is_none());
         assert_eq!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true, "output": null })).unwrap().output, Some(None));
-        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({ "threadId": "t1" })).is_err());
-        assert_eq!(serde_json::from_value::<TemplateInvocationBody>(json!({ "threadId": "t1", "selector": "latest" })).unwrap().selector, TemplateInvocationSelector::Latest);
+        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1" })).is_err());
+        assert_eq!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1", "selector": "latest" })).unwrap().selector, TemplateInvocationSelector::Latest);
 
         let err = crate::runtime::graph::templates::validate_schema_instance(
             "inputs", &json!({ "type": "object", "properties": { "token": { "type": "integer" } } }), &json!({ "token": "secret-leak-value" }),
@@ -4022,5 +4157,115 @@ mod tests {
         assert_eq!(llm["routing"]["memory_lawyer"]["provider"], "anthropic");
         assert_eq!(llm["routing"]["memory_dream"]["provider"], "codex");
         assert_eq!(llm["routing"]["memory_dream"]["model"], "new-chat");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_topics_http_sse_and_chat_anchors_work_end_to_end() {
+        let (temp, runtime) = transport_test_runtime().await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session_id = runtime.default_session().session_id().to_string();
+
+        let empty = server.client.list_topics(&session_id).await.unwrap();
+        assert_eq!(empty.session_id, session_id);
+        assert!(empty.topics.is_empty());
+
+        let mut events = server.client.runtime_events(&session_id).await.unwrap();
+        // Drain initial ResyncRequired frame
+        let initial = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(initial.payload, DaemonEventPayload::ResyncRequired));
+
+        let topic_a = runtime
+            .topics()
+            .create_topic(
+                &session_id,
+                "Alpha architecture".into(),
+                None,
+                None,
+                miumiu_contracts::topic::TopicRouteSource::ModelRouter,
+            )
+            .unwrap();
+        let topic_b = runtime
+            .topics()
+            .create_topic(
+                &session_id,
+                "Beta debugging".into(),
+                None,
+                None,
+                miumiu_contracts::topic::TopicRouteSource::ModelRouter,
+            )
+            .unwrap();
+        runtime
+            .topics()
+            .bind_item(&session_id, "item-alpha-1", topic_a.topic_id)
+            .unwrap();
+
+        let listed = server.client.list_topics(&session_id).await.unwrap();
+        assert_eq!(listed.topics.len(), 2);
+        assert_eq!(listed.focus_topic_id, Some(topic_b.topic_id));
+
+        let topic_ws = temp.path().join("topic-alpha-ws");
+        std::fs::create_dir_all(&topic_ws).unwrap();
+        let canonical_ws = std::fs::canonicalize(&topic_ws).unwrap();
+        let patched = server
+            .client
+            .update_topic(
+                &session_id,
+                topic_a.topic_id,
+                &UpdateTopicRequest {
+                    title: Some("Alpha v2".into()),
+                    workspace_root: Some(Some(topic_ws.to_string_lossy().into_owned())),
+                    status: Some(miumiu_contracts::topic::TopicStatus::Suspended),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.title, "Alpha v2");
+        assert_eq!(
+            patched.workspace_root.as_deref(),
+            Some(canonical_ws.to_string_lossy().as_ref())
+        );
+        assert_eq!(patched.status, miumiu_contracts::topic::TopicStatus::Suspended);
+
+        let mut saw_alpha_patch = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(ev))) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
+                if let DaemonEventPayload::TopicUpdated(update) = ev.payload {
+                    if update.topic.topic_id == topic_a.topic_id && update.topic.title == "Alpha v2" {
+                        assert!(update.source.is_none(), "non-routing patch must omit routing source");
+                        assert_eq!(
+                            update.focus_topic_id,
+                            Some(topic_b.topic_id),
+                            "patching non-focused topic_a must preserve authoritative focus on topic_b"
+                        );
+                        saw_alpha_patch = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_alpha_patch, "GET /v1/events must stream topic_updated for session topics");
+
+        // `/chat` with replyToItemId routes back to topic_a (rehydrating it) without LLM call
+        let mut sub = ChatSubmission::new("Follow up on alpha".into(), "Follow up on alpha".into());
+        sub.reply_to_item_id = Some("item-alpha-1".into());
+        let admitted = server.client.admit_chat(&session_id, &sub).await.unwrap();
+        let routed_topic = admitted["request"]["run"]["topicId"].as_str().unwrap();
+        assert_eq!(routed_topic, topic_a.topic_id.to_string());
+
+        // Unknown topicId on /chat returns 400
+        let mut bad_sub = ChatSubmission::new("Bad anchor".into(), "Bad anchor".into());
+        bad_sub.topic_id = Some(miumiu_core::TopicId::new());
+        let err = server.client.admit_chat(&session_id, &bad_sub).await.unwrap_err();
+        assert!(err.to_string().contains("400"), "unexpected error: {err}");
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }

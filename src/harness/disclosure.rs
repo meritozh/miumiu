@@ -34,7 +34,7 @@ impl Package {
         let mut sources = vec![context.user.pin.clone()];
         let mut messages = Vec::new();
         if selection.disclose_history {
-            let reader = owner.session_reader(&context.run.thread_id).await?;
+            let reader = owner.session_reader(&context.run.session_id).await?;
             let mut bytes = 0usize;
             for slot in (reader.len().saturating_sub(12)..reader.len()).rev() {
                 let turn = reader.turn(slot).await?;

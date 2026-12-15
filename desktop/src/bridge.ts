@@ -10,9 +10,12 @@ import type {
   ReasoningEffort,
   RouteConfig,
   RuntimeBridgeEvent,
+  SessionTopicsResponse,
   SubmitSetupRequest,
+  TopicRecord,
   UpdateSettingsRequest,
   UpdateSettingsResponse,
+  UpdateTopicRequest,
 } from "./types";
 
 function parseJson<T>(raw: string): T {
@@ -96,9 +99,31 @@ export const bridge = {
     return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/fork`, payload);
   },
 
+  listTopics(sessionId: string): Promise<SessionTopicsResponse> {
+    return api("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/topics`);
+  },
+
+  updateTopic(
+    sessionId: string,
+    topicId: string,
+    payload: UpdateTopicRequest,
+  ): Promise<TopicRecord> {
+    return api(
+      "PATCH",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/topics/${encodeURIComponent(topicId)}`,
+      payload,
+    );
+  },
+
   async sendMessage(
     sessionId: string,
-    payload: { text: string; attachments?: AttachmentRef[]; inputKind?: string },
+    payload: {
+      text: string;
+      attachments?: AttachmentRef[];
+      inputKind?: string;
+      topicId?: string;
+      replyToItemId?: string;
+    },
     onEvent: (event: ChatStreamEvent) => void,
   ): Promise<{ requestId: string; replay: boolean }> {
     const raw = await MiuMiuNative.sendMessage(
@@ -125,10 +150,12 @@ export const bridge = {
     projectId?: string | null,
     sessionId?: string | null,
     query?: string | null,
+    topicId?: string | null,
   ): Promise<string[]> {
     const params = [
       ["projectId", projectId],
       ["sessionId", sessionId],
+      ["topicId", topicId],
       ["query", query],
     ]
       .filter((entry): entry is [string, string] => Boolean(entry[1]))

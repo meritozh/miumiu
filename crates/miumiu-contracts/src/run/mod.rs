@@ -33,7 +33,9 @@ impl RunStatus {
 pub struct RunRecord {
     pub schema_version: u32,
     pub run_id: String,
-    pub thread_id: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
     pub kind: RunKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]

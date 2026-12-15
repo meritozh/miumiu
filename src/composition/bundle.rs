@@ -266,6 +266,8 @@ impl CompositionCleanup {
 pub struct CoreComposition {
     pub(crate) store: Arc<RuntimeStore>,
     pub(crate) context: Arc<ContextCoordinator>,
+    pub(crate) topics: Arc<crate::runtime::topic::TopicRegistry>,
+    pub(crate) topic_router: Arc<crate::runtime::topic::TopicRouter>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) llm_router: Arc<LlmRouter>,
     pub(crate) sandbox: Arc<crate::tools::sandbox::Sandbox>,
@@ -326,6 +328,8 @@ async fn start_services<B: Bundle>(
     let database = Arc::new(crate::runtime::context::open_database(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.set_shadow_planner(config.shadow_planner_enabled);
+    let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
+    context.attach_topics(topics.clone());
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
@@ -339,6 +343,10 @@ async fn start_services<B: Bundle>(
         llm_adapters,
         B::agent_loop(),
     ));
+    let topic_router = crate::runtime::topic::TopicRouter::new(
+        topics.clone(),
+        Some(crate::runtime::topic::LlmTopicClassifier::new(llm_router.clone())),
+    );
 
     let sandbox_root = match config.workspace_root.as_deref() {
         Some(path) => PathBuf::from(path),
@@ -373,7 +381,7 @@ async fn start_services<B: Bundle>(
 
     let subagents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
     let prompts = Arc::new(PromptRuntime::new());
-    register_core_prompts(&prompts, &config, &sandbox, &store)?;
+    register_core_prompts(&prompts, &config, &sandbox, &store, &topics)?;
 
     let default_features = Arc::new(config.agents.default_snapshot()?);
     let agents = Arc::new(AgentFactory::new(
@@ -558,6 +566,8 @@ async fn start_services<B: Bundle>(
             harness: harness.clone(),
             store: store.clone(),
             context: context.clone(),
+            topics: topics.clone(),
+            topic_router: topic_router.clone(),
             run_engine: runs.clone(),
             prompts: prompts.clone(),
             metrics: metrics.clone(),
@@ -601,6 +611,8 @@ async fn start_services<B: Bundle>(
     Ok(CoreComposition {
         store,
         context,
+        topics,
+        topic_router,
         llm_registry,
         llm_router,
         sandbox,
@@ -624,6 +636,7 @@ fn register_core_prompts(
     config: &AppConfig,
     sandbox: &crate::tools::sandbox::Sandbox,
     store: &Arc<RuntimeStore>,
+    topics: &Arc<crate::runtime::topic::TopicRegistry>,
 ) -> anyhow::Result<()> {
     prompts.add("core/persona", 0, PromptTarget::System, None, |_| {
         system_prompt("")
@@ -660,32 +673,42 @@ fn register_core_prompts(
     })?;
     let default_workspace = sandbox.root().to_string_lossy().to_string();
     let workspace_store = store.clone();
+    let workspace_topics = topics.clone();
     prompts.add(
         "context/workspace",
         10,
         PromptTarget::Ephemeral,
         None,
         move |request| {
-            let effective = workspace_store
-                .session_project_sync(&request.session_id)
-                .ok()
-                .flatten()
-                .and_then(|project| project.workspace_root)
-                .unwrap_or_else(|| default_workspace.clone());
+            let effective = crate::runtime::topic::resolve_effective_workspace_and_project(
+                &workspace_topics,
+                &workspace_store,
+                &request.session_id,
+                request.topic_id,
+            )
+            .ok()
+            .and_then(|(ws, _)| ws)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| default_workspace.clone());
             format!("Context:\n- Workspace: {effective}")
         },
     )?;
     let project_store = store.clone();
+    let project_topics = topics.clone();
     prompts.add(
         "context/project",
         15,
         PromptTarget::Ephemeral,
         None,
         move |request| {
-            let Some(project) = project_store
-                .session_project_sync(&request.session_id)
-                .ok()
-                .flatten()
+            let Some(project) = crate::runtime::topic::resolve_effective_workspace_and_project(
+                &project_topics,
+                &project_store,
+                &request.session_id,
+                request.topic_id,
+            )
+            .ok()
+            .and_then(|(_, project)| project)
             else {
                 return String::new();
             };
@@ -962,6 +985,7 @@ async fn start_work(
         Some(features.as_ref().clone()),
     )?;
     let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
+    sessions.attach_work_intake(intake.clone());
     runtime.install_graph_services(context.clone(), tools.clone(), router.clone());
     for tool in crate::work::front_tools::tools(intake.clone()) {
         cleanup
@@ -985,7 +1009,9 @@ async fn start_work(
         tools.clone(),
     )
     .await?;
+    driver.attach_intake(intake.clone());
     harness.work.get_or_init(|| Arc::downgrade(&driver));
+    harness.work_intake.get_or_init(|| Arc::downgrade(&intake));
     cleanup.work_driver = Some(driver.clone());
     Ok(Arc::new(WorkRuntimeServices {
         intake,
@@ -1096,6 +1122,7 @@ mod tests {
         let features = crate::features::standard_snapshot();
         let request = PromptRequest {
             session_id: "scope-test".into(),
+            topic_id: None,
         };
         let frozen_tools = tools.snapshot(local, &features);
         let frozen_prompt = prompts.render(&features, &request);

@@ -8,7 +8,8 @@ use super::model::GraphNode;
 pub struct NodeExecutionRequest {
     pub execution_id: String,
     pub run_id: String,
-    pub thread_id: String,
+    pub session_id: String,
+    pub topic_id: Option<miumiu_core::TopicId>,
     pub plan_revision: u32,
     pub tool_snapshot_digest: String,
     pub node: GraphNode,
