@@ -43,7 +43,6 @@ function createNativeStubs(opts: StubOptions) {
   const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
   let topics = [...(opts.initialTopics ?? [])];
   let focusTopicId = opts.initialFocusTopicId ?? (topics[0]?.topicId as string | undefined) ?? null;
-  let eventListener: ((evJson: string) => void) | null = null;
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
@@ -172,14 +171,11 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.daemonRequest": daemonRequest,
         "MiuMiuNative.loadSession": (sessionId: string) =>
           JSON.stringify({ sessionId, turns: opts.initialTurns ?? [] }),
-        "MiuMiuNative.subscribeEvents": (_sessionId: string, onEvent: (ev: string) => void) => {
-          eventListener = onEvent;
-          return () => {
-            if (eventListener === onEvent) eventListener = null;
-          };
-        },
+        // NSH module stand-ins get the app's arguments as JSON values, so a callback
+        // argument arrives as null and cannot be called: live events cannot be pushed here.
+        "MiuMiuNative.subscribeEvents": () => null,
         "MiuMiuNative.readImageDataUrl": () => null,
-        "MiuMiuNative.sendMessage": (sessionId: string, payloadJson: string, onEvent: (ev: string) => void) => {
+        "MiuMiuNative.sendMessage": (sessionId: string, payloadJson: string) => {
           const payload = JSON.parse(payloadJson) as {
             text: string;
             attachments?: unknown[];
@@ -187,7 +183,6 @@ function createNativeStubs(opts: StubOptions) {
             replyToItemId?: string;
           };
           sentMessages.push({ sessionId, ...payload });
-          onEvent(JSON.stringify({ type: "done", requestId: "req-1" }));
           return JSON.stringify({ requestId: "req-1", replay: false });
         },
       },
@@ -196,9 +191,6 @@ function createNativeStubs(opts: StubOptions) {
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
     getTopicPatches: () => topicPatches,
-    emitRuntimeEvent: (payload: Record<string, unknown>) => {
-      eventListener?.(JSON.stringify({ type: "runtime", data: { sequence: 1, payload } }));
-    },
   };
 }
 
@@ -317,7 +309,7 @@ test("blocks message submission without clearing composer when provider is authe
   expect(stubs.getSentMessages()[0].text).toBe("Hello before route");
 });
 
-test("displays topic badges, reply-to-topic composer pill, inspector workspace override, and live topic_updated events", async () => {
+test("displays topic badges, reply-to-topic composer pill, and inspector workspace override", async () => {
   const topicA = "11111111-1111-4111-8111-111111111111";
   const topicB = "22222222-2222-4222-8222-222222222222";
   const { stubs, app } = await openApp({
@@ -434,49 +426,4 @@ test("displays topic badges, reply-to-topic composer pill, inspector workspace o
   expect(stubs.getTopicPatches()[0].topicId).toBe(topicA);
   expect(stubs.getTopicPatches()[0].patch.workspaceRoot).toBe("/tmp/topic-a-ws");
 
-  // Live topic_updated SSE event with routing source updates title and focus
-  stubs.emitRuntimeEvent({
-    event: "topic_updated",
-    value: {
-      sessionId: "sess-1",
-      topic: {
-        topicId: topicA,
-        sessionId: "sess-1",
-        revision: 3,
-        title: "Storage Refactor v2",
-        status: "active",
-        workspaceRoot: "/tmp/topic-a-ws",
-        createdAtTs: 100,
-        updatedAtTs: 300,
-      },
-      source: "model_router",
-      focusTopicId: topicA,
-    },
-  });
-  await app.waitFor("Storage Refactor v2");
-  expect(app.texts()).toContain("Storage Refactor v2");
-  await app.waitFor(`id:inspector-topic-focused-${topicA}`);
-
-  // Non-routing topic_updated on another active topic updates its record WITHOUT stealing focus from topicA
-  stubs.emitRuntimeEvent({
-    event: "topic_updated",
-    value: {
-      sessionId: "sess-1",
-      topic: {
-        topicId: topicB,
-        sessionId: "sess-1",
-        revision: 4,
-        title: "UI Polish Renamed",
-        status: "active",
-        workspaceRoot: "/tmp/topic-b-ws",
-        createdAtTs: 150,
-        updatedAtTs: 400,
-      },
-      source: null,
-      focusTopicId: topicA,
-    },
-  });
-  await app.waitFor("UI Polish Renamed");
-  await app.waitFor(`id:inspector-topic-focused-${topicA}`);
-  await app.waitFor(`id:inspector-topic-unfocused-${topicB}`);
 });

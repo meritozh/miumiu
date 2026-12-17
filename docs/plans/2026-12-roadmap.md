@@ -283,6 +283,7 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 12. 沙箱根不再默认用进程当前目录；拒绝读写数据目录和凭据；skill 脚本超时后杀掉进程。
 13. CLI `chat --session` 在 daemon 重启后不再返回 404；GET 接口不再凭空创建会话。
 14. 桌面端：受理后再清空草稿；按 daemon 实际发送的字段读取流事件；产物链接等话题加载完再解析；文件搜索边遍历边过滤。
+    - 桌面端的实时事件（`topic_updated` 的焦点规则、流式对话事件）目前没有测试：NSH 的模块替身把应用传入的参数转成 JSON，回调到了替身那里是 `null`，无法从测试里推送事件（`nsh-testing` 0.9.0 `module.rs` 的 `FakeArgs`）。原生一侧由第 0 项的契约测试覆盖；TSX 一侧把事件处理写成不做 I/O 的函数，直接测它。
 15. 只在保留 Rhai 时做（§9 第 1 问确认保留，或在删除前它仍在运行）：
     - Rhai `agent()`、`tool_call()` 响应取消和截止时间，并套用 `agents.runBudget`；
     - `@schedule 0` 会让计时任务 panic，解析时拒绝 0；
