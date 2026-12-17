@@ -33,8 +33,8 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 ### 1. 会话与对话调度（`src/runtime/`）
 
-- **`Runtime`（`src/runtime/chat_runtime.rs`）**：daemon 持有的窄外观，聚合已装配服务并对缺失的可选能力显式返回 `feature_unavailable`。
-- **`SessionRuntime` & `SessionPool`（`src/runtime/session_pool.rs`, `conversation.rs`）**：管理默认与命名会话的生命周期、空闲清理、并发队列（`Steer` 注入 vs `Followup` 排队）及重启后队列恢复。
+- **`Runtime`（`src/runtime/chat_runtime.rs`）**：daemon 持有的运行时入口，聚合已装配服务并对缺失的可选能力显式返回 `feature_unavailable`；它目前同时承担会话轮次编排、会话构建与配置重载（收窄见 `docs/plans/2026-12-roadmap.md`）。
+- **`SessionPool`（`src/runtime/session_pool.rs`）**：管理会话容量与空闲清理；`conversation.rs` 负责对话投影。`Steer`/`Followup` 输入队列在 `src/harness/inbox.rs`，重启后的队列恢复由 `Runtime::recover_chat_inputs` 在 daemon 启动时执行。
 - **`RunEngine`（`src/runtime/run/`）**：管理 `Run` 持久身份、输入与工具回执记录、预算预留与结算以及中止/终止原因。
 
 ### 2. 话题注册与前置路由（`src/runtime/topic/`）
@@ -49,7 +49,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
   - 按当前焦点 `Topic` 组装非对称窗口（静态 `System` + 焦点与跨引用 `Topic` 切片 + 近期跨话题纯文本短尾 + `Ephemeral` 活跃话题状态板与记忆召回）；
   - 按 `CheckpointScope::Topic` 对单个超限 `Topic` 生成并推进 `TopicCheckpoint`；
   - 启动时恢复已提交窗口，将缺少终止结果的派发标记为效果未知。
-- **`WorkingContext`（`working.rs`, `planner.rs`）**：为每次 `Run` 保留最多 8 个修订，记录输入、授权目标、来源 pin、检查点与 token 差值遥测；支持 `shadowPlannerEnabled` 影子对比。
+- **`WorkingContext`（`working.rs`）**：为每次 `Run` 保留最多 8 个修订，记录输入、授权目标、来源 pin、检查点与 token 差值遥测；`shadowPlannerEnabled`（默认关闭）只做 token 遥测对比。`planner.rs` 是五层非对称话题窗口规划器。
 
 ### 4. 证据记忆管线（`src/memory/`）
 

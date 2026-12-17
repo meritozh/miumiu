@@ -10,7 +10,7 @@ MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下�
 - **工作上下文（Working Context）**：每次 `Run` 保留最多 8 个工作上下文修订，记录输入、授权目标、来源、检查点、近期事件引用及非对称话题窗口的 token 差值遥测。普通聊天可通过 `GET /v1/sessions/{session}/runs/{run}/working-context` 查看；开启 `shadowPlannerEnabled` 时仅对比候选规划与实际请求而不替换模型输入。
 - **交互入口**：
   - CLI：`miumiu context history <session>`、`miumiu context topics <session>`、`miumiu context source <session> <sequence> --offset 0 --limit 8192`。
-  - 终端会话命令：`/history`、`/source`、`/compact`、`/topics`、`/topic <id|auto>`、`/reply <item_id>`。
+  - 终端会话命令（`miumiu chat`）：`/topics`、`/topic <id|auto>`、`/reply <item_id>`、`/quit`。查看历史与原文用上面的 `miumiu context` 子命令。
 
 ## 证据记忆模型
 

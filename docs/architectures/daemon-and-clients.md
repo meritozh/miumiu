@@ -8,7 +8,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 
 1. **监听者身份挑战（免凭证泄露）**：客户端发送任何凭证前，先向 `GET /health` 发送新鲜的 `x-miumiu-health-nonce`（禁用 HTTP 重定向），并用本地 `0600` 能力令牌校验 daemon 返回的 keyed `x-miumiu-identity-proof`、API 版本与数据根目录。未通过校验的监听进程直接拒绝。
 2. **本地能力与版本校验**：所有非 `/health` 请求均需携带每安装独立的 `0600` 本地能力令牌；客户端控制、聊天、上下文、图与工作流路由同时校验 API 版本头；配置了 `daemon.authToken` 时叠加 Bearer 令牌校验。
-3. **特权记忆能力隔离**：`/memory/operator` 与产物/原文原始字节流路由额外要求 `state-v2/memory-operator.capability`（无符号链接创建、`0600` 权限）。快照上传与原文下载采用有界原始字节流路由（避免 JSON base64 膨胀），下载先写入 `0600` 暂存文件，校验声明长度与 BLAKE3 摘要后再原子落盘。
+3. **单一本地能力**：所有非 `/health` 路由（包括 `/memory/operator` 与产物/原文字节流路由）使用同一份 `state-v2/memory-operator.capability`（无符号链接创建、`0600` 权限），没有额外的特权凭证。快照上传与原文下载采用有界原始字节流路由（避免 JSON base64 膨胀），下载先写入 `0600` 暂存文件，校验声明长度与 BLAKE3 摘要后再原子落盘。
 
 ## HTTP 与 SSE 路由总览
 

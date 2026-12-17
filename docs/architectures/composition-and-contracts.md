@@ -13,7 +13,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 
 ## 契约划分（`miumiu-contracts`）
 
-`crates/miumiu-contracts/src/lib.rs` 划分跨模块边界，不包含具体实现：
+`crates/miumiu-contracts/src/lib.rs` 划分跨模块边界，以类型与 trait 为主；`daemon` 模块另含客户端共用的进程与身份校验实现（如 `spawn_daemon_process`、`daemon_identity_proof`）：
 
 | 契约模块 | 跨边界语义 | 持有方与职责 |
 | --- | --- | --- |
@@ -21,8 +21,8 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 | `tool`, `prompt`, `workspace` | 工具定义/执行处理器、提示词贡献/渲染、沙箱资源约束 | `ToolRegistry` 管理作用域与派发校验；`PromptRuntime` 负责排序与按能力过滤；`Sandbox` 校验工作区目标。 |
 | `execution`, `harness`, `work` | 模型预算预留与结算、Harness 能力与原生回执、版本化 Work 命令/授权/结果 | 宿主签发执行租约、选择 Harness、提交效果并结算用量。 |
 | `session`, `run`, `topic`, `context`, `working_context`, `memory` | 会话事件、运行输入与工具回执、话题状态、源码分页、单次运行 pin 与记忆推理 | `SessionRuntime` 与 `RunEngine` 投影持久事实；上下文与记忆模块读取时核对访问权与最新源码版本。 |
-| `graph`, `workflow`, `extensions`, `mcp` | 图规划与节点执行请求、效果不确定性、工作流触发、Skill 发现与 MCP 工具调用 | `GraphEngine` 持久化恢复决策；工作流、扩展与 MCP 管理器各自持有执行资源。 |
-| `daemon`, `log`, `metrics`, `progress` | 守护进程协议类型、日志查询、运行指标与任务/子 Agent 观测 | 由存储、追踪、指标、任务与子 Agent 组件发布，HTTP 与桌面端共享同一视图。 |
+| `graph`, `extensions`, `mcp` | 图规划与节点执行请求、效果不确定性、Skill 发现与 MCP 工具调用 | `GraphEngine` 持久化恢复决策；工作流、扩展与 MCP 管理器各自持有执行资源。 |
+| `daemon`, `log`, `progress` | 守护进程协议类型、日志查询与任务/子 Agent 观测 | 由存储、追踪、指标、任务与子 Agent 组件发布，HTTP 与桌面端共享同一视图。 |
 
 ## 能力作用域（`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`）
 
