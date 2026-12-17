@@ -205,21 +205,18 @@ impl LlmRouter {
 
 // ── Transient error detection ─────────────────────────────────────────
 
+/// Retrying helps only when the provider itself failed transiently (transport, stream,
+/// 408/409/429/5xx). Provider clients report every failure as a typed `ModelError`; a
+/// controlled stop, a non-replayable agent error or any other error is never retried.
 pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
     if err.is::<crate::llm::providers::agent_loop::NonReplayableAgentError>()
         || err.is::<ControlledStop>()
     {
         return false;
     }
-    if let Some(model_err) = err.downcast_ref::<miumiu_contracts::model::ModelError>() {
-        return model_err.is_transient();
-    }
-    let msg = err.to_string().to_lowercase();
-    const PATTERNS: &[&str] = &[
-        "timeout", "timed out", "connection", "rate limit", "429", "500", "502", "503", "504",
-        "529", "overloaded", "unavailable", "eof", "reset by peer", "dns", "temporary failure",
-    ];
-    PATTERNS.iter().any(|p| msg.contains(p))
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<miumiu_contracts::model::ModelError>())
+        .is_some_and(miumiu_contracts::model::ModelError::is_transient)
 }
 
 // ── Public trait ──────────────────────────────────────────────────────
@@ -562,7 +559,9 @@ impl LlmRouter {
             }
             Err(error) if error.is::<crate::llm::providers::agent_loop::RouteChanged>() => Err(error),
             Err(fb_err) => {
-                circuit.record_failure();
+                if is_transient_error(&fb_err) {
+                    circuit.record_failure();
+                }
                 Err(anyhow::anyhow!(
                     "primary failed: {primary_err}; fallback failed: {fb_err}"
                 ))
@@ -648,8 +647,12 @@ where
             }
             Err(e) if e.is::<crate::llm::providers::agent_loop::RouteChanged>() => return Err(e),
             Err(e) => {
-                circuit.record_failure();
+                // Only a transient provider failure says the provider is unhealthy; a user
+                // cancel, a budget stop, a 400 or a tool error must not open the circuit.
                 let transient = is_transient_error(&e);
+                if transient {
+                    circuit.record_failure();
+                }
                 tracing::warn!(
                     "{task:?} attempt {attempt} on {provider_name} failed (transient={transient}): {e:#}"
                 );
@@ -678,6 +681,25 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::broadcast;
+
+    #[test]
+    fn only_transient_provider_failures_retry_or_count_against_the_circuit() {
+        let http = |status| anyhow::Error::from(ModelError::Http { status, message: "x".into(), retry_after_ms: None });
+        assert!(is_transient_error(&http(503)));
+        assert!(is_transient_error(&http(429).context("calling the model")));
+        assert!(is_transient_error(&ModelError::Stream("no stream data for 300s".into()).into()));
+        assert!(!is_transient_error(&http(400)));
+        assert!(!is_transient_error(&ControlledStop::Cancelled.into()));
+        // Tool and runtime errors are not provider health, however they are worded.
+        assert!(!is_transient_error(&anyhow::anyhow!("tool failed: connection refused (503)")));
+
+        let circuit = CircuitState::new();
+        for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+            assert!(!circuit.is_open());
+            circuit.record_failure();
+        }
+        assert!(circuit.is_open());
+    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct RecordedEffort {
