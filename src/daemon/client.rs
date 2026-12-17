@@ -18,13 +18,12 @@ use miumiu_contracts::daemon::{
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
 };
 use mmdb::OperationId;
-use mmdb::memory::{ArtifactCollectionId, ArtifactSnapshotId, EvidenceId, RecordRef, MAX_ARTIFACT_SNAPSHOT_BYTES, MAX_EVIDENCE_TEXT_BYTES};
+use mmdb::memory::{EvidenceId, MAX_EVIDENCE_TEXT_BYTES};
 use std::collections::HashMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
-use tokio_util::io::ReaderStream;
 
 const MAX_OPERATOR_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_DAEMON_ERROR_BYTES: usize = 64 * 1024;
@@ -600,48 +599,10 @@ impl DaemonClient {
         self.send_json(self.client.post(format!("{}/memory/operator", self.base_url)).json(command), MAX_OPERATOR_RESPONSE_BYTES).await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn post_artifact_snapshot(
-        &self,
-        operation_id: OperationId,
-        collection_id: ArtifactCollectionId,
-        expected_collection_revision: u64,
-        observed_at_ms: i64,
-        media_type: &str,
-        file_path: &Path,
-    ) -> anyhow::Result<MemoryResponse> {
-        let file = open_bounded_regular_file(file_path, MAX_ARTIFACT_SNAPSHOT_BYTES, "artifact snapshot")?;
-        let byte_len = file.metadata()?.len();
-        let query = crate::daemon::protocol::ArtifactUploadQuery {
-            operation_id,
-            collection_id: crate::runtime::memory_record::record_ref_label(RecordRef::ArtifactCollection(collection_id)),
-            expected_collection_revision,
-            observed_at_ms,
-            media_type: media_type.to_string(),
-        };
-        self.send_json(
-            self.client
-                .post(format!("{}/memory/artifacts/snapshots", self.base_url))
-                .query(&query)
-                .header(reqwest::header::CONTENT_TYPE, media_type)
-                .header(reqwest::header::CONTENT_LENGTH, byte_len)
-                .body(reqwest::Body::wrap_stream(ReaderStream::new(tokio::fs::File::from_std(file)))),
-            MAX_OPERATOR_RESPONSE_BYTES,
-        )
-        .await
-    }
-
-    pub async fn download_artifact_snapshot(&self, snapshot_id: ArtifactSnapshotId, output: &Path) -> anyhow::Result<MemoryDownloadReceipt> {
-        self.download_memory_file(&format!("/memory/artifacts/snapshots/{snapshot_id}/content"), output, MAX_ARTIFACT_SNAPSHOT_BYTES).await
-    }
-
     pub async fn download_evidence_source(&self, evidence_id: EvidenceId, output: &Path) -> anyhow::Result<MemoryDownloadReceipt> {
-        self.download_memory_file(&format!("/memory/evidence/{evidence_id}/source"), output, MAX_EVIDENCE_TEXT_BYTES).await
-    }
-
-    async fn download_memory_file(&self, path: &str, output: &Path, max_bytes: usize) -> anyhow::Result<MemoryDownloadReceipt> {
-        let response = self.request(self.client.get(format!("{}{path}", self.base_url))).send().await?;
-        stream_verified_download(response, output, max_bytes).await
+        let url = format!("{}/memory/evidence/{evidence_id}/source", self.base_url);
+        let response = self.request(self.client.get(url)).send().await?;
+        stream_verified_download(response, output, MAX_EVIDENCE_TEXT_BYTES).await
     }
 
     pub fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
@@ -865,18 +826,6 @@ async fn stream_verified_download(
     }
     install_staging_file(&staging, output)?;
     Ok(MemoryDownloadReceipt { byte_len, content_digest: expected_digest, media_type, source_session_id, source_run_id, source_state_revision })
-}
-
-fn open_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> anyhow::Result<std::fs::File> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .with_context(|| format!("cannot open {label} file `{}`", path.display()))?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(metadata.is_file(), "{label} path is not a regular file");
-    anyhow::ensure!(metadata.len() > 0 && metadata.len() <= max_bytes as u64, "{label} file has an invalid length");
-    Ok(file)
 }
 
 fn create_secure_staging_file(output: &Path) -> anyhow::Result<(std::path::PathBuf, std::fs::File)> {

@@ -93,16 +93,6 @@ pub fn load_or_create_capability(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ArtifactUploadQuery {
-    pub operation_id: mmdb::OperationId,
-    pub collection_id: String,
-    pub expected_collection_revision: u64,
-    pub observed_at_ms: i64,
-    pub media_type: String,
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetupRequest {

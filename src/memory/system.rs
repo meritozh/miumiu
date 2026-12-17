@@ -11,11 +11,8 @@ use mmdb::context::ContextAccess;
 use mmdb::memory::{MemoryPreview, MemoryQuery, OperatorMemoryHit, RecallBudget};
 use mmdb::{Actor, OperationId, Scope, TemporalFacts};
 use mmdb::memory::{
-    AdjudicationAuthority, ArtifactCollectionId, ArtifactCollectionReceipt,
-    ArtifactPassageBatchReceipt, ArtifactSnapshotBlob, ArtifactSnapshotId,
-    ArtifactSnapshotReceipt, ClaimDomain, ClaimId, CorrectUserClaim, EvidenceId, InspectedRecord,
-    MemoryStore, NewArtifactCollection, NewArtifactPassage, NewArtifactPassageBatch,
-    NewArtifactSnapshot, NewRecallFeedback, OperationContext, ProposalAdjudication,
+    AdjudicationAuthority, ClaimDomain, ClaimId, CorrectUserClaim, EvidenceId, InspectedRecord,
+    MemoryStore, NewRecallFeedback, OperationContext, ProposalAdjudication,
     ProposalAdjudicationReceipt, ProposalDecision, ProposalId, ProposalReviewCase,
     ProposalReviewCaseId, ProposalRevisionHeader, PurgePreview as NativePurgePreview,
     RecallCaseId, RecallFeedback, RecallFeedbackKind, RecordRef, RecordRevisionPin,
@@ -339,33 +336,6 @@ pub enum OperatorMemoryCommand {
         candidate: Option<RecordRevisionPin>,
         kind: RecallFeedbackKind,
     },
-    CreateArtifactCollection {
-        operation_id: OperationId,
-        label: String,
-    },
-    RecallArtifactCollection {
-        query: String,
-        collection_id: ArtifactCollectionId,
-        limit: usize,
-    },
-    ImportArtifactSnapshot {
-        operation_id: OperationId,
-        collection_id: ArtifactCollectionId,
-        expected_collection_revision: u64,
-        observed_at_ms: i64,
-        media_type: String,
-        #[serde(with = "base64_bytes")]
-        bytes: Vec<u8>,
-    },
-    CreateArtifactPassages {
-        operation_id: OperationId,
-        snapshot_id: ArtifactSnapshotId,
-        expected_snapshot_revision: u64,
-        passages: Vec<NewArtifactPassage>,
-    },
-    MaterializeArtifactSnapshot {
-        snapshot_id: ArtifactSnapshotId,
-    },
     ResolveEvidenceSource {
         evidence_id: EvidenceId,
     },
@@ -467,44 +437,11 @@ pub enum MemoryResponse {
     RecallFeedbackRecorded {
         feedback: RecallFeedback,
     },
-    ArtifactCollectionCreated {
-        receipt: ArtifactCollectionReceipt,
-    },
-    ArtifactSnapshotImported {
-        receipt: ArtifactSnapshotReceipt,
-    },
-    ArtifactPassagesCreated {
-        receipt: ArtifactPassageBatchReceipt,
-    },
-    ArtifactSnapshotMaterialized {
-        blob: Option<MaterializedArtifactSnapshot>,
-    },
     EvidenceSourceResolved {
         pin: CanonicalRuntimeSourcePin,
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MaterializedArtifactSnapshot {
-    pub id: ArtifactSnapshotId,
-    pub media_type: String,
-    pub content_digest: [u8; 32],
-    #[serde(with = "base64_bytes")]
-    pub bytes: Vec<u8>,
-}
-
-impl From<ArtifactSnapshotBlob> for MaterializedArtifactSnapshot {
-    fn from(blob: ArtifactSnapshotBlob) -> Self {
-        Self {
-            id: blob.id,
-            media_type: blob.media_type,
-            content_digest: blob.content_digest,
-            bytes: blob.bytes,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -1009,85 +946,6 @@ impl AssistantMemory {
                     },
                 )?;
                 Ok(MemoryResponse::RecallFeedbackRecorded { feedback })
-            }
-            OperatorMemoryCommand::CreateArtifactCollection {
-                operation_id,
-                label,
-            } => {
-                let receipt = self.memory.create_artifact_collection(
-                    OperationContext {
-                        id: operation_id,
-                        actor: Actor::Operator,
-                    },
-                    NewArtifactCollection { label },
-                )?;
-                Ok(MemoryResponse::ArtifactCollectionCreated { receipt })
-            }
-            OperatorMemoryCommand::RecallArtifactCollection {
-                query,
-                collection_id,
-                limit,
-            } => {
-                let mut access = access;
-                access.scopes = vec![Scope::Artifact(collection_id.0)];
-                Ok(MemoryResponse::Recall { batch: self.recall(access, query, limit)? })
-            }
-            OperatorMemoryCommand::ImportArtifactSnapshot {
-                operation_id,
-                collection_id,
-                expected_collection_revision,
-                observed_at_ms,
-                media_type,
-                bytes,
-            } => {
-                anyhow::ensure!(
-                    expected_collection_revision > 0,
-                    "expected collection revision must be positive"
-                );
-                let receipt = self.memory.import_artifact_snapshot(
-                    OperationContext {
-                        id: operation_id,
-                        actor: Actor::Operator,
-                    },
-                    NewArtifactSnapshot {
-                        collection_id,
-                        expected_collection_revision,
-                        temporal: TemporalFacts::observed_at(observed_at_ms),
-                        media_type,
-                        bytes,
-                    },
-                )?;
-                Ok(MemoryResponse::ArtifactSnapshotImported { receipt })
-            }
-            OperatorMemoryCommand::CreateArtifactPassages {
-                operation_id,
-                snapshot_id,
-                expected_snapshot_revision,
-                passages,
-            } => {
-                anyhow::ensure!(
-                    expected_snapshot_revision > 0,
-                    "expected snapshot revision must be positive"
-                );
-                let receipt = self.memory.create_artifact_passages(
-                    OperationContext {
-                        id: operation_id,
-                        actor: Actor::Operator,
-                    },
-                    NewArtifactPassageBatch {
-                        snapshot_id,
-                        expected_snapshot_revision,
-                        passages,
-                    },
-                )?;
-                Ok(MemoryResponse::ArtifactPassagesCreated { receipt })
-            }
-            OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id } => {
-                let blob = self
-                    .memory
-                    .materialize_artifact_snapshot(snapshot_id)?
-                    .map(Into::into);
-                Ok(MemoryResponse::ArtifactSnapshotMaterialized { blob })
             }
             OperatorMemoryCommand::ResolveEvidenceSource { evidence_id } => {
                 let _evidence_guard = self.scoped_gates.lock_evidence(evidence_id).await;
@@ -2036,7 +1894,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn operator_adjudication_feedback_and_artifact_commands_use_native_authority() {
+    async fn operator_adjudication_and_feedback_commands_use_native_authority() {
         use mmdb::memory::{EvidenceRevisionPin, NewProposalBundle, NewProposalReview, ProposalChange, ProposalDraftId, ProposalReviewVerdict, ProposalSourceJobId};
         let (_temp, memory, _store, system) = test_env();
         let evidence = memory.capture_evidence(OperationContext::new(Actor::User), NewEvidence {
@@ -2070,36 +1928,10 @@ mod tests {
             operation_id: OperationId::new(), recall_case_id: recall_case.id, recall_case_revision: recall_case.revision,
             candidate: Some(RecordRevisionPin { record: candidate.record, revision: candidate.revision }), kind: RecallFeedbackKind::Relevant,
         }).await, MemoryResponse::RecallFeedbackRecorded { feedback } if feedback.kind == RecallFeedbackKind::Relevant));
-
-        let MemoryResponse::ArtifactCollectionCreated { receipt: collection } = op(
-            &system, OperatorMemoryCommand::CreateArtifactCollection { operation_id: OperationId::new(), label: "Tea handbook".into() },
-        ).await else { panic!("expected collection receipt") };
-        let MemoryResponse::ArtifactSnapshotImported { receipt: snapshot } = op(&system, OperatorMemoryCommand::ImportArtifactSnapshot {
-            operation_id: OperationId::new(), collection_id: collection.id, expected_collection_revision: collection.availability_revision,
-            observed_at_ms: 1_700_000_000_000, media_type: "text/plain".into(), bytes: b"oolong origin notes".to_vec(),
-        }).await else { panic!("expected snapshot receipt") };
-        assert!(matches!(op(&system, OperatorMemoryCommand::CreateArtifactPassages {
-            operation_id: OperationId::new(), snapshot_id: snapshot.id, expected_snapshot_revision: snapshot.availability_revision,
-            passages: vec![NewArtifactPassage {
-                locator: mmdb::memory::ArtifactLocator { ordinal: 0, byte_range: Some(mmdb::memory::ArtifactRange { start: 0, end_exclusive: 6 }), page_range: None, time_range_ms: None },
-                text: "oolong".into(),
-            }],
-        }).await, MemoryResponse::ArtifactPassagesCreated { receipt } if receipt.passages.len() == 1));
-        assert!(matches!(op(&system, OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id: snapshot.id }).await,
-            MemoryResponse::ArtifactSnapshotMaterialized { blob: Some(blob) } if blob.bytes == b"oolong origin notes"));
     }
 
     #[test]
     fn daemon_operator_wire_uses_base64_for_binary_payloads() {
-        let command = OperatorMemoryCommand::ImportArtifactSnapshot {
-            operation_id: OperationId::new(), collection_id: ArtifactCollectionId::new(), expected_collection_revision: 1,
-            observed_at_ms: 1, media_type: "application/octet-stream".into(), bytes: vec![0, 1, 2, 255],
-        };
-        let encoded = serde_json::to_value(&command).unwrap();
-        assert!(encoded["command"] == "import_artifact_snapshot" && encoded["bytes"].is_string());
-        assert!(matches!(serde_json::from_value::<OperatorMemoryCommand>(encoded).unwrap(),
-            OperatorMemoryCommand::ImportArtifactSnapshot { bytes, .. } if bytes == vec![0, 1, 2, 255]));
-
         let response = MemoryResponse::EvidenceSourceResolved {
             pin: CanonicalRuntimeSourcePin {
                 session_id: "session-1".into(), run_id: "run-1".into(), observed_state_revision: 1,

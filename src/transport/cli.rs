@@ -224,11 +224,6 @@ pub enum MemoryCommands {
         #[arg(long, requires = "candidate")]
         candidate_revision: Option<u64>,
     },
-    /// Import immutable artifact snapshots and exact cited passages.
-    Artifacts {
-        #[command(subcommand)]
-        subcommand: MemoryArtifactCommands,
-    },
     /// Resolve one evidence citation back to its exact local runtime source.
     SourceExport {
         /// `evidence:<ulid>`.
@@ -327,61 +322,6 @@ pub enum MemoryFeedbackKindArg {
     Outdated,
     Unsafe,
     MissingExpectedRecord,
-}
-
-#[derive(Subcommand)]
-pub enum MemoryArtifactCommands {
-    /// Recall passages from one explicit artifact collection.
-    Search {
-        query: String,
-        #[arg(long)]
-        collection: String,
-        #[arg(long, default_value = "10")]
-        limit: usize,
-        /// Emit the complete structured recall batch, including artifact provenance.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create a provenance collection.
-    CollectionCreate {
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long)]
-        label: String,
-    },
-    /// Import exact local file bytes as an immutable snapshot.
-    SnapshotImport {
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long)]
-        collection: String,
-        #[arg(long)]
-        expected_collection_revision: u64,
-        #[arg(long)]
-        media_type: String,
-        #[arg(long)]
-        file: String,
-    },
-    /// Import a JSON array of typed passage objects.
-    #[command(
-        after_long_help = "JSON example:\n  [{\"locator\":{\"ordinal\":0,\"byte_range\":{\"start\":0,\"end_exclusive\":128},\"page_range\":null,\"time_range_ms\":null},\"text\":\"Exact passage text\"}]\n\nFields use snake_case. Ordinals must be strictly increasing and unique across every batch for the snapshot. Every range is a non-empty half-open [start, end_exclusive) interval; byte ranges must fit the snapshot."
-    )]
-    PassagesImport {
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long)]
-        snapshot: String,
-        #[arg(long)]
-        expected_snapshot_revision: u64,
-        #[arg(long)]
-        file: String,
-    },
-    /// Materialize exact snapshot bytes into a new local file.
-    SnapshotExport {
-        snapshot: String,
-        #[arg(long)]
-        output: String,
-    },
 }
 
 #[derive(Subcommand)]
@@ -578,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_and_artifact_commands_parse() {
+    fn memory_commands_parse() {
         assert!(matches!(
             parse(&["miumiu", "memory", "search", "乌龙茶", "--limit", "3"]).command,
             Commands::Memory { subcommand: MemoryCommands::Search { query, limit: 3, json: false } } if query == "乌龙茶"
@@ -612,24 +552,18 @@ mod tests {
             Commands::Memory { subcommand: MemoryCommands::Feedback { kind: MemoryFeedbackKindArg::Relevant, candidate_revision: Some(2), .. } }
         ));
         assert!(matches!(
-            parse(&["miumiu", "memory", "artifacts", "snapshot-import", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-collection-revision", "1", "--media-type", "text/plain", "--file", "book.txt"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Artifacts { subcommand: MemoryArtifactCommands::SnapshotImport { expected_collection_revision: 1, .. } } }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "artifacts", "search", "oolong", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Artifacts { subcommand: MemoryArtifactCommands::Search { json: true, .. } } }
-        ));
-        assert!(matches!(
             parse(&["miumiu", "memory", "source-export", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "canonical.txt"]).command,
             Commands::Memory { subcommand: MemoryCommands::SourceExport { output, .. } } if output == "canonical.txt"
         ));
     }
 
     #[test]
-    fn rejects_invalid_and_retired_commands_and_shows_nested_help() {
+    fn rejects_invalid_and_retired_commands() {
         for invalid in [
             &["miumiu", "memory", "forget", "01ABC"][..],
             &["miumiu", "memory", "maintain"],
+            &["miumiu", "memory", "artifacts", "search", "oolong", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            &["miumiu", "memory", "artifacts", "snapshot-export", "artifact-snapshot:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "book.txt"],
             &["miumiu", "memory", "remember", "--domain", "preference", "I prefer tea"],
             &["miumiu", "memory", "correct", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"],
             &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
@@ -646,8 +580,5 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
         }
-
-        let passages = Cli::try_parse_from(["miumiu", "memory", "artifacts", "passages-import", "--help"]).err().unwrap().to_string();
-        assert!(passages.contains("end_exclusive") && passages.contains("half-open"));
     }
 }

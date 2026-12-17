@@ -1,6 +1,6 @@
 use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
-    capability_matches, deserialize_double_option, ArtifactUploadQuery, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
+    capability_matches, deserialize_double_option, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
     DaemonEventPayload, ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary,
     ProviderSettingsView, ProviderSummary, SessionHistoryRequest,
     SessionHistoryResponse, SessionPageQuery, SessionSnapshot, SessionTopicsResponse,
@@ -53,9 +53,9 @@ type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Se
 const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// The largest operator command carries one evidence text plus a bounded proposition.
 const MAX_MEMORY_OPERATOR_JSON_BYTES: usize =
-    mmdb::memory::MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
-const MAX_ARTIFACT_UPLOAD_BYTES: usize = mmdb::memory::MAX_ARTIFACT_SNAPSHOT_BYTES;
+    mmdb::memory::MAX_EVIDENCE_TEXT_BYTES + 2 * 1024 * 1024;
 const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
@@ -1842,12 +1842,7 @@ async fn chat_new_handler(
 }
 
 fn ensure_json_memory_command(command: &OperatorMemoryCommand) -> Result<(), ApiError> {
-    if matches!(
-        command,
-        OperatorMemoryCommand::ImportArtifactSnapshot { .. }
-            | OperatorMemoryCommand::MaterializeArtifactSnapshot { .. }
-            | OperatorMemoryCommand::ResolveEvidenceSource { .. }
-    ) {
+    if matches!(command, OperatorMemoryCommand::ResolveEvidenceSource { .. }) {
         return Err(ApiError::bad_request(
             "exact memory bytes require the dedicated streaming API",
         ));
@@ -1867,39 +1862,6 @@ async fn memory_operator_handler(
         .map_err(|e| ApiError::conflict(sanitize_error(&e)))
 }
 
-async fn artifact_snapshot_upload_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<ArtifactUploadQuery>,
-    body: Body,
-) -> Result<impl IntoResponse, ApiError> {
-    let collection_id = match parse_record_ref(&query.collection_id) {
-        Ok(RecordRef::ArtifactCollection(id)) => id,
-        _ => return Err(ApiError::bad_request("collectionId must use artifact-collection:<ulid>")),
-    };
-    if query.media_type.trim().is_empty() || query.media_type.len() > 512 {
-        return Err(ApiError::bad_request("invalid mediaType"));
-    }
-    let bytes = axum::body::to_bytes(body, MAX_ARTIFACT_UPLOAD_BYTES)
-        .await
-        .map_err(|e| ApiError::status(StatusCode::PAYLOAD_TOO_LARGE, sanitize_error(&e)))?
-        .to_vec();
-    if bytes.is_empty() {
-        return Err(ApiError::bad_request("artifact snapshot body must not be empty"));
-    }
-    runtime
-        .execute_operator_memory(OperatorMemoryCommand::ImportArtifactSnapshot {
-            operation_id: query.operation_id,
-            collection_id,
-            expected_collection_revision: query.expected_collection_revision,
-            observed_at_ms: query.observed_at_ms,
-            media_type: query.media_type,
-            bytes,
-        })
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::conflict(sanitize_error(&e)))
-}
-
 fn binary_memory_response(
     bytes: Vec<u8>,
     media_type: &str,
@@ -1913,7 +1875,7 @@ fn binary_memory_response(
     let fail = || {
         ApiError::status(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "artifact metadata is not HTTP-safe",
+            "memory response metadata is not HTTP-safe",
         )
     };
     insert_header(headers, header::CONTENT_TYPE.as_str(), media_type).map_err(|_| fail())?;
@@ -1923,37 +1885,6 @@ fn binary_memory_response(
         insert_header(headers, k, v).map_err(|_| fail())?;
     }
     Ok(response)
-}
-
-async fn artifact_snapshot_download_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(snapshot_id): Path<String>,
-) -> Result<Response, ApiError> {
-    let snapshot_id = match parse_record_ref(&format!("artifact-snapshot:{snapshot_id}")) {
-        Ok(RecordRef::ArtifactSnapshot(id)) => id,
-        _ => return Err(ApiError::bad_request("invalid artifact snapshot id")),
-    };
-    match runtime
-        .execute_operator_memory(OperatorMemoryCommand::MaterializeArtifactSnapshot { snapshot_id })
-        .await
-        .map_err(|e| ApiError::conflict(sanitize_error(&e)))?
-    {
-        MemoryResponse::ArtifactSnapshotMaterialized { blob: Some(blob) } => {
-            let digest = blake3::Hash::from(blob.content_digest).to_hex();
-            binary_memory_response(
-                blob.bytes,
-                &blob.media_type,
-                &[(MEMORY_CONTENT_DIGEST_HEADER, digest.as_str())],
-            )
-        }
-        MemoryResponse::ArtifactSnapshotMaterialized { blob: None } => {
-            Err(ApiError::not_found("artifact snapshot payload unavailable"))
-        }
-        _ => Err(ApiError::status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unexpected native memory response",
-        )),
-    }
 }
 
 async fn evidence_source_download_handler(
@@ -2708,8 +2639,6 @@ impl ChatServer {
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
             .route("/memory/operator", post(memory_operator_handler).layer(DefaultBodyLimit::max(MAX_MEMORY_OPERATOR_JSON_BYTES)))
-            .route("/memory/artifacts/snapshots", post(artifact_snapshot_upload_handler).layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_ARTIFACT_UPLOAD_BYTES)))
-            .route("/memory/artifacts/snapshots/{snapshot_id}/content", get(artifact_snapshot_download_handler))
             .route("/memory/evidence/{evidence_id}/source", get(evidence_source_download_handler))
             .route("/graph/runs", get(graph_runs_handler))
             .route("/graph/runs/{run_id}", get(graph_run_detail_handler))
@@ -3449,20 +3378,27 @@ mod tests {
         let accepted = req_with_cap(&client, server.port, &capability, reqwest::Method::POST, "/memory/operator", Some(serde_json::to_value(&list_cmd).unwrap())).await;
         if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
             assert_eq!(accepted.status(), StatusCode::OK);
-            let MemoryResponse::ArtifactCollectionCreated { receipt: collection } = test_client.execute_memory(&OperatorMemoryCommand::CreateArtifactCollection {
-                operation_id: mmdb::OperationId::new(), label: "stream test".into(),
-            }).await.unwrap() else { panic!("expected artifact collection") };
-            let (input, exact) = (temp.path().join("snapshot.input"), b"streamed exact artifact bytes");
-            std::fs::write(&input, exact).unwrap();
-            let MemoryResponse::ArtifactSnapshotImported { receipt: snap } = test_client.post_artifact_snapshot(
-                mmdb::OperationId::new(), collection.id, collection.availability_revision, 1_700_000_000_000, "text/plain", &input,
-            ).await.unwrap() else { panic!("expected artifact snapshot import") };
-            let out_snap = temp.path().join("snap.out");
-            let snap_dl = test_client.download_artifact_snapshot(snap.id, &out_snap).await.unwrap();
-            assert_eq!(snap_dl.byte_len, exact.len() as u64);
-            assert_eq!(std::fs::read(&out_snap).unwrap(), exact);
-            assert_eq!(std::fs::metadata(&out_snap).unwrap().permissions().mode() & 0o777, 0o600);
-            let err = test_client.download_evidence_source(snap.evidence.id, &temp.path().join("ev.out")).await.unwrap_err().to_string();
+            let exact = "streamed exact canonical source";
+            runtime.store.upsert_conversation_turn(&crate::runtime::conversation::ConversationTurnRecord::new(
+                "source-session", "source-run", crate::runtime::run::RunKind::Chat, exact,
+            )).await.unwrap();
+            let pinned = runtime.context.database.memory().capture_evidence(mmdb::memory::OperationContext::new(mmdb::Actor::User), mmdb::memory::NewEvidence {
+                class: mmdb::memory::EvidenceClass::UserAssertion, scope: mmdb::Scope::Personal, temporal: mmdb::TemporalFacts::observed_at(1),
+                lifecycle: mmdb::memory::EvidenceLifecycle::Direct, text: exact.into(),
+            }).unwrap();
+            let source = crate::runtime::store::RuntimeStore::conversation_source(runtime.store.state(), "source-session", "source-run", "source-run:0").unwrap().unwrap();
+            crate::memory::sources::pin_runtime_source_snapshot(runtime.store.state(), pinned.id, source).unwrap();
+            let out = temp.path().join("source.out");
+            let receipt = test_client.download_evidence_source(pinned.id, &out).await.unwrap();
+            assert_eq!((receipt.byte_len, receipt.source_session_id.as_deref()), (exact.len() as u64, Some("source-session")));
+            assert_eq!(std::fs::read(&out).unwrap(), exact.as_bytes());
+            assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+
+            let MemoryResponse::Remembered { evidence_id, .. } = test_client.execute_memory(&OperatorMemoryCommand::RememberUserClaim {
+                operation_id: mmdb::OperationId::new(), domain: crate::memory::system::UserClaimDomain::Note,
+                evidence_text: "unpinned note".into(), proposition: "unpinned note".into(), observed_at_ms: 1,
+            }).await.unwrap() else { panic!("expected remembered evidence") };
+            let err = test_client.download_evidence_source(evidence_id, &temp.path().join("ev.out")).await.unwrap_err().to_string();
             assert!(err.contains("409") && err.contains("no canonical runtime source"));
         } else {
             assert_eq!(accepted.status(), StatusCode::CONFLICT);

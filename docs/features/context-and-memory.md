@@ -16,7 +16,7 @@ MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下�
 
 证据记忆采用四层权威模型，所有可变记录均带显式版本号，修改操作必须提供 `--expected-revision` 并拒绝并发冲突：
 
-1. **Exact Evidence**：对观察事实的权威记录（用户原话、修正、工具观察、动作结果、导入来源、不可变产物快照与段落等）。记录头与审计事件不含可擦除正文，正文存放于独立 payload 记录。
+1. **Exact Evidence**：对观察事实的权威记录（用户原话、修正、工具观察、动作结果等）。记录头与审计事件不含可擦除正文，正文存放于独立 payload 记录。
 2. **Claims & Entities**：由 Evidence ID 支撑的可修订解释。Claim 涵盖 `user_profile`、`user_preference`、`user_note`、`external_fact`、`workspace_fact`、`artifact_content`、`system_fact`、`assistant_commitment` 等领域。
 3. **Semantic Relations**：采用封闭词表（`Supports`、`Contradicts`、`Supersedes`、`About`、`RefersTo`、`DerivedFrom`、`CanonicalizesTo`）的有来源类型化断言。
 4. **Derived Records**：召回排序、召回案例、Dream 提案与 Lawyer 审查结论，不能改写原始 Evidence。
@@ -26,18 +26,13 @@ MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下�
 ```text
 evidence:<ulid>            claim:<ulid>               entity:<ulid>
 relation:<ulid>            proposal:<ulid>            review:<ulid>
-artifact-collection:<ulid> artifact-snapshot:<ulid>   artifact-passage:<ulid>
 ```
 
-## Dream / Lawyer 提案与产物知识
+旧数据中的 `artifact-collection:`、`artifact-snapshot:`、`artifact-passage:` 记录仍可按类型前缀查看、撤回与清除；导入入口已删除，存储随 M3 格式升级删除。
+
+## Dream / Lawyer 提案
 
 - **提案裁决**：Dream 后台 worker 基于 Evidence 生成记忆变更提案；Lawyer 审查固定版本的提案；只有运维人员显式 `accept` 或 `reject` 才会生效，记录或审查版本变更会阻止过期裁决。持久化 outbox 记录各阶段检查点并支持死信重试。工具参数与结果仅在声明了有界、版本化的 `MemoryExposureContract` 时才会暴露给记忆 worker。
-- **产物知识（Artifact Knowledge）**：导入资料沿独立溯源链组织：
-  `ArtifactCollection -> immutable ArtifactSnapshot -> ArtifactPassage -> Evidence`
-  - 宿主机读取显式指定的本地文件，MMDB 本身不打开文件路径或 URL。
-  - `ArtifactSnapshot` 将精确字节写入独立可擦除 blob，元数据检查、撤回与清除不物化或重算 blob。
-  - `ArtifactPassage` 按严格递增唯一 `ordinal` 的 snake_case JSON 数组批量导入，支持半开区间 `byte_range`、`page_range`、`time_range_ms`。
-  - 产物召回限定在所属 Collection 范围内；导出快照或原文时流式校验长度与 BLAKE3 摘要，并拒绝覆盖已有文件。
 
 ## 撤回（Retract）、清除（Purge）与重置（Reset）
 
@@ -49,7 +44,7 @@ artifact-collection:<ulid> artifact-snapshot:<ulid>   artifact-passage:<ulid>
 
 ## 运维 CLI
 
-常规记忆命令通过 daemon 的 `POST /memory/operator`（及原始字节流上传/下载路由）执行，必要时自动连接 daemon：
+常规记忆命令通过 daemon 的 `POST /memory/operator` 执行（导出原文走原始字节流下载路由，流式校验长度与 BLAKE3 摘要，并拒绝覆盖已有文件），必要时自动连接 daemon：
 
 ```text
 miumiu memory search <query> [--limit <n>] [--json]
@@ -63,7 +58,6 @@ miumiu memory proposals list [--queue <all|pending-review|awaiting-adjudication>
 miumiu memory proposals accept|reject --operation-id <ulid> proposal:<ulid> --proposal-revision <n> --review review:<ulid> --review-revision <n>
 miumiu memory feedback --operation-id <ulid> --case-id <ulid> --case-revision <n> --kind <kind> [--candidate <typed-id> --candidate-revision <n>]
 miumiu memory jobs list|dead|retry|discard ...
-miumiu memory artifacts collection-create|snapshot-import|passages-import|search|snapshot-export ...
 miumiu memory source-export evidence:<ulid> --output <new-path>
 miumiu memory reset
 ```

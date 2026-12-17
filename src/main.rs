@@ -1,4 +1,4 @@
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::Duration;
@@ -16,7 +16,7 @@ use miumiu::runtime::config::load_daemon_config;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, DeadLetterJobArgs, EffectCommands,
-    GraphCommands, LogCommands, McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg,
+    GraphCommands, LogCommands, McpCommands, MemoryClaimDomainArg,
     MemoryCommands, MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands,
     MemoryProposalQueueArg, MemoryPurgeCommands, PluginsCommands, ProposalAdjudicationArgs,
     ServiceCommands, SkillsCommands, WorkflowCommands,
@@ -24,7 +24,7 @@ use miumiu::transport::cli::{
 #[cfg(test)]
 use mmdb::Database;
 use mmdb::OperationId;
-use mmdb::memory::{NewArtifactPassage, ProposalDecision, RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin, MAX_ARTIFACT_PASSAGE_BATCH_BYTES};
+use mmdb::memory::{ProposalDecision, RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -32,7 +32,6 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const MAX_WORKFLOW_JSON_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const MAX_GRAPH_EVENT_LIMIT: usize = 500;
-const MAX_ARTIFACT_PASSAGE_JSON_BYTES: usize = MAX_ARTIFACT_PASSAGE_BATCH_BYTES + 2 * 1024 * 1024;
 const MAX_MEMORY_TERMINAL_EXCERPT_CHARS: usize = 1_024;
 
 fn main() {
@@ -313,17 +312,12 @@ fn run_config() -> Result<()> {
     Ok(())
 }
 
-fn print_recall_batch(
-    batch: &miumiu::memory::system::MemoryRecallBatch,
-    empty_msg: &str,
-    json: bool,
-    show_provenance: bool,
-) -> Result<()> {
+fn print_recall_batch(batch: &miumiu::memory::system::MemoryRecallBatch, json: bool) -> Result<()> {
     if json {
         return print_json(batch);
     }
     if batch.hits.is_empty() {
-        println!("{empty_msg}");
+        println!("No matching memories found.");
         return Ok(());
     }
     println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
@@ -345,13 +339,6 @@ fn print_recall_batch(
                     if c.exact_match { ", exact" } else { "" },
                     terminal_safe_bounded(&c.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
                 );
-                if show_provenance {
-                    let provenance: Vec<_> =
-                        c.evidence.iter().filter_map(|e| e.citation.artifact).collect();
-                    if !provenance.is_empty() {
-                        println!("  artifact-provenance: {}", terminal_safe(&serde_json::to_string(&provenance)?));
-                    }
-                }
             }
         }
     }
@@ -386,7 +373,7 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
         MemoryCommands::Search { query, limit, json } => {
             exec_op!(
                 OperatorMemoryCommand::Recall { query, limit },
-                MemoryResponse::Recall { batch } => print_recall_batch(&batch, "No matching memories found.", json, false)?,
+                MemoryResponse::Recall { batch } => print_recall_batch(&batch, json)?,
                 "native memory returned an unexpected recall response"
             );
         }
@@ -540,54 +527,6 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 "native memory returned an unexpected feedback response"
             );
         }
-        MemoryCommands::Artifacts { subcommand } => match subcommand {
-            MemoryArtifactCommands::Search { query, collection, limit, json } => {
-                let collection_id = expect_ref!(collection, ArtifactCollection, "artifact search collection must use artifact-collection:<ulid>");
-                exec_op!(
-                    OperatorMemoryCommand::RecallArtifactCollection { query, collection_id, limit },
-                    MemoryResponse::Recall { batch } => print_recall_batch(&batch, "No matching artifact passages found.", json, true)?,
-                    "native memory returned an unexpected artifact recall response"
-                );
-            }
-            MemoryArtifactCommands::CollectionCreate { operation_id, label } => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                exec_op!(
-                    OperatorMemoryCommand::CreateArtifactCollection { operation_id, label },
-                    MemoryResponse::ArtifactCollectionCreated { receipt } => println!("artifact-collection:{}@{}", receipt.id, receipt.availability_revision),
-                    "native memory returned an unexpected collection response"
-                );
-            }
-            MemoryArtifactCommands::SnapshotImport { operation_id, collection, expected_collection_revision, media_type, file } => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                let observed_at_ms = operation_observed_at_ms(operation_id)?;
-                let collection_id = expect_ref!(collection, ArtifactCollection, "snapshot collection must use artifact-collection:<ulid>");
-                let response = operator
-                    .post_artifact_snapshot(operation_id, collection_id, expected_collection_revision, observed_at_ms, &media_type, Path::new(&file))
-                    .await?;
-                let MemoryResponse::ArtifactSnapshotImported { receipt } = response else {
-                    anyhow::bail!("native memory returned an unexpected snapshot response");
-                };
-                println!("artifact-snapshot:{}@{}", receipt.id, receipt.availability_revision);
-                println!("evidence:{}@{}", receipt.evidence.id, receipt.evidence.availability_revision);
-            }
-            MemoryArtifactCommands::PassagesImport { operation_id, snapshot, expected_snapshot_revision, file } => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                let snapshot_id = expect_ref!(snapshot, ArtifactSnapshot, "passage snapshot must use artifact-snapshot:<ulid>");
-                let encoded = read_bounded_file(Path::new(&file), MAX_ARTIFACT_PASSAGE_JSON_BYTES, "artifact passage JSON")?;
-                let passages: Vec<NewArtifactPassage> = serde_json::from_slice(&encoded)
-                    .with_context(|| format!("invalid passage JSON in `{file}`"))?;
-                exec_op!(
-                    OperatorMemoryCommand::CreateArtifactPassages { operation_id, snapshot_id, expected_snapshot_revision, passages },
-                    MemoryResponse::ArtifactPassagesCreated { receipt } => print_json(&receipt)?,
-                    "native memory returned an unexpected passage response"
-                );
-            }
-            MemoryArtifactCommands::SnapshotExport { snapshot, output } => {
-                let snapshot_id = expect_ref!(snapshot, ArtifactSnapshot, "export target must use artifact-snapshot:<ulid>");
-                let receipt = operator.download_artifact_snapshot(snapshot_id, Path::new(&output)).await?;
-                println!("wrote {} exact bytes to {output}", receipt.byte_len);
-            }
-        },
         MemoryCommands::SourceExport { evidence, output } => {
             let evidence_id = expect_ref!(evidence, Evidence, "source export requires evidence:<ulid>");
             let receipt = operator.download_evidence_source(evidence_id, Path::new(&output)).await?;
@@ -641,20 +580,6 @@ fn print_memory_jobs(response: MemoryResponse) -> Result<()> {
     } else {
         print_json(&jobs)
     }
-}
-
-fn read_bounded_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("cannot open {label} file `{}`", path.display()))?;
-    anyhow::ensure!(
-        file.metadata().with_context(|| format!("cannot inspect {label} file `{}`", path.display()))?.is_file(),
-        "{label} path is not a regular file"
-    );
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(!bytes.is_empty(), "{label} file must not be empty");
-    anyhow::ensure!(bytes.len() <= max_bytes, "{label} file exceeds {max_bytes} bytes");
-    Ok(bytes)
 }
 
 fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
