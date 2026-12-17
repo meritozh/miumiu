@@ -36,6 +36,14 @@
 15. 同意默认模式：聊天中的内置 harness 为 `full-access`；外部 agent 和无人值守 Work 为 `auto-accept-edits`。
 16. 高质量的 Rust 社区 LLM 协议库也可以用（§7 的 LLM 一行据此重新评估）。
 
+## 进度（2026-12-18）
+
+- Phase 0 完成（本地）：NSH 0.9.0 与 mise 固定 CLI、CI 工作流、dependabot 调整、README 与文档修正。CI 尚未在 GitHub 上运行。
+- Phase 1 完成，除第 0 项的一半：
+  - 1a 删除：TUI 遗留的会话命令与通知路由、Rhai 运行时与事件源、图模板、单独的 plan-run 与约束更新。
+  - 修复：StateStore 墓碑 CAS、重启打乱会话顺序与复活已删会话、取消与失败按文本判断、MCP/skill 工具名、jsonschema 外部 `$ref`、流空闲超时、熔断计数、重启后内置执行占租约、Work 预留不结算（Resume 可解除）、agent 节点失败一律判效果未知、证据检查出错判运行失败、文件工具读到数据目录与凭据、skill 脚本进程残留、`chat --session` 404 与 GET 凭空建会话、轮次结束不推送会话列表、桌面端草稿丢失与流事件字段、话题加载顺序、文件搜索截断。
+  - 第 0 项：`tests/desktop_mvp.rs` 已移入 `crates/miumiu-native`。原生客户端对真实路由的契约测试推迟到 3e：`DaemonHttpClient` 是 crate 私有，`MiuMiuNative` 返回的 `Later` 只能在 NSH 引擎里等待；3e 把 wire 类型移进 contracts 后再做。目前由 `desktop/src/streamEvents.test.ts`（按 daemon 的载荷）与 daemon 侧测试分别固定两端。
+
 ## 1. 目标形态
 
 ```text
