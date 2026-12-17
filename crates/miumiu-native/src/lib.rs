@@ -13,7 +13,7 @@ use daemon::{
     DaemonHttpClient,
 };
 pub use host::LocalDaemonHost;
-use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard};
+use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard_text};
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 use serde::Serialize;
@@ -319,7 +319,7 @@ impl MiuMiuNative {
     /// Copies text to the system clipboard (respecting active test clipboard backends).
     pub fn copy_text(text: String) -> Later<()> {
         Later::new(async move {
-            let _ = set_clipboard(text).await;
+            let _ = set_clipboard_text(text).await;
             Ok::<_, String>(())
         })
     }

@@ -73,7 +73,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 
 ## 原生 macOS 桌面端（NSH）
 
-MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.8.1`)** 项目布局（根目录 `nsh.json` + `nsh.lock`，前端入口 `desktop/App.tsx`，主题 `desktop/theme.json`，原生桥接 `crates/miumiu-native`）。
+MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（根目录 `nsh.json` + `nsh.lock`，前端入口 `desktop/App.tsx`，主题 `desktop/theme.json`，原生桥接 `crates/miumiu-native`）。
 
 - **启动与构建**：
   - NSH CLI：`nsh run` / `nsh dev` / `nsh check` / `nsh build` / `nsh test`（运行 `miumiu-native` Rust 单测与 `desktop/App.test.tsx`）。

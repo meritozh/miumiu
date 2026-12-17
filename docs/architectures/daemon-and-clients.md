@@ -30,7 +30,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 ## macOS 桌面端架构（NSH + `miumiu-native`）
 
 ```text
-desktop/App.tsx + desktop/src/{store.ts, bridge.ts, components/*}   (NSH 0.8.1 TSX)
+desktop/App.tsx + desktop/src/{store.ts, bridge.ts, components/*}   (NSH 0.9.0 TSX)
         |
         | JS <-> Native module `"miumiu/native"` (declared in nsh.json)
         v

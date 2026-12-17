@@ -1,0 +1,4 @@
+# Pins the nsh CLI to the nsh-* crate versions in Cargo.toml; `nsh check` rewrites
+# the native crate to the CLI's own version, so the two must move together.
+[tools]
+"github:longbridge/nsh" = "0.9.0"
