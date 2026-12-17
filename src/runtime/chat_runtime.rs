@@ -895,7 +895,9 @@ impl SessionAgent {
         let execution_error = execution.err();
         let finalization = match execution_error.as_ref() {
             None => run.complete().await,
-            Some(error) => run.fail(&error.to_string()).await,
+            Some(error) => {
+                run.fail(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string()).await
+            }
         };
         let durable_run = self
             .run_engine
@@ -1008,7 +1010,10 @@ impl SessionAgent {
         execution.terminal_event = terminal;
         match &result {
             Ok(_) => run.complete_step()?,
-            Err(error) => run.fail_step(&error.to_string())?,
+            Err(error) => {
+                let attempt = self.harness.ledger().current(&run.context().run_id)?;
+                run.fail_step(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string())?
+            }
         }
         run.begin_step(RunPhase::Commit)?;
         if self.store.work_session_owner(&self.session_id)?.is_none() {
@@ -1147,6 +1152,26 @@ fn wake_memory_worker_after_operator_response(
 ) {
     if matches!(response, crate::memory::system::MemoryResponse::OutboxJobRetried { .. }) {
         let _ = wakeups.try_send(());
+    }
+}
+
+/// A turn is cancelled when its caller aborted it, the agent loop stopped on a
+/// cancellation, or its harness attempt ended cancelled; every other error fails it.
+fn stop_cause(
+    turn: &AgentTurn,
+    attempt: Option<&crate::harness::ledger::AttemptRecord>,
+    error: &anyhow::Error,
+) -> crate::runtime::run::StopCause {
+    use crate::llm::providers::agent_loop::ControlledStop;
+    let loop_cancelled = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ControlledStop>() == Some(&ControlledStop::Cancelled));
+    let attempt_cancelled =
+        attempt.is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Cancelled);
+    if turn.is_aborted() || loop_cancelled || attempt_cancelled {
+        crate::runtime::run::StopCause::Cancelled
+    } else {
+        crate::runtime::run::StopCause::Failed
     }
 }
 
@@ -1894,6 +1919,7 @@ mod tests {
         Ok { emit_tools: bool, capture_prompt: Option<Arc<StdMutex<Option<ModelMessage>>>>, answer: Option<&'static str> },
         BudgetStop(StopReason),
         FailCapture(Arc<StdMutex<Option<RunContext>>>),
+        FailText(&'static str),
         AbortWait(Arc<tokio::sync::Notify>),
     }
 
@@ -1966,6 +1992,7 @@ mod tests {
                     *slot.lock().unwrap() = params.run_context;
                     anyhow::bail!("scripted provider failure")
                 }
+                MockMode::FailText(text) => anyhow::bail!("{text}"),
                 MockMode::AbortWait(entered) => {
                     entered.notify_one();
                     while !params.aborted.load(Ordering::SeqCst) {
@@ -2256,6 +2283,14 @@ mod tests {
         let ctx = failed_ctx.lock().unwrap().clone().unwrap();
         assert_eq!((run_engine.get_run(&ctx.run_id).unwrap().unwrap().status, ctx.step_id), (RunStatus::Failed, 2));
         assert_eq!(run_engine.list_steps(&ctx.run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![RunStatus::Completed, RunStatus::Failed, RunStatus::Completed]);
+
+        // A provider error whose text mentions cancellation is still a failure: only an
+        // abort or a cancelled agent loop cancels the run.
+        let wording = test_session(&runtime, "cancel-wording", MockMode::FailText("upstream cancelled the request (aborted)"));
+        let prep = wording.prepare_turn_with_attachments("go", vec![ChatContentPart::text("go")], vec![]);
+        let wording_run = prep.run_context().run_id.clone();
+        assert!(wording.run_test_prepared(prep, vec![ChatContentPart::text("go")]).await.is_err());
+        assert_eq!(run_engine.get_run(&wording_run).unwrap().unwrap().status, RunStatus::Failed);
 
         let captured = Arc::new(StdMutex::new(None));
         let cap_sess = test_session(&runtime, "canonical-session", MockMode::Ok { emit_tools: true, capture_prompt: Some(captured.clone()), answer: Some("canonical answer") });

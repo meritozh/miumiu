@@ -11,6 +11,23 @@ pub use reserved::{ReservedRunCommit, ReservedStart};
 pub use miumiu_contracts::run::*;
 pub use miumiu_core::{RunContext, RunKind, RunPhase};
 
+/// Why a run or step stopped without completing. The code that observed the stop
+/// decides it; it is never parsed from error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopCause {
+    Cancelled,
+    Failed,
+}
+
+impl StopCause {
+    fn status(self) -> RunStatus {
+        match self {
+            Self::Cancelled => RunStatus::Cancelled,
+            Self::Failed => RunStatus::Failed,
+        }
+    }
+}
+
 const NS_RUNS: &str = "runtime.runs";
 const NS_RUN_STEPS: &str = "runtime.run_steps";
 const NS_AGENT_PROGRESS: &str = "runtime.agent_progress";
@@ -267,13 +284,8 @@ impl RunGuard {
         self.finish_step(RunStatus::Completed, None)
     }
 
-    pub fn fail_step(&mut self, error: &str) -> anyhow::Result<()> {
-        let status = if is_cancellation_error(error) {
-            RunStatus::Cancelled
-        } else {
-            RunStatus::Failed
-        };
-        self.finish_step(status, Some(error))
+    pub fn fail_step(&mut self, cause: StopCause, error: &str) -> anyhow::Result<()> {
+        self.finish_step(cause.status(), Some(error))
     }
 
     pub async fn complete(&mut self) -> anyhow::Result<()> {
@@ -284,13 +296,8 @@ impl RunGuard {
         self.finalize(RunStatus::Completed, None).await
     }
 
-    pub async fn fail(&mut self, error: &str) -> anyhow::Result<()> {
-        let status = if is_cancellation_error(error) {
-            RunStatus::Cancelled
-        } else {
-            RunStatus::Failed
-        };
-        self.finalize(status, Some(error)).await
+    pub async fn fail(&mut self, cause: StopCause, error: &str) -> anyhow::Result<()> {
+        self.finalize(cause.status(), Some(error)).await
     }
 
     fn finish_step(&mut self, status: RunStatus, error: Option<&str>) -> anyhow::Result<()> {
@@ -384,10 +391,6 @@ fn initial_record(context: &RunContext) -> RunRecord {
     }
 }
 
-fn is_cancellation_error(error: &str) -> bool {
-    error.contains("aborted") || error.contains("cancelled")
-}
-
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
@@ -432,7 +435,7 @@ mod tests {
         let id3 = c3.run_id.clone();
         let mut g3 = engine.begin(c3).await.unwrap();
         g3.begin_step(RunPhase::AgentLoop).unwrap();
-        g3.fail("provider failed").await.unwrap();
+        g3.fail(StopCause::Failed, "provider failed").await.unwrap();
         let run3 = engine.get_run(&id3).unwrap().unwrap();
         assert_eq!((run3.status, run3.error.as_deref()), (RunStatus::Failed, Some("provider failed")));
         assert_eq!(engine.list_steps(&id3).unwrap()[0].status, RunStatus::Failed);
