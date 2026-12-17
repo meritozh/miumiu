@@ -265,6 +265,14 @@ async fn usage_budgets_uncertain_reopen_and_cumulative_defaults() {
         uh.model_call(1, ModelCallKind::Task, 10, 20).await.unwrap().settle(None).await.unwrap();
         uh.model_call(2, ModelCallKind::Checkpoint, 10, 20).await.unwrap().settle(Some(TokenUsage { input_tokens: 10, output_tokens: 2, total_tokens: 12, ..Default::default() })).await.unwrap();
         assert_eq!((f.view(u_id).usage.model_calls, f.view(u_id).usage.unsettled_calls), (2, 1));
+        // A call that was never sent is withdrawn: no cost, no call, no uncertainty.
+        let before = f.view(u_id).usage;
+        uh.model_call(3, ModelCallKind::Task, 10, 20).await.unwrap().release().await.unwrap();
+        let after = f.view(u_id).usage;
+        assert_eq!(
+            (after.model_calls, after.unsettled_calls, after.reserved_tokens, after.calls.len()),
+            (before.model_calls, before.unsettled_calls, before.reserved_tokens, before.calls.len())
+        );
         uh.finish_active(7).await.unwrap();
     }
 

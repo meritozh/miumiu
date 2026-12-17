@@ -923,6 +923,13 @@ impl WorkRuntime {
             let delivery = snapshot.delivery.as_ref().ok_or(WorkError::NotFound)?;
             super::coding_tools::check_delivery(&self.store, work_id, &delivery.artifacts)?;
         }
+        if matches!(action, WorkUserAction::Resume) {
+            // Resuming accepts the worst case for model calls whose usage stayed unknown
+            // after their round ended (a crash or a stop mid-response), which is the only
+            // way such a Work can leave UsageUncertain. Charging the upper bound never
+            // under-counts the budget; a retry after a failed commit finds nothing left.
+            self.store.bound_uncertain_calls(work_id, snapshot.state.active_run.as_deref())?;
+        }
         self.commit(Some(&snapshot.state), &change, operation_id, digest)
     }
 

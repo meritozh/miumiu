@@ -43,6 +43,8 @@ pub trait ExecutionAuthority: Send + Sync {
     fn stopped(&self) -> Option<ExecutionStop>;
     async fn admit_model(&self, call: ModelCall) -> anyhow::Result<()>;
     async fn settle_model(&self, id: &str, usage: Option<TokenUsage>) -> anyhow::Result<()>;
+    /// Withdraws an admitted model call that was never sent.
+    async fn release_model(&self, id: &str) -> anyhow::Result<()>;
     async fn admit_tool(&self) -> anyhow::Result<()>;
     async fn inputs_delivered(&self, history: RecordPin) -> anyhow::Result<()>;
     async fn finish_active(&self, elapsed_ms: u64) -> anyhow::Result<()>;

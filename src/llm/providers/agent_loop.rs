@@ -890,7 +890,10 @@ impl BoundTurn {
                     frozen.as_ref().map(|f| f.id(ordinal)),
                 )
                 .await?;
-            let receipt = if let (Some(frozen), Some(ctx)) = (&frozen, &params.context) {
+            let prepared = async {
+                let Some((frozen, ctx)) = frozen.as_ref().zip(params.context.as_ref()) else {
+                    return Ok(None);
+                };
                 let claims = if ordinal == 1 {
                     ctx.take_step_input_mutations()?
                 } else {
@@ -902,9 +905,18 @@ impl BoundTurn {
                 }
                 ctx.start_model_draft(turn, frozen.id(ordinal)).await?;
                 let _ = params.events.send(AgentEvent::TurnStart { turn });
-                Some(receipt)
-            } else {
-                None
+                anyhow::Ok(Some(receipt))
+            }
+            .await;
+            let receipt = match prepared {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    // Nothing was sent: the reservation costs nothing.
+                    if let Some(permit) = permit {
+                        permit.release().await?;
+                    }
+                    return Err(error);
+                }
             };
             let dispatched = request::stream_response(
                 model.as_ref(),
@@ -961,6 +973,10 @@ impl BoundTurn {
                     return Err(error);
                 }
                 Err(request::StreamFailure::Stopped(stop)) => {
+                    // The request may have been sent and partly answered: its usage is unknown.
+                    if let Some(permit) = permit {
+                        permit.settle(None).await?;
+                    }
                     if let Some(ctx) = params.context.as_ref().filter(|_| frozen.is_some()) {
                         ctx.interrupt_draft().await?;
                     }

@@ -297,14 +297,20 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     runs.recover_incomplete().await.unwrap();
     let quiet = MockModel::default();
     let restarted = start_driver(&f, &rt, ctx, runs, reg, 1, quiet.clone()).await;
-    command(&rt, &f, id, WorkUserAction::Resume);
     // The builtin round could not survive the restart: it ends Interrupted on its own,
     // with no operator reconcile, and frees its leases.
     let interrupted = ledger.current(&run).unwrap().unwrap();
     assert_eq!((interrupted.key.clone(), interrupted.phase, quiet.request_count()), (original.key, AttemptPhase::Interrupted, 0));
     restarted.reconcile_attempt(&interrupted).await.unwrap();
-    let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
-    assert!(view.recovery.contains(&RecoveryReason::UsageUncertain) && quiet.request_count() == 0 && view.usage.unsettled_calls == 1);
+    // The interrupted model call's usage is unknown, which blocks a token-budgeted Work...
+    let blocked = f.view(id);
+    assert!(blocked.recovery.contains(&RecoveryReason::UsageUncertain) && blocked.usage.unsettled_calls == 1, "{:?}", blocked.recovery);
+    let reserved = blocked.usage.reserved_tokens;
+    // ...until the user resumes it, which charges the call at its reserved upper bound.
+    command(&rt, &f, id, WorkUserAction::Resume);
+    let resumed = f.view(id);
+    assert!(!resumed.recovery.contains(&RecoveryReason::UsageUncertain), "{:?}", resumed.recovery);
+    assert!(reserved > 0 && resumed.usage.total_tokens >= reserved);
     restarted.stop(Duration::from_secs(1)).await.unwrap();
 
     let f_fail = Fixture::new();

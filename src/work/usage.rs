@@ -80,6 +80,82 @@ impl WorkStore {
             .map_err(WorkError::Storage)
     }
 
+    /// Withdraws the reservation of a model call that was never sent: it costs nothing
+    /// and does not count as a call. Only a still-reserved call can be released.
+    pub(crate) fn release_model(&self, id: WorkId, call_id: &str, run_id: &str) -> WorkResult<()> {
+        let (mut usage, rev) = self.stored_usage(id)?;
+        let Some(existing) = usage.calls.get(call_id) else {
+            return self.state.confirm_durable().map_err(WorkError::Storage);
+        };
+        if existing.call.run_id != run_id {
+            return Err(WorkError::StaleExecution);
+        }
+        if existing.state != CallState::Reserved {
+            return Err(WorkError::IdempotencyConflict);
+        }
+        let reserved = add(existing.call.estimated_input_tokens, existing.call.max_output_tokens)?;
+        usage.reserved_tokens = usage
+            .reserved_tokens
+            .checked_sub(reserved)
+            .ok_or_else(|| WorkError::Corrupt("negative token reservation".into()))?;
+        usage.unsettled_calls = usage
+            .unsettled_calls
+            .checked_sub(1)
+            .ok_or_else(|| WorkError::Corrupt("negative unsettled call count".into()))?;
+        usage.model_calls = usage
+            .model_calls
+            .checked_sub(1)
+            .ok_or_else(|| WorkError::Corrupt("negative model call count".into()))?;
+        usage.calls.remove(call_id);
+        self.state
+            .apply_namespaced(vec![put(usage_key(id), &usage, rev)?])
+            .map_err(WorkError::Storage)
+    }
+
+    /// Charges every model call whose usage stayed unknown after its round ended at the
+    /// call's reserved upper bound (estimated input plus maximum output), so a Work
+    /// blocked by uncertain usage can continue without ever under-counting its budget.
+    /// Calls of `active_run`, the Work's current round, are still in flight and are left
+    /// alone. (The usage record's own `active_run` may still name a round that a crash
+    /// interrupted before it closed its segment.)
+    pub(crate) fn bound_uncertain_calls(&self, id: WorkId, active_run: Option<&str>) -> WorkResult<u64> {
+        let (mut usage, rev) = self.stored_usage(id)?;
+        let mut bounded = 0;
+        for record in usage.calls.values_mut() {
+            if active_run == Some(record.call.run_id.as_str())
+                || matches!(record.state, CallState::Known(_))
+            {
+                continue;
+            }
+            let input = record.call.estimated_input_tokens;
+            let output = record.call.max_output_tokens;
+            record.state = CallState::Known(TokenUsage {
+                input_tokens: input,
+                output_tokens: output,
+                total_tokens: add(input, output)?,
+                ..Default::default()
+            });
+            bounded += 1;
+            usage.input_tokens = add(usage.input_tokens, input)?;
+            usage.output_tokens = add(usage.output_tokens, output)?;
+            usage.total_tokens = add(usage.total_tokens, add(input, output)?)?;
+            usage.reserved_tokens = usage
+                .reserved_tokens
+                .checked_sub(add(input, output)?)
+                .ok_or_else(|| WorkError::Corrupt("negative token reservation".into()))?;
+            usage.unsettled_calls = usage
+                .unsettled_calls
+                .checked_sub(1)
+                .ok_or_else(|| WorkError::Corrupt("negative unsettled call count".into()))?;
+        }
+        if bounded > 0 {
+            self.state
+                .apply_namespaced(vec![put(usage_key(id), &usage, rev)?])
+                .map_err(WorkError::Storage)?;
+        }
+        Ok(bounded)
+    }
+
     pub(crate) fn settle_model(
         &self,
         id: WorkId,

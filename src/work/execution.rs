@@ -614,6 +614,15 @@ impl ExecutionAuthority for WorkAuthority {
         })
         .await
     }
+    async fn release_model(&self, id: &str) -> anyhow::Result<()> {
+        let id = id.to_owned();
+        self.with_gate(move |owner, mut control| {
+            let result = owner.engine.store.release_model(owner.id(), &id, &owner.input.run.run_id);
+            let operation = super::usage::usage_operation(&owner.input.run.run_id, &id);
+            Self::settle_op(&mut control, operation, result)
+        })
+        .await
+    }
     async fn admit_tool(&self) -> anyhow::Result<()> {
         self.with_gate(move |owner, control| {
             let spec = owner.check(&control)?;

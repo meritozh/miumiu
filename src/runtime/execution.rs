@@ -453,8 +453,9 @@ impl ExecutionHandle {
     }
 }
 
-/// Dropping a permit leaves its durable reservation unresolved. Only an actual
-/// response may settle it; absence of a usage receipt is not zero usage.
+/// A model call's durable reservation. Exactly one of `settle` (the request was sent;
+/// `None` records unknown usage) or `release` (it was never sent) must end it;
+/// dropping a permit leaves the reservation unresolved.
 pub(crate) struct ModelPermit {
     handle: ExecutionHandle,
     id: String,
@@ -462,6 +463,9 @@ pub(crate) struct ModelPermit {
 impl ModelPermit {
     pub(crate) async fn settle(self, usage: Option<TokenUsage>) -> anyhow::Result<()> {
         self.handle.0.authority.settle_model(&self.id, usage).await
+    }
+    pub(crate) async fn release(self) -> anyhow::Result<()> {
+        self.handle.0.authority.release_model(&self.id).await
     }
 }
 
