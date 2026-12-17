@@ -394,10 +394,6 @@ impl PreparedChatTurn {
         self.agent_turn.subscribe()
     }
 
-    pub(crate) fn abort_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        self.agent_turn.abort_handle()
-    }
-
     pub(crate) fn bind_request_id(&mut self, request_id: String) {
         self.request_id = Some(request_id);
     }

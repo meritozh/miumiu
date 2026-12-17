@@ -702,10 +702,8 @@ impl WorkIntake {
         Ok(())
     }
 
-    /// Synchronizes `TopicRecord.pending_attention` when a background `Work`
-    /// enters `NeedsAnswer`, `Reviewable`, or `NeedsRecovery`. Evaluates session
-    /// busyness under `notice_gate` so busy-to-idle transitions cannot strand a
-    /// buffered `PendingWorkNotice` after a foreground flush completes.
+    /// `notify_work_state_with` for a session whose busyness is already known.
+    #[cfg(test)]
     pub(crate) async fn notify_work_state(
         &self,
         work_id: WorkId,
@@ -715,6 +713,10 @@ impl WorkIntake {
             .await
     }
 
+    /// Synchronizes `TopicRecord.pending_attention` when a background `Work`
+    /// enters `NeedsAnswer`, `Reviewable`, or `NeedsRecovery`. Evaluates session
+    /// busyness under `notice_gate` so busy-to-idle transitions cannot strand a
+    /// buffered `PendingWorkNotice` after a foreground flush completes.
     pub(crate) async fn notify_work_state_with<F, Fut>(
         &self,
         work_id: WorkId,

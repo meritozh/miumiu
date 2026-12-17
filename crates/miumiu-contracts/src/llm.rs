@@ -298,19 +298,6 @@ pub enum Modality {
     Pdf,
 }
 
-impl Modality {
-    /// One-character badge for compact TUI rendering: T / I / A / V / P.
-    pub fn badge(self) -> char {
-        match self {
-            Self::Text => 'T',
-            Self::Image => 'I',
-            Self::Audio => 'A',
-            Self::Video => 'V',
-            Self::Pdf => 'P',
-        }
-    }
-}
-
 /// Pricing in USD per million tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cost {

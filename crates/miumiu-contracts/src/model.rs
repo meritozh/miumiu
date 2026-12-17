@@ -15,17 +15,6 @@ pub enum KeySource {
     Subscription,
 }
 
-impl KeySource {
-    pub fn badge(&self) -> &'static str {
-        match self {
-            Self::None => "---",
-            Self::Env(_) => "env",
-            Self::Config => "cfg",
-            Self::Subscription => "sub",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
