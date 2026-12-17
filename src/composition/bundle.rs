@@ -56,11 +56,6 @@ compile_error!("select exactly one MiuMiu bundle feature");
 pub trait Bundle {
     fn name() -> &'static str;
     fn default_profile() -> crate::features::FeatureProfile;
-
-    fn agent_loop() -> Arc<dyn miumiu_contracts::agent_loop::AgentLoop> {
-        Arc::new(crate::llm::providers::agent_loop::BuiltinLoop)
-    }
-
     fn compiled_features() -> &'static [&'static str];
     fn compiled_providers() -> &'static [ProviderId];
 }
@@ -315,11 +310,7 @@ async fn start_services<B: Bundle>(
         .filter(|spec| B::compiled_providers().contains(&spec.id))
         .map(|spec| (spec.adapter)())
         .collect::<Vec<_>>();
-    let llm_router = Arc::new(LlmRouter::with_agent_loop(
-        llm_registry.clone(),
-        llm_adapters,
-        B::agent_loop(),
-    ));
+    let llm_router = Arc::new(LlmRouter::with_adapters(llm_registry.clone(), llm_adapters));
     let topic_router = crate::runtime::topic::TopicRouter::new(
         topics.clone(),
         Some(crate::runtime::topic::LlmTopicClassifier::new(llm_router.clone())),

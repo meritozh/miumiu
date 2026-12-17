@@ -36,7 +36,7 @@ AttemptCoordinator (`coordinator.rs`)
 
 ## `AgentLoop` 与内置执行循环（`src/llm/providers/agent_loop.rs`）
 
-- `Bundle::agent_loop()` 允许不同 Bundle 替换自定义 `AgentLoop`，但预算预留、路由切换、取消与持久回执始终由宿主掌控；若 Loop 在宿主进入终态前返回，宿主视为错误。
+- `AgentLoop` 只决定推进顺序（请求模型步、执行工具批次、检查点）；预算预留、路由切换、取消与持久回执始终由宿主一侧的 `LoopTurn` 掌控；若 Loop 在宿主进入终态前返回，宿主视为错误。生产中只有 `BuiltinLoop`，Bundle 不能替换；「换一种方式跑 agent 回合」由 Harness 驱动承担，`AgentLoop` 只供测试替身检验 `LoopTurn` 的边界。
 - 内置 `BuiltinLoop` 驱动“请求单步模型推理 -> 执行该响应冻结的工具批次 -> 持久化结果”的循环：
   - 同一窗口每累计 32 个模型步自动请求一次检查点，由宿主压缩/持久化进度并在同一 `Run` 内继续；
   - 支持可选 `AgentRunBudget`（`max_model_iterations`、`max_total_tokens`、`max_duration`），触达时保留已完成工具结果并返回类型化终止原因；
