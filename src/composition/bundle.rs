@@ -345,14 +345,12 @@ async fn start_services<B: Bundle>(
         Some(crate::runtime::topic::LlmTopicClassifier::new(llm_router.clone())),
     );
 
-    // Without a configured workspace the tools get a dedicated directory beside the
-    // data root, never the daemon's working directory (which may be `/` or the home).
+    // Without a configured workspace the tools get a dedicated directory in the data
+    // root, never the daemon's working directory (which may be `/` or the home).
     let sandbox_root = match config.workspace_root.as_deref() {
         Some(path) => PathBuf::from(path),
         None => {
-            let data_root = PathBuf::from(&paths.root);
-            let name = data_root.file_name().map_or_else(|| "miumiu".into(), |n| n.to_string_lossy().trim_start_matches('.').to_string());
-            let dir = data_root.with_file_name(format!("{name}-workspace"));
+            let dir = PathBuf::from(&paths.default_workspace);
             std::fs::create_dir_all(&dir)?;
             dir
         }
@@ -787,11 +785,10 @@ async fn start_memory(
     }))
 }
 
-/// Directories no file tool may read or write, wherever the workspace is: MiuMiu's own
-/// data (config with API keys, stores, the daemon capability) and common credential
-/// stores in the user's home.
+/// Paths no file tool may read or write, wherever the workspace is: everything the
+/// daemon owns in its data root and common credential stores in the user's home.
 fn protected_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
-    let mut protected = vec![PathBuf::from(&paths.root)];
+    let mut protected = paths.daemon_owned();
     if let Some(home) = dirs::home_dir() {
         protected.extend([".codex", ".ssh", ".aws", ".gnupg", ".config/gcloud"].map(|dir| home.join(dir)));
     }

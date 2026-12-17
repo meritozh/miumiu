@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
@@ -19,6 +19,8 @@ pub struct RuntimePaths {
     pub hooks_dir: String,
     pub catalog_dir: String,
     pub catalog: String,
+    /// The tools' workspace when the config names none.
+    pub default_workspace: String,
 }
 
 impl RuntimePaths {
@@ -52,7 +54,26 @@ impl RuntimePaths {
             hooks_dir: s(&root_path.join("hooks")),
             catalog_dir: s(&catalog_dir),
             catalog: s(&catalog_dir.join("catalog.json")),
+            default_workspace: s(&root_path.join("workspace")),
         }
+    }
+
+    /// Everything in the data root the daemon owns, which is all of it but the default
+    /// workspace: config with API keys, stores and capabilities, pid and logs, plugin
+    /// data, and the agent, skill, hook, and catalog definitions the daemon executes.
+    pub fn daemon_owned(&self) -> Vec<PathBuf> {
+        [
+            &self.config,
+            &self.state_dir,
+            &self.data_dir,
+            &self.run_dir,
+            &self.agents_dir,
+            &self.skills_dir,
+            &self.hooks_dir,
+            &self.catalog_dir,
+        ]
+        .map(PathBuf::from)
+        .into()
     }
 
     pub fn default_root() -> String {
@@ -113,6 +134,21 @@ mod tests {
             paths.memory_operator_capability(),
             Path::new("/tmp/miumiu/state-v2/memory-operator.capability")
         );
+        assert_eq!(paths.default_workspace, "/tmp/miumiu/workspace");
+    }
+
+    #[test]
+    fn the_daemon_owns_every_bootstrapped_entry_but_not_the_default_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(&paths.config, b"{}").unwrap();
+        let owned = paths.daemon_owned();
+        for entry in std::fs::read_dir(tmp.path()).unwrap() {
+            let entry = entry.unwrap().path();
+            assert!(owned.contains(&entry), "{} is not protected", entry.display());
+        }
+        assert!(!owned.iter().any(|p| Path::new(&paths.default_workspace).starts_with(p)));
     }
 
     #[test]
