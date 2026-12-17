@@ -10,6 +10,10 @@ use miumiu_contracts::llm::ImageSource;
 use miumiu_contracts::model::ModelError;
 
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
+/// A stream that delivers no bytes for this long is treated as stalled. Providers send
+/// keep-alive events well within it; without a bound a hung connection would block a
+/// background run (Work, delegate) until its deadline, or forever without one.
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseEvent {
@@ -123,7 +127,17 @@ pub(crate) fn sse_events(
             if state.done {
                 return None;
             }
-            match state.bytes.next().await {
+            let Ok(next) = tokio::time::timeout(STREAM_IDLE_TIMEOUT, state.bytes.next()).await else {
+                state.done = true;
+                return Some((
+                    Err(ModelError::Stream(format!(
+                        "no stream data for {}s",
+                        STREAM_IDLE_TIMEOUT.as_secs()
+                    ))),
+                    state,
+                ));
+            };
+            match next {
                 Some(Ok(chunk)) => match state.parser.feed(&chunk) {
                     Ok(events) => state.pending.extend(events),
                     Err(error) => {
@@ -264,6 +278,20 @@ fn canonical_image_mime(value: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_stream_ends_with_a_transient_stream_error() {
+        let chunks = futures::stream::once(async { Ok::<_, std::io::Error>(b"data: {\"a\":1}\n\n".to_vec()) })
+            .chain(futures::stream::pending());
+        let response = reqwest::Response::from(
+            http::Response::builder().status(200).body(reqwest::Body::wrap_stream(chunks)).unwrap(),
+        );
+        let mut events = sse_events(response);
+        assert_eq!(events.next().await.unwrap().unwrap().data, "{\"a\":1}");
+        let stalled = events.next().await.unwrap().unwrap_err();
+        assert!(matches!(&stalled, ModelError::Stream(m) if m.contains("no stream data")) && stalled.is_transient());
+        assert!(events.next().await.is_none());
+    }
 
     #[test]
     fn sse_parser_handles_split_utf8_crlf_multiline_and_done() {
