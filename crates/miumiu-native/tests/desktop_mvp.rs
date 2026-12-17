@@ -1,4 +1,4 @@
-#![cfg(all(feature = "desktop", target_os = "macos"))]
+#![cfg(target_os = "macos")]
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -384,7 +384,7 @@ struct TestHarness { _temp: TempDir, _rt: tokio::runtime::Runtime, state: Arc<Mu
 fn compiled_desktop_bundle() -> &'static Bundle {
     static BUNDLE: OnceLock<Bundle> = OnceLock::new();
     BUNDLE.get_or_init(|| {
-        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/App.tsx");
+        let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../desktop/App.tsx");
         nsh_testing::compile_tsx(&entry, &[nsh_base::registry(), miumiu_native::registry()]).expect("compile desktop/App.tsx bundle")
     })
 }
