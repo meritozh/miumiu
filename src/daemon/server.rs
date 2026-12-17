@@ -2,7 +2,7 @@ use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
     capability_matches, deserialize_double_option, ArtifactUploadQuery, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
     DaemonEventPayload, ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary,
-    ProviderSettingsView, ProviderSummary, RhaiWorkflowSummary, SessionHistoryRequest,
+    ProviderSettingsView, ProviderSummary, SessionHistoryRequest,
     SessionHistoryResponse, SessionPageQuery, SessionSnapshot, SessionTopicsResponse,
     SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
     UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse, UpdateTopicRequest,
@@ -144,7 +144,6 @@ fn requires_daemon_api_version(path: &str) -> bool {
         || path.starts_with("/memory/")
         || path.starts_with("/chat")
         || path.starts_with("/graph")
-        || path.starts_with("/rhai")
         || path == "/reload"
 }
 
@@ -544,19 +543,6 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         Ok(m) => m.get_statuses().await,
         Err(_) => Vec::new(),
     };
-    let rhai_workflows = runtime
-        .workflow_runner_if_available()
-        .map(|runner| {
-            runner
-                .rhai_scripts()
-                .iter()
-                .map(|s| RhaiWorkflowSummary {
-                    name: s.name.clone(),
-                    path: s.path.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Ok(DaemonBootstrap {
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
@@ -577,7 +563,6 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         metrics: runtime.metrics.snapshot(),
         mcp,
         skills: runtime.skills().to_vec(),
-        rhai_workflows,
     })
 }
 
@@ -2142,22 +2127,6 @@ fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Re
     Ok(())
 }
 
-async fn rhai_run_handler(
-    Path(name): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Result<impl IntoResponse, ApiError> {
-    let runner = runtime
-        .workflow_runner()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    match runner.run_rhai(&name).await {
-        Ok(output) => Ok(Json(json!({ "ok": true, "output": output }))),
-        Err(error) => {
-            tracing::error!("/rhai/{name}/run failed: {error}");
-            Err(ApiError::bad_request(sanitize_error(&error)))
-        }
-    }
-}
-
 async fn context_read_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(request): Json<crate::runtime::context::ContextReadRequest>,
@@ -3064,7 +3033,6 @@ impl ChatServer {
             .route("/memory/artifacts/snapshots", post(artifact_snapshot_upload_handler).layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_ARTIFACT_UPLOAD_BYTES)))
             .route("/memory/artifacts/snapshots/{snapshot_id}/content", get(artifact_snapshot_download_handler))
             .route("/memory/evidence/{evidence_id}/source", get(evidence_source_download_handler))
-            .route("/rhai/{name}/run", post(rhai_run_handler))
             .route("/graph/runs/dynamic", post(graph_dynamic_run_handler))
             .route("/graph/runs", get(graph_runs_handler))
             .route("/graph/runs/{run_id}", get(graph_run_detail_handler))

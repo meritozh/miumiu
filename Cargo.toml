@@ -154,9 +154,6 @@ libc = "0.2"
 base64 = "0.22"
 tempfile = "3"
 
-# Workflow scripting
-rhai = { version = "1", features = ["sync"] }
-
 # Native desktop (macOS-only; enabled by `--features desktop`)
 miumiu-native = { path = "crates/miumiu-native", optional = true }
 nsh-base = { workspace = true, optional = true }

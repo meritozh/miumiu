@@ -28,7 +28,6 @@ use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase, Ru
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
-use crate::workflow::WorkflowRunner;
 use crate::agent::prompt::PromptRuntime;
 
 #[cfg(any(test, feature = "feature-memory"))]
@@ -1293,7 +1292,6 @@ pub struct Runtime {
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
-    pub(crate) workflow_runner: Option<Arc<WorkflowRunner>>,
     pub(crate) subagent_registry: Arc<SubAgentRegistry>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) metrics: Arc<Metrics>,
@@ -1394,16 +1392,6 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("orchestration/graph is not available in this bundle"))
     }
 
-    pub fn workflow_runner(&self) -> anyhow::Result<&Arc<WorkflowRunner>> {
-        self.workflow_runner
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("orchestration/workflow is not available in this bundle"))
-    }
-
-    pub fn workflow_runner_if_available(&self) -> Option<&Arc<WorkflowRunner>> {
-        self.workflow_runner.as_ref()
-    }
-
     pub fn mcp_manager(&self) -> anyhow::Result<&Arc<McpClientManager>> {
         self.mcp_manager
             .as_ref()
@@ -1459,7 +1447,6 @@ impl Runtime {
             graph,
             skills,
             mcp,
-            workflows: workflow_runner,
             #[cfg(feature = "feature-work")]
             work: work_services,
             cleanup,
@@ -1492,7 +1479,6 @@ impl Runtime {
             graph_engine,
             mcp_manager,
             skills,
-            workflow_runner,
             subagent_registry: subagents,
             llm_registry,
             session_runtime: sessions,
@@ -2043,48 +2029,6 @@ mod tests {
             Arc::new(std::sync::OnceLock::new()),
             Arc::new(crate::features::standard_snapshot()),
         )
-    }
-
-    #[cfg(feature = "feature-workflow")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rhai_discarded_results_still_have_complete_originals_and_distinct_calls() {
-        use crate::tools::types::{Tool, ToolHandler, ToolInvocationContext};
-        struct ScriptProbe(Arc<AtomicUsize>);
-        #[async_trait]
-        impl ToolHandler for ScriptProbe {
-            async fn execute(&self, input: &serde_json::Value, _: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(serde_json::json!({"input": input, "original": "retained-script-output".repeat(5000)}))
-            }
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let runtime = build_runtime(&temp).await;
-        let calls = Arc::new(AtomicUsize::new(0));
-        let _reg = runtime.tool_registry.register_scoped(FeatureScopeId::GLOBAL, Tool {
-            name: "script_probe".into(),
-            description: "Return a test original".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            output_schema: serde_json::json!({}),
-            feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
-            effect: ToolEffectContract::read_only(),
-            memory_exposure: MemoryExposureContract::none(),
-            handler: Arc::new(ScriptProbe(calls.clone())),
-        }).unwrap();
-        let run = RunContext::chat("script-originals", runtime.feature_snapshot());
-        let engine = crate::workflow::rhai_runtime::RhaiWorkflowEngine::new(
-            runtime.tool_registry.clone(),
-            runtime.router.clone(),
-            FeatureScopeId::GLOBAL,
-            Arc::new(runtime.feature_snapshot().clone()),
-        );
-        let result = engine.execute_script_output(
-            r#"tool_call("script_probe", #{value:"discarded"}); tool_call("script_probe", #{value:"next"}); 7"#,
-            "discarded-results", runtime.context.clone(), run,
-        ).await.unwrap().value;
-        assert_eq!((result, calls.load(Ordering::SeqCst)), (serde_json::json!(7), 2));
-        let originals = runtime.context.history("script-originals", 0, 100).await.unwrap();
-        assert_eq!(originals.entries.len(), 4);
-        runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
     }
 
     #[test]

@@ -14,8 +14,7 @@ MiuMiu 将所有本地状态组织在单一数据根目录（默认 `~/.miumiu/`
 |   `-- memory-operator.capability    # 特权记忆操作 0600 能力令牌
 |-- data/plugins/<instance-id>/       # 能力实例数据目录
 |-- run/                              # daemon PID / 端口与运行态文件
-|-- skills/                           # 用户本地 Skills
-`-- workflows/                        # 用户本地 `.rhai` 工作流脚本
+`-- skills/                           # 用户本地 Skills
 ```
 
 ## 内嵌 MMDB（`crates/mmdb`）
@@ -58,10 +57,9 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
   - 维护会话原文到 Evidence 的精确 `RecordPin` 映射，确保原文撤回或清除联动失效派生记忆；
   - 离线 `reset.rs` 在校验 daemon 未持有租约后，执行 era 切换并在下次启动时依据持久 era 标记清理运行时旧投影。
 
-### 5. 工作流图与 Rhai（`src/runtime/graph/`, `src/workflow/`）
+### 5. 工作流图（`src/runtime/graph/`）
 
 - **`GraphEngine`**：由 `planner`（初始规划与重规划）、`validator`（约束版本、来源与图结构校验）、`frontier`（可执行前沿调度）、`journal`（节点与效果日志）、`runtime_executor`（节点执行与工具快照绑定）与 `templates`（不可变模板版本）组成。
-- **`WorkflowRunner` & `RhaiRuntime`**：发现并编译 `.rhai` 脚本，将 `agent`、`tool_call`、`memory_search`、`sleep` 等宿主函数绑定到当前执行的 `FeatureScopeId` 与 `FeatureSnapshot`，并以非幂等图节点纳入恢复边界。
 
 ### 6. 持续工作引擎（`src/work/`）
 

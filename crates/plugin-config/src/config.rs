@@ -51,8 +51,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub plugins: PluginsConfig,
     #[serde(default)]
-    pub workflows: WorkflowsConfig,
-    #[serde(default)]
     pub work: WorkConfig,
     #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
@@ -192,19 +190,6 @@ pub struct PluginsConfig {
     /// against the directory containing config.json.
     #[serde(default)]
     pub paths: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct WorkflowsConfig {
-    pub paths: Vec<String>,
-    pub tick_interval_secs: u64,
-}
-
-impl Default for WorkflowsConfig {
-    fn default() -> Self {
-        Self { paths: Vec::new(), tick_interval_secs: 60 }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,7 +390,6 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         mcp: McpConfig::default(),
         skills: SkillsConfig::default(),
         plugins: PluginsConfig::default(),
-        workflows: WorkflowsConfig::default(),
         work: WorkConfig::default(),
         standing_orders: Vec::new(),
         daemon: DaemonConfig::default(),
@@ -468,7 +452,6 @@ struct RawAppConfig {
     mcp: McpConfig,
     skills: SkillsConfig,
     plugins: PluginsConfig,
-    workflows: WorkflowsConfig,
     work: WorkConfig,
     standing_orders: Vec<serde_json::Value>,
     daemon: DaemonConfig,
@@ -502,12 +485,6 @@ fn load_config_impl(
     };
     agents.validate()?;
     validate_work_config(&raw_cfg.work)?;
-    if raw_cfg.workflows.tick_interval_secs == 0 || raw_cfg.workflows.tick_interval_secs > 86400 {
-        return Err(ConfigError::Validation(format!(
-            "workflows.tickIntervalSecs must be between 1 and 86400, got {}",
-            raw_cfg.workflows.tick_interval_secs
-        )));
-    }
     validate_daemon_config(&raw_cfg.daemon, true)?;
     if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
@@ -568,7 +545,6 @@ fn load_config_impl(
         mcp: raw_cfg.mcp,
         skills: raw_cfg.skills,
         plugins: raw_cfg.plugins,
-        workflows: raw_cfg.workflows,
         work: raw_cfg.work,
         standing_orders: raw_cfg.standing_orders,
         daemon: raw_cfg.daemon,

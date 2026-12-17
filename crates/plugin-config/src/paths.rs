@@ -16,7 +16,6 @@ pub struct RuntimePaths {
     pub pid_file: String,
     pub daemon_log: String,
     pub skills_dir: String,
-    pub workflows_dir: String,
     pub hooks_dir: String,
     pub catalog_dir: String,
     pub catalog: String,
@@ -50,7 +49,6 @@ impl RuntimePaths {
             pid_file: s(&run_dir.join("miumiu.pid")),
             daemon_log: s(&run_dir.join("daemon.log")),
             skills_dir: s(&root_path.join("skills")),
-            workflows_dir: s(&root_path.join("workflows")),
             hooks_dir: s(&root_path.join("hooks")),
             catalog_dir: s(&catalog_dir),
             catalog: s(&catalog_dir.join("catalog.json")),
@@ -74,7 +72,6 @@ impl RuntimePaths {
             &self.agents_dir,
             &self.run_dir,
             &self.skills_dir,
-            &self.workflows_dir,
             &self.hooks_dir,
             &self.catalog_dir,
         ];
@@ -99,7 +96,7 @@ mod tests {
                 paths.data_dir.as_str(), paths.plugins_data_dir.as_str(),
                 paths.agents_dir.as_str(), paths.run_dir.as_str(),
                 paths.pid_file.as_str(), paths.daemon_log.as_str(),
-                paths.skills_dir.as_str(), paths.workflows_dir.as_str(),
+                paths.skills_dir.as_str(),
                 paths.hooks_dir.as_str(), paths.catalog_dir.as_str(), paths.catalog.as_str(),
             ],
             [
@@ -108,7 +105,7 @@ mod tests {
                 "/tmp/miumiu/data", "/tmp/miumiu/data/plugins",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
                 "/tmp/miumiu/run/miumiu.pid", "/tmp/miumiu/run/daemon.log",
-                "/tmp/miumiu/skills", "/tmp/miumiu/workflows",
+                "/tmp/miumiu/skills",
                 "/tmp/miumiu/hooks", "/tmp/miumiu/catalog", "/tmp/miumiu/catalog/catalog.json",
             ]
         );
@@ -143,7 +140,6 @@ mod tests {
         assert!(!std::path::Path::new(&paths.plugins_data_dir).exists());
         assert!(std::path::Path::new(&paths.run_dir).exists());
         assert!(std::path::Path::new(&paths.skills_dir).exists());
-        assert!(std::path::Path::new(&paths.workflows_dir).exists());
         assert!(std::path::Path::new(&paths.hooks_dir).exists());
         assert!(std::path::Path::new(&paths.catalog_dir).exists());
     }

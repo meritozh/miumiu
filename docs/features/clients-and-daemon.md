@@ -60,7 +60,6 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
   "plugins": { "paths": [] },
-  "workflows": { "paths": [], "tickIntervalSecs": 60 },
   "standingOrders": [],
   "daemon": {
     "port": 3141,
@@ -104,6 +103,6 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
 | `miumiu memory` | 检索、记录、修正、撤回、清除、裁决提案、管理产物、查看死信与离线重置 |
 | `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
 | `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
-| `miumiu workflow` | 提交动态图目标、检查图状态、更新约束、管理模板与触发 Rhai 脚本 |
+| `miumiu workflow` | 提交动态图目标、检查图状态、更新约束、管理模板 |
 | `miumiu mcp` / `skills` / `plugins` | 检查与管理 MCP 服务器、Skills 与已装配插件 |
 | `miumiu catalog` / `logs` | 维护模型清单与查看运行日志 |

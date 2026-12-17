@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::agent::core::Agent;
-use crate::agent::types::{AgentConfig, AgentEvent, AgentRunBudget, TokenUsage};
+use crate::agent::types::{AgentConfig, AgentEvent, AgentRunBudget};
 use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{
@@ -19,7 +19,6 @@ use crate::tools::types::{
     GraphToolInvocationContext, MemoryExposureContract, ToolEffectContract, ToolInvocationContext,
     ToolOutcome,
 };
-use crate::workflow::rhai_runtime::RhaiWorkflowEngine;
 use mmdb::context::{HistoryKind, RecordPin, ToolOutcome as SavedToolOutcome};
 
 use super::executor::{
@@ -35,7 +34,6 @@ pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 pub struct RuntimeGraphExecutor {
     registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
-    rhai: RhaiWorkflowEngine,
     context: Option<Arc<ContextCoordinator>>,
     feature_scope: FeatureScopeId,
     feature_snapshot: Arc<FeatureSnapshot>,
@@ -49,12 +47,6 @@ impl RuntimeGraphExecutor {
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Self {
-        let rhai = RhaiWorkflowEngine::new(
-            registry.clone(),
-            router.clone(),
-            feature_scope,
-            feature_snapshot.clone(),
-        );
         let worker_feature_snapshot = Arc::new(
             feature_snapshot
                 .attenuate(
@@ -69,7 +61,6 @@ impl RuntimeGraphExecutor {
         Self {
             registry,
             router,
-            rhai,
             context: None,
             feature_scope,
             feature_snapshot,
@@ -78,7 +69,6 @@ impl RuntimeGraphExecutor {
     }
 
     pub fn with_context(mut self, context: Arc<ContextCoordinator>) -> Self {
-        self.rhai = self.rhai.with_context(context.clone());
         self.context = Some(context);
         self
     }
@@ -253,33 +243,6 @@ impl RuntimeGraphExecutor {
         adapter: &str,
         config: &Value,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        if adapter == "rhai" {
-            let script = config.get("script").and_then(Value::as_str).ok_or_else(|| {
-                NodeExecutionFailure::permanent("invalid_legacy_adapter", "Rhai adapter config is missing script")
-            })?;
-            let name = config.get("name").and_then(Value::as_str).unwrap_or("inline");
-            let output = if let Some(context) = &self.context {
-                let mut run = RunContext::external(
-                    &request.session_id,
-                    &request.execution_id,
-                    &self.feature_snapshot,
-                )
-                .with_topic(request.topic_id);
-                run.parent_run_id = Some(request.run_id.clone());
-                self.rhai.execute_script_output(script, name, context.clone(), run).await
-            } else {
-                self.rhai.execute_script(script, name).await.map(|value| crate::tools::types::DerivedToolOutput {
-                    value,
-                    sources: Vec::new(),
-                })
-            }
-            .map_err(|error| classify_failure(request.node.effect_class, error.to_string()))?;
-            return Ok(NodeExecutionOutput {
-                context_sources: output.sources,
-                output: output.value,
-                external_receipt_id: None,
-            });
-        }
         if adapter != "agent" {
             return Err(NodeExecutionFailure::permanent(
                 "invalid_legacy_adapter",
@@ -529,8 +492,6 @@ pub(crate) enum DurableTurnMode<'a> {
 pub(crate) struct DurableTurnOutput {
     pub text: Option<String>,
     pub context_sources: Vec<RecordPin>,
-    pub usage: Option<TokenUsage>,
-    pub error_event: Option<String>,
 }
 
 pub(crate) enum DurableTurnError {
@@ -563,8 +524,6 @@ pub(crate) async fn run_durable_subagent_turn(
     let mut rx = agent.subscribe();
     let mut context_sources = Vec::new();
     let mut delta_text = String::new();
-    let mut usage = None;
-    let mut error_event = None;
 
     let durable_setup = match mode {
         DurableTurnMode::None => {
@@ -656,14 +615,7 @@ pub(crate) async fn run_durable_subagent_turn(
     while let Ok(event) = rx.try_recv() {
         match event {
             AgentEvent::TextDelta { delta } => delta_text.push_str(&delta),
-            AgentEvent::Done { usage: u, .. } => {
-                usage = u;
-                break;
-            }
-            AgentEvent::Error { message } => {
-                error_event = Some(message);
-                break;
-            }
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
             _ => {}
         }
     }
@@ -685,8 +637,6 @@ pub(crate) async fn run_durable_subagent_turn(
     Ok(DurableTurnOutput {
         text: message_text,
         context_sources,
-        usage,
-        error_event,
     })
 }
 
@@ -1111,24 +1061,19 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_and_rhai_context_inspect_follow_source_purge() {
-        for through_rhai in [false, true] {
+    async fn direct_context_inspect_follows_source_purge() {
+        {
             let f = Fixture::new(crate::features::standard_snapshot(), true).await;
             let run = RunContext::chat("graph-inspect-purge", &f.features);
             let seed = f.context.append(&run, "seed".into(), HistoryKind::Notice, json!({"task": "inspect"})).await.unwrap();
             let text = "private-graph-copy-完整原文;".repeat(512);
             let source = save_note(&f.context, &run, &text, vec![seed.pin]).await;
             let input = json!({"request":{"command": "inspect", "pin": source}});
-            let node = if through_rhai {
-                let args = input.to_string().replace('{', "#{");
-                json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai", "config": {"script": format!(r#"let inspected = tool_call("context", {args}); #{{copied: inspected.body.value.text}}"#)}, "effectClass": "idempotentWrite"})
-            } else {
-                json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"})
-            };
+            let node = json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"});
             let out = f.executor().execute(NodeExecutionRequest {
                 execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), session_id: run.session_id.clone(), topic_id: run.topic_id,
                 plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
-                input: if through_rhai { json!({}) } else { input }, attempt: 1, idempotency_key: None,
+                input, attempt: 1, idempotency_key: None,
             }).await.unwrap();
             let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
             f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
@@ -1161,10 +1106,6 @@ mod tests {
         }
         Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
             json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"}),
-            false,
-        ).await;
-        Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
-            json!({"nodeId": "script", "kind": "opaqueLegacy", "adapter": "rhai", "config": {"script": format!("agent({}).text", serde_json::to_string(QUERY).unwrap())}, "effectClass": "nonIdempotentWrite"}),
             false,
         ).await;
     }

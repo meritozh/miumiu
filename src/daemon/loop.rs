@@ -52,17 +52,6 @@ pub async fn run_daemon_loop(
         crate::runtime::chat_runtime::Runtime::start::<crate::composition::DefaultBundle>(&paths)
             .await?,
     );
-    let workflow_runner = runtime.workflow_runner_if_available().cloned();
-    let mut event_bus = crate::workflow::event_sources::EventBus::new();
-    if let Some(runner) = workflow_runner.as_ref() {
-        for (name, interval) in
-            crate::workflow::event_sources::auto_discover_timers(runner.rhai_scripts(), &mut event_bus)
-        {
-            tracing::info!(
-                "scheduled Rhai workflow '{name}' every {interval}s via @schedule annotation"
-            );
-        }
-    }
     let auth_token = daemon_config.effective_auth_token();
 
     let (tx, rx) = watch::channel(false);
@@ -85,10 +74,6 @@ pub async fn run_daemon_loop(
             return Err(error);
         }
     };
-
-    if let Some(runner) = workflow_runner {
-        event_bus.start(runner);
-    }
 
     tracing::info!("miumiu daemon started on port {}", server.port);
 
@@ -142,7 +127,6 @@ pub async fn run_daemon_loop(
     if let Err(e) = &server_result {
         tracing::warn!("daemon server shutdown error: {e}");
     }
-    event_bus.shutdown().await;
     let runtime_result = runtime.shutdown(std::time::Duration::from_secs(10)).await;
     if let Err(e) = &runtime_result {
         tracing::warn!("runtime shutdown error: {e}");

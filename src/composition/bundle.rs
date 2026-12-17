@@ -47,7 +47,6 @@ use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
-use crate::workflow::WorkflowRunner;
 
 #[cfg(not(any(
     feature = "bundle-standard",
@@ -279,7 +278,6 @@ pub struct CoreComposition {
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
-    pub(crate) workflows: Option<Arc<WorkflowRunner>>,
     #[cfg(feature = "feature-work")]
     pub(crate) work: Option<Arc<WorkRuntimeServices>>,
     pub(crate) cleanup: CompositionCleanup,
@@ -510,26 +508,6 @@ async fn start_services<B: Bundle>(
     #[cfg(not(feature = "feature-mcp"))]
     let mcp: Option<Arc<McpRuntimeServices>> = None;
 
-    #[cfg(feature = "feature-workflow")]
-    let workflows = if compiled.contains(&crate::features::ORCHESTRATION_WORKFLOW) {
-        memory
-            .as_deref()
-            .expect("memory must be enabled for workflow feature");
-        let g = graph
-            .as_deref()
-            .expect("graph runtime must be started for workflow feature");
-        let workflow_paths = if config.workflows.paths.is_empty() {
-            vec![paths.workflows_dir.clone()]
-        } else {
-            config.workflows.paths.clone()
-        };
-        let runner = Arc::new(WorkflowRunner::load(&workflow_paths, g.engine.clone()));
-        Some(runner)
-    } else {
-        None
-    };
-    #[cfg(not(feature = "feature-workflow"))]
-    let workflows: Option<Arc<WorkflowRunner>> = None;
 
     let budget = &config.agents.run_budget;
     let harness = crate::harness::AttemptCoordinator::new(
@@ -624,7 +602,6 @@ async fn start_services<B: Bundle>(
         graph,
         skills,
         mcp,
-        workflows,
         #[cfg(feature = "feature-work")]
         work,
         cleanup: owned_cleanup,

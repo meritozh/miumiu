@@ -233,13 +233,6 @@ pub struct ModelSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RhaiWorkflowSummary {
-    pub name: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DaemonBootstrap {
     pub api_version: u32,
     pub process_id: u32,
@@ -262,7 +255,6 @@ pub struct DaemonBootstrap {
     pub metrics: MetricsSnapshot,
     pub mcp: Vec<McpConnectionStatus>,
     pub skills: Vec<SkillPackage>,
-    pub rhai_workflows: Vec<RhaiWorkflowSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
