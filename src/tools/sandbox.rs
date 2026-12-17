@@ -26,13 +26,10 @@ impl Sandbox {
         Self::with_policy(root, limits, Arc::from(Vec::new()))
     }
 
-    /// A sandbox that also refuses every path under `protected` (directories that need
-    /// not exist yet are kept as given).
+    /// A sandbox that also refuses every path under `protected`, including paths that
+    /// do not exist yet.
     pub fn protecting(root: PathBuf, limits: SandboxLimits, protected: &[PathBuf]) -> anyhow::Result<Arc<Self>> {
-        let protected = protected
-            .iter()
-            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
-            .collect::<Vec<_>>();
+        let protected = protected.iter().map(|path| canonical_projection(path)).collect::<Vec<_>>();
         Self::with_policy(root, limits, Arc::from(protected))
     }
 
@@ -122,6 +119,26 @@ impl Sandbox {
     }
 }
 
+/// Where `path` resolves once created: its nearest existing ancestor canonicalized
+/// (symlinks such as macOS `/var` -> `/private/var` followed) with the rest appended,
+/// so it compares against the canonical paths `jail` produces.
+fn canonical_projection(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            return missing.iter().rev().fold(canonical, |acc, part| acc.join(part));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +158,19 @@ mod tests {
         // A workspace inside a protected directory exposes nothing of it.
         let inside = sb.rebind(data, SandboxLimits::default()).unwrap();
         assert!(inside.jail("config.json").is_err());
+    }
+
+    #[test]
+    fn a_protected_directory_created_after_the_sandbox_is_still_refused() {
+        // tempdir sits under a symlink on macOS (/var -> /private/var), the case where a
+        // missing protected path kept as given would never match the canonical jail path.
+        let tmp = tempfile::tempdir().unwrap();
+        let later = tmp.path().join("data/plugins");
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[later.clone()]).unwrap();
+        std::fs::create_dir_all(&later).unwrap();
+        std::fs::write(later.join("token"), b"secret").unwrap();
+        assert!(sb.jail("data/plugins/token").unwrap_err().to_string().contains("protected"));
+        assert!(sb.jail("data/other.txt").is_ok());
     }
 
     fn fixture() -> (tempfile::TempDir, Arc<Sandbox>) {
