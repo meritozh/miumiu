@@ -1249,8 +1249,10 @@ async fn workspace_files_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<WorkspaceFilesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
-        if depth > 16 || out.len() >= 5_000 {
+    // Matching happens during the walk, so the result cap applies to matches, not to
+    // the first files walked (a large repository would otherwise hide later matches).
+    fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, needle: Option<&str>, out: &mut Vec<String>) {
+        if depth > 16 || out.len() >= MAX_WORKSPACE_FILES {
             return;
         }
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1266,7 +1268,10 @@ async fn workspace_files_handler(
             let path = entry.path();
             if ft.is_file() {
                 if let Ok(rel) = path.strip_prefix(root) {
-                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if needle.is_none_or(|n| rel.to_lowercase().contains(n)) && out.len() < MAX_WORKSPACE_FILES {
+                        out.push(rel);
+                    }
                 }
             } else if ft.is_dir()
                 && !matches!(name.as_str(), "target" | "node_modules" | "dist" | "build" | "coverage")
@@ -1276,9 +1281,10 @@ async fn workspace_files_handler(
         }
         dirs.sort();
         for dir in dirs {
-            collect(root, &dir, depth + 1, out);
+            collect(root, &dir, depth + 1, needle, out);
         }
     }
+    const MAX_WORKSPACE_FILES: usize = 5_000;
 
     let root = if let Some(tid_raw) = query
         .topic_id
@@ -1325,16 +1331,18 @@ async fn workspace_files_handler(
         runtime.workspace_root().to_path_buf()
     };
 
-    let mut files = Vec::new();
-    collect(&root, &root, 0, &mut files);
+    let needle = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+    let mut files = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        collect(&root, &root, 0, needle.as_deref(), &mut files);
+        files
+    })
+    .await
+    .map_err(|e| ApiError::internal("walkWorkspace", &anyhow::anyhow!(e)))?;
     files.sort();
     files.dedup();
-    if let Some(filter) = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let needle = filter.to_lowercase();
-        files.retain(|f| f.to_lowercase().contains(&needle));
-    }
     if let Some(limit) = query.limit {
-        files.truncate(limit.min(5_000));
+        files.truncate(limit.min(MAX_WORKSPACE_FILES));
     }
     Ok(Json(WorkspaceFiles { files }))
 }
@@ -3377,6 +3385,24 @@ mod tests {
         }
         driver2.await.unwrap();
         assert_eq!(received.len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn workspace_file_search_finds_matches_beyond_the_listing_cap() {
+        let (temp, runtime) = transport_test_runtime().await;
+        let bulk = temp.path().join("aaa");
+        std::fs::create_dir_all(&bulk).unwrap();
+        for i in 0..5_100 {
+            std::fs::write(bulk.join(format!("f{i:05}.txt")), b"").unwrap();
+        }
+        std::fs::create_dir_all(temp.path().join("zzz")).unwrap();
+        std::fs::write(temp.path().join("zzz/needle.rs"), b"").unwrap();
+        let query = |q: Option<&str>| crate::daemon::protocol::WorkspaceFilesQuery { query: q.map(str::to_owned), ..Default::default() };
+        let found: WorkspaceFiles = resp_json(workspace_files_handler(State(runtime.clone()), Query(query(Some("needle")))).await.unwrap().into_response()).await;
+        assert_eq!(found.files, vec!["zzz/needle.rs".to_string()]);
+        let all: WorkspaceFiles = resp_json(workspace_files_handler(State(runtime.clone()), Query(query(None))).await.unwrap().into_response()).await;
+        assert_eq!(all.files.len(), 5_000);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test]
