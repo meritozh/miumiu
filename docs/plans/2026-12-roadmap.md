@@ -1,6 +1,6 @@
 # MiuMiu 精简与演进计划（2026-12）
 
-状态：草案，等 owner 确认后从 Phase 0 开工。基线 `main` @ `f934105`。遵循[项目开发准则](../../CONTRIBUTING.md)。
+状态：已确认（2026-12-17），从 Phase 0 开工。基线 `main` @ `f934105`。遵循[项目开发准则](../../CONTRIBUTING.md)。
 
 标注：【实测】本机运行观察；【代码】读代码得出；【文档】外部文档、源码或 crates.io 注册表数据，本地未构建验证；【推断】推理得出。
 
@@ -28,10 +28,13 @@
 10. 「高扩展性」指架构上的接口扩展点清晰且丰富，不要求运行时动态扩展。
 11. 可以大胆删除现有代码，只要判断不再需要。
 
-### 0.3 本计划提出、尚未确认的设计
+### 0.3 Owner 对 §9 的答复（2026-12-17）
 
-- 在 `crates/mmdb` 历史中加入「轮次」作为轮次状态的唯一主人（§4 M2）。
-- 不为「步骤」单独建记录：一个步骤就是一条带类型化序号的 assistant 消息。这与 2026-11-25 记录的 MMDB 设计（步骤 = 一次模型请求的独立记录）不同。
+12. §6 中标为「可否决」的删除项全部同意删除；动态工作流之后再设计和实现。
+13. Codex 用 Rust 原生实现 app-server 协议驱动，不走 Node 的 `codex-acp`。
+14. 同意 M2 轮次方案：在 `crates/mmdb` 历史中加入「轮次」作为轮次状态的唯一主人；「步骤」不单独建记录，一个步骤就是一条带类型化序号的 assistant 消息（这改变了 2026-11-25 记录的设计）。
+15. 同意默认模式：聊天中的内置 harness 为 `full-access`；外部 agent 和无人值守 Work 为 `auto-accept-edits`。
+16. 高质量的 Rust 社区 LLM 协议库也可以用（§7 的 LLM 一行据此重新评估）。
 
 ## 1. 目标形态
 
@@ -44,7 +47,8 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   │ run_agent_call ─▶ AttemptCoordinator ─▶ HarnessDriver               │
   │                     │ 权限：RuntimeMode/InteractionMode（参照 T3）   │
   │                     ├─ BuiltinDriver（内置 agent loop + 工具）       │
-  │                     └─ AcpDriver（每个外部 agent 是一条配置）         │
+  │                     ├─ AcpDriver（每个外部 agent 是一条配置）         │
+  │                     └─ CodexDriver（原生 app-server 协议）           │
   │ 调用方：聊天轮次、Work 回合、delegate、图 Agent 节点                  │
   └─────────────────────────────────────────────────────────────────────┘
                                               │
@@ -64,7 +68,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 模型客户端 `ModelClient` | `crates/miumiu-contracts/src/model.rs:580` | `AnthropicModel`、`OpenAiResponsesModel`（含 Codex 订阅模式）、`MockModel` 等测试替身 | 一个 impl 加 provider 描述表的一行 | 保留，作为 provider 的唯一接口 |
 | Provider 包装 `ProviderModel` → `LlmAdapter` | `contracts/src/model.rs:72`、`src/llm/providers/mod.rs:89` | `ProviderModel` 有 3 个包装（Anthropic/OpenAi/Codex Adapter）；`LlmAdapter` 是对它的泛型实现，另有 2 个测试替身 | — | 合并进 `ModelClient`：两层叠在同一个变化点上；测试替身改用 `MockModel`（llm-2） |
 | 模型路由 `LlmRouterTrait` | `src/llm/router.rs:228` | `LlmRouter` 与 3 个测试替身 | — | 保留（测试替身是真实的第二个适配器） |
-| Harness 驱动 `HarnessDriver` | 新增，替代 `src/harness/drivers/mod.rs` 的 `ExternalDriver` 枚举和 coordinator 里的分支 | Builtin、ACP | 实现 trait 并在组合根注册；新增一个 ACP agent 只需加配置 | 新增。这是「换一种方式跑 agent 回合」的唯一接口 |
+| Harness 驱动 `HarnessDriver` | 新增，替代 `src/harness/drivers/mod.rs` 的 `ExternalDriver` 枚举和 coordinator 里的分支 | Builtin、ACP、Codex app-server | 实现 trait 并在组合根注册；新增一个 ACP agent 只需加配置 | 新增。这是「换一种方式跑 agent 回合」的唯一接口 |
 | 工具 `ToolHandler` | `src/tools/types.rs:167` | 内置工具、MCP 工具、skill 脚本 | 实现 trait 并在 `ToolRegistry` 注册 | 保留。由 `ToolRegistry` 在注册时校验名称和 schema |
 | 记忆提炼 `MemoryDistiller` | 新增，替代 `MemoryInference`（`contracts/src/memory.rs:545`，生产实现 `LlmMemoryInference` 从未被调用）和只在测试中实现的 `ModelCompletion` | LLM 提炼器、测试替身 | 实现 trait | 新增 |
 | 话题路由 `TopicClassifier` | `src/runtime/topic/router.rs:106` | `LlmTopicClassifier`、`RuleTopicClassifier` | 实现 trait | 保留 |
@@ -174,16 +178,20 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 子会话和子调用 id 在派发前就写进父调用记录，崩溃后也能从父调用找到子运行。
   - delegate 和图 Agent 节点改走这个入口；聊天里的 delegate 也通过它重新开放，带上取消传递和预算。
   - Work 是这个入口的第一个长时间运行的使用者。
-- **H4 ACP 驱动**：
+- **H4 ACP 驱动**（Antigravity、Claude Code 及以后的 ACP agent）：
   - 依赖官方 `agent-client-protocol` 5.9.0（2026-12-11，Apache-2.0，MSRV 1.88，【文档】）：版本锁死，不启用 `process` feature；子进程由 tokio 加 `process-wrap` 拉起，通过 tokio-util compat 接到 SDK 的 `ByteStreams`。
-  - 用 config 的 `acpAgents` 列出外部 agent，命令能在 PATH 里找到才启用。第一步先做一个针对 `agy acp` 的探针（本机 1.5.32 自带 ACP【实测】），在本仓库里实际拉取并构建 SDK，确认 API 形状后再写驱动；SDK 本轮没有拉取和构建过。Codex 和 Claude 需要适配器，本机都未安装【实测】：
+  - 用 config 的 `acpAgents` 列出外部 agent，命令能在 PATH 里找到才启用。第一步先做一个针对 `agy acp` 的探针（本机 1.5.32 自带 ACP【实测】），在本仓库里实际拉取并构建 SDK，确认 API 形状后再写驱动；SDK 本轮没有拉取和构建过。Claude 需要适配器，本机未安装【实测】：
     - `claude-agent-acp` v0.118.1（2026-12-16）发布了 macOS 独立二进制，不需要另装 Node【文档】。
-    - `codex-acp` 现为 TypeScript 包 v2.16.1，没有二进制发布，运行时需要 Node；早期的 Rust 版本（`zed-industries/codex-acp` 0.16.0）已停在 2026-06【文档】。
   - 会话用 `session/new`，cwd 是会话或话题的工作区，或者 Work 的 worktree。
   - `usage_update` 记录为费用和上下文大小。token 和调用次数预算对外部 agent 不适用；截止时间到了就发 `session/cancel`。
   - 重启后：只读回合标记为失败、可以重试；写入回合进入待对账。
   - 测试用 tokio duplex 上的脚本化对端（这算第二个适配器）。
-  - 删掉 `codex.rs`、`claude.rs`、`claude-sdk/`、`drivers/mod.rs` 的大部分、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置，以及 dependabot 的 npm 条目。
+  - 删掉 `claude.rs`、`claude-sdk/`、`drivers/mod.rs` 的大部分（`codex.rs` 由 H4b 重写）、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置，以及 dependabot 的 npm 条目。
+- **H4b Codex 原生驱动（决定 13）**：Codex 不走 ACP，由一个 Rust 写的 `HarnessDriver` 直接说 `codex app-server` 协议，与 T3 的做法相同（`CodexAdapter.ts` 的 `codexRuntimeModeTurnDefaults` 把运行模式映射成 approvalPolicy 加 sandboxPolicy）。
+  - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0。改为按握手协商版本。
+  - 协议类型能否直接复用上游 `codex-rs` 的 crate（git 依赖），调研中。
+  - 审批转进 harness 账本；cwd 是会话或话题的工作区，或者 Work 的 worktree；恢复用 `thread/read`。
+  - 测试用 tokio duplex 上的假 app-server。
 - **H5 有类型的图节点**：用 `Agent { prompt, selection }` 替换按字符串分派的 `OpaqueLegacy`，在校验器里检查。
 - **推迟到真正有工作流时**：持久化脚本执行、触发器（cron 用 `croner`，文件监听用 `notify`）、并行 agent、审批原语。到时工作流用 Rust 写在 `run_agent_call` 和 GraphEngine 上。
 
@@ -196,7 +204,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 证据记忆栈：`src/` 一侧（`src/memory/{pipeline,inference,sources,recall}.rs`、`system.rs` 中的 outbox/提案部分、memory worker、`TaskType::MemoryDream/MemoryLawyer`）在 Phase 2 删；MMDB 一侧（`crates/mmdb/src/memory.rs`、`contracts/src/memory.rs`、`MemoryExposureContract`）在 M3 随格式升级删 | 约 1 万行 | 生产中不运行（`enqueue_turn_job` 只在测试里编译，`src/memory/system.rs:654`）；agent 召回不到；被 M3 取代 | 决定 2、7 |
 | 导入产物：collection/snapshot/passage；路由和 CLI 在 Phase 2 删，存储在 M3 删 | 含在上一项内 | 你说不需要 | 决定 8 |
 | 通用 context 本体 Type/Object/Relation/Action：`crates/mmdb/src/memory/{catalog,graph_records,actions}.rs`、context 工具的对应命令（M3，与 Memory 记录同一步替换） | 约 730 行 + 工具命令 | 被 Memory 记录取代；工具描述现在会诱导模型保存任务状态 | 判断（由决定 2 推出，可否决） |
-| Codex/Claude 专用驱动和 Node adapter（H4 之后） | 约 1.3k 行 | 改用 ACP；去掉仓库里的 Node 代码 | 决定 4、5 |
+| Claude 专用驱动和 Node adapter（H4 之后）；Codex 驱动由 H4b 重写 | 约 0.8k 行 | Claude 改用 ACP；去掉仓库里的 Node 代码 | 决定 4、5、13 |
 | `scripts/desktop-validation`（Python） | 整个目录 | 已失效（仍指向已删除的 openrouter 和 `/memory/search`）；全 Rust | 决定 5 |
 | Rhai 运行时：`src/workflow/`（1367 行）、rhai 依赖、`/rhai/*` 路由、Rhai 图节点、`event_sources.rs`、`tickIntervalSecs` | 约 1.5k 行 | 你说不需要运行时动态扩展，目前也没有工作流；以后的工作流用 Rust 写。会改写 AGENTS.md 和 README 的首句 | **可否决** |
 | 图模板（`templates.rs`，677 行）、单独的 plan-run 路由和 CLI | 约 900 行 | 只服务 Rhai 和模板路径；规划器保留给 Work | 可否决 |
@@ -225,7 +233,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 重试 | `backon` 1.7.1 | `llm/router.rs` 的退避循环；熔断逻辑仍自己写 | 候选 |
 | 升级 | `jsonschema` 0.33 → 0.66（关默认 feature）、`rmcp` 1.8 → 3.15、`fjall` 2 → 3、reqwest 统一到 0.13 | — | 采用 |
 | 参照实现（复制思路，不加依赖） | T3 Code `clientPolicy.ts`（MIT）、Codex 的 Seatbelt 沙箱策略（Apache-2.0）、mem0 的记忆更新方案 | 权限判定、shell 沙箱、提炼器 | 参照 |
-| LLM 客户端 | `async-openai`、`genai`、`rig-core` | — | 不用：12-09 刚用原生 `ModelClient` 替换掉 rig-core（95c1541），这些库也不覆盖 Codex 订阅版 Responses |
+| LLM 客户端 | `async-openai`、`genai`、`rig-core` 等 | `src/llm/providers/` 的协议实现 | 重新评估（决定 16）：要求覆盖 Anthropic Messages、OpenAI Responses 的流式与工具调用、推理强度、无状态重放，以及 Codex 订阅版端点。达不到就保留原生实现 |
 | 召回质量 | `jieba-rs`、`tantivy`、`fastembed` | `mmdb/src/lexical.rs` 的单字/双字切分 | 推迟：M3 用召回测试决定；记忆只有几百到几千条，暴力匹配就够 |
 | 持久化工作流引擎 | `restate-sdk`、`apalis`、`duroxide` | GraphEngine | 不用：restate 需要外部服务，另外两个还年轻；GraphEngine 保留 |
 
@@ -233,7 +241,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 
 ```text
 Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 → M3 记忆 + 提炼（一次重置）→ M4 密钥
-                                           └─ Harness：H1 驱动接口 → H2 权限 → H3 统一调用入口 → H4 ACP → H5 节点类型
+                                           └─ Harness：H1 驱动接口 → H2 权限 → H3 统一调用入口 → H4 ACP / H4b Codex → H5 节点类型
 ```
 
 两条线之间的依赖：
@@ -292,10 +300,4 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 
 ## 9. 待确认
 
-1. **可否决的删除项**：Rhai、图模板和 plan-run、Agent Plugins 加载器，以及 §6 中其它标为「可否决」的项，是否按 §6 删除？删 Rhai 会改写项目描述的首句。
-2. **Codex 的接入方式**：
-   - 用 ACP 适配器 `codex-acp`（推荐，三个 agent 共用一个驱动）：这是外部工具，运行时需要 Node。
-   - 或者像 T3 那样，用 Rust 直接实现 Codex 的 app-server 协议（现有 `codex.rs` 就是这条路）。
-   - Claude 用 `claude-agent-acp` 的独立二进制，不涉及 Node；`claude --print --output-format stream-json` 是另一条非 ACP 的路，不推荐。
-3. **M2 轮次方案**，包括「步骤不单独建记录」。
-4. **外部 agent 和无人值守 Work 的默认运行模式**：推荐 `auto-accept-edits`，即工作区内的编辑自动允许、其余询问；外部 agent 的 cwd 是会话或话题的工作区。聊天中的内置 harness 默认 `full-access`，与现状和 T3 相同。
+无。§9 的四个问题已在 2026-12-17 答复，见 §0.3。
