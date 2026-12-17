@@ -27,8 +27,6 @@ use crate::llm::router::LlmRouter;
 use crate::llm::types::{ProviderId, RouteConfig};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
-#[cfg(feature = "feature-memory")]
-use crate::memory::inference::LlmMemoryInference;
 use crate::memory::paths::RuntimePaths;
 use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
@@ -164,7 +162,6 @@ pub type DefaultBundle = StandardBundle;
 pub(crate) struct MemoryRuntimeServices {
     pub memory: Arc<AssistantMemory>,
     pub runtime: RuntimeMemoryHandle,
-    pub wakeup_tx: tokio::sync::mpsc::Sender<()>,
 }
 
 pub(crate) struct GraphRuntimeServices {
@@ -189,8 +186,6 @@ pub(crate) struct WorkRuntimeServices {
 /// Owned handles and tasks that must tear down in reverse startup order.
 pub struct CompositionCleanup {
     tool_registrations: Vec<ToolRegistration>,
-    #[cfg(feature = "feature-memory")]
-    memory: Option<(Arc<AssistantMemory>, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-mcp")]
     mcp: Option<(Arc<McpClientManager>, tokio::task::JoinHandle<()>)>,
     harness: Option<(
@@ -206,8 +201,6 @@ impl CompositionCleanup {
     fn new() -> Self {
         Self {
             tool_registrations: Vec::new(),
-            #[cfg(feature = "feature-memory")]
-            memory: None,
             #[cfg(feature = "feature-mcp")]
             mcp: None,
             harness: None,
@@ -240,18 +233,6 @@ impl CompositionCleanup {
             reconnect.abort();
             let _ = reconnect.await;
             if let Err(err) = manager.disconnect_all().await {
-                errors.push(err.to_string());
-            }
-        }
-        #[cfg(feature = "feature-memory")]
-        if let Some((memory, worker)) = self.memory.take() {
-            worker.abort();
-            match worker.await {
-                Ok(()) => {}
-                Err(err) if err.is_cancelled() => {}
-                Err(err) => errors.push(format!("memory worker failed: {err}")),
-            }
-            if let Err(err) = memory.drain(Duration::from_secs(10)).await {
                 errors.push(err.to_string());
             }
         }
@@ -422,7 +403,7 @@ async fn start_services<B: Bundle>(
 
     #[cfg(feature = "feature-memory")]
     let memory = if compiled.contains(&crate::features::KNOWLEDGE_MEMORY) {
-        Some(start_memory(paths, &config, &store, &llm_router, &context, &tools, cleanup).await?)
+        Some(start_memory(&store, &context, &tools, cleanup).await?)
     } else {
         None
     };
@@ -554,7 +535,6 @@ async fn start_services<B: Bundle>(
             run_engine: runs.clone(),
             prompts: prompts.clone(),
             metrics: metrics.clone(),
-            memory_wakeup_tx: memory.as_ref().map(|m| m.wakeup_tx.clone()),
         },
         config.daemon.max_sessions,
     ));
@@ -746,10 +726,7 @@ fn register_native_feature_tools(
 
 #[cfg(feature = "feature-memory")]
 async fn start_memory(
-    _paths: &RuntimePaths,
-    config: &AppConfig,
     store: &Arc<RuntimeStore>,
-    router: &Arc<LlmRouter>,
     coordinator: &Arc<ContextCoordinator>,
     tools: &ToolRegistry,
     cleanup: &mut CompositionCleanup,
@@ -757,31 +734,14 @@ async fn start_memory(
     cleanup
         .tool_registrations
         .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
-    let inference = Arc::new(LlmMemoryInference::from_config(router.clone(), &config.llm)?);
-    let memory = Arc::new(AssistantMemory::with_inference(
+    let memory = Arc::new(AssistantMemory::new(
         coordinator.database.memory().clone(),
-        store.clone(),
-        inference,
+        store.shared_state(),
     ));
-    let report = memory.drain(Duration::ZERO).await?;
-    if report.pending_jobs > 0 {
-        tracing::info!(
-            accepted_jobs = report.accepted_jobs,
-            pending_jobs = report.pending_jobs,
-            "drained startup memory outbox; projection work remains durable"
-        );
-    }
-    let (wakeup_tx, wakeup_rx) = tokio::sync::mpsc::channel(1);
-    let worker = tokio::spawn(crate::runtime::chat_runtime::memory_worker_loop(
-        memory.clone(),
-        wakeup_rx,
-    ));
-    let _ = wakeup_tx.try_send(());
-    cleanup.memory = Some((memory.clone(), worker));
+    memory.ensure_runtime_era().await?;
     Ok(Arc::new(MemoryRuntimeServices {
         runtime: memory.runtime_handle(),
         memory,
-        wakeup_tx,
     }))
 }
 

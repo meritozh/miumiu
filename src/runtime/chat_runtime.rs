@@ -3,13 +3,13 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinSet;
 
 use crate::agent::core::{Agent, AgentTurn};
 use crate::agent::factory::AgentFactory;
 use crate::agent::types::AgentEvent;
-use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
+use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
@@ -28,14 +28,6 @@ use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
 use crate::agent::prompt::PromptRuntime;
-
-#[cfg(any(test, feature = "feature-memory"))]
-const MEMORY_WORKER_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
-#[cfg(any(test, feature = "feature-memory"))]
-const MEMORY_WORKER_STALL_RETRY_DELAYS: [std::time::Duration; 2] = [
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(2),
-];
 
 struct ActiveTurn {
     request_id: Option<String>,
@@ -56,7 +48,6 @@ pub struct SessionAgent {
     prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
     conversation_tx: broadcast::Sender<ConversationEvent>,
-    memory_wakeup_tx: Option<mpsc::Sender<()>>,
     feature_snapshot: Arc<FeatureSnapshot>,
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
@@ -76,7 +67,6 @@ pub struct SessionRuntime {
     run_engine: Arc<RunEngine>,
     prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
-    memory_wakeup_tx: Option<mpsc::Sender<()>>,
     #[cfg(feature = "feature-work")]
     work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     default_session: Arc<SessionAgent>,
@@ -92,7 +82,6 @@ pub(crate) struct SessionRuntimeDependencies {
     pub run_engine: Arc<RunEngine>,
     pub prompts: Arc<PromptRuntime>,
     pub metrics: Arc<Metrics>,
-    pub memory_wakeup_tx: Option<mpsc::Sender<()>>,
 }
 
 impl SessionRuntime {
@@ -110,10 +99,7 @@ impl SessionRuntime {
             run_engine,
             prompts,
             metrics,
-            memory_wakeup_tx,
         } = dependencies;
-        let memory_wakeup_tx =
-            memory_wakeup_tx.filter(|_| builder.default_features().contains_feature_id(KNOWLEDGE_MEMORY));
         #[cfg(feature = "feature-work")]
         let work_intake = Arc::new(std::sync::OnceLock::new());
         let default_session = Arc::new(build_session_agent(
@@ -128,7 +114,6 @@ impl SessionRuntime {
             &run_engine,
             &prompts,
             &metrics,
-            memory_wakeup_tx.clone(),
             #[cfg(feature = "feature-work")]
             work_intake.clone(),
             builder.default_features().clone(),
@@ -143,7 +128,6 @@ impl SessionRuntime {
             run_engine,
             prompts,
             metrics,
-            memory_wakeup_tx,
             #[cfg(feature = "feature-work")]
             work_intake,
             default_session,
@@ -188,7 +172,6 @@ impl SessionRuntime {
                     &self.run_engine,
                     &self.prompts,
                     &self.metrics,
-                    self.memory_wakeup_tx.clone(),
                     #[cfg(feature = "feature-work")]
                     self.work_intake.clone(),
                     self.builder.default_features().clone(),
@@ -230,7 +213,6 @@ pub(crate) async fn run_work(
             &self.run_engine,
             &self.prompts,
             &self.metrics,
-            None,
             #[cfg(feature = "feature-work")]
             self.work_intake.clone(),
             scope.handle().features().clone(),
@@ -319,7 +301,6 @@ fn build_session_agent(
     run_engine: &Arc<RunEngine>,
     prompts: &Arc<PromptRuntime>,
     metrics: &Arc<Metrics>,
-    memory_wakeup_tx: Option<mpsc::Sender<()>>,
     #[cfg(feature = "feature-work")]
     work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     feature_snapshot: Arc<FeatureSnapshot>,
@@ -337,7 +318,6 @@ fn build_session_agent(
         prompts: prompts.clone(),
         metrics: metrics.clone(),
         conversation_tx: broadcast::channel(1_024).0,
-        memory_wakeup_tx,
         feature_snapshot,
         prompt_lock: Mutex::new(()),
         inbox_change: tokio::sync::watch::channel(0).0,
@@ -1076,9 +1056,6 @@ impl SessionAgent {
             let _ = self.topics.bind_items(&self.session_id, &item_ids, topic_id);
         }
         self.store.upsert_conversation_turn(&turn).await?;
-        if let Some(wakeup) = &self.memory_wakeup_tx {
-            let _ = wakeup.try_send(());
-        }
         Ok(ConversationEvent::TurnCompleted {
             session_id: self.session_id.clone(),
             run_id: durable_run.run_id.clone(),
@@ -1117,49 +1094,6 @@ fn reap_finished_tasks(tasks: &mut JoinSet<()>, label: &str) {
         if let Err(error) = result {
             tracing::warn!("{label} task panicked: {error}");
         }
-    }
-}
-
-#[cfg(any(test, feature = "feature-memory"))]
-pub(crate) async fn memory_worker_loop(memory: Arc<AssistantMemory>, mut wakeups: mpsc::Receiver<()>) {
-    while wakeups.recv().await.is_some() {
-        while wakeups.try_recv().is_ok() {}
-        let mut stalled_retries = 0;
-        loop {
-            match memory.drain(MEMORY_WORKER_DRAIN_BUDGET).await {
-                Ok(report) if report.fully_drained => break,
-                Ok(report) if report.accepted_jobs == 0 => break,
-                Ok(report) if report.retired_jobs > 0 => {
-                    stalled_retries = 0;
-                    tokio::task::yield_now().await;
-                }
-                Ok(_) => {
-                    let Some(delay) = MEMORY_WORKER_STALL_RETRY_DELAYS.get(stalled_retries) else {
-                        break;
-                    };
-                    stalled_retries += 1;
-                    tokio::time::sleep(*delay).await;
-                }
-                Err(error) => {
-                    let Some(delay) = MEMORY_WORKER_STALL_RETRY_DELAYS.get(stalled_retries) else {
-                        tracing::warn!("memory worker stopped after drain failures: {error}");
-                        break;
-                    };
-                    stalled_retries += 1;
-                    tracing::warn!("memory worker drain failed: {error}");
-                    tokio::time::sleep(*delay).await;
-                }
-            }
-        }
-    }
-}
-
-fn wake_memory_worker_after_operator_response(
-    response: &crate::memory::system::MemoryResponse,
-    wakeups: &mpsc::Sender<()>,
-) {
-    if matches!(response, crate::memory::system::MemoryResponse::OutboxJobRetried { .. }) {
-        let _ = wakeups.try_send(());
     }
 }
 
@@ -1338,7 +1272,6 @@ pub struct Runtime {
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
     queue_recovered: tokio::sync::OnceCell<()>,
     pub(crate) queue_stop: tokio_util::sync::CancellationToken,
-    memory_wakeup_tx: Option<mpsc::Sender<()>>,
     pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
     control_events: broadcast::Sender<crate::daemon::protocol::DaemonEventPayload>,
 }
@@ -1439,11 +1372,7 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))?;
         let access = self.context.access(None, mmdb::Actor::Operator);
-        let response = memory.execute_operator(access, command).await?;
-        if let Some(wakeup) = &self.memory_wakeup_tx {
-            wake_memory_worker_after_operator_response(&response, wakeup);
-        }
-        Ok(response)
+        memory.execute_operator(access, command).await
     }
 
     pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
@@ -1484,7 +1413,6 @@ impl Runtime {
         } = composition;
         let memory = memory_services.as_ref().map(|s| s.memory.clone());
         let runtime_memory = memory_services.as_ref().map(|s| s.runtime.clone());
-        let memory_wakeup_tx = memory_services.as_ref().map(|s| s.wakeup_tx.clone());
         let workspace_root = sandbox.root().to_path_buf();
         let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
         let plugin_mcp_servers = mcp
@@ -1521,7 +1449,6 @@ impl Runtime {
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             queue_recovered: Default::default(),
             queue_stop: tokio_util::sync::CancellationToken::new(),
-            memory_wakeup_tx,
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
             control_events: broadcast::channel(64).0,
         };
@@ -1543,9 +1470,6 @@ impl Runtime {
                         });
                     }
                 }
-            }
-            if let Some(wakeup) = &runtime.memory_wakeup_tx {
-                let _ = wakeup.try_send(());
             }
             Ok::<(), anyhow::Error>(())
         }
@@ -1911,16 +1835,13 @@ mod tests {
     use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
     use crate::llm::router::LlmRouterTrait;
     use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, StopReason};
-    use crate::memory::inference::{DreamInput, DreamOutput, LawyerInput, LawyerOutput, MemoryInference};
     #[cfg(feature = "feature-memory")]
-    use crate::memory::system::{OperatorMemoryCommand, UserClaimDomain};
-    use crate::memory::system::{MemoryOutboxJob, MemoryOutboxJobState, MemoryResponse, TerminalTurnOutcome};
+    use crate::memory::system::{MemoryResponse, OperatorMemoryCommand, UserClaimDomain};
     use crate::runtime::run::RunStatus;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
-    use mmdb::Database;
     use miumiu_contracts::model::ModelMessage;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex as StdMutex;
 
     enum MockMode {
@@ -2059,68 +1980,10 @@ mod tests {
             &Arc::new(RunEngine::new(runtime.store.clone())),
             runtime.prompts(),
             &runtime.metrics,
-            runtime.memory_wakeup_tx.clone(),
             #[cfg(feature = "feature-work")]
             Arc::new(std::sync::OnceLock::new()),
             Arc::new(crate::features::standard_snapshot()),
         )
-    }
-
-    #[test]
-    fn successful_operator_retry_wakes_the_memory_worker() {
-        let (wakeups, mut receiver) = mpsc::channel(1);
-        wake_memory_worker_after_operator_response(
-            &MemoryResponse::OutboxJobRetried {
-                operation_id: mmdb::OperationId::new(),
-                job: MemoryOutboxJob {
-                    job_id: "job-1".into(), run_id: "run-1".into(), session_id: "session-1".into(),
-                    state: MemoryOutboxJobState::PendingProcessing, outbox_revision: 2,
-                    boundary_attempts: 0, pipeline_attempts: 0, next_attempt_at_ms: None, dead_letter_reason: None,
-                },
-            },
-            &wakeups,
-        );
-        assert_eq!(receiver.try_recv(), Ok(()));
-        wake_memory_worker_after_operator_response(&MemoryResponse::OutboxJobs { jobs: Vec::new() }, &wakeups);
-        assert!(matches!(receiver.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn one_startup_wakeup_drains_more_than_three_full_batches() {
-        struct NoChanges(Arc<tokio::sync::Notify>, Arc<AtomicUsize>, usize);
-        #[async_trait]
-        impl MemoryInference for NoChanges {
-            async fn dream(&self, _: &DreamInput) -> anyhow::Result<DreamOutput> {
-                if self.1.fetch_add(1, Ordering::SeqCst) + 1 == self.2 { self.0.notify_one(); }
-                Ok(DreamOutput { changes: Vec::new() })
-            }
-            async fn lawyer(&self, _: &LawyerInput) -> anyhow::Result<LawyerOutput> { anyhow::bail!("unused") }
-        }
-        let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(Database::create(temp.path().join("memory")).unwrap());
-        let store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
-        let done = Arc::new(tokio::sync::Notify::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let job_count = crate::memory::system::MAX_DRAIN_BATCH * 3 + 1;
-        let memory = Arc::new(AssistantMemory::with_inference(db.memory().clone(), store, Arc::new(NoChanges(done.clone(), calls.clone(), job_count))));
-        for i in 0..job_count {
-            memory.enqueue_turn_job("session-1", &format!("startup-backlog-{i:03}"), &format!("item {i}"),
-                TerminalTurnOutcome::Completed { committed_assistant_message_id: None }, Vec::new()).await.unwrap();
-        }
-        let (tx, rx) = mpsc::channel(1);
-        let worker = tokio::spawn(memory_worker_loop(memory.clone(), rx));
-        tx.try_send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), done.notified()).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), job_count);
-        let report = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let r = memory.drain(std::time::Duration::ZERO).await.unwrap();
-                if r.fully_drained { break r; }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        }).await.unwrap();
-        assert!(report.fully_drained && report.pending_jobs == 0);
-        worker.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2246,7 +2109,7 @@ mod tests {
                     harness: runtime.harness().clone(), context: runtime.context.clone(), store: runtime.store.clone(),
                     topics: runtime.topics.clone(), topic_router: runtime.topic_router.clone(),
                     run_engine: Arc::new(RunEngine::new(runtime.store.clone())), prompts: runtime.prompts().clone(),
-                    metrics: runtime.metrics.clone(), memory_wakeup_tx: runtime.memory_wakeup_tx.clone(),
+                    metrics: runtime.metrics.clone(),
                 },
                 1,
             );

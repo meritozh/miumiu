@@ -16,23 +16,19 @@ MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下�
 
 证据记忆采用四层权威模型，所有可变记录均带显式版本号，修改操作必须提供 `--expected-revision` 并拒绝并发冲突：
 
-1. **Exact Evidence**：对观察事实的权威记录（用户原话、修正、工具观察、动作结果等）。记录头与审计事件不含可擦除正文，正文存放于独立 payload 记录。
+1. **Exact Evidence**：对观察事实的权威记录（用户原话与修正等）。记录头与审计事件不含可擦除正文，正文存放于独立 payload 记录。
 2. **Claims & Entities**：由 Evidence ID 支撑的可修订解释。Claim 涵盖 `user_profile`、`user_preference`、`user_note`、`external_fact`、`workspace_fact`、`artifact_content`、`system_fact`、`assistant_commitment` 等领域。
 3. **Semantic Relations**：采用封闭词表（`Supports`、`Contradicts`、`Supersedes`、`About`、`RefersTo`、`DerivedFrom`、`CanonicalizesTo`）的有来源类型化断言。
-4. **Derived Records**：召回排序、召回案例、Dream 提案与 Lawyer 审查结论，不能改写原始 Evidence。
+4. **Derived Records**：召回排序与召回案例，不能改写原始 Evidence。
 
 所有面向用户的记录引用均带类型前缀：
 
 ```text
 evidence:<ulid>            claim:<ulid>               entity:<ulid>
-relation:<ulid>            proposal:<ulid>            review:<ulid>
+relation:<ulid>
 ```
 
-旧数据中的 `artifact-collection:`、`artifact-snapshot:`、`artifact-passage:` 记录仍可按类型前缀查看、撤回与清除；导入入口已删除，存储随 M3 格式升级删除。
-
-## Dream / Lawyer 提案
-
-- **提案裁决**：Dream 后台 worker 基于 Evidence 生成记忆变更提案；Lawyer 审查固定版本的提案；只有运维人员显式 `accept` 或 `reject` 才会生效，记录或审查版本变更会阻止过期裁决。持久化 outbox 记录各阶段检查点并支持死信重试。工具参数与结果仅在声明了有界、版本化的 `MemoryExposureContract` 时才会暴露给记忆 worker。
+旧数据中的 `proposal:`、`review:`、`artifact-collection:`、`artifact-snapshot:`、`artifact-passage:` 记录仍可按类型前缀查看、撤回与清除；生成它们的 Dream/Lawyer 管线与导入入口已删除，存储随 M3 格式升级删除。
 
 ## 撤回（Retract）、清除（Purge）与重置（Reset）
 
@@ -54,10 +50,7 @@ miumiu memory correct --operation-id <ulid> claim:<ulid> --expected-revision <n>
 miumiu memory retract <typed-id> --expected-revision <n>
 miumiu memory purge preview <typed-id>
 miumiu memory purge confirm <preview-token>
-miumiu memory proposals list [--queue <all|pending-review|awaiting-adjudication>]
-miumiu memory proposals accept|reject --operation-id <ulid> proposal:<ulid> --proposal-revision <n> --review review:<ulid> --review-revision <n>
 miumiu memory feedback --operation-id <ulid> --case-id <ulid> --case-revision <n> --kind <kind> [--candidate <typed-id> --candidate-revision <n>]
-miumiu memory jobs list|dead|retry|discard ...
 miumiu memory source-export evidence:<ulid> --output <new-path>
 miumiu memory reset
 ```

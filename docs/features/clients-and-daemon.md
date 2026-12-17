@@ -103,7 +103,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
 | `miumiu service` | 启动、查询状态或停止本地 daemon |
 | `miumiu config` | 查看或初始化本地配置 |
 | `miumiu context` | 查询会话原文历史、Topic 列表及按字节分页读取源码 |
-| `miumiu memory` | 检索、记录、修正、撤回、清除、裁决提案、查看死信、导出原文与离线重置 |
+| `miumiu memory` | 检索、记录、修正、撤回、清除、召回反馈、导出原文与离线重置 |
 | `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
 | `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
 | `miumiu workflow` | 检查图运行状态，取消、挂起、恢复、审批与效果核对 |

@@ -9,22 +9,20 @@ use miumiu::daemon::{client as daemon_client, service};
 use miumiu::memory::paths::RuntimePaths;
 use miumiu::memory::reset::{commit_memory_reset, preview_memory_reset};
 use miumiu::memory::system::{
-    MemoryResponse, OperatorMemoryCommand, ProposalQueue, PurgeSelector, UserClaimDomain,
+    MemoryResponse, OperatorMemoryCommand, PurgeSelector, UserClaimDomain,
 };
 #[cfg(test)]
 use miumiu::runtime::config::load_daemon_config;
 use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
-    parse_args_help, CatalogCommands, Cli, Commands, DeadLetterJobArgs, EffectCommands,
-    GraphCommands, LogCommands, McpCommands, MemoryClaimDomainArg,
-    MemoryCommands, MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands,
-    MemoryProposalQueueArg, MemoryPurgeCommands, PluginsCommands, ProposalAdjudicationArgs,
-    ServiceCommands, SkillsCommands, WorkflowCommands,
+    parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
+    McpCommands, MemoryClaimDomainArg, MemoryCommands, MemoryFeedbackKindArg, MemoryPurgeCommands,
+    PluginsCommands, ServiceCommands, SkillsCommands, WorkflowCommands,
 };
 #[cfg(test)]
 use mmdb::Database;
 use mmdb::OperationId;
-use mmdb::memory::{ProposalDecision, RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin};
+use mmdb::memory::{RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -464,48 +462,6 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
                 );
             }
         },
-        MemoryCommands::Proposals { subcommand } => match subcommand {
-            MemoryProposalCommands::List { queue, limit } => {
-                let queue = match queue {
-                    MemoryProposalQueueArg::All => ProposalQueue::All,
-                    MemoryProposalQueueArg::PendingReview => ProposalQueue::PendingReview,
-                    MemoryProposalQueueArg::AwaitingAdjudication => ProposalQueue::AwaitingAdjudication,
-                };
-                exec_op!(
-                    OperatorMemoryCommand::ListProposals { queue, limit },
-                    MemoryResponse::Proposals { entries, .. } => {
-                        if entries.is_empty() { println!("No proposals in this queue."); } else { print_json(&entries)?; }
-                    },
-                    "native memory returned an unexpected proposal-list response"
-                );
-            }
-            MemoryProposalCommands::Accept(args) => adjudicate(&operator, args, ProposalDecision::Accept).await?,
-            MemoryProposalCommands::Reject(args) => adjudicate(&operator, args, ProposalDecision::Reject).await?,
-        },
-        MemoryCommands::Jobs { subcommand } => match subcommand {
-            MemoryJobCommands::List { limit } => {
-                print_memory_jobs(operator.execute_memory(&OperatorMemoryCommand::ListUnresolvedJobs { limit }).await?)?;
-            }
-            MemoryJobCommands::Dead { limit } => {
-                print_memory_jobs(operator.execute_memory(&OperatorMemoryCommand::ListDeadLetterJobs { limit }).await?)?;
-            }
-            MemoryJobCommands::Retry(DeadLetterJobArgs { operation_id, run_id, expected_revision }) => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                exec_op!(
-                    OperatorMemoryCommand::RetryDeadLetterJob { operation_id, run_id, expected_revision },
-                    MemoryResponse::OutboxJobRetried { job, .. } => print_json(&job)?,
-                    "native memory returned an unexpected job-retry response"
-                );
-            }
-            MemoryJobCommands::Discard(DeadLetterJobArgs { operation_id, run_id, expected_revision }) => {
-                let operation_id = parse_operation_id(&operation_id)?;
-                exec_op!(
-                    OperatorMemoryCommand::DiscardDeadLetterJob { operation_id, run_id, expected_revision },
-                    MemoryResponse::OutboxJobDiscarded { job, .. } => print_json(&job)?,
-                    "native memory returned an unexpected job-discard response"
-                );
-            }
-        },
         MemoryCommands::Feedback { operation_id, case_id, case_revision, kind, candidate, candidate_revision } => {
             let operation_id = parse_operation_id(&operation_id)?;
             let recall_case_id = RecallCaseId(parse_ulid(&case_id, "recall case")?);
@@ -540,46 +496,6 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
         MemoryCommands::Reset => unreachable!(),
     }
     Ok(())
-}
-
-async fn adjudicate(
-    operator: &daemon_client::DaemonClient,
-    args: ProposalAdjudicationArgs,
-    decision: ProposalDecision,
-) -> Result<()> {
-    let operation_id = parse_operation_id(&args.operation_id)?;
-    let RecordRef::Proposal(proposal_id) = parse_record_ref(&args.proposal)? else {
-        anyhow::bail!("proposal must use proposal:<ulid>");
-    };
-    let RecordRef::ProposalReview(review_case_id) = parse_record_ref(&args.review)? else {
-        anyhow::bail!("review must use review:<ulid>");
-    };
-    let response = operator
-        .execute_memory(&OperatorMemoryCommand::AdjudicateProposal {
-            operation_id,
-            proposal_id,
-            expected_proposal_revision: args.proposal_revision,
-            review_case_id,
-            expected_review_revision: args.review_revision,
-            decision,
-        })
-        .await?;
-    let MemoryResponse::ProposalAdjudicated { receipt } = response else {
-        anyhow::bail!("native memory returned an unexpected adjudication response");
-    };
-    print_json(&receipt)
-}
-
-fn print_memory_jobs(response: MemoryResponse) -> Result<()> {
-    let MemoryResponse::OutboxJobs { jobs } = response else {
-        anyhow::bail!("native memory returned an unexpected job-list response");
-    };
-    if jobs.is_empty() {
-        println!("No matching memory jobs.");
-        Ok(())
-    } else {
-        print_json(&jobs)
-    }
 }
 
 fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {

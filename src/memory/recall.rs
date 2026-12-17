@@ -6,8 +6,6 @@ use mmdb::memory::{EvidenceId, RecallCitation, RecallEvidenceCitation, RecordRef
 use mmdb::StateStore;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-pub const MAX_NATIVE_SOURCE_PROJECTION_BYTES: usize = mmdb::memory::MAX_EVIDENCE_TEXT_BYTES;
-pub const MAX_NATIVE_RECALL_QUERY_BYTES: usize = mmdb::memory::MAX_RECALL_QUERY_BYTES;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryCitation {
@@ -75,29 +73,4 @@ pub fn memory_citation_from_native(
         exact_match: value.exact_match,
         matched_term_count: value.matched_term_count,
     })
-}
-
-/// Runtime conversation/tool records remain the exact canonical source.
-/// Native evidence preserves exact text up to its dedicated 1 MiB payload
-/// bound while indexing only a deterministic bounded term set. Sources above
-/// that payload bound use an explicit digest-marked projection and remain
-/// resolvable through their canonical runtime source pin.
-pub fn bounded_native_source_text(text: &str) -> String {
-    bounded_native_text(text, MAX_NATIVE_SOURCE_PROJECTION_BYTES, "native evidence")
-}
-
-pub(crate) fn bounded_native_text(text: &str, max_bytes: usize, label: &str) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
-    }
-    let marker = format!(
-        "\n[truncated for {label}; original_bytes={}; blake3={}]",
-        text.len(),
-        blake3::hash(text.as_bytes()).to_hex()
-    );
-    let mut end = max_bytes.saturating_sub(marker.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}{}", &text[..end], marker)
 }

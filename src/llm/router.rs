@@ -1,7 +1,7 @@
 //! LLM router with retry, circuit breaker, and fallback support.
 //!
 //! Two entry points:
-//! - [`LlmRouterTrait::chat`] — single-shot completion (memory Dream/Lawyer).
+//! - [`LlmRouterTrait::chat`] — single-shot completion (topic routing, graph nodes).
 //! - [`LlmRouterTrait::run_agent`] — the persisted multi-turn agent loop (chat),
 //!   driven with the resolved provider model and shared run control.
 //!

@@ -3370,7 +3370,7 @@ mod tests {
         let n = tokio::time::timeout(Duration::from_secs(2), unauth.read(&mut buf)).await.expect("auth waited for body").unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 401"));
 
-        let list_cmd = OperatorMemoryCommand::ListProposals { queue: crate::memory::system::ProposalQueue::All, limit: 1 };
+        let list_cmd = OperatorMemoryCommand::Recall { query: "capability probe".into(), limit: 1 };
         let op_url = format!("http://127.0.0.1:{}/memory/operator", server.port);
         assert_eq!(client.post(&op_url).header(MEMORY_OPERATOR_CAPABILITY_HEADER, "wrong-capability").json(&list_cmd).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
         assert_eq!(client.post(&op_url).header("x-forwarded-for", "127.0.0.1").json(&list_cmd).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
@@ -3386,8 +3386,7 @@ mod tests {
                 class: mmdb::memory::EvidenceClass::UserAssertion, scope: mmdb::Scope::Personal, temporal: mmdb::TemporalFacts::observed_at(1),
                 lifecycle: mmdb::memory::EvidenceLifecycle::Direct, text: exact.into(),
             }).unwrap();
-            let source = crate::runtime::store::RuntimeStore::conversation_source(runtime.store.state(), "source-session", "source-run", "source-run:0").unwrap().unwrap();
-            crate::memory::sources::pin_runtime_source_snapshot(runtime.store.state(), pinned.id, source).unwrap();
+            crate::memory::sources::test_support::pin_conversation_item(runtime.store.state(), pinned.id, "source-session", "source-run", "source-run:0").unwrap();
             let out = temp.path().join("source.out");
             let receipt = test_client.download_evidence_source(pinned.id, &out).await.unwrap();
             assert_eq!((receipt.byte_len, receipt.source_session_id.as_deref()), (exact.len() as u64, Some("source-session")));

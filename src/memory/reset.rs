@@ -110,8 +110,8 @@ pub fn commit_memory_reset(
             reconcile_runtime_memory_era(runtime, receipt.new_store_era_id().as_str())
         {
             // The semantic receipt is authoritative: do not turn a committed
-            // reset into an unknown-result error. AssistantMemory's first
-            // operation retries this reconciliation from the durable era marker.
+            // reset into an unknown-result error. The next daemon start retries
+            // this reconciliation from the durable era marker.
             tracing::warn!(
                 error = %error,
                 memory_era_id = %receipt.new_store_era_id(),

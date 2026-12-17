@@ -57,6 +57,9 @@ pub(crate) enum RuntimeSourceKind {
     ToolCall { tool_call_id: String },
 }
 
+/// A conversation item as an evidence pin would bind it. Only tests pin
+/// evidence now (see `memory::sources::test_support`).
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeSourceSnapshot {
     pub(crate) session_id: String,
@@ -66,6 +69,7 @@ pub(crate) struct RuntimeSourceSnapshot {
     pub(crate) bytes: Vec<u8>,
 }
 
+#[cfg(test)]
 impl std::fmt::Debug for RuntimeSourceSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeSourceSnapshot")
@@ -150,6 +154,7 @@ impl RuntimeStore {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn conversation_source(
         state: &StateStore,
         session_id: &str,
@@ -171,24 +176,6 @@ impl RuntimeStore {
                 item_revision: item.revision,
             },
             bytes: conversation_text_bytes(&item.content)?,
-        }))
-    }
-
-    pub(crate) fn tool_source(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-        tool_call_id: &str,
-    ) -> anyhow::Result<Option<RuntimeSourceSnapshot>> {
-        let Some((entry, call)) = tool_entry(state, session_id, run_id, tool_call_id, "requested source")? else {
-            return Ok(None);
-        };
-        Ok(Some(RuntimeSourceSnapshot {
-            session_id: call.session_id.clone(),
-            run_id: call.turn_id.clone(),
-            observed_state_revision: entry.revision,
-            source: RuntimeSourceKind::ToolCall { tool_call_id: call.tool_call_id.clone() },
-            bytes: serde_json::to_vec(&call)?,
         }))
     }
 
@@ -1289,7 +1276,7 @@ mod tests {
     use crate::runtime::run::RunKind;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
-    use super::{RuntimeStore, NS_TOOL_CALLS};
+    use super::{tool_entry, RuntimeSourceKind, RuntimeStore, NS_TOOL_CALLS};
 
     #[tokio::test]
     async fn runtime_records_receipts_and_sources_roundtrip() {
@@ -1330,8 +1317,9 @@ mod tests {
 
         let assistant = RuntimeStore::conversation_source(reopened.state(), "session-1", "turn-1", "assistant-1").unwrap().unwrap();
         assert_eq!(RuntimeStore::resolve_source(reopened.state(), &assistant.session_id, &assistant.run_id, assistant.observed_state_revision, &assistant.source).unwrap(), b"I will remember");
-        let tool = RuntimeStore::tool_source(reopened.state(), "session-1", "turn-1", "call-1").unwrap().unwrap();
-        assert_eq!(RuntimeStore::resolve_source(reopened.state(), &tool.session_id, &tool.run_id, tool.observed_state_revision, &tool.source).unwrap(), tool.bytes);
+        let (entry, call) = tool_entry(reopened.state(), "session-1", "turn-1", "call-1", "test").unwrap().unwrap();
+        let tool = RuntimeSourceKind::ToolCall { tool_call_id: "call-1".into() };
+        assert_eq!(RuntimeStore::resolve_source(reopened.state(), "session-1", "turn-1", entry.revision, &tool).unwrap(), serde_json::to_vec(&call).unwrap());
     }
 
     #[tokio::test]

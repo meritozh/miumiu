@@ -1,10 +1,14 @@
 //! Content-free bindings between native evidence and its canonical runtime original.
+//!
+//! Only the read side remains: nothing in production pins new evidence since the
+//! Dream/Lawyer pipeline was deleted, but pins already stored still resolve,
+//! guard session clearing, and are cleaned up by purge.
 use mmdb::RecordState;
 use mmdb::memory::{EvidenceId, MemoryStore, PurgeReceipt, RecordRef};
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use crate::runtime::store::{RuntimeSourceKind, RuntimeSourceSnapshot, RuntimeStore};
+use crate::runtime::store::{RuntimeSourceKind, RuntimeStore};
 
 pub const NS_EVIDENCE_SOURCES: &str = "assistant_memory.evidence_sources.v1";
 pub const NS_EVIDENCE_SOURCES_BY_SESSION: &str = "assistant_memory.evidence_sources_by_session.v1";
@@ -54,70 +58,7 @@ pub fn evidence_source_pin(
         .transpose()
 }
 
-pub fn persist_evidence_source_pin(
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    pin: &CanonicalRuntimeSourcePin,
-) -> anyhow::Result<()> {
-    let key = evidence_id.to_string().into_bytes();
-    let session_key = evidence_source_session_key(&pin.session_id, evidence_id);
-    if let Some(existing) = evidence_source_pin(state, evidence_id)? {
-        return confirm_existing(state, &existing, pin, session_key);
-    }
-    let mutations = vec![
-        NamespacedStateMutation::new(
-            NS_EVIDENCE_SOURCES,
-            StateMutation::Put {
-                key: key.clone(),
-                value: serde_json::to_value(pin)?,
-                expected_revision: Some(0),
-            },
-        ),
-        NamespacedStateMutation::new(
-            NS_EVIDENCE_SOURCES_BY_SESSION,
-            StateMutation::Put {
-                key: session_key.clone(),
-                value: serde_json::Value::Null,
-                expected_revision: Some(0),
-            },
-        ),
-    ];
-    if let Err(error) = state.apply_namespaced(mutations) {
-        if let Some(existing) = evidence_source_pin(state, evidence_id)? {
-            return confirm_existing(state, &existing, pin, session_key);
-        }
-        return Err(error.into());
-    }
-    Ok(())
-}
-
-fn confirm_existing(
-    state: &StateStore,
-    existing: &CanonicalRuntimeSourcePin,
-    expected: &CanonicalRuntimeSourcePin,
-    session_key: Vec<u8>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        existing == expected,
-        "evidence is already pinned to a different canonical runtime source"
-    );
-    if state
-        .get(NS_EVIDENCE_SOURCES_BY_SESSION, &session_key)?
-        .is_none()
-    {
-        state.apply(
-            NS_EVIDENCE_SOURCES_BY_SESSION,
-            vec![StateMutation::Put {
-                key: session_key,
-                value: serde_json::Value::Null,
-                expected_revision: Some(0),
-            }],
-        )?;
-    }
-    state.confirm_durable()?;
-    Ok(())
-}
-/// Called under the host's evidence/session gate. Recheck native erasure after
+/// Called under the host's evidence gate. Recheck native erasure after
 /// resolving storage-owned bytes even when a valid pin and original still exist.
 pub fn resolve_evidence(
     memory: &MemoryStore,
@@ -204,131 +145,6 @@ pub fn purge_cleanup(
     Ok(cleanup)
 }
 
-pub(crate) fn pin_conversation_evidence_source(
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    session_id: &str,
-    run_id: &str,
-    item_id: &str,
-) -> anyhow::Result<CanonicalRuntimeSourcePin> {
-    pin_runtime_source(
-        state,
-        evidence_id,
-        session_id,
-        run_id,
-        |kind| {
-            matches!(
-                kind,
-                CanonicalRuntimeSourceKind::ConversationItem {
-                    item_id: existing,
-                    ..
-                } if existing == item_id
-            )
-        },
-        "evidence is already pinned to a different canonical conversation item",
-        || {
-            RuntimeStore::conversation_source(state, session_id, run_id, item_id)?
-                .ok_or_else(|| anyhow::anyhow!("canonical conversation source is unavailable"))
-        },
-    )
-}
-
-pub(crate) fn pin_tool_evidence_source(
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    session_id: &str,
-    run_id: &str,
-    tool_call_id: &str,
-) -> anyhow::Result<CanonicalRuntimeSourcePin> {
-    pin_runtime_source(
-        state,
-        evidence_id,
-        session_id,
-        run_id,
-        |kind| {
-            matches!(
-                kind,
-                CanonicalRuntimeSourceKind::ToolCall {
-                    tool_call_id: existing,
-                } if existing == tool_call_id
-            )
-        },
-        "evidence is already pinned to a different canonical tool call",
-        || {
-            RuntimeStore::tool_source(state, session_id, run_id, tool_call_id)?
-                .ok_or_else(|| anyhow::anyhow!("canonical tool-call source is unavailable"))
-        },
-    )
-}
-
-fn pin_runtime_source(
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    session_id: &str,
-    run_id: &str,
-    matches_source: impl FnOnce(&CanonicalRuntimeSourceKind) -> bool,
-    mismatch_message: &str,
-    load_snapshot: impl FnOnce() -> anyhow::Result<RuntimeSourceSnapshot>,
-) -> anyhow::Result<CanonicalRuntimeSourcePin> {
-    if let Some(existing) = evidence_source_pin(state, evidence_id)? {
-        anyhow::ensure!(
-            existing.session_id == session_id
-                && existing.run_id == run_id
-                && matches_source(&existing.source),
-            "{mismatch_message}"
-        );
-        resolve_canonical_runtime_source(state, &existing)?;
-        return Ok(existing);
-    }
-    pin_runtime_source_snapshot(state, evidence_id, load_snapshot()?)
-}
-
-pub(crate) fn pin_runtime_source_snapshot(
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    snapshot: RuntimeSourceSnapshot,
-) -> anyhow::Result<CanonicalRuntimeSourcePin> {
-    let source = match snapshot.source {
-        RuntimeSourceKind::ConversationItem {
-            item_id,
-            item_revision,
-        } => CanonicalRuntimeSourceKind::ConversationItem {
-            item_id,
-            item_revision,
-        },
-        RuntimeSourceKind::ToolCall { tool_call_id } => {
-            CanonicalRuntimeSourceKind::ToolCall { tool_call_id }
-        }
-    };
-    if let Some(existing) = evidence_source_pin(state, evidence_id)? {
-        anyhow::ensure!(
-            existing.session_id == snapshot.session_id
-                && existing.run_id == snapshot.run_id
-                && existing.source == source,
-            "evidence is already pinned to a different canonical runtime source"
-        );
-        resolve_canonical_runtime_source(state, &existing)?;
-        return Ok(existing);
-    }
-    let pin = CanonicalRuntimeSourcePin {
-        session_id: snapshot.session_id,
-        run_id: snapshot.run_id,
-        observed_state_revision: snapshot.observed_state_revision,
-        source,
-        content_digest: *blake3::hash(&snapshot.bytes).as_bytes(),
-        byte_len: snapshot.bytes.len() as u64,
-    };
-    persist_evidence_source_pin(state, evidence_id, &pin)?;
-    Ok(pin)
-}
-
-pub(crate) fn resolve_canonical_runtime_source(
-    state: &StateStore,
-    pin: &CanonicalRuntimeSourcePin,
-) -> anyhow::Result<Vec<u8>> {
-    pin.verify(read_runtime_source(state, pin)?)
-}
-
 fn read_runtime_source(
     state: &StateStore,
     pin: &CanonicalRuntimeSourcePin,
@@ -354,15 +170,70 @@ fn read_runtime_source(
     )
 }
 
+/// Production no longer writes pins; tests seed them to exercise the read side.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn persist_pin(
+        state: &StateStore,
+        evidence_id: EvidenceId,
+        pin: &CanonicalRuntimeSourcePin,
+    ) -> anyhow::Result<()> {
+        state.apply_namespaced(vec![
+            NamespacedStateMutation::new(
+                NS_EVIDENCE_SOURCES,
+                StateMutation::Put {
+                    key: evidence_id.to_string().into_bytes(),
+                    value: serde_json::to_value(pin)?,
+                    expected_revision: Some(0),
+                },
+            ),
+            NamespacedStateMutation::new(
+                NS_EVIDENCE_SOURCES_BY_SESSION,
+                StateMutation::Put {
+                    key: evidence_source_session_key(&pin.session_id, evidence_id),
+                    value: serde_json::Value::Null,
+                    expected_revision: Some(0),
+                },
+            ),
+        ])?;
+        Ok(())
+    }
+
+    /// Pin `evidence_id` to the current revision of one conversation item.
+    pub(crate) fn pin_conversation_item(
+        state: &StateStore,
+        evidence_id: EvidenceId,
+        session_id: &str,
+        run_id: &str,
+        item_id: &str,
+    ) -> anyhow::Result<CanonicalRuntimeSourcePin> {
+        let snapshot = RuntimeStore::conversation_source(state, session_id, run_id, item_id)?
+            .ok_or_else(|| anyhow::anyhow!("canonical conversation source is unavailable"))?;
+        let RuntimeSourceKind::ConversationItem { item_id, item_revision } = snapshot.source else {
+            anyhow::bail!("conversation source resolved to a tool call");
+        };
+        let pin = CanonicalRuntimeSourcePin {
+            session_id: snapshot.session_id,
+            run_id: snapshot.run_id,
+            observed_state_revision: snapshot.observed_state_revision,
+            source: CanonicalRuntimeSourceKind::ConversationItem { item_id, item_revision },
+            content_digest: *blake3::hash(&snapshot.bytes).as_bytes(),
+            byte_len: snapshot.bytes.len() as u64,
+        };
+        persist_pin(state, evidence_id, &pin)?;
+        Ok(pin)
+    }
+}
+
 #[cfg(test)]
 mod operator_source_tests {
     use mmdb::{Actor, Database, Scope, TemporalFacts};
     use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence, OperationContext, RecordRef};
     use mmdb::{StateStore, StoreFormatDescriptor};
-    use super::{
-        persist_evidence_source_pin, resolve_evidence_with, CanonicalRuntimeSourceKind,
-        CanonicalRuntimeSourcePin,
-    };
+    use super::test_support::persist_pin;
+    use super::{resolve_evidence_with, CanonicalRuntimeSourceKind, CanonicalRuntimeSourcePin};
 
     #[test]
     fn a_valid_original_pin_cannot_reveal_bytes_after_the_native_record_is_purged() {
@@ -399,7 +270,7 @@ mod operator_source_tests {
             content_digest: *blake3::hash(original).as_bytes(),
             byte_len: original.len() as u64,
         };
-        persist_evidence_source_pin(&state, id, &pin).unwrap();
+        persist_pin(&state, id, &pin).unwrap();
         assert!(resolve_evidence_with(&memory, &state, id, |_| Ok(vec![b'X'; original.len()])).is_err());
         let (p, bytes) = resolve_evidence_with(&memory, &state, id, |p| {
             assert_eq!(p, &pin);

@@ -5,7 +5,9 @@ pub const MAX_MEMORY_EXPOSURE_FIELDS: usize = 32;
 pub const MAX_MEMORY_EXPOSURE_BYTES: usize = 8 * 1024;
 pub const MAX_MEMORY_EXPOSURE_POINTER_BYTES: usize = 256;
 
-/// Exact, replayable allowlist for values a tool permits Dream/Lawyer to see.
+/// Exact, replayable allowlist for values a tool permits memory processing to see.
+/// No memory process reads it since the Dream/Lawyer pipeline was deleted; it stays
+/// persisted on tool-call records until the M3 memory redesign.
 ///
 /// Fields are RFC 6901 JSON Pointers evaluated independently against the
 /// invocation arguments, successful result, and structured error value. An

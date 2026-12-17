@@ -197,16 +197,6 @@ pub enum MemoryCommands {
         #[command(subcommand)]
         subcommand: MemoryPurgeCommands,
     },
-    /// Inspect and explicitly adjudicate Dream/Lawyer proposals.
-    Proposals {
-        #[command(subcommand)]
-        subcommand: MemoryProposalCommands,
-    },
-    /// Inspect and recover crash-safe memory processing jobs.
-    Jobs {
-        #[command(subcommand)]
-        subcommand: MemoryJobCommands,
-    },
     /// Attach structured feedback to one pinned recall case.
     Feedback {
         /// Stable ULID for safe retry after an unknown result.
@@ -252,67 +242,6 @@ pub enum MemoryPurgeCommands {
     },
     /// Commit a previously previewed exact-record purge.
     Confirm { preview_token: String },
-}
-
-#[derive(clap::Args)]
-pub struct ProposalAdjudicationArgs {
-    #[arg(long)]
-    pub operation_id: String,
-    pub proposal: String,
-    #[arg(long)]
-    pub proposal_revision: u64,
-    pub review: String,
-    #[arg(long)]
-    pub review_revision: u64,
-}
-
-#[derive(clap::Args)]
-pub struct DeadLetterJobArgs {
-    #[arg(long)]
-    pub operation_id: String,
-    pub run_id: String,
-    #[arg(long)]
-    pub expected_revision: u64,
-}
-
-#[derive(Subcommand)]
-pub enum MemoryProposalCommands {
-    /// List proposal headers and their latest structured review.
-    List {
-        #[arg(long, value_enum, default_value = "awaiting-adjudication")]
-        queue: MemoryProposalQueueArg,
-        #[arg(long, default_value = "25")]
-        limit: usize,
-    },
-    /// Explicitly accept a reviewed proposal using exact revision pins.
-    Accept(ProposalAdjudicationArgs),
-    /// Explicitly reject a reviewed proposal using exact revision pins.
-    Reject(ProposalAdjudicationArgs),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MemoryProposalQueueArg {
-    All,
-    PendingReview,
-    AwaitingAdjudication,
-}
-
-#[derive(Subcommand)]
-pub enum MemoryJobCommands {
-    /// List every unresolved outbox job.
-    List {
-        #[arg(long, default_value = "25")]
-        limit: usize,
-    },
-    /// List jobs parked after bounded failures.
-    Dead {
-        #[arg(long, default_value = "25")]
-        limit: usize,
-    },
-    /// Retry one exact dead-letter revision.
-    Retry(DeadLetterJobArgs),
-    /// Permanently discard one exact dead-letter revision.
-    Discard(DeadLetterJobArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -540,14 +469,6 @@ mod tests {
             Commands::Memory { subcommand: MemoryCommands::Reset }
         ));
         assert!(matches!(
-            parse(&["miumiu", "memory", "proposals", "list", "--queue", "awaiting-adjudication", "--limit", "12"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Proposals { subcommand: MemoryProposalCommands::List { queue: MemoryProposalQueueArg::AwaitingAdjudication, limit: 12 } } }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "jobs", "retry", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "run-1", "--expected-revision", "4"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Jobs { subcommand: MemoryJobCommands::Retry(args) } } if args.expected_revision == 4
-        ));
-        assert!(matches!(
             parse(&["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--candidate-revision", "2"]).command,
             Commands::Memory { subcommand: MemoryCommands::Feedback { kind: MemoryFeedbackKindArg::Relevant, candidate_revision: Some(2), .. } }
         ));
@@ -564,6 +485,8 @@ mod tests {
             &["miumiu", "memory", "maintain"],
             &["miumiu", "memory", "artifacts", "search", "oolong", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
             &["miumiu", "memory", "artifacts", "snapshot-export", "artifact-snapshot:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "book.txt"],
+            &["miumiu", "memory", "proposals", "list", "--queue", "awaiting-adjudication"],
+            &["miumiu", "memory", "jobs", "retry", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "run-1", "--expected-revision", "4"],
             &["miumiu", "memory", "remember", "--domain", "preference", "I prefer tea"],
             &["miumiu", "memory", "correct", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"],
             &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],

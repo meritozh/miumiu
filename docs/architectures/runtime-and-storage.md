@@ -50,12 +50,12 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
   - 启动时恢复已提交窗口，将缺少终止结果的派发标记为效果未知。
 - **`WorkingContext`（`working.rs`）**：为每次 `Run` 保留最多 8 个修订，记录输入、授权目标、来源 pin、检查点与 token 差值遥测；`shadowPlannerEnabled`（默认关闭）只做 token 遥测对比。`planner.rs` 是五层非对称话题窗口规划器。
 
-### 4. 证据记忆管线（`src/memory/`）
+### 4. 证据记忆运维（`src/memory/`）
 
-- **`AssistantMemory`（`system.rs`, `pipeline.rs`, `recall.rs`, `sources.rs`, `reset.rs`）**：
-  - 通过持久化 outbox 异步驱动 `Dream` 提案生成与 `Lawyer` 审查，支持死信列表与按预期修订重试/丢弃；
-  - 维护会话原文到 Evidence 的精确 `RecordPin` 映射，确保原文撤回或清除联动失效派生记忆；
-  - 离线 `reset.rs` 在校验 daemon 未持有租约后，执行 era 切换并在下次启动时依据持久 era 标记清理运行时旧投影。
+- **`AssistantMemory`（`system.rs`, `recall.rs`, `sources.rs`, `reset.rs`）**：
+  - 执行运维命令：召回、记录与修正用户断言、查看、撤回、两阶段清除、召回反馈与原文解析；Dream/Lawyer 管线已删除，记忆提炼在 M3 重新设计；
+  - 读取 Evidence 到会话原文的精确 pin（`sources.rs`），用于召回引用、原文解析与清除会话前的检查；清除 Evidence 时一并撤销 pin。当前没有写入 pin 的生产路径；
+  - 离线 `reset.rs` 在校验 daemon 未持有租约后执行 era 切换；daemon 启动时依据持久 era 标记清理运行时旧投影。
 
 ### 5. 工作流图（`src/runtime/graph/`）
 
