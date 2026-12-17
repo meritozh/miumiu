@@ -390,6 +390,7 @@ impl WorkDriver {
             AttemptPhase::Settled => RunStatus::Completed,
             AttemptPhase::Cancelled => RunStatus::Cancelled,
             AttemptPhase::Failed => RunStatus::Failed,
+            AttemptPhase::Interrupted => RunStatus::Interrupted,
             _ => anyhow::bail!("attempt is not settled"),
         };
         self.runs

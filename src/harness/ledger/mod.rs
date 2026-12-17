@@ -31,11 +31,14 @@ pub enum AttemptPhase {
     Settled,
     Failed,
     Cancelled,
+    /// The daemon stopped while a builtin attempt ran with no tool effect in flight; the
+    /// attempt ended without an answer and its leases are released.
+    Interrupted,
 }
 
 impl AttemptPhase {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Settled | Self::Failed | Self::Cancelled)
+        matches!(self, Self::Settled | Self::Failed | Self::Cancelled | Self::Interrupted)
     }
 }
 

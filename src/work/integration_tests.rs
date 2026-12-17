@@ -289,7 +289,7 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     assert!(model.active.load(Ordering::SeqCst) == 1 && driver.stop(Duration::from_millis(30)).await.is_err());
     assert_eq!((model.active.load(Ordering::SeqCst), f.view(id).usage.unsettled_calls, f.view(id).usage.open_segments), (0, 1, 1));
     drop(driver);
-    use crate::harness::ledger::{AttemptLedger, AttemptPhase, ControlAction, ControlCommand, ControlStatus};
+    use crate::harness::ledger::{AttemptLedger, AttemptPhase};
     let ledger = AttemptLedger::new(f.runtime.shared_state());
     let run = f.view(id).core.active_run.unwrap();
     let original = ledger.current(&run).unwrap().unwrap();
@@ -298,14 +298,11 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     let quiet = MockModel::default();
     let restarted = start_driver(&f, &rt, ctx, runs, reg, 1, quiet.clone()).await;
     command(&rt, &f, id, WorkUserAction::Resume);
-    let unresolved = ledger.current(&run).unwrap().unwrap();
-    assert_eq!((unresolved.key.clone(), unresolved.phase, quiet.request_count()), (original.key, AttemptPhase::NeedsReconciliation, 0));
-    let receipt = ledger.control(&unresolved.key, &ControlCommand {
-        command_id: "observe-local-stop".into(), control_revision: unresolved.control_revision,
-        action: ControlAction::Reconcile { outcome: AttemptPhase::Cancelled, actor: "fixture-operator".into(), evidence: "joined".into() },
-    }).unwrap();
-    assert_eq!(receipt.status, ControlStatus::Accepted);
-    restarted.reconcile_attempt(&ledger.current(&run).unwrap().unwrap()).await.unwrap();
+    // The builtin round could not survive the restart: it ends Interrupted on its own,
+    // with no operator reconcile, and frees its leases.
+    let interrupted = ledger.current(&run).unwrap().unwrap();
+    assert_eq!((interrupted.key.clone(), interrupted.phase, quiet.request_count()), (original.key, AttemptPhase::Interrupted, 0));
+    restarted.reconcile_attempt(&interrupted).await.unwrap();
     let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
     assert!(view.recovery.contains(&RecoveryReason::UsageUncertain) && quiet.request_count() == 0 && view.usage.unsettled_calls == 1);
     restarted.stop(Duration::from_secs(1)).await.unwrap();

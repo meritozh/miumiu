@@ -152,16 +152,9 @@ impl RunEngine {
         at: u64,
         error: Option<&str>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            matches!(status, RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed),
-            "invalid harness outcome"
-        );
+        anyhow::ensure!(status != RunStatus::Running, "invalid harness outcome");
         let mut run = self.get_run(id)?.ok_or_else(|| anyhow::anyhow!("run record missing"))?;
-        let step_status = if matches!(status, RunStatus::Completed | RunStatus::Cancelled) {
-            status
-        } else {
-            RunStatus::Failed
-        };
+        let step_status = status;
         for mut step in self.list_steps(id)? {
             if step.status == RunStatus::Running {
                 step.status = step_status;

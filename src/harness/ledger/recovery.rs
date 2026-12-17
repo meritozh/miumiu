@@ -53,19 +53,32 @@ impl AttemptLedger {
         Ok(active.into_iter().filter(|a| !a.phase.is_terminal()).collect())
     }
 
+    /// Startup reconciliation of attempts the previous daemon left open.
+    ///
+    /// A builtin attempt runs inside the daemon, so after a restart nothing of it is
+    /// still running: unless a tool effect intent has no receipt (`pending_actions`), it
+    /// ends `Interrupted` and releases its session and workspace leases. External
+    /// attempts and builtin attempts with an unresolved effect need reconciliation.
     pub fn recover(&self) -> Result<Vec<AttemptRecord>> {
         self.unresolved()?
             .into_iter()
             .map(|a| {
-                if a.phase == AttemptPhase::NeedsReconciliation {
+                let effect_in_doubt = a.scope.external_driver || !a.pending_actions.is_empty();
+                if effect_in_doubt && a.phase == AttemptPhase::NeedsReconciliation {
                     return Ok(a);
                 }
+                let (phase, error) = if effect_in_doubt {
+                    (AttemptPhase::NeedsReconciliation, "daemon restarted after dispatch intent")
+                } else {
+                    (AttemptPhase::Interrupted, "interrupted by daemon restart")
+                };
                 self.finish(
                     &a.key,
-                    AttemptPhase::NeedsReconciliation,
+                    phase,
                     AttemptReport {
-                        error: Some("daemon restarted after dispatch intent".into()),
+                        error: Some(error.into()),
                         previous_phase: Some(a.phase),
+                        not_started: a.phase == AttemptPhase::Dispatching,
                         ..Default::default()
                     },
                 )
@@ -284,6 +297,7 @@ fn run_status(phase: AttemptPhase) -> Result<RunStatus> {
         AttemptPhase::Settled => Ok(RunStatus::Completed),
         AttemptPhase::Failed => Ok(RunStatus::Failed),
         AttemptPhase::Cancelled => Ok(RunStatus::Cancelled),
+        AttemptPhase::Interrupted => Ok(RunStatus::Interrupted),
         _ => bail!("unsettled attempt"),
     }
 }
@@ -296,6 +310,7 @@ fn finish_turn(turn: &mut ConversationTurnRecord, a: &AttemptRecord) {
     let status = match a.phase {
         AttemptPhase::Settled => ConversationStatus::Completed,
         AttemptPhase::Cancelled => ConversationStatus::Cancelled,
+        AttemptPhase::Interrupted => ConversationStatus::Interrupted,
         _ => ConversationStatus::Failed,
     };
     let at = terminal_ts(a);

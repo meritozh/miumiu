@@ -562,16 +562,16 @@ impl AttemptCoordinator {
         if let Some(error) = watch_error {
             return Err(error);
         }
-        let (mut phase, error) = match result {
+        // A builtin attempt always ends in its real phase. Usage that could not be
+        // confirmed stays unknown in the attempt's meter; a successor under a hard budget
+        // refuses to dispatch on unknown prior spend (`remaining_budget`), and Work keeps
+        // its own uncertainty in WorkUsage.
+        let (phase, error) = match result {
             Ok(()) => (AttemptPhase::Settled, None),
             Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),
             Err(e) => (AttemptPhase::Failed, Some(e.to_string())),
         };
         let mut report = AttemptReport { projection: Some("builtin".into()), error, ..Default::default() };
-        if grant.unresolved(self, &self.ledger.attempt(key)?.context("missing attempt")?)? {
-            phase = AttemptPhase::NeedsReconciliation;
-            report.error = Some("model usage requires reconciliation".into());
-        }
         if phase == AttemptPhase::Settled {
             let (turn, _) = req.context.projected_turn().await;
             if let Some(text) = turn

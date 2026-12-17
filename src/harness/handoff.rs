@@ -187,16 +187,6 @@ impl AttemptScope {
         Ok(scope)
     }
 
-    pub(super) fn unresolved(&self, host: &AttemptCoordinator, a: &AttemptRecord) -> Result<bool> {
-        let tokens = self.tokens.is_some() || self.work_budget.max_tokens.is_some();
-        let calls = self.calls.is_some() || self.work_budget.max_model_calls.is_some();
-        if !tokens && !calls {
-            return Ok(false);
-        }
-        let (spent, _) = self.measured(host, a)?;
-        Ok(tokens && spent.tokens.is_none() || calls && spent.calls.is_none())
-    }
-
     pub(super) fn check_binding(prior: &AttemptRecord, target: &RoutingDecision, candidate: &Candidate) -> Result<()> {
         ensure!(target.host == prior.scope.host && target.workspace == prior.scope.workspace, "handoff workspace or host changed");
         if let Some(rev) = prior.scope.checkout_revision.as_deref() {

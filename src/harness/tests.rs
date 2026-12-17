@@ -186,10 +186,21 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     ledger.ack_projection(&a3.key).unwrap();
     assert!(ledger.pending_projections().unwrap().is_empty());
 
+    // A builtin attempt cannot survive a daemon restart: with no tool effect in doubt it
+    // ends Interrupted and frees its leases; an unreceipted tool effect still needs
+    // reconciliation.
     let run4 = run_ctx("run-4", "sess-4");
     let a4 = ledger.dispatch(&run4, None, decision_builtin(), scope_ws(Some(&ws2), false)).unwrap();
+    let ws3 = tempfile::tempdir().unwrap();
+    let run6 = run_ctx("run-6", "sess-6");
+    let a6 = ledger.dispatch(&run6, None, decision_builtin(), scope_ws(Some(ws3.path()), false)).unwrap();
+    let a6 = ledger.accepted(&a6.key, None).unwrap();
+    ledger.action_started(&a6.key, "act-6", "d-6").unwrap();
     let recovered = ledger.recover().unwrap();
-    assert!(recovered.iter().any(|r| r.key == a4.key && r.phase == AttemptPhase::NeedsReconciliation));
+    assert!(recovered.iter().any(|r| r.key == a4.key && r.phase == AttemptPhase::Interrupted));
+    assert!(recovered.iter().any(|r| r.key == a6.key && r.phase == AttemptPhase::NeedsReconciliation));
+    assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == a4.key));
+    assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
 }
 
 #[test]
