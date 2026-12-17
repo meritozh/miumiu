@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    # The desktop feature and the NSH app build only on macOS.
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      # tools/verify-architecture.sh runs cargo with --offline.
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
+
+      - name: Rust tests (workspace with desktop, minimal and research bundles)
+        run: tools/verify-architecture.sh desktop minimal research
+
+      # Installs the nsh CLI version pinned in mise.toml.
+      - uses: jdx/mise-action@v2
+
+      - name: Desktop app check and tests
+        run: |
+          nsh check
+          nsh test
