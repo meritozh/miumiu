@@ -513,8 +513,6 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         tools: runtime.default_session().agent.tool_definitions(),
         projects: runtime.store.list_projects().await.context("list bootstrap projects")?,
         sessions: runtime.store.list_chat_sessions(100).await.context("list bootstrap sessions")?,
-        tasks: Vec::new(),
-        sub_agents: runtime.subagent_registry.snapshot(),
         providers,
         models: build_model_summaries(runtime, None),
         chat_route: runtime.llm_registry.route_for(TaskType::Chat),
@@ -1682,7 +1680,6 @@ async fn event_stream_handler(
     let mut conversation = session.subscribe_conversation();
     let mut presentations = runtime.context.subscribe_presentations();
     let mut topics = runtime.topics().subscribe();
-    let mut sub_agents = runtime.subagent_registry.subscribe();
     let mut control = runtime.subscribe_control_events();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let owner = runtime.clone();
@@ -1727,7 +1724,6 @@ async fn event_stream_handler(
                     e = conversation.recv() => map_broadcast(e, |v| Some(DaemonEventPayload::Conversation(v))),
                     e = presentations.recv() => map_broadcast(e, |v| (v.session_id() == _session_guard.session_id()).then_some(DaemonEventPayload::Conversation(v))),
                     e = topics.recv() => map_broadcast(e, |v| (v.session_id == _session_guard.session_id()).then_some(DaemonEventPayload::TopicUpdated(v))),
-                    e = sub_agents.recv() => map_broadcast(e, |v| Some(DaemonEventPayload::SubAgent(v))),
                     e = control.recv() => map_broadcast(e, Some),
                 };
                 let payload = match step {

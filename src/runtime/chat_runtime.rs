@@ -8,7 +8,6 @@ use tokio::task::JoinSet;
 
 use crate::agent::core::{Agent, AgentTurn};
 use crate::agent::factory::AgentFactory;
-use crate::agent::subagent::SubAgentRegistry;
 use crate::agent::types::AgentEvent;
 use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::llm::registry::Registry as LlmRegistry;
@@ -1330,7 +1329,6 @@ pub struct Runtime {
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
-    pub(crate) subagent_registry: Arc<SubAgentRegistry>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) tool_registry: Arc<ToolRegistry>,
@@ -1479,7 +1477,6 @@ impl Runtime {
             sandbox,
             tools,
             metrics,
-            subagents,
             sessions,
             memory: memory_services,
             graph,
@@ -1517,7 +1514,6 @@ impl Runtime {
             graph_engine,
             mcp_manager,
             skills,
-            subagent_registry: subagents,
             llm_registry,
             session_runtime: sessions,
             metrics,
@@ -1842,7 +1838,6 @@ impl Runtime {
     pub async fn abort_all_turns(&self) {
         tracing::info!("aborting all in-flight turns");
         self.session_runtime.abort_all().await;
-        self.subagent_registry.abort_all();
     }
 
     pub async fn shutdown(&self, timeout: std::time::Duration) -> anyhow::Result<()> {

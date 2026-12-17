@@ -1,13 +1,10 @@
 //! "Delegate" tool: spawns a focused sub-agent to work on a subtask and
-//! returns its final output. Wires the `SubAgentRegistry` for lifecycle
-//! tracking so the TUI right panel can show live progress.
+//! returns its final output. The sub-agent runs as a durable child graph.
 //!
-//! Abort propagation: every child graph registers a cancellation token with
-//! `SubAgentRegistry`. `abort_all_turns()` and shutdown cancel that token, and
-//! the delegate resolves it by cancelling the durable child graph. A graph
-//! parent also recursively cancels its child graph runs.
+//! Cancellation: when the calling turn stops, the child graph is cancelled; a graph
+//! parent also recursively cancels its child graph runs, and runtime shutdown cancels
+//! every live graph run.
 
-use crate::agent::subagent::{SubAgentRegistry, SubAgentStatus};
 use crate::features::{FeatureId, ORCHESTRATION_DELEGATE};
 use crate::runtime::graph::engine::{GraphEngine, GraphRunRequest};
 use crate::runtime::graph::model::{
@@ -17,11 +14,9 @@ use crate::runtime::graph::model::{
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
-use tokio_util::sync::CancellationToken;
 
 pub struct DelegateToolHandler {
     pub graph_engine: Weak<GraphEngine>,
-    pub sub_agents: Arc<SubAgentRegistry>,
     pub system_prompt: String,
 }
 
@@ -51,17 +46,12 @@ impl ToolHandler for DelegateToolHandler {
             .unwrap_or("delegate")
             .to_string();
 
-        let handle = self
-            .sub_agents
-            .register(context.run_id().map(str::to_string), &label);
-        handle.mark_running();
-        let agent_id = handle.id().to_string();
         let graph = delegate_graph(&label, &task, &self.system_prompt);
         let session_id = context
             .run
             .as_ref()
             .map(|run| run.session_id.clone())
-            .unwrap_or_else(|| format!("delegate:{agent_id}"));
+            .unwrap_or_else(|| format!("delegate:{}", uuid::Uuid::new_v4()));
         let topic_id = context.run.as_ref().and_then(|run| run.topic_id);
         let request = GraphRunRequest {
             context: Default::default(),
@@ -82,23 +72,17 @@ impl ToolHandler for DelegateToolHandler {
             inputs: json!({"task": task, "label": label}),
         };
 
-        let child = match graph_engine.create_run(request).await {
-            Ok(child) => child,
-            Err(error) => {
-                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
-                return Err(error);
+        let child = graph_engine.create_run(request).await?;
+        let child_run_id = child.run_id.clone();
+        let stopped = async {
+            while !context.stopped() {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         };
-        let child_run_id = child.run_id.clone();
-        let cancellation = CancellationToken::new();
-        self.sub_agents
-            .register_graph_cancellation(&agent_id, cancellation.clone());
         let result = tokio::select! {
             biased;
             result = graph_engine.run_to_completion(&child_run_id) => result,
-            _ = cancellation.cancelled() => {
-                graph_engine.cancel(&child_run_id).await
-            }
+            _ = stopped => graph_engine.cancel(&child_run_id).await,
         };
         match result {
             Ok(run) if run.status == GraphRunStatus::Completed => {
@@ -108,8 +92,6 @@ impl ToolHandler for DelegateToolHandler {
                     .and_then(Value::as_str)
                     .unwrap_or("(no output)")
                     .to_string();
-                self.sub_agents.record_text(&agent_id, &output);
-                handle.finish(SubAgentStatus::Done, None);
                 Ok(json!({
                     "status": "ok",
                     "output": output,
@@ -120,18 +102,9 @@ impl ToolHandler for DelegateToolHandler {
                 let error = run
                     .error
                     .unwrap_or_else(|| format!("child graph stopped with status {:?}", run.status));
-                let status = if run.status == GraphRunStatus::Cancelled {
-                    SubAgentStatus::Aborted
-                } else {
-                    SubAgentStatus::Failed
-                };
-                handle.finish(status, Some(error.clone()));
                 anyhow::bail!("delegated child run {} failed: {error}", run.run_id);
             }
-            Err(error) => {
-                handle.finish(SubAgentStatus::Failed, Some(error.to_string()));
-                Err(error)
-            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -173,12 +146,10 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
 /// Build a complete `Tool` for the delegate tool.
 pub fn build_delegate_tool(
     graph_engine: Arc<GraphEngine>,
-    sub_agents: Arc<SubAgentRegistry>,
     system_prompt: String,
 ) -> Tool {
     let handler = DelegateToolHandler {
         graph_engine: Arc::downgrade(&graph_engine),
-        sub_agents,
         system_prompt,
     };
 

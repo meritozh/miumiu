@@ -13,7 +13,6 @@ pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod model;
-pub mod progress;
 pub mod prompt;
 pub mod run;
 mod secret;

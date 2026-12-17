@@ -272,7 +272,6 @@ pub struct CoreComposition {
     pub(crate) sandbox: Arc<crate::tools::sandbox::Sandbox>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
-    pub(crate) subagents: Arc<crate::agent::subagent::SubAgentRegistry>,
     pub(crate) sessions: Arc<SessionRuntime>,
     pub(crate) memory: Option<Arc<MemoryRuntimeServices>>,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
@@ -386,7 +385,6 @@ async fn start_services<B: Bundle>(
         );
     }
 
-    let subagents = Arc::new(crate::agent::subagent::SubAgentRegistry::new());
     let prompts = Arc::new(PromptRuntime::new());
     register_core_prompts(&prompts, &config, &sandbox, &store, &topics)?;
 
@@ -493,7 +491,6 @@ async fn start_services<B: Bundle>(
             .expect("graph runtime must be started for delegate feature");
         let tool = crate::tools::implementations::delegate_tool::build_delegate_tool(
             graph_services.engine.clone(),
-            subagents.clone(),
             crate::agent::prompt::configured_system_prompt(&config.standing_orders),
         );
         debug_assert_eq!(
@@ -606,7 +603,6 @@ async fn start_services<B: Bundle>(
         sandbox,
         tools,
         metrics,
-        subagents,
         sessions,
         memory,
         graph,

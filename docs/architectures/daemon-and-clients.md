@@ -15,7 +15,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 | 分组 | 主要端点 | 说明 |
 | --- | --- | --- |
 | 生命周期与引导 | `GET /health`, `GET /v1/bootstrap`, `GET /v1/setup/status`, `POST /v1/setup`, `POST /v1/setup/skip`, `GET/POST /v1/settings` | 身份校验、启动引导、设置读写与模型注册表热重载（配置文件改动通过 `SIGHUP` 重载）。 |
-| 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更、任务与子 Agent 更新；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。 |
+| 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更与 harness 状态；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。 |
 | 项目、会话与话题 | `POST /v1/projects`（列表随 `/v1/bootstrap` 与 `projects_changed` 下发）, `PATCH/DELETE /v1/projects/{project_id}`, `GET/PATCH/DELETE /v1/sessions/{session_id}`, `GET /v1/sessions/{session_id}/topics`, `PATCH /v1/sessions/{session_id}/topics/{topic_id}`, `POST /v1/sessions/{session_id}/clear\|history\|fork` | 项目管理、分页会话快照（`nextCursor`）、话题管理、历史截断重提与分叉。 |
 | 对话与路由 | `POST /chat`, `POST /chat/new`, `POST /chat/{session_id}/cancel`, `POST /v1/models/chat-route`, `GET /v1/workspace/files` | 幂等聊天提交与 SSE 流式响应、显式取消、实时模型/推理强度切换、按会话或话题解析工作区文件。 |
 | 上下文与记忆 | `POST /context/read`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `POST /memory/operator`, `POST /memory/artifacts/snapshots`, `GET /memory/artifacts/snapshots/{snapshot_id}/content`, `GET /memory/evidence/{evidence_id}/source` | 源码分页、工作上下文检查、证据记忆运维与原始字节传输。 |

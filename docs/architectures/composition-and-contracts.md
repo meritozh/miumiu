@@ -22,7 +22,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 | `execution`, `harness`, `work` | 模型预算预留与结算、Harness 能力与原生回执、版本化 Work 命令/授权/结果 | 宿主签发执行租约、选择 Harness、提交效果并结算用量。 |
 | `session`, `run`, `topic`, `context`, `working_context`, `memory` | 会话事件、运行输入与工具回执、话题状态、源码分页、单次运行 pin 与记忆推理 | `SessionRuntime` 与 `RunEngine` 投影持久事实；上下文与记忆模块读取时核对访问权与最新源码版本。 |
 | `graph`, `extensions`, `mcp` | 图规划与节点执行请求、效果不确定性、Skill 发现与 MCP 工具调用 | `GraphEngine` 持久化恢复决策；工作流、扩展与 MCP 管理器各自持有执行资源。 |
-| `daemon`, `log`, `progress` | 守护进程协议类型、日志查询与任务/子 Agent 观测 | 由存储、追踪、指标、任务与子 Agent 组件发布，HTTP 与桌面端共享同一视图。 |
+| `daemon`, `log` | 守护进程协议类型与日志查询 | 由存储与追踪组件发布，HTTP 与桌面端共享同一视图。 |
 
 ## 能力作用域（`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`）
 

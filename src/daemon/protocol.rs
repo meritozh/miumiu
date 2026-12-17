@@ -5,10 +5,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
-use miumiu_contracts::progress::{TaskEvent, TaskInfo};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::subagent::{SubAgentEvent, SubAgentInfo};
 use crate::features::FeatureSnapshot;
 use crate::llm::registry::{KeySource, ModelSource};
 use crate::llm::types::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig};
@@ -246,8 +244,6 @@ pub struct DaemonBootstrap {
     #[serde(default)]
     pub projects: Vec<ProjectRecord>,
     pub sessions: Vec<ChatSessionSummary>,
-    pub tasks: Vec<TaskInfo>,
-    pub sub_agents: Vec<SubAgentInfo>,
     pub providers: Vec<ProviderSummary>,
     pub models: Vec<ModelSummary>,
     pub chat_route: Option<RouteConfig>,
@@ -414,8 +410,6 @@ pub struct LimitQuery {
 pub enum DaemonEventPayload {
     Conversation(ConversationEvent),
     TopicUpdated(TopicUpdatedEvent),
-    Task(TaskEvent),
-    SubAgent(SubAgentEvent),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
     ProjectsChanged(Vec<ProjectRecord>),
     SessionsChanged(Vec<ChatSessionSummary>),
