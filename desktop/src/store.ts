@@ -357,14 +357,12 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
   } else if (payload.event === "resync_required") {
     const sid = activeSessionId();
     if (sid) {
-      void loadSessionTurns(sid);
-      void loadSessionTopics(sid);
+      void loadSessionView(sid);
     }
   } else if (payload.event === "conversation" && payload.value) {
     const conv = payload.value as ConversationEvent;
     if (conv.session_id === activeSessionId() && conv.event === "turn_completed" && streamingSessionId() !== conv.session_id) {
-      void loadSessionTurns(conv.session_id);
-      void loadSessionTopics(conv.session_id);
+      void loadSessionView(conv.session_id);
     }
   }
 }
@@ -380,6 +378,12 @@ async function loadSessionTopics(sessionId: string): Promise<void> {
   } catch {
     // Keep current view if topic snapshot fails transiently
   }
+}
+
+/** Topics first: a turn's artifacts resolve against the workspace of the active topic. */
+async function loadSessionView(sessionId: string): Promise<void> {
+  await loadSessionTopics(sessionId);
+  await loadSessionTurns(sessionId);
 }
 
 async function loadSessionTurns(sessionId: string): Promise<void> {
@@ -440,7 +444,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
   if (initialSessionId) {
     stopEventStream?.();
     stopEventStream = bridge.subscribeEvents(initialSessionId, handleRuntimeBridgeEvent);
-    await Promise.all([loadSessionTurns(initialSessionId), loadSessionTopics(initialSessionId)]);
+    await loadSessionView(initialSessionId);
   }
 }
 
@@ -487,7 +491,7 @@ export async function selectSession(sessionId: string): Promise<void> {
     stopEventStream = bridge.subscribeEvents(sessionId, handleRuntimeBridgeEvent);
   }
   await withErrorToast(async () => {
-    await Promise.all([loadSessionTurns(sessionId), loadSessionTopics(sessionId)]);
+    await loadSessionView(sessionId);
     if (inspectorOpen()) await refreshWorkspaceFiles();
   });
 }
@@ -559,6 +563,10 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
   switch (ev.type) {
     case "request_started":
       activeRequestId.set(ev.requestId);
+      streamAdmitted = true;
+      break;
+    case "replay":
+      streamAdmitted = true;
       break;
     case "text_delta":
       if (typeof ev.data === "string") streamingText.update((t) => t + ev.data);
@@ -583,18 +591,24 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
   }
 }
 
+// Set once the daemon has accepted the current turn (request_started or replay); until
+// then a failure leaves the user's draft in place.
+let streamAdmitted = false;
+
 async function runStreamingTurn(
   sid: string,
   text: string,
   attachments: AttachmentRef[],
   beforeStart: () => void,
   run: () => Promise<void>,
+  restoreDraft: () => void,
 ): Promise<void> {
   const routeError = missingChatRouteError();
   if (routeError) {
     showError(routeError);
     return;
   }
+  streamAdmitted = false;
   batch(() => {
     beforeStart();
     streamingSessionId.set(sid);
@@ -608,12 +622,13 @@ async function runStreamingTurn(
   try {
     await run();
   } catch (err) {
+    if (!streamAdmitted) restoreDraft();
     showError(err);
   } finally {
     resetStreamingState();
     if (activeSessionId() === sid) {
       await withErrorToast(async () => {
-        await Promise.all([loadSessionTurns(sid), loadSessionTopics(sid)]);
+        await loadSessionView(sid);
         if (inspectorOpen()) await refreshWorkspaceFiles();
       });
     }
@@ -687,22 +702,16 @@ export async function sendMessage(): Promise<void> {
       if (target?.topicId) payload.topicId = target.topicId;
       if (target?.replyToItemId) payload.replyToItemId = target.replyToItemId;
       await bridge.sendMessage(sid, payload, handleChatStreamEvent);
-      const now = Date.now();
-      sessions.update((prev) =>
-        sortSessions(
-          prev.map((s) =>
-            s.session_id === sid
-              ? {
-                  ...s,
-                  preview: text || s.preview,
-                  turn_count: s.turn_count + 1,
-                  updated_at_ts: now,
-                  title: s.title === "New Chat" && text ? text.slice(0, 48) : s.title,
-                }
-              : s,
-          ),
-        ),
-      );
+    },
+    () => {
+      // Only if the composer is still empty: the user may have started a new draft.
+      if (composerText() === "" && pendingAttachments().length === 0) {
+        batch(() => {
+          composerText.set(text);
+          pendingAttachments.set(attachments);
+          replyTarget.set(target);
+        });
+      }
     },
   );
 }
@@ -745,6 +754,12 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
     async () => {
       await bridge.truncateSession(sid, turn.runId);
       await bridge.sendMessage(sid, { text: nextText, attachments }, handleChatStreamEvent);
+    },
+    () => {
+      // The edit failed before admission: reopen the editor with the text. (A failure
+      // after the truncate already removed the later turns; reloading shows that.)
+      editingRunId.set(turn.runId);
+      editingText.set(nextText);
     },
   );
 }

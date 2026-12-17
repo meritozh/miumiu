@@ -9,6 +9,8 @@ interface StubOptions {
   initialTurns?: Record<string, unknown>[];
   initialTopics?: Record<string, unknown>[];
   initialFocusTopicId?: string | null;
+  /** The daemon refuses the message before admitting it (e.g. HTTP 503). */
+  sendRejected?: boolean;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -183,6 +185,7 @@ function createNativeStubs(opts: StubOptions) {
             replyToItemId?: string;
           };
           sentMessages.push({ sessionId, ...payload });
+          if (opts.sendRejected) throw new Error("daemon returned HTTP 503 Service Unavailable");
           return JSON.stringify({ requestId: "req-1", replay: false });
         },
       },
@@ -307,6 +310,16 @@ test("blocks message submission without clearing composer when provider is authe
   await app.press("id:send-btn");
   expect(stubs.getSentMessages().length).toBe(1);
   expect(stubs.getSentMessages()[0].text).toBe("Hello before route");
+});
+
+test("a message the daemon refuses before admission stays in the composer", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false, sendRejected: true });
+  await app.waitFor("id:composer-input");
+  await app.type("id:composer-input", "Keep this draft");
+  await app.press("id:send-btn");
+  await app.waitFor("daemon returned HTTP 503 Service Unavailable");
+  expect(stubs.getSentMessages().length).toBe(1);
+  await app.waitFor("Keep this draft");
 });
 
 test("displays topic badges, reply-to-topic composer pill, and inspector workspace override", async () => {
