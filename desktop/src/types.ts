@@ -164,8 +164,6 @@ export type ConversationItemContent =
   | { type: "assistant_message"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; tool_call_id: string; tool_name: string; category: string; summary: string }
-  | { type: "command"; command: string; output: string; exit_code: number | null }
-  | { type: "workflow"; name: string; output: unknown }
   | { type: "notice"; level: "info" | "warning" | "error"; text: string };
 
 export interface ConversationItemRecord {

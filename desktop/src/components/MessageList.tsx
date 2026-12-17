@@ -171,14 +171,8 @@ function ProcessItemRow(props: { item: ConversationItemRecord }) {
       </View>
     );
   }
-  if (c.type === "command") {
-    return <Text class="text-[12px] font-mono text-muted-foreground">$ {c.command}</Text>;
-  }
   if (c.type === "notice") {
     return <Text class="text-[12px] text-muted-foreground">{c.text}</Text>;
-  }
-  if (c.type === "workflow") {
-    return <Text class="text-[12px] text-muted-foreground">Workflow: {c.name}</Text>;
   }
   return <View />;
 }

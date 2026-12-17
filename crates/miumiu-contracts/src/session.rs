@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use crate::llm::TokenUsage;
 use miumiu_core::RunKind;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,15 +102,6 @@ pub enum ConversationItemContent {
         tool_name: String,
         category: ToolCategory,
         summary: String,
-    },
-    Command {
-        command: String,
-        output: String,
-        exit_code: Option<i64>,
-    },
-    Workflow {
-        name: String,
-        output: Value,
     },
     Notice {
         level: NoticeLevel,

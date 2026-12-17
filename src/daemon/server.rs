@@ -66,7 +66,6 @@ const DEFAULT_GRAPH_RECORD_LIMIT: usize = 256;
 const MAX_GRAPH_RECORD_LIMIT: usize = 512;
 const MAX_GRAPH_ID_BYTES: usize = 256;
 const MAX_GRAPH_GOAL_BYTES: usize = 32 * 1024;
-const MAX_GRAPH_DESCRIPTION_BYTES: usize = 32 * 1024;
 
 #[derive(Debug)]
 pub(super) struct ApiError(pub StatusCode, pub Value);
@@ -1013,131 +1012,6 @@ fn claim_operation(
             }
         }
     }
-}
-
-async fn session_notice_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(session_id): Path<String>,
-    Json(request): Json<crate::daemon::protocol::SessionNoticeRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    use crate::runtime::conversation::{
-        ConversationItemContent, ConversationStatus, ConversationTurnRecord,
-    };
-    validate_text("notice", &request.text, MAX_GRAPH_DESCRIPTION_BYTES)?;
-    let session = open_history_session(&runtime, &session_id, false).await?;
-    let _guard = session.lock_operation().await;
-    let mut turn = ConversationTurnRecord::new(
-        &session_id,
-        uuid::Uuid::new_v4().to_string(),
-        crate::runtime::run::RunKind::Task,
-        "",
-    );
-    turn.status = ConversationStatus::Completed;
-    turn.completed_at_ts = Some(current_timestamp());
-    turn.items[0].content = ConversationItemContent::Notice {
-        level: request.level,
-        text: request.text,
-    };
-    runtime
-        .store
-        .upsert_conversation_turn(&turn)
-        .await
-        .map_err(|e| ApiError::internal("persistNotice", &e))?;
-    Ok(Json(turn))
-}
-
-async fn session_command_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(session_id): Path<String>,
-    Json(request): Json<crate::daemon::protocol::SessionCommandRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    use crate::daemon::protocol::SessionCommand;
-    use crate::runtime::conversation::{ConversationItemContent, ConversationItemRecord, ConversationStatus, ConversationTurnRecord};
-    use crate::runtime::run::RunKind;
-    validate_identifier("operationId", &request.operation_id)?;
-    let (kind, input, content) = match &request.command {
-        SessionCommand::Shell { input } => {
-            validate_text("shell input", input, MAX_GRAPH_GOAL_BYTES)?;
-            let cmd = input.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty())
-                .ok_or_else(|| ApiError::bad_request("shell input must start with ! and include a command"))?;
-            (RunKind::Task, input.clone(), ConversationItemContent::Command { command: cmd.to_string(), output: String::new(), exit_code: None })
-        }
-        SessionCommand::Workflow { name } => {
-            validate_identifier("workflow name", name)?;
-            (RunKind::Workflow, format!("/workflow {name}"), ConversationItemContent::Workflow { name: name.clone(), output: Value::Null })
-        }
-        SessionCommand::GraphSnapshot { run_id, input } => {
-            validate_identifier("graph run", run_id)?;
-            validate_text("input", input, MAX_GRAPH_GOAL_BYTES)?;
-            (RunKind::Workflow, input.clone(), ConversationItemContent::Workflow { name: "Graph workflow".into(), output: Value::Null })
-        }
-    };
-    let session = open_history_session(&runtime, &session_id, false).await?;
-    let _guard = lock_session_history(&session)?;
-    let claimed = claim_operation(&runtime, "daemon.session_commands", &request.operation_id, &json!({ "sessionId": session_id, "command": request.command }))
-        .map_err(|e| ApiError::conflict(e.to_string()))?;
-    match runtime.store.get_conversation_turn(&session_id, &request.operation_id).await.map_err(|e| ApiError::internal("readSessionCommand", &e))? {
-        Some(turn) => {
-            if turn.run_kind != kind || !turn.items.iter().any(|i| matches!(&i.content, ConversationItemContent::UserMessage { text, .. } if text == &input)) {
-                return Err(ApiError::conflict("operationId belongs to another command"));
-            }
-            if matches!(turn.status, ConversationStatus::Running | ConversationStatus::Interrupted) {
-                return Err(ApiError::conflict("command has no durable completion; inspect its operation receipt before retrying"));
-            }
-            return Ok(Json(turn));
-        }
-        None if !claimed => return Err(ApiError::conflict("command original is unavailable; this operationId cannot be dispatched again")),
-        None => {}
-    }
-    let mut turn = ConversationTurnRecord::new(&session_id, &request.operation_id, kind, input);
-    turn.items.push(ConversationItemRecord {
-        source: None, item_id: format!("{}:1", request.operation_id), sequence: 1, revision: 1,
-        status: ConversationStatus::Running, started_at_ts: turn.started_at_ts, completed_at_ts: None, content,
-    });
-    runtime.store.upsert_conversation_turn(&turn).await.map_err(|e| ApiError::internal("claimSessionCommand", &e))?;
-
-    let execution: anyhow::Result<()> = async {
-        match &request.command {
-            SessionCommand::Shell { input } => {
-                let response = execute_tool_request(&runtime, &session, ToolExecuteRequest {
-                    operation_id: request.operation_id.clone(), session_id: session_id.clone(),
-                    tool: "shell".to_string(), input: json!({ "command": input[1..].trim() }),
-                })
-                .await
-                .map_err(|ApiError(status, _)| anyhow::anyhow!("tool operation returned HTTP {status}; inspect its operation receipt"))?;
-                if let ConversationItemContent::Command { output, exit_code, .. } = &mut turn.items[1].content {
-                    *output = [response.result.output["stdout"].as_str().unwrap_or_default(), response.result.output["stderr"].as_str().unwrap_or_default()].join("\n");
-                    *exit_code = response.result.output["exit_code"].as_i64();
-                }
-                anyhow::ensure!(response.result.success, "{}", response.result.error.unwrap_or_else(|| "shell command failed".to_string()));
-                anyhow::ensure!(
-                    response.result.output["success"].as_bool().unwrap_or(false),
-                    "{}",
-                    response.result.output["exit_code"].as_i64().map(|c| format!("exited with code {c}")).unwrap_or_else(|| "ended without an exit code".into())
-                );
-            }
-            SessionCommand::Workflow { name } => {
-                let output = runtime.workflow_runner()?.run_rhai(name).await?;
-                if let ConversationItemContent::Workflow { output: stored, .. } = &mut turn.items[1].content { *stored = output; }
-            }
-            SessionCommand::GraphSnapshot { run_id, .. } => {
-                let query = GraphRunDetailQuery { after_event: None, events_limit: Some(50), node_executions_limit: Some(50), effects_limit: Some(50) };
-                let value = graph_run_detail(&runtime, run_id, query).map_err(|ApiError(status, _)| anyhow::anyhow!("graph snapshot returned HTTP {status}"))?;
-                if let ConversationItemContent::Workflow { output, .. } = &mut turn.items[1].content { *output = value; }
-            }
-        }
-        Ok(())
-    }.await;
-
-    let now = current_timestamp();
-    turn.status = if execution.is_ok() { ConversationStatus::Completed } else { ConversationStatus::Failed };
-    turn.error = execution.err().map(|e| sanitize_error(&e));
-    turn.completed_at_ts = Some(now);
-    turn.items[1].status = turn.status;
-    turn.items[1].revision += 1;
-    turn.items[1].completed_at_ts = Some(now);
-    runtime.store.upsert_conversation_turn(&turn).await.map_err(|e| ApiError::internal("completeSessionCommand", &e))?;
-    Ok(Json(turn))
 }
 
 async fn tool_call_handler(
@@ -3167,8 +3041,6 @@ impl ChatServer {
             .route("/v1/sessions/{session_id}/topics", get(list_session_topics_handler))
             .route("/v1/sessions/{session_id}/topics/{topic_id}", patch(update_session_topic_handler))
             .route("/v1/sessions/{session_id}/runs/{run_id}/working-context", get(working_context_handler))
-            .route("/v1/sessions/{session_id}/commands", post(session_command_handler))
-            .route("/v1/sessions/{session_id}/notices", post(session_notice_handler))
             .route("/v1/sessions/{session_id}/clear", post(session_clear_handler))
             .route("/v1/sessions/{session_id}/history", post(session_history_handler))
             .route("/v1/sessions/{session_id}/fork", post(fork_session_handler))
@@ -3244,8 +3116,8 @@ mod tests {
     use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient, OwnedAgentEvents};
     use crate::daemon::protocol::{
         ContextTextRequest, ContextTextResponse, ControlStatus, DaemonBootstrap,
-        GraphConstraintsRequest, ModelRouteRequest, ProviderSettingsPatch, SessionCommand,
-        SessionCommandRequest, SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
+        GraphConstraintsRequest, ModelRouteRequest, ProviderSettingsPatch,
+        SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
         SessionSnapshot, SettingsSnapshot, SetupResponse, ToolExecuteRequest, ToolExecuteResponse,
         UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
         WorkingContextView, MAX_RUNTIME_EVENT_BYTES, MAX_SESSION_PAGE_BYTES,
@@ -3821,17 +3693,11 @@ mod tests {
                 operation_id: "direct-effect-once".into(), session_id: "default".into(),
                 tool: "shell".into(), input: json!({ "command": command }),
             };
-            let session_cmd = SessionCommandRequest {
-                operation_id: "session-effect-once".into(),
-                command: SessionCommand::Shell { input: format!("!{command}") },
-            };
             assert!(execute_tool_handler(State(runtime.clone()), Json(direct.clone())).await.is_ok());
-            assert!(session_command_handler(State(runtime.clone()), Path("default".into()), Json(session_cmd.clone())).await.is_ok());
-            assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "xx");
+            assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
             assert!(session_clear_handler(State(runtime.clone()), Path("default".into())).await.is_ok());
             assert!(matches!(execute_tool_handler(State(runtime.clone()), Json(direct)).await, Err(ApiError(StatusCode::CONFLICT, _))));
-            assert!(matches!(session_command_handler(State(runtime.clone()), Path("default".into()), Json(session_cmd)).await, Err(ApiError(StatusCode::CONFLICT, _))));
-            assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "xx");
+            assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
         } else {
             let disabled = execute_tool_handler(State(runtime.clone()), Json(ToolExecuteRequest {
                 operation_id: "disabled-shell".into(), session_id: "default".into(),

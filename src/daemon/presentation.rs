@@ -87,14 +87,6 @@ fn item_preview(item: &ConversationItemRecord, session: &str, run: &str) -> Conv
         | ConversationItemContent::Reasoning { text }
         | ConversationItemContent::Notice { text, .. } => *text = preview_text(text, &source),
         ConversationItemContent::ToolCall { summary, .. } => *summary = preview_text(summary, &source),
-        ConversationItemContent::Command { command, output, .. } => {
-            *command = preview_text(command, &source);
-            *output = preview_text(output, &source);
-        }
-        ConversationItemContent::Workflow { name, output } => {
-            *name = preview_text(name, &source);
-            *output = preview_value(output, &source);
-        }
     }
     cloned
 }

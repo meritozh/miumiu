@@ -387,28 +387,6 @@ pub struct ToolExecuteResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionCommandRequest {
-    pub operation_id: String,
-    pub command: SessionCommand,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum SessionCommand {
-    Shell { input: String },
-    Workflow { name: String },
-    GraphSnapshot { run_id: String, input: String },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionNoticeRequest {
-    pub text: String,
-    pub level: crate::runtime::conversation::NoticeLevel,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionHistoryRequest {
     Undo,

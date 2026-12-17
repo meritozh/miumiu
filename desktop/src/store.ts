@@ -211,13 +211,6 @@ export const sessionRunActivity = computed<
           label: `${call.content.tool_name}: ${call.content.summary}`.trim(),
           elapsedMs: turn.elapsedMs,
         });
-      } else if (call.content.type === "command") {
-        rows.push({
-          runId: turn.runId,
-          status: call.status,
-          label: `$ ${call.content.command}`.trim(),
-          elapsedMs: turn.elapsedMs,
-        });
       }
     }
   }

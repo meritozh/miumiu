@@ -1219,16 +1219,13 @@ fn conversation_preview(turn: &ConversationTurnRecord) -> Option<&str> {
         .iter()
         .rev()
         .find_map(|item| match &item.content {
-            ConversationItemContent::AssistantMessage { text }
-            | ConversationItemContent::Command { output: text, .. }
-                if !text.trim().is_empty() =>
+            ConversationItemContent::AssistantMessage { text } if !text.trim().is_empty() =>
             {
                 Some(text.as_str())
             }
             ConversationItemContent::ToolCall { summary, .. } if !summary.trim().is_empty() => {
                 Some(summary.as_str())
             }
-            ConversationItemContent::Workflow { output, .. } => output.as_str(),
             ConversationItemContent::Notice { text, .. } if !text.trim().is_empty() => {
                 Some(text.as_str())
             }
