@@ -1012,7 +1012,7 @@ impl SessionAgent {
         }
         run.begin_step(RunPhase::Commit)?;
         if self.store.work_session_owner(&self.session_id)?.is_none() {
-            self.store.ensure_chat_session(&self.session_id, "chat").await?;
+            self.store.record_chat_activity(&self.session_id).await?;
         }
         run.complete_step()?;
         result?;
@@ -2086,6 +2086,38 @@ mod tests {
         }).await.unwrap();
         assert!(report.fully_drained && report.pending_jobs == 0);
         worker.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restart_keeps_session_order_and_does_not_revive_deleted_sessions() {
+        use crate::runtime::store::ChatSessionSummary;
+        use mmdb::context::HistoryKind;
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&temp).await;
+        for id in ["older", "newer"] {
+            runtime.store.record_chat_activity(id).await.unwrap();
+            let run = RunContext::chat(id, runtime.feature_snapshot());
+            runtime.context.append(&run, format!("{id}-seed"), HistoryKind::Notice, serde_json::json!({"seed": id})).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let listed = |sessions: Vec<ChatSessionSummary>| -> Vec<(String, u64)> {
+            sessions.into_iter().filter(|s| s.session_id != "default").map(|s| (s.session_id, s.updated_at_ts)).collect()
+        };
+        let before = listed(runtime.store.list_chat_sessions(10).await.unwrap());
+        assert_eq!(before.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["newer", "older"]);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+        drop(runtime);
+
+        let runtime = build_runtime(&temp).await;
+        assert_eq!(listed(runtime.store.list_chat_sessions(10).await.unwrap()), before);
+        assert!(runtime.store.delete_session("older").await.unwrap());
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+        drop(runtime);
+
+        let runtime = build_runtime(&temp).await;
+        assert_eq!(listed(runtime.store.list_chat_sessions(10).await.unwrap()), before[..1].to_vec());
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

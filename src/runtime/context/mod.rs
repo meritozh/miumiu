@@ -312,7 +312,7 @@ impl ContextCoordinator {
             parts: parts.clone(),
             turn: turn.clone(),
         })?;
-        self.runtime.ensure_chat_session(&run.session_id, "chat").await?;
+        self.runtime.record_chat_activity(&run.session_id).await?;
         let receipt = self
             .append_with_sources(
                 &run,

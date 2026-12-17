@@ -339,20 +339,31 @@ impl RuntimeStore {
         anyhow::bail!("internal session allocation is busy")
     }
 
+    /// Creates the chat session record when it is missing; an existing record is left as is.
     pub async fn ensure_chat_session(&self, session_id: &str, source: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
+        if self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?.is_some() {
+            return Ok(());
+        }
         let now = now_u64();
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &ChatSessionRecord {
+            session_id: session_id.to_string(),
+            title: None,
+            project_id: None,
+            source: source.to_string(),
+            created_at_ts: now,
+            updated_at_ts: now,
+        })
+    }
+
+    /// Records activity in a chat session: creates the record when missing and moves
+    /// `updated_at_ts`, which orders the session list, to now.
+    pub async fn record_chat_activity(&self, session_id: &str) -> anyhow::Result<()> {
+        self.ensure_chat_session(session_id, "chat").await?;
         let mut session = self
             .get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?
-            .unwrap_or(ChatSessionRecord {
-                session_id: session_id.to_string(),
-                title: None,
-                project_id: None,
-                source: source.to_string(),
-                created_at_ts: now,
-                updated_at_ts: now,
-            });
-        session.updated_at_ts = now;
+            .ok_or_else(|| anyhow::anyhow!("session '{session_id}' missing after ensure"))?;
+        session.updated_at_ts = now_u64();
         self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &session)
     }
 
@@ -405,7 +416,7 @@ impl RuntimeStore {
         mutations.push(turn_view_changed(session_id));
         self.state.apply_namespaced(mutations)?;
         if ensure_session {
-            self.ensure_chat_session(session_id, "chat").await?;
+            self.record_chat_activity(session_id).await?;
         }
         Ok(())
     }

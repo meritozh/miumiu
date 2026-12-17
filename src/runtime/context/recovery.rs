@@ -472,9 +472,6 @@ impl ContextCoordinator {
                 })
                 .await?;
             for session_id in sessions.sessions {
-                if self.runtime.is_chat_session(&session_id)? {
-                    self.runtime.ensure_chat_session(&session_id, "chat").await?;
-                }
                 let mut pending_messages = BTreeMap::new();
                 let mut pending_tools = BTreeMap::new();
                 let mut cursor = 0;
