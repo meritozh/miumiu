@@ -1807,10 +1807,30 @@ async fn event_stream_handler(
                     BroadcastStep::Skip => continue,
                     BroadcastStep::Closed => break,
                 };
-                sequence = sequence.saturating_add(1);
-                let event = presentation::runtime_event(sequence, payload);
-                let Ok(data) = serde_json::to_string(&event) else { continue };
-                if tx.send(Ok(Event::default().event("runtime").data(data))).await.is_err() {
+                // A finished turn changes the session's title, preview, count and
+                // status, so the session list the client shows follows it.
+                let turn_finished = matches!(
+                    &payload,
+                    DaemonEventPayload::Conversation(crate::runtime::conversation::ConversationEvent::TurnCompleted { .. })
+                );
+                let mut payloads = vec![payload];
+                if turn_finished {
+                    match owner.store.list_chat_sessions(100).await {
+                        Ok(sessions) => payloads.push(DaemonEventPayload::SessionsChanged(sessions)),
+                        Err(error) => tracing::warn!(%error, "listing sessions after a finished turn"),
+                    }
+                }
+                let mut closed = false;
+                for payload in payloads {
+                    sequence = sequence.saturating_add(1);
+                    let event = presentation::runtime_event(sequence, payload);
+                    let Ok(data) = serde_json::to_string(&event) else { continue };
+                    if tx.send(Ok(Event::default().event("runtime").data(data))).await.is_err() {
+                        closed = true;
+                        break;
+                    }
+                }
+                if closed {
                     break;
                 }
             }
@@ -3850,6 +3870,20 @@ mod tests {
         let admitted = server.client.admit_chat(&session_id, &sub).await.unwrap();
         let routed_topic = admitted["request"]["run"]["topicId"].as_str().unwrap();
         assert_eq!(routed_topic, topic_a.topic_id.to_string());
+
+        // The turn ends (the stub provider fails it), and the session list follows.
+        let mut saw_sessions = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(ev))) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await {
+                if let DaemonEventPayload::SessionsChanged(sessions) = ev.payload {
+                    assert!(sessions.iter().any(|s| s.session_id == session_id && s.turn_count >= 1));
+                    saw_sessions = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_sessions, "a finished turn must stream sessions_changed");
 
         // Unknown topicId on /chat returns 400
         let mut bad_sub = ChatSubmission::new("Bad anchor".into(), "Bad anchor".into());
