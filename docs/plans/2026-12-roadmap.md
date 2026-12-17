@@ -1,0 +1,301 @@
+# MiuMiu 精简与演进计划（2026-12）
+
+状态：草案，等 owner 确认后从 Phase 0 开工。基线 `main` @ `f934105`。遵循[项目开发准则](../../CONTRIBUTING.md)。
+
+标注：【实测】本机运行观察；【代码】读代码得出；【文档】外部文档、源码或 crates.io 注册表数据，本地未构建验证；【推断】推理得出。
+
+## 0. 依据
+
+### 0.1 基线（2026-12-17 实测）
+
+- `bash tools/verify-architecture.sh`（mmdb、workspace、minimal、research）全部通过；主库 265 个测试。
+- `bash tools/verify-architecture.sh desktop` 全部通过，其中 `desktop_mvp` 4 个测试。
+- `bundle-minimal` 的 lib test 构建有 39 条 unused/dead-code 警告。
+- `nsh check` 失败：mise 安装的 nsh CLI 是 0.9.0（`latest`，未固定），它把原生 crate 的 nsh-core 改写为 `=0.9.0`，而该版本把 `set_clipboard` 改名为 `set_clipboard_text`。
+- `tools/verify-architecture.sh` 没有执行权限（100644）。
+
+### 0.2 Owner 决定（2026-12-17）
+
+1. MMDB 持有一切需要持久化的东西：会话历史、中间状态、从历史提炼的记忆。
+2. 记忆不存一切，只存「知识」和「个人信息」。
+3. 内置一个自定义、高扩展性的 harness，用来对接和定义以后的各种工作流。
+4. 通过 ACP 驱动外部 harness，例如 Codex、Claude Code、Antigravity。
+5. 除界面外全部用 Rust 实现；积极复用社区库和成熟方案。
+6. 目前没有具体工作流，真正用起来后再探索和扩展。
+7. 清除会话时，从中提炼的记忆跟着失效。
+8. 导入的记忆产物（collection/snapshot/passage）不需要。
+9. 外部 agent 的权限管理参考 T3 Code。
+10. 「高扩展性」指架构上的接口扩展点清晰且丰富，不要求运行时动态扩展。
+11. 可以大胆删除现有代码，只要判断不再需要。
+
+### 0.3 本计划提出、尚未确认的设计
+
+- 在 `crates/mmdb` 历史中加入「轮次」作为轮次状态的唯一主人（§4 M2）。
+- 不为「步骤」单独建记录：一个步骤就是一条带类型化序号的 assistant 消息。这与 2026-11-25 记录的 MMDB 设计（步骤 = 一次模型请求的独立记录）不同。
+
+## 1. 目标形态
+
+```text
+Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适配）
+                                              │
+                    composition root（编译期装配，唯一构造位置）
+                                              │
+  ┌───────────── Harness 层 ───────────────────────────────────────────┐
+  │ run_agent_call ─▶ AttemptCoordinator ─▶ HarnessDriver               │
+  │                     │ 权限：RuntimeMode/InteractionMode（参照 T3）   │
+  │                     ├─ BuiltinDriver（内置 agent loop + 工具）       │
+  │                     └─ AcpDriver（每个外部 agent 是一条配置）         │
+  │ 调用方：聊天轮次、Work 回合、delegate、图 Agent 节点                  │
+  └─────────────────────────────────────────────────────────────────────┘
+                                              │
+  MMDB：StateStore（执行状态）+ Database（历史/轮次/记忆），每个事实一个写入者
+```
+
+- **持久化**：运行产生的一切都进 MMDB，每个事实只有一个写入者。用户编写的东西仍是文件：`config.json`、skills、密钥、git worktree。两个根目录保留，用现有的幂等 outbox 衔接。
+- **记忆**：一种记录 `Memory { kind: Knowledge | Personal, scope: 全局 | 项目, statement, sources }`，来源钉在历史原始记录上，不复制原文。
+- **扩展**：编译期 trait 接口加组合根装配（§2），不做运行时插件。
+
+## 2. 扩展点（编译期接口）
+
+规则：每个接口由一个模块拥有；新增实现只在组合根装配；测试替身算第二个适配器（AGENTS.md）。「现有实现」按 `rg 'impl <Trait> for'` 统计【代码】。下表中「新增一个」指新增一种实现需要改动的地方。
+
+| 扩展点 | 位置 | 现有实现 | 新增一个 | 处理 |
+| --- | --- | --- | --- | --- |
+| 模型客户端 `ModelClient` | `crates/miumiu-contracts/src/model.rs:580` | `AnthropicModel`、`OpenAiResponsesModel`（含 Codex 订阅模式）、`MockModel` 等测试替身 | 一个 impl 加 provider 描述表的一行 | 保留，作为 provider 的唯一接口 |
+| Provider 包装 `ProviderModel` → `LlmAdapter` | `contracts/src/model.rs:72`、`src/llm/providers/mod.rs:89` | `ProviderModel` 有 3 个包装（Anthropic/OpenAi/Codex Adapter）；`LlmAdapter` 是对它的泛型实现，另有 2 个测试替身 | — | 合并进 `ModelClient`：两层叠在同一个变化点上；测试替身改用 `MockModel`（llm-2） |
+| 模型路由 `LlmRouterTrait` | `src/llm/router.rs:228` | `LlmRouter` 与 3 个测试替身 | — | 保留（测试替身是真实的第二个适配器） |
+| Harness 驱动 `HarnessDriver` | 新增，替代 `src/harness/drivers/mod.rs` 的 `ExternalDriver` 枚举和 coordinator 里的分支 | Builtin、ACP | 实现 trait 并在组合根注册；新增一个 ACP agent 只需加配置 | 新增。这是「换一种方式跑 agent 回合」的唯一接口 |
+| 工具 `ToolHandler` | `src/tools/types.rs:167` | 内置工具、MCP 工具、skill 脚本 | 实现 trait 并在 `ToolRegistry` 注册 | 保留。由 `ToolRegistry` 在注册时校验名称和 schema |
+| 记忆提炼 `MemoryDistiller` | 新增，替代 `MemoryInference`（`contracts/src/memory.rs:545`，生产实现 `LlmMemoryInference` 从未被调用）和只在测试中实现的 `ModelCompletion` | LLM 提炼器、测试替身 | 实现 trait | 新增 |
+| 话题路由 `TopicClassifier` | `src/runtime/topic/router.rs:106` | `LlmTopicClassifier`、`RuleTopicClassifier` | 实现 trait | 保留 |
+| 图节点执行 `GraphNodeExecutor` | `contracts/src/graph/executor.rs:71` | `RuntimeGraphExecutor` 与多个测试替身 | 实现 trait | 保留；节点改为有类型（§5 H5） |
+| 图规划 `GraphPlanner` | `contracts/src/graph/planner.rs:90` | `LlmGraphPlanner`（Work goal 模式）与 2 个测试替身 | 实现 trait | 保留，只给 Work 用 |
+| 执行授权 `ExecutionAuthority` | `contracts/src/execution.rs:42` | 只有 `WorkAuthority`，没有测试替身 | — | 与 AGENTS.md「单一实现不设接口」冲突。H3 若需要第二种授权（聊天或 agent 调用）就保留并收窄，否则并入 Work |
+| 编译期装配 `Bundle` | `src/composition/bundle.rs:59` | standard、minimal、research | 一个 impl 加 Cargo feature | 保留；条件编译收回组合根 |
+| 桌面宿主 `DaemonHost` | `crates/miumiu-native/src/lib.rs:34` | `LocalDaemonHost`、测试替身 | 实现 trait | 保留 |
+| Agent loop `AgentLoop`/`LoopTurn` + `Bundle::agent_loop` | `contracts/src/agent_loop.rs:14-23` | `BuiltinLoop` 与 2 个测试替身；`LoopTurn` 只有 `BoundTurn`；没有任何 bundle 覆盖 `agent_loop` | — | 删掉 `Bundle::agent_loop` 钩子：「换一种方式跑 agent 回合」由 `HarnessDriver` 承担。`AgentLoop` 本身是否保留为 `BuiltinDriver` 的内部接口，在 H1 时按测试替身是否还有用决定 |
+| 权限策略 | 新增模块（纯函数，不设 trait） | — | — | 模式到行为的映射是数据（每个 ACP agent 一张表），不需要多态 |
+| 存储 | MMDB | — | — | 固定，不设存储 trait |
+
+目前每次扩展都要改好几处（散弹式修改），这几处要收拢：
+- 新增 provider：要改 `bundle.rs:122,148` 的字面量、`COMPILED_PROVIDERS`，以及 `miumiu-native/src/host.rs:291-302` 里复制的一份 provider 元数据。
+- 新增外部 agent：要改 `coordinator.rs:98-101`、`routing.rs:107`、`ledger/mod.rs:383-386`。
+- 新增工具：`registry.rs:98-106,131` 和 `agent_loop.rs:715-718` 里写死了工具名。
+
+## 3. 权限模型（参照 T3 Code）
+
+### 3.1 T3 Code 的做法【文档】
+
+出处：`pingdotgg/t3code` @ `bf9fc43`，MIT 许可。
+
+- **四档运行模式**（`packages/contracts/src/providerPolicy.ts`）：`approval-required` < `auto-accept-edits` < `auto` < `full-access`，有序比较，默认 `full-access`。
+- **交互模式**：`default` 或 `plan`。
+- **请求类型**：`command`、`file-read`、`file-change`、`mcp-elicitation`、`permission`。
+- **审批决定**：`accept`、`acceptForSession`、`acceptAlways`、`decline`、`cancel`。
+- **模式回退与上限**（`RuntimePolicy.ts` 的 `providerRuntimeMode`、`refuseAboveCeiling`）：provider 不支持所选模式时回退到 `approval-required`；可配置的上限 `maxRuntimeMode` 会拒绝高于它的模式，包括重启后恢复的运行。
+- **ACP 请求的判定**（`packages/provider-acp/src/server/clientPolicy.ts` 的 `acpOperationDisposition`、`acpMutationStaysInWorkspace`、`makeAcpClientPolicyGrants`），结果分为 allow、ask、deny：
+  - 读、搜索、思考：直接允许。
+  - `approval-required`：其余操作一律询问。
+  - `auto-accept-edits`：编辑、删除、移动只有在所有路径都落在工作区根目录内时才自动允许；路径先按符号链接解析成规范路径，解析不出的路径不会被批准。其余操作询问。
+  - `full-access`：允许。
+  - 执行命令的批准按回合或按会话记录。
+- **各 agent 的映射**：
+  - Codex：approvalPolicy 加 sandbox，从 `untrusted`+`readOnly` 到 `dangerFullAccess`（`CodexAdapter.ts` 的 `codexRuntimeModeTurnDefaults`）。
+  - Claude：permissionMode，plan 对应 `plan`，其余依次是 `default`、`acceptEdits`、`auto`、`bypassPermissions`（`ClaudeAdapter.ts` 的 `permissionModeForClaudeRuntimePolicy`）。
+  - Antigravity：ACP 会话模式 `default`、`auto_edit`、`auto`、`yolo`（`AntigravityAcpSupport.ts` 的 `antigravityPermissionMode`）。
+- **T3 自己的接入方式**：Codex 走它原生的 app-server 协议，Claude 走 Agent SDK，只有 Antigravity 等其它 agent 走 ACP。
+
+### 3.2 MiuMiu 的设计
+
+- **类型**：在 contracts 里定义 `RuntimeMode` 和 `InteractionMode`，取值与排序和 T3 相同。
+- **作用范围**：模式按会话设置，话题继承；也可以按 Work、按单次 agent 调用设置。子调用的模式不能高于父级。config 的 `maxRuntimeMode` 是全局上限。内置 harness 的聊天默认 `full-access`，与 T3 一致，也等同于现状：聊天轮次不设置 `approve_writes`，内置工具执行不经审批【代码】。外部 agent 和无人值守运行（Work）的默认模式另定（§9 第 4 问）：今天外部 agent 只能对固定提交做只读审阅，`full-access` 会让它们在真实工作区里不受限地写，这不是现状。
+- **能力与审批分开**：FeatureProfile 决定有哪些工具（能力上限），RuntimeMode 决定用工具时要不要问。
+- **内置 harness 怎么用这些模式**：按 `ToolEffectContract` 判定。
+  - `plan`：只暴露 `pure` 和 `read_only` 工具。
+  - `approval-required`：只读工具直接用，其余询问。
+  - `auto-accept-edits`：工作区内的文件编辑直接用，shell 和其它写操作询问。
+  - `full-access`：全部直接用。
+  - 内置 harness 没有独立的自动审阅者，所以不支持 `auto`，按 T3 的规则回退到 `approval-required`。
+- **ACP 怎么用这些模式**：
+  - 每个 agent 在配置里带一张「模式 → 会话模式」表，会话开始时用 `session/set_mode` 设置。
+  - agent 没有对应的会话模式时，照 T3 的做法停在会询问的模式（例如 `agy` 的 `default`），由我们回答它的权限请求。T3 的注释写明 `agy` CLI 拒绝 `yolo` 和 `auto_edit`（`AntigravityAcpSupport.ts` 的 `antigravityPermissionDisposition` 上方）。
+  - 只有当 agent 实际会比请求的模式更宽松时才拒绝运行。
+  - 收到 `session/request_permission` 时，用移植自 T3 的 Rust 判定函数回答 allow、ask 或 deny；ask 进入 harness 账本的审批队列（复用现有的 `ApprovalPhase`）。
+- **审批决定**：先支持 `accept`、`acceptForSession`、`decline`、`cancel`；`acceptAlways`（持久化规则）推迟。
+- **与模式无关的固定限制**：
+  - 内置**文件工具**一律拒绝读写 MiuMiu 数据目录和已知凭据路径；Work 编码回合的 cwd 是该 Work 自己的 worktree。
+  - 内置 **shell** 目前没有任何约束（`/bin/sh -lc`，`src/tools/process.rs:142-152`），它能读到 `config.json` 里的 API key。H2 中参照 Codex 的 Seatbelt 策略用 `sandbox-exec` 限制它（拒绝读数据目录和凭据），M4 再把密钥移进 Keychain。
+  - **ACP agent** 只受它自身的沙箱和所选模式约束，MiuMiu 管不到它的文件写入。
+- **会被替代的代码**：`HarnessSelection` 和 `AttemptScope` 里的 `read_only`、`approve_writes` 标志；`routing.rs:205-213` 对外部 agent 的只读限制；`work/harness.rs:67-68` 对编码 Work 的排除。上一版计划里「外部 agent 只读导出、只在 Work worktree 写」的默认值作废，改为由模式决定。
+- **风险**【文档】：ACP 适配器的编辑直接写盘，在 auto 和 full 模式下不会请求权限，这一点与 T3 相同。
+
+## 4. MMDB 线
+
+- **M0**（属于 Phase 1）：修好 StateStore 乐观锁：比较时把已删除记录当成不存在（`crates/mmdb/src/state.rs:272-280`）。
+- **M1 删除不改磁盘格式的部分**（属于 Phase 2，明细见 §6）：
+  - `src/` 一侧的 Dream/Lawyer 管线：`src/memory/{pipeline,inference,sources,recall}.rs`、memory worker、`TaskType::MemoryDream/MemoryLawyer` 及路由信任同步。config 中多余的 `memory_dream`、`memory_lawyer` 路由键要清理或被忽略。
+  - 导入产物的 daemon 路由和 CLI 命令；
+  - 证据提案、任务、导出等运维 CLI。
+  - 这些代码在生产中不运行，删掉后既不改变磁盘格式，也不影响 agent 现在的召回。
+  - 保留：harness 执行产物、桌面端每轮的工作区产物（这两样和「导入产物」不是一回事）。
+- **M2 轮次（提议，开工前确认）**：
+  - `HistoryInput.turn` 取 `Continue`、`Open`、`Close`，配合 `TurnState`。
+  - 只有打开这一轮的 run（或它的直接子 run）可以写入；维护未结束轮次的索引，可以按轮次列出工具调用。
+  - ContextCoordinator 是唯一开、关轮次的地方，用同一个 `close_turn` 决定最终状态。实时路径、账本重放、Work 恢复、启动恢复都调用它。
+  - 启动恢复只遍历未结束的轮次。
+  - 删掉 StateStore 中的 `runtime.conversation_turns`、`runtime.tool_calls*`。
+  - 直接调用工具的 API（`/v1/tools/execute`）改为自己开一个轮次。
+  - 「每个会话同时只能有一个打开的轮次」要等 H3 把子调用移进子会话后才启用。
+- **M3 记忆**：
+  - 同一次格式升级里删掉 MMDB 一侧：`crates/mmdb/src/memory.rs`（证据、断言、实体、关系、提案、导入产物）、Operator 受众与 `memory_metadata_v1` 分区、通用 context 本体 Type/Object/Relation/Action、`MemoryExposureContract`、以 StateStore 行为来源的证据 pin、第二道 era 栅栏 `assistant_memory.era.v1`。通用本体是 agent 今天唯一能召回的东西，所以它和新的 Memory 记录在同一步替换，中间不出现「没有召回」的空档。
+  - 新增 `RecordKind::Memory`。来源只能是历史原始记录（用户消息、普通工具结果）。
+  - **提炼器**：会话闲置 10 分钟或累积 32 轮时触发，调一次模型，产出新增、更新、遗忘三种变更（参考 mem0 的 ADD/UPDATE/DELETE/NOOP）。变更计划先持久化，按幂等操作 id 执行，每个会话维护一个进度水位。只提炼聊天会话。
+  - **召回**：个人记忆总是注入，上限 2 KiB；知识按匹配补足，总共不超过 8 KiB。全部走一个函数 `memory_prefix`。
+  - 个人记忆不发给外部 agent。
+  - **你的控制**：`/v1/memories` 加 CLI，可以列出、查看来源、添加、编辑、遗忘、清除。
+  - **清除会话**（`purge_session`）：从该会话提炼的记忆跟着失效。清除前的预览要列出受影响的记忆，以及其它会话中因为召回过这些记忆而会一并隐藏的 assistant 事件数量。
+  - 「重置记忆」以后只清提炼出的记忆，不再连历史一起清。
+- **M4 密钥**：API key 从 `config.json` 明文移到 macOS Keychain，用 `keyring` crate。
+- **格式**：M2 和 M3 一起提升格式号（Phase 2 不改磁盘格式），`DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，`RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`，只重置一次数据，现有会话历史会丢。可以借这次重置把 fjall 从 2.x 升到 3.x（3.1.13，【文档】）。
+
+## 5. Harness 线
+
+- **H0**（属于 Phase 1）：
+  - 崩溃后，或设了 token 预算时遇到 provider 报错，内置执行会卡在待对账状态并一直占着会话和工作区租约。改成没有在途效果时按真实阶段结束。
+  - Work 为模型调用做的预留，在请求发出前失败或中途停止时不会结算。补上结算，并给「用量不确定」这种恢复状态加一个出口。
+- **H1 `HarnessDriver` 接口**：
+  - Builtin 驱动是现在的 native 路径。
+  - 收窄 `TurnRequest`，让 coordinator 不再按驱动名分支。
+  - 逐步拆开 harness 和 work 之间的双向依赖（coordinator 等处有 64 个 `feature-work` 条件编译点）。
+  - 把 git checkout broker 移出 `drivers/`。
+- **H2 权限模型**：按 §3 实现，删掉 `read_only` 和 `approve_writes`；内置 shell 用 `sandbox-exec` 限制（参照 Codex 的 Seatbelt 策略），拒绝读数据目录和凭据。
+- **H3 统一的 agent 调用入口**：
+  - 新增 `run_agent_call`：每次调用都在一个子会话里（`InternalSessionPurpose::Child { parent_run, call_key }`），经过 AttemptCoordinator。
+  - 子会话和子调用 id 在派发前就写进父调用记录，崩溃后也能从父调用找到子运行。
+  - delegate 和图 Agent 节点改走这个入口；聊天里的 delegate 也通过它重新开放，带上取消传递和预算。
+  - Work 是这个入口的第一个长时间运行的使用者。
+- **H4 ACP 驱动**：
+  - 依赖官方 `agent-client-protocol` 5.9.0（2026-12-11，Apache-2.0，MSRV 1.88，【文档】）：版本锁死，不启用 `process` feature；子进程由 tokio 加 `process-wrap` 拉起，通过 tokio-util compat 接到 SDK 的 `ByteStreams`。
+  - 用 config 的 `acpAgents` 列出外部 agent，命令能在 PATH 里找到才启用。第一步先做一个针对 `agy acp` 的探针（本机 1.5.32 自带 ACP【实测】），在本仓库里实际拉取并构建 SDK，确认 API 形状后再写驱动；SDK 本轮没有拉取和构建过。Codex 和 Claude 需要适配器，本机都未安装【实测】：
+    - `claude-agent-acp` v0.118.1（2026-12-16）发布了 macOS 独立二进制，不需要另装 Node【文档】。
+    - `codex-acp` 现为 TypeScript 包 v2.16.1，没有二进制发布，运行时需要 Node；早期的 Rust 版本（`zed-industries/codex-acp` 0.16.0）已停在 2026-06【文档】。
+  - 会话用 `session/new`，cwd 是会话或话题的工作区，或者 Work 的 worktree。
+  - `usage_update` 记录为费用和上下文大小。token 和调用次数预算对外部 agent 不适用；截止时间到了就发 `session/cancel`。
+  - 重启后：只读回合标记为失败、可以重试；写入回合进入待对账。
+  - 测试用 tokio duplex 上的脚本化对端（这算第二个适配器）。
+  - 删掉 `codex.rs`、`claude.rs`、`claude-sdk/`、`drivers/mod.rs` 的大部分、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置，以及 dependabot 的 npm 条目。
+- **H5 有类型的图节点**：用 `Agent { prompt, selection }` 替换按字符串分派的 `OpaqueLegacy`，在校验器里检查。
+- **推迟到真正有工作流时**：持久化脚本执行、触发器（cron 用 `croner`，文件监听用 `notify`）、并行 agent、审批原语。到时工作流用 Rust 写在 `run_agent_call` 和 GraphEngine 上。
+
+## 6. 删除清单
+
+估算行数取自 `wc -l`。「可否决」表示这是我的判断，不是你的决定直接推出的。
+
+| 删除项 | 规模 | 理由 | 依据 |
+| --- | --- | --- | --- |
+| 证据记忆栈：`src/` 一侧（`src/memory/{pipeline,inference,sources,recall}.rs`、`system.rs` 中的 outbox/提案部分、memory worker、`TaskType::MemoryDream/MemoryLawyer`）在 Phase 2 删；MMDB 一侧（`crates/mmdb/src/memory.rs`、`contracts/src/memory.rs`、`MemoryExposureContract`）在 M3 随格式升级删 | 约 1 万行 | 生产中不运行（`enqueue_turn_job` 只在测试里编译，`src/memory/system.rs:654`）；agent 召回不到；被 M3 取代 | 决定 2、7 |
+| 导入产物：collection/snapshot/passage；路由和 CLI 在 Phase 2 删，存储在 M3 删 | 含在上一项内 | 你说不需要 | 决定 8 |
+| 通用 context 本体 Type/Object/Relation/Action：`crates/mmdb/src/memory/{catalog,graph_records,actions}.rs`、context 工具的对应命令（M3，与 Memory 记录同一步替换） | 约 730 行 + 工具命令 | 被 Memory 记录取代；工具描述现在会诱导模型保存任务状态 | 判断（由决定 2 推出，可否决） |
+| Codex/Claude 专用驱动和 Node adapter（H4 之后） | 约 1.3k 行 | 改用 ACP；去掉仓库里的 Node 代码 | 决定 4、5 |
+| `scripts/desktop-validation`（Python） | 整个目录 | 已失效（仍指向已删除的 openrouter 和 `/memory/search`）；全 Rust | 决定 5 |
+| Rhai 运行时：`src/workflow/`（1367 行）、rhai 依赖、`/rhai/*` 路由、Rhai 图节点、`event_sources.rs`、`tickIntervalSecs` | 约 1.5k 行 | 你说不需要运行时动态扩展，目前也没有工作流；以后的工作流用 Rust 写。会改写 AGENTS.md 和 README 的首句 | **可否决** |
+| 图模板（`templates.rs`，677 行）、单独的 plan-run 路由和 CLI | 约 900 行 | 只服务 Rhai 和模板路径；规划器保留给 Work | 可否决 |
+| Agent Plugins 加载器（`src/plugins/mod.rs`，1339 行） | 约 1.3k 行 | 唯一的作用是在运行时从插件目录打包 skills 和 MCP；改为在 config 里直接声明 MCP server（顺带补上 streamable-http 支持）。MCP 和 Skills 本身是生态标准，保留 | 可否决 |
+| `Bundle::agent_loop` 钩子、`ProviderModel`/`LlmAdapter` 两层包装（合并进 `ModelClient`）、`MemoryInference`、`ModelCompletion` | 数百行 | 钩子没有任何 bundle 使用；两层包装叠在同一个变化点上；后两个随记忆管线一起失效。`LlmRouterTrait` 有测试替身，保留 | 可否决 |
+| TUI 遗留接口：`/commands`、`/notices`、`/context/source-text`、历史接口的 Undo/Compact、`GET /v1/projects`、`/reload`，以及 6 个客户端方法 | 数百行 | 没有任何生产调用方。`cancel_chat` 保留，接到 CLI 的 Ctrl-C | 判断 |
+| `SubAgentRegistry`（`src/agent/subagent.rs`，345 行） | 345 行 | 在内存里复制了一份持久化的子运行状态，没有客户端读它 | 判断 |
+| FeatureInstance 层和旧 profile 迁移代码 | 数百行 | 生产中 id 永远等于 feature 名；startup 阶段不需要迁移 | 判断 |
+| context Actions | 242 行 + 工具描述 | 没有任何执行方，却在每次请求的工具描述里宣传 | 判断 |
+
+保留：持续工作 Work、三个编译期 bundle、MCP、Skills、直接调用工具的 API（你 11-25 的决定 2 把它算作受支持的调用方，M2 中改为自己开轮次）。
+
+## 7. 社区库
+
+版本、日期、下载量来自 crates.io（2026-12-17），都是【文档】；采用前要在本仓库实际构建验证。
+
+| 用途 | crate | 替换 | 结论 |
+| --- | --- | --- | --- |
+| ACP 客户端 | `agent-client-protocol` 5.9.0（每周都有新版本） | 新增代码，替代专用驱动 | 采用，锁死版本；H4 第一步用 `agy acp` 做探针验证 |
+| glob 与 grep 工具 | `ignore`、`globset`、`grep-searcher`、`grep-regex`（ripgrep 的 crate，2026-11-22，MSRV ≤ 1.96） | `file_tools.rs` 里的 `glob` 遍历和按子串匹配的 `grep_file`（`:333-353`，不支持正则，也不理会 `.gitignore`） | 采用 |
+| 子进程 | `process-wrap` 11.1.0 | `tools/process.rs`、`harness/drivers/process.rs` 里的进程组处理；skill 脚本超时后不杀进程的问题 | 采用 |
+| 网页正文 | `htmd` 0.8.0（HTML 转 Markdown） | `web_fetch` 现在把原始 HTML 交给模型 | 采用 |
+| 密钥 | `keyring` 4.2.0 | `config.json` 里的明文 API key | 采用（M4） |
+| schema | `schemars` 1.2.3 | 手写的工具和配置 JSON schema 字面量（已经出现漂移，例如 RecordPin） | 采用 |
+| YAML | `serde-saphyr` 3.1.0 | 已弃用的 `serde_yaml`（skill frontmatter） | 采用；`serde_yml` 0.0.x 不选 |
+| 重试 | `backon` 1.7.1 | `llm/router.rs` 的退避循环；熔断逻辑仍自己写 | 候选 |
+| 升级 | `jsonschema` 0.33 → 0.66（关默认 feature）、`rmcp` 1.8 → 3.15、`fjall` 2 → 3、reqwest 统一到 0.13 | — | 采用 |
+| 参照实现（复制思路，不加依赖） | T3 Code `clientPolicy.ts`（MIT）、Codex 的 Seatbelt 沙箱策略（Apache-2.0）、mem0 的记忆更新方案 | 权限判定、shell 沙箱、提炼器 | 参照 |
+| LLM 客户端 | `async-openai`、`genai`、`rig-core` | — | 不用：12-09 刚用原生 `ModelClient` 替换掉 rig-core（95c1541），这些库也不覆盖 Codex 订阅版 Responses |
+| 召回质量 | `jieba-rs`、`tantivy`、`fastembed` | `mmdb/src/lexical.rs` 的单字/双字切分 | 推迟：M3 用召回测试决定；记忆只有几百到几千条，暴力匹配就够 |
+| 持久化工作流引擎 | `restate-sdk`、`apalis`、`duroxide` | GraphEngine | 不用：restate 需要外部服务，另外两个还年轻；GraphEngine 保留 |
+
+## 8. 阶段与顺序
+
+```text
+Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 → M3 记忆 + 提炼（一次重置）→ M4 密钥
+                                           └─ Harness：H1 驱动接口 → H2 权限 → H3 统一调用入口 → H4 ACP → H5 节点类型
+```
+
+两条线之间的依赖：
+- M2 的「每会话一个打开轮次」要等 H3 的子会话完成。
+- H4 的 ACP 输出写进该次调用所在的轮次，所以排在 M2 之后。
+
+### Phase 0 护栏
+
+- **CI（macOS）**：
+  - `rustup toolchain install 1.99.1 --profile minimal`；
+  - 联网 `cargo fetch --locked`（验证脚本固定用 `--offline`）；
+  - `bash tools/verify-architecture.sh desktop minimal research`；
+  - `nsh check && nsh test`；
+  - 在 GitHub 规则里设为 main 的必需检查（这是仓库设置）。
+- **NSH 升到 0.9.0**：
+  - `crates/miumiu-native/src/lib.rs` 改用 `set_clipboard_text`；
+  - `Cargo.toml` 第 6–9、168、172 行改为 `=0.9.0`；
+  - 联网 `cargo update -p nsh-*`，提交 `Cargo.lock`；
+  - 用 mise 在项目内固定 CLI 版本。
+- **dependabot**：删掉 npm 条目，cargo 条目忽略 `nsh-*`。
+- **其它**：给验证脚本加执行权限；补根目录 README；修正已核实的文档错误，并注明聊天里暂时不能用 delegate。
+
+### Phase 1 止血
+
+每项一个提交，回归测试和修复一起提交。
+
+0. 建一个真实路由的契约测试（`daemon::testing::TestServer` 加桩 LLM），把 `tests/desktop_mvp.rs` 移进 miumiu-native。
+1. M0：StateStore 乐观锁。
+2. 删掉启动恢复里的 `ensure_chat_session` 调用（`context/recovery.rs:475-477`）。现在每次重启都会打乱侧栏顺序，还会让删掉的会话复活。
+3. 一轮对话结束时广播会话摘要。
+4. run 的最终状态改用有类型的终止原因，不再匹配错误文本里的 cancelled 或 aborted。
+5. MCP 和 skill 的工具名含 `:` 和 `.`：先对每个 provider 发一次真实请求确认会不会被拒，再在注册时校验并改名。
+6. jsonschema 关闭默认 feature，不再抓取外部 `$ref`。
+7. LLM 流加空闲超时；熔断只统计 provider 自身的错误。
+8. H0：卡住的内置执行。
+9. H0：Work 预留不结算。
+10. delegate 和图 agent 节点的失败按是否真的派发过区分：未派发的用 `permanent()`，不用 `transient()`。保留 Rhai 时，再加上 Rhai 部分和准入守卫的修正。
+11. 图运行的证据检查出错时不再判整次运行失败。
+12. 沙箱根不再默认用进程当前目录；拒绝读写数据目录和凭据；skill 脚本超时后杀掉进程。
+13. CLI `chat --session` 在 daemon 重启后不再返回 404；GET 接口不再凭空创建会话。
+14. 桌面端：受理后再清空草稿；按 daemon 实际发送的字段读取流事件；产物链接等话题加载完再解析；文件搜索边遍历边过滤。
+15. 只在保留 Rhai 时做（§9 第 1 问确认保留，或在删除前它仍在运行）：
+    - Rhai `agent()`、`tool_call()` 响应取消和截止时间，并套用 `agents.runBudget`；
+    - `@schedule 0` 会让计时任务 panic，解析时拒绝 0；
+    - `/rhai/{name}/run` 先校验名字，不再直接拼进文件路径。
+
+### Phase 2 删除
+
+按 §6 执行。先做「依据」列为你的决定的项（MMDB 一侧的删除留到 M3）；可否决项要你明确同意后再做，Rhai 尤其如此。
+
+### 之后
+
+- MMDB 线和 Harness 线（§4、§5）。
+- 桌面端候选：会话右键菜单、记忆面板（基于 `/v1/memories`）、待处理汇总（含 ACP 权限请求）、设置页、快捷键。
+- 明确不做：Linux/Windows 桌面端、Gemini、MCP 旧版 SSE、插件安装器、打包签名、运行时插件。
+
+## 9. 待确认
+
+1. **可否决的删除项**：Rhai、图模板和 plan-run、Agent Plugins 加载器，以及 §6 中其它标为「可否决」的项，是否按 §6 删除？删 Rhai 会改写项目描述的首句。
+2. **Codex 的接入方式**：
+   - 用 ACP 适配器 `codex-acp`（推荐，三个 agent 共用一个驱动）：这是外部工具，运行时需要 Node。
+   - 或者像 T3 那样，用 Rust 直接实现 Codex 的 app-server 协议（现有 `codex.rs` 就是这条路）。
+   - Claude 用 `claude-agent-acp` 的独立二进制，不涉及 Node；`claude --print --output-format stream-json` 是另一条非 ACP 的路，不推荐。
+3. **M2 轮次方案**，包括「步骤不单独建记录」。
+4. **外部 agent 和无人值守 Work 的默认运行模式**：推荐 `auto-accept-edits`，即工作区内的编辑自动允许、其余询问；外部 agent 的 cwd 是会话或话题的工作区。聊天中的内置 harness 默认 `full-access`，与现状和 T3 相同。
