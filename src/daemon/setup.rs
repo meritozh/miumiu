@@ -142,12 +142,7 @@ where
         .as_object_mut()
         .context("configuration must be an object")?;
     if !root.contains_key("agents") {
-        let template = DefaultBundle::default_profile();
-        let agents = if existing {
-            crate::runtime::config::AgentProfilesConfig::for_legacy_config(&template)?
-        } else {
-            crate::runtime::config::AgentProfilesConfig::from_profile(template)
-        };
+        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(DefaultBundle::default_profile());
         root.insert("agents".into(), serde_json::to_value(agents)?);
     }
     mutate(root, existing)?;
@@ -372,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_distinguishes_new_configs_legacy_grants_and_explicit_profiles() {
+    fn setup_fills_missing_profiles_from_the_bundle_and_keeps_explicit_ones() {
         let fresh = tempfile::tempdir().unwrap();
         let old = tempfile::tempdir().unwrap();
         let fresh_paths = RuntimePaths::resolve(fresh.path().to_str().unwrap());
@@ -385,19 +380,15 @@ mod tests {
         };
         let new_config = read(&fresh_paths);
         let old_config = read(&old_paths);
-        let new_agents: crate::runtime::config::AgentProfilesConfig =
-            serde_json::from_value(new_config["agents"].clone()).unwrap();
-        let old_agents: crate::runtime::config::AgentProfilesConfig =
-            serde_json::from_value(old_config["agents"].clone()).unwrap();
-        assert_eq!(
-            new_agents.default_snapshot().unwrap(),
-            DefaultBundle::default_profile().snapshot().unwrap()
-        );
-        assert!(!old_agents
-            .default_snapshot()
-            .unwrap()
-            .contains_feature_id(crate::features::ORCHESTRATION_WORK));
-        assert_eq!(old_agents.profiles[&old_agents.default_profile].revision, 1);
+        // A config without profiles gets the bundle's, whether new or existing.
+        for config in [&new_config, &old_config] {
+            let agents: crate::runtime::config::AgentProfilesConfig =
+                serde_json::from_value(config["agents"].clone()).unwrap();
+            assert_eq!(
+                agents.default_snapshot().unwrap(),
+                DefaultBundle::default_profile().snapshot().unwrap()
+            );
+        }
         assert_eq!(old_config["customSetting"], "keep");
 
         let mut explicit = old_config;

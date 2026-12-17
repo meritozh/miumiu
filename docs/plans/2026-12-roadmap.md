@@ -50,6 +50,7 @@
   - 召回、记录与修正、撤回、清除、召回反馈、原文导出与 `memory reset` 保留到 M3；MMDB 一侧与磁盘格式未动。
   - Agent Plugins 加载器（`src/plugins/`）、`/v1/plugins` 与 `miumiu plugins`、`plugins` 配置节（旧 config 中的该节读取时忽略），以及 skills 和 MCP 客户端里只为插件服务的部分。`mcp.servers` 按字段区分 stdio（`command`）与 Streamable HTTP（`url`，可选 `headers`），加载配置时校验 URL 与请求头。
   - §6 模型层一行：`ModelCompletion`、`Bundle::agent_loop` 钩子，以及 `ProviderModel`/`LlmAdapter` 两层包装。Provider 描述表每行直接给出构造 `ModelClient` 的连接函数，`LlmRouter` 自己在其上做单次请求与 agent 运行，3 个 `LlmAdapter` 测试替身改为 `ModelClient` 替身。`AgentLoop`/`LoopTurn` 有 2 个测试替身，按 §2 留到 H1 再定。
+  - 旧 profile 迁移代码（`legacy_profile` 与冻结的 v1 授权）：没有 `agents` 节的 config 直接使用 bundle 当前的 profile。FeatureInstance 层和 `orchestration/workflow`（以及 Cargo 特性 `feature-workflow`）改名推迟到 M2/M3 的格式升级：Work 的 `Mandate` 持久化了以 `FeatureInstanceId` 为键的 `FeatureSnapshot`，改形状或改 id 都会改变旧记录的解码和含义。
 
 ## 1. 目标形态
 
@@ -178,6 +179,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 - **格式**：M2 和 M3 一起提升格式号（Phase 2 不改磁盘格式），`DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，`RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`，只重置一次数据，现有会话历史会丢。可以借这次重置把 fjall 从 2.x 升到 3.x（3.1.13，【文档】）。
   - 现在的重置（`src/memory/reset.rs`）只覆盖记忆库，打开执行态存储时用的还是当前格式号；格式号一变，旧的执行态存储就打不开，也没有受支持的清理方式。升级前要先补上：一次重置同时覆盖两个存储。
   - Phase 2 删掉的条目类型（`command`、`workflow`）在旧执行态存储里还可能存在，目前靠 `ConversationItemContent::Retired` 读出来并在分页时跳过。升级格式号时删掉这个变体。
+  - 同一次升级里删掉 FeatureInstance 层（`FeatureSnapshot.grants` 改为以 feature 为键），并把 `orchestration/workflow` 与 `feature-workflow` 改成说明其用途的名字（它现在只管 Work 的图编排模式与图运行恢复）。
 
 ## 5. Harness 线
 

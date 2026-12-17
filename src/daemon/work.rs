@@ -330,11 +330,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let profile = if enabled {
-            crate::features::research_profile()
-        } else {
-            crate::features::legacy_profile("research").unwrap()
-        };
+        let mut profile = crate::features::research_profile();
+        if !enabled {
+            profile.features.retain(|f| f.feature.as_str() != crate::features::ORCHESTRATION_WORK);
+        }
         let route = json!({"provider":"openai","model":"gpt-4o"});
         std::fs::write(&paths.config, json!({"workspaceRoot":dir.path(),"agents":AgentProfilesConfig::from_profile(profile),
             "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}}).to_string()).unwrap();

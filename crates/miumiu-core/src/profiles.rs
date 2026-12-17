@@ -16,10 +16,10 @@ pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
 pub const ORCHESTRATION_WORKFLOW: &str = "orchestration/workflow";
 pub const ORCHESTRATION_WORK: &str = "orchestration/work";
 
-fn profile(id: &str, features: &[&str]) -> FeatureProfile {
+fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
     FeatureProfile {
         id: id.to_string(),
-        revision: 1,
+        revision,
         features: features
             .iter()
             .map(|feature| FeatureInstance {
@@ -32,14 +32,9 @@ fn profile(id: &str, features: &[&str]) -> FeatureProfile {
 }
 
 pub fn standard_profile() -> FeatureProfile {
-    with_work(standard_profile_v1())
-}
-
-// Frozen grants used when upgrading a configuration that predates explicit
-// profiles. New template capabilities must never flow into this version.
-fn standard_profile_v1() -> FeatureProfile {
     profile(
         "standard",
+        2,
         &[
             WORKSPACE_READ,
             WORKSPACE_WRITE,
@@ -50,47 +45,21 @@ fn standard_profile_v1() -> FeatureProfile {
             EXTENSION_MCP,
             ORCHESTRATION_DELEGATE,
             ORCHESTRATION_WORKFLOW,
+            ORCHESTRATION_WORK,
         ],
     )
 }
 
 pub fn minimal_profile() -> FeatureProfile {
-    profile("minimal", &[WORKSPACE_READ, WORKSPACE_WRITE])
+    profile("minimal", 1, &[WORKSPACE_READ, WORKSPACE_WRITE])
 }
 
 pub fn research_profile() -> FeatureProfile {
-    with_work(research_profile_v1())
-}
-
-fn research_profile_v1() -> FeatureProfile {
     profile(
         "research",
-        &[
-            WORKSPACE_READ,
-            NETWORK_WEB,
-            KNOWLEDGE_MEMORY,
-            EXTENSION_SKILLS,
-        ],
+        2,
+        &[WORKSPACE_READ, NETWORK_WEB, KNOWLEDGE_MEMORY, EXTENSION_SKILLS, ORCHESTRATION_WORK],
     )
-}
-
-fn with_work(mut profile: FeatureProfile) -> FeatureProfile {
-    profile.revision = 2;
-    profile.features.push(FeatureInstance {
-        id: FeatureInstanceId::new(ORCHESTRATION_WORK).expect("static feature id is valid"),
-        feature: FeatureId::new(ORCHESTRATION_WORK).expect("static feature id is valid"),
-        config: serde_json::Value::Null,
-    });
-    profile
-}
-
-pub fn legacy_profile(id: &str) -> Option<FeatureProfile> {
-    match id {
-        "standard" => Some(standard_profile_v1()),
-        "research" => Some(research_profile_v1()),
-        "minimal" => Some(minimal_profile()),
-        _ => None,
-    }
 }
 
 pub fn standard_snapshot() -> FeatureSnapshot {

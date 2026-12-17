@@ -1094,7 +1094,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let profile = crate::features::legacy_profile(DefaultBundle::name()).unwrap();
+        let mut profile = DefaultBundle::default_profile();
+        profile.features.retain(|f| f.feature.as_str() != crate::features::ORCHESTRATION_WORK);
         assert!(!profile
             .snapshot()
             .unwrap()

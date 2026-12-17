@@ -105,19 +105,6 @@ impl AgentRunBudgetConfig {
 impl AgentProfilesConfig {
     /// Existing pre-profile configurations retain their original bundle grants.
     /// Only a newly created configuration receives the current template.
-    pub fn for_legacy_config(
-        bundle_profile: &miumiu_core::profiles::FeatureProfile,
-    ) -> Result<Self, ConfigError> {
-        miumiu_core::profiles::legacy_profile(&bundle_profile.id)
-            .map(Self::from_profile)
-            .ok_or_else(|| {
-                ConfigError::Validation(format!(
-                    "existing configuration requires an explicit agents section for profile `{}`",
-                    bundle_profile.id
-                ))
-            })
-    }
-
     pub fn from_profile(profile: miumiu_core::profiles::FeatureProfile) -> Self {
         Self {
             default_profile: profile.id.clone(),
@@ -483,7 +470,7 @@ fn load_config_impl(
     }
     let agents = match raw_cfg.agents {
         Some(agents) => agents,
-        None => AgentProfilesConfig::for_legacy_config(default_profile)?,
+        None => AgentProfilesConfig::from_profile(default_profile.clone()),
     };
     agents.validate()?;
     validate_work_config(&raw_cfg.work)?;
@@ -635,8 +622,8 @@ mod tests {
         match load_config(&paths).unwrap() {
             LoadConfigResult::Ok(cfg) => {
                 assert_eq!(cfg.llm.routing.len(), 2);
-                assert!(!cfg.agents.default_snapshot().unwrap().contains_feature_id(miumiu_core::profiles::ORCHESTRATION_WORK));
-                assert_eq!(cfg.agents.profiles[&cfg.agents.default_profile].revision, 1);
+                // A config without an `agents` section runs the bundle's current profile.
+                assert_eq!(cfg.agents.default_snapshot().unwrap(), crate::compiled_default_profile().snapshot().unwrap());
             }
             _ => panic!("expected Ok"),
         }
