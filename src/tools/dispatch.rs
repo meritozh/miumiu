@@ -408,6 +408,20 @@ mod tests {
     }
 
     #[test]
+    fn external_schema_refs_are_rejected_without_fetching() {
+        // An MCP server controls its tools' schemas; compiling one must not reach the network.
+        let started = std::time::Instant::now();
+        let error = validate_tool_arguments(
+            "mcp__remote__lookup",
+            &serde_json::json!({"type": "object", "properties": {"q": {"$ref": "http://192.0.2.1:9/x.json"}}}),
+            &serde_json::json!({"q": "x"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid input schema"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
     fn list_tool_definitions_filters_by_scope() {
         let registry = Arc::new(ToolRegistry::new());
         let mut write = make_tool("write", serde_json::json!({"type": "object"}), ToolEffectContract::non_idempotent_write(), Arc::new(EchoHandler));
