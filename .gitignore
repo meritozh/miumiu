@@ -20,3 +20,6 @@ dist/
 # NSH generated files
 .nsh/
 
+
+# Local output of the removed Python desktop-validation harness.
+/scripts/desktop-validation/
