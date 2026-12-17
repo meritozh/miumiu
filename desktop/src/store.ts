@@ -1,5 +1,6 @@
 import { batch, computed, setColorScheme, signal } from "nsh";
 import { bridge } from "./bridge";
+import { progressed, toolEnded, toolStarted } from "./streamEvents";
 import type {
   AppearanceMode,
   ArtifactRef,
@@ -565,35 +566,15 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
     case "reasoning":
       if (typeof ev.data === "string") streamingReasoning.update((r) => r + ev.data);
       break;
-    case "tool_start": {
-      const id = extractString(obj, "toolCallId", "tool_call_id", "id") ?? `tool-${Date.now()}`;
-      const name = extractString(obj, "toolName", "tool_name", "name") ?? "Tool";
-      const summary = extractString(obj, "summary", "text", "message") ?? "";
-      streamingTools.update((prev) => [...prev, { id, name, summary, done: false }]);
+    case "tool_start":
+      streamingTools.update((prev) => toolStarted(prev, ev.data));
       break;
-    }
-    case "tool_end": {
-      const id = extractString(obj, "toolCallId", "tool_call_id", "id");
-      const summary = extractString(obj, "summary", "text", "message");
-      streamingTools.update((prev) =>
-        prev.map((item) =>
-          (id ? item.id === id : !item.done)
-            ? { ...item, done: true, summary: summary ?? item.summary }
-            : item,
-        ),
-      );
+    case "tool_end":
+      streamingTools.update((prev) => toolEnded(prev, ev.data));
       break;
-    }
-    case "progress": {
-      const text = typeof ev.data === "string" ? ev.data : extractString(obj, "message", "summary", "stage");
-      if (text) {
-        streamingTools.update((prev) => {
-          const entry = { id: "progress", name: "Status", summary: text, done: true };
-          return prev[prev.length - 1]?.id === "progress" ? [...prev.slice(0, -1), entry] : [...prev, entry];
-        });
-      }
+    case "progress":
+      streamingTools.update((prev) => progressed(prev, ev.data));
       break;
-    }
     case "error":
       showError(
         typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? "Stream failed",

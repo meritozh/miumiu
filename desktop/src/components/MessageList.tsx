@@ -515,8 +515,8 @@ function LiveStreamingTurn() {
             </If>
             <Each of={streamingTools()} key={(t, idx) => `${t.id}-${idx}`}>
               {(tool) => (
-                <Text class="text-[12px] text-foreground">
-                  {tool().name}{tool().summary ? `: ${tool().summary}` : ""}
+                <Text class={tool().failed ? "text-[12px] text-destructive" : "text-[12px] text-foreground"}>
+                  {tool().name}{tool().summary ? `: ${tool().summary}` : ""}{tool().failed ? " (failed)" : ""}
                 </Text>
               )}
             </Each>

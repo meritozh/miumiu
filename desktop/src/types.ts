@@ -253,6 +253,7 @@ export interface LoadSessionResponse {
 export interface ChatStreamEvent {
   type:
     | "request_started"
+    | "replay"
     | "text_delta"
     | "reasoning"
     | "progress"
@@ -287,4 +288,5 @@ export interface StreamingToolEntry {
   name: string;
   summary: string;
   done: boolean;
+  failed: boolean;
 }
