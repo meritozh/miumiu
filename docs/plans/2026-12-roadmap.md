@@ -188,8 +188,13 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 测试用 tokio duplex 上的脚本化对端（这算第二个适配器）。
   - 删掉 `claude.rs`、`claude-sdk/`、`drivers/mod.rs` 的大部分（`codex.rs` 由 H4b 重写）、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置，以及 dependabot 的 npm 条目。
 - **H4b Codex 原生驱动（决定 13）**：Codex 不走 ACP，由一个 Rust 写的 `HarnessDriver` 直接说 `codex app-server` 协议，与 T3 的做法相同（`CodexAdapter.ts` 的 `codexRuntimeModeTurnDefaults` 把运行模式映射成 approvalPolicy 加 sandboxPolicy）。
-  - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0。改为按握手协商版本。
-  - 协议类型能否直接复用上游 `codex-rs` 的 crate（git 依赖），调研中。
+  - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0【实测】。协议本身没有版本号可协商，改为读取 userAgent 里的版本，要求不低于 0.178.0；遇到 `requires experimentalApi capability` 错误视为不兼容。
+  - 只用稳定接口（`experimentalApi:false`）。协议类型手写，对未知值容错（item 类型、turn 状态、线程状态、服务端请求方法都带 `#[serde(other)] Unknown`）。
+  - 不依赖上游 crate：`codex-app-server-protocol`（rust-v0.178.0）会拉进 513 个 crate【实测】。也不依赖第三方 `codex-codes`：遇到未知变体整帧解析失败【实测】。
+  - 用 `codex app-server generate-json-schema` 的输出做参考和测试夹具；它与上游 tag 中提交的 schema 逐字节一致【实测】。
+  - 登录交给 Codex 自己。每个 `turn/start` 都带上按运行模式算出的 approvalPolicy、approvalsReviewer、sandboxPolicy；`full-access` 用 `never` 加 `dangerFullAccess`，因为 T3 用的 granular 变体属于实验接口。
+  - 恢复用 `thread/read` 加 `thread/turns/list`；`clientUserMessageId` 会被回显，丢了回执也能找回；服务端退出后 turn 读回为 `interrupted`，映射为待对账。
+  - 保留 `codex.rs` 约 110 行（受理前队列、带截止时间的中断、线程过滤），其余重写，工作量 L。
   - 审批转进 harness 账本；cwd 是会话或话题的工作区，或者 Work 的 worktree；恢复用 `thread/read`。
   - 测试用 tokio duplex 上的假 app-server。
 - **H5 有类型的图节点**：用 `Agent { prompt, selection }` 替换按字符串分派的 `OpaqueLegacy`，在校验器里检查。
@@ -197,19 +202,19 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 
 ## 6. 删除清单
 
-估算行数取自 `wc -l`。「可否决」表示这是我的判断，不是你的决定直接推出的。
+估算行数取自 `wc -l`。「判断」表示这是我的判断，不是你的决定直接推出的；表中原标为「可否决」的项已在 2026-12-17 全部同意（决定 12）。
 
 | 删除项 | 规模 | 理由 | 依据 |
 | --- | --- | --- | --- |
 | 证据记忆栈：`src/` 一侧（`src/memory/{pipeline,inference,sources,recall}.rs`、`system.rs` 中的 outbox/提案部分、memory worker、`TaskType::MemoryDream/MemoryLawyer`）在 Phase 2 删；MMDB 一侧（`crates/mmdb/src/memory.rs`、`contracts/src/memory.rs`、`MemoryExposureContract`）在 M3 随格式升级删 | 约 1 万行 | 生产中不运行（`enqueue_turn_job` 只在测试里编译，`src/memory/system.rs:654`）；agent 召回不到；被 M3 取代 | 决定 2、7 |
 | 导入产物：collection/snapshot/passage；路由和 CLI 在 Phase 2 删，存储在 M3 删 | 含在上一项内 | 你说不需要 | 决定 8 |
-| 通用 context 本体 Type/Object/Relation/Action：`crates/mmdb/src/memory/{catalog,graph_records,actions}.rs`、context 工具的对应命令（M3，与 Memory 记录同一步替换） | 约 730 行 + 工具命令 | 被 Memory 记录取代；工具描述现在会诱导模型保存任务状态 | 判断（由决定 2 推出，可否决） |
+| 通用 context 本体 Type/Object/Relation/Action：`crates/mmdb/src/memory/{catalog,graph_records,actions}.rs`、context 工具的对应命令（M3，与 Memory 记录同一步替换） | 约 730 行 + 工具命令 | 被 Memory 记录取代；工具描述现在会诱导模型保存任务状态 | 判断（由决定 2 推出），已同意（决定 12） |
 | Claude 专用驱动和 Node adapter（H4 之后）；Codex 驱动由 H4b 重写 | 约 0.8k 行 | Claude 改用 ACP；去掉仓库里的 Node 代码 | 决定 4、5、13 |
 | `scripts/desktop-validation`（Python） | 整个目录 | 已失效（仍指向已删除的 openrouter 和 `/memory/search`）；全 Rust | 决定 5 |
-| Rhai 运行时：`src/workflow/`（1367 行）、rhai 依赖、`/rhai/*` 路由、Rhai 图节点、`event_sources.rs`、`tickIntervalSecs` | 约 1.5k 行 | 你说不需要运行时动态扩展，目前也没有工作流；以后的工作流用 Rust 写。会改写 AGENTS.md 和 README 的首句 | **可否决** |
-| 图模板（`templates.rs`，677 行）、单独的 plan-run 路由和 CLI | 约 900 行 | 只服务 Rhai 和模板路径；规划器保留给 Work | 可否决 |
-| Agent Plugins 加载器（`src/plugins/mod.rs`，1339 行） | 约 1.3k 行 | 唯一的作用是在运行时从插件目录打包 skills 和 MCP；改为在 config 里直接声明 MCP server（顺带补上 streamable-http 支持）。MCP 和 Skills 本身是生态标准，保留 | 可否决 |
-| `Bundle::agent_loop` 钩子、`ProviderModel`/`LlmAdapter` 两层包装（合并进 `ModelClient`）、`MemoryInference`、`ModelCompletion` | 数百行 | 钩子没有任何 bundle 使用；两层包装叠在同一个变化点上；后两个随记忆管线一起失效。`LlmRouterTrait` 有测试替身，保留 | 可否决 |
+| Rhai 运行时：`src/workflow/`（1367 行）、rhai 依赖、`/rhai/*` 路由、Rhai 图节点、`event_sources.rs`、`tickIntervalSecs` | 约 1.5k 行 | 你说不需要运行时动态扩展，目前也没有工作流；以后的工作流用 Rust 写。会改写 AGENTS.md 和 README 的首句 | 判断，已同意（决定 12） |
+| 图模板（`templates.rs`，677 行）、单独的 plan-run 路由和 CLI | 约 900 行 | 只服务 Rhai 和模板路径；规划器保留给 Work | 判断，已同意（决定 12） |
+| Agent Plugins 加载器（`src/plugins/mod.rs`，1339 行） | 约 1.3k 行 | 唯一的作用是在运行时从插件目录打包 skills 和 MCP；改为在 config 里直接声明 MCP server（顺带补上 streamable-http 支持）。MCP 和 Skills 本身是生态标准，保留 | 判断，已同意（决定 12） |
+| `Bundle::agent_loop` 钩子、`ProviderModel`/`LlmAdapter` 两层包装（合并进 `ModelClient`）、`MemoryInference`、`ModelCompletion` | 数百行 | 钩子没有任何 bundle 使用；两层包装叠在同一个变化点上；后两个随记忆管线一起失效。`LlmRouterTrait` 有测试替身，保留 | 判断，已同意（决定 12） |
 | TUI 遗留接口：`/commands`、`/notices`、`/context/source-text`、历史接口的 Undo/Compact、`GET /v1/projects`、`/reload`，以及 6 个客户端方法 | 数百行 | 没有任何生产调用方。`cancel_chat` 保留，接到 CLI 的 Ctrl-C | 判断 |
 | `SubAgentRegistry`（`src/agent/subagent.rs`，345 行） | 345 行 | 在内存里复制了一份持久化的子运行状态，没有客户端读它 | 判断 |
 | FeatureInstance 层和旧 profile 迁移代码 | 数百行 | 生产中 id 永远等于 feature 名；startup 阶段不需要迁移 | 判断 |
@@ -233,7 +238,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 重试 | `backon` 1.7.1 | `llm/router.rs` 的退避循环；熔断逻辑仍自己写 | 候选 |
 | 升级 | `jsonschema` 0.33 → 0.66（关默认 feature）、`rmcp` 1.8 → 3.15、`fjall` 2 → 3、reqwest 统一到 0.13 | — | 采用 |
 | 参照实现（复制思路，不加依赖） | T3 Code `clientPolicy.ts`（MIT）、Codex 的 Seatbelt 沙箱策略（Apache-2.0）、mem0 的记忆更新方案 | 权限判定、shell 沙箱、提炼器 | 参照 |
-| LLM 客户端 | `async-openai`、`genai`、`rig-core` 等 | `src/llm/providers/` 的协议实现 | 重新评估（决定 16）：要求覆盖 Anthropic Messages、OpenAI Responses 的流式与工具调用、推理强度、无状态重放，以及 Codex 订阅版端点。达不到就保留原生实现 |
+| LLM 客户端 | `async-openai` 0.43、`genai`、`rig-core` 0.47、官方 `anthropic` 0.2.0 | `src/llm/providers/` 的协议实现 | 2026-12-17 按决定 16 重新评估，结论是三种协议都保留原生实现：<br>- `async-openai`【实测】解析不了 Codex 的稀疏帧，丢掉 429/401/403 的 HTTP 状态和 Retry-After，还会自己重试。<br>- `genai`、`rig-core` 各自带一套消息模型（只读了源码，没有编译），这正是当初移除 rig 的问题。<br>- 官方 `anthropic` 0.2.0 是 2026-12-16 发布的公开 beta【文档】；转正后可替换 `anthropic.rs` 约 400 行，届时再评估。<br>现在把它的做法移植进原生客户端：adaptive thinking 加 `output_config.effort`，解析 `retry-after-ms`。可选：`SseParser` 换成已在依赖里的 `sse-stream` |
 | 召回质量 | `jieba-rs`、`tantivy`、`fastembed` | `mmdb/src/lexical.rs` 的单字/双字切分 | 推迟：M3 用召回测试决定；记忆只有几百到几千条，暴力匹配就够 |
 | 持久化工作流引擎 | `restate-sdk`、`apalis`、`duroxide` | GraphEngine | 不用：restate 需要外部服务，另外两个还年轻；GraphEngine 保留 |
 
@@ -268,6 +273,8 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 
 每项一个提交，回归测试和修复一起提交。
 
+先做 1a：删除 Rhai 运行时（`src/workflow/`、`/rhai/*` 路由、Rhai 图节点）、`event_sources.rs` 与 `tickIntervalSecs`、图模板与单独的 plan-run（从 §6 提前）。下面第 10 项的 Rhai 部分和原来的 Rhai 专项修复因此不再需要；GraphEngine 在删除后仍服务 delegate 和 Work 的图，所以第 10、11 项保留。
+
 0. 建一个真实路由的契约测试（`daemon::testing::TestServer` 加桩 LLM），把 `tests/desktop_mvp.rs` 移进 miumiu-native。
 1. M0：StateStore 乐观锁。
 2. 删掉启动恢复里的 `ensure_chat_session` 调用（`context/recovery.rs:475-477`）。现在每次重启都会打乱侧栏顺序，还会让删掉的会话复活。
@@ -278,20 +285,15 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 7. LLM 流加空闲超时；熔断只统计 provider 自身的错误。
 8. H0：卡住的内置执行。
 9. H0：Work 预留不结算。
-10. delegate 和图 agent 节点的失败按是否真的派发过区分：未派发的用 `permanent()`，不用 `transient()`。保留 Rhai 时，再加上 Rhai 部分和准入守卫的修正。
+10. delegate 和图 agent 节点的失败按是否真的派发过区分：未派发的用 `permanent()`，不用 `transient()`。
 11. 图运行的证据检查出错时不再判整次运行失败。
 12. 沙箱根不再默认用进程当前目录；拒绝读写数据目录和凭据；skill 脚本超时后杀掉进程。
 13. CLI `chat --session` 在 daemon 重启后不再返回 404；GET 接口不再凭空创建会话。
 14. 桌面端：受理后再清空草稿；按 daemon 实际发送的字段读取流事件；产物链接等话题加载完再解析；文件搜索边遍历边过滤。
     - 桌面端的实时事件（`topic_updated` 的焦点规则、流式对话事件）目前没有测试：NSH 的模块替身把应用传入的参数转成 JSON，回调到了替身那里是 `null`，无法从测试里推送事件（`nsh-testing` 0.9.0 `module.rs` 的 `FakeArgs`）。原生一侧由第 0 项的契约测试覆盖；TSX 一侧把事件处理写成不做 I/O 的函数，直接测它。
-15. 只在保留 Rhai 时做（§9 第 1 问确认保留，或在删除前它仍在运行）：
-    - Rhai `agent()`、`tool_call()` 响应取消和截止时间，并套用 `agents.runBudget`；
-    - `@schedule 0` 会让计时任务 panic，解析时拒绝 0；
-    - `/rhai/{name}/run` 先校验名字，不再直接拼进文件路径。
-
 ### Phase 2 删除
 
-按 §6 执行。先做「依据」列为你的决定的项（MMDB 一侧的删除留到 M3）；可否决项要你明确同意后再做，Rhai 尤其如此。
+按 §6 执行余下各项（Rhai、模板、plan-run 已在 Phase 1 的 1a 删除；MMDB 一侧的删除留到 M3）。删 Agent Plugins 加载器的同一步让 config 的 `mcp.servers` 支持 streamable-http，否则 HTTP MCP 无处配置。
 
 ### 之后
 
