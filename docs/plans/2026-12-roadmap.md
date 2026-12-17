@@ -51,6 +51,7 @@
   - Agent Plugins 加载器（`src/plugins/`）、`/v1/plugins` 与 `miumiu plugins`、`plugins` 配置节（旧 config 中的该节读取时忽略），以及 skills 和 MCP 客户端里只为插件服务的部分。`mcp.servers` 按字段区分 stdio（`command`）与 Streamable HTTP（`url`，可选 `headers`），加载配置时校验 URL 与请求头。
   - §6 模型层一行：`ModelCompletion`、`Bundle::agent_loop` 钩子，以及 `ProviderModel`/`LlmAdapter` 两层包装。Provider 描述表每行直接给出构造 `ModelClient` 的连接函数，`LlmRouter` 自己在其上做单次请求与 agent 运行，3 个 `LlmAdapter` 测试替身改为 `ModelClient` 替身。`AgentLoop`/`LoopTurn` 有 2 个测试替身，按 §2 留到 H1 再定。
   - 旧 profile 迁移代码（`legacy_profile` 与冻结的 v1 授权）：没有 `agents` 节的 config 直接使用 bundle 当前的 profile。FeatureInstance 层和 `orchestration/workflow`（以及 Cargo 特性 `feature-workflow`）改名推迟到 M2/M3 的格式升级：Work 的 `Mandate` 持久化了以 `FeatureInstanceId` 为键的 `FeatureSnapshot`，改形状或改 id 都会改变旧记录的解码和含义。
+  - context 工具不再提供 `define_action`、`revise_action`、`find_action`、`actions_for`，工具描述里也不再提 Action；MMDB 中的 Action 存储随 M3 一起删。
 
 ## 1. 目标形态
 

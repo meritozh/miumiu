@@ -216,7 +216,7 @@ impl ModelClient for WindowModel {
 }
 
 #[test]
-fn schema_strict_parity_all_18_commands_and_envelope_validation() {
+fn schema_strict_parity_all_14_commands_and_envelope_validation() {
     let record = json!({"era":"01M225C4A9MSCM96VQ3ZN38QN6","owner":"local-user","kind":"history","id":"01M225C64H2AD6P9Z5ZMD9YJ09"});
     let pin = json!({"record":record,"revision":1});
     let definition = json!({"name":"research.evidence","scope":"Personal","kind":{"kind":"object"},"properties":{"text":{"value_type":{"kind":"text"},"required":true}}});
@@ -224,12 +224,7 @@ fn schema_strict_parity_all_18_commands_and_envelope_validation() {
     let mut relation = input.clone();
     relation["from"] = record.clone();
     relation["to"] = record.clone();
-    let action = json!({"name":"pmo.advance","description":"record progress","scope":"Personal","target_type":pin,"inputs":definition["properties"],"preconditions":[{"kind":"exists","property":"text"},{"kind":"equals","property":"text","value":"pending"}],"sources":[pin]});
     let native = vec![
-        json!({"command":"define_action","definition":action}),
-        json!({"command":"revise_action","expected":pin,"definition":action}),
-        json!({"command":"find_action","name":"pmo.advance"}),
-        json!({"command":"actions_for","target":pin,"limit":10,"after":null}),
         json!({"command":"define_type","definition":definition}),
         json!({"command":"find_type","name":"research.evidence"}),
         json!({"command":"list_types","limit":10,"after":null}),
@@ -252,7 +247,7 @@ fn schema_strict_parity_all_18_commands_and_envelope_validation() {
     for expected in native {
         assert!(!validator.is_valid(&json!({"request":{"command":expected["command"]}})));
         let mut wire = expected.clone();
-        for (parent, field) in [("definition", "properties"), ("definition", "inputs"), ("input", "properties")] {
+        for (parent, field) in [("definition", "properties"), ("input", "properties")] {
             if let Some(map) = wire.get(parent).and_then(|p| p.get(field)).and_then(Value::as_object) {
                 wire[parent][field] = Value::Array(map.iter().map(|(name, value)| json!({"name":name,"value":value})).collect());
             }

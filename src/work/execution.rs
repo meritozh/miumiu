@@ -399,6 +399,8 @@ fn validate_tool_grant(
             } else {
                 for cmd in grant.commands.iter().flatten() {
                     let req = match cmd.as_str() {
+                        // `find_action` and `actions_for` are retired context commands that
+                        // stored grants may still name; the context tool rejects them.
                         "inspect" | "read" | "relations" | "recall" | "search_history"
                         | "history" | "find_type" | "list_types" | "find_action"
                         | "actions_for" => WorkAction::Read,

@@ -12,10 +12,6 @@ use std::sync::OnceLock;
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
-    DefineAction { definition: ActionDefinition },
-    ReviseAction { expected: RecordPin, definition: ActionDefinition },
-    FindAction { name: String },
-    ActionsFor { target: RecordPin, limit: usize, after: Option<ContextRef> },
     DefineType { definition: TypeDefinition },
     FindType { name: String },
     ListTypes { limit: usize, after: Option<ContextRef> },
@@ -106,19 +102,10 @@ pub(super) fn input_schema() -> Value {
         "TypeDefinition": object([
             ("name", text.clone()), ("scope", reference("Scope")),
             ("kind", json!({"anyOf": [tagged("object", []), tagged("relation", [("from_types", array(cref.clone())), ("to_types", array(cref.clone()))])]})),
-            ("properties", prop_defs.clone()),
+            ("properties", prop_defs),
         ]),
         "ObjectInput": object_input,
         "RelationInput": relation_input,
-        "ActionDefinition": object([
-            ("name", text.clone()), ("description", text.clone()), ("scope", reference("Scope")),
-            ("target_type", pin.clone()), ("inputs", prop_defs),
-            ("preconditions", array(json!({"anyOf": [
-                tagged("equals", [("property", text.clone()), ("value", reference("PropertyValue"))]),
-                tagged("exists", [("property", text.clone())]),
-            ]}))),
-            ("sources", array(pin.clone())),
-        ]),
         "MemoryQuery": object([
             ("text", text.clone()), ("seeds", array(cref.clone())), ("valid_at_ms", nullable(ts.clone())),
             ("budget", object([("max_candidates", integer(1,4096)), ("max_edges", integer(0,4096)), ("max_depth", integer(0,8)), ("max_results", integer(1,100))])),
@@ -134,10 +121,6 @@ pub(super) fn input_schema() -> Value {
         ]),
     });
     let operations = vec![
-        op("define_action", [("definition", reference("ActionDefinition"))]),
-        op("revise_action", [("expected", pin.clone()), ("definition", reference("ActionDefinition"))]),
-        op("find_action", [("name", text.clone())]),
-        op("actions_for", [("target", pin.clone()), ("limit", integer(1, 100)), ("after", nullable(cref.clone()))]),
         op("define_type", [("definition", reference("TypeDefinition"))]),
         op("find_type", [("name", text.clone())]),
         op("list_types", [("limit", integer(1, 100)), ("after", nullable(cref))]),
@@ -181,7 +164,6 @@ pub(super) fn normalize(input: &Value) -> anyhow::Result<Value> {
     let mut request = request.clone();
     let map_path: &[&str] = match request["command"].as_str() {
         Some("define_type") => &["definition", "properties"],
-        Some("define_action" | "revise_action") => &["definition", "inputs"],
         Some("save" | "revise" | "relate" | "revise_relation") => &["input", "properties"],
         _ => return Ok(request),
     };
@@ -223,18 +205,6 @@ impl ToolHandler for ContextTool {
                 let memory = memory.scoped(memory_access)?;
                 let mut sources = Vec::new();
                 let res = match command {
-                    Command::DefineAction { definition } => serde_json::to_value(memory.define_action(operation, definition)?),
-                    Command::ReviseAction { expected, definition } => serde_json::to_value(memory.revise_action(operation, expected, definition)?),
-                    Command::FindAction { name } => {
-                        let out = memory.find_action(&Scope::Personal, &name)?;
-                        sources.extend(out.iter().map(|(p, _)| p.clone()));
-                        serde_json::to_value(out)
-                    }
-                    Command::ActionsFor { target, limit, after } => {
-                        let out = memory.actions_for(&target, limit, after.as_ref())?;
-                        sources.extend(out.actions.iter().map(|a| a.pin.clone()));
-                        serde_json::to_value(out)
-                    }
                     Command::DefineType { definition } => serde_json::to_value(memory.define_type(operation, definition)?),
                     Command::FindType { name } => {
                         let out = memory.find_type(&Scope::Personal, &name)?;
@@ -327,7 +297,7 @@ impl ContextCoordinator {
     pub fn tool(self: &Arc<Self>) -> Tool {
         Tool {
             name: "context".into(),
-            description: "Save and retrieve reusable task context and complete original history. Supply one request with its command and arguments. Persist goals, constraints, decisions, observations and unfinished work promptly; saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Use save_note for a simple sourced finding; sources must be exact RecordPins returned by tools or user_source. Never invent pins. A revision needs independent original sources: neither the revised record itself nor a tool result that read it can be a source for that revision. Old versions remain accessible by their exact pins. Use recall for saved knowledge; search_history for a missing raw detail, then read its pin to expand original bytes. read returns UTF-8 text with its byte offset, next_offset and total_bytes; continue using that same pin and returned next_offset. Limits are 4..65536 bytes. For type definitions and object/action inputs, properties and inputs are arrays of {name,value} entries; values must match the type. Use inference for model conclusions. Use Personal scope by default; other scope IDs and accessibility come from the harness. Set unused optional fields to null. Cursors must be copied from the preceding result, never constructed. Action definitions alone grant no execution: a harness-bound action appears as an explicit action_ tool when available. Scope/owner/actor authority is enforced by the harness.".into(),
+            description: "Save and retrieve reusable task context and complete original history. Supply one request with its command and arguments. Persist goals, constraints, decisions, observations and unfinished work promptly; saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Use save_note for a simple sourced finding; sources must be exact RecordPins returned by tools or user_source. Never invent pins. A revision needs independent original sources: neither the revised record itself nor a tool result that read it can be a source for that revision. Old versions remain accessible by their exact pins. Use recall for saved knowledge; search_history for a missing raw detail, then read its pin to expand original bytes. read returns UTF-8 text with its byte offset, next_offset and total_bytes; continue using that same pin and returned next_offset. Limits are 4..65536 bytes. For type definitions and object inputs, properties are arrays of {name,value} entries; values must match the type. Use inference for model conclusions. Use Personal scope by default; other scope IDs and accessibility come from the harness. Set unused optional fields to null. Cursors must be copied from the preceding result, never constructed. Scope/owner/actor authority is enforced by the harness.".into(),
             input_schema: input_schema(),
             output_schema: serde_json::json!({}),
             feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id"),
