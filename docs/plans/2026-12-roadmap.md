@@ -49,6 +49,7 @@
   - `TaskType::MemoryDream/MemoryLawyer` 与路由信任同步。旧 config 中的 `memory_dream`、`memory_lawyer` 路由键在读取时丢弃，其它未知键仍报错。`llm.memoryInference.trustedProviders` 仍被话题路由的信任检查使用，暂留原名。
   - 召回、记录与修正、撤回、清除、召回反馈、原文导出与 `memory reset` 保留到 M3；MMDB 一侧与磁盘格式未动。
   - Agent Plugins 加载器（`src/plugins/`）、`/v1/plugins` 与 `miumiu plugins`、`plugins` 配置节（旧 config 中的该节读取时忽略），以及 skills 和 MCP 客户端里只为插件服务的部分。`mcp.servers` 按字段区分 stdio（`command`）与 Streamable HTTP（`url`，可选 `headers`），加载配置时校验 URL 与请求头。
+  - §6 模型层一行：`ModelCompletion`、`Bundle::agent_loop` 钩子，以及 `ProviderModel`/`LlmAdapter` 两层包装。Provider 描述表每行直接给出构造 `ModelClient` 的连接函数，`LlmRouter` 自己在其上做单次请求与 agent 运行，3 个 `LlmAdapter` 测试替身改为 `ModelClient` 替身。`AgentLoop`/`LoopTurn` 有 2 个测试替身，按 §2 留到 H1 再定。
 
 ## 1. 目标形态
 

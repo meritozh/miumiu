@@ -21,8 +21,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 
+use miumiu_contracts::model::ModelRequest;
+
 use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams, ControlledStop};
-use crate::llm::providers::{builtin_adapters, LlmAdapter};
+use crate::llm::providers::ConnectModel;
 use crate::llm::registry::{Registry, RoutedModel};
 use crate::llm::types::{AssistantMessage, ChatRequest, ProviderId, RouteConfig, TaskType};
 
@@ -101,7 +103,7 @@ pub struct LlmRouter {
     agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     registry: Arc<Registry>,
     auth_configuration_id: uuid::Uuid,
-    adapters: HashMap<ProviderId, Arc<dyn LlmAdapter>>,
+    providers: HashMap<ProviderId, ConnectModel>,
     /// Circuit breaker states keyed by "provider_id:task_type".
     circuits: Mutex<HashMap<String, Arc<CircuitState>>>,
 }
@@ -112,11 +114,11 @@ impl LlmRouter {
         request: ChatRequest,
     ) -> anyhow::Result<AssistantMessage> {
         let (route, key) = require_keyed_route(&self.registry, request.task_type)?;
-        let adapter = self
-            .adapters
+        let connect = self
+            .providers
             .get(&route.provider.id)
             .ok_or_else(|| anyhow::anyhow!("no adapter for harness adviser"))?;
-        adapter.chat(&route, &key, request).await
+        complete_chat(connect, &route, &key, request).await
     }
 
     /// One admitted request, one provider attempt. A lost reply leaves usage
@@ -132,8 +134,8 @@ impl LlmRouter {
             .max_tokens
             .ok_or_else(|| anyhow::anyhow!("bounded work output required"))?;
         let (routed, key) = require_keyed_route(&self.registry, request.task_type)?;
-        let adapter = self
-            .adapters
+        let connect = self
+            .providers
             .get(&routed.provider.id)
             .ok_or_else(|| anyhow::anyhow!("missing work model adapter"))?;
         let permit = lease
@@ -146,7 +148,7 @@ impl LlmRouter {
             .await?;
         let response = tokio::select! {
             biased;
-            reply=adapter.chat(&routed,&key,request)=>reply,
+            reply=complete_chat(connect,&routed,&key,request)=>reply,
             stopped=lease.stopped_signal()=>Err(stopped.into()),
         };
         permit
@@ -155,29 +157,25 @@ impl LlmRouter {
         response
     }
 
-    pub fn new(registry: Arc<Registry>) -> Self {
-        Self::with_adapters(registry, builtin_adapters())
-    }
-
-    pub fn with_adapters(
+    pub fn new(
         registry: Arc<Registry>,
-        adapters: impl IntoIterator<Item = Arc<dyn LlmAdapter>>,
+        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
     ) -> Self {
         Self::with_agent_loop(
             registry,
-            adapters,
+            providers,
             Arc::new(crate::llm::providers::agent_loop::BuiltinLoop),
         )
     }
 
     pub fn with_agent_loop(
         registry: Arc<Registry>,
-        adapters: impl IntoIterator<Item = Arc<dyn LlmAdapter>>,
+        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
         agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     ) -> Self {
         Self {
             registry,
-            adapters: adapters.into_iter().map(|a| (a.provider(), a)).collect(),
+            providers: providers.into_iter().collect(),
             agent_loop,
             auth_configuration_id: uuid::Uuid::new_v4(),
             circuits: Mutex::new(HashMap::new()),
@@ -188,9 +186,9 @@ impl LlmRouter {
         &self.registry
     }
 
-    /// The adapters mounted in this runtime, including custom bundles.
+    /// Whether this runtime mounted the provider.
     pub fn has_provider(&self, provider: ProviderId) -> bool {
-        self.adapters.contains_key(&provider)
+        self.providers.contains_key(&provider)
     }
 
     fn get_circuit(&self, provider: &str, task: TaskType) -> Arc<CircuitState> {
@@ -307,10 +305,10 @@ impl LlmRouterTrait for LlmRouter {
             &provider_name,
             self.get_circuit(&provider_name, task),
             || async {
-                let adapter = self.adapters.get(&routed.provider.id).ok_or_else(|| {
+                let connect = self.providers.get(&routed.provider.id).ok_or_else(|| {
                     anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
                 })?;
-                adapter.chat(&routed, &api_key, request.clone()).await
+                complete_chat(connect, &routed, &api_key, request.clone()).await
             },
             || true,
         )
@@ -347,7 +345,7 @@ impl LlmRouterTrait for LlmRouter {
     }
 }
 
-// A subscription adapter reads its locally managed credentials when binding a
+// A subscription provider reads its locally managed credentials when binding a
 // model. Detect replacement between steps without reading or fingerprinting
 // token bytes, account identifiers, or private credential paths.
 fn subscription_generation() -> Option<String> {
@@ -455,7 +453,7 @@ impl LlmRouter {
             || async {
                 let mut p = (*params).clone();
                 apply_route(&mut p, &routed, request_reasoning_effort);
-                let adapter = self.adapters.get(&routed.provider.id).ok_or_else(|| {
+                let connect = self.providers.get(&routed.provider.id).ok_or_else(|| {
                     anyhow::anyhow!("no LLM adapter registered for {}", routed.provider.id)
                 })?;
                 p.binding = Some(self.bind_model(
@@ -463,9 +461,7 @@ impl LlmRouter {
                     follow_session_route.then_some(&routed.route),
                     &routed,
                 ));
-                adapter
-                    .run_agent(&routed, &api_key, p, self.agent_loop.as_ref())
-                    .await
+                self.drive_agent(connect, &routed, &api_key, p).await
             },
             || {
                 !params.replay_guard.load(Ordering::SeqCst)
@@ -525,7 +521,7 @@ impl LlmRouter {
         exec: F,
     ) -> anyhow::Result<T>
     where
-        F: FnOnce(RoutedModel, String, Arc<dyn LlmAdapter>) -> Fut,
+        F: FnOnce(RoutedModel, String, ConnectModel) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<T>>,
     {
         let (fb_routed, fb_key) = resolve_fallback_route(&self.registry, fb, task)
@@ -536,8 +532,8 @@ impl LlmRouter {
             !circuit.is_open(),
             "primary failed: {primary_err}; fallback {fb_provider} circuit is open"
         );
-        let adapter = self
-            .adapters
+        let connect = self
+            .providers
             .get(&fb_routed.provider.id)
             .cloned()
             .ok_or_else(|| {
@@ -546,7 +542,7 @@ impl LlmRouter {
                     fb_routed.provider.id
                 )
             })?;
-        match exec(fb_routed, fb_key, adapter).await {
+        match exec(fb_routed, fb_key, connect).await {
             Ok(val) => {
                 circuit.record_success();
                 Ok(val)
@@ -570,8 +566,8 @@ impl LlmRouter {
         request: ChatRequest,
         primary_err: anyhow::Error,
     ) -> anyhow::Result<AssistantMessage> {
-        self.run_fallback(task, fb, primary_err, |routed, key, adapter| async move {
-            adapter.chat(&routed, &key, request).await
+        self.run_fallback(task, fb, primary_err, |routed, key, connect| async move {
+            complete_chat(&connect, &routed, &key, request).await
         })
         .await
     }
@@ -584,17 +580,62 @@ impl LlmRouter {
         request_reasoning_effort: Option<miumiu_contracts::llm::ReasoningEffort>,
         primary_err: anyhow::Error,
     ) -> anyhow::Result<AgentRunOutput> {
-        self.run_fallback(task, fb, primary_err, |fb_routed, fb_key, adapter| async move {
+        self.run_fallback(task, fb, primary_err, |fb_routed, fb_key, connect| async move {
             let mut p = (**params).clone();
             apply_route(&mut p, &fb_routed, request_reasoning_effort);
             let primary = self.registry.resolve_route(task)?;
             p.binding = Some(self.bind_model(task, Some(&primary.route), &fb_routed));
-            adapter
-                .run_agent(&fb_routed, &fb_key, p, self.agent_loop.as_ref())
-                .await
+            self.drive_agent(&connect, &fb_routed, &fb_key, p).await
         })
         .await
     }
+}
+
+// ── One provider call ─────────────────────────────────────────────────
+
+/// One completion on the route's provider, without retry or fallback.
+async fn complete_chat(
+    connect: &ConnectModel,
+    routed: &RoutedModel,
+    key: &str,
+    request: ChatRequest,
+) -> anyhow::Result<AssistantMessage> {
+    let model = connect(routed, key)?;
+    let model_request = ModelRequest::from_chat_request(&request, routed)?;
+    Ok(model.complete(model_request).await?.into_assistant_message())
+}
+
+impl LlmRouter {
+    /// One agent run on the route's provider, without retry or fallback. `params`
+    /// already carry the route's model, limits and reasoning effort (`apply_route`).
+    async fn drive_agent(
+        &self,
+        connect: &ConnectModel,
+        routed: &RoutedModel,
+        key: &str,
+        params: AgentRunParams,
+    ) -> anyhow::Result<AgentRunOutput> {
+        use tracing::Instrument;
+        let span = model_run_span(
+            routed.provider.id.as_route_name(),
+            &routed.route.model,
+            params.run_context.as_ref().map(|r| r.run_id.as_str()),
+            params.run_context.as_ref().map(|r| r.session_id.as_str()),
+        );
+        let model = connect(routed, key)?;
+        crate::llm::providers::agent_loop::run_with_driver(model, params, self.agent_loop.as_ref())
+            .instrument(span)
+            .await
+    }
+}
+
+fn model_run_span(
+    provider_id: &str,
+    model_id: &str,
+    run_id: Option<&str>,
+    session_id: Option<&str>,
+) -> tracing::Span {
+    tracing::info_span!("model.run", provider_id, model_id, run_id, session_id)
 }
 
 /// Retry loop with circuit breaker integration. Calls `attempt_fn` up to
@@ -669,9 +710,10 @@ mod tests {
     use super::*;
     use crate::features::{FeatureScopeId, FeatureSnapshot};
     use crate::llm::providers::agent_loop::AgentRunControl;
-    use crate::llm::types::{AgentRunBudget, ChatMessage, LlmConfig, ModelInfo, ReasoningEffort, StopReason};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::llm::types::{AgentRunBudget, ChatMessage, LlmConfig, ModelInfo, ReasoningEffort};
     use crate::tools::registry::ToolRegistry;
-    use miumiu_contracts::model::{ModelError, ModelMessage, ModelRequest};
+    use miumiu_contracts::model::{ModelClient, ModelError, ModelMessage, ModelResponse, ModelStream};
     use serde_json::json;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::broadcast;
@@ -701,60 +743,52 @@ mod tests {
         route: Option<ReasoningEffort>,
     }
 
-    struct RecordingAdapter {
-        provider: ProviderId,
+    /// Records the effort each request carries next to the effort of the route it
+    /// was connected for; a failing model rejects every request.
+    struct RecordingModel {
+        route: Option<ReasoningEffort>,
         fail: bool,
         recorded: Arc<Mutex<Vec<RecordedEffort>>>,
     }
 
+    impl RecordingModel {
+        fn provider(fail: bool, recorded: Arc<Mutex<Vec<RecordedEffort>>>) -> ConnectModel {
+            Arc::new(move |routed: &RoutedModel, _: &str| {
+                Ok(Arc::new(RecordingModel {
+                    route: routed.route.reasoning_effort,
+                    fail,
+                    recorded: recorded.clone(),
+                }) as Arc<dyn ModelClient>)
+            })
+        }
+
+        fn record(&self, request: &ModelRequest) -> Result<MockModel, ModelError> {
+            self.recorded.lock().unwrap().push(RecordedEffort {
+                effective: request.reasoning_effort,
+                route: self.route,
+            });
+            if self.fail {
+                return Err(ModelError::InvalidRequest("primary failed".into()));
+            }
+            Ok(MockModel::from_stream_turns([vec![
+                MockStreamEvent::text("ok"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]]))
+        }
+    }
+
     #[async_trait]
-    impl LlmAdapter for RecordingAdapter {
-        fn provider(&self) -> ProviderId {
-            self.provider
+    impl ModelClient for RecordingModel {
+        fn model_id(&self) -> &str {
+            "recording-model"
         }
 
-        async fn chat(
-            &self,
-            routed: &RoutedModel,
-            _api_key: &str,
-            request: ChatRequest,
-        ) -> anyhow::Result<AssistantMessage> {
-            let wire_req = ModelRequest::from_chat_request(&request, routed)?;
-            self.recorded.lock().unwrap().push(RecordedEffort {
-                effective: wire_req.reasoning_effort,
-                route: routed.route.reasoning_effort,
-            });
-            if self.fail {
-                return Err(ModelError::InvalidRequest("primary failed".into()).into());
-            }
-            Ok(AssistantMessage {
-                usage: None,
-                content: Some("ok".into()),
-                tool_calls: Vec::new(),
-                stop_reason: StopReason::Stop,
-            })
+        async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.record(&request)?.complete(request).await
         }
 
-        async fn run_agent(
-            &self,
-            routed: &RoutedModel,
-            _api_key: &str,
-            params: AgentRunParams,
-            _driver: &dyn miumiu_contracts::agent_loop::AgentLoop,
-        ) -> anyhow::Result<AgentRunOutput> {
-            self.recorded.lock().unwrap().push(RecordedEffort {
-                effective: params.reasoning_effort,
-                route: routed.route.reasoning_effort,
-            });
-            if self.fail {
-                return Err(ModelError::InvalidRequest("primary failed".into()).into());
-            }
-            Ok(AgentRunOutput {
-                history: params.history,
-                stop_reason: StopReason::Stop,
-                usage: Default::default(),
-                compaction_summary: None,
-            })
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
+            self.record(&request)?.stream(request).await
         }
     }
 
@@ -815,19 +849,17 @@ mod tests {
         let registry = Arc::new(Registry::build(catalog, &config).unwrap());
         let primary_calls = Arc::new(Mutex::new(Vec::new()));
         let fallback_calls = Arc::new(Mutex::new(Vec::new()));
-        let router = LlmRouter::with_adapters(
+        let router = LlmRouter::new(
             registry,
             [
-                Arc::new(RecordingAdapter {
-                    provider: ProviderId::Anthropic,
-                    fail: true,
-                    recorded: primary_calls.clone(),
-                }) as Arc<dyn LlmAdapter>,
-                Arc::new(RecordingAdapter {
-                    provider: ProviderId::OpenAi,
-                    fail: false,
-                    recorded: fallback_calls.clone(),
-                }) as Arc<dyn LlmAdapter>,
+                (
+                    ProviderId::Anthropic,
+                    RecordingModel::provider(true, primary_calls.clone()),
+                ),
+                (
+                    ProviderId::OpenAi,
+                    RecordingModel::provider(false, fallback_calls.clone()),
+                ),
             ],
         );
         (router, primary_calls, fallback_calls)

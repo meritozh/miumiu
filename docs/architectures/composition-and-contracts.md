@@ -17,7 +17,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 
 | 契约模块 | 跨边界语义 | 持有方与职责 |
 | --- | --- | --- |
-| `llm`, `model`, `agent_loop`, `agent_event` | 模型请求、用量、Provider 工厂、轮次阶段与流式事件 | Provider 适配器构造 `ModelClient`；`LlmRouter` 绑定路由，由内置 `BuiltinLoop`（`AgentLoop` 的唯一生产实现）经宿主授权推进轮次。 |
+| `llm`, `model`, `agent_loop`, `agent_event` | 模型请求、用量、模型客户端 `ModelClient`、轮次阶段与流式事件 | 每个 Provider 实现 `ModelClient`；`LlmRouter` 绑定路由，由内置 `BuiltinLoop`（`AgentLoop` 的唯一生产实现）经宿主授权推进轮次。 |
 | `tool`, `prompt`, `workspace` | 工具定义/执行处理器、提示词贡献/渲染、沙箱资源约束 | `ToolRegistry` 管理作用域与派发校验；`PromptRuntime` 负责排序与按能力过滤；`Sandbox` 校验工作区目标。 |
 | `execution`, `harness`, `work` | 模型预算预留与结算、Harness 能力与原生回执、版本化 Work 命令/授权/结果 | 宿主签发执行租约、选择 Harness、提交效果并结算用量。 |
 | `session`, `run`, `topic`, `context`, `working_context`, `memory` | 会话事件、运行输入与工具回执、话题状态、源码分页、单次运行 pin 与敏感文本识别 | `SessionRuntime` 与 `RunEngine` 投影持久事实；上下文与记忆模块读取时核对访问权与最新源码版本。 |

@@ -57,16 +57,6 @@ pub struct RoutedModel {
     pub route: RouteConfig,
 }
 
-/// Builds a model for the authenticated route. The provider owns the wire implementation.
-pub trait ProviderModel: Send + Sync + 'static {
-    const ID: ProviderId;
-    fn model(
-        &self,
-        route: &RoutedModel,
-        key: &str,
-    ) -> anyhow::Result<std::sync::Arc<dyn ModelClient>>;
-}
-
 // ── Canonical model protocol types ───────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

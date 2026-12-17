@@ -25,7 +25,7 @@ AttemptCoordinator (`coordinator.rs`)
 ## LLM 运行时与协议适配（`src/llm/`）
 
 - **Provider 注册表与原生 Wire 客户端（`src/llm/providers/`）**：
-  - 每个编译期启用的 `ProviderId` 映射到对应的 `ProviderModel` 工厂，构造 `Arc<dyn ModelClient>`：
+  - Provider 描述表 `PROVIDERS` 为每个编译期启用的 `ProviderId` 登记一个连接函数（`ConnectModel`）；`LlmRouter` 每次尝试按当前路由与凭据调用它（Codex 订阅模式每次重新读取本地凭据），在得到的 `Arc<dyn ModelClient>` 上完成单次请求与 agent 运行。Wire 实现：
     - `anthropic.rs`：`AnthropicModel`，对接 Anthropic Messages API（原生 HTTP/SSE）；
     - `openai_responses.rs`：`OpenAiResponsesModel`，对接 OpenAI Responses API 与 ChatGPT Codex 订阅 Responses 接口；
     - `sse.rs`：保留空行与前导空白的 SSE 流解析。

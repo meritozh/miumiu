@@ -915,14 +915,13 @@ pub(crate) fn tool_contract_schema_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
-    use crate::llm::providers::LlmAdapter;
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     use crate::llm::registry::{Registry, RoutedModel};
-    use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
+    use crate::llm::types::{LlmConfig, ModelInfo, ProviderId};
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
-    use miumiu_contracts::model::ModelMessage;
+    use miumiu_contracts::model::{ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -930,55 +929,39 @@ mod tests {
     const KNOWLEDGE: &str = "PERSONAL_KNOWLEDGE_ONLY_7309";
     const ANSWER: &str = "retained model original";
 
-    struct CapturingAdapter {
+    /// Records every model request and answers it; `fail_agent` rejects the streamed
+    /// (agent) requests only.
+    struct CapturingModel {
         requests: Mutex<Vec<Value>>,
-        response: Mutex<String>,
         fail_agent: std::sync::atomic::AtomicBool,
     }
 
+    impl CapturingModel {
+        fn answer(&self, request: &ModelRequest) -> MockModel {
+            self.requests.lock().unwrap().push(serde_json::to_value(request).unwrap());
+            MockModel::from_stream_turns([vec![
+                MockStreamEvent::text(ANSWER),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]])
+        }
+    }
+
     #[async_trait]
-    impl LlmAdapter for CapturingAdapter {
-        fn provider(&self) -> ProviderId {
-            ProviderId::OpenAi
+    impl ModelClient for CapturingModel {
+        fn model_id(&self) -> &str {
+            "capture"
         }
 
-        async fn chat(&self, _: &RoutedModel, _: &str, req: ChatRequest) -> anyhow::Result<AssistantMessage> {
-            self.requests.lock().unwrap().push(serde_json::to_value(req)?);
-            Ok(AssistantMessage {
-                usage: None,
-                content: Some(self.response.lock().unwrap().clone()),
-                tool_calls: Vec::new(),
-                stop_reason: StopReason::Stop,
-            })
+        async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
+            self.answer(&request).complete(request).await
         }
 
-        async fn run_agent(
-            &self,
-            _: &RoutedModel,
-            _: &str,
-            params: AgentRunParams,
-            _: &dyn miumiu_contracts::agent_loop::AgentLoop,
-        ) -> anyhow::Result<AgentRunOutput> {
-            self.requests.lock().unwrap().push(json!({
-                "prompt": params.prompt,
-                "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
-            }));
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
+            let model = self.answer(&request);
             if self.fail_agent.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(miumiu_contracts::model::ModelError::Http { status: 400, message: "bad request".into(), retry_after_ms: None }.into());
+                return Err(ModelError::Http { status: 400, message: "bad request".into(), retry_after_ms: None });
             }
-            let answer = ModelMessage::assistant(ANSWER);
-            if let Some(context) = &params.context {
-                context.emit(AgentEvent::TextDelta { delta: ANSWER.into() }).await?;
-                context.finish_model(&answer).await?;
-            }
-            let mut history = params.history;
-            history.extend([params.prompt, answer]);
-            Ok(AgentRunOutput {
-                history,
-                stop_reason: StopReason::Stop,
-                usage: Default::default(),
-                compaction_summary: None,
-            })
+            model.stream(request).await
         }
     }
 
@@ -988,7 +971,7 @@ mod tests {
         registry: Arc<ToolRegistry>,
         features: Arc<FeatureSnapshot>,
         router: Arc<LlmRouter>,
-        adapter: Arc<CapturingAdapter>,
+        model: Arc<CapturingModel>,
         knowledge: RecordPin,
         _reg_tool: Option<crate::tools::registry::ToolRegistration>,
     }
@@ -1016,9 +999,11 @@ mod tests {
                 "limit": {"context": 100000, "output": 4096},
                 "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
             })).unwrap();
-            let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()), fail_agent: Default::default() });
-            let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), [adapter.clone() as Arc<dyn LlmAdapter>]));
-            Self { _temp: temp, context, registry, features: Arc::new(features), router, adapter, knowledge, _reg_tool }
+            let capture = Arc::new(CapturingModel { requests: Mutex::new(Vec::new()), fail_agent: Default::default() });
+            let connect = capture.clone();
+            let provider: crate::llm::providers::ConnectModel = Arc::new(move |_: &RoutedModel, _: &str| Ok(connect.clone() as Arc<dyn ModelClient>));
+            let router = Arc::new(LlmRouter::new(Arc::new(Registry::build(vec![model], &config).unwrap()), [(ProviderId::OpenAi, provider)]));
+            Self { _temp: temp, context, registry, features: Arc::new(features), router, model: capture, knowledge, _reg_tool }
         }
 
         fn executor(&self) -> RuntimeGraphExecutor {
@@ -1032,7 +1017,7 @@ mod tests {
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
-            let requests = self.adapter.requests.lock().unwrap().clone();
+            let requests = self.model.requests.lock().unwrap().clone();
             assert_eq!((requests.len(), requests[0].to_string().contains(KNOWLEDGE), output.context_sources.contains(&self.knowledge)), (1, recalled, recalled));
             let history = self.context.history("recall-session", 0, 100).await.unwrap();
             let originals = history.entries.iter().filter_map(|h| futures::executor::block_on(self.context.read_json(h)).ok()).map(|v| v.to_string()).collect::<String>();
@@ -1088,7 +1073,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_agent_node_that_fails_before_any_tool_is_not_effect_unknown() {
         let f = Fixture::new(crate::features::standard_snapshot(), false).await;
-        f.adapter.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
+        f.model.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
         let node = json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"});
         let failure = f.executor().execute(NodeExecutionRequest {
             execution_id: "fail-run:node".into(), run_id: "fail-run".into(), session_id: "fail-session".into(), topic_id: None,

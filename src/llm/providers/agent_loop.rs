@@ -1326,7 +1326,7 @@ mod tests {
         let observed = Arc::new(AtomicBool::new(false));
         let router = LlmRouter::with_agent_loop(
             Arc::new(registry),
-            [(openai.adapter)()],
+            [openai.mount()],
             Arc::new(SingleCompletion(observed.clone())),
         );
         assert!(router.has_provider(ProviderId::OpenAi));

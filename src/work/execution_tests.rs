@@ -54,19 +54,14 @@ fn read_tool(name: &str, handler: Arc<dyn ToolHandler>) -> Tool {
     }
 }
 
-struct TestAdapter<M>(M);
-#[async_trait::async_trait]
-impl<M> crate::llm::providers::LlmAdapter for TestAdapter<M>
+/// Connects every route to the same scripted model.
+fn test_provider<M>(model: M) -> crate::llm::providers::ConnectModel
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
-    fn provider(&self) -> crate::llm::types::ProviderId { crate::llm::types::ProviderId::OpenAi }
-    async fn chat(&self, _: &crate::llm::registry::RoutedModel, _: &str, _: crate::llm::types::ChatRequest) -> anyhow::Result<crate::llm::types::AssistantMessage> {
-        anyhow::bail!("not used")
-    }
-    async fn run_agent(&self, _: &crate::llm::registry::RoutedModel, _: &str, params: crate::llm::providers::agent_loop::AgentRunParams, driver: &dyn miumiu_contracts::agent_loop::AgentLoop) -> anyhow::Result<crate::llm::providers::agent_loop::AgentRunOutput> {
-        crate::llm::providers::agent_loop::run_with_driver(Arc::new(self.0.clone()), params, driver).await
-    }
+    Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| {
+        Ok(Arc::new(model.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>)
+    })
 }
 pub(super) async fn sessions<M>(
     f: &Fixture,
@@ -81,7 +76,7 @@ where
     let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
     let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
-    let router = Arc::new(crate::llm::router::LlmRouter::with_adapters(registry, [Arc::new(TestAdapter(model)) as Arc<dyn crate::llm::providers::LlmAdapter>]));
+    let router = Arc::new(crate::llm::router::LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, test_provider(model))]));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);

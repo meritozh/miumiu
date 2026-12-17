@@ -305,12 +305,11 @@ async fn start_services<B: Bundle>(
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
-    let llm_adapters = crate::llm::providers::PROVIDERS
+    let llm_providers = crate::llm::providers::PROVIDERS
         .iter()
         .filter(|spec| B::compiled_providers().contains(&spec.id))
-        .map(|spec| (spec.adapter)())
-        .collect::<Vec<_>>();
-    let llm_router = Arc::new(LlmRouter::with_adapters(llm_registry.clone(), llm_adapters));
+        .map(crate::llm::providers::ProviderSpec::mount);
+    let llm_router = Arc::new(LlmRouter::new(llm_registry.clone(), llm_providers));
     let topic_router = crate::runtime::topic::TopicRouter::new(
         topics.clone(),
         Some(crate::runtime::topic::LlmTopicClassifier::new(llm_router.clone())),
