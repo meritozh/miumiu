@@ -55,11 +55,8 @@ pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> C
     }
 }
 
-pub(crate) fn runtime_configuration_ready(paths: &RuntimePaths) -> bool {
-    validate_runtime_configuration(paths).is_ok()
-}
-
-fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
+/// Why the daemon cannot start its runtime from the current files yet, if it can't.
+pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
     if !std::path::Path::new(&paths.config).exists() {
         anyhow::bail!("configuration requires setup");
     }
@@ -448,7 +445,7 @@ mod tests {
         .unwrap();
         let noncanonical = cfg.to_string();
         std::fs::write(&paths.config, &noncanonical).unwrap();
-        assert!(!runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_err());
         let err = persist_valid_choices(&paths, &choices()).unwrap_err().to_string();
         assert!(err.contains("setup-custom-read") && err.contains(crate::features::WORKSPACE_READ));
         assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), noncanonical);
@@ -457,13 +454,13 @@ mod tests {
         let cat_dir = tempfile::tempdir().unwrap();
         let cat_paths = RuntimePaths::resolve(cat_dir.path().to_str().unwrap());
         persist_unvalidated(&cat_paths, &choices()).unwrap();
-        assert!(runtime_configuration_ready(&cat_paths));
+        assert!(validate_runtime_configuration(&cat_paths).is_ok());
         std::fs::create_dir(&cat_paths.catalog_dir).unwrap();
         let mut catalog: Value = serde_json::from_str(crate::llm::catalog::BUNDLED_SEED).unwrap();
         catalog[0]["limit"]["context"] = json!(0);
         for bad_catalog in ["invalid JSON".to_string(), catalog.to_string()] {
             std::fs::write(&cat_paths.catalog, &bad_catalog).unwrap();
-            assert!(!runtime_configuration_ready(&cat_paths));
+            assert!(validate_runtime_configuration(&cat_paths).is_err());
             assert!(persist_valid_choices(&cat_paths, &choices()).is_err());
         }
         assert!(!std::path::Path::new(&cat_paths.state_dir).exists());
@@ -478,25 +475,25 @@ mod tests {
         req.provider = ProviderId::OpenAi;
         req.model = "openai/gpt-4o".into();
         persist_unvalidated(&paths, &req).unwrap();
-        assert!(!runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_err());
         assert!(persist_valid_choices(&paths, &req).is_err());
 
         req.model = "gpt-4o".into();
         persist_valid_choices(&paths, &req).unwrap();
-        assert!(runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_ok());
 
         std::fs::create_dir(&paths.catalog_dir).unwrap();
         std::fs::write(&paths.catalog, "[]").unwrap();
-        assert!(!runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_err());
         let mut cfg: Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
         cfg["llm"]["providers"]["openai"]["models"] =
             json!({ "gpt-4o": { "limit": { "context": 128000, "output": 16384 } } });
         std::fs::write(&paths.config, cfg.to_string()).unwrap();
-        assert!(runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_ok());
         cfg["llm"]["providers"]["openai"]["blacklist"] = json!(["gpt-4o"]);
         std::fs::write(&paths.config, cfg.to_string()).unwrap();
-        assert!(!runtime_configuration_ready(&paths));
+        assert!(validate_runtime_configuration(&paths).is_err());
         assert!(persist_valid_choices(&paths, &req).is_err());
         assert!(!std::path::Path::new(&paths.state_dir).exists());
     }
@@ -523,9 +520,9 @@ mod tests {
     fn skip_setup_writes_unconfigured_config_and_preserves_validation() {
         let fresh = tempfile::tempdir().unwrap();
         let fresh_paths = RuntimePaths::resolve(fresh.path().to_str().unwrap());
-        assert!(!runtime_configuration_ready(&fresh_paths));
+        assert!(validate_runtime_configuration(&fresh_paths).is_err());
         persist_skip_setup(&fresh_paths).unwrap();
-        assert!(runtime_configuration_ready(&fresh_paths));
+        assert!(validate_runtime_configuration(&fresh_paths).is_ok());
         assert_eq!(
             std::fs::metadata(&fresh_paths.config).unwrap().permissions().mode() & 0o777,
             0o600

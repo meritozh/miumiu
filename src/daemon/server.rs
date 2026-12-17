@@ -426,7 +426,7 @@ async fn setup_status_handler(
 ) -> Json<crate::daemon::protocol::ControlStatus> {
     Json(super::setup::build_control_status(
         runtime.paths(),
-        !super::setup::runtime_configuration_ready(runtime.paths()),
+        super::setup::validate_runtime_configuration(runtime.paths()).is_err(),
     ))
 }
 
@@ -447,7 +447,7 @@ async fn setup_handler(
 }
 
 async fn setup_skip_handler(State(runtime): State<Arc<Runtime>>) -> Response {
-    if !super::setup::runtime_configuration_ready(runtime.paths()) {
+    if super::setup::validate_runtime_configuration(runtime.paths()).is_err() {
         if let Err(error) = super::setup::persist_skip_setup(runtime.paths()) {
             return setup_error(&error);
         }
@@ -3488,7 +3488,7 @@ mod tests {
         let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         crate::daemon::setup::persist_skip_setup(&paths).unwrap();
-        assert!(crate::daemon::setup::runtime_configuration_ready(&paths));
+        assert!(crate::daemon::setup::validate_runtime_configuration(&paths).is_ok());
 
         let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
         let server = TestServer::start(runtime.clone()).await;

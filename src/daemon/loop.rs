@@ -26,7 +26,8 @@ pub async fn run_daemon_loop(
     }
 
     // Setup stays inside the daemon process even before credentials exist.
-    let setup_listener = if !super::setup::runtime_configuration_ready(&paths) {
+    let setup_listener = if let Err(reason) = super::setup::validate_runtime_configuration(&paths) {
+        tracing::warn!("configuration is not ready, serving setup until it is: {reason:#}");
         match super::setup::serve_until_configured(&paths, &mut shutdown).await? {
             Some(listener) => Some(listener),
             None => {
