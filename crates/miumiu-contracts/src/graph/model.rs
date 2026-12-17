@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -295,13 +294,6 @@ pub struct PlannerContext {
     pub records: Vec<mmdb::context::ContextRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateRef {
-    pub template_id: String,
-    pub version: u64,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GraphRunStatus {
@@ -379,8 +371,6 @@ pub struct GraphRun {
     pub tool_snapshot_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub template: Option<TemplateRef>,
     pub active_plan_revision: u32,
     pub status: GraphRunStatus,
     pub inputs: Value,
@@ -518,45 +508,6 @@ pub struct RunEvent {
     #[serde(default)]
     pub payload: Value,
     pub created_at_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TemplateValidationReport {
-    pub validator: String,
-    pub passed: bool,
-    #[serde(default)]
-    pub diagnostics: Vec<String>,
-    #[serde(default)]
-    pub tested_run_ids: Vec<String>,
-    pub created_at_ts: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkflowTemplateVersion {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_template: Option<TemplateRef>,
-    #[serde(default)]
-    pub validation_reports: Vec<TemplateValidationReport>,
-    #[serde(default = "graph_schema_version")]
-    pub schema_version: u32,
-    pub template_id: String,
-    pub version: u64,
-    pub name: String,
-    pub description: String,
-    pub intent: String,
-    pub input_schema: Value,
-    pub state_schema: Value,
-    pub output_schema: Value,
-    pub graph: GraphDefinition,
-    #[serde(default)]
-    pub tool_schema_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub origin_run_ids: Vec<String>,
-    pub content_hash: String,
-    pub created_at_ts: u64,
-    pub published_at_ts: u64,
 }
 
 #[cfg(test)]

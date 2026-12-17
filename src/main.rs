@@ -19,7 +19,7 @@ use miumiu::transport::cli::{
     GraphCommands, LogCommands, McpCommands, MemoryArtifactCommands, MemoryClaimDomainArg,
     MemoryCommands, MemoryFeedbackKindArg, MemoryJobCommands, MemoryProposalCommands,
     MemoryProposalQueueArg, MemoryPurgeCommands, PluginsCommands, ProposalAdjudicationArgs,
-    ServiceCommands, SkillsCommands, TemplateCommands, WorkflowCommands,
+    ServiceCommands, SkillsCommands, WorkflowCommands,
 };
 #[cfg(test)]
 use mmdb::Database;
@@ -744,26 +744,7 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
     let (_, client) = connect_daemon().await?;
     let seg = miumiu::daemon::protocol::path_segment;
     let value: Value = match subcommand {
-        WorkflowCommands::PlanRun { goal, inputs, thread } => {
-            let session_id = thread.unwrap_or_else(|| format!("workflow:dynamic:{}", uuid::Uuid::new_v4()));
-            client
-                .post_json("/graph/runs/dynamic", &json!({ "sessionId": session_id, "goal": goal, "inputs": parse_json_object_argument("inputs", &inputs)? }))
-                .await?
-        }
         WorkflowCommands::Graph { subcommand } => match subcommand {
-            GraphCommands::Constraints { run_id, expected_revision, constraints } => {
-                anyhow::ensure!(constraints.len() <= 16 * 1024, "constraints exceed 16 KiB");
-                let run: miumiu::runtime::graph::model::GraphRun = client
-                    .post_json(
-                        &format!("/graph/runs/{}/constraints", seg(&run_id)?),
-                        &miumiu::daemon::protocol::GraphConstraintsRequest {
-                            expected_revision,
-                            constraints: serde_json::from_str(&constraints)?,
-                        },
-                    )
-                    .await?;
-                json!({ "ok": true, "run": run })
-            }
             GraphCommands::List { limit } => {
                 ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
                 client.get_json("/graph/runs", &[("limit", limit.to_string())]).await?
@@ -796,30 +777,6 @@ async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
                 client.post_json(&format!("/graph/runs/{}/effect", seg(&run_id)?), &body).await?
             }
         },
-        WorkflowCommands::Template { subcommand } => match subcommand {
-            TemplateCommands::Save { template_id, run, name, intent, description } => {
-                client.post_json("/graph/templates", &json!({ "templateId": template_id, "originRunId": run, "name": name, "intent": intent, "description": description })).await?
-            }
-            TemplateCommands::List { template_id, limit } => {
-                ensure_limit("template list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-                let path = match template_id {
-                    Some(id) => format!("/graph/templates/{}/versions", seg(&id)?),
-                    None => "/graph/templates".into(),
-                };
-                client.get_json(&path, &[("limit", limit.to_string())]).await?
-            }
-            TemplateCommands::Run { template_id, latest, version, inputs, thread } => {
-                let session_id = thread.unwrap_or_else(|| format!("workflow:template:{template_id}:{}", uuid::Uuid::new_v4()));
-                let mut body = if latest {
-                    json!({ "selector": "latest" })
-                } else {
-                    json!({ "selector": "version", "version": version.context("template run requires --latest or --version")? })
-                };
-                body["sessionId"] = json!(session_id);
-                body["inputs"] = parse_json_object_argument("inputs", &inputs)?;
-                client.post_json(&format!("/graph/templates/{}/runs", seg(&template_id)?), &body).await?
-            }
-        },
     };
     print_json(&value)
 }
@@ -832,12 +789,6 @@ fn parse_json_argument(label: &str, raw: &str) -> Result<Value> {
         MAX_WORKFLOW_JSON_ARGUMENT_BYTES
     );
     serde_json::from_str(raw).with_context(|| format!("{label} must be valid JSON"))
-}
-
-fn parse_json_object_argument(label: &str, raw: &str) -> Result<Value> {
-    let value = parse_json_argument(label, raw)?;
-    anyhow::ensure!(value.is_object(), "{label} must be a JSON object");
-    Ok(value)
 }
 
 fn ensure_limit(label: &str, value: usize, maximum: usize) -> Result<()> {
@@ -961,8 +912,6 @@ mod tests {
 
     #[test]
     fn workflow_json_terminal_safety_and_retry_timestamp_invariants() {
-        assert_eq!(parse_json_object_argument("inputs", r#"{"query":"rust"}"#).unwrap()["query"], "rust");
-        assert!(parse_json_object_argument("inputs", "[]").unwrap_err().to_string().contains("JSON object"));
         assert!(parse_json_argument("payload", &" ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1))
             .unwrap_err()
             .to_string()

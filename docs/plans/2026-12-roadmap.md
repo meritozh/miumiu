@@ -198,6 +198,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 审批转进 harness 账本；cwd 是会话或话题的工作区，或者 Work 的 worktree；恢复用 `thread/read`。
   - 测试用 tokio duplex 上的假 app-server。
 - **H5 有类型的图节点**：用 `Agent { prompt, selection }` 替换按字符串分派的 `OpaqueLegacy`，在校验器里检查。
+  - 同一步清理图模型里已无入口的用户约束（`GraphContextState.constraints/constraint_revision`、`ReplanCause::UserConstraints`、`RunEventKind::ConstraintsChanged`、规划提示词中的 constraints）：1a 删掉了唯一的入口 `POST /graph/runs/{id}/constraints`。
 - **推迟到真正有工作流时**：持久化脚本执行、触发器（cron 用 `croner`，文件监听用 `notify`）、并行 agent、审批原语。到时工作流用 Rust 写在 `run_agent_call` 和 GraphEngine 上。
 
 ## 6. 删除清单

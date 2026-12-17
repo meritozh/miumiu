@@ -6,7 +6,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::model::{
-    EffectReceipt, GraphRun, NodeExecution, PlanRevision, RunEvent, WorkflowTemplateVersion,
+    EffectReceipt, GraphRun, NodeExecution, PlanRevision, RunEvent,
 };
 use crate::runtime::store::RuntimeStore;
 
@@ -333,63 +333,6 @@ impl GraphStore {
         Ok(effects)
     }
 
-    pub fn create_template_version(
-        &self,
-        version: WorkflowTemplateVersion,
-    ) -> Result<Stored<WorkflowTemplateVersion>> {
-        anyhow::ensure!(!version.template_id.is_empty(), "template_id must not be empty");
-        self.apply(
-            vec![put_mutation(
-                template_version_key(&version.template_id, version.version),
-                &version,
-                0,
-            )?],
-            "create immutable graph template version",
-        )?;
-        Ok(Stored {
-            value: version,
-            revision: 1,
-        })
-    }
-
-    pub fn get_template_version(
-        &self,
-        template_id: &str,
-        version: u64,
-    ) -> Result<Option<Stored<WorkflowTemplateVersion>>> {
-        self.get(
-            &template_version_key(template_id, version),
-            "read graph template version",
-        )
-    }
-
-    pub fn list_template_versions(
-        &self,
-        template_id: &str,
-    ) -> Result<Vec<Stored<WorkflowTemplateVersion>>> {
-        self.scan(
-            &scope_prefix("template", template_id, "version/"),
-            usize::MAX,
-            "list graph template versions",
-        )
-    }
-
-    pub fn list_all_template_versions(
-        &self,
-        limit: usize,
-    ) -> Result<Vec<Stored<WorkflowTemplateVersion>>> {
-        let mut versions =
-            self.scan(b"template/", usize::MAX, "list all graph template versions")?;
-        versions.sort_by(|left: &Stored<WorkflowTemplateVersion>, right| {
-            left.value
-                .template_id
-                .cmp(&right.value.template_id)
-                .then_with(|| left.value.version.cmp(&right.value.version))
-        });
-        versions.truncate(limit);
-        Ok(versions)
-    }
-
     fn get<T: DeserializeOwned>(&self, key: &[u8], operation: &str) -> Result<Option<Stored<T>>> {
         self.runtime
             .state()
@@ -476,12 +419,6 @@ fn event_key(run_id: &str, sequence: u64) -> Vec<u8> {
     key
 }
 
-fn template_version_key(template_id: &str, version: u64) -> Vec<u8> {
-    let mut key = scope_prefix("template", template_id, "version/");
-    key.extend_from_slice(format!("{version:020}").as_bytes());
-    key
-}
-
 fn encode_segment(value: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(value.len() * 2);
@@ -494,7 +431,6 @@ fn encode_segment(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use serde_json::json;
 
@@ -549,7 +485,6 @@ mod tests {
             feature_digest: miumiu_core::FeatureSnapshot::default().digest,
             tool_snapshot_digest: blake3::hash(b"[]").to_hex().to_string(),
             parent_run_id: None,
-            template: None,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: json!({"prompt": "hi"}),
@@ -716,27 +651,5 @@ mod tests {
         assert_eq!(store.list_events("a", None, 10).unwrap().len(), 1);
         assert_eq!(store.list_events("a/b", None, 10).unwrap().len(), 1);
 
-        let v1 = WorkflowTemplateVersion {
-            origin_template: None,
-            validation_reports: Vec::new(),
-            schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: "shared".to_string(),
-            version: 1,
-            name: "Template".to_string(),
-            description: "Description".to_string(),
-            intent: "test".to_string(),
-            input_schema: json!({}),
-            state_schema: json!({}),
-            output_schema: json!({}),
-            graph: graph("template-graph"),
-            tool_schema_hashes: BTreeMap::new(),
-            origin_run_ids: vec!["run-1".to_string()],
-            content_hash: "hash-1".to_string(),
-            created_at_ts: 10,
-            published_at_ts: 11,
-        };
-        store.create_template_version(v1.clone()).unwrap();
-        assert!(store.create_template_version(v1.clone()).unwrap_err().to_string().contains("revision conflict"));
-        assert_eq!(store.get_template_version("shared", 1).unwrap().unwrap().value, v1);
     }
 }

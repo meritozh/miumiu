@@ -8,120 +8,20 @@ use mmdb::context::{HistoryKind, RecordPin};
 use mmdb::Actor;
 
 impl GraphEngine {
+    /// The planner sees the run's goal, constraints and the references the Work supplied;
+    /// only Work engines carry a planner.
     pub(super) async fn planner_context(
         &self,
-        run: &RunContext,
+        _run: &RunContext,
         state: &GraphContextState,
     ) -> anyhow::Result<PlannerContext> {
-        let mut selected = PlannerContext {
+        Ok(PlannerContext {
             goal: state.goal.clone(),
             constraints: state.constraints.clone(),
             constraint_revision: state.constraint_revision,
-            references: if self.work.is_some() {
-                state.references.clone()
-            } else {
-                Vec::new()
-            },
+            references: state.references.clone(),
             records: Vec::new(),
-        };
-        if self.work.is_some()
-            || !self
-                .feature_snapshot
-                .read()
-                .await
-                .contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
-        {
-            return Ok(selected);
-        }
-        if let Some(context) = &self.context {
-            let text = format!("{} {}", state.goal, state.constraints.join(" "));
-            let recalled = context
-                .recall(run, text.chars().take(4096).collect())
-                .await?;
-            let mut bytes = 0;
-            for hit in recalled.hits.into_iter().take(12) {
-                let size = serde_json::to_vec(&hit.record)?.len();
-                if bytes + size <= 8192 {
-                    bytes += size;
-                    selected.records.push(hit.record);
-                }
-            }
-        }
-        Ok(selected)
-    }
-
-    pub async fn update_constraints(
-        &self,
-        run_id: &str,
-        expected_revision: u64,
-        constraints: Vec<String>,
-    ) -> anyhow::Result<GraphRun> {
-        self.authorize_graph_control(run_id)?;
-        anyhow::ensure!(
-            constraints.len() <= 32 && constraints.iter().all(|v| !v.trim().is_empty()),
-            "constraints must contain at most 32 non-empty entries"
-        );
-        anyhow::ensure!(
-            serde_json::to_vec(&constraints)?.len() <= 16 * 1024,
-            "constraints exceed 16 KiB"
-        );
-        let lock = self.run_lock(run_id);
-        let _guard = lock.lock().await;
-        let stored = self
-            .store
-            .get_run(run_id)?
-            .ok_or_else(|| anyhow::anyhow!("unknown graph run: {run_id}"))?;
-        anyhow::ensure!(
-            matches!(
-                stored.value.status,
-                GraphRunStatus::Planned | GraphRunStatus::Running | GraphRunStatus::Replanning
-            ),
-            "constraints require an active run"
-        );
-        anyhow::ensure!(
-            stored.value.context.constraint_revision == expected_revision,
-            "constraint revision conflict"
-        );
-        anyhow::ensure!(
-            self.failed_run_has_replan_budget(&stored.value)?,
-            "no planner or replan budget for a constraint change"
-        );
-        let revision = expected_revision
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("constraint revision overflow"))?;
-        let mut run = stored.value;
-        let source = if let Some(context) = &self.context {
-            let access = context_run(&run);
-            Some(
-                context
-                    .append(
-                        &access,
-                        format!("{run_id}:constraints:{revision}"),
-                        HistoryKind::Notice,
-                        json!({"user_constraints": constraints, "revision": revision}),
-                    )
-                    .await?
-                    .pin,
-            )
-        } else {
-            None
-        };
-        run.context.constraints = constraints;
-        run.context.constraint_revision = revision;
-        run.context.pending_change = Some(ReplanCause::UserConstraints { revision });
-        run.context.constraint_sources = source.into_iter().collect();
-        run.updated_at_ts = now_u64();
-        let events = append_events(
-            &mut run,
-            vec![EventSpec::run(
-                RunEventKind::ConstraintsChanged,
-                json!({"revision": revision}),
-            )],
-        )?;
-        Ok(self
-            .store
-            .commit_run_events(CasWrite::update(run, stored.revision), events)?
-            .value)
+        })
     }
 
     pub(super) async fn consider_evidence(
@@ -509,7 +409,6 @@ impl GraphEngine {
         if completed_terminal(graph, &completed) {
             self.complete_terminal_run(
                 run,
-                graph,
                 specs,
                 false,
                 None,

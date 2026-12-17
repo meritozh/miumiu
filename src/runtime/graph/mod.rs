@@ -9,16 +9,15 @@ pub mod frontier;
 pub mod journal;
 pub mod planner;
 pub mod runtime_executor;
-pub mod templates;
+pub(crate) mod redaction;
 pub mod validator;
 
 pub use engine::{EffectResolution, GraphEngine, GraphRecoveryReport, GraphRunRequest};
 pub use executor::{GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput};
 pub use journal::GraphStore;
-pub use model::{GraphDefinition, GraphRun, GraphRunStatus, WorkflowTemplateVersion};
+pub use model::{GraphDefinition, GraphRun, GraphRunStatus};
 pub use planner::{
     GraphPlanner, InitialPlanRequest, LlmGraphPlanner, PlannerObservation, ReplanRequest,
     ReplanResult, ToolContract,
 };
 pub use runtime_executor::RuntimeGraphExecutor;
-pub use templates::{SaveTemplateRequest, TemplateSelector};

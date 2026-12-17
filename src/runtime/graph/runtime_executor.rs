@@ -932,8 +932,6 @@ mod tests {
     use crate::llm::providers::LlmAdapter;
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{AssistantMessage, LlmConfig, ModelInfo, ProviderId, StopReason};
-    use crate::runtime::graph::model::{GraphDefinition, GraphRunStatus};
-    use crate::runtime::graph::{GraphEngine, GraphStore, LlmGraphPlanner};
     use crate::runtime::store::RuntimeStore;
     use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
     use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
@@ -1089,20 +1087,6 @@ mod tests {
                 json!({"nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY, "allowedTools": [], "effectClass": "pure"}),
                 enabled,
             ).await;
-
-            let f = Fixture::new(features, false).await;
-            let graph: GraphDefinition = serde_json::from_value(json!({
-                "graphId": "recall-plan", "entryNodeId": "done", "terminalNodeIds": ["done"],
-                "nodes": [{"nodeId": "done", "kind": "guard", "effectClass": "pure", "predicate": {"op": "truthy", "value": {"source": "literal", "value": true}}}],
-                "limits": {"maxReplans": 0}
-            })).unwrap();
-            *f.adapter.response.lock().unwrap() = serde_json::to_string(&graph).unwrap();
-            let engine = GraphEngine::new(GraphStore::new(f.context.runtime.clone()), Arc::new(f.executor()))
-                .with_feature_snapshot(f.features.clone())
-                .with_context(f.context.clone())
-                .with_planner(Arc::new(LlmGraphPlanner::new(f.router.clone()).with_context(f.context.clone())));
-            let run = engine.plan_and_run("planner-recall", QUERY, json!({})).await.unwrap();
-            assert_eq!((run.status, run.context.references.contains(&f.knowledge)), (GraphRunStatus::Completed, enabled));
         }
         Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
             json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"}),

@@ -42,7 +42,7 @@ use crate::runtime::graph::{GraphEngine, ToolContract};
     feature = "feature-mcp",
     feature = "feature-workflow"
 ))]
-use crate::runtime::graph::{GraphStore, LlmGraphPlanner, RuntimeGraphExecutor};
+use crate::runtime::graph::{GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
@@ -805,10 +805,7 @@ async fn start_graph(
     let engine = Arc::new(
         GraphEngine::new(GraphStore::new(store.clone()), executor)
             .with_feature_snapshot(features.clone())
-            .with_context(coordinator.clone())
-            .with_planner(Arc::new(
-                LlmGraphPlanner::new(router.clone()).with_context(coordinator.clone()),
-            )),
+            .with_context(coordinator.clone()),
     );
     let recovery = engine.recover_incomplete().await?;
     #[cfg(not(feature = "feature-workflow"))]

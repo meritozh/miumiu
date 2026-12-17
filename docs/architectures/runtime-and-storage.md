@@ -59,7 +59,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 ### 5. 工作流图（`src/runtime/graph/`）
 
-- **`GraphEngine`**：由 `planner`（初始规划与重规划）、`validator`（约束版本、来源与图结构校验）、`frontier`（可执行前沿调度）、`journal`（节点与效果日志）、`runtime_executor`（节点执行与工具快照绑定）与 `templates`（不可变模板版本）组成。
+- **`GraphEngine`**：由 `planner`（初始规划与重规划）、`validator`（约束版本、来源与图结构校验）、`frontier`（可执行前沿调度）、`journal`（节点与效果日志）、`runtime_executor`（节点执行与工具快照绑定）与 `redaction`（公开载荷与规划提示的脱敏）组成。`planner` 只由持续工作的 goal 模式使用。
 
 ### 6. 持续工作引擎（`src/work/`）
 

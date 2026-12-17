@@ -15,11 +15,9 @@ use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::graph::journal::Stored;
-use crate::runtime::graph::model::{GraphRun, TemplateRef, WorkflowTemplateVersion};
-use crate::runtime::graph::templates::{
-    redact_public_json, resolve_template, save_template_from_run,
-};
-use crate::runtime::graph::{EffectResolution, GraphRunRequest, SaveTemplateRequest, TemplateSelector};
+use crate::runtime::graph::model::GraphRun;
+use crate::runtime::graph::redaction::redact_public_json;
+use crate::runtime::graph::EffectResolution;
 use crate::runtime::memory_record::parse_record_ref;
 use crate::tools::types::{ToolInvocationContext, ToolOutcome, ToolResult};
 use anyhow::Context;
@@ -39,7 +37,7 @@ use miumiu_contracts::daemon::{
 use mmdb::memory::RecordRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -65,7 +63,6 @@ const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const DEFAULT_GRAPH_RECORD_LIMIT: usize = 256;
 const MAX_GRAPH_RECORD_LIMIT: usize = 512;
 const MAX_GRAPH_ID_BYTES: usize = 256;
-const MAX_GRAPH_GOAL_BYTES: usize = 32 * 1024;
 
 #[derive(Debug)]
 pub(super) struct ApiError(pub StatusCode, pub Value);
@@ -266,10 +263,6 @@ fn redact_secret_tokens(value: &str) -> String {
         .join(" ")
 }
 
-fn current_timestamp() -> u64 {
-    chrono::Utc::now().timestamp_millis().max(0) as u64
-}
-
 fn validate_identifier(label: &str, value: &str) -> Result<(), ApiError> {
     validate_text(label, value, MAX_GRAPH_ID_BYTES)
 }
@@ -285,13 +278,6 @@ fn validate_text(label: &str, value: &str, maximum: usize) -> Result<(), ApiErro
         )));
     }
     Ok(())
-}
-
-fn validate_json_object(label: &str, value: &Value) -> Result<(), ApiError> {
-    value
-        .is_object()
-        .then_some(())
-        .ok_or_else(|| ApiError::bad_request(format!("{label} must be a JSON object")))
 }
 
 fn public_json<T: Serialize>(value: &T) -> Value {
@@ -310,7 +296,6 @@ fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
         "runId": stored.value.run_id,
         "sessionId": stored.value.session_id,
         "parentRunId": stored.value.parent_run_id,
-        "template": stored.value.template,
         "activePlanRevision": stored.value.active_plan_revision,
         "status": stored.value.status,
         "stateRevision": stored.value.state_revision,
@@ -394,15 +379,6 @@ struct GraphRunDetailQuery {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DynamicGraphRunRequest {
-    session_id: String,
-    goal: String,
-    #[serde(default = "empty_json_object")]
-    inputs: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ManualSuspendRequest {
     #[serde(default = "empty_json_object")]
     reason: Value,
@@ -426,23 +402,6 @@ struct EffectResolutionRequest {
     external_receipt_id: Option<String>,
     #[serde(default)]
     retry: Option<bool>,
-}
-
-#[derive(Debug, Deserialize, PartialEq, Eq)]
-#[serde(tag = "selector", rename_all = "camelCase", rename_all_fields = "camelCase")]
-enum TemplateInvocationSelector {
-    Latest,
-    Version { version: u64 },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TemplateInvocationBody {
-    session_id: String,
-    #[serde(default = "empty_json_object")]
-    inputs: Value,
-    #[serde(flatten)]
-    selector: TemplateInvocationSelector,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2156,38 +2115,6 @@ async fn context_text_handler(
         .map_err(|e| ApiError::graph("readContextText", &e))
 }
 
-async fn graph_constraints_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(run_id): Path<String>,
-    Json(body): Json<crate::daemon::protocol::GraphConstraintsRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    graph
-        .update_constraints(&run_id, body.expected_revision, body.constraints)
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::graph("updateConstraints", &e))
-}
-
-async fn graph_dynamic_run_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<DynamicGraphRunRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("sessionId", &body.session_id)?;
-    validate_text("goal", &body.goal, MAX_GRAPH_GOAL_BYTES)?;
-    validate_json_object("inputs", &body.inputs)?;
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let run = graph
-        .plan_and_run(body.session_id, body.goal, body.inputs)
-        .await
-        .map_err(|e| ApiError::graph("dynamicPlanAndRun", &e))?;
-    Ok((StatusCode::CREATED, Json(json!({ "ok": true, "run": public_json(&run) }))))
-}
-
 async fn graph_runs_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<LimitQuery>,
@@ -2364,154 +2291,6 @@ async fn graph_effect_handler(
         e.resolve_effect(&id, resolution).await
     })
     .await
-}
-
-async fn graph_template_save_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(mut request): Json<SaveTemplateRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("templateId", &request.template_id)?;
-    validate_identifier("originRunId", &request.origin_run_id)?;
-    request.now_ts = current_timestamp();
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let version = save_template_from_run(graph.store(), request)
-        .map_err(|e| ApiError::graph("saveTemplate", &e))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "ok": true, "templateVersion": stored_public_json(&version) })),
-    ))
-}
-
-async fn graph_templates_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<LimitQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_GRAPH_LIST_LIMIT).clamp(1, MAX_GRAPH_LIST_LIMIT);
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let mut versions = graph
-        .store()
-        .list_all_template_versions(MAX_GRAPH_RECORD_LIMIT.saturating_add(1))
-        .map_err(|e| ApiError::internal("listAllTemplateVersions", &e))?;
-    let version_scan_truncated = versions.len() > MAX_GRAPH_RECORD_LIMIT;
-    versions.truncate(MAX_GRAPH_RECORD_LIMIT);
-    let mut grouped = BTreeMap::<String, (usize, Stored<WorkflowTemplateVersion>)>::new();
-    for version in versions {
-        let tid = version.value.template_id.clone();
-        grouped
-            .entry(tid)
-            .and_modify(|e| {
-                e.0 += 1;
-                if version.value.version > e.1.value.version {
-                    e.1 = version.clone();
-                }
-            })
-            .or_insert((1, version));
-    }
-    let truncated = grouped.len() > limit;
-    let templates = grouped
-        .into_iter()
-        .take(limit)
-        .map(|(template_id, (version_count, latest))| {
-            public_json(&json!({
-                "templateId": template_id,
-                "name": latest.value.name,
-                "description": latest.value.description,
-                "latestVersion": latest.value.version,
-                "latestPublishedAtTs": latest.value.published_at_ts,
-                "versionCount": version_count,
-            }))
-        })
-        .collect::<Vec<_>>();
-    Ok(Json(json!({
-        "templates": templates,
-        "truncated": truncated,
-        "versionScanTruncated": version_scan_truncated,
-        "limit": limit,
-    })))
-}
-
-async fn graph_template_versions_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<LimitQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("templateId", &template_id)?;
-    let limit = query.limit.unwrap_or(DEFAULT_GRAPH_LIST_LIMIT).clamp(1, MAX_GRAPH_LIST_LIMIT);
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let mut versions = graph
-        .store()
-        .list_template_versions(&template_id)
-        .map_err(|e| ApiError::internal("listTemplateVersions", &e))?;
-    versions.reverse();
-    let truncated = versions.len() > limit;
-    versions.truncate(limit);
-    let list = versions
-        .iter()
-        .map(|s| {
-            public_json(&json!({
-                "storeRevision": s.revision,
-                "templateId": s.value.template_id,
-                "version": s.value.version,
-                "name": s.value.name,
-                "description": s.value.description,
-                "intent": s.value.intent,
-                "originRunIds": s.value.origin_run_ids,
-                "contentHash": s.value.content_hash,
-                "createdAtTs": s.value.created_at_ts,
-                "publishedAtTs": s.value.published_at_ts,
-            }))
-        })
-        .collect::<Vec<_>>();
-    Ok(Json(json!({
-        "templateId": template_id,
-        "versions": list,
-        "truncated": truncated,
-        "limit": limit,
-    })))
-}
-
-async fn graph_template_run_handler(
-    Path(template_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<TemplateInvocationBody>,
-) -> Result<impl IntoResponse, ApiError> {
-    validate_identifier("templateId", &template_id)?;
-    validate_identifier("sessionId", &body.session_id)?;
-    validate_json_object("inputs", &body.inputs)?;
-    let selector = match body.selector {
-        TemplateInvocationSelector::Latest => TemplateSelector::Latest,
-        TemplateInvocationSelector::Version { version } => TemplateSelector::Version(version),
-    };
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let template = resolve_template(graph.store(), &template_id, selector)
-        .map_err(|e| ApiError::graph("resolveTemplateForRun", &e))?;
-    let template_version = template.value.version;
-    let mut request =
-        GraphRunRequest::new(body.session_id, template.value.graph.clone(), body.inputs);
-    request.template = Some(TemplateRef {
-        template_id: template_id.clone(),
-        version: template_version,
-    });
-    let run = graph
-        .run(request)
-        .await
-        .map_err(|e| ApiError::graph("runTemplate", &e))?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "ok": true,
-            "template": { "templateId": template_id, "version": template_version },
-            "run": public_json(&run),
-        })),
-    ))
 }
 
 async fn chat_handler(
@@ -3028,12 +2807,10 @@ impl ChatServer {
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
             .route("/context/source-text", post(context_text_handler))
-            .route("/graph/runs/{run_id}/constraints", post(graph_constraints_handler))
             .route("/memory/operator", post(memory_operator_handler).layer(DefaultBodyLimit::max(MAX_MEMORY_OPERATOR_JSON_BYTES)))
             .route("/memory/artifacts/snapshots", post(artifact_snapshot_upload_handler).layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_ARTIFACT_UPLOAD_BYTES)))
             .route("/memory/artifacts/snapshots/{snapshot_id}/content", get(artifact_snapshot_download_handler))
             .route("/memory/evidence/{evidence_id}/source", get(evidence_source_download_handler))
-            .route("/graph/runs/dynamic", post(graph_dynamic_run_handler))
             .route("/graph/runs", get(graph_runs_handler))
             .route("/graph/runs/{run_id}", get(graph_run_detail_handler))
             .route("/graph/runs/{run_id}/cancel", post(graph_cancel_handler))
@@ -3041,9 +2818,6 @@ impl ChatServer {
             .route("/graph/runs/{run_id}/resume", post(graph_resume_handler))
             .route("/graph/runs/{run_id}/approval", post(graph_approval_handler))
             .route("/graph/runs/{run_id}/effect", post(graph_effect_handler))
-            .route("/graph/templates", get(graph_templates_handler).post(graph_template_save_handler))
-            .route("/graph/templates/{template_id}/versions", get(graph_template_versions_handler))
-            .route("/graph/templates/{template_id}/runs", post(graph_template_run_handler))
             .layer(DefaultBodyLimit::max(MAX_DEFAULT_JSON_BODY_BYTES))
             .layer(middleware::from_fn_with_state(AuthState { general_token: auth_token, memory_operator_capability, data_root }, auth_middleware))
             .with_state(runtime);
@@ -3084,7 +2858,7 @@ mod tests {
     use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient, OwnedAgentEvents};
     use crate::daemon::protocol::{
         ContextTextRequest, ContextTextResponse, ControlStatus, DaemonBootstrap,
-        GraphConstraintsRequest, ModelRouteRequest, ProviderSettingsPatch,
+        ModelRouteRequest, ProviderSettingsPatch,
         SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
         SessionSnapshot, SettingsSnapshot, SetupResponse, ToolExecuteRequest, ToolExecuteResponse,
         UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
@@ -3689,7 +3463,7 @@ mod tests {
         assert_eq!(client.get(&bootstrap_url).header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability).send().await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
         assert_eq!(req_with_cap(&client, server.port, &capability, reqwest::Method::GET, "/v1/bootstrap", None).await.status(), StatusCode::OK);
 
-        for route in ["/context/read", "/graph/runs/unknown/constraints"] {
+        for route in ["/context/read", "/graph/runs/unknown/cancel"] {
             assert_eq!(client.post(format!("http://127.0.0.1:{}{route}", server.port)).json(&json!({})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED, "{route}");
         }
 
@@ -3711,17 +3485,6 @@ mod tests {
         }
         assert_eq!(bytes, expected);
 
-        if let Ok(graph) = runtime.graph_engine() {
-            let def: crate::runtime::graph::model::GraphDefinition = serde_json::from_value(json!({
-                "graphId": "http-constraint-plan", "entryNodeId": "ready", "terminalNodeIds": ["ready"],
-                "nodes": [{ "nodeId": "ready", "kind": "guard", "predicate": { "op": "truthy", "value": { "source": "literal", "value": true } } }]
-            })).unwrap();
-            let run = graph.create_run(crate::runtime::graph::GraphRunRequest::new("http-constraints", def, json!({}))).await.unwrap();
-            let path = format!("/graph/runs/{}/constraints", run.run_id);
-            let updated: GraphRun = test_client.post_json(&path, &GraphConstraintsRequest { expected_revision: 0, constraints: vec!["read only".into()] }).await.unwrap();
-            assert_eq!(updated.context.constraint_revision, 1);
-            assert!(test_client.post_json::<GraphRun, _>(&path, &GraphConstraintsRequest { expected_revision: 0, constraints: vec!["stale".into()] }).await.is_err());
-        }
 
         let mut unauth = tokio::net::TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
         unauth.write_all(format!(
@@ -3795,13 +3558,6 @@ mod tests {
 
         assert!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true })).unwrap().output.is_none());
         assert_eq!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true, "output": null })).unwrap().output, Some(None));
-        assert!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1" })).is_err());
-        assert_eq!(serde_json::from_value::<TemplateInvocationBody>(json!({ "sessionId": "t1", "selector": "latest" })).unwrap().selector, TemplateInvocationSelector::Latest);
-
-        let err = crate::runtime::graph::templates::validate_schema_instance(
-            "inputs", &json!({ "type": "object", "properties": { "token": { "type": "integer" } } }), &json!({ "token": "secret-leak-value" }),
-        ).unwrap_err().to_string();
-        assert!(!err.contains("secret-leak-value"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

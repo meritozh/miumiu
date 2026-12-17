@@ -78,7 +78,6 @@ impl ToolHandler for DelegateToolHandler {
             } else {
                 None
             },
-            template: None,
             graph,
             inputs: json!({"task": task, "label": label}),
         };

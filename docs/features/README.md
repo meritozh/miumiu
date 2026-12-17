@@ -9,7 +9,7 @@ MiuMiu 是用 Rust 编写的本地个人智能体服务。所有会话、持久�
 | [对话与多话题路由](chat-and-topics.md) | `Session`、`Project`、`Topic` 前置路由、非对称上下文窗口、话题级工作区覆盖、`Steer`/`Followup` 隔离与消息操作 |
 | [持久上下文与证据记忆](context-and-memory.md) | MMDB 会话账本、检查点与工作上下文、证据/断言/关系/产物记忆、Dream/Lawyer 提案裁决、撤回/清除/重置与运维 CLI |
 | [本地持续工作](persistent-work.md) | 研究与编码 `Work` 交办、授权与隔离执行环境、审阅交付、并发槽与重启恢复 |
-| [动态工作流与扩展](workflows-and-extensions.md) | 工作流图计划与不可变模板、内置工具、Skills、MCP 客户端与子 Agent 委派 |
+| [动态工作流与扩展](workflows-and-extensions.md) | 工作流图、内置工具、Skills、MCP 客户端与子 Agent 委派 |
 | [执行 Harness 与模型路由](harnesses-and-models.md) | `builtin` / `codex` / `claude-code` 执行驱动、自动路由与交接、LLM Provider 与任务路由、运行预算 |
 | [客户端与本地服务](clients-and-daemon.md) | 本地 daemon 生命周期与配置热重载、macOS NSH 桌面端能力、CLI 命令入口 |
 

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::model::{
     EdgeWhen, EffectClass, GraphDefinition, GraphNode, NodeKind, Predicate, ValueBinding,
-    WorkflowTemplateVersion, GRAPH_SCHEMA_VERSION,
+    GRAPH_SCHEMA_VERSION,
 };
 
 pub const MAX_NODE_ATTEMPTS: u32 = 8;
@@ -191,21 +191,6 @@ pub fn validate_graph(def: &GraphDefinition) -> Result<(), GraphValidationErrors
     }
     if contains_cycle(&adj, &indegree) {
         v.err("edges", "graph must be acyclic; use retryPolicy instead of retry edges");
-    }
-    v.finish()
-}
-
-pub fn validate_template_version(template: &WorkflowTemplateVersion) -> Result<(), GraphValidationErrors> {
-    let mut v = Validator(validate_graph(&template.graph).err().map_or_else(Vec::new, |e| e.errors));
-    if template.schema_version != GRAPH_SCHEMA_VERSION {
-        v.err("schemaVersion", format!("schema version {} is unsupported", template.schema_version));
-    }
-    v.nonempty("templateId", &template.template_id, "template id");
-    v.nonempty("name", &template.name, "template name");
-    v.nonempty("intent", &template.intent, "intent");
-    v.nonempty("contentHash", &template.content_hash, "content hash");
-    if template.version == 0 {
-        v.err("version", "template version must be at least 1");
     }
     v.finish()
 }

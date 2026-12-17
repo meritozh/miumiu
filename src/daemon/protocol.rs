@@ -419,13 +419,6 @@ pub struct ContextTextRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GraphConstraintsRequest {
-    pub expected_revision: u64,
-    pub constraints: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitQuery {
     pub limit: Option<usize>,

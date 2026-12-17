@@ -2,12 +2,12 @@
 
 MiuMiu 支持通过**工作流图（Workflow Graph）**、**内置工具**、**Skills**、**MCP 服务器**和**子 Agent 委派**编排和扩展任务能力。所有扩展均受冻结的 `FeatureSnapshot` 权限边界约束。
 
-## 动态工作流图与模板
+## 工作流图
 
-- **目标规划与动态重规划**：通过 `miumiu workflow plan-run --goal '<goal>'` 或 `POST /graph/runs/dynamic` 提交目标。初始计划引用当前目标与召回上下文；执行失败、出现新证据或用户更新约束时，planner 可对尚未完成的节点重新规划，已完成节点保留原执行身份与结果。每次计划提交前校验约束版本、来源有效性、工具权限与图结构合法性。
-- **不可变模板版本**：已验证的工作流可保存为不可变模板版本（关联来源 `Run`、原模板与验证结果）。从同一模板启动的多个 `Run` 各自维护并修订独立计划。
+- **图的来源**：`delegate` 工具派生的子 Agent 与持续工作（`Work`）的回合都以持久图运行。持续工作的 goal 模式由 planner 按目标生成计划；执行失败或出现新证据时，planner 可对尚未完成的节点重新规划，已完成节点保留原执行身份与结果。每次计划提交前校验约束版本、来源有效性、工具权限与图结构合法性。
+- 动态工作流（用户自定义、可组合的工作流）之后会在 harness 的统一 agent 调用入口之上重新设计，见 `docs/plans/2026-12-roadmap.md`。
 - **运行控制与恢复边界**：
-  - 支持查看与控制：`miumiu workflow graph inspect <run_id>`、`miumiu workflow graph constraints <run_id> --expected-revision <n> --constraints '<JSON array>'`，以及 daemon 的 `cancel`、`suspend`、`resume`、`approval`、`effect` 路由。
+  - 支持查看与控制：`miumiu workflow graph inspect <run_id>`，以及 daemon 的 `cancel`、`suspend`、`resume`、`approval`、`effect` 路由。
   - 恢复前核对能力摘要与工具快照代次。按工具的 `ToolEffectContract` 分类处理恢复：`pure` / `read_only` 可重试，`idempotent_write` 依赖稳定幂等键，`non_idempotent_write` 仅自动尝试一次；无法确认结果的写入标记为 `effectUnknown`，等待显式核对。
 
 ## 内置工具、Skills、MCP 与子 Agent

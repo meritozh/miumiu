@@ -386,40 +386,15 @@ pub enum MemoryArtifactCommands {
 
 #[derive(Subcommand)]
 pub enum WorkflowCommands {
-    /// Ask the configured planner to create a one-run graph and execute it.
-    PlanRun {
-        /// Natural-language goal for the dynamic planner.
-        #[arg(long)]
-        goal: String,
-        /// JSON object supplied as the graph's run inputs.
-        #[arg(long, default_value = "{}")]
-        inputs: String,
-        /// Durable thread identifier (generated when omitted).
-        #[arg(long)]
-        thread: Option<String>,
-    },
     /// Inspect and operate durable graph runs.
     Graph {
         #[command(subcommand)]
         subcommand: GraphCommands,
     },
-    /// Manage immutable reusable-workflow templates.
-    Template {
-        #[command(subcommand)]
-        subcommand: TemplateCommands,
-    },
 }
 
 #[derive(Subcommand)]
 pub enum GraphCommands {
-    /// Replace this run's user constraints at the expected revision.
-    Constraints {
-        run_id: String,
-        #[arg(long)]
-        expected_revision: u64,
-        #[arg(long)]
-        constraints: String,
-    },
     /// List recent graph runs.
     List {
         #[arg(long, default_value = "20")]
@@ -473,47 +448,6 @@ pub enum EffectCommands {
         /// Requeue the node after recording that the prior effect did not commit.
         #[arg(long, action = ArgAction::SetTrue)]
         retry: bool,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum TemplateCommands {
-    /// Save an immutable template version directly from a completed graph run.
-    Save {
-        template_id: String,
-        #[arg(long)]
-        run: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        intent: String,
-        #[arg(long, default_value = "")]
-        description: String,
-    },
-    /// List saved templates or all versions for one template ID.
-    List {
-        template_id: Option<String>,
-        #[arg(long, default_value = "100")]
-        limit: usize,
-    },
-    /// Run a published immutable template using either --latest or an explicit --version.
-    Run {
-        template_id: String,
-        #[arg(
-            long,
-            action = ArgAction::SetTrue,
-            conflicts_with = "version",
-            required_unless_present = "version"
-        )]
-        latest: bool,
-        #[arg(long, conflicts_with = "latest", required_unless_present = "latest")]
-        version: Option<u64>,
-        /// JSON object supplied as template inputs.
-        #[arg(long, default_value = "{}")]
-        inputs: String,
-        /// Durable thread identifier (generated when omitted).
-        #[arg(long)]
-        thread: Option<String>,
     },
 }
 
@@ -638,16 +572,8 @@ mod tests {
             Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Effect { resolution: EffectCommands::NotCommitted { retry: true }, .. } } }
         ));
         assert!(matches!(
-            parse(&["miumiu", "workflow", "template", "run", "research", "--latest", "--inputs", r#"{"query":"rust"}"#]).command,
-            Commands::Workflow { subcommand: WorkflowCommands::Template { subcommand: TemplateCommands::Run { latest: true, version: None, .. } } }
-        ));
-        assert!(matches!(
             parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,
             Commands::Context { subcommand: ContextCommands::Source { session, sequence: 7, offset: 8191, limit: 8192 } } if session == "research-session"
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "workflow", "graph", "constraints", "run-1", "--expected-revision", "3", "--constraints", r#"["read only","保留完整原文"]"#]).command,
-            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Constraints { run_id, expected_revision: 3, constraints } } } if run_id == "run-1" && constraints.contains("保留完整原文")
         ));
     }
 
@@ -714,15 +640,13 @@ mod tests {
             &["miumiu", "plugins", "install", "example"],
             &["miumiu", "plugins", "remove", "example"],
             &["miumiu", "plugins", "update", "example"],
-            &["miumiu", "workflow", "template", "run", "research"],
-            &["miumiu", "workflow", "template", "run", "research", "--latest", "--version", "2"],
+            &["miumiu", "workflow", "template", "run", "research", "--latest"],
+            &["miumiu", "workflow", "plan-run", "--goal", "research"],
             &["miumiu", "context", "source", "session", "-1"],
         ] {
             assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
         }
 
-        let help = Cli::try_parse_from(["miumiu", "workflow", "template", "run", "--help"]).err().unwrap().to_string();
-        assert!(help.contains("--latest") && help.contains("--version") && help.contains("--inputs"));
         let passages = Cli::try_parse_from(["miumiu", "memory", "artifacts", "passages-import", "--help"]).err().unwrap().to_string();
         assert!(passages.contains("end_exclusive") && passages.contains("half-open"));
     }

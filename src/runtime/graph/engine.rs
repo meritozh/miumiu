@@ -21,13 +21,12 @@ use super::journal::{CasWrite, GraphStore, Stored};
 use super::model::{
     EffectClass, EffectReceipt, EffectReceiptStatus, GraphDefinition, GraphRun, GraphRunStatus,
     GraphSuspension, GraphSuspensionReason, NodeExecution, NodeExecutionStatus, NodeKind,
-    PlanRevision, PlanRevisionReason, RunEvent, RunEventKind, TemplateRef, GRAPH_SCHEMA_VERSION,
+    PlanRevision, PlanRevisionReason, RunEvent, RunEventKind, GRAPH_SCHEMA_VERSION,
 };
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
 use super::runtime_executor::{post_dispatch_failure, validate_tool_output_schema, MAX_NODE_OUTPUT_BYTES};
-use super::templates::{template_content_hash, validate_schema_instance};
 use super::validator::validate_graph;
 use crate::features::FeatureSnapshot;
 
@@ -45,7 +44,6 @@ pub struct GraphRunRequest {
     pub session_id: String,
     pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
-    pub template: Option<TemplateRef>,
     pub graph: GraphDefinition,
     pub inputs: Value,
 }
@@ -61,7 +59,6 @@ impl GraphRunRequest {
             session_id: session_id.into(),
             topic_id: None,
             parent_run_id: None,
-            template: None,
             graph,
             inputs,
         }
@@ -191,7 +188,6 @@ impl GraphEngine {
         mut request: GraphRunRequest,
         contracts: &[ToolContract],
     ) -> anyhow::Result<GraphRun> {
-        self.validate_template_request(&request)?;
         validate_graph(&request.graph)?;
         let encoded_inputs = serde_json::to_vec(&request.inputs)?;
         anyhow::ensure!(
@@ -283,7 +279,6 @@ impl GraphEngine {
             feature_digest: features.digest,
             tool_snapshot_digest: tool_snapshot_digest(contracts),
             parent_run_id: request.parent_run_id,
-            template: request.template,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: request.inputs,
@@ -307,7 +302,7 @@ impl GraphEngine {
             state_revision: 0,
             kind: RunEventKind::RunCreated,
             node_execution_id: None,
-            payload: json!({ "graphId": request.graph.graph_id, "template": run.template }),
+            payload: json!({ "graphId": request.graph.graph_id }),
             created_at_ts: now,
         };
         self.check_owner(&run)?;
@@ -349,29 +344,6 @@ impl GraphEngine {
             let run = engine.create_run(request).await?;
             engine.drive_to_completion(&run.run_id).await
         })
-    }
-
-    pub async fn plan_and_run(
-        &self,
-        session_id: impl Into<String>,
-        goal: impl Into<String>,
-        inputs: Value,
-    ) -> anyhow::Result<GraphRun> {
-        let features = self.feature_snapshot.read().await.clone();
-        let run_context = crate::runtime::run::RunContext::external(
-            &session_id.into(),
-            &uuid::Uuid::new_v4().to_string(),
-            &features,
-        );
-        let (request, contracts) = self
-            .prepare_planned_run(run_context, goal.into(), inputs, Vec::new())
-            .await?;
-        let engine = self.clone();
-        self.spawn_driver(async move {
-            let run = engine.create_run_with_contracts(request, &contracts).await?;
-            engine.drive_to_completion(&run.run_id).await
-        })
-        .await
     }
 
     pub(crate) async fn create_planned_work(
@@ -1496,31 +1468,18 @@ impl GraphEngine {
     pub(super) fn complete_terminal_run(
         &self,
         run: &mut GraphRun,
-        graph: &GraphDefinition,
         specs: &mut Vec<EventSpec>,
         assess_evidence: bool,
         evidence_exec_id: Option<&str>,
         completed_payload: Value,
     ) -> anyhow::Result<()> {
         run.completed_at_ts = Some(run.updated_at_ts);
-        match self.validate_template_completion(run, graph) {
-            Ok(()) => {
-                if (assess_evidence || run.context.pending_change.is_some()) && evidence_exec_id.is_some() {
-                    run.context.pending_evidence = evidence_exec_id.map(str::to_string);
-                    run.completed_at_ts = None;
-                } else {
-                    run.status = GraphRunStatus::Completed;
-                    specs.push(EventSpec::run(RunEventKind::RunCompleted, completed_payload));
-                }
-            }
-            Err(error) => {
-                run.status = GraphRunStatus::Failed;
-                run.error = Some(error.to_string());
-                specs.push(EventSpec::run(
-                    RunEventKind::RunFailed,
-                    json!({"error": run.error, "reason": "templateContract"}),
-                ));
-            }
+        if (assess_evidence || run.context.pending_change.is_some()) && evidence_exec_id.is_some() {
+            run.context.pending_evidence = evidence_exec_id.map(str::to_string);
+            run.completed_at_ts = None;
+        } else {
+            run.status = GraphRunStatus::Completed;
+            specs.push(EventSpec::run(RunEventKind::RunCompleted, completed_payload));
         }
         Ok(())
     }
@@ -1660,7 +1619,6 @@ impl GraphEngine {
             if completed_terminal(&plan.value.graph, &completed) {
                 self.complete_terminal_run(
                     &mut run,
-                    &plan.value.graph,
                     &mut specs,
                     assess_evidence,
                     Some(&execution.execution_id),
@@ -2043,47 +2001,6 @@ impl GraphEngine {
             .ok_or_else(|| anyhow::anyhow!("active plan {} is missing for run {}", run.active_plan_revision, run.run_id))
     }
 
-    fn validate_template_request(&self, request: &GraphRunRequest) -> anyhow::Result<()> {
-        let Some(template_ref) = request.template.as_ref() else {
-            return Ok(());
-        };
-        let template = self
-            .store
-            .get_template_version(&template_ref.template_id, template_ref.version)?
-            .ok_or_else(|| anyhow::anyhow!("workflow template '{}@{}' does not exist", template_ref.template_id, template_ref.version))?
-            .value;
-        anyhow::ensure!(
-            template_content_hash(&template)? == template.content_hash,
-            "workflow template '{}@{}' failed its content hash",
-            template_ref.template_id,
-            template_ref.version
-        );
-        anyhow::ensure!(
-            request.graph == template.graph,
-            "workflow template '{}@{}' graph does not match its immutable version",
-            template_ref.template_id,
-            template_ref.version
-        );
-        validate_schema_instance("template input", &template.input_schema, &request.inputs)
-    }
-
-    fn validate_template_completion(&self, run: &GraphRun, graph: &GraphDefinition) -> anyhow::Result<()> {
-        let Some(template_ref) = run.template.as_ref() else {
-            return Ok(());
-        };
-        let template = self
-            .store
-            .get_template_version(&template_ref.template_id, template_ref.version)?
-            .ok_or_else(|| anyhow::anyhow!("workflow template '{}@{}' disappeared during execution", template_ref.template_id, template_ref.version))?
-            .value;
-        let mut public_state = run.state.clone();
-        if let Some(object) = public_state.as_object_mut() {
-            object.remove("_graph");
-        }
-        validate_schema_instance("template state", &template.state_schema, &public_state)?;
-        validate_schema_instance("template output", &template.output_schema, &graph_output(graph, &run.state))
-    }
-
     async fn validate_resolved_effect_output(
         &self,
         expected_digest: &str,
@@ -2336,6 +2253,14 @@ fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
+fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> anyhow::Result<()> {
+    let validator = jsonschema::Validator::new(schema)
+        .map_err(|error| anyhow::anyhow!("{label} schema is invalid: {error}"))?;
+    validator
+        .validate(instance)
+        .map_err(|_| anyhow::anyhow!("{label} does not satisfy its JSON Schema"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
@@ -2346,12 +2271,11 @@ mod tests {
 
     use super::super::model::{
         EdgeWhen, GraphEdge, GraphLimits, GraphNode, NodeInputBinding, Predicate,
-        RetryPolicy, ValueBinding, WorkflowTemplateVersion,
+        RetryPolicy, ValueBinding,
     };
     use super::super::planner::{
         GraphPlanner, GraphPlannerError, InitialPlanRequest, ReplanRequest, ReplanResult,
     };
-    use super::super::templates::{save_template_from_run, SaveTemplateRequest};
     use super::super::MAX_NODE_INPUT_BYTES;
     use super::*;
 
@@ -2791,7 +2715,16 @@ mod tests {
         ]).with_contracts(vec![tool_contract("read", "plan")]));
         let (_tmp2, mut e2) = setup(exec2.clone());
         e2 = e2.with_planner(planner);
-        let task = tokio::spawn({ let e = e2.clone(); async move { e.plan_and_run("thread", "read", json!({})).await } });
+        let task = tokio::spawn({
+            let e = e2.clone();
+            async move {
+                let features = e.feature_snapshot.read().await.clone();
+                let run = crate::runtime::run::RunContext::external("thread", "planned", &features);
+                let (request, contracts) = e.prepare_planned_run(run, "read".into(), json!({}), Vec::new()).await?;
+                let created = e.create_run_with_contracts(request, &contracts).await?;
+                e.drive_to_completion(&created.run_id).await
+            }
+        });
         started.notified().await;
         *exec2.contracts.lock().unwrap() = vec![tool_contract("read", "changed")];
         release.notify_one();
@@ -2814,74 +2747,10 @@ mod tests {
         let replay = e3.run(GraphRunRequest::new("thread", rename_init, json!({}))).await.unwrap();
         assert_eq!(replay.status, GraphRunStatus::Failed);
         assert!(e3.store().list_node_executions(&replay.run_id).unwrap().iter().any(|e| e.value.error_code.as_deref() == Some("completed_effect_replay")));
-
-        let c_init = graph(vec![restricted_node("initial")], vec![]);
-        let c_repl = graph(vec![restricted_node("changed")], vec![]);
-        let rs = Arc::new(Notify::new());
-        let rr = Arc::new(Notify::new());
-        let (_tmp4, base4) = setup(Arc::new(MockExecutor::new([])));
-        let e4 = base4.with_planner(Arc::new(MockPlanner {
-            replan_gate: Some((rs.clone(), rr.clone())),
-            ..MockPlanner::simple(c_init.clone(), c_repl)
-        }));
-        let crun = e4.create_run(GraphRunRequest::new("thread", c_init, json!({}))).await.unwrap();
-        e4.update_constraints(&crun.run_id, 0, vec!["first".into()]).await.unwrap();
-        let pending = tokio::spawn({ let e = e4.clone(); let id = crun.run_id.clone(); async move { e.step(&id).await } });
-        rs.notified().await;
-        e4.update_constraints(&crun.run_id, 1, vec!["latest".into()]).await.unwrap();
-        rr.notify_one();
-        let stale = pending.await.unwrap().unwrap();
-        assert_eq!((stale.active_plan_revision, stale.context.constraints), (1, vec!["latest".to_string()]));
-        rr.notify_one();
-        let activated = e4.step(&crun.run_id).await.unwrap();
-        assert_eq!((activated.active_plan_revision, activated.context.constraint_revision), (2, 2));
     }
 
     #[tokio::test]
-    async fn templates_and_stale_context_references() {
-        let executor = Arc::new(MockExecutor::new([Ok(output(json!({"value": "wrong"}))), Ok(output(json!({"value": 7})))]));
-        let (_tmp, engine) = setup(executor);
-        let mut def = graph(vec![tool_node("read", EffectClass::ReadOnly)], vec![]);
-        def.limits.max_replans = 0;
-        let mut tpl = WorkflowTemplateVersion {
-            origin_template: None, validation_reports: Vec::new(), schema_version: GRAPH_SCHEMA_VERSION,
-            template_id: "reusable".into(), version: 1, name: "Reusable".into(), description: String::new(),
-            intent: "read".into(),
-            input_schema: json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": false}),
-            state_schema: json!({"type": "object"}),
-            output_schema: json!({"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]}),
-            graph: def, tool_schema_hashes: BTreeMap::new(), origin_run_ids: vec!["origin".into()],
-            content_hash: String::new(), created_at_ts: 1, published_at_ts: 2,
-        };
-        tpl.content_hash = template_content_hash(&tpl).unwrap();
-        engine.store().create_template_version(tpl.clone()).unwrap();
-        let tref = Some(TemplateRef { template_id: tpl.template_id.clone(), version: tpl.version });
-        assert!(engine.create_run(GraphRunRequest { template: tref.clone(), ..GraphRunRequest::new("t", tpl.graph.clone(), json!({})) }).await.is_err());
-        let first = engine.run(GraphRunRequest { template: tref.clone(), ..GraphRunRequest::new("t", tpl.graph.clone(), json!({"query": "a"})) }).await.unwrap();
-        assert_eq!(first.status, GraphRunStatus::Failed);
-        let second = engine.run(GraphRunRequest { template: tref, ..GraphRunRequest::new("t", tpl.graph, json!({"query": "b"})) }).await.unwrap();
-        assert_eq!(second.status, GraphRunStatus::Completed);
-
-        let initial = graph(vec![restricted_node("observe")], vec![]);
-        let replacement = graph(vec![restricted_node("observe"), restricted_node("validate")], vec![edge("e", "observe", "validate")]);
-        let (_tmp2, base2) = setup(Arc::new(MockExecutor::new([])));
-        let e2 = base2.with_planner(Arc::new(MockPlanner {
-            evidence_node: Some("observe".into()),
-            only_run: Some("improved".into()),
-            ..MockPlanner::simple(initial.clone(), replacement.clone())
-        }));
-        let mut t2 = WorkflowTemplateVersion {
-            template_id: "research".into(), input_schema: json!({"type": "object"}), output_schema: json!({}),
-            graph: initial.clone(), content_hash: String::new(), ..tpl
-        };
-        t2.content_hash = template_content_hash(&t2).unwrap();
-        e2.store().create_template_version(t2).unwrap();
-        let r2 = TemplateRef { template_id: "research".into(), version: 1 };
-        let r_improved = e2.run(GraphRunRequest { run_id: Some("improved".into()), template: Some(r2), ..GraphRunRequest::new("t", initial, json!({})) }).await.unwrap();
-        assert_eq!(r_improved.active_plan_revision, 2);
-        let saved = save_template_from_run(e2.store(), SaveTemplateRequest::new("research", "improved", "Research", "validate", 30)).unwrap();
-        assert_eq!((saved.value.version, saved.value.graph), (2, replacement));
-
+    async fn stale_context_references_fail_new_and_running_runs() {
         use mmdb::context::{InformationKind, ObjectInput, TypeDefinition};
         use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
         let temp = tempfile::tempdir().unwrap();
