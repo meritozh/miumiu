@@ -188,7 +188,7 @@ async fn run_chat(
         submission.reply_to_item_id = reply_to_override;
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                print_daemon_agent_output(events).await?;
+                print_turn_until_done(&client, &session_id, events).await?;
             }
             daemon_client::ChatResponse::Existing(_) => {
                 anyhow::bail!("unexpected replay receipt for new chat turn");
@@ -252,7 +252,7 @@ async fn run_chat(
         submission.reply_to_item_id = reply_to_override.take();
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                print_daemon_agent_output(events).await?;
+                print_turn_until_done(&client, &session_id, events).await?;
             }
             daemon_client::ChatResponse::Existing(_) => {
                 anyhow::bail!("unexpected replay receipt for new chat turn");
@@ -716,6 +716,38 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
     let logs: miumiu::daemon::protocol::RecentLogs =
         client.get_json("/v1/logs", &[("limit", limit.to_string())]).await?;
     if turns_only { print_json(&logs.turns) } else { print_json(&logs.tools) }
+}
+
+/// Prints one streamed turn. The first Ctrl-C asks the daemon to cancel the turn and
+/// keeps printing until it ends, which leaves an interactive chat running; a second
+/// one gives up on the turn, since listening for Ctrl-C replaces the default handler
+/// that would have exited.
+async fn print_turn_until_done(
+    client: &daemon_client::DaemonClient,
+    session_id: &str,
+    events: daemon_client::OwnedAgentEvents,
+) -> Result<()> {
+    let output = print_daemon_agent_output(events);
+    tokio::pin!(output);
+    tokio::select! {
+        result = &mut output => return result,
+        signal = tokio::signal::ctrl_c() => signal?,
+    }
+    eprintln!("\n[cancelling the turn; press Ctrl-C again to stop waiting]");
+    client.cancel_chat(session_id).await?;
+    tokio::select! {
+        result = &mut output => {
+            // A turn the user cancelled ends with the daemon's error event.
+            if let Err(error) = result {
+                eprintln!("[turn cancelled: {error:#}]");
+            }
+            Ok(())
+        }
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            anyhow::bail!("stopped waiting for the cancelled turn")
+        }
+    }
 }
 
 async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) -> Result<()> {
