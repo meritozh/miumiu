@@ -289,7 +289,7 @@ fn extract_api_key(routed: &RoutedModel, task: TaskType) -> anyhow::Result<Strin
 // ── Trait implementation ──────────────────────────────────────────────
 
 #[async_trait]
-impl miumiu_contracts::model::ModelCompletion for LlmRouter {
+impl LlmRouterTrait for LlmRouter {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
         let task = request.task_type;
 
@@ -332,12 +332,6 @@ impl miumiu_contracts::model::ModelCompletion for LlmRouter {
                 self.chat_fallback(task, &fb, request, primary_err).await
             }
         }
-    }
-}
-#[async_trait]
-impl LlmRouterTrait for LlmRouter {
-    async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage> {
-        miumiu_contracts::model::ModelCompletion::chat(self, request).await
     }
 
     async fn run_agent(&self, mut params: AgentRunParams) -> anyhow::Result<AgentRunOutput> {

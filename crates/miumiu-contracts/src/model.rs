@@ -67,12 +67,6 @@ pub trait ProviderModel: Send + Sync + 'static {
     ) -> anyhow::Result<std::sync::Arc<dyn ModelClient>>;
 }
 
-/// Single model completion, including configured route and fallback policy.
-#[async_trait::async_trait]
-pub trait ModelCompletion: Send + Sync {
-    async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
-}
-
 // ── Canonical model protocol types ───────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
