@@ -9,12 +9,9 @@ docs/superpowers/
 Cargo.lock
 !/Cargo.lock
 
-# Compiled binary
-miumiu
-miumiu-*
-!crates/miumiu-*/
-!crates/miumiu-*/**
-!src/bin/miumiu-desktop.rs
+# Compiled binaries copied to the repository root
+/miumiu
+/miumiu-*
 dist/
 .miumiu/
 # NSH generated files
