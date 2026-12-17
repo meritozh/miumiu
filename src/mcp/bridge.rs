@@ -158,7 +158,7 @@ mod tests {
         McpToolInfo {
             server_name: "server".to_string(),
             tool_name: name.to_string(),
-            qualified_name: format!("server:{name}"),
+            qualified_name: crate::tools::registry::extension_tool_name("mcp", &["server", name]),
             description: description.to_string(),
             input_schema: serde_json::json!({"type": "object"}),
         }
@@ -198,19 +198,19 @@ mod tests {
         let snap = || registry.snapshot(scope, &crate::features::standard_snapshot());
 
         assert_eq!(bridge.reconcile_discovered(&registry, vec![tool("alpha", "first")]).unwrap().added, 1);
-        assert_eq!(snap().get("server:alpha").unwrap().description, "first");
+        assert_eq!(snap().get("mcp__server__alpha").unwrap().description, "first");
         assert_eq!(bridge.reconcile_discovered(&registry, vec![tool("alpha", "second")]).unwrap().updated, 1);
-        assert_eq!(snap().get("server:alpha").unwrap().description, "second");
+        assert_eq!(snap().get("mcp__server__alpha").unwrap().description, "second");
 
         // Collision leaves registry and bridge state unchanged.
-        let _local = registry.register_scoped(scope, local_tool("server:beta")).unwrap();
+        let _local = registry.register_scoped(scope, local_tool("mcp__server__beta")).unwrap();
         let gen_before = registry.generation();
         assert!(bridge.reconcile_discovered(&registry, vec![tool("gamma", "new"), tool("beta", "collision")]).is_err());
         assert_eq!(registry.generation(), gen_before);
-        assert!(snap().get("server:alpha").is_some() && snap().get("server:gamma").is_none());
+        assert!(snap().get("mcp__server__alpha").is_some() && snap().get("mcp__server__gamma").is_none());
         assert_eq!(bridge.reconcile_discovered(&registry, vec![tool("alpha", "second")]).unwrap(), McpToolReconciliation::default());
 
         assert_eq!(bridge.reconcile_discovered(&registry, Vec::new()).unwrap().removed, 1);
-        assert!(snap().get("server:alpha").is_none());
+        assert!(snap().get("mcp__server__alpha").is_none());
     }
 }

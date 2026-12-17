@@ -342,7 +342,8 @@ pub fn script_tools(packages: &[SkillPackage]) -> Vec<Tool> {
     let mut registrations = Vec::new();
     for package in packages {
         for script in package.scripts.iter().filter(|script| script.executable) {
-            let tool_name = format!("skill:{}:{}", package.id, script.name);
+            let tool_name =
+                crate::tools::registry::extension_tool_name("skill", &[&package.id, &script.name]);
             registrations.push(Tool {
                 name: tool_name,
                 description: format!("Run skill script {} from {}", script.name, package.name),

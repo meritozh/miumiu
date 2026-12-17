@@ -7,6 +7,39 @@ use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, RwLock, Weak};
 
+/// Longest tool name the model providers accept.
+const MAX_TOOL_NAME_BYTES: usize = 64;
+
+/// Tool names are sent verbatim to the model providers, which accept only
+/// `^[A-Za-z0-9_-]{1,64}$` (Anthropic Messages tool names, OpenAI function names).
+pub(crate) fn validate_tool_name(name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && name.len() <= MAX_TOOL_NAME_BYTES
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+        "tool name `{name}` must be 1-{MAX_TOOL_NAME_BYTES} ASCII letters, digits, `_` or `-`"
+    );
+    Ok(())
+}
+
+/// The provider-safe name of an extension tool whose own names (MCP server and tool
+/// names, skill package and script names) may hold any characters:
+/// `{namespace}__{part}__{part}`. When a character had to be replaced or the name is too
+/// long, a hash of the original parts is appended so distinct tools keep distinct names.
+pub(crate) fn extension_tool_name(namespace: &str, parts: &[&str]) -> String {
+    let raw = std::iter::once(namespace).chain(parts.iter().copied()).collect::<Vec<_>>().join("__");
+    let safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if safe == raw && safe.len() <= MAX_TOOL_NAME_BYTES {
+        return safe;
+    }
+    let suffix = &blake3::hash(raw.as_bytes()).to_hex()[..8];
+    let keep = MAX_TOOL_NAME_BYTES - suffix.len() - 1;
+    format!("{}_{suffix}", &safe[..safe.len().min(keep)])
+}
+
 #[derive(Debug, Clone)]
 struct RegisteredTool {
     generation: u64,
@@ -331,6 +364,7 @@ impl ToolRegistry {
         tool: Tool,
         replace: bool,
     ) -> anyhow::Result<ToolRegistration> {
+        validate_tool_name(&tool.name)?;
         let mut state = self
             .state
             .write()
@@ -387,6 +421,7 @@ impl ToolRegistry {
         }
 
         for (name, tool) in &desired {
+            validate_tool_name(name)?;
             anyhow::ensure!(
                 tool.name == *name,
                 "desired tool key `{name}` does not match tool name `{}`",
@@ -558,6 +593,24 @@ mod tests {
             memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(Echo),
         }
+    }
+
+    #[test]
+    fn tool_names_are_provider_safe_and_extension_names_stay_distinct() {
+        let registry = ToolRegistry::new();
+        for bad in ["", "server:tool", "plugin.deploy", "has space", &"x".repeat(65)] {
+            assert!(registry.register_scoped(FeatureScopeId::GLOBAL, tool(bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(extension_tool_name("mcp", &["github", "search_issues"]), "mcp__github__search_issues");
+        let dotted = extension_tool_name("mcp", &["my.server", "a.b"]);
+        let underscored = extension_tool_name("mcp", &["my_server", "a_b"]);
+        let long = extension_tool_name("skill", &["plugin.instance", &"script".repeat(20)]);
+        assert_ne!(dotted, underscored);
+        for name in [&dotted, &underscored, &long] {
+            validate_tool_name(name).unwrap();
+            assert!(registry.register_scoped(FeatureScopeId::GLOBAL, tool(name)).is_ok());
+        }
+        assert_eq!(long, extension_tool_name("skill", &["plugin.instance", &"script".repeat(20)]));
     }
 
     #[tokio::test]

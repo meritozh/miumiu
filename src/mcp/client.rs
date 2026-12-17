@@ -575,7 +575,8 @@ impl McpClientManager {
         let tools = tools
             .into_iter()
             .map(|t| {
-                let qualified_name = format!("{server_name}:{}", t.name);
+                let qualified_name =
+                    crate::tools::registry::extension_tool_name("mcp", &[server_name, &t.name]);
                 McpToolInfo {
                     server_name: server_name.to_string(),
                     tool_name: t.name.to_string(),
@@ -712,7 +713,7 @@ mod tests {
 
         manager.states.lock().await.insert("server".into(), ConnectionState {
             generation: 2, config: McpServerConfig::Stdio(McpStdioConfig::default()),
-            service: None, tools: vec![McpToolInfo { server_name: "server".into(), tool_name: "current".into(), qualified_name: "server:current".into(), description: String::new(), input_schema: serde_json::json!({}) }],
+            service: None, tools: vec![McpToolInfo { server_name: "server".into(), tool_name: "current".into(), qualified_name: "mcp__server__current".into(), description: String::new(), input_schema: serde_json::json!({}) }],
             error: None, reconnect_attempts: 0, last_reconnect: None,
         });
         manager.record_error("server", 1, "stale failure".into()).await;
