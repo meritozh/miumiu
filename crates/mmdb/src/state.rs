@@ -274,7 +274,11 @@ impl StateStore {
             }
             let current = self.get_stored(&storage_key)?;
             if let Some(expected) = expected_revision {
-                let actual = current.as_ref().map_or(0, |e| e.revision);
+                // A deleted key is absent to readers (`get` hides tombstones), so a
+                // create-if-absent (`Some(0)`) must succeed on it. The next revision still
+                // continues from the tombstone, so a writer holding a pre-delete revision
+                // keeps conflicting.
+                let actual = current.as_ref().filter(|e| !e.deleted).map_or(0, |e| e.revision);
                 if actual != *expected {
                     return Err(Error::StateRevisionConflict {
                         namespace,
@@ -379,6 +383,16 @@ mod tests {
         assert_eq!(state.put("cas", b"k", json!("v2")).unwrap(), 3);
         let stale = state.apply("cas", vec![StateMutation::Put { key: b"k".to_vec(), value: json!("bad"), expected_revision: Some(1) }]).unwrap_err();
         assert!(stale.to_string().contains("revision conflict"));
+
+        // Create-if-absent works again after a delete; a writer holding the pre-delete
+        // revision still conflicts.
+        let put = |expected| StateMutation::Put { key: b"absent".to_vec(), value: json!("v"), expected_revision: expected };
+        state.apply("cas", vec![put(Some(0))]).unwrap();
+        state.apply("cas", vec![StateMutation::Delete { key: b"absent".to_vec(), expected_revision: Some(1) }]).unwrap();
+        state.apply("cas", vec![put(Some(0))]).unwrap();
+        assert_eq!(state.get("cas", b"absent").unwrap().unwrap().revision, 3);
+        assert!(state.apply("cas", vec![put(Some(1))]).unwrap_err().to_string().contains("revision conflict"));
+        state.apply("cas", vec![put(Some(3))]).unwrap();
     }
 
     #[test]

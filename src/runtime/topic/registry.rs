@@ -826,3 +826,21 @@ fn item_key(session_id: &str, item_id: &str) -> String {
 fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topics_can_be_created_again_after_the_session_is_cleared() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = crate::runtime::store::RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let topics = TopicRegistry::new(store.shared_state());
+        let create = || topics.create_topic("sess", "Plan".into(), None, None, TopicRouteSource::ColdStart);
+        create().unwrap();
+        topics.clear_session("sess").unwrap();
+        assert!(topics.list_topics("sess").unwrap().topics.is_empty());
+        let again = create().unwrap();
+        assert_eq!(topics.list_topics("sess").unwrap().topics, vec![again]);
+    }
+}
