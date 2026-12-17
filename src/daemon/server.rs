@@ -557,10 +557,7 @@ async fn session_snapshot_handler(
     Path(session_id): Path<String>,
     Query(query): Query<SessionPageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let session = runtime
-        .try_create_session(&session_id)
-        .await
-        .map_err(|e| ApiError::graph("openSession", &e))?;
+    let session = open_session(&runtime, &session_id).await?;
     #[cfg(feature = "feature-work")]
     if let Some(intake) = runtime.work_intake() {
         intake
@@ -588,30 +585,27 @@ async fn session_snapshot_handler(
     })
 }
 
+/// An existing session, loaded on demand; never creates one (404 for unknown ids).
+async fn open_session(runtime: &Runtime, session_id: &str) -> Result<Arc<SessionAgent>, ApiError> {
+    runtime
+        .open_session(session_id)
+        .await
+        .map_err(|e| ApiError::graph("openSession", &e))?
+        .ok_or_else(|| ApiError::not_found("unknown session"))
+}
+
 async fn open_history_session(
     runtime: &Runtime,
     session_id: &str,
     create_if_stored: bool,
 ) -> Result<Arc<SessionAgent>, ApiError> {
-    if let Some(session) = runtime.get_session(session_id).await {
-        return Ok(session);
-    }
     if !create_if_stored {
-        return Err(ApiError::not_found("unknown session"));
+        return runtime
+            .get_session(session_id)
+            .await
+            .ok_or_else(|| ApiError::not_found("unknown session"));
     }
-    if runtime
-        .store
-        .get_chat_session_summary(session_id)
-        .await
-        .map_err(|e| ApiError::internal("loadSession", &e))?
-        .is_none()
-    {
-        return Err(ApiError::not_found("unknown session"));
-    }
-    runtime
-        .try_create_session(session_id)
-        .await
-        .map_err(|e| ApiError::internal("openSession", &e))
+    open_session(runtime, session_id).await
 }
 
 fn lock_session_history<'a>(
@@ -1174,10 +1168,7 @@ async fn list_session_topics_handler(
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionTopicsResponse>, ApiError> {
     validate_identifier("sessionId", &session_id)?;
-    let _session = runtime
-        .try_create_session(&session_id)
-        .await
-        .map_err(|e| ApiError::graph("openTopicSession", &e))?;
+    let _session = open_session(&runtime, &session_id).await?;
     runtime
         .topics()
         .list_topics(&session_id)
@@ -1759,10 +1750,7 @@ async fn event_stream_handler(
     let session_id = query
         .session_id
         .ok_or_else(|| ApiError::bad_request("chat events require sessionId"))?;
-    let session = runtime
-        .try_create_session(&session_id)
-        .await
-        .map_err(|e| ApiError::internal("openEventSession", &e))?;
+    let session = open_session(&runtime, &session_id).await?;
     let mut conversation = session.subscribe_conversation();
     let mut presentations = runtime.context.subscribe_presentations();
     let mut topics = runtime.topics().subscribe();
@@ -2301,8 +2289,9 @@ async fn chat_handler(
     let Some(session_id) = body.session_id.filter(|id| !id.is_empty()) else {
         return ApiError::bad_request("missing sessionId — call POST /chat/new first").into_response();
     };
-    let Some(session) = runtime.get_session(&session_id).await else {
-        return ApiError::not_found(format!("unknown session {session_id}")).into_response();
+    let session = match open_session(&runtime, &session_id).await {
+        Ok(session) => session,
+        Err(error) => return error.into_response(),
     };
     let message_id = body.message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -3390,10 +3379,21 @@ mod tests {
         let bootstrap: DaemonBootstrap = resp_json(boot_resp).await;
         assert!(bootstrap.data_root == paths.root && bootstrap.default_session_id == "default" && !bootstrap.tools.is_empty());
 
+        // Reading an unknown session is a 404; it no longer creates the session.
+        assert!(matches!(session_snapshot_handler(State(runtime.clone()), Path("remote-ui".into()), Query(SessionPageQuery::default())).await, Err(ApiError(StatusCode::NOT_FOUND, _))));
+        runtime.store.create_session_metadata("remote-ui", "chat", None, None).await.unwrap();
         let snap_resp = session_snapshot_handler(State(runtime.clone()), Path("remote-ui".into()), Query(SessionPageQuery::default())).await.unwrap().into_response();
         assert_eq!(snap_resp.status(), StatusCode::OK);
         let snapshot: SessionSnapshot = resp_json(snap_resp).await;
         assert!(snapshot.session_id == "remote-ui" && !snapshot.tools.is_empty());
+
+        // An evicted (or not yet reloaded after restart) session opens again for chat;
+        // an unknown id stays unknown.
+        assert!(runtime.drop_session("remote-ui").await);
+        assert!(runtime.get_session("remote-ui").await.is_none());
+        assert!(runtime.open_session("remote-ui").await.unwrap().is_some());
+        assert!(runtime.open_session("never-created").await.unwrap().is_none());
+        assert!(runtime.store.get_chat_session_summary("never-created").await.unwrap().is_none());
 
         let remote = runtime.get_session("remote-ui").await.unwrap();
         let _guard = remote.try_lock_history().unwrap();

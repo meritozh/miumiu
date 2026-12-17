@@ -274,6 +274,19 @@ pub(crate) async fn run_work(
         self.sessions.get(id).await
     }
 
+    /// Opens an existing chat session: the loaded one, or one with stored history or
+    /// metadata, which is loaded into the pool. An unknown id is `None`; only
+    /// `try_create_session` creates sessions.
+    pub async fn open_session(&self, id: &str) -> anyhow::Result<Option<Arc<SessionAgent>>> {
+        if let Some(session) = self.get_session(id).await {
+            return Ok(Some(session));
+        }
+        if self.store.get_chat_session_summary(id).await?.is_none() {
+            return Ok(None);
+        }
+        self.try_create_session(id).await.map(Some)
+    }
+
     pub async fn drop_session(&self, id: &str) -> bool {
         self.sessions.remove(id).await
     }
@@ -1799,6 +1812,10 @@ impl Runtime {
 
     pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
         self.session_runtime.get_session(id).await
+    }
+
+    pub async fn open_session(&self, id: &str) -> anyhow::Result<Option<Arc<SessionAgent>>> {
+        self.session_runtime.open_session(id).await
     }
 
     pub async fn drop_session(&self, id: &str) -> bool {
