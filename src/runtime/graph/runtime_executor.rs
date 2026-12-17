@@ -294,8 +294,13 @@ impl RuntimeGraphExecutor {
             DurableTurnError::PostDispatch { projection: true, error, .. } => {
                 NodeExecutionFailure::permanent("context_projection", error.to_string())
             }
+            // Only a dispatched tool can have had an effect; a turn that failed in the
+            // model before any tool ran (a provider error, a refusal) changed nothing.
+            DurableTurnError::PostDispatch { error, dispatched_tools: true, .. } => {
+                NodeExecutionFailure::effect_unknown("delegate_interrupted", error.to_string())
+            }
             DurableTurnError::PostDispatch { error, .. } => {
-                classify_failure(request.node.effect_class, error.to_string())
+                NodeExecutionFailure::permanent("delegate_before_tools", error.to_string())
             }
         })?;
         Ok(NodeExecutionOutput {
@@ -907,24 +912,6 @@ pub(crate) fn tool_contract_schema_hash(
     Ok(blake3::hash(&encoded).to_hex().to_string())
 }
 
-fn classify_failure(effect_class: EffectClass, message: String) -> NodeExecutionFailure {
-    if effect_class == EffectClass::NonIdempotentWrite {
-        return NodeExecutionFailure::effect_unknown("effect_unknown", message);
-    }
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("unknown tool") || lower.contains("not available in this feature scope") {
-        return NodeExecutionFailure::permanent("incompatible_tool", message);
-    }
-    if ["timeout", "timed out", "connection", "429", "500", "502", "503", "504", "unavailable", "temporary"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-    {
-        NodeExecutionFailure::transient("transient", message)
-    } else {
-        NodeExecutionFailure::post_dispatch_permanent("execution_failed", message)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +933,7 @@ mod tests {
     struct CapturingAdapter {
         requests: Mutex<Vec<Value>>,
         response: Mutex<String>,
+        fail_agent: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -975,6 +963,9 @@ mod tests {
                 "prompt": params.prompt,
                 "memoryEnabled": params.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
             }));
+            if self.fail_agent.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(miumiu_contracts::model::ModelError::Http { status: 400, message: "bad request".into(), retry_after_ms: None }.into());
+            }
             let answer = ModelMessage::assistant(ANSWER);
             if let Some(context) = &params.context {
                 context.emit(AgentEvent::TextDelta { delta: ANSWER.into() }).await?;
@@ -1025,7 +1016,7 @@ mod tests {
                 "limit": {"context": 100000, "output": 4096},
                 "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
             })).unwrap();
-            let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()) });
+            let adapter = Arc::new(CapturingAdapter { requests: Mutex::new(Vec::new()), response: Mutex::new(ANSWER.into()), fail_agent: Default::default() });
             let router = Arc::new(LlmRouter::with_adapters(Arc::new(Registry::build(vec![model], &config).unwrap()), [adapter.clone() as Arc<dyn LlmAdapter>]));
             Self { _temp: temp, context, registry, features: Arc::new(features), router, adapter, knowledge, _reg_tool }
         }
@@ -1094,10 +1085,21 @@ mod tests {
         ).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_agent_node_that_fails_before_any_tool_is_not_effect_unknown() {
+        let f = Fixture::new(crate::features::standard_snapshot(), false).await;
+        f.adapter.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
+        let node = json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"});
+        let failure = f.executor().execute(NodeExecutionRequest {
+            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), session_id: "fail-session".into(), topic_id: None,
+            plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
+            input: json!({}), attempt: 1, idempotency_key: None,
+        }).await.unwrap_err();
+        assert_eq!((failure.code.as_str(), failure.effect_unknown, failure.effect_may_have_started), ("delegate_before_tools", false, false));
+    }
+
     #[test]
     fn failure_bounds_and_schema_validation_invariants() {
-        let f = classify_failure(EffectClass::NonIdempotentWrite, "permission denied".into());
-        assert!(f.effect_unknown && !f.retryable && f.code == "effect_unknown");
         let big = Value::String("x".repeat(MAX_NODE_OUTPUT_BYTES + 1));
         assert!(!bounded_output(big.clone(), EffectClass::ReadOnly).unwrap_err().effect_unknown);
         assert!(bounded_output(big, EffectClass::IdempotentWrite).unwrap_err().effect_unknown);
