@@ -141,7 +141,6 @@ fn requires_daemon_api_version(path: &str) -> bool {
         || path.starts_with("/memory/")
         || path.starts_with("/chat")
         || path.starts_with("/graph")
-        || path == "/reload"
 }
 
 /// Require the per-install capability for private control and memory routes,
@@ -638,70 +637,6 @@ async fn session_history_handler(
     let session = open_history_session(&runtime, &session_id, true).await?;
     let _guard = lock_session_history(&session)?;
     match request {
-        SessionHistoryRequest::Undo => {
-            let turns = runtime
-                .store
-                .load_conversation_turns(&session_id)
-                .await
-                .map_err(|e| ApiError::internal("loadConversation", &e))?;
-            let Some(turn) = turns.iter().rev().find(|t| {
-                t.disposition == crate::runtime::conversation::ConversationDisposition::Visible
-                    && t.items.iter().any(|i| {
-                        matches!(
-                            i.content,
-                            crate::runtime::conversation::ConversationItemContent::UserMessage { .. }
-                        )
-                    })
-            }) else {
-                return Ok(Json(SessionHistoryResponse {
-                    input: None,
-                    removed_messages: 0,
-                    compaction_requested: false,
-                }));
-            };
-            let input = turn.items.iter().find_map(|i| match &i.content {
-                crate::runtime::conversation::ConversationItemContent::UserMessage { text, .. } => {
-                    Some(text.clone())
-                }
-                _ => None,
-            });
-            if !runtime
-                .store
-                .commit_session_undo(&session_id, &turn.run_id)
-                .await
-                .map_err(|e| ApiError::internal("persistUndo", &e))?
-            {
-                return Err(ApiError::conflict("conversation turn changed"));
-            }
-            let before_len = session.agent.messages().await.len();
-            let window = runtime
-                .context
-                .restore_window(&session_id)
-                .await
-                .map_err(|e| ApiError::internal("restoreUndoWindow", &e))?;
-            session.agent.restore_model_window(window).await;
-            let after_len = session.agent.messages().await.len();
-            Ok(Json(SessionHistoryResponse {
-                input,
-                removed_messages: usize::from(after_len < before_len),
-                compaction_requested: false,
-            }))
-        }
-        SessionHistoryRequest::Compact { keep_recent } => {
-            if !(1..=1_000).contains(&keep_recent) {
-                return Err(ApiError::bad_request("keepRecent must be in 1..=1000"));
-            }
-            let requested = runtime
-                .context
-                .request_compaction(&session_id)
-                .await
-                .map_err(|e| ApiError::internal("requestCompaction", &e))?;
-            Ok(Json(SessionHistoryResponse {
-                input: None,
-                removed_messages: 0,
-                compaction_requested: requested,
-            }))
-        }
         SessionHistoryRequest::TruncateFrom { run_id } => {
             let removed = runtime
                 .store
@@ -722,11 +657,7 @@ async fn session_history_handler(
                 .map_err(|e| ApiError::internal("restoreTruncatedWindow", &e))?;
             session.agent.restore_model_window(window).await;
             broadcast_sessions(&runtime).await;
-            Ok(Json(SessionHistoryResponse {
-                input: None,
-                removed_messages: removed,
-                compaction_requested: false,
-            }))
+            Ok(Json(SessionHistoryResponse { removed_messages: removed }))
         }
     }
 }
@@ -1052,17 +983,6 @@ async fn broadcast_sessions(runtime: &Runtime) {
     if let Ok(sessions) = runtime.store.list_chat_sessions(100).await {
         runtime.emit_control_event(DaemonEventPayload::SessionsChanged(sessions));
     }
-}
-
-async fn list_projects_handler(
-    State(runtime): State<Arc<Runtime>>,
-) -> Result<impl IntoResponse, ApiError> {
-    runtime
-        .store
-        .list_projects()
-        .await
-        .map(|projects| Json(json!({ "projects": projects })))
-        .map_err(|e| ApiError::internal("listProjects", &e))
 }
 
 async fn create_project_handler(
@@ -1889,20 +1809,6 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     }))
 }
 
-async fn reload_handler(State(runtime): State<Arc<Runtime>>) -> Response {
-    match runtime.reload_config().await {
-        Ok(result) => Json(result).into_response(),
-        Err(e) => {
-            tracing::error!("/reload failed: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "status": "error", "error": sanitize_error(&e) })),
-            )
-                .into_response()
-        }
-    }
-}
-
 async fn chat_new_handler(
     State(runtime): State<Arc<Runtime>>,
     OptionalJson(request): OptionalJson<ChatNewRequest>,
@@ -2112,23 +2018,6 @@ async fn context_read_handler(
         .await
         .map(Json)
         .map_err(|e| ApiError::graph("readContext", &e))
-}
-
-async fn context_text_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(request): Json<crate::daemon::protocol::ContextTextRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    runtime
-        .context
-        .read_source_text(
-            &request.session,
-            request.sequence,
-            request.offset,
-            request.limit,
-        )
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::graph("readContextText", &e))
 }
 
 async fn graph_runs_handler(
@@ -2793,14 +2682,13 @@ impl ChatServer {
             .merge(super::work::routes())
             .merge(super::harness::routes())
             .route("/health", get(health_handler))
-            .route("/reload", post(reload_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
             .route("/v1/setup", post(setup_handler))
             .route("/v1/setup/skip", post(setup_skip_handler))
             .route("/v1/settings", get(settings_get_handler).post(settings_update_handler))
             .route("/v1/events", get(event_stream_handler))
-            .route("/v1/projects", get(list_projects_handler).post(create_project_handler))
+            .route("/v1/projects", post(create_project_handler))
             .route("/v1/projects/{project_id}", patch(update_project_handler).delete(delete_project_handler))
             .route("/v1/sessions/{session_id}", get(session_snapshot_handler).patch(update_session_handler).delete(delete_session_handler))
             .route("/v1/sessions/{session_id}/topics", get(list_session_topics_handler))
@@ -2823,7 +2711,6 @@ impl ChatServer {
             .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
-            .route("/context/source-text", post(context_text_handler))
             .route("/memory/operator", post(memory_operator_handler).layer(DefaultBodyLimit::max(MAX_MEMORY_OPERATOR_JSON_BYTES)))
             .route("/memory/artifacts/snapshots", post(artifact_snapshot_upload_handler).layer(tower_http::limit::RequestBodyLimitLayer::new(MAX_ARTIFACT_UPLOAD_BYTES)))
             .route("/memory/artifacts/snapshots/{snapshot_id}/content", get(artifact_snapshot_download_handler))
@@ -2874,7 +2761,7 @@ mod tests {
     use super::*;
     use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient, OwnedAgentEvents};
     use crate::daemon::protocol::{
-        ContextTextRequest, ContextTextResponse, ControlStatus, DaemonBootstrap,
+        ControlStatus, DaemonBootstrap,
         ModelRouteRequest, ProviderSettingsPatch,
         SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
         SessionSnapshot, SettingsSnapshot, SetupResponse, ToolExecuteRequest, ToolExecuteResponse,
@@ -3251,10 +3138,6 @@ mod tests {
         }
         assert!(saw_done && saw_tool_end && reassembled == expected_text);
 
-        let page: ContextTextResponse = original_server.client.post_json("/context/source-text", &ContextTextRequest {
-            session: "default".into(), sequence: 1, offset: 0, limit: 65_536,
-        }).await.unwrap();
-        assert!(!page.text.is_empty());
         drop(original_server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

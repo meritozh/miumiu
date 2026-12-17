@@ -344,18 +344,15 @@ async fn utf8_paging_for_terminal_model_read_and_budgeted_output() {
     let receipt = coordinator.append(&run, "utf8-doc".into(), HistoryKind::Notice, original.clone()).await.unwrap();
     let expected = original.to_string();
 
-    for via_model in [false, true] {
+    {
         let mut offset = 0;
         let mut restored = String::new();
         let tool = coordinator.tool();
         let inv = ToolInvocationContext::global(&standard_snapshot()).with_run(run.clone()).with_invocation_id("read");
         loop {
-            let (text, next) = if via_model {
+            let (text, next) = {
                 let res = tool.handler.execute(&json!({"request":{"command":"read","pin":receipt.pin,"offset":offset,"limit":31}}), &inv).await.unwrap();
                 (res["text"].as_str().unwrap().to_owned(), res["next_offset"].as_u64())
-            } else {
-                let page = coordinator.read_source_text("utf8", receipt.history_sequence.unwrap(), offset, 8192).await.unwrap();
-                (page.text, page.next_offset)
             };
             assert!(!text.contains('\u{fffd}'));
             restored.push_str(&text);

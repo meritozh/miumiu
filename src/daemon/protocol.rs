@@ -18,7 +18,6 @@ use crate::runtime::metrics::MetricsSnapshot;
 use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::skills::SkillPackage;
 
-pub use miumiu_contracts::context::ContextTextPage as ContextTextResponse;
 pub use miumiu_contracts::daemon::{
     capability_matches, path_segment, read_capability, validate_request_id, SessionTopicsResponse,
     SetupProviderOption, TopicUpdatedEvent, UpdateTopicRequest, DAEMON_API_VERSION,
@@ -381,10 +380,6 @@ pub struct ToolExecuteResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum SessionHistoryRequest {
-    Undo,
-    Compact {
-        keep_recent: usize,
-    },
     TruncateFrom {
         #[serde(rename = "runId")]
         run_id: String,
@@ -403,19 +398,7 @@ pub struct ForkSessionRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHistoryResponse {
-    pub input: Option<String>,
     pub removed_messages: usize,
-    #[serde(default)]
-    pub compaction_requested: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContextTextRequest {
-    pub session: String,
-    pub sequence: u64,
-    pub offset: u64,
-    pub limit: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
