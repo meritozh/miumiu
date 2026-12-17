@@ -26,17 +26,60 @@ pub struct McpHttpConfig {
     pub headers: HashMap<String, String>,
 }
 
-/// One entry of `mcp.servers` in config.json. Its fields pick the transport:
-/// `command` starts a stdio child process, `url` connects over streamable
-/// HTTP. Each arm rejects the other's fields, so no entry matches both.
+/// One entry of `mcp.servers` in config.json. `command` starts a stdio child
+/// process and `url` connects over streamable HTTP. An optional `type` (`stdio`
+/// or `http`, as in `.mcp.json` files) is accepted when it agrees with them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(
-    untagged,
-    expecting = "an MCP server must be either {\"command\", \"args\"?, \"env\"?, \"cwd\"?} for stdio or {\"url\", \"headers\"?} for streamable HTTP, with no other keys"
-)]
+#[serde(untagged, try_from = "RawMcpServer")]
 pub enum McpServerConfig {
     Stdio(McpStdioConfig),
     StreamableHttp(McpHttpConfig),
+}
+
+/// Every key either transport accepts, so one decode can say exactly which
+/// combination is wrong.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMcpServer {
+    #[serde(rename = "type")]
+    transport: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    cwd: Option<String>,
+    url: Option<String>,
+    headers: Option<HashMap<String, String>>,
+}
+
+impl TryFrom<RawMcpServer> for McpServerConfig {
+    type Error = String;
+
+    fn try_from(raw: RawMcpServer) -> Result<Self, String> {
+        let stdio_only = raw.args.is_some() || raw.env.is_some() || raw.cwd.is_some();
+        match (raw.transport.as_deref(), raw.command, raw.url) {
+            (_, Some(_), Some(_)) => {
+                Err("an MCP server has either `command` (stdio) or `url` (streamable HTTP), not both".into())
+            }
+            (None | Some("stdio"), Some(command), None) if raw.headers.is_none() => Ok(Self::Stdio(McpStdioConfig {
+                command,
+                args: raw.args.unwrap_or_default(),
+                env: raw.env.unwrap_or_default(),
+                cwd: raw.cwd,
+            })),
+            (None | Some("http"), None, Some(url)) if !stdio_only => Ok(Self::StreamableHttp(McpHttpConfig {
+                url,
+                headers: raw.headers.unwrap_or_default(),
+            })),
+            (None | Some("stdio"), Some(_), None) => Err("`headers` applies only to `url` servers".into()),
+            (None | Some("http"), None, Some(_)) => Err("`args`, `env` and `cwd` apply only to `command` servers".into()),
+            (Some(kind @ ("stdio" | "http")), command, _) => Err(format!(
+                "`type` is `{kind}` but the server has {}",
+                if command.is_some() { "`command`" } else if kind == "stdio" { "no `command`" } else { "no `url`" }
+            )),
+            (Some(kind), _, _) => Err(format!("`type` must be `stdio` or `http`, got `{kind}`")),
+            (None, None, None) => Err("an MCP server needs `command` (stdio) or `url` (streamable HTTP)".into()),
+        }
+    }
 }
 
 impl From<McpStdioConfig> for McpServerConfig {

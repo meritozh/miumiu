@@ -678,10 +678,24 @@ mod tests {
         }
         write(serde_json::json!({ "remote": { "url": "https://mcp.example.com/mcp", "headers": { "Bad Header": "x" } } }));
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("mcp.servers.remote.headers") && msg.contains("Bad Header")));
-        // An entry that names both transports, or keys neither knows, matches no arm.
-        for ambiguous in [serde_json::json!({ "command": "npx", "url": "https://mcp.example.com/mcp" }), serde_json::json!({ "command": "npx", "type": "stdio" })] {
-            write(serde_json::json!({ "remote": ambiguous }));
-            assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { reason, .. } if reason.contains("an MCP server must be either {\"command\"")));
+        // `.mcp.json`-style entries carry a `type` that must agree with the transport.
+        write(serde_json::json!({ "local": { "type": "stdio", "command": "npx" }, "remote": { "type": "http", "url": "https://mcp.example.com/mcp" } }));
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        assert!(matches!(&cfg.mcp.servers["local"], McpServerConfig::Stdio(s) if s.command == "npx"));
+        assert!(matches!(&cfg.mcp.servers["remote"], McpServerConfig::StreamableHttp(h) if h.url == "https://mcp.example.com/mcp"));
+        for (entry, expected) in [
+            (serde_json::json!({ "command": "npx", "url": "https://mcp.example.com/mcp" }), "not both"),
+            (serde_json::json!({ "type": "http", "command": "npx" }), "`type` is `http` but the server has `command`"),
+            (serde_json::json!({ "type": "stdio", "url": "https://mcp.example.com/mcp" }), "`type` is `stdio` but the server has no `command`"),
+            (serde_json::json!({ "type": "sse", "url": "https://mcp.example.com/sse" }), "`type` must be `stdio` or `http`, got `sse`"),
+            (serde_json::json!({ "url": "https://mcp.example.com/mcp", "cwd": "/srv" }), "apply only to `command` servers"),
+            (serde_json::json!({ "command": "npx", "headers": {} }), "applies only to `url` servers"),
+            (serde_json::json!({}), "needs `command` (stdio) or `url`"),
+            (serde_json::json!({ "command": "npx", "timeout": 5 }), "unknown field `timeout`"),
+        ] {
+            write(serde_json::json!({ "remote": entry }));
+            let error = load_config(&paths).unwrap_err();
+            assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains(expected)), "{entry}: {error}");
         }
     }
 

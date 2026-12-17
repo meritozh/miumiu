@@ -68,7 +68,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 ```
 
 - `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录中的 `workspace/`（默认 `~/.miumiu/workspace`），不再使用 daemon 进程的当前目录。
-- `mcp.servers` 按名称声明 MCP 服务器，字段决定传输方式：带 `command` 的条目以 stdio 子进程启动（可选 `args`、`env`、`cwd`），带 `url` 的条目经 Streamable HTTP 连接（可选 `headers`，每个请求都会带上）。一个条目不能同时带两类字段，也不接受其它键。`url` 须是 `http://` 或 `https://` 绝对地址，加载配置时校验。stdio 子进程不继承 daemon 的环境变量，只拿到 `env` 中声明的变量（需要 `PATH` 时也写在这里）。
+- `mcp.servers` 按名称声明 MCP 服务器，字段决定传输方式：带 `command` 的条目以 stdio 子进程启动（可选 `args`、`env`、`cwd`），带 `url` 的条目经 Streamable HTTP 连接（可选 `headers`，每个请求都会带上）。一个条目不能同时带两类字段，也不接受其它键；可以像 `.mcp.json` 那样带 `"type": "stdio"` 或 `"type": "http"`，但要与字段一致。`url` 须是 `http://` 或 `https://` 绝对地址，加载配置时校验。stdio 子进程不继承 daemon 的环境变量，只拿到 `env` 中声明的变量（需要 `PATH` 时也写在这里）。
 
   ```json
   "mcp": {
