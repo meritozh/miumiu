@@ -107,6 +107,11 @@ pub enum ConversationItemContent {
         level: NoticeLevel,
         text: String,
     },
+    /// An item kind an older build wrote and this one no longer produces (the deleted
+    /// `command` and `workflow` items). Readers skip it. Delete it with the runtime
+    /// store's next format bump, which drops those records.
+    #[serde(other)]
+    Retired,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -598,6 +603,18 @@ mod tests {
 
     fn assistant_msg(seq: u64, text: String) -> ConversationItemRecord {
         item(seq, ConversationItemContent::AssistantMessage { text })
+    }
+
+    #[test]
+    fn items_of_deleted_kinds_from_older_builds_decode_as_retired() {
+        // Exactly what builds before the command and workflow items were deleted wrote.
+        for old in [
+            serde_json::json!({"type": "command", "command": "ls", "output": "a\n", "exit_code": 0}),
+            serde_json::json!({"type": "workflow", "name": "daily", "output": {"ok": true}}),
+        ] {
+            let content: ConversationItemContent = serde_json::from_value(old).unwrap();
+            assert_eq!(content, ConversationItemContent::Retired);
+        }
     }
 
     #[test]

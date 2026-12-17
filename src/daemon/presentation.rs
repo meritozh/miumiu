@@ -87,6 +87,7 @@ fn item_preview(item: &ConversationItemRecord, session: &str, run: &str) -> Conv
         | ConversationItemContent::Reasoning { text }
         | ConversationItemContent::Notice { text, .. } => *text = preview_text(text, &source),
         ConversationItemContent::ToolCall { summary, .. } => *summary = preview_text(summary, &source),
+        ConversationItemContent::Retired => {}
     }
     cloned
 }
@@ -156,6 +157,10 @@ pub(super) async fn session_page(
             let header_bytes = serde_json::to_vec(&fragment)?.len() + 1;
             let mut fragment_bytes = 0usize;
             while item_index < turn.items.len() && count < MAX_PAGE_ITEMS {
+                if turn.items[item_index].content == ConversationItemContent::Retired {
+                    item_index += 1;
+                    continue;
+                }
                 let item = item_preview(&turn.items[item_index], &turn.session_id, &turn.run_id);
                 let item_bytes = serde_json::to_vec(&item)?.len() + 1;
                 let extra = if fragment.items.is_empty() {

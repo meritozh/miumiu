@@ -169,6 +169,8 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 「重置记忆」以后只清提炼出的记忆，不再连历史一起清。
 - **M4 密钥**：API key 从 `config.json` 明文移到 macOS Keychain，用 `keyring` crate。
 - **格式**：M2 和 M3 一起提升格式号（Phase 2 不改磁盘格式），`DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，`RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`，只重置一次数据，现有会话历史会丢。可以借这次重置把 fjall 从 2.x 升到 3.x（3.1.13，【文档】）。
+  - 现在的重置（`src/memory/reset.rs`）只覆盖记忆库，打开执行态存储时用的还是当前格式号；格式号一变，旧的执行态存储就打不开，也没有受支持的清理方式。升级前要先补上：一次重置同时覆盖两个存储。
+  - Phase 2 删掉的条目类型（`command`、`workflow`）在旧执行态存储里还可能存在，目前靠 `ConversationItemContent::Retired` 读出来并在分页时跳过。升级格式号时删掉这个变体。
 
 ## 5. Harness 线
 

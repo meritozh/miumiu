@@ -643,6 +643,14 @@ mod tests {
 
         std::fs::write(&paths.config, serde_json::json!({ "agents": AgentProfilesConfig::default(), "llm": { "providers": {}, "routing": {} } }).to_string()).unwrap();
         assert!(matches!(load_config_for_profile(&paths, &crate::compiled_default_profile()).unwrap(), LoadConfigResult::Ok(cfg) if cfg.llm.routing.is_empty()));
+
+        // Sections of deleted features that older configs still carry are ignored,
+        // even with values the old validation would have refused.
+        std::fs::write(&paths.config, serde_json::json!({
+            "llm": base_llm_json("testprov", "sk-test"),
+            "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
+        }).to_string()).unwrap();
+        assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
     }
 
     #[test]
