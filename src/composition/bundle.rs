@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -172,7 +172,6 @@ pub(crate) struct GraphRuntimeServices {
 
 pub(crate) struct McpRuntimeServices {
     pub manager: Arc<McpClientManager>,
-    pub plugin_servers: Arc<BTreeMap<String, McpServerConfig>>,
     pub bridge: Arc<McpToolBridge>,
 }
 
@@ -377,28 +376,6 @@ async fn start_services<B: Bundle>(
         sandbox.clone(),
     ));
 
-    let config_dir = Path::new(&paths.config)
-        .parent()
-        .unwrap_or_else(|| Path::new("."));
-    let extension_report = crate::plugins::load_plugin_paths(
-        &config.plugins.paths,
-        config_dir,
-        Path::new(&paths.plugins_data_dir),
-    );
-    for diagnostic in &extension_report.diagnostics {
-        tracing::warn!(
-            plugin = diagnostic.plugin.as_deref().unwrap_or("unknown"),
-            component = %diagnostic.component,
-            path = %diagnostic.path,
-            "extension package diagnostic: {}",
-            diagnostic.error
-        );
-    }
-    #[cfg(feature = "feature-skills")]
-    let extension_skills = extension_report.skills;
-    #[cfg(feature = "feature-mcp")]
-    let extension_mcp_servers = extension_report.mcp_servers;
-
     register_native_feature_tools(compiled, &sandbox, &tools, cleanup)?;
 
     #[cfg(feature = "feature-memory")]
@@ -448,14 +425,7 @@ async fn start_services<B: Bundle>(
     #[cfg(feature = "feature-skills")]
     let skills = if compiled.contains(&crate::features::EXTENSION_SKILLS) {
         Arc::new(
-            start_skills(
-                paths,
-                &config,
-                &tools,
-                extension_skills,
-                cleanup,
-            )
-            .await?,
+            start_skills(paths, &config, &tools, cleanup).await?,
         )
     } else {
         Arc::new(Vec::new())
@@ -487,7 +457,7 @@ async fn start_services<B: Bundle>(
             graph.is_some(),
             "graph runtime must be started for MCP feature"
         );
-        Some(start_mcp(&config, &tools, extension_mcp_servers, cleanup).await?)
+        Some(start_mcp(&config, &tools, cleanup).await?)
     } else {
         None
     };
@@ -796,7 +766,6 @@ async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
     tools: &ToolRegistry,
-    extension_skills: Vec<SkillPackage>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Vec<SkillPackage>> {
     let roots = if config.skills.roots.is_empty() {
@@ -808,9 +777,7 @@ async fn start_skills(
     for diagnostic in &report.diagnostics {
         tracing::warn!(path = %diagnostic.path, "skill package diagnostic: {}", diagnostic.error);
     }
-    let mut packages = report.packages;
-    packages.extend(extension_skills);
-    crate::skills::disambiguate_skill_invocations(&mut packages);
+    let packages = report.packages;
     cleanup
         .tool_registrations
         .extend(crate::skills::register_skill_tools(
@@ -825,20 +792,10 @@ async fn start_skills(
 async fn start_mcp(
     config: &AppConfig,
     tools: &Arc<ToolRegistry>,
-    extension_servers: BTreeMap<String, McpServerConfig>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Arc<McpRuntimeServices>> {
     let manager = Arc::new(McpClientManager::new());
-    let mut servers = extension_servers.clone();
-    for (name, server) in &config.mcp.servers {
-        anyhow::ensure!(
-            servers
-                .insert(name.clone(), server.clone())
-                .is_none(),
-            "duplicate MCP server id `{name}`"
-        );
-    }
-    let connected = connect_mcp_batch(&manager, &servers).await;
+    let connected = connect_mcp_batch(&manager, &config.mcp.servers).await;
     drop(connected);
     let bridge = Arc::new(McpToolBridge::new(manager.clone(), FeatureScopeId::GLOBAL));
     bridge.reconcile(tools).await?;
@@ -861,11 +818,7 @@ async fn start_mcp(
         }
     });
     cleanup.mcp = Some((manager.clone(), reconnect));
-    Ok(Arc::new(McpRuntimeServices {
-        manager,
-        plugin_servers: Arc::new(extension_servers),
-        bridge,
-    }))
+    Ok(Arc::new(McpRuntimeServices { manager, bridge }))
 }
 
 pub(crate) async fn connect_mcp_batch(
@@ -929,7 +882,7 @@ async fn start_work(
                 .map(|n| n.get().saturating_mul(1000)),
         },
         sandbox.clone(),
-        Path::new(&paths.data_dir).join("work-environments"),
+        PathBuf::from(&paths.data_dir).join("work-environments"),
         Some(features.as_ref().clone()),
     )?;
     let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
@@ -1023,6 +976,7 @@ fn validate_route_compiled<B: Bundle>(route: &RouteConfig) -> anyhow::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use crate::tools::types::{Tool, ToolHandler, ToolInvocationContext};
     use miumiu_contracts::prompt::PromptRequest;
     use miumiu_contracts::tool::{MemoryExposureContract, ToolEffectContract};

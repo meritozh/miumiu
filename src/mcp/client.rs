@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -112,80 +111,14 @@ impl StreamableHttpClient for BoundedMcpHttpClient {
     }
 }
 
-fn stdio_command(config: &McpStdioConfig) -> Result<Command> {
-    let plugin_paths = config
-        .plugin
-        .as_ref()
-        .map(|plugin| {
-            let root = crate::skills::revalidate_loaded_directory(
-                &plugin.root,
-                &plugin.root,
-                "PLUGIN_ROOT",
-            )?;
-            let data = crate::skills::revalidate_loaded_directory(
-                &plugin.data,
-                &plugin.data,
-                "PLUGIN_DATA",
-            )?;
-            tempfile::NamedTempFile::new_in(&data)
-                .context("PLUGIN_DATA is not writable before MCP spawn")?;
-            Ok::<_, anyhow::Error>((root, data, plugin.cwd_boundary))
-        })
-        .transpose()?;
-
-    let executable = if let Some((root, _, _)) = &plugin_paths {
-        let configured = Path::new(&config.command);
-        if configured.is_absolute() {
-            let executable = std::fs::canonicalize(configured)
-                .context("failed to revalidate plugin MCP command before spawn")?;
-            if !executable.starts_with(root) || !executable.is_file() {
-                anyhow::bail!(
-                    "plugin MCP command no longer resolves to a regular file inside PLUGIN_ROOT"
-                );
-            }
-            executable
-        } else {
-            configured.to_path_buf()
-        }
-    } else {
-        Path::new(&config.command).to_path_buf()
-    };
-
-    let mut command = Command::new(executable);
-    command.args(&config.args).env_clear();
-    if config.plugin.is_some() {
-        // A small client-selected base keeps bare executable lookup usable
-        // without exposing the ambient process environment wholesale.
-        for key in ["PATH", "PATHEXT", "SystemRoot", "WINDIR"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
-    }
-    // Portable configuration overlays the selected base environment.
-    command.envs(&config.env);
-    if let Some((root, data, cwd_boundary)) = &plugin_paths {
-        let configured_cwd = config.cwd.as_deref().map(Path::new).unwrap_or(root);
-        let cwd = std::fs::canonicalize(configured_cwd)
-            .context("failed to revalidate plugin MCP working directory before spawn")?;
-        let expected_boundary = match cwd_boundary {
-            PluginCwdBoundary::Root => root,
-            PluginCwdBoundary::Data => data,
-        };
-        if !cwd.is_dir() || !cwd.starts_with(expected_boundary) {
-            anyhow::bail!(
-                "plugin MCP working directory no longer resolves inside its declared plugin boundary"
-            );
-        }
-        command.current_dir(cwd);
-
-        // These variables are client-owned. Set them after the portable env
-        // overlay so plugin configuration can never replace them.
-        command.env("PLUGIN_ROOT", root).env("PLUGIN_DATA", data);
-    } else if let Some(cwd) = &config.cwd {
+/// The child gets only the configured environment, never the daemon's.
+fn stdio_command(config: &McpStdioConfig) -> Command {
+    let mut command = Command::new(&config.command);
+    command.args(&config.args).env_clear().envs(&config.env);
+    if let Some(cwd) = &config.cwd {
         command.current_dir(cwd);
     }
-    Ok(command)
+    command
 }
 
 async fn cancel_service(
@@ -304,14 +237,14 @@ impl McpClientManager {
         Ok(tools)
     }
 
-    /// Spawn a new MCP service from a fully resolved native or plugin config.
+    /// Spawn a new MCP service from one configured server.
     async fn spawn_service(
         name: &str,
         config: &McpServerConfig,
     ) -> Result<rmcp::service::RunningService<RoleClient, ()>> {
         match config {
             McpServerConfig::Stdio(config) => {
-                let cmd = stdio_command(config)?;
+                let cmd = stdio_command(config);
                 let transport = TokioChildProcess::new(cmd)
                     .context(format!("failed to spawn MCP server '{name}'"))?;
                 ().serve(transport)
@@ -602,94 +535,6 @@ impl Default for McpClientManager {
 mod tests {
     use super::*;
 
-    fn plugin_ctx(root: &Path, data: &Path) -> PluginProcessContext {
-        PluginProcessContext {
-            root: root.to_string_lossy().to_string(),
-            data: data.to_string_lossy().to_string(),
-            cwd_boundary: PluginCwdBoundary::Root,
-        }
-    }
-
-    #[test]
-    fn stdio_command_sets_env_precedence_and_revalidates_boundaries() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("plugin");
-        let data = temp.path().join("plugin-data");
-        let cwd = root.join("work");
-        let exec = root.join("bin/server");
-        std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::create_dir_all(exec.parent().unwrap()).unwrap();
-        std::fs::write(&exec, "inside").unwrap();
-        let root = std::fs::canonicalize(root).unwrap();
-        let data = std::fs::canonicalize(data).unwrap();
-        let cwd = std::fs::canonicalize(cwd).unwrap();
-
-        let command = stdio_command(&McpStdioConfig {
-            command: "portable-server".into(),
-            args: vec!["--mode".into(), "test".into()],
-            env: HashMap::from([
-                ("CUSTOM".into(), "configured".into()),
-                ("PLUGIN_ROOT".into(), "attacker-root".into()),
-                ("PLUGIN_DATA".into(), "attacker-data".into()),
-            ]),
-            cwd: Some(cwd.to_string_lossy().to_string()),
-            plugin: Some(plugin_ctx(&root, &data)),
-        }).unwrap();
-        let cmd = command.as_std();
-        assert_eq!(cmd.get_program(), "portable-server");
-        assert_eq!(cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>(), ["--mode", "test"]);
-        assert_eq!(cmd.get_current_dir(), Some(cwd.as_path()));
-        let envs: HashMap<_, _> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
-        assert_eq!(envs.get("CUSTOM"), Some(&Some("configured".into())));
-        assert_eq!(envs.get("PLUGIN_ROOT"), Some(&Some(root.to_string_lossy().into_owned())));
-        assert_eq!(envs.get("PLUGIN_DATA"), Some(&Some(data.to_string_lossy().into_owned())));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{symlink, PermissionsExt};
-            let outside = temp.path().join("outside-server");
-            std::fs::write(&outside, "outside").unwrap();
-            std::fs::remove_file(&exec).unwrap();
-            symlink(&outside, &exec).unwrap();
-            let err = stdio_command(&McpStdioConfig {
-                command: exec.to_string_lossy().into_owned(),
-                cwd: Some(root.to_string_lossy().into_owned()),
-                plugin: Some(plugin_ctx(&root, &data)),
-                ..Default::default()
-            }).unwrap_err().to_string();
-            assert!(err.contains("inside PLUGIN_ROOT"), "{err}");
-
-            std::fs::remove_dir(&cwd).unwrap();
-            symlink(&data, &cwd).unwrap();
-            let err = stdio_command(&McpStdioConfig {
-                command: "portable-server".into(),
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-                plugin: Some(plugin_ctx(&root, &data)),
-                ..Default::default()
-            }).unwrap_err().to_string();
-            assert!(err.contains("inside its declared plugin boundary"), "{err}");
-
-            let orig_perms = std::fs::metadata(&data).unwrap().permissions();
-            let mut ro = orig_perms.clone();
-            ro.set_mode(0o555);
-            std::fs::set_permissions(&data, ro).unwrap();
-            if std::fs::OpenOptions::new().write(true).create_new(true).open(data.join("preflight")).is_err() {
-                let err = stdio_command(&McpStdioConfig {
-                    command: "portable-server".into(),
-                    cwd: Some(root.to_string_lossy().into_owned()),
-                    plugin: Some(plugin_ctx(&root, &data)),
-                    ..Default::default()
-                }).unwrap_err().to_string();
-                std::fs::set_permissions(&data, orig_perms).unwrap();
-                assert!(err.contains("PLUGIN_DATA is not writable"), "{err}");
-            } else {
-                let _ = std::fs::remove_file(data.join("preflight"));
-                std::fs::set_permissions(&data, orig_perms).unwrap();
-            }
-        }
-    }
-
     /// A stateless streamable HTTP MCP server on loopback: JSON responses that
     /// echo the request id, 202 for notifications, and no session, so the
     /// client opens no standalone SSE stream.
@@ -757,7 +602,6 @@ mod tests {
             args: vec!["--serve".into()],
             env: HashMap::from([("CONFIGURED".into(), "yes".into())]),
             cwd: Some(temp.path().to_string_lossy().into_owned()),
-            plugin: None,
         });
         let manager = McpClientManager::new();
         assert!(manager.connect("late-server", &config).await.unwrap_err().to_string().contains("failed to spawn"));

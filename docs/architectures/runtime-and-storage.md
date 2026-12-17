@@ -12,7 +12,6 @@ MiuMiu 将所有本地状态组织在单一数据根目录（默认 `~/.miumiu/`
 |   |-- runtime-context-v1/           # 执行态存储 (格式 ID: `miumiu-runtime-v2`, MMDB StateStore)
 |   |-- content-v2/                   # 内容与记忆存储 (格式 ID: `mmdb-content-v2`, MMDB Database)
 |   `-- memory-operator.capability    # 特权记忆操作 0600 能力令牌
-|-- data/plugins/<instance-id>/       # 能力实例数据目录
 |-- run/                              # daemon PID / 端口与运行态文件
 `-- skills/                           # 用户本地 Skills
 ```

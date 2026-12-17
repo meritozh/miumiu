@@ -10,7 +10,6 @@ pub struct RuntimePaths {
     /// Authoritative context, including original history and reusable records.
     pub memory_store_dir: String,
     pub data_dir: String,
-    pub plugins_data_dir: String,
     pub agents_dir: String,
     pub run_dir: String,
     pub pid_file: String,
@@ -45,7 +44,6 @@ impl RuntimePaths {
             runtime_store_dir: s(&state_dir.join("runtime-context-v1")),
             memory_store_dir: s(&state_dir.join("content-v2")),
             data_dir: s(&data_dir),
-            plugins_data_dir: s(&data_dir.join("plugins")),
             agents_dir: s(&root_path.join("agents")),
             run_dir: s(&run_dir),
             pid_file: s(&run_dir.join("miumiu.pid")),
@@ -59,7 +57,7 @@ impl RuntimePaths {
     }
 
     /// Everything in the data root the daemon owns, which is all of it but the default
-    /// workspace: config with API keys, stores and capabilities, pid and logs, plugin
+    /// workspace: config with API keys, stores and capabilities, pid and logs, runtime
     /// data, and the agent, skill, hook, and catalog definitions the daemon executes.
     pub fn daemon_owned(&self) -> Vec<PathBuf> {
         [
@@ -114,7 +112,7 @@ mod tests {
             [
                 paths.root.as_str(), paths.config.as_str(), paths.state_dir.as_str(),
                 paths.runtime_store_dir.as_str(), paths.memory_store_dir.as_str(),
-                paths.data_dir.as_str(), paths.plugins_data_dir.as_str(),
+                paths.data_dir.as_str(),
                 paths.agents_dir.as_str(), paths.run_dir.as_str(),
                 paths.pid_file.as_str(), paths.daemon_log.as_str(),
                 paths.skills_dir.as_str(),
@@ -123,7 +121,7 @@ mod tests {
             [
                 "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2",
                 "/tmp/miumiu/state-v2/runtime-context-v1", "/tmp/miumiu/state-v2/content-v2",
-                "/tmp/miumiu/data", "/tmp/miumiu/data/plugins",
+                "/tmp/miumiu/data",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
                 "/tmp/miumiu/run/miumiu.pid", "/tmp/miumiu/run/daemon.log",
                 "/tmp/miumiu/skills",
@@ -173,7 +171,6 @@ mod tests {
         assert!(!std::path::Path::new(&paths.memory_store_dir).exists());
         assert!(std::path::Path::new(&paths.agents_dir).exists());
         assert!(!tmp.path().join("data/memory").exists());
-        assert!(!std::path::Path::new(&paths.plugins_data_dir).exists());
         assert!(std::path::Path::new(&paths.run_dir).exists());
         assert!(std::path::Path::new(&paths.skills_dir).exists());
         assert!(std::path::Path::new(&paths.hooks_dir).exists());

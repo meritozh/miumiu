@@ -6,7 +6,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 
 - **服务管理**：
   - `miumiu service start|status|stop`、`miumiu config`、`miumiu memory reset` 为引导或离线命令，在 daemon 外执行。
-  - 其余聊天、上下文、记忆、工作、Harness、工作流、MCP、Skills、模型清单、日志与插件操作均经由运行中的 daemon 执行。
+  - 其余聊天、上下文、记忆、工作、Harness、工作流、MCP、Skills、模型清单与日志操作均经由运行中的 daemon 执行。
 - **首次引导与热重载**：
   - 未配置模型凭据或 agent profile 时，daemon 先提供 `/v1/setup/status`、`/v1/setup` 与 `/v1/setup/skip`（写入空 `llm.routing: {}` 以便先进入工作区）。校验通过后在同一已绑定监听套接字上直接切换至生产服务。
   - 通过 `POST /v1/settings` 更新供应商凭据、端点、外观或模型路由时，配置校验落盘并即时热重载 live `LlmRegistry`，无需重启 daemon；修改全局 `workspaceRoot` 需重启 daemon（`miumiu service stop` 后 `miumiu service start`）。
@@ -57,7 +57,6 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   "shadowPlannerEnabled": false,
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
-  "plugins": { "paths": [] },
   "standingOrders": [],
   "daemon": {
     "port": 3141,
@@ -123,5 +122,5 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
 | `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
 | `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
 | `miumiu workflow` | 检查图运行状态，取消、挂起、恢复、审批与效果核对 |
-| `miumiu mcp` / `skills` / `plugins` | 检查与管理 MCP 服务器、Skills 与已装配插件 |
+| `miumiu mcp` / `skills` | 检查 MCP 服务器连接状态与已加载的 Skills |
 | `miumiu catalog` / `logs` | 维护模型清单与查看运行日志 |

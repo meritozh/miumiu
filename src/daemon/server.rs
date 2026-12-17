@@ -951,25 +951,6 @@ async fn catalog_reset_handler(
         .map_err(|e| ApiError::internal("catalogReset", &e))
 }
 
-async fn plugins_handler(
-    State(runtime): State<Arc<Runtime>>,
-) -> Result<impl IntoResponse, ApiError> {
-    let config = crate::runtime::config::load_plugins_config(runtime.paths())
-        .map_err(|e| ApiError::internal("loadPluginConfig", &anyhow::Error::new(e)))?;
-    let config_dir = std::path::Path::new(&runtime.paths().config)
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let report = crate::plugins::inspect_plugin_paths(
-        &config.paths,
-        config_dir,
-        std::path::Path::new(&runtime.paths().plugins_data_dir),
-    );
-    Ok(Json(json!({
-        "plugins": report.plugins,
-        "diagnostics": report.diagnostics,
-    })))
-}
-
 async fn broadcast_projects(runtime: &Runtime) {
     if let Ok(projects) = runtime.store.list_projects().await {
         runtime.emit_control_event(DaemonEventPayload::ProjectsChanged(projects));
@@ -2554,7 +2535,6 @@ impl ChatServer {
             .route("/v1/catalog/refresh", post(catalog_refresh_handler))
             .route("/v1/catalog/diff", post(catalog_diff_handler))
             .route("/v1/catalog/reset", post(catalog_reset_handler))
-            .route("/v1/plugins", get(plugins_handler))
             .route("/v1/workspace/files", get(workspace_files_handler))
             .route("/v1/models/chat-route", post(set_chat_route_handler))
             .route("/chat/new", post(chat_new_handler))

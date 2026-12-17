@@ -37,7 +37,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 +-------------------------------------------------------------------+
 | Domain Runtimes (`src/runtime/`, `src/agent/`, `src/work/`,       |
 |   `src/harness/`, `src/memory/`, `src/workflow/`, `src/llm/`,     |
-|   `src/tools/`, `src/mcp/`, `src/skills/`, `src/plugins/`)        |
+|   `src/tools/`, `src/mcp/`, `src/skills/`)                        |
 +-------------------------------------------------------------------+
                  |
                  v

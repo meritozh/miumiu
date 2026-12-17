@@ -17,7 +17,7 @@ use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
     McpCommands, MemoryClaimDomainArg, MemoryCommands, MemoryFeedbackKindArg, MemoryPurgeCommands,
-    PluginsCommands, ServiceCommands, SkillsCommands, WorkflowCommands,
+    ServiceCommands, SkillsCommands, WorkflowCommands,
 };
 #[cfg(test)]
 use mmdb::Database;
@@ -122,7 +122,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
-        Commands::Plugins { subcommand } => run_plugins(subcommand).await,
         Commands::Catalog { subcommand } => run_catalog(subcommand).await,
         Commands::Log { subcommand } => run_log(subcommand).await,
     }
@@ -667,11 +666,6 @@ async fn run_skills(SkillsCommands::List: SkillsCommands) -> Result<()> {
         }
     }
     Ok(())
-}
-
-async fn run_plugins(PluginsCommands::List: PluginsCommands) -> Result<()> {
-    let (_, client) = connect_daemon().await?;
-    print_json(&client.get_json::<Value>("/v1/plugins", &[]).await?)
 }
 
 fn terminal_safe(value: &str) -> String {

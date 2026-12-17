@@ -1,9 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// An MCP server started as a stdio child process. Native MiuMiu config
-/// deserializes into this type; Agent Plugins supplies already resolved paths
-/// plus the client-owned plugin process context.
+/// An MCP server started as a stdio child process. The child sees only the
+/// variables in `env`, not the daemon's environment.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpStdioConfig {
@@ -14,21 +13,6 @@ pub struct McpStdioConfig {
     pub env: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    #[serde(skip)]
-    pub plugin: Option<PluginProcessContext>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PluginProcessContext {
-    pub root: String,
-    pub data: String,
-    pub cwd_boundary: PluginCwdBoundary,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginCwdBoundary {
-    Root,
-    Data,
 }
 
 use serde_json::Value;

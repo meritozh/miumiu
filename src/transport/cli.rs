@@ -69,11 +69,6 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: SkillsCommands,
     },
-    /// Inspect Agent Plugins loaded from configured directory paths.
-    Plugins {
-        #[command(subcommand)]
-        subcommand: PluginsCommands,
-    },
     /// Manage the model catalog (capabilities, context length, modalities, cost).
     Catalog {
         #[command(subcommand)]
@@ -331,12 +326,6 @@ pub enum SkillsCommands {
 }
 
 #[derive(Subcommand)]
-pub enum PluginsCommands {
-    /// List loaded plugins and component diagnostics.
-    List,
-}
-
-#[derive(Subcommand)]
 pub enum CatalogCommands {
     /// Print the effective catalog (counts per provider and full entries).
     Show {
@@ -429,10 +418,6 @@ mod tests {
         ));
         assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
         assert!(matches!(
-            parse(&["miumiu", "plugins", "list"]).command,
-            Commands::Plugins { subcommand: PluginsCommands::List }
-        ));
-        assert!(matches!(
             parse(&["miumiu", "workflow", "graph", "inspect", "run-1", "--event-limit", "25"]).command,
             Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Inspect { run_id, event_limit: 25 } } } if run_id == "run-1"
         ));
@@ -494,9 +479,7 @@ mod tests {
             &["miumiu", "evolution", "dream"],
             &["miumiu", "setup"],
             &["miumiu", "chat", "--plain"],
-            &["miumiu", "plugins", "install", "example"],
-            &["miumiu", "plugins", "remove", "example"],
-            &["miumiu", "plugins", "update", "example"],
+            &["miumiu", "plugins", "list"],
             &["miumiu", "workflow", "template", "run", "research", "--latest"],
             &["miumiu", "workflow", "plan-run", "--goal", "research"],
             &["miumiu", "context", "source", "session", "-1"],

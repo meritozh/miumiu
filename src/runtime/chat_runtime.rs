@@ -1263,7 +1263,6 @@ pub struct Runtime {
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) tool_registry: Arc<ToolRegistry>,
     paths: RuntimePaths,
-    plugin_mcp_servers: Arc<BTreeMap<String, McpServerConfig>>,
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     session_runtime: Arc<SessionRuntime>,
@@ -1415,10 +1414,6 @@ impl Runtime {
         let runtime_memory = memory_services.as_ref().map(|s| s.runtime.clone());
         let workspace_root = sandbox.root().to_path_buf();
         let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
-        let plugin_mcp_servers = mcp
-            .as_ref()
-            .map(|m| m.plugin_servers.clone())
-            .unwrap_or_else(|| Arc::new(BTreeMap::new()));
         let mcp_tool_bridge = mcp.as_ref().map(|m| m.bridge.clone());
         let graph_engine = graph.as_ref().map(|g| g.engine.clone());
 
@@ -1443,7 +1438,6 @@ impl Runtime {
             metrics,
             tool_registry: tools,
             paths: paths.clone(),
-            plugin_mcp_servers,
             mcp_tool_bridge,
             workspace_root,
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
@@ -1568,10 +1562,7 @@ impl Runtime {
             .into_iter()
             .map(|s| s.server_name)
             .collect();
-        let mut desired = self.plugin_mcp_servers.as_ref().clone();
-        for (name, server) in &config.mcp.servers {
-            desired.insert(name.clone(), server.clone());
-        }
+        let desired = &config.mcp.servers;
         let to_connect: BTreeMap<String, McpServerConfig> = desired
             .iter()
             .filter(|(k, _)| !current_names.contains(*k))
@@ -1937,8 +1928,8 @@ mod tests {
         RuntimePaths::resolve(tmp.path().to_str().unwrap())
     }
 
-    fn write_test_config(paths: &RuntimePaths, extra_plugins: Option<&str>) {
-        let mut root = serde_json::json!({
+    fn write_test_config(paths: &RuntimePaths) {
+        let root = serde_json::json!({
             "llm": {
                 "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
                 "routing": {
@@ -1948,9 +1939,6 @@ mod tests {
             },
             "agents": crate::runtime::config::AgentProfilesConfig::default()
         });
-        if let Some(plugin) = extra_plugins {
-            root["plugins"] = serde_json::json!({ "paths": [plugin] });
-        }
         std::fs::write(&paths.config, serde_json::to_string_pretty(&root).unwrap()).unwrap();
     }
 
@@ -1958,7 +1946,7 @@ mod tests {
         let paths = paths_for_test(tmp);
         paths.bootstrap_directories().unwrap();
         if !std::path::Path::new(&paths.config).exists() {
-            write_test_config(&paths, None);
+            write_test_config(&paths);
         }
         Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap()
     }
@@ -2060,18 +2048,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn startup_plugins_tools_roots_and_session_lifecycle() {
+    async fn startup_skills_tools_and_session_lifecycle() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = paths_for_test(&tmp);
         paths.bootstrap_directories().unwrap();
-        let skill_dir = tmp.path().join("plugins/demo-plugin/skills/demo-skill");
+        let skill_dir = std::path::Path::new(&paths.skills_dir).join("demo-skill");
         std::fs::create_dir_all(&skill_dir).unwrap();
-        std::fs::write(tmp.path().join("plugins/demo-plugin/plugin.json"), serde_json::json!({"$schema": crate::plugins::PLUGIN_SCHEMA_V1, "name": "demo-plugin"}).to_string()).unwrap();
-        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo-skill\ndescription: Test plugin.\n---\n").unwrap();
-        write_test_config(&paths, Some("./plugins/demo-plugin"));
+        std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo-skill\ndescription: Test skill.\n---\n").unwrap();
+        write_test_config(&paths);
 
         let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
-        assert_eq!(runtime.skills.iter().any(|s| s.invocation_name == "demo-plugin:demo-skill"), runtime.feature_snapshot().contains_feature_id(crate::features::EXTENSION_SKILLS));
+        assert_eq!(runtime.skills.iter().any(|s| s.name == "demo-skill"), runtime.feature_snapshot().contains_feature_id(crate::features::EXTENSION_SKILLS));
         let tools: std::collections::HashSet<_> = runtime.default_session().agent.tool_definitions().into_iter().map(|t| t.name).collect();
         for (name, feat) in [("read", crate::features::WORKSPACE_READ), ("write", crate::features::WORKSPACE_WRITE), ("shell", crate::features::PROCESS_SHELL), ("web_search", crate::features::NETWORK_WEB), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {
             assert_eq!(tools.contains(name), runtime.feature_snapshot().contains_feature_id(feat));

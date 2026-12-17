@@ -49,8 +49,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub skills: SkillsConfig,
     #[serde(default)]
-    pub plugins: PluginsConfig,
-    #[serde(default)]
     pub work: WorkConfig,
     #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
@@ -181,15 +179,6 @@ pub struct McpConfig {
 pub struct SkillsConfig {
     #[serde(default)]
     pub roots: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PluginsConfig {
-    /// Exact Agent Plugin directory locators. Relative locators are resolved
-    /// against the directory containing config.json.
-    #[serde(default)]
-    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,25 +333,6 @@ fn validate_daemon_config(config: &DaemonConfig, check_bounds: bool) -> Result<(
     Ok(())
 }
 
-/// Read only the Agent Plugins portion of config.json. Inspection commands use
-/// this narrow path so plugin validation does not require an LLM credential or
-/// start plugin MCP processes.
-pub fn load_plugins_config(paths: &RuntimePaths) -> Result<PluginsConfig, ConfigError> {
-    let Some(parsed) = read_config_json(paths)? else {
-        return Ok(PluginsConfig::default());
-    };
-    parsed
-        .get("plugins")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("plugins config: {error}"),
-        })
-        .map(Option::unwrap_or_default)
-}
-
 /// Read only daemon connection settings for local CLI forwarding. This path
 /// does not validate LLM credentials or mutate a missing configuration file.
 pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigError> {
@@ -423,7 +393,6 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         desktop: DesktopConfig::default(),
         mcp: McpConfig::default(),
         skills: SkillsConfig::default(),
-        plugins: PluginsConfig::default(),
         work: WorkConfig::default(),
         standing_orders: Vec::new(),
         daemon: DaemonConfig::default(),
@@ -485,7 +454,6 @@ struct RawAppConfig {
     desktop: DesktopConfig,
     mcp: McpConfig,
     skills: SkillsConfig,
-    plugins: PluginsConfig,
     work: WorkConfig,
     standing_orders: Vec<serde_json::Value>,
     daemon: DaemonConfig,
@@ -579,7 +547,6 @@ fn load_config_impl(
         desktop: raw_cfg.desktop,
         mcp: raw_cfg.mcp,
         skills: raw_cfg.skills,
-        plugins: raw_cfg.plugins,
         work: raw_cfg.work,
         standing_orders: raw_cfg.standing_orders,
         daemon: raw_cfg.daemon,
@@ -682,6 +649,7 @@ mod tests {
         std::fs::write(&paths.config, serde_json::json!({
             "llm": base_llm_json("testprov", "sk-test"),
             "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
+            "plugins": { "paths": ["./plugins/demo", 42] },
         }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
     }
@@ -751,9 +719,6 @@ mod tests {
 
         std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("fakeprov", "") }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("fakeprov")));
-
-        std::fs::write(&paths.config, serde_json::json!({ "llm": { "deliberately": "invalid" }, "plugins": { "paths": ["./plugins/demo"] } }).to_string()).unwrap();
-        assert_eq!(load_plugins_config(&paths).unwrap().paths, vec!["./plugins/demo"]);
 
         assert!(validate_workspace_root("").is_err());
         assert!(validate_workspace_root("/").is_err());
