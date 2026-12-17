@@ -1570,7 +1570,7 @@ impl Runtime {
             .collect();
         let mut desired = self.plugin_mcp_servers.as_ref().clone();
         for (name, server) in &config.mcp.servers {
-            desired.insert(name.clone(), McpServerConfig::Stdio(server.clone()));
+            desired.insert(name.clone(), server.clone());
         }
         let to_connect: BTreeMap<String, McpServerConfig> = desired
             .iter()

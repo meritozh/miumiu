@@ -1,7 +1,7 @@
 use crate::load_llm_config;
 use crate::RuntimePaths;
 use miumiu_contracts::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
-use miumiu_contracts::mcp::McpStdioConfig;
+use miumiu_contracts::mcp::McpServerConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -173,7 +173,7 @@ impl Default for AgentProfilesConfig {
 #[serde(rename_all = "camelCase")]
 pub struct McpConfig {
     #[serde(default)]
-    pub servers: HashMap<String, McpStdioConfig>,
+    pub servers: BTreeMap<String, McpServerConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -274,6 +274,42 @@ fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::Validation(
             "work.maxActiveWork must be an integer between 1 and 4".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Deserialization already fixed each server's transport; what remains is what
+/// serde cannot check: a streamable HTTP server needs an absolute http(s) URL
+/// and headers that are valid on the wire.
+fn validate_mcp_config(config: &McpConfig) -> Result<(), ConfigError> {
+    for (name, server) in &config.servers {
+        let McpServerConfig::StreamableHttp(http) = server else {
+            continue;
+        };
+        let url = url::Url::parse(&http.url).map_err(|error| {
+            ConfigError::Validation(format!(
+                "mcp.servers.{name}.url must be an absolute http:// or https:// URL, got `{}`: {error}",
+                http.url
+            ))
+        })?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(ConfigError::Validation(format!(
+                "mcp.servers.{name}.url must use http or https, got `{}`",
+                http.url
+            )));
+        }
+        for (header, value) in &http.headers {
+            if http::HeaderName::from_bytes(header.as_bytes()).is_err() {
+                return Err(ConfigError::Validation(format!(
+                    "mcp.servers.{name}.headers has an invalid header name `{header}`"
+                )));
+            }
+            if http::HeaderValue::from_str(value).is_err() {
+                return Err(ConfigError::Validation(format!(
+                    "mcp.servers.{name}.headers.{header} is not a valid header value"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -484,6 +520,7 @@ fn load_config_impl(
     agents.validate()?;
     validate_work_config(&raw_cfg.work)?;
     validate_daemon_config(&raw_cfg.daemon, true)?;
+    validate_mcp_config(&raw_cfg.mcp)?;
     if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
     }
@@ -647,6 +684,37 @@ mod tests {
             "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
         }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
+    }
+
+    #[test]
+    fn load_config_reads_stdio_and_streamable_http_mcp_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let write = |servers: serde_json::Value| {
+            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "mcp": { "servers": servers } }).to_string()).unwrap();
+        };
+        let stdio = serde_json::json!({ "command": "npx", "args": ["-y", "server"], "env": { "TOKEN": "t" }, "cwd": "/srv" });
+        let http = serde_json::json!({ "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer t" } });
+        write(serde_json::json!({ "local": stdio, "remote": http }));
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        let McpServerConfig::Stdio(local) = &cfg.mcp.servers["local"] else { panic!("expected stdio") };
+        assert_eq!((local.command.as_str(), local.args.as_slice(), local.env["TOKEN"].as_str(), local.cwd.as_deref()), ("npx", &["-y".to_string(), "server".to_string()][..], "t", Some("/srv")));
+        let McpServerConfig::StreamableHttp(remote) = &cfg.mcp.servers["remote"] else { panic!("expected streamable HTTP") };
+        assert_eq!((remote.url.as_str(), remote.headers["Authorization"].as_str()), ("https://mcp.example.com/mcp", "Bearer t"));
+        // Serializing writes back the shape that was read.
+        assert_eq!(serde_json::to_value(&cfg.mcp.servers).unwrap(), serde_json::json!({ "local": stdio, "remote": http }));
+
+        for (url, expected) in [("ftp://mcp.example.com/mcp", "must use http or https"), ("mcp.example.com/mcp", "must be an absolute http:// or https:// URL")] {
+            write(serde_json::json!({ "remote": { "url": url } }));
+            assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.starts_with("mcp.servers.remote.url ") && msg.contains(expected)), "{url}");
+        }
+        write(serde_json::json!({ "remote": { "url": "https://mcp.example.com/mcp", "headers": { "Bad Header": "x" } } }));
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("mcp.servers.remote.headers") && msg.contains("Bad Header")));
+        // An entry that names both transports, or keys neither knows, matches no arm.
+        for ambiguous in [serde_json::json!({ "command": "npx", "url": "https://mcp.example.com/mcp" }), serde_json::json!({ "command": "npx", "type": "stdio" })] {
+            write(serde_json::json!({ "remote": ambiguous }));
+            assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { reason, .. } if reason.contains("an MCP server must be either {\"command\"")));
+        }
     }
 
     #[test]

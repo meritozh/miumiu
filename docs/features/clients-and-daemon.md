@@ -69,6 +69,24 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 ```
 
 - `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录中的 `workspace/`（默认 `~/.miumiu/workspace`），不再使用 daemon 进程的当前目录。
+- `mcp.servers` 按名称声明 MCP 服务器，字段决定传输方式：带 `command` 的条目以 stdio 子进程启动（可选 `args`、`env`、`cwd`），带 `url` 的条目经 Streamable HTTP 连接（可选 `headers`，每个请求都会带上）。一个条目不能同时带两类字段，也不接受其它键。`url` 须是 `http://` 或 `https://` 绝对地址，加载配置时校验。stdio 子进程不继承 daemon 的环境变量，只拿到 `env` 中声明的变量（需要 `PATH` 时也写在这里）。
+
+  ```json
+  "mcp": {
+    "servers": {
+      "notes": {
+        "command": "/opt/homebrew/bin/npx",
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/me/notes"],
+        "env": { "PATH": "/opt/homebrew/bin:/usr/bin:/bin" }
+      },
+      "remote": {
+        "url": "https://mcp.example.com/mcp",
+        "headers": { "Authorization": "Bearer <token>" }
+      }
+    }
+  }
+  ```
+
 - 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`。shell 工具目前不受此限制，见 `docs/plans/2026-12-roadmap.md` 的 H2。
 
 ## 原生 macOS 桌面端（NSH）

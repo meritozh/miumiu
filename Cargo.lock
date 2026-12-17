@@ -4878,12 +4878,14 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "dirs",
+ "http",
  "miumiu-contracts",
  "miumiu-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]

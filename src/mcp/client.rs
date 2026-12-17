@@ -690,6 +690,64 @@ mod tests {
         }
     }
 
+    /// A stateless streamable HTTP MCP server on loopback: JSON responses that
+    /// echo the request id, 202 for notifications, and no session, so the
+    /// client opens no standalone SSE stream.
+    #[tokio::test]
+    async fn streamable_http_server_connects_with_configured_headers() {
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::response::{IntoResponse, Response};
+        type Seen = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+        async fn handle(
+            axum::extract::State(seen): axum::extract::State<Seen>,
+            headers: HeaderMap,
+            axum::Json(message): axum::Json<Value>,
+        ) -> Response {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            seen.lock().unwrap().push(auth);
+            let Some(id) = message.get("id").cloned() else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let result = match message["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": message["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "loopback", "version": "0" },
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{ "name": "echo", "description": "Echo", "inputSchema": { "type": "object" } }],
+                }),
+                _ => return StatusCode::BAD_REQUEST.into_response(),
+            };
+            axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+        }
+
+        let seen = Seen::default();
+        let app = axum::Router::new()
+            .route("/mcp", axum::routing::post(handle))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let manager = McpClientManager::new();
+        let config = McpServerConfig::StreamableHttp(McpHttpConfig {
+            url,
+            headers: HashMap::from([("Authorization".into(), "Bearer loopback".into())]),
+        });
+        manager.connect("remote", &config).await.unwrap();
+        let tools = manager.list_tools().await;
+        assert_eq!(tools.iter().map(|t| t.qualified_name.as_str()).collect::<Vec<_>>(), ["mcp__remote__echo"]);
+        assert!(manager.get_statuses().await.iter().all(|s| s.connected));
+        manager.disconnect("remote").await.unwrap();
+        server.abort();
+
+        // initialize, the initialized notification, and tools/list all carry the header.
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 3 && seen.iter().all(|auth| auth.as_deref() == Some("Bearer loopback")), "{seen:?}");
+    }
+
     #[tokio::test]
     async fn connection_failure_retains_config_and_generation_guards_stale_errors() {
         let temp = tempfile::tempdir().unwrap();

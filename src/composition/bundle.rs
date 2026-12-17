@@ -833,7 +833,7 @@ async fn start_mcp(
     for (name, server) in &config.mcp.servers {
         anyhow::ensure!(
             servers
-                .insert(name.clone(), McpServerConfig::Stdio(server.clone()))
+                .insert(name.clone(), server.clone())
                 .is_none(),
             "duplicate MCP server id `{name}`"
         );

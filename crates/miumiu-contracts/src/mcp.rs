@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Configuration for connecting to an MCP server via stdio transport. Native
-/// MiuMiu config deserializes into this type; Agent Plugins supplies already
-/// resolved paths plus the client-owned plugin process context.
+/// An MCP server started as a stdio child process. Native MiuMiu config
+/// deserializes into this type; Agent Plugins supplies already resolved paths
+/// plus the client-owned plugin process context.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpStdioConfig {
     pub command: String,
     #[serde(default)]
@@ -31,13 +32,24 @@ pub enum PluginCwdBoundary {
 }
 
 use serde_json::Value;
-#[derive(Debug, Clone)]
+/// An MCP server reached over streamable HTTP. `headers` are sent with every
+/// request, typically `Authorization`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct McpHttpConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone)]
+/// One entry of `mcp.servers` in config.json. Its fields pick the transport:
+/// `command` starts a stdio child process, `url` connects over streamable
+/// HTTP. Each arm rejects the other's fields, so no entry matches both.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "an MCP server must be either {\"command\", \"args\"?, \"env\"?, \"cwd\"?} for stdio or {\"url\", \"headers\"?} for streamable HTTP, with no other keys"
+)]
 pub enum McpServerConfig {
     Stdio(McpStdioConfig),
     StreamableHttp(McpHttpConfig),
