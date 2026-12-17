@@ -100,8 +100,6 @@ async-trait = "0.1"
 
 # HTTP
 axum = { version = "0.8", features = ["macros"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "limit"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # Embedded state and agent memory
@@ -147,7 +145,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Streaming
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["io", "rt"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 # Utilities
 dirs = "6"
