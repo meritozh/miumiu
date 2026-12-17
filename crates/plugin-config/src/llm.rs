@@ -37,8 +37,6 @@ mod tests {
                 "providers": { "openai": { "apiKey": "sk-test" } },
                 "routing": {
                     "chat": { "provider": "openai", "model": "test-model" },
-                    "memory_dream": { "provider": "openai", "model": "dream-model" },
-                    "memory_lawyer": { "provider": "openai", "model": "lawyer-model" },
                     "general": { "provider": "openai", "model": "general-model" }
                 }
             }
@@ -48,7 +46,7 @@ mod tests {
     #[test]
     fn load_llm_config_validates_routing_and_missing_sections() {
         let config = load_llm_config(&valid_raw_config()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
+        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (2, true, true));
 
         assert!(load_llm_config(&serde_json::json!({})).unwrap_err().to_string().contains("missing 'llm'"));
 
@@ -73,7 +71,7 @@ mod tests {
         let raw = serde_json::json!({
             "llm": {
                 "providers": { "anthropic": { "apiKey": "sk-x", "models": { "claude-sonnet-4-6": { "limit": { "context": 500000 } } }, "blacklist": ["claude-opus-4-5"] } },
-                "routing": { "chat": { "provider": "anthropic", "model": "claude-sonnet-4-6" }, "memory_dream": { "provider": "anthropic", "model": "claude-haiku-4-5" }, "memory_lawyer": { "provider": "anthropic", "model": "claude-haiku-4-5" }, "general": { "provider": "anthropic", "model": "claude-haiku-4-5" } },
+                "routing": { "chat": { "provider": "anthropic", "model": "claude-sonnet-4-6" }, "general": { "provider": "anthropic", "model": "claude-haiku-4-5" } },
                 "disabled_providers": ["openai"]
             }
         });

@@ -1525,7 +1525,6 @@ impl Runtime {
         let parsed: serde_json::Value = serde_json::from_str(&raw)
             .with_context(|| format!("invalid JSON in {}", self.paths.config))?;
         let llm_cfg = crate::runtime::config::load_llm_config(&parsed)?;
-        llm_cfg.validate_memory_route_trust().map_err(anyhow::Error::msg)?;
         let catalog = crate::llm::catalog::load_catalog(&self.paths)?;
         let previous = preserve_live_chat_route
             .then(|| self.llm_registry.route_for(crate::llm::types::TaskType::Chat))
@@ -1944,8 +1943,6 @@ mod tests {
                 "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
                 "routing": {
                     "chat": { "provider": "openai", "model": "gpt-4o" },
-                    "memory_dream": { "provider": "openai", "model": "gpt-4o" },
-                    "memory_lawyer": { "provider": "openai", "model": "gpt-4o" },
                     "general": { "provider": "openai", "model": "gpt-4o" }
                 }
             },

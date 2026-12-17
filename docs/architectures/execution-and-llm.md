@@ -31,7 +31,7 @@ AttemptCoordinator (`coordinator.rs`)
     - `sse.rs`：保留空行与前导空白的 SSE 流解析。
   - 所有 Provider 统一收敛为规范的 `ModelMessage`、`ModelRequest`、`ModelStreamEvent` 与可选用量字段（缓存命中、缓存写入、推理 token）。
 - **路由器与注册表（`registry.rs`, `router.rs`）**：
-  - `LlmRegistry` 持有已校验的 Provider 实例与任务路由（`chat`、`memory_dream`、`memory_lawyer`、`general`、`topic_router`），支持经 `/v1/settings` 与 `/v1/models/chat-route` 在线热重载。
+  - `LlmRegistry` 持有已校验的 Provider 实例与任务路由（`chat`、`general`、`topic_router`），支持经 `/v1/settings` 与 `/v1/models/chat-route` 在线热重载。
   - `LlmRouter` 封装路由解析、瞬态失败重试、备选回退与熔断，并联动模型清单（`src/llm/catalog/`）。
 
 ## `AgentLoop` 与内置执行循环（`src/llm/providers/agent_loop.rs`）

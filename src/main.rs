@@ -823,8 +823,6 @@ mod tests {
                 "providers": {"openai":{"apiKey":"stub","baseUrl":"http://127.0.0.1:1"}},
                 "routing": {
                     "chat":{"provider":"openai","model":"gpt-4o"},
-                    "memory_dream":{"provider":"openai","model":"gpt-4o"},
-                    "memory_lawyer":{"provider":"openai","model":"gpt-4o"},
                     "general":{"provider":"openai","model":"gpt-4o"}
                 }
             }

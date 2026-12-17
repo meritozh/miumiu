@@ -20,8 +20,6 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
     },
     "routing": {
       "chat": { "provider": "openai", "model": "..." },
-      "memory_dream": { "provider": "openai", "model": "..." },
-      "memory_lawyer": { "provider": "openai", "model": "..." },
       "general": { "provider": "openai", "model": "..." }
     }
   },

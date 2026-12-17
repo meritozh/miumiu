@@ -37,7 +37,6 @@ use miumiu_contracts::daemon::{
 use mmdb::memory::RecordRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -1410,61 +1409,16 @@ fn first_authenticated_patched_provider(
     None
 }
 
-fn normalized_route_provider(route: &Value) -> Option<String> {
-    route
-        .get("provider")
-        .and_then(Value::as_str)
-        .and_then(ProviderId::from_route_name)
-        .map(|pid| pid.as_route_name().to_string())
-}
-
-fn route_chain_within_allowed(route: &Value, allowed: &HashSet<String>) -> bool {
-    let Some(provider) = normalized_route_provider(route) else {
-        return false;
-    };
-    allowed.contains(&provider)
-        && match route.get("fallback") {
-            Some(fallback) if !fallback.is_null() => route_chain_within_allowed(fallback, allowed),
-            _ => true,
-        }
-}
-
-fn prune_disallowed_fallback(route: &mut Value, allowed: &HashSet<String>) {
-    let Some(obj) = route.as_object_mut() else {
-        return;
-    };
-    let should_remove = obj
-        .get("fallback")
-        .is_some_and(|f| !f.is_null() && !normalized_route_provider(f).is_some_and(|p| allowed.contains(&p)));
-    if should_remove {
-        obj.remove("fallback");
-    } else if let Some(fallback) = obj.get_mut("fallback").filter(|v| !v.is_null()) {
-        prune_disallowed_fallback(fallback, allowed);
-    }
-}
-
 fn apply_chat_route_update(
     llm: &mut serde_json::Map<String, Value>,
-    has_existing_routes: bool,
     route: &ModelRouteRequest,
 ) -> anyhow::Result<()> {
     let canonical_provider = ProviderId::from_route_name(&route.provider)
         .map(|p| p.as_route_name().to_string())
         .unwrap_or_else(|| route.provider.clone());
     let model_id = route.model.trim().to_string();
-    let trusted_providers: HashSet<String> =
-        serde_json::from_value::<crate::llm::types::LlmConfig>(Value::Object(llm.clone()))
-            .map(|c| {
-                c.memory_inference
-                    .trusted_providers
-                    .into_iter()
-                    .map(|p| p.as_route_name().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
 
     let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
-    let old_chat_provider = routing.get("chat").and_then(normalized_route_provider);
     {
         let chat = super::setup::ensure_obj(routing, "chat", "llm.routing.chat")?;
         chat.insert("provider".into(), json!(canonical_provider));
@@ -1478,42 +1432,11 @@ fn apply_chat_route_update(
             }
         }
     }
-
-    let mut old_allowed = trusted_providers.clone();
-    if let Some(prev) = &old_chat_provider {
-        old_allowed.insert(prev.clone());
-    }
-    let mut new_allowed = trusted_providers;
-    new_allowed.insert(canonical_provider.clone());
-
-    if !has_existing_routes || !routing.contains_key("general") {
+    if !routing.contains_key("general") {
         routing.insert(
             "general".into(),
             json!({ "provider": canonical_provider, "model": model_id }),
         );
-    }
-    for task in ["memory_dream", "memory_lawyer"] {
-        if !has_existing_routes || !routing.contains_key(task) {
-            routing.insert(
-                task.into(),
-                json!({ "provider": canonical_provider, "model": model_id }),
-            );
-            continue;
-        }
-        if old_chat_provider.as_deref() == Some(canonical_provider.as_str()) {
-            continue;
-        }
-        if let Some(existing) = routing.get_mut(task) {
-            if route_chain_within_allowed(existing, &old_allowed)
-                && !route_chain_within_allowed(existing, &new_allowed)
-            {
-                if normalized_route_provider(existing).is_some_and(|p| new_allowed.contains(&p)) {
-                    prune_disallowed_fallback(existing, &new_allowed);
-                } else {
-                    *existing = json!({ "provider": canonical_provider, "model": model_id });
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -1618,12 +1541,12 @@ async fn settings_update_handler(
             }
             let has_existing_routes = llm.get("routing").and_then(Value::as_object).is_some_and(|r| !r.is_empty());
             if let Some(ref route) = request.chat_route {
-                apply_chat_route_update(llm, has_existing_routes, route)?;
+                apply_chat_route_update(llm, route)?;
             } else if providers_changed && !has_existing_routes {
                 if let Some(pid) = first_authenticated_patched_provider(llm, &normalized_providers) {
                     let model_id = pid.meta().default_model;
                     let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
-                    for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
+                    for task in ["chat", "general"] {
                         routing.insert(task.into(), json!({ "provider": pid.as_route_name(), "model": model_id }));
                     }
                 }
@@ -2740,7 +2663,7 @@ mod tests {
                             "models": { "transport-openai": { "name": "Transport OpenAI", "limit": { "context": 32768, "output": 1024 } } }
                         }
                     },
-                    "routing": { "chat": &orig, "general": &orig, "memory_dream": &orig, "memory_lawyer": &orig }
+                    "routing": { "chat": &orig, "general": &orig }
                 }
             })
             .to_string(),
@@ -2760,7 +2683,7 @@ mod tests {
             json!({
                 "llm": {
                     "providers": { "openai": { "apiKey": "stub", "baseUrl": "http://127.0.0.1:1" } },
-                    "routing": { "chat": &route, "memory_dream": &route, "memory_lawyer": &route, "general": &route }
+                    "routing": { "chat": &route, "general": &route }
                 },
                 "agents": crate::runtime::config::AgentProfilesConfig::default()
             })
@@ -3606,28 +3529,23 @@ mod tests {
     }
 
     #[test]
-    fn apply_chat_route_update_preserves_independent_routes_and_only_adjusts_trust_broken_memory_routes() {
+    fn apply_chat_route_update_sets_chat_and_preserves_an_independent_general_route() {
         let mut empty = json!({});
-        apply_chat_route_update(empty.as_object_mut().unwrap(), false, &ModelRouteRequest { provider: "openai".into(), model: "m1".into(), reasoning_effort: None }).unwrap();
-        for role in ["chat", "general", "memory_dream", "memory_lawyer"] {
-            assert_eq!(empty["routing"][role]["provider"], "openai");
-            assert_eq!(empty["routing"][role]["model"], "m1");
-        }
+        apply_chat_route_update(empty.as_object_mut().unwrap(), &ModelRouteRequest { provider: "openai".into(), model: "m1".into(), reasoning_effort: None }).unwrap();
+        assert_eq!(empty["routing"], json!({
+            "chat": { "provider": "openai", "model": "m1" },
+            "general": { "provider": "openai", "model": "m1" },
+        }));
 
         let mut llm = json!({
-            "memoryInference": { "trustedProviders": ["anthropic"] },
             "routing": {
                 "chat": { "provider": "openai", "model": "old" },
-                "general": { "provider": "anthropic", "model": "claude" },
-                "memory_dream": { "provider": "openai", "model": "dream-old" },
-                "memory_lawyer": { "provider": "anthropic", "model": "claude-law" }
+                "general": { "provider": "anthropic", "model": "claude" }
             }
         });
-        apply_chat_route_update(llm.as_object_mut().unwrap(), true, &ModelRouteRequest { provider: "codex".into(), model: "new-chat".into(), reasoning_effort: None }).unwrap();
-        assert_eq!(llm["routing"]["general"]["provider"], "anthropic");
-        assert_eq!(llm["routing"]["memory_lawyer"]["provider"], "anthropic");
-        assert_eq!(llm["routing"]["memory_dream"]["provider"], "codex");
-        assert_eq!(llm["routing"]["memory_dream"]["model"], "new-chat");
+        apply_chat_route_update(llm.as_object_mut().unwrap(), &ModelRouteRequest { provider: "codex".into(), model: "new-chat".into(), reasoning_effort: None }).unwrap();
+        assert_eq!(llm["routing"]["chat"], json!({ "provider": "codex", "model": "new-chat" }));
+        assert_eq!(llm["routing"]["general"], json!({ "provider": "anthropic", "model": "claude" }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

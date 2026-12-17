@@ -1,5 +1,5 @@
 pub use crate::secret::SecretString;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 // ── Task type & routing ──────────────────────────────────────────────
@@ -8,18 +8,32 @@ use std::collections::HashMap;
 #[serde(rename_all = "snake_case")]
 pub enum TaskType {
     Chat,
-    MemoryDream,
-    MemoryLawyer,
     General,
     TopicRouter,
 }
 
-pub const REQUIRED_TASK_TYPES: [TaskType; 4] = [
-    TaskType::Chat,
-    TaskType::MemoryDream,
-    TaskType::MemoryLawyer,
-    TaskType::General,
-];
+pub const REQUIRED_TASK_TYPES: [TaskType; 2] = [TaskType::Chat, TaskType::General];
+
+/// Routing keys of the retired `memory_dream` and `memory_lawyer` task types,
+/// deleted with the Dream/Lawyer pipeline. Setup wrote both into every
+/// config.json, so they are accepted and dropped; any other unknown routing
+/// key is still an error.
+const RETIRED_ROUTING_KEYS: [&str; 2] = ["memory_dream", "memory_lawyer"];
+
+fn deserialize_routing<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<HashMap<TaskType, RouteConfig>, D::Error> {
+    use serde::de::{value::StringDeserializer, Error as _};
+    HashMap::<String, serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter(|(key, _)| !RETIRED_ROUTING_KEYS.contains(&key.as_str()))
+        .map(|(key, route)| {
+            let task = TaskType::deserialize(StringDeserializer::<D::Error>::new(key))?;
+            let route = RouteConfig::deserialize(route).map_err(D::Error::custom)?;
+            Ok((task, route))
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,7 +103,7 @@ pub struct LlmProviderConfig {
 pub struct LlmConfig {
     #[serde(default)]
     pub providers: HashMap<String, LlmProviderConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_routing")]
     pub routing: HashMap<TaskType, RouteConfig>,
     /// If set, only these providers are exposed regardless of catalog content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,11 +111,13 @@ pub struct LlmConfig {
     /// Providers to hide regardless of catalog content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<ProviderId>,
-    /// Provider-boundary policy for content-bearing Dream/Lawyer requests.
+    /// Provider boundary for background requests that carry conversation
+    /// content (today only topic routing).
     ///
     /// The chat route's primary provider is trusted implicitly because it
-    /// already receives the conversation. Any independently configured
-    /// memory provider (including a fallback) must be listed explicitly.
+    /// already receives the conversation. Any other provider a background
+    /// route uses (including a fallback) must be listed explicitly. The
+    /// `memoryInference` name predates the deletion of the Dream/Lawyer pipeline.
     #[serde(
         default,
         rename = "memoryInference",
@@ -114,59 +130,10 @@ pub struct LlmConfig {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemoryInferenceConfig {
-    /// Providers allowed to receive memory content even when they differ from
-    /// the configured primary chat provider. Empty is the safe default.
+    /// Providers allowed to receive conversation content even when they differ
+    /// from the configured primary chat provider. Empty is the safe default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_providers: Vec<ProviderId>,
-}
-
-impl LlmConfig {
-    /// Enforce that background memory inference routes stay within the trusted
-    /// provider boundary established by the chat route and `memoryInference.trustedProviders`.
-    pub fn validate_memory_route_trust(&self) -> Result<(), String> {
-        if !self.routing.contains_key(&TaskType::MemoryDream)
-            && !self.routing.contains_key(&TaskType::MemoryLawyer)
-        {
-            return Ok(());
-        }
-        let chat = self
-            .routing
-            .get(&TaskType::Chat)
-            .ok_or_else(|| "memory inference trust requires a chat route".to_string())?;
-        let mut allowed = self
-            .memory_inference
-            .trusted_providers
-            .iter()
-            .map(|provider| provider.as_route_name().to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        allowed.insert(chat.provider.clone());
-
-        for task in [TaskType::MemoryDream, TaskType::MemoryLawyer] {
-            let route = self
-                .routing
-                .get(&task)
-                .ok_or_else(|| format!("memory inference trust requires a {task:?} route"))?;
-            validate_trusted_route_chain(task, route, &allowed)?;
-        }
-        Ok(())
-    }
-}
-
-fn validate_trusted_route_chain(
-    task: TaskType,
-    route: &RouteConfig,
-    allowed: &std::collections::BTreeSet<String>,
-) -> Result<(), String> {
-    if !allowed.contains(&route.provider) {
-        return Err(format!(
-            "{task:?} provider '{}' is outside the trusted memory inference boundary",
-            route.provider
-        ));
-    }
-    if let Some(fallback) = &route.fallback {
-        validate_trusted_route_chain(task, fallback, allowed)?;
-    }
-    Ok(())
 }
 
 impl MemoryInferenceConfig {
@@ -547,25 +514,6 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn memory_routes_use_dream_and_lawyer_names_only() {
-        assert_eq!(
-            serde_json::to_value(TaskType::MemoryDream).unwrap(),
-            "memory_dream"
-        );
-        assert_eq!(
-            serde_json::to_value(TaskType::MemoryLawyer).unwrap(),
-            "memory_lawyer"
-        );
-        assert!(serde_json::from_str::<TaskType>("\"memory_judge\"").is_err());
-        assert!(serde_json::from_str::<TaskType>("\"memory_extract\"").is_err());
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

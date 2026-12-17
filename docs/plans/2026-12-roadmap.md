@@ -43,6 +43,11 @@
   - 1a 删除：TUI 遗留的会话命令与通知路由、Rhai 运行时与事件源、图模板、单独的 plan-run 与约束更新。
   - 修复：StateStore 墓碑 CAS、重启打乱会话顺序与复活已删会话、取消与失败按文本判断、MCP/skill 工具名、jsonschema 外部 `$ref`、流空闲超时、熔断计数、重启后内置执行占租约、Work 预留不结算（Resume 可解除）、agent 节点失败一律判效果未知、证据检查出错判运行失败、文件工具读到数据目录与凭据、skill 脚本进程残留、`chat --session` 404 与 GET 凭空建会话、轮次结束不推送会话列表、桌面端草稿丢失与流事件字段、话题加载顺序、文件搜索截断。
   - 第 0 项：`tests/desktop_mvp.rs` 已移入 `crates/miumiu-native`。原生客户端对真实路由的契约测试推迟到 3e：`DaemonHttpClient` 是 crate 私有，`MiuMiuNative` 返回的 `Later` 只能在 NSH 引擎里等待；3e 把 wire 类型移进 contracts 后再做。目前由 `desktop/src/streamEvents.test.ts`（按 daemon 的载荷）与 daemon 侧测试分别固定两端。
+- Phase 2 进行中，§6 前两行的 `src/` 一侧已删除：
+  - 导入产物的 operator 命令、`/memory/artifacts/*` 路由、客户端上传下载与 `miumiu memory artifacts`。
+  - Dream/Lawyer 管线（`pipeline.rs`、`inference.rs`）、outbox 与死信、提案列表与裁决、memory worker，以及 `miumiu memory proposals|jobs`。启动时显式执行 era 对账；`sources.rs` 只保留读取一侧，生产中不再写入原文 pin。
+  - `TaskType::MemoryDream/MemoryLawyer` 与路由信任同步。旧 config 中的 `memory_dream`、`memory_lawyer` 路由键在读取时丢弃，其它未知键仍报错。`llm.memoryInference.trustedProviders` 仍被话题路由的信任检查使用，暂留原名。
+  - 召回、记录与修正、撤回、清除、召回反馈、原文导出与 `memory reset` 保留到 M3；MMDB 一侧与磁盘格式未动。
 
 ## 1. 目标形态
 

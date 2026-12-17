@@ -1127,9 +1127,7 @@ mod tests {
                 "providers": {"openai": {"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
                 "routing": {
                     "chat": {"provider":"openai","model":"gpt-4o"},
-                    "general": {"provider":"openai","model":"gpt-4o"},
-                    "memory_dream": {"provider":"openai","model":"gpt-4o"},
-                    "memory_lawyer": {"provider":"openai","model":"gpt-4o"}
+                    "general": {"provider":"openai","model":"gpt-4o"}
                 }
             },
             "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile)
@@ -1161,7 +1159,7 @@ mod tests {
         std::fs::write(&paths.config, json!({
             "agents":crate::runtime::config::AgentProfilesConfig::from_profile(profile),
             "llm":{"providers":{"openai":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
-                "routing":{"chat":route,"general":route,"memory_dream":route,"memory_lawyer":route}}
+                "routing":{"chat":route,"general":route}}
         }).to_string()).unwrap();
         let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
         let header = json!({"version":u32::MAX,"owner":"local-user"});
@@ -1214,8 +1212,6 @@ mod tests {
                     },
                     "routing": {
                         "chat": { "provider": "openai", "model": "gpt-4o" },
-                        "memory_dream": { "provider": "openai", "model": "gpt-4o" },
-                        "memory_lawyer": { "provider": "openai", "model": "gpt-4o" },
                         "general": { "provider": "openai", "model": "gpt-4o" }
                     }
                 },

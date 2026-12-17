@@ -376,8 +376,6 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
             )]),
             routing: HashMap::from([
                 (TaskType::Chat, route("gpt-4o")),
-                (TaskType::MemoryDream, route("gpt-4o")),
-                (TaskType::MemoryLawyer, route("gpt-4o")),
                 (TaskType::General, route("gpt-4o")),
             ]),
             enabled_providers: None,
@@ -593,9 +591,7 @@ mod tests {
             "providers": { provider: { "apiKey": api_key } },
             "routing": {
                 "chat": { "provider": provider, "model": "m1" },
-                "memory_dream": { "provider": provider, "model": "m2" },
-                "memory_lawyer": { "provider": provider, "model": "m3" },
-                "general": { "provider": provider, "model": "m4" }
+                "general": { "provider": provider, "model": "m2" }
             }
         })
     }
@@ -604,7 +600,7 @@ mod tests {
     fn stub_env_and_run_budget_helpers() {
         let stub = stub_config_json(&crate::compiled_default_profile());
         let config: LlmConfig = serde_json::from_value(stub["llm"].clone()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (4, true, true));
+        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (2, true, true));
         assert_eq!((env_key_name("openai"), env_key_name("my-cool-provider")), ("OPENAI_API_KEY".into(), "MY_COOL_PROVIDER_API_KEY".into()));
 
         let default = AgentProfilesConfig::default();
@@ -634,7 +630,7 @@ mod tests {
         std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") }).to_string()).unwrap();
         match load_config(&paths).unwrap() {
             LoadConfigResult::Ok(cfg) => {
-                assert_eq!(cfg.llm.routing.len(), 4);
+                assert_eq!(cfg.llm.routing.len(), 2);
                 assert!(!cfg.agents.default_snapshot().unwrap().contains_feature_id(miumiu_core::profiles::ORCHESTRATION_WORK));
                 assert_eq!(cfg.agents.profiles[&cfg.agents.default_profile].revision, 1);
             }
@@ -651,6 +647,31 @@ mod tests {
             "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
         }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
+    }
+
+    #[test]
+    fn load_config_drops_retired_memory_routes_and_rejects_other_unknown_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        // Configs written before the Dream/Lawyer pipeline was deleted carry both
+        // retired routes; their provider has no key, so they must be dropped
+        // before credential validation.
+        let mut llm = base_llm_json("testprov", "sk-test");
+        llm["routing"]["memory_dream"] = serde_json::json!({ "provider": "retiredprov", "model": "dream" });
+        llm["routing"]["memory_lawyer"] = serde_json::json!({ "provider": "retiredprov", "model": "lawyer" });
+        std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
+        match load_config(&paths).unwrap() {
+            LoadConfigResult::Ok(cfg) => {
+                let routing = &cfg.llm.routing;
+                assert_eq!(routing.len(), 2);
+                assert!(routing.contains_key(&TaskType::Chat) && routing.contains_key(&TaskType::General));
+            }
+            _ => panic!("expected Ok"),
+        }
+
+        llm["routing"]["memory_judge"] = serde_json::json!({ "provider": "testprov", "model": "judge" });
+        std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::LlmConfig(msg) if msg.contains("memory_judge")));
     }
 
     #[test]

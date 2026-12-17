@@ -215,18 +215,12 @@ impl Registry {
                 reasoning_effort: normalized_effort,
             },
         );
-        for task in [
-            TaskType::MemoryDream,
-            TaskType::MemoryLawyer,
-            TaskType::General,
-        ] {
-            state.routing.entry(task).or_insert_with(|| RouteConfig {
-                provider: canonical_provider.clone(),
-                model: model.to_string(),
-                fallback: None,
-                reasoning_effort: None,
-            });
-        }
+        state.routing.entry(TaskType::General).or_insert_with(|| RouteConfig {
+            provider: canonical_provider.clone(),
+            model: model.to_string(),
+            fallback: None,
+            reasoning_effort: None,
+        });
         Ok(())
     }
 
@@ -509,7 +503,7 @@ mod tests {
     }
 
     fn cfg_routed_to(provider: &str, model: &str) -> LlmConfig {
-        let routing = [TaskType::Chat, TaskType::MemoryDream, TaskType::MemoryLawyer, TaskType::General]
+        let routing = [TaskType::Chat, TaskType::General]
             .into_iter()
             .map(|t| (t, RouteConfig { provider: provider.into(), model: model.into(), fallback: None, reasoning_effort: None }))
             .collect();

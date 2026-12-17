@@ -73,10 +73,6 @@ fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
         }
     };
     crate::composition::bundle::validate_bundle_config::<DefaultBundle>(&config)?;
-    config
-        .llm
-        .validate_memory_route_trust()
-        .map_err(anyhow::Error::msg)?;
 
     let catalog_json = match std::fs::read_to_string(&paths.catalog) {
         Ok(json) => json,
@@ -218,7 +214,7 @@ fn persist_choices_impl(
                 }
             }
             let routing = ensure_obj(llm, "routing", "routing")?;
-            for task in ["chat", "memory_dream", "memory_lawyer", "general"] {
+            for task in ["chat", "general"] {
                 let route = ensure_obj(routing, task, "route")?;
                 route.insert("provider".into(), json!(request.provider.as_route_name()));
                 route.insert("model".into(), json!(request.model));

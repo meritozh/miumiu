@@ -28,8 +28,9 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
   - `provider-openai`：`OpenAiResponsesModel`（OpenAI Responses API）
   - `provider-codex`：`OpenAiResponsesModel`（ChatGPT Codex 订阅 Responses 接口）
 - **任务路由（`llm.routing`）**：
-  - 必填路由（配置任意路由后四项及其凭据必须通过校验）：`chat`、`memory_dream`、`memory_lawyer`、`general`。
+  - 必填路由（配置任意路由后两项及其凭据必须通过校验）：`chat`、`general`。
   - 可选路由：`topic_router`（未配置时回退至 `general`）。
+  - 旧配置中的 `memory_dream`、`memory_lawyer` 路由（随 Dream/Lawyer 管线退役）在读取时忽略，不再校验其凭据；其它未知路由键仍会报错。
   - 首次使用跳过向导时允许 `llm.routing` 为空对象 `{}`，待用户后续在设置中配置。
 - **实时切换与推理强度**：`POST /v1/models/chat-route` 支持运行时切换聊天模型与可选 `reasoningEffort`（`low` / `medium` / `high` / `max`）。
 - **容错与模型清单**：`LlmRouter` 负责路由选择、重试、回退与熔断；内置模型清单（`assets/catalog-default.json` 及 `~/.miumiu/catalog/catalog.json`）支持通过 `miumiu catalog` 与 `/v1/catalog/*` 查看、刷新、对比与重置。
