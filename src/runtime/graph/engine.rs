@@ -1070,6 +1070,28 @@ impl GraphEngine {
             if stored.value.work_owner.is_none() {
                 report.recovered_run_ids.push(stored.value.run_id.clone());
             }
+            if stored.value.status == GraphRunStatus::Replanning
+                && stored.value.context.pending_evidence.is_some()
+                && stored.value.context.pending_change.is_none()
+            {
+                // An interrupted evidence check changed nothing yet: the run goes back to
+                // Running and the driver asks again.
+                let mut run = stored.value;
+                run.status = GraphRunStatus::Running;
+                run.updated_at_ts = now_u64();
+                let run_id = run.run_id.clone();
+                let events = append_events(
+                    &mut run,
+                    vec![EventSpec::run(
+                        RunEventKind::ReplanDiscarded,
+                        json!({"reason": "evidence check interrupted by process restart"}),
+                    )],
+                )?;
+                self.store.commit_run_events(CasWrite::update(run, stored.revision), events)?;
+                statuses.insert(run_id.clone(), GraphRunStatus::Running);
+                report.resumable_run_ids.push(run_id);
+                continue;
+            }
             if stored.value.status == GraphRunStatus::Replanning {
                 self.fail_inconsistent_recovery(stored, "replanning was interrupted by process restart")?;
                 statuses.insert(
@@ -2337,6 +2359,7 @@ mod tests {
         plan_gate: Option<(Arc<Notify>, Arc<Notify>)>,
         replan_gate: Option<(Arc<Notify>, Arc<Notify>)>,
         seen: StdMutex<Vec<ReplanRequest>>,
+        evidence_error: bool,
     }
 
     impl MockPlanner {
@@ -2349,6 +2372,7 @@ mod tests {
                 plan_gate: None,
                 replan_gate: None,
                 seen: StdMutex::new(Vec::new()),
+                evidence_error: false,
             }
         }
     }
@@ -2373,6 +2397,10 @@ mod tests {
         }
 
         async fn consider_update(&self, req: ReplanRequest) -> Result<Option<ReplanResult>, GraphPlannerError> {
+            if self.evidence_error {
+                self.seen.lock().unwrap().push(req);
+                return Err(GraphPlannerError::InvalidJson("unknown field `notes`".into()));
+            }
             let match_node = self.evidence_node.as_deref();
             let selected = self.only_run.as_ref().is_none_or(|r| req.current_plan.run_id == *r);
             let change = req.current_plan.revision == 1
@@ -2708,6 +2736,7 @@ mod tests {
             plan_gate: Some((started.clone(), release.clone())),
             replan_gate: None,
             seen: StdMutex::new(Vec::new()),
+            evidence_error: false,
         });
         let exec2 = Arc::new(MockExecutor::new([
             Err(NodeExecutionFailure::permanent("bad", "fail")),
@@ -2747,6 +2776,36 @@ mod tests {
         let replay = e3.run(GraphRunRequest::new("thread", rename_init, json!({}))).await.unwrap();
         assert_eq!(replay.status, GraphRunStatus::Failed);
         assert!(e3.store().list_node_executions(&replay.run_id).unwrap().iter().any(|e| e.value.error_code.as_deref() == Some("completed_effect_replay")));
+    }
+
+    #[tokio::test]
+    async fn a_failed_evidence_check_keeps_the_plan_and_the_run_completes() {
+        let executor = Arc::new(MockExecutor::new([Ok(output(json!({"ok": true}))), Ok(output(json!({"ok": true})))]));
+        let (_tmp, base) = setup(executor);
+        let initial = graph(vec![restricted_node("first"), restricted_node("second")], vec![edge("e", "first", "second")]);
+        let planner = Arc::new(MockPlanner { evidence_error: true, ..MockPlanner::simple(initial.clone(), initial.clone()) });
+        let engine = base.with_planner(planner.clone());
+        let run = engine.run(GraphRunRequest::new("thread", initial, json!({}))).await.unwrap();
+        assert_eq!((run.status, run.active_plan_revision), (GraphRunStatus::Completed, 1));
+        assert!(!planner.seen.lock().unwrap().is_empty(), "the evidence check ran");
+        let events = engine.store().list_events(&run.run_id, None, 100).unwrap();
+        assert!(events.iter().any(|e| e.value.kind == RunEventKind::EvidenceConsidered && e.value.payload["error"].is_string()));
+    }
+
+    #[tokio::test]
+    async fn a_restart_during_an_evidence_check_resumes_the_run() {
+        let (_tmp, engine) = setup(Arc::new(MockExecutor::new([])));
+        let run = engine.create_run(GraphRunRequest::new("thread", graph(vec![restricted_node("only")], vec![]), json!({}))).await.unwrap();
+        let stored = engine.store().get_run(&run.run_id).unwrap().unwrap();
+        let mut checking = stored.value;
+        checking.status = GraphRunStatus::Replanning;
+        checking.context.pending_evidence = Some("only-execution".into());
+        let events = append_events(&mut checking, vec![EventSpec::run(RunEventKind::ReplanStarted, json!({}))]).unwrap();
+        engine.store().commit_run_events(CasWrite::update(checking, stored.revision), events).unwrap();
+        let report = engine.recover_incomplete().await.unwrap();
+        assert!(report.resumable_run_ids.contains(&run.run_id));
+        let recovered = engine.store().get_run(&run.run_id).unwrap().unwrap().value;
+        assert_eq!((recovered.status, recovered.context.pending_evidence.as_deref()), (GraphRunStatus::Running, Some("only-execution")));
     }
 
     #[tokio::test]

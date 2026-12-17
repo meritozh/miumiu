@@ -248,31 +248,43 @@ impl GraphEngine {
             Err(error)
         };
 
-        let (proposed, references) = match result {
-            Ok(pair) => pair,
-            Err(error) => return fail_replan(stored, error),
-        };
-        let mut run = stored.value;
-        if let ReplanCause::NewEvidence { execution_id, .. } = &cause {
-            run.context.evidence_checked = Some(execution_id.clone());
-        }
-        let Some(proposed) = proposed else {
+        // An evidence check only asks whether the plan should change; when it cannot be
+        // answered (planner error, invalid or unbuildable proposal) the plan stands and
+        // the run continues. Failure and constraint replans still fail the run.
+        let evidence_check = matches!(cause, ReplanCause::NewEvidence { .. });
+        let keep_plan = |mut run: GraphRun, revision: u64, error: Option<String>| -> anyhow::Result<Option<GraphRun>> {
+            if let ReplanCause::NewEvidence { execution_id, .. } = &cause {
+                run.context.evidence_checked = Some(execution_id.clone());
+            }
             run.status = snapshot.status;
             run.completed_at_ts = snapshot.completed_at_ts;
             run.context.pending_evidence = None;
             let mut specs = vec![EventSpec::run(
                 RunEventKind::EvidenceConsidered,
-                json!({"cause": cause, "changed": false}),
+                json!({"cause": cause, "changed": false, "error": error}),
             )];
             self.settle_replanned_frontier(&mut run, &current.graph, &executions, &mut specs)?;
             let events = append_events(&mut run, specs)?;
-            return Ok(Some(
-                self.store
-                    .commit_run_events(CasWrite::update(run, stored.revision), events)?
-                    .value,
-            ));
+            Ok(Some(self.store.commit_run_events(CasWrite::update(run, revision), events)?.value))
         };
+        let (proposed, references) = match result {
+            Ok(pair) => pair,
+            Err(error) if evidence_check => {
+                return keep_plan(stored.value, stored.revision, Some(error.to_string()))
+            }
+            Err(error) => return fail_replan(stored, error),
+        };
+        let Some(proposed) = proposed else {
+            return keep_plan(stored.value, stored.revision, None);
+        };
+        let mut run = stored.value;
+        if let ReplanCause::NewEvidence { execution_id, .. } = &cause {
+            run.context.evidence_checked = Some(execution_id.clone());
+        }
         if let Err(error) = self.validate_references(&run_context, references.clone()).await {
+            if evidence_check {
+                return keep_plan(run, stored.revision, Some(error.to_string()));
+            }
             return fail_replan(
                 Stored {
                     value: run,
@@ -308,6 +320,10 @@ impl GraphEngine {
             created_at_ts: now_u64(),
         };
         if let Err(error) = self.rebuild_after_replan(&mut run, &plan.graph, &executions) {
+            if evidence_check {
+                let unchanged = self.store.get_run(run_id)?.ok_or_else(|| anyhow::anyhow!("run disappeared during replanning"))?;
+                return keep_plan(unchanged.value, unchanged.revision, Some(error.to_string()));
+            }
             return fail_replan(
                 Stored {
                     value: run,
