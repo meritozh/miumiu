@@ -268,30 +268,9 @@ impl DaemonClient {
         }
     }
 
-    pub async fn connect_for_setup(paths: &RuntimePaths) -> anyhow::Result<Self> {
-        let client = Self::connect_control(paths).await?;
-        let status: crate::daemon::protocol::ControlStatus = client.get_json("/v1/setup/status", &[]).await?;
-        anyhow::ensure!(
-            status.api_version == DAEMON_API_VERSION && status.data_root == paths.root,
-            "daemon setup endpoint belongs to a different data root or API version"
-        );
-        Ok(client)
-    }
-
-    pub async fn apply_setup(
-        &self,
-        request: &crate::daemon::protocol::SetupRequest,
-    ) -> anyhow::Result<crate::daemon::protocol::SetupResponse> {
-        let response: crate::daemon::protocol::SetupResponse = self.post_json("/v1/setup", request).await?;
-        if response.saved && !response.restart_required {
-            self.wait_for_bootstrap(false).await.context("configuration saved, but daemon runtime did not become ready")?;
-        }
-        Ok(response)
-    }
-
     pub async fn connect_or_start(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let client = Self::connect_control(paths).await?;
-        let bootstrap = client.wait_for_bootstrap(true).await?;
+        let bootstrap = client.wait_for_bootstrap().await?;
         anyhow::ensure!(bootstrap.api_version == DAEMON_API_VERSION, "daemon API version mismatch");
         anyhow::ensure!(
             bootstrap.data_root == paths.root,
@@ -302,7 +281,7 @@ impl DaemonClient {
         Ok(client)
     }
 
-    async fn wait_for_bootstrap(&self, fail_on_setup: bool) -> anyhow::Result<DaemonBootstrap> {
+    async fn wait_for_bootstrap(&self) -> anyhow::Result<DaemonBootstrap> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(45);
         loop {
             match tokio::time::timeout(std::time::Duration::from_secs(2), self.bootstrap()).await {
@@ -310,7 +289,7 @@ impl DaemonClient {
                     anyhow::ensure!(bootstrap.api_version == DAEMON_API_VERSION, "daemon API version mismatch");
                     return Ok(bootstrap);
                 }
-                Ok(Err(error)) if fail_on_setup => {
+                Ok(Err(error)) => {
                     if let Ok(resp) = self.client.get(format!("{}/health", self.base_url)).send().await {
                         if let Ok(val) = resp.json::<serde_json::Value>().await {
                             anyhow::ensure!(val["status"] != "setup", "daemon requires configuration; configure via desktop settings or config.json");
@@ -321,8 +300,7 @@ impl DaemonClient {
                     }
                 }
                 Err(_) if tokio::time::Instant::now() >= deadline => anyhow::bail!("timed out waiting for daemon bootstrap"),
-                Ok(Err(error)) if tokio::time::Instant::now() >= deadline => return Err(error),
-                _ => {}
+                Err(_) => {}
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -605,7 +583,7 @@ impl DaemonClient {
         stream_verified_download(response, output, MAX_EVIDENCE_TEXT_BYTES).await
     }
 
-    pub fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
+    fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
         serde_json::from_str(data).context("daemon returned an invalid runtime event")
     }
 
@@ -681,7 +659,7 @@ fn merge_session_page(snapshot: &mut SessionSnapshot, page: SessionSnapshot) -> 
     Ok(())
 }
 
-pub fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent> {
+fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent> {
     #[derive(serde::Deserialize)]
     struct TurnStartData { turn: usize }
     #[derive(serde::Deserialize)]
@@ -909,7 +887,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_for_setup_rejects_impostor_without_sending_secrets() {
+    async fn connect_rejects_impostor_without_sending_secrets() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
@@ -937,7 +915,7 @@ mod tests {
             socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
         });
 
-        let err = DaemonClient::connect_for_setup(&paths).await.err().expect("impostor without identity proof must be rejected");
+        let err = DaemonClient::connect_or_start(&paths).await.err().expect("impostor without identity proof must be rejected");
         assert!(err.to_string().contains("identity proof"), "unexpected error: {err}");
         server.await.unwrap();
         assert!(!leaked_secret.load(std::sync::atomic::Ordering::SeqCst));
