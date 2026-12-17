@@ -83,7 +83,7 @@ where
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
     let router = Arc::new(crate::llm::router::LlmRouter::with_adapters(registry, [Arc::new(TestAdapter(model)) as Arc<dyn crate::llm::providers::LlmAdapter>]));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
-    let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default()));
+    let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);

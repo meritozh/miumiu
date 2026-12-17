@@ -140,7 +140,7 @@ pub(crate) fn assemble(
                         .ok_or_else(|| anyhow::anyhow!("non UTF-8 source directory"))?,
                 )?;
                 anyhow::ensure!(&jailed == path, "source directory identity changed");
-                sandboxes.push(Sandbox::new(
+                sandboxes.push(runtime.sandbox().rebind(
                     jailed,
                     SandboxLimits {
                         max_read_bytes: 512 * 1024,

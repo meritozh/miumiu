@@ -14,6 +14,7 @@ pub struct AgentFactory {
     prompts: Arc<PromptRuntime>,
     default_features: Arc<FeatureSnapshot>,
     run_budget: AgentRunBudget,
+    workspace_policy: Arc<crate::tools::sandbox::Sandbox>,
 }
 
 impl AgentFactory {
@@ -23,6 +24,7 @@ impl AgentFactory {
         prompts: Arc<PromptRuntime>,
         default_features: Arc<FeatureSnapshot>,
         run_budget: AgentRunBudget,
+        workspace_policy: Arc<crate::tools::sandbox::Sandbox>,
     ) -> Self {
         Self {
             router,
@@ -30,6 +32,7 @@ impl AgentFactory {
             prompts,
             default_features,
             run_budget,
+            workspace_policy,
         }
     }
 
@@ -95,7 +98,7 @@ impl AgentFactory {
                 feature_scope,
                 feature_snapshot,
                 execution,
-                ..Default::default()
+                workspace_policy: Some(self.workspace_policy.clone()),
             },
         )
     }

@@ -5,15 +5,43 @@ use std::sync::Arc;
 pub use miumiu_contracts::workspace::SandboxLimits;
 
 /// Workspace jail. All file-tool paths must canonicalize to a descendant of
-/// `root`. Symlinks that escape the root are rejected.
+/// `root`. Symlinks that escape the root are rejected, and so is any path under a
+/// protected directory (MiuMiu's data root and credential stores), even when it lies
+/// inside the workspace.
 pub struct Sandbox {
     root: PathBuf,
     directory: std::fs::File,
     limits: SandboxLimits,
+    protected: Arc<[PathBuf]>,
+}
+
+impl std::fmt::Debug for Sandbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sandbox").field("root", &self.root).field("protected", &self.protected).finish()
+    }
 }
 
 impl Sandbox {
     pub fn new(root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
+        Self::with_policy(root, limits, Arc::from(Vec::new()))
+    }
+
+    /// A sandbox that also refuses every path under `protected` (directories that need
+    /// not exist yet are kept as given).
+    pub fn protecting(root: PathBuf, limits: SandboxLimits, protected: &[PathBuf]) -> anyhow::Result<Arc<Self>> {
+        let protected = protected
+            .iter()
+            .map(|path| path.canonicalize().unwrap_or_else(|_| path.clone()))
+            .collect::<Vec<_>>();
+        Self::with_policy(root, limits, Arc::from(protected))
+    }
+
+    /// The same policy (limits and protected paths) over another root.
+    pub fn rebind(&self, root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
+        Self::with_policy(root, limits, self.protected.clone())
+    }
+
+    fn with_policy(root: PathBuf, limits: SandboxLimits, protected: Arc<[PathBuf]>) -> anyhow::Result<Arc<Self>> {
         let canonical = root.canonicalize().map_err(|e| {
             anyhow::anyhow!(
                 "workspace root {} cannot be canonicalized: {e}",
@@ -24,6 +52,7 @@ impl Sandbox {
             directory: std::fs::File::open(&canonical)?,
             root: canonical,
             limits,
+            protected,
         }))
     }
 
@@ -86,6 +115,9 @@ impl Sandbox {
                 self.root.display()
             );
         }
+        if self.protected.iter().any(|p| resolved.starts_with(p)) {
+            anyhow::bail!("path {} is in a protected directory", resolved.display());
+        }
         Ok(resolved)
     }
 }
@@ -93,6 +125,23 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protected_directories_are_refused_inside_the_workspace_and_carry_over_on_rebind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join(".miumiu");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("config.json"), b"{\"apiKey\":\"sk\"}").unwrap();
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[data.clone()]).unwrap();
+        assert!(sb.jail("notes.txt").is_ok());
+        assert!(sb.jail(".miumiu/config.json").unwrap_err().to_string().contains("protected"));
+        assert!(sb.jail(".miumiu/new.txt").is_err());
+        let rebound = sb.rebind(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap();
+        assert!(rebound.jail(".miumiu/config.json").is_err());
+        // A workspace inside a protected directory exposes nothing of it.
+        let inside = sb.rebind(data, SandboxLimits::default()).unwrap();
+        assert!(inside.jail("config.json").is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, Arc<Sandbox>) {
         let tmp = tempfile::tempdir().unwrap();

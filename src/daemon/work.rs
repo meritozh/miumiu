@@ -328,7 +328,7 @@ mod tests {
 
     async fn setup(enabled: bool) -> (tempfile::TempDir, Arc<Runtime>) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
+        let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let profile = if enabled {
             crate::features::research_profile()

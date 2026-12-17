@@ -175,6 +175,14 @@ impl Agent {
         .await
     }
 
+    fn workspace_sandbox(&self, root: std::path::PathBuf) -> anyhow::Result<Arc<crate::tools::sandbox::Sandbox>> {
+        let limits = crate::tools::sandbox::SandboxLimits::default();
+        match &self.config.workspace_policy {
+            Some(policy) => policy.rebind(root, limits),
+            None => crate::tools::sandbox::Sandbox::new(root, limits),
+        }
+    }
+
     pub(crate) fn bounded_tools(
         &self,
         workspace: Option<&std::path::Path>,
@@ -188,7 +196,7 @@ impl Agent {
         }
         let root = workspace
             .ok_or_else(|| anyhow::anyhow!("read-only review has no authorized workspace"))?;
-        let sandbox = crate::tools::sandbox::Sandbox::new(root.into(), Default::default())?;
+        let sandbox = self.workspace_sandbox(root.into())?;
         let registry = ToolRegistry::new();
         let mut registrations = Vec::new();
         for tool in crate::tools::implementations::file_tools::file_tools(sandbox) {
@@ -221,10 +229,7 @@ impl Agent {
                 .registry
                 .snapshot(self.config.feature_scope, &self.config.feature_snapshot),
         };
-        let sandbox = crate::tools::sandbox::Sandbox::new(
-            workspace.to_path_buf(),
-            crate::tools::sandbox::SandboxLimits::default(),
-        )?;
+        let sandbox = self.workspace_sandbox(workspace.to_path_buf())?;
         for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
             snapshot.replace_if_present(tool);
         }

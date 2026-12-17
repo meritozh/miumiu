@@ -2886,7 +2886,8 @@ mod tests {
 
     async fn transport_test_runtime() -> (tempfile::TempDir, Arc<Runtime>) {
         let temp = tempfile::tempdir().unwrap();
-        let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
+        // The workspace contains the data root, which file tools must still refuse.
+        let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let orig = json!({ "provider": "anthropic", "model": "transport-original" });
         std::fs::write(
@@ -3399,6 +3400,8 @@ mod tests {
         assert!(matches!(session_clear_handler(State(runtime.clone()), Path("remote-ui".into())).await, Err(ApiError(StatusCode::CONFLICT, _))));
         drop(_guard);
 
+        // No workspaceRoot is configured, so tools run in the default workspace.
+        std::fs::write(runtime.workspace_root().join("Cargo.toml"), "[package]\n").unwrap();
         let tool_req = ToolExecuteRequest {
             operation_id: "direct-read-1".into(), session_id: "default".into(),
             tool: "read".into(), input: json!({ "path": "Cargo.toml" }),

@@ -12,6 +12,9 @@ pub struct AgentConfig {
     pub feature_scope: crate::features::FeatureScopeId,
     /// Immutable durable identity of the feature set used by this agent.
     pub feature_snapshot: Arc<crate::features::FeatureSnapshot>,
+    /// The daemon sandbox whose policy (limits, protected directories) workspace tools
+    /// rebound to another root keep. `None` only in tests and workspace-free agents.
+    pub workspace_policy: Option<Arc<crate::tools::sandbox::Sandbox>>,
 }
 
 pub use miumiu_contracts::llm::AgentRunBudget;
@@ -24,6 +27,7 @@ impl Default for AgentConfig {
             run_budget: AgentRunBudget::default(),
             feature_scope: crate::features::FeatureScopeId::GLOBAL,
             feature_snapshot: Arc::new(crate::features::FeatureSnapshot::default()),
+            workspace_policy: None,
         }
     }
 }

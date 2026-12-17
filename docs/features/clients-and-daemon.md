@@ -70,6 +70,9 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 }
 ```
 
+- `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录旁的专用目录（默认 `~/miumiu-workspace`），不再使用 daemon 进程的当前目录。
+- 无论工作区设在哪里，文件工具都拒绝读写 MiuMiu 数据目录（含 `config.json` 中的 API key、存储与 daemon 能力令牌）以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`。shell 工具目前不受此限制，见 `docs/plans/2026-12-roadmap.md` 的 H2。
+
 ## 原生 macOS 桌面端（NSH）
 
 MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（根目录 `nsh.json` + `nsh.lock`，前端入口 `desktop/App.tsx`，主题 `desktop/theme.json`，原生桥接 `crates/miumiu-native`）。
