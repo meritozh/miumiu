@@ -43,7 +43,7 @@
   - 1a 删除：TUI 遗留的会话命令与通知路由、Rhai 运行时与事件源、图模板、单独的 plan-run 与约束更新。
   - 修复：StateStore 墓碑 CAS、重启打乱会话顺序与复活已删会话、取消与失败按文本判断、MCP/skill 工具名、jsonschema 外部 `$ref`、流空闲超时、熔断计数、重启后内置执行占租约、Work 预留不结算（Resume 可解除）、agent 节点失败一律判效果未知、证据检查出错判运行失败、文件工具读到数据目录与凭据、skill 脚本进程残留、`chat --session` 404 与 GET 凭空建会话、轮次结束不推送会话列表、桌面端草稿丢失与流事件字段、话题加载顺序、文件搜索截断。
   - 第 0 项：`tests/desktop_mvp.rs` 已移入 `crates/miumiu-native`。原生客户端对真实路由的契约测试推迟到 3e：`DaemonHttpClient` 是 crate 私有，`MiuMiuNative` 返回的 `Later` 只能在 NSH 引擎里等待；3e 把 wire 类型移进 contracts 后再做。目前由 `desktop/src/streamEvents.test.ts`（按 daemon 的载荷）与 daemon 侧测试分别固定两端。
-- Phase 2 进行中，§6 前两行的 `src/` 一侧与 Agent Plugins 加载器已删除：
+- Phase 2 完成（FeatureInstance 层与 `orchestration/workflow` 改名按下文推迟到格式升级）：
   - 导入产物的 operator 命令、`/memory/artifacts/*` 路由、客户端上传下载与 `miumiu memory artifacts`。
   - Dream/Lawyer 管线（`pipeline.rs`、`inference.rs`）、outbox 与死信、提案列表与裁决、memory worker，以及 `miumiu memory proposals|jobs`。启动时显式执行 era 对账；`sources.rs` 只保留读取一侧，生产中不再写入原文 pin。
   - `TaskType::MemoryDream/MemoryLawyer` 与路由信任同步。旧 config 中的 `memory_dream`、`memory_lawyer` 路由键在读取时丢弃，其它未知键仍报错。`llm.memoryInference.trustedProviders` 仍被话题路由的信任检查使用，暂留原名。
@@ -52,6 +52,11 @@
   - §6 模型层一行：`ModelCompletion`、`Bundle::agent_loop` 钩子，以及 `ProviderModel`/`LlmAdapter` 两层包装。Provider 描述表每行直接给出构造 `ModelClient` 的连接函数，`LlmRouter` 自己在其上做单次请求与 agent 运行，3 个 `LlmAdapter` 测试替身改为 `ModelClient` 替身。`AgentLoop`/`LoopTurn` 有 2 个测试替身，按 §2 留到 H1 再定。
   - 旧 profile 迁移代码（`legacy_profile` 与冻结的 v1 授权）：没有 `agents` 节的 config 直接使用 bundle 当前的 profile。FeatureInstance 层和 `orchestration/workflow`（以及 Cargo 特性 `feature-workflow`）改名推迟到 M2/M3 的格式升级：Work 的 `Mandate` 持久化了以 `FeatureInstanceId` 为键的 `FeatureSnapshot`，改形状或改 id 都会改变旧记录的解码和含义。
   - context 工具不再提供 `define_action`、`revise_action`、`find_action`、`actions_for`，工具描述里也不再提 Action；MMDB 中的 Action 存储随 M3 一起删。
+  - TUI 一行的客户端部分：删掉只为 CLI 配置向导服务的 `connect_for_setup`/`apply_setup`；`miumiu chat` 的 Ctrl-C 调用 `cancel_chat` 取消正在运行的轮次，交互模式回到提示符。
+  - 顺带修正：默认工作区移到数据目录内的 `workspace/`、文件工具保护尚未创建的受保护目录、`.gitignore` 的 `miumiu-*` 不再遮住 `crates/miumiu-*`、`mcp.servers` 接受 `.mcp.json` 的 `type` 键、daemon 进入 setup 模式时记录原因、删除 `tower`/`tower-http` 依赖。
+- 已知问题（未修）：
+  - 已开始执行、但在等会话锁的请求取消不了：`cancel_input_request` 只认 inbox 里的请求和当前轮次，对它返回 `idle`，客户端会一直等。daemon 重启后，inbox 里恢复的旧请求也会先于新请求执行。M2 重做轮次准入时一起解决。
+  - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
 ## 1. 目标形态
 
