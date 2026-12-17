@@ -395,7 +395,7 @@ impl ToolHandler for SkillScriptHandler {
     async fn execute(
         &self,
         input: &serde_json::Value,
-        _context: &ToolInvocationContext,
+        context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let args = input
             .get("args")
@@ -426,32 +426,22 @@ impl ToolHandler for SkillScriptHandler {
             )
         };
 
-        // Bound subprocess execution time so a hung skill script can't
-        // pin a tool call (and the agent turn) forever.
-        let subprocess = tokio::process::Command::new(&script_path)
-            .args(args)
-            .current_dir(&working_directory)
-            .env_clear()
-            .output();
-        let output = match tokio::time::timeout(
+        // The script runs in its own process group with a cleared environment; a
+        // timeout or a stopped turn kills the whole group, and output is bounded.
+        let output = crate::tools::process::run_program(
+            crate::tools::process::Program::Isolated { path: &script_path, args: &args },
+            &working_directory,
             std::time::Duration::from_secs(SKILL_SCRIPT_TIMEOUT_SECS),
-            subprocess,
+            || context.stopped(),
         )
         .await
-        {
-            Ok(Ok(output)) => output,
-            Ok(Err(e)) => anyhow::bail!("skill script execution failed: {e}"),
-            Err(_) => anyhow::bail!(
-                "skill script timed out after {}s",
-                SKILL_SCRIPT_TIMEOUT_SECS
-            ),
-        };
+        .context("skill script execution failed")?;
 
         Ok(serde_json::json!({
-            "status": output.status.code(),
-            "success": output.status.success(),
-            "stdout": String::from_utf8_lossy(&output.stdout),
-            "stderr": String::from_utf8_lossy(&output.stderr),
+            "status": output["exit_code"],
+            "success": output["success"],
+            "stdout": output["stdout"],
+            "stderr": output["stderr"],
         }))
     }
 }

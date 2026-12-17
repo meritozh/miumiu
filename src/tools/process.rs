@@ -1,4 +1,6 @@
-//! A shell invocation owns its Unix process group until its leader is reaped.
+//! A child process owns its Unix process group until its leader is reaped: on exit,
+//! timeout or revocation the whole group is terminated, so no descendant outlives the
+//! call, and captured output is bounded.
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
@@ -110,13 +112,57 @@ impl Drop for Group {
     }
 }
 
+/// What to run: a shell command line, or a program with arguments and a cleared
+/// environment (for code that must not see the daemon's environment).
+pub enum Program<'a> {
+    Shell(&'a str),
+    Isolated { path: &'a Path, args: &'a [String] },
+}
+
+impl Program<'_> {
+    fn command(&self) -> Command {
+        match self {
+            Program::Shell(line) => {
+                let mut command = Command::new("/bin/sh");
+                command.arg("-lc").arg(line);
+                command
+            }
+            Program::Isolated { path, args } => {
+                let mut command = Command::new(path);
+                command.args(args.iter()).env_clear();
+                command
+            }
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Program::Shell(line) => (*line).to_owned(),
+            Program::Isolated { path, args } => std::iter::once(path.display().to_string())
+                .chain(args.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+}
+
 pub async fn run(
     command: &str,
     cwd: &Path,
     timeout: Duration,
     stopped: impl Fn() -> bool,
 ) -> anyhow::Result<serde_json::Value> {
-    let output = run_observed(command, cwd, timeout, stopped, |_| Ok(())).await?;
+    run_program(Program::Shell(command), cwd, timeout, stopped).await
+}
+
+/// Runs `program` to completion; a timeout or revocation is an error.
+pub async fn run_program(
+    program: Program<'_>,
+    cwd: &Path,
+    timeout: Duration,
+    stopped: impl Fn() -> bool,
+) -> anyhow::Result<serde_json::Value> {
+    let output = run_spawned(program, cwd, timeout, stopped, |_| Ok(())).await?;
     if let Some(reason) = output["stop_reason"].as_str() {
         anyhow::bail!("command {reason}; process group terminated and leader reaped");
     }
@@ -130,7 +176,18 @@ pub async fn run_observed(
     stopped: impl Fn() -> bool,
     started: impl FnOnce(i32) -> anyhow::Result<()>,
 ) -> anyhow::Result<serde_json::Value> {
-    anyhow::ensure!(!stopped(), "shell execution revoked before spawn");
+    run_spawned(Program::Shell(command), cwd, timeout, stopped, started).await
+}
+
+async fn run_spawned(
+    program: Program<'_>,
+    cwd: &Path,
+    timeout: Duration,
+    stopped: impl Fn() -> bool,
+    started: impl FnOnce(i32) -> anyhow::Result<()>,
+) -> anyhow::Result<serde_json::Value> {
+    anyhow::ensure!(!stopped(), "execution revoked before spawn");
+    let command = program.label();
     let epoch_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -139,9 +196,8 @@ pub async fn run_observed(
     };
     let started_at_ms = epoch_ms();
     let start = Instant::now();
-    let child = Command::new("/bin/sh")
-        .arg("-lc")
-        .arg(command)
+    let child = program
+        .command()
         .current_dir(cwd)
         .process_group(0)
         .stdin(Stdio::null())
@@ -242,6 +298,30 @@ mod tests {
             .unwrap();
         for _ in 0..50 {
             if nix::sys::signal::kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("descendant {pid} still exists");
+    }
+
+    #[tokio::test]
+    async fn an_isolated_program_gets_no_daemon_environment_and_is_killed_on_timeout() {
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("probe.sh");
+        std::fs::write(&script, "#!/bin/sh\nenv\nsleep 15 & echo $! > child\nwait\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // SAFETY: test-only; the variable is unique to this test.
+        unsafe { std::env::set_var("MIUMIU_TEST_SECRET_KEY", "sk-secret") };
+        let error = run_program(Program::Isolated { path: &script, args: &[] }, d.path(), Duration::from_secs(1), || false)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let pid = std::fs::read_to_string(d.path().join("child")).unwrap().trim().parse().unwrap();
+        for _ in 0..50 {
+            if nix::sys::signal::kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH) {
+                let output = run_program(Program::Isolated { path: Path::new("/usr/bin/env"), args: &[] }, d.path(), Duration::from_secs(5), || false).await.unwrap();
+                assert!(!output["stdout"].as_str().unwrap().contains("sk-secret"));
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
