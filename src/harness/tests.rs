@@ -1235,8 +1235,9 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
 /// Each trait counts on its own, not as part of a builtin or reviewer
 /// bundle: an in-process driver that meters no model call is admitted to a
 /// chat turn with host-controlled writes but no hard budget, and excluded
-/// under one; a reviewer that needs no pinned checkout is admitted to a chat
-/// turn without an explicit one.
+/// under one. A driver outside the daemon that needs no pinned checkout
+/// needs a read-only grant, since the host cannot gate its writes, but no
+/// explicit checkout.
 #[tokio::test]
 async fn routing_reads_each_declared_trait_on_its_own() {
     use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
@@ -1260,20 +1261,32 @@ async fn routing_reads_each_declared_trait_on_its_own() {
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
         vec![Arc::new(DeclaredDriver { id: "declared-open-review", traits: open_review }), Arc::new(DeclaredDriver { id: "declared-unmetered", traits: unmetered })]
     };
-    let probed = |id: &str, controlled_writes: bool| json!({
-        "capabilities": {"read_only": false, "controlled_writes": controlled_writes, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": false},
+    let probed = |id: &str, read_only: bool, controlled_writes: bool| json!({
+        "capabilities": {"read_only": read_only, "controlled_writes": controlled_writes, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": false},
         "checkout_revision": "declared-commit", "model": null, "profile": null,
         "profile_id": id, "version": "declared-1", "profile_rev": format!("{id}-rev"),
         "available": true, "reason": null, "detail": null,
     });
     let dir = tempfile::tempdir().unwrap();
+    let ungated = "the host cannot gate the writes of a driver outside the daemon";
     let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
-    assert_eq!(recorded(&chat)[1..], [probed("declared-open-review", false), probed("declared-unmetered", true)]);
+    assert_eq!(recorded(&chat)[1..], [
+        excluded("declared-open-review", "builtin-v1", "insufficient_isolation", ungated),
+        probed("declared-unmetered", false, true),
+    ]);
+    let read_only = HarnessSelection { read_only: true, ..Default::default() };
+    let review = routed_over(dir.path(), false, declared(), &[]).candidates(&read_only).await;
+    assert_eq!(recorded(&review)[1..], [probed("declared-open-review", true, false), probed("declared-unmetered", true, false)]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
     let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&HarnessSelection::default()).await;
     assert_eq!(recorded(&budgeted)[1..], [
-        excluded("declared-open-review", "builtin-v1", "budget_unenforceable", unenforceable),
+        excluded("declared-open-review", "builtin-v1", "insufficient_isolation", ungated),
         excluded("declared-unmetered", "builtin-v1", "budget_unenforceable", unenforceable),
+    ]);
+    let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&read_only).await;
+    assert_eq!(recorded(&budgeted)[1..], [
+        excluded("declared-open-review", "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded("declared-unmetered", "builtin-read-v1", "budget_unenforceable", unenforceable),
     ]);
 }

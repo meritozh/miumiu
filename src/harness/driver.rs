@@ -37,6 +37,15 @@ pub(crate) struct DriverTraits {
     pub resumes_native_thread: bool,
 }
 
+impl DriverTraits {
+    /// Whether the driver may run only under a read-only grant: the host
+    /// cannot gate the writes of a process it does not run, and a pinned
+    /// checkout is only read.
+    pub(crate) fn needs_read_only(&self) -> bool {
+        !self.in_process || self.workspace == WorkspaceNeed::PinnedCheckout
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DriverInputKind {
     /// The session itself: its history, the host's tools and the caller's

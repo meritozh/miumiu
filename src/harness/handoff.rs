@@ -144,8 +144,10 @@ impl AttemptScope {
         if driver.in_process {
             ensure!(!work_transfer || allowed("work_report") || allowed("work_request_input"), "target has no granted Work reporting tool");
         }
-        if driver.workspace == WorkspaceNeed::PinnedCheckout {
+        if driver.needs_read_only() {
             ensure!(self.read_only, unenforced);
+        }
+        if driver.workspace == WorkspaceNeed::PinnedCheckout {
             ensure!(allowed("list_files") && allowed("read_file"), "target exceeds tool grant");
             self.tools = Some(["list_files".into(), "read_file".into()].into_iter().collect());
         }
@@ -338,6 +340,18 @@ mod tests {
         assert_eq!(g.tools.as_ref().unwrap().len(), 2);
         assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), review, false).is_err());
         assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), review, false).is_err());
+    }
+
+    /// A driver outside the daemon needs a read-only grant whatever workspace
+    /// it needs; only a pinned checkout narrows the tools.
+    #[test]
+    fn narrow_requires_a_read_only_grant_of_a_driver_outside_the_daemon() {
+        let open = DriverTraits { workspace: WorkspaceNeed::Optional, ..crate::harness::drivers::PINNED_REVIEW };
+        let refused = grant_with(false, None, None).narrow(&candidate("open", false, None, None), &open, false).unwrap_err();
+        assert_eq!(refused.to_string(), "target cannot enforce inherited budget or access scope");
+        let mut g = grant_with(true, None, None);
+        g.narrow(&candidate("open", true, None, None), &open, false).unwrap();
+        assert_eq!(g.tools.as_ref().unwrap().len(), 3);
     }
 
     #[test]

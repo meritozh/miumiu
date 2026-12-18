@@ -195,6 +195,9 @@ impl DriverTraits {
         if pinned && (!a.read_only || a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
             return Err(("insufficient_isolation", "external review needs a read-only grant for an explicit checkout"));
         }
+        if self.needs_read_only() && !a.read_only {
+            return Err(("insufficient_isolation", "the host cannot gate the writes of a driver outside the daemon"));
+        }
         if !self.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));
         }
