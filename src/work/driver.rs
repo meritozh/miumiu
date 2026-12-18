@@ -13,7 +13,7 @@ use crate::{
     harness::ledger::AttemptLedger,
     runtime::{
         chat_runtime::SessionRuntime,
-        run::{RunEngine, RunStatus},
+        run::RunEngine,
     },
     tools::registry::ToolRegistry,
 };
@@ -110,7 +110,7 @@ impl WorkDriver {
                     // A sealed report forbids further dispatch; permit its
                     // actual receipt to settle without adding a stop condition.
                     if !work.execution_sealed {
-                        self.require_recovery(work.work_id, RecoveryReason::AwaitingResume)?;
+                        self.runtime.require_recovery(work.work_id, RecoveryReason::AwaitingResume)?;
                     }
                 }
                 after = page.next;
@@ -175,7 +175,7 @@ impl WorkDriver {
                         continue;
                     }
                 }
-                self.settle(work.work_id)?;
+                self.runtime.settle_round(&self.ledger, work.work_id)?;
             }
             after = page.next;
             if after.is_none() {
@@ -198,25 +198,6 @@ impl WorkDriver {
                 return Ok(());
             }
         }
-    }
-
-    fn require_recovery(&self, id: WorkId, reason: RecoveryReason) -> WorkResult<()> {
-        for _ in 0..8 {
-            let state = self.runtime.store.work(id)?;
-            if state.outcome.is_some() || state.recovery.contains(&reason) {
-                return Ok(());
-            }
-            match self.runtime.internal(
-                id,
-                state.revision,
-                operation(&format!("recovery/{id}/{}/{reason:?}", state.revision)),
-                InternalAction::RequireRecovery { reason },
-            ) {
-                Err(WorkError::RevisionConflict { .. }) => continue,
-                result => return result.map(|_| ()),
-            }
-        }
-        Err(WorkError::Busy)
     }
 
     fn prepare(&self, id: WorkId) -> WorkResult<Option<WorkExecutionStart>> {
@@ -366,196 +347,20 @@ impl WorkDriver {
         Ok(start)
     }
 
-    /// A reconciliation command can arrive long after the original slot
-    /// disappeared. The same Work settlement validates the pinned proposal,
-    /// binding and delivered inputs for both live and recovered attempts.
+    /// Settles the round a decided attempt belongs to (see
+    /// [`WorkRuntime::reconcile_attempt`]) and then ends the attempt's turn
+    /// when its round took the outcome.
     pub(crate) async fn reconcile_attempt(
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        use crate::harness::ledger::AttemptPhase;
-        let current = self
-            .ledger
-            .current(&attempt.key.run_id)?
-            .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
-        anyhow::ensure!(
-            current.key == attempt.key && current.phase == attempt.phase,
-            "stale_fence"
-        );
-        let binding = current
-            .work
-            .ok_or_else(|| anyhow::anyhow!("not a Work attempt"))?;
-        let scoped = self.runtime.store.work(binding.work_id)?;
-        if scoped.active_run.as_deref() != Some(&attempt.key.run_id) {
-            // A later revision or round has already consumed the old outcome.
-            return self.ledger.ack_projection(&current.key);
+        if self.runtime.reconcile_attempt(&self.ledger, attempt).await? {
+            self.sessions
+                .context()
+                .close_ended_turn(&attempt.session_id, &attempt.key.run_id)
+                .await?;
         }
-        let status = match current.phase {
-            AttemptPhase::Settled => RunStatus::Completed,
-            AttemptPhase::Cancelled => RunStatus::Cancelled,
-            AttemptPhase::Failed => RunStatus::Failed,
-            AttemptPhase::Interrupted => RunStatus::Interrupted,
-            _ => anyhow::bail!("attempt is not settled"),
-        };
-        self.runs
-            .project_harness_outcome(
-                &current.key.run_id,
-                status,
-                current.updated_at_ms.max(0) as u64,
-                current
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.error.as_deref()),
-            )
-            .await?;
-        self.settle(binding.work_id)?;
-        self.sessions
-            .context()
-            .close_ended_turn(&current.session_id, &current.key.run_id)
-            .await?;
         Ok(())
-    }
-
-    fn settle(&self, id: WorkId) -> anyhow::Result<()> {
-        for _ in 0..8 {
-            let work = self.runtime.store.work(id)?;
-            let Some(run_id) = work.active_run.as_ref() else {
-                return Ok(());
-            };
-            let round: ExecutionRound = self
-                .runtime
-                .store
-                .require(&round_key(id, run_id))?;
-            if matches!(round.status, RoundStatus::Settled { .. }) {
-                anyhow::bail!("settled round is still active");
-            }
-            let attempt = self.ledger.current(run_id)?;
-            if attempt
-                .as_ref()
-                .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
-            {
-                return Ok(());
-            }
-            let record = self.runs.get_run(run_id)?;
-            if record
-                .as_ref()
-                .is_some_and(|r| r.status == RunStatus::Running)
-            {
-                return Ok(());
-            }
-            let proposal = attempt
-                .as_ref()
-                .filter(|a| {
-                    a.phase == crate::harness::ledger::AttemptPhase::Settled
-                        && a.work == Some(round.binding)
-                        && a.work_report_applicable == Some(true)
-                })
-                .and_then(|a| a.report.as_ref())
-                .and_then(|r| r.work_proposal.as_ref());
-            if let (Some(outcome), Some(_)) = (&attempt, &proposal) {
-                if work.spec_revision == round.spec_revision
-                    && work.control_revision == round.control_revision
-                    && work.pause.is_none()
-                    && work.outcome.is_none()
-                    && work.recovery.is_empty()
-                {
-                    match self.runtime.replay_harness_report(outcome) {
-                        Ok(()) => {}
-                        Err(e)
-                            if matches!(
-                                e.downcast_ref::<WorkError>(),
-                                Some(WorkError::RevisionConflict { .. })
-                            ) =>
-                        {
-                            continue
-                        }
-                        Err(e)
-                            if matches!(
-                                e.downcast_ref::<WorkError>(),
-                                Some(WorkError::SourceUnavailable(_))
-                            ) =>
-                        {
-                            self.require_recovery(id, RecoveryReason::SourceUnavailable)?;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
-            let report = self
-                .runtime
-                .store
-                .get::<super::model::ReportProposal>(&super::store::report_key(id, run_id))?;
-            let mut report_succeeded =
-                proposal
-                    .as_ref()
-                    .zip(report.as_ref())
-                    .is_some_and(|(proposal, row)| {
-                        row.binding == round.binding && row.draft == **proposal
-                    });
-            let mut unknown = false;
-            for call in self.runtime.round_receipts(&round)? {
-                use crate::tools::types::ToolOutcome;
-                unknown |= call.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown);
-                if call.outcome == Some(ToolOutcome::Succeeded)
-                    && matches!(
-                        call.name.as_str(),
-                        "work_report" | "work_request_input" | "work_graph" | "delegate"
-                    )
-                {
-                    if let Some(report) = &report {
-                        report_succeeded |= self.runtime.context.matches_receipt(
-                            &format!("tool/{run_id}/{}/body", call.id),
-                            &report.draft.report,
-                        )?;
-                    }
-                }
-            }
-            if unknown
-                && work.outcome.is_none()
-                && !work.recovery.contains(&RecoveryReason::UnknownEffects)
-            {
-                self.require_recovery(id, RecoveryReason::UnknownEffects)?;
-                continue;
-            }
-            let outcome = match record.as_ref().map(|r| r.status) {
-                Some(RunStatus::Interrupted) if !unknown && report_succeeded => {
-                    RoundOutcome::Succeeded
-                }
-                // Cancellation commits the business outcome before the last effect settles.
-                // Close its active round and retain uncertainty without trying to resume it.
-                _ if unknown && work.outcome.is_some() => RoundOutcome::EffectUnknown,
-                Some(RunStatus::Completed)
-                    if !unknown && (report.is_none() || report_succeeded) =>
-                {
-                    RoundOutcome::Succeeded
-                }
-                Some(RunStatus::Completed) => RoundOutcome::Interrupted,
-                Some(RunStatus::Failed) => RoundOutcome::Failed,
-                _ => RoundOutcome::Interrupted,
-            };
-            match self.runtime.internal(
-                id,
-                work.revision,
-                operation(&format!("settle/{run_id}/{}", work.revision)),
-                InternalAction::FinishRound {
-                    binding: round.binding,
-                    run_id: run_id.clone(),
-                    outcome,
-                },
-            ) {
-                Err(WorkError::RevisionConflict { .. }) => continue,
-                result => {
-                    result?;
-                    if let Some(attempt) = &attempt {
-                        self.ledger.ack_projection(&attempt.key)?;
-                    }
-                    self.runtime.wake.notify_one();
-                    return Ok(());
-                }
-            }
-        }
-        Err(WorkError::Busy.into())
     }
 }
 
@@ -604,7 +409,7 @@ impl Slots {
         };
         let (id, tracker) = self.owners.remove(&task).expect("joined owned work");
         tracker.wait().await;
-        driver.settle(id)?;
+        driver.runtime.settle_round(&driver.ledger, id)?;
         driver.notify_attention_return(id).await;
         outcome
     }
@@ -614,7 +419,7 @@ impl Slots {
         let mut result = Ok(());
         for (_, (id, tracker)) in self.owners.drain() {
             tracker.wait().await;
-            if let Err(error) = driver.settle(id) {
+            if let Err(error) = driver.runtime.settle_round(&driver.ledger, id) {
                 result = Err(error);
             }
         }
@@ -636,7 +441,7 @@ impl WorkDriver {
             Err(error) => {
                 let reason = start_failure(&error)?;
                 tracing::warn!(%id,%error,"could not start work");
-                self.require_recovery(id, reason)?;
+                self.runtime.require_recovery(id, reason)?;
             }
         }
         Ok(())
@@ -650,7 +455,7 @@ impl WorkDriver {
             tracing::error!(%error,"work scheduling stopped; closing active leases");
             self.stopping.store(true, Ordering::Release);
             for (id, _) in slots.owners.values() {
-                let _ = self.require_recovery(*id, RecoveryReason::AwaitingResume);
+                let _ = self.runtime.require_recovery(*id, RecoveryReason::AwaitingResume);
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), async {
                 while slots.tasks.join_next().await.is_some() {}
@@ -783,8 +588,8 @@ impl WorkDriver {
         let spec = self.runtime.store.spec(id, work.spec_revision)?;
         match self.reconcile_ready(&work, &spec) {
             Ok(None) => Ok(()),
-            Ok(Some(reason)) => self.require_recovery(id, reason),
-            Err(e) => self.require_recovery(id, start_failure(&e)?),
+            Ok(Some(reason)) => self.runtime.require_recovery(id, reason),
+            Err(e) => self.runtime.require_recovery(id, start_failure(&e)?),
         }
     }
 

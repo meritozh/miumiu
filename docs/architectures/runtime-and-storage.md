@@ -71,4 +71,4 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 ### 6. 持续工作引擎（`src/work/`）
 
-- 由 `store`（状态与格式栅栏）、`intake`（`work_intake` / `work_query` 提案校验与 `(session_id, topic_id)` 对话绑定 `runtime.work_dialogue_v2`）、`transition`（状态机转移与版本校验）、`driver`（并发槽调度 `maxActiveWork` 1..=4）、`execution` / `graphs` / `harness`（工作轮次与子图执行）、`environment`（独立 Git 工作副本管理）、`tools` / `coding_tools` / `front_tools` 与 `usage` 组成。
+- 由 `store`（状态与格式栅栏）、`intake`（`work_intake` / `work_query` 提案校验与 `(session_id, topic_id)` 对话绑定 `runtime.work_dialogue_v2`）、`transition`（状态机转移与版本校验）、`driver`（并发槽调度 `maxActiveWork` 1..=4）、`execution` / `graphs` / `harness`（工作轮次与子图执行）、`rounds`（按回合尝试的结果结算回合：槽结束时、启动时与对账决定尝试时都走 `WorkRuntime::settle_round`）、`environment`（独立 Git 工作副本管理）、`tools` / `coding_tools` / `front_tools` 与 `usage` 组成。

@@ -28,6 +28,8 @@ pub(crate) mod driver;
 #[cfg(feature = "feature-work")]
 mod runtime;
 #[cfg(feature = "feature-work")]
+mod rounds;
+#[cfg(feature = "feature-work")]
 mod tools;
 #[cfg(feature = "feature-work")]
 pub(crate) mod execution;
