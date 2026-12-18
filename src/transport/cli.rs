@@ -77,7 +77,7 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: CatalogCommands,
     },
-    /// View audit logs (chat turns, tool calls).
+    /// View audit logs (recent chat turns).
     Log {
         #[command(subcommand)]
         subcommand: LogCommands,
@@ -117,12 +117,6 @@ pub enum LogCommands {
     /// Show recent chat turns.
     Turns {
         /// Maximum number of turns to show.
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
-    /// Show recent tool calls.
-    Tools {
-        /// Maximum number of tool calls to show.
         #[arg(long, default_value = "20")]
         limit: usize,
     },

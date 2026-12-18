@@ -57,6 +57,20 @@ async fn emit_assistant(turn: &ContextTurn, text: &str) -> RecordPin {
     pin
 }
 
+/// The outcome history recorded for one call: `None` while it has no result.
+async fn recorded_outcome(coordinator: &Arc<ContextCoordinator>, session: &str, call_id: &str) -> Option<ToolOutcome> {
+    let (session, call_id) = (session.to_owned(), call_id.to_owned());
+    let (call, result) = coordinator
+        .call(coordinator.access(None, Actor::System), move |store| store.tool_history(&session, &call_id))
+        .await
+        .unwrap();
+    assert!(call.is_some(), "the call is recorded");
+    result.map(|result| match result.history.unwrap().kind {
+        HistoryKind::ToolResult { outcome, .. } => outcome,
+        other => panic!("a result index references {other:?}"),
+    })
+}
+
 async fn history(coordinator: &Arc<ContextCoordinator>, session: &str) -> Vec<RecordHeader> {
     let mut entries = Vec::new();
     let mut cursor = 0;
@@ -310,8 +324,8 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
 
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 1);
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
-    assert_eq!(coordinator.runtime.get_tool_call("finished-call").await.unwrap().unwrap().result_json.as_deref(), Some("retained original"));
-    assert_eq!(coordinator.runtime.get_tool_call("interrupted-call").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
+    assert_eq!(recorded_outcome(&coordinator, "native-only", "finished-call").await, Some(ToolOutcome::Succeeded));
+    assert_eq!(recorded_outcome(&coordinator, "native-only", "interrupted-call").await, Some(ToolOutcome::EffectUnknown));
     // The settled result, then the close of the turn whose run ended with the process.
     let native = history(&coordinator, "native-only").await;
     assert_eq!(native.len(), 5);
@@ -347,8 +361,6 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     }).unwrap(), vec![pin]).await.unwrap();
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
-    assert_eq!(coordinator.runtime.get_tool_call("orphan").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
-    assert_eq!(coordinator.runtime.get_tool_call("deep").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
     // Both results are in history too: content-free, since neither call can be
     // depended on (one is unavailable, the other at the depth limit).
     for (session, call_id) in [("purged-orphan", "orphan"), ("deep-orphan", "deep")] {
@@ -461,13 +473,12 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
     assert_eq!(ended("decided", decided.run.run_id.clone()).await, Some(TurnStatus::Completed));
 
-    // The unpaired call has an unknown outcome in history, the runtime record and the view.
+    // The unpaired call has an unknown outcome in history and the view.
     let (_, result) = coordinator
         .call(coordinator.access(None, Actor::System), |store| store.tool_history("crashed", "crashed-call"))
         .await
         .unwrap();
     assert!(matches!(result.unwrap().history.unwrap().kind, HistoryKind::ToolResult { outcome: ToolOutcome::EffectUnknown, .. }));
-    assert_eq!(coordinator.runtime.get_tool_call("crashed-call").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
     let view = coordinator.conversation("crashed").await.unwrap();
     assert_eq!(view[0].status, ConversationStatus::Interrupted);
     let call = view[0].items.iter().find(|i| i.item_id == "tool:crashed-call").unwrap();
@@ -475,10 +486,9 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     assert_eq!(call.status, ConversationStatus::Failed);
     assert!(view[0].items.iter().all(|i| i.status != ConversationStatus::Running));
 
-    // The closed turn was not read: no record added, its call's runtime record untouched.
+    // The closed turn was not read: no record added, its call still without a result.
     assert_eq!(history(&coordinator, "closed-elsewhere").await.len(), closed_history);
-    let untouched = coordinator.runtime.get_tool_call("closed-call").await.unwrap().unwrap();
-    assert_eq!((untouched.outcome, untouched.status.as_str()), (None, "running"));
+    assert_eq!(recorded_outcome(&coordinator, "closed-elsewhere", "closed-call").await, None);
 
     // A second walk has nothing left to end; the owned turn stays open for its reconciler.
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
@@ -639,7 +649,7 @@ async fn inspected_context_revision_and_reference_properties_through_model_tool(
         Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap()),
     ).unwrap();
     assert_eq!(recovered.recover_interrupted().await.unwrap(), 0);
-    assert_eq!(recovered.runtime.get_tool_call("revise-old").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::Succeeded));
+    assert_eq!(recorded_outcome(&recovered, &result.history.as_ref().unwrap().session, "revise-old").await, Some(ToolOutcome::Succeeded));
     let store = recovered.database.context(recovered.access(None, Actor::User)).unwrap();
     let cur = store.head(&old.record).unwrap().pin;
     store.purge(OperationId::new(), cur).unwrap();

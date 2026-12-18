@@ -743,13 +743,10 @@ async fn run_catalog(subcommand: CatalogCommands) -> Result<()> {
 
 async fn run_log(subcommand: LogCommands) -> Result<()> {
     let (_, client) = connect_daemon().await?;
-    let (turns_only, limit) = match subcommand {
-        LogCommands::Turns { limit } => (true, limit),
-        LogCommands::Tools { limit } => (false, limit),
-    };
+    let LogCommands::Turns { limit } = subcommand;
     let logs: miumiu::daemon::protocol::RecentLogs =
         client.get_json("/v1/logs", &[("limit", limit.to_string())]).await?;
-    if turns_only { print_json(&logs.turns) } else { print_json(&logs.tools) }
+    print_json(&logs.turns)
 }
 
 #[derive(Debug, PartialEq, Eq)]

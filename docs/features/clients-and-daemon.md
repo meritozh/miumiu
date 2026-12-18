@@ -89,6 +89,17 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 
 - 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`。shell 工具目前不受此限制，见 `docs/plans/2026-12-roadmap.md` 的 H2。
 
+## 直接调用工具
+
+`POST /v1/tools/execute` 在指定会话里直接执行一个工具，不经过模型（请求体 `operationId`、`sessionId`、`tool`、`input`）。每次操作在该会话里自成一轮，run 就是 `operationId`：调用开轮次，结果关轮次。同一 `operationId` 的重试按 MMDB 历史决定：
+
+- 历史里没有这次操作的调用（包括 daemon 在登记请求后、写入调用前退出）：工具从未执行，重试照常执行。
+- 操作已结束：原样返回它记录的结果，不再执行，清空会话后也一样。
+- 调用已写入但结果没有写入（daemon 在执行中退出，或结果写入失败）：效果未知。重启恢复或这次重试会以 Interrupted 关闭这一轮，之后每次重试都返回 200 和 `outcome: effect_unknown`、`success: false`、`output: null` 的结果，错误提示先核对已有效果再决定是否重做。
+- 同一 `operationId` 换了请求内容，或它与该会话里另一个 run 同名：返回 409。
+
+工具调用的历史按会话查看（`miumiu context history <session>`）；按工具调用 id 的查询接口 `/v1/tools/calls/{id}` 和 `miumiu log tools` 已删除。
+
 ## 原生 macOS 桌面端（NSH）
 
 MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（根目录 `nsh.json` + `nsh.lock`，前端入口 `desktop/App.tsx`，主题 `desktop/theme.json`，原生桥接 `crates/miumiu-native`）。
@@ -125,4 +136,4 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
 | `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
 | `miumiu workflow` | 检查图运行状态，取消、挂起、恢复、审批与效果核对 |
 | `miumiu mcp` / `skills` | 检查 MCP 服务器连接状态与已加载的 Skills |
-| `miumiu catalog` / `logs` | 维护模型清单与查看运行日志 |
+| `miumiu catalog` / `log` | 维护模型清单与查看最近的聊天轮次（`miumiu log turns`） |

@@ -97,19 +97,23 @@ impl ContextCoordinator {
             "original requires paged reading: {:?}",
             header.pin
         );
+        Ok(serde_json::from_slice(&self.read_whole(&header.pin).await?)?)
+    }
+
+    /// Every byte of an original, however large.
+    pub(super) async fn read_whole(&self, pin: &RecordPin) -> anyhow::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let mut offset = 0;
         loop {
             let page = self
-                .read_payload(header.pin.clone(), offset, MAX_PAYLOAD_PAGE_BYTES)
+                .read_payload(pin.clone(), offset, MAX_PAYLOAD_PAGE_BYTES)
                 .await?;
             bytes.extend(page.bytes);
             match page.next_offset {
                 Some(next) => offset = next,
-                None => break,
+                None => return Ok(bytes),
             }
         }
-        Ok(serde_json::from_slice(&bytes)?)
     }
 
 

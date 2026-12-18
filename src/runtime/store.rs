@@ -501,28 +501,6 @@ impl RuntimeStore {
         Ok(sessions)
     }
 
-    pub async fn list_recent_tool_calls(&self, limit: usize) -> anyhow::Result<Vec<ToolCallEntry>> {
-        let mut calls = self.scan_state::<ToolCallEntry>(NS_TOOL_CALLS)?;
-        calls.sort_by_key(|call| std::cmp::Reverse(call.started_at_ts));
-        calls.truncate(limit.min(1_000));
-        if let Some(context) = self.context() {
-            let mut originals = Vec::with_capacity(calls.len());
-            for call in calls {
-                originals.push(context.tool_view(call).await?);
-            }
-            return Ok(originals);
-        }
-        Ok(calls)
-    }
-
-    pub async fn get_tool_call(&self, tool_call_id: &str) -> anyhow::Result<Option<ToolCallEntry>> {
-        let call: Option<ToolCallEntry> = self.get_state(NS_TOOL_CALLS, tool_call_id.as_bytes())?;
-        if let (Some(context), Some(call)) = (self.context(), call.as_ref()) {
-            return Ok(Some(context.tool_view(call.clone()).await?));
-        }
-        Ok(call)
-    }
-
     /// Caches a turn's projection. A non-chat turn is also presented in history:
     /// while it runs, as a snapshot in its open turn; once it ended, as the final
     /// view its turn closes with.
@@ -1176,8 +1154,6 @@ mod tests {
         let (reopened, _context) = open_with_history(temp.path());
         let sessions = reopened.list_chat_sessions(10).await.unwrap();
         assert_eq!((sessions.len(), sessions[0].session_id.as_str(), sessions[0].source.as_str()), (1, "session-1", "chat"));
-        let receipt = reopened.get_tool_call("call-1").await.unwrap().unwrap();
-        assert_eq!((receipt.effect_contract, receipt.memory_exposure, receipt.outcome, receipt.status.as_str()), (contract, memory_exposure, Some(ToolOutcome::EffectUnknown), "failed"));
 
         let assistant = RuntimeStore::conversation_source(reopened.state(), "session-1", "turn-1", "assistant-1").unwrap().unwrap();
         assert_eq!(RuntimeStore::resolve_source(reopened.state(), &assistant.session_id, &assistant.run_id, assistant.observed_state_revision, &assistant.source).unwrap(), b"I will remember");

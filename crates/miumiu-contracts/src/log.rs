@@ -1,4 +1,3 @@
-use crate::run::ToolCallEntry;
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatTurnEntry {
@@ -14,5 +13,4 @@ pub struct ChatTurnEntry {
 #[serde(rename_all = "camelCase")]
 pub struct RecentLogs {
     pub turns: Vec<ChatTurnEntry>,
-    pub tools: Vec<ToolCallEntry>,
 }

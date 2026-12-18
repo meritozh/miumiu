@@ -14,12 +14,13 @@ use crate::daemon::protocol::{
 use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
 use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
+use crate::runtime::context::DirectToolRecord;
 use crate::runtime::graph::journal::Stored;
 use crate::runtime::graph::model::GraphRun;
 use crate::runtime::graph::redaction::redact_public_json;
 use crate::runtime::graph::EffectResolution;
 use crate::runtime::memory_record::parse_record_ref;
-use crate::tools::types::{ToolInvocationContext, ToolOutcome, ToolResult};
+use crate::tools::types::{ToolInvocationContext, ToolResult};
 use anyhow::Context;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
@@ -696,173 +697,67 @@ async fn execute_tool_handler(
         .map(Json)
 }
 
+/// A direct tool call is a turn of its own, under the operation id as its run.
+/// The request digest guards the id; history decides the rest: an operation
+/// whose call was never recorded never ran and dispatches now, and one that
+/// ended returns the result it recorded (an unknown outcome when it was cut off).
 async fn execute_tool_request(
     runtime: &Runtime,
     session: &SessionAgent,
     request: ToolExecuteRequest,
 ) -> Result<ToolExecuteResponse, ApiError> {
-    let claimed = claim_operation(runtime, "daemon.tool_operations", &request.operation_id, &request)
+    claim_operation(runtime, "daemon.tool_operations", &request.operation_id, &request)
         .map_err(|e| ApiError::conflict(e.to_string()))?;
-    let arguments_json = serde_json::to_string(&request.input).unwrap_or_default();
-    if let Some(call) = runtime
-        .store
-        .get_tool_call(&request.operation_id)
+    let features = session.feature_snapshot();
+    let run = crate::runtime::run::RunContext::external(&request.session_id, &request.operation_id, features);
+    match runtime
+        .context
+        .direct_tool_record(&run)
         .await
         .map_err(|e| ApiError::internal("loadToolOperation", &e))?
     {
-        if call.session_id != request.session_id
-            || call.tool_name != request.tool
-            || call.arguments_json.as_deref() != Some(arguments_json.as_str())
-        {
-            return Err(ApiError::conflict("operationId belongs to another request"));
-        }
-        if call.completed_at_ts.is_none() {
-            if let Some(result) = call.result_json.as_deref().and_then(|v| serde_json::from_str::<ToolResult>(v).ok()) {
-                runtime
-                    .store
-                    .record_tool_call_end(&request.operation_id, call.result_json.as_deref().unwrap_or_default(), result.outcome, result.error.as_deref())
-                    .await
-                    .map_err(|e| ApiError::internal("recoverToolCompletion", &e))?;
-                return Ok(ToolExecuteResponse { operation_id: request.operation_id, result });
-            }
-            let result = ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: Value::Null,
-                outcome: ToolOutcome::dispatched_failure(call.effect_contract),
-                error: Some("tool operation was interrupted before durable completion".into()),
-            };
-            complete_direct_tool(runtime, session, &request, &result)
-                .await
-                .map_err(|e| ApiError::internal("recordInterruptedTool", &e))?;
+        DirectToolRecord::NotStarted => {}
+        DirectToolRecord::Ended(result) => {
             return Ok(ToolExecuteResponse { operation_id: request.operation_id, result });
         }
-        let result = call
-            .result_json
-            .as_deref()
-            .and_then(|v| serde_json::from_str(v).ok())
-            .ok_or_else(|| ApiError::conflict("tool operation completed without a replayable result"))?;
-        return Ok(ToolExecuteResponse { operation_id: request.operation_id, result });
-    } else if !claimed {
-        return Err(ApiError::conflict("tool operation receipt is unavailable; this operationId cannot be dispatched again"));
+        DirectToolRecord::Taken => {
+            return Err(ApiError::conflict("operationId names another run in this session"));
+        }
     }
-
-    let features = session.feature_snapshot();
     let snapshot = session
         .frozen_tool_snapshot(None)
         .map_err(|e| ApiError::internal("freezeWorkspaceTools", &e))?;
-    let run = crate::runtime::run::RunContext::external(&request.session_id, &request.operation_id, features);
-    let context = ToolInvocationContext::new(session.feature_scope(), features)
-        .with_run(run.clone())
-        .with_invocation_id(&request.operation_id);
     let Some(tool) = snapshot.get(&request.tool) else {
         return Ok(ToolExecuteResponse {
             operation_id: request.operation_id,
-            result: ToolResult {
-                context_sources: Vec::new(),
-                success: false,
-                output: Value::Null,
-                outcome: ToolOutcome::RejectedBeforeDispatch,
-                error: Some(format!("tool is not available in this feature scope: {}", request.tool)),
-            },
+            result: ToolResult::rejected(format!("tool is not available in this feature scope: {}", request.tool)),
         });
     };
-    let operation_id = request.operation_id.clone();
     runtime
-        .store
-        .record_tool_call_start(&request.session_id, &operation_id, &operation_id, &request.tool, &request.input, tool.effect, tool.memory_exposure.clone(), false)
+        .context
+        .begin_direct_tool(&run, &request.tool, &request.input, tool.effect, tool.memory_exposure.clone())
         .await
         .map_err(|e| ApiError::internal("recordToolStart", &e))?;
-    let start = serde_json::to_value(AgentEvent::ToolStart {
-        tool_name: request.tool.clone(),
-        tool_call_id: operation_id.clone(),
-        arguments: request.input.clone(),
-        effect_contract: tool.effect,
-        memory_exposure: tool.memory_exposure.clone(),
-    })
-    .map_err(|e| ApiError::internal("serializeDirectTool", &e.into()))?;
-    // A direct call is a turn of its own: its call opens it and its result closes it.
-    runtime
-        .context
-        .append_marked(
-            &run,
-            mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Tool },
-            format!("daemon:tool:{operation_id}:call"),
-            mmdb::context::HistoryKind::ToolCall { message_id: None, call_id: operation_id.clone(), tool_name: request.tool.clone() },
-            start,
-            Vec::new(),
-        )
-        .await
-        .map_err(|e| ApiError::internal("recordDirectToolOriginal", &e))?;
+    let context = ToolInvocationContext::new(session.feature_scope(), features)
+        .with_run(run.clone())
+        .with_invocation_id(&request.operation_id);
     let result = snapshot.execute(&request.tool, &request.input, &context).await;
-    complete_direct_tool(runtime, session, &request, &result).await.map_err(|e| ApiError::internal("recordToolEnd", &e))?;
-    Ok(ToolExecuteResponse { operation_id, result })
-}
-
-async fn complete_direct_tool(
-    runtime: &Runtime,
-    session: &SessionAgent,
-    request: &ToolExecuteRequest,
-    result: &ToolResult,
-) -> anyhow::Result<()> {
-    use mmdb::context::{HistoryKind, ToolOutcome as MmdbOutcome};
-    let run = crate::runtime::run::RunContext::external(
-        &request.session_id,
-        &request.operation_id,
-        session.feature_snapshot(),
-    );
-    let serialized = serde_json::to_string(result)?;
-    let outcome = match result.outcome {
-        ToolOutcome::Succeeded => MmdbOutcome::Succeeded,
-        ToolOutcome::RejectedBeforeDispatch => MmdbOutcome::RejectedBeforeDispatch,
-        ToolOutcome::FailedNoEffect => MmdbOutcome::FailedNoEffect,
-        ToolOutcome::EffectUnknown => MmdbOutcome::EffectUnknown,
-    };
-    let end = AgentEvent::ToolEnd {
-        tool_name: request.tool.clone(),
-        tool_call_id: request.operation_id.clone(),
-        result: serialized.clone(),
-        success: result.success,
-        outcome: result.outcome,
-        error: result.error.clone(),
-    };
-    let status = if result.success {
-        crate::runtime::conversation::ConversationStatus::Completed
-    } else {
-        crate::runtime::conversation::ConversationStatus::Failed
-    };
-    let turn_outcome = crate::runtime::context::turn_outcome(status, result.error.as_deref(), None, None)?;
     runtime
         .context
-        .append_marked(
-            &run,
-            mmdb::context::TurnMark::Close { outcome: turn_outcome },
-            format!("daemon:tool:{}:result", request.operation_id),
-            HistoryKind::ToolResult {
-                call_id: request.operation_id.clone(),
-                outcome,
-            },
-            serde_json::to_value(end)?,
-            result.context_sources.clone(),
-        )
-        .await?;
-    runtime
-        .store
-        .record_tool_call_end(
-            &request.operation_id,
-            &serialized,
-            result.outcome,
-            result.error.as_deref(),
-        )
+        .end_direct_tool(&run, &request.tool, &result)
         .await
+        .map_err(|e| ApiError::internal("recordToolEnd", &e))?;
+    Ok(ToolExecuteResponse { operation_id: request.operation_id, result })
 }
 
+/// Binds `operation_id` to this request's digest; another request with the
+/// same id is refused.
 fn claim_operation(
     runtime: &Runtime,
     namespace: &str,
     operation_id: &str,
     request: &impl Serialize,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     let state = runtime.store.shared_state();
     let value = json!({
         "requestDigest": blake3::hash(&serde_json::to_vec(request)?).to_hex().to_string()
@@ -875,32 +770,19 @@ fn claim_operation(
             expected_revision: Some(0),
         }],
     ) {
-        Ok(_) => Ok(true),
+        Ok(_) => Ok(()),
         Err(error) => {
             if let Some(previous) = state.get(namespace, operation_id)? {
                 anyhow::ensure!(
                     previous.value == value,
                     "operationId belongs to another request"
                 );
-                Ok(false)
+                Ok(())
             } else {
                 Err(error.into())
             }
         }
     }
-}
-
-async fn tool_call_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(tool_call_id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    runtime
-        .store
-        .get_tool_call(&tool_call_id)
-        .await
-        .map_err(|e| ApiError::internal("getToolCall", &e))?
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found("unknown tool call"))
 }
 
 async fn recent_logs_handler(
@@ -913,12 +795,7 @@ async fn recent_logs_handler(
         .list_recent_turns(limit)
         .await
         .map_err(|e| ApiError::internal("listTurns", &e))?;
-    let tools = runtime
-        .store
-        .list_recent_tool_calls(limit)
-        .await
-        .map_err(|e| ApiError::internal("listToolCalls", &e))?;
-    Ok(Json(super::protocol::RecentLogs { turns, tools }))
+    Ok(Json(super::protocol::RecentLogs { turns }))
 }
 
 async fn catalog_handler(
@@ -2539,7 +2416,6 @@ impl ChatServer {
             .route("/v1/sessions/{session_id}/history", post(session_history_handler))
             .route("/v1/sessions/{session_id}/fork", post(fork_session_handler))
             .route("/v1/tools/execute", post(execute_tool_handler))
-            .route("/v1/tools/calls/{tool_call_id}", get(tool_call_handler))
             .route("/v1/logs", get(recent_logs_handler))
             .route("/v1/catalog", get(catalog_handler))
             .route("/v1/catalog/refresh", post(catalog_refresh_handler))
@@ -2917,6 +2793,16 @@ mod tests {
             other => panic!("expected the tool turn to be closed, got {other:?}"),
         }
         let full_result = serde_json::to_string(&read.result).unwrap();
+        // A retry replays the whole recorded result, however large.
+        let replayed: ToolExecuteResponse = original_server
+            .client
+            .post_json("/v1/tools/execute", &ToolExecuteRequest {
+                operation_id: "large-read".into(), session_id: "default".into(),
+                tool: "read".into(), input: json!({ "path": "large.txt" }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_string(&replayed.result).unwrap(), full_result);
 
         let start = AgentEvent::ToolStart {
             tool_name: "read".into(), tool_call_id: "large-arguments".into(),
@@ -3199,10 +3085,10 @@ mod tests {
             operation_id: "direct-read-1".into(), session_id: "default".into(),
             tool: "read".into(), input: json!({ "path": "Cargo.toml" }),
         };
-        assert!(execute_tool_handler(State(runtime.clone()), Json(tool_req.clone())).await.is_ok());
-        assert_eq!(runtime.store.list_recent_tool_calls(1).await.unwrap().len(), 1);
-        assert!(execute_tool_handler(State(runtime.clone()), Json(tool_req)).await.is_ok());
-        assert_eq!(runtime.store.list_recent_tool_calls(2).await.unwrap().len(), 1);
+        let first = execute_tool_handler(State(runtime.clone()), Json(tool_req.clone())).await.unwrap().0;
+        let again = execute_tool_handler(State(runtime.clone()), Json(tool_req)).await.unwrap().0;
+        assert!(first.result.success);
+        assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
 
         let conc = ToolExecuteRequest {
             operation_id: "direct-read-2".into(), session_id: "default".into(),
@@ -3212,9 +3098,14 @@ mod tests {
             execute_tool_handler(State(runtime.clone()), Json(conc.clone())),
             execute_tool_handler(State(runtime.clone()), Json(conc)),
         );
-        assert!(matches!(r1, Ok(_) | Err(ApiError(StatusCode::CONFLICT, _))));
-        assert!(matches!(r2, Ok(_) | Err(ApiError(StatusCode::CONFLICT, _))));
-        assert_eq!(runtime.store.list_recent_tool_calls(3).await.unwrap().len(), 2);
+        assert_eq!(serde_json::to_value(r1.unwrap().0).unwrap(), serde_json::to_value(r2.unwrap().0).unwrap());
+        // Each operation recorded one call, in a turn of its own.
+        for op in ["direct-read-1", "direct-read-2"] {
+            let calls = runtime.context
+                .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("default", op, None, 10))
+                .await.unwrap();
+            assert!(matches!(calls.calls.as_slice(), [call] if call.call_id == op && call.result.is_some()));
+        }
 
         let (orig_call, orig_res) = runtime.context
             .call(runtime.context.access(None, mmdb::Actor::System), |s| s.tool_history("default", "direct-read-1"))
@@ -3231,10 +3122,13 @@ mod tests {
                 operation_id: "direct-effect-once".into(), session_id: "default".into(),
                 tool: "shell".into(), input: json!({ "command": command }),
             };
-            assert!(execute_tool_handler(State(runtime.clone()), Json(direct.clone())).await.is_ok());
+            let ran = execute_tool_handler(State(runtime.clone()), Json(direct.clone())).await.unwrap().0;
             assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
+            // Clearing the session hides its history from view but keeps it:
+            // the retry replays the recorded result and runs nothing.
             assert!(session_clear_handler(State(runtime.clone()), Path("default".into())).await.is_ok());
-            assert!(matches!(execute_tool_handler(State(runtime.clone()), Json(direct)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+            let replayed = execute_tool_handler(State(runtime.clone()), Json(direct)).await.unwrap().0;
+            assert_eq!(serde_json::to_value(&replayed).unwrap(), serde_json::to_value(&ran).unwrap());
             assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
         } else {
             let disabled = execute_tool_handler(State(runtime.clone()), Json(ToolExecuteRequest {
@@ -3243,8 +3137,82 @@ mod tests {
             })).await.unwrap().into_response();
             let res: ToolExecuteResponse = resp_json(disabled).await;
             assert!(!res.result.success && res.result.outcome == crate::tools::types::ToolOutcome::RejectedBeforeDispatch);
-            assert!(runtime.store.get_tool_call("disabled-shell").await.unwrap().is_none());
+            assert!(runtime.context.turn_state("default", "disabled-shell").await.unwrap().is_none());
         }
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_retried_direct_tool_operation_returns_what_history_recorded() {
+        use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+        let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
+        let request = |op: &str| ToolExecuteRequest {
+            operation_id: op.into(), session_id: "default".into(), tool: "read".into(), input: json!({ "path": "notes.txt" }),
+        };
+        let execute = |request: ToolExecuteRequest| {
+            let runtime = runtime.clone();
+            async move { execute_tool_handler(State(runtime), Json(request)).await.map(|response| response.0) }
+        };
+        // A process that dies after recording the call, before the result.
+        let cut_off = |op: &'static str| {
+            let runtime = runtime.clone();
+            async move {
+                claim_operation(&runtime, "daemon.tool_operations", op, &request(op)).unwrap();
+                let run = RunContext::external("default", op, runtime.feature_snapshot());
+                runtime.context
+                    .begin_direct_tool(&run, "read", &request(op).input, ToolEffectContract::read_only(), MemoryExposureContract::none())
+                    .await
+                    .unwrap();
+            }
+        };
+        let calls = |op: &'static str| {
+            let runtime = runtime.clone();
+            async move {
+                runtime.context
+                    .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("default", op, None, 10))
+                    .await
+                    .unwrap()
+                    .calls
+            }
+        };
+
+        // Stopped after claiming the operation, before its call was recorded: the
+        // tool never ran, so the retry runs it.
+        claim_operation(&runtime, "daemon.tool_operations", "claimed-only", &request("claimed-only")).unwrap();
+        let ran = execute(request("claimed-only")).await.unwrap();
+        assert!(ran.result.success && ran.result.output["content"].as_str().unwrap().contains("kept"));
+        assert_eq!(calls("claimed-only").await.len(), 1);
+
+        // Stopped after the call was recorded: the tool may have run. The restart
+        // ends the turn, and every retry returns the unknown outcome it recorded.
+        cut_off("restarted").await;
+        runtime.context.recover_interrupted().await.unwrap();
+        let unknown = execute(request("restarted")).await.unwrap();
+        assert!(!unknown.result.success && unknown.result.outcome == ToolOutcome::EffectUnknown && unknown.result.output.is_null());
+        assert!(unknown.result.error.as_deref().unwrap().contains("reconcile the existing effect"));
+        assert_eq!(serde_json::to_value(execute(request("restarted")).await.unwrap()).unwrap(), serde_json::to_value(&unknown).unwrap());
+        assert!(matches!(calls("restarted").await.as_slice(), [call] if call.result.is_some()));
+
+        // Without a restart (its result could not be written), the retry ends the
+        // turn the operation left open in the same way.
+        cut_off("unwritten").await;
+        let unknown = execute(request("unwritten")).await.unwrap();
+        assert!(!unknown.result.success && unknown.result.outcome == ToolOutcome::EffectUnknown);
+        match runtime.context.turn_state("default", "unwritten").await.unwrap() {
+            Some(mmdb::context::TurnState::Closed(summary)) => {
+                assert_eq!((summary.kind, summary.outcome.status), (mmdb::context::TurnKind::Tool, mmdb::context::TurnStatus::Interrupted))
+            }
+            other => panic!("expected the operation's turn to be closed, got {other:?}"),
+        }
+
+        // Another request under a used id, or an id that names another run of the
+        // session, is refused.
+        let mut other = request("claimed-only");
+        other.input = json!({ "path": "elsewhere.txt" });
+        assert!(matches!(execute(other).await, Err(ApiError(StatusCode::CONFLICT, _))));
+        let chat = seed_completed_chat_turn(&runtime, "default", "hello", "hi", 1).await;
+        assert!(matches!(execute(request(&chat)).await, Err(ApiError(StatusCode::CONFLICT, _))));
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 

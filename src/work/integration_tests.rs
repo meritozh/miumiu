@@ -237,11 +237,11 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let review = wait_for(&f, id, WorkPhase::Reviewable).await;
     assert_eq!((model.request_count(), review.usage.total_tokens), (2, 160));
     assert!(rt.artifact(id, "forbidden-after-report", 1).is_err());
-    let calls = f.runtime.list_recent_tool_calls(20).await.unwrap();
-    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::Succeeded)).count(), 2);
-    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::RejectedBeforeDispatch)).count(), 2);
-    assert_eq!(calls.iter().filter(|c| c.outcome == Some(ToolOutcome::FailedNoEffect)).count(), 2);
-    assert!(calls.iter().all(|c| c.completed_at_ts.is_some()));
+    let rounds = rt.store.page::<ExecutionRound>(&format!("work/{id}/round/"), None, 50).unwrap().items;
+    let calls: Vec<_> = rounds.iter().flat_map(|round| rt.round_receipts(round).unwrap()).collect();
+    let ended = |outcome| calls.iter().filter(|c| c.outcome == Some(outcome)).count();
+    assert_eq!((rounds.len(), calls.len()), (2, 6));
+    assert_eq!((ended(ToolOutcome::Succeeded), ended(ToolOutcome::RejectedBeforeDispatch), ended(ToolOutcome::FailedNoEffect)), (2, 2, 2));
     command(&rt, &f, id, WorkUserAction::Accept { cycle_no: review.cycle_no, spec_revision: review.spec.revision, delivery_version: review.current_delivery.unwrap() });
     assert_eq!(f.view(id).phase, WorkPhase::Completed);
     driver.stop(Duration::from_secs(2)).await.unwrap();

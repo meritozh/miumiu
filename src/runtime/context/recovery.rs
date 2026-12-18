@@ -31,6 +31,15 @@ pub(super) fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
     }
 }
 
+pub(super) fn history_outcome(outcome: RuntimeOutcome) -> ToolOutcome {
+    match outcome {
+        RuntimeOutcome::Succeeded => ToolOutcome::Succeeded,
+        RuntimeOutcome::RejectedBeforeDispatch => ToolOutcome::RejectedBeforeDispatch,
+        RuntimeOutcome::FailedNoEffect => ToolOutcome::FailedNoEffect,
+        RuntimeOutcome::EffectUnknown => ToolOutcome::EffectUnknown,
+    }
+}
+
 pub(super) fn message_to_conversation_status(status: MessageStatus) -> ConversationStatus {
     match status {
         MessageStatus::Completed => ConversationStatus::Completed,
@@ -180,65 +189,6 @@ impl ContextCoordinator {
                 None => return Ok(view),
             }
         }
-    }
-
-    pub(crate) async fn tool_view(
-        &self,
-        mut call: crate::runtime::store::ToolCallEntry,
-    ) -> anyhow::Result<crate::runtime::store::ToolCallEntry> {
-        let session = call.session_id.clone();
-        let id = call.tool_call_id.clone();
-        let (original_call, original_result) = self
-            .call(self.access(None, Actor::System), move |store| {
-                store.tool_history(&session, &id)
-            })
-            .await?;
-        if original_call.is_none() {
-            return Ok(call);
-        }
-        call.arguments_json = None;
-        call.result_json = None;
-        for header in [original_call, original_result].into_iter().flatten() {
-            // A content-free result adds nothing to the outcome already recorded.
-            if header.payload.bytes == 0 {
-                continue;
-            }
-            let value = match self.event_value(&header).await {
-                Ok(v) => v,
-                Err(error) if unavailable(&error) => {
-                    call.error = Some("original context is unavailable".into());
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            if let Some(event) = value.and_then(|v| serde_json::from_value::<AgentEvent>(v).ok()) {
-                match event {
-                    AgentEvent::ToolStart { arguments, .. } => {
-                        call.arguments_json = Some(arguments.to_string());
-                    }
-                    AgentEvent::ToolEnd { result, outcome, error, .. } => {
-                        call.result_json = Some(result);
-                        call.outcome = Some(outcome);
-                        call.error = error;
-                        call.status = if outcome.is_success() { "completed" } else { "failed" }.into();
-                    }
-                    _ => {}
-                }
-            } else if matches!(
-                header.history.as_ref().map(|h| &h.kind),
-                Some(HistoryKind::ToolResult { .. })
-            ) {
-                call.result_json = Some(
-                    serde_json::json!({
-                        "source": header.pin,
-                        "original_bytes": header.payload.bytes,
-                        "read": "paged original"
-                    })
-                    .to_string(),
-                );
-            }
-        }
-        Ok(call)
     }
 
     /// Reconstruct a protocol-valid working view. Reads originals only.
