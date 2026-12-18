@@ -188,7 +188,9 @@ async fn run_chat(
         submission.reply_to_item_id = reply_to_override;
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                print_turn_until_done(&client, &session_id, events).await?;
+                if print_turn_until_done(&client, &session_id, events).await? == TurnEnd::Cancelled {
+                    exit_interrupted();
+                }
             }
             daemon_client::ChatResponse::Existing(_) => {
                 anyhow::bail!("unexpected replay receipt for new chat turn");
@@ -207,7 +209,17 @@ async fn run_chat(
     loop {
         print!("you> ");
         io::stdout().flush()?;
-        let Some(line) = stdin.next_line().await? else { break };
+        // Once a turn has listened for Ctrl-C the default handler is gone, so the
+        // prompt handles it too.
+        let line = tokio::select! {
+            line = stdin.next_line() => line?,
+            signal = tokio::signal::ctrl_c() => {
+                signal?;
+                println!();
+                exit_interrupted();
+            }
+        };
+        let Some(line) = line else { break };
         let input = line.trim();
         if input.is_empty() {
             continue;
@@ -718,34 +730,48 @@ async fn run_log(subcommand: LogCommands) -> Result<()> {
     if turns_only { print_json(&logs.turns) } else { print_json(&logs.tools) }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TurnEnd {
+    Finished,
+    Cancelled,
+}
+
+/// Exits the way an interrupted command does. The pending stdin read runs on a
+/// blocking thread that cannot be cancelled, so returning through the runtime could
+/// hang until Enter is pressed.
+fn exit_interrupted() -> ! {
+    let _ = io::stdout().flush();
+    std::process::exit(130);
+}
+
 /// Prints one streamed turn. The first Ctrl-C asks the daemon to cancel the turn and
-/// keeps printing until it ends, which leaves an interactive chat running; a second
-/// one gives up on the turn, since listening for Ctrl-C replaces the default handler
-/// that would have exited.
+/// keeps printing until it ends; a second one stops waiting and exits.
 async fn print_turn_until_done(
     client: &daemon_client::DaemonClient,
     session_id: &str,
     events: daemon_client::OwnedAgentEvents,
-) -> Result<()> {
+) -> Result<TurnEnd> {
     let output = print_daemon_agent_output(events);
     tokio::pin!(output);
     tokio::select! {
-        result = &mut output => return result,
+        result = &mut output => return result.map(|()| TurnEnd::Finished),
         signal = tokio::signal::ctrl_c() => signal?,
     }
     eprintln!("\n[cancelling the turn; press Ctrl-C again to stop waiting]");
     client.cancel_chat(session_id).await?;
     tokio::select! {
-        result = &mut output => {
+        result = &mut output => match result {
+            Ok(()) => Ok(TurnEnd::Finished),
             // A turn the user cancelled ends with the daemon's error event.
-            if let Err(error) = result {
+            Err(error) => {
                 eprintln!("[turn cancelled: {error:#}]");
+                Ok(TurnEnd::Cancelled)
             }
-            Ok(())
-        }
+        },
         signal = tokio::signal::ctrl_c() => {
             signal?;
-            anyhow::bail!("stopped waiting for the cancelled turn")
+            eprintln!("[stopped waiting for the cancelled turn]");
+            exit_interrupted();
         }
     }
 }
