@@ -1012,7 +1012,7 @@ mod tests {
     use std::path::Path;
     use crate::tools::types::{Tool, ToolHandler, ToolInvocationContext};
     use miumiu_contracts::prompt::PromptRequest;
-    use miumiu_contracts::tool::{MemoryExposureContract, ToolEffectContract};
+    use miumiu_contracts::tool::ToolEffectContract;
     use serde_json::json;
 
     struct Echo;
@@ -1044,7 +1044,6 @@ mod tests {
                     output_schema: json!({"type":"object"}),
                     feature: feature.clone(),
                     effect: ToolEffectContract::read_only(),
-                    memory_exposure: MemoryExposureContract::none(),
                     distillable: false,
                     handler: Arc::new(Echo),
                 },

@@ -123,7 +123,6 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
             tool_call_id: call_id.clone(),
             arguments: start_args,
             effect_contract: tool.effect,
-            memory_exposure: tool.memory_exposure.clone(),
         },
         Vec::new(),
     )
@@ -314,7 +313,7 @@ pub fn list_tool_definitions(
 mod tests {
     use super::*;
     use crate::features::{FeatureId, WORKSPACE_READ, WORKSPACE_WRITE};
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolHandler};
+    use crate::tools::types::{ToolEffectContract, ToolHandler};
     use std::sync::Mutex as StdMutex;
 
     fn make_tool(name: &str, schema: serde_json::Value, effect: ToolEffectContract, handler: Arc<dyn ToolHandler>) -> Tool {
@@ -325,7 +324,6 @@ mod tests {
             output_schema: serde_json::json!({"type": "object"}),
             feature: FeatureId::new(WORKSPACE_READ).unwrap(),
             effect,
-            memory_exposure: MemoryExposureContract::json_pointers(vec!["/x".into()], vec!["/echoed/x".into()], vec![], 256).unwrap(),
             distillable: false,
             handler,
         }
@@ -403,7 +401,7 @@ mod tests {
         call_snapshot(&snap, "wr_fail", "{}", None, Some(&tx)).await;
 
         let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
-        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { tool_name, memory_exposure, .. } if tool_name == "echo" && memory_exposure.argument_fields() == ["/x"])));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStart { tool_name, arguments, .. } if tool_name == "echo" && arguments["x"] == 1)));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { tool_name, outcome: ToolOutcome::FailedNoEffect, .. } if tool_name == "ro_fail")));
         assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolEnd { tool_name, outcome: ToolOutcome::EffectUnknown, .. } if tool_name == "wr_fail")));
     }

@@ -3,7 +3,7 @@
 //! Memories are not readable here; recall puts them ahead of the request.
 use super::*;
 use crate::tools::types::{
-    DerivedToolOutput, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler,
+    DerivedToolOutput, Tool, ToolEffectContract, ToolHandler,
     ToolInvocationContext,
 };
 use serde_json::{json, Map, Value};
@@ -195,7 +195,6 @@ impl ContextCoordinator {
             output_schema: serde_json::json!({}),
             feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id"),
             effect: ToolEffectContract::read_only(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(ContextTool(self.clone())),
         }

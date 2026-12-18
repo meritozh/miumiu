@@ -698,7 +698,6 @@ mod tests {
                     tool_call_id: "tc_1".into(),
                     arguments: serde_json::json!({}),
                     effect_contract: crate::tools::types::ToolEffectContract::pure(),
-                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                 },
                 AgentEvent::ToolEnd {
                     tool_name: "echo".into(),

@@ -165,7 +165,7 @@ pub(crate) async fn snapshot(
     scope: crate::features::FeatureScopeId,
     features: &crate::features::FeatureSnapshot,
 ) -> Result<crate::tools::registry::ToolSetSnapshot> {
-    use crate::tools::types::{MemoryExposureContract, Tool, ToolEffectContract};
+    use crate::tools::types::{Tool, ToolEffectContract};
     let checkout = std::sync::Arc::new(Checkout::open(path).await?);
     ensure!(
         checkout.commit == revision,
@@ -194,7 +194,6 @@ pub(crate) async fn snapshot(
             output_schema: json!({"type":"object"}),
             feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ)?,
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: std::sync::Arc::new(PinnedRead {
                 name,

@@ -16,7 +16,7 @@ use crate::runtime::execution::ExecutionHandle;
 use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
-    GraphToolInvocationContext, MemoryExposureContract, ToolEffectContract, ToolInvocationContext,
+    GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext,
     ToolOutcome,
 };
 use mmdb::context::{HistoryKind, RecordPin, ToolOutcome as SavedToolOutcome};
@@ -421,7 +421,6 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
                 &name,
                 &request.input,
                 effect,
-                MemoryExposureContract::none(),
             )
             .await
             .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?;
@@ -708,14 +707,12 @@ pub(crate) async fn record_durable_tool_start(
     tool_name: &str,
     arguments: &Value,
     effect_contract: ToolEffectContract,
-    memory_exposure: MemoryExposureContract,
 ) -> Result<(), (&'static str, anyhow::Error)> {
     let encoded = serde_json::to_value(AgentEvent::ToolStart {
         tool_call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
         arguments: arguments.clone(),
         effect_contract,
-        memory_exposure,
     })
     .map_err(|e| ("context_encode", e.into()))?;
     context
@@ -1168,7 +1165,6 @@ mod tests {
             tool_call_id: "delegate-call".into(),
             arguments: arguments.clone(),
             effect_contract: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: MemoryExposureContract::none(),
         })
         .await
         .unwrap();

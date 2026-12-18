@@ -145,7 +145,6 @@ fn imported_tool(manager: Arc<McpClientManager>, tool: &McpToolInfo) -> Tool {
         // Treat every imported tool as an arbitrary write until the
         // protocol metadata can make a narrower declaration.
         effect: ToolEffectContract::non_idempotent_write(),
-        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         distillable: false,
         handler: Arc::new(handler),
     }
@@ -185,7 +184,6 @@ mod tests {
             output_schema: serde_json::json!({}),
             feature: FeatureId::new(EXTENSION_MCP).unwrap(),
             effect: ToolEffectContract::pure(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(Handler),
         }

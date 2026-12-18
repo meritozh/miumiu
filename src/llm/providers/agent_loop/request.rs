@@ -77,15 +77,7 @@ impl FrozenStep {
         let execution_tools = tools.map(|set| {
             set.list_tools()
                 .into_iter()
-                .map(|t| {
-                    (
-                        t.name,
-                        t.feature,
-                        t.output_schema,
-                        t.effect,
-                        t.memory_exposure,
-                    )
-                })
+                .map(|t| (t.name, t.feature, t.output_schema, t.effect))
                 .collect::<Vec<_>>()
         });
         let binding = json!({

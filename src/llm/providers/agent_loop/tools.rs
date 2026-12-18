@@ -123,7 +123,6 @@ async fn run_one(
                 tool_call_id: id.into(),
                 arguments: call.arguments.clone(),
                 effect_contract: tool.as_ref().map(|t| t.effect).unwrap_or_default(),
-                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             },
         )
         .await?;

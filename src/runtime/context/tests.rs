@@ -8,7 +8,7 @@ use crate::llm::types::{ImageSource, StopReason};
 use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
 use crate::runtime::run::RunKind;
 use crate::tools::registry::ToolRegistry;
-use crate::tools::types::{MemoryExposureContract, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_contracts::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
     ModelStream,
@@ -142,7 +142,6 @@ fn registry(bytes: usize, calls: Arc<AtomicUsize>) -> TestRegistry {
         output_schema: json!({}),
         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
         effect: ToolEffectContract::read_only(),
-        memory_exposure: MemoryExposureContract::none(),
         distillable: false,
         handler: Arc::new(Echo { calls, bytes }),
     });
@@ -307,7 +306,6 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
             tool_call_id: id.into(),
             arguments: json!({"id":id}),
             effect_contract: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: MemoryExposureContract::none(),
         };
         // A native turn whose first record is its call; the process dies mid-turn.
         let mark = if id == "finished-call" { TurnMark::Open { kind: TurnKind::Chat } } else { TurnMark::Continue };
@@ -348,7 +346,7 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     let src = emit_assistant(&purged, "erase").await;
     purged.emit(AgentEvent::ToolStart {
         tool_name: "echo".into(), tool_call_id: "orphan".into(), arguments: json!({"x":1}),
-        effect_contract: ToolEffectContract::default(), memory_exposure: MemoryExposureContract::none(),
+        effect_contract: ToolEffectContract::default(),
     }).await.unwrap();
     coordinator.database.context(coordinator.access(None, Actor::User)).unwrap().purge(OperationId::new(), src).unwrap();
 
@@ -365,7 +363,7 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
         message_id: None, call_id: "deep".into(), tool_name: "echo".into(),
     }, serde_json::to_value(AgentEvent::ToolStart {
         tool_name: "echo".into(), tool_call_id: "deep".into(), arguments: json!({}),
-        effect_contract: ToolEffectContract::default(), memory_exposure: MemoryExposureContract::none(),
+        effect_contract: ToolEffectContract::default(),
     }).unwrap(), vec![pin]).await.unwrap();
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
@@ -396,7 +394,7 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
         .unwrap();
     deep_turn.emit(AgentEvent::ToolStart {
         tool_name: "echo".into(), tool_call_id: "copied".into(), arguments: json!({}),
-        effect_contract: ToolEffectContract::default(), memory_exposure: MemoryExposureContract::none(),
+        effect_contract: ToolEffectContract::default(),
     }).await.unwrap();
     // A content-free result, as a close writes for a call it cannot depend on.
     coordinator.database.context(coordinator.access(Some(&deep_fork), Actor::System)).unwrap().append_history(
@@ -424,7 +422,7 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     let (tmp, coordinator) = coordinator();
     let start = |id: &str| AgentEvent::ToolStart {
         tool_name: "echo".into(), tool_call_id: id.into(), arguments: json!({"id": id}),
-        effect_contract: ToolEffectContract::non_idempotent_write(), memory_exposure: MemoryExposureContract::none(),
+        effect_contract: ToolEffectContract::non_idempotent_write(),
     };
     // A chat turn the process died in, mid-answer and after dispatching a call.
     let crashed = turn(&coordinator, "crashed").await;
@@ -575,7 +573,7 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
     let cp_frag = emit_assistant(&tp, "withdraw-secret").await;
     let call_pin = tp.emit_receipt_with_sources(AgentEvent::ToolStart {
         tool_name: "echo".into(), tool_call_id: "pcall".into(), arguments: json!({"secret":"private-call-copy"}),
-        effect_contract: ToolEffectContract::default(), memory_exposure: MemoryExposureContract::none(),
+        effect_contract: ToolEffectContract::default(),
     }, Vec::new()).await.unwrap();
     tp.emit(AgentEvent::ToolEnd {
         tool_name: "echo".into(), tool_call_id: "pcall".into(), result: "ok".into(), success: true,
@@ -1035,7 +1033,6 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
             tool_name: "read".into(),
             arguments: json!({"path": "theme.json"}),
             effect_contract: crate::tools::types::ToolEffectContract::read_only(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         })
         .await
         .unwrap();
@@ -1226,7 +1223,6 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
             tool_name: "read_file".into(),
             arguments: json!({"path": "rotation.toml"}),
             effect_contract: crate::tools::types::ToolEffectContract::read_only(),
-            memory_exposure: crate::tools::types::MemoryExposureContract::none(),
         })
         .await
         .unwrap();

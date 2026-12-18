@@ -269,7 +269,6 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     round_turn.emit(crate::agent::types::AgentEvent::ToolStart {
         tool_name: "work_save_artifact".into(), tool_call_id: "dangling".into(), arguments: json!({}),
         effect_contract: crate::tools::types::ToolEffectContract::non_idempotent_write(),
-        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
     }).await.unwrap();
     drop(round_turn);
     let h = start.scope.handle();

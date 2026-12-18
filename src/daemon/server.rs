@@ -794,7 +794,7 @@ async fn execute_tool_request(
     };
     runtime
         .context
-        .begin_direct_tool(&run, &request.tool, &request.input, tool.effect, tool.memory_exposure.clone())
+        .begin_direct_tool(&run, &request.tool, &request.input, tool.effect)
         .await
         .map_err(|e| ApiError::internal("recordToolStart", &e))?;
     let context = ToolInvocationContext::new(session.feature_scope(), features)
@@ -2754,7 +2754,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn large_tool_and_text_sse_keep_completion_and_exact_original_pages() {
-        use crate::tools::types::{MemoryExposureContract, ToolEffectContract};
+        use crate::tools::types::ToolEffectContract;
         let (temp, runtime) = transport_test_runtime().await;
         let original = "原文\n".repeat(300_000);
         assert!(original.len() > 2 * 1024 * 1024);
@@ -2791,7 +2791,7 @@ mod tests {
         let start = AgentEvent::ToolStart {
             tool_name: "read".into(), tool_call_id: "large-arguments".into(),
             arguments: json!({ "path": "large.txt", "note": "x".repeat(2 * 1024 * 1024) }),
-            effect_contract: ToolEffectContract::read_only(), memory_exposure: MemoryExposureContract::none(),
+            effect_contract: ToolEffectContract::read_only(),
         };
         let run = RunContext::external("default", "transport-sse", runtime.feature_snapshot());
         runtime
@@ -3110,7 +3110,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_direct_tool_operation_returns_what_history_recorded() {
-        use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+        use crate::tools::types::{ToolEffectContract, ToolOutcome};
         let (_temp, _paths, runtime) = default_bundle_runtime().await;
         std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
         let request = |op: &str| ToolExecuteRequest {
@@ -3127,7 +3127,7 @@ mod tests {
                 claim_operation(&runtime, "daemon.tool_operations", op, &request(op)).unwrap();
                 let run = RunContext::external("default", op, runtime.feature_snapshot());
                 runtime.context
-                    .begin_direct_tool(&run, "read", &request(op).input, ToolEffectContract::read_only(), MemoryExposureContract::none())
+                    .begin_direct_tool(&run, "read", &request(op).input, ToolEffectContract::read_only())
                     .await
                     .unwrap();
             }

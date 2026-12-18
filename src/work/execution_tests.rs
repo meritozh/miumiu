@@ -49,7 +49,6 @@ fn read_tool(name: &str, handler: Arc<dyn ToolHandler>) -> Tool {
         output_schema: json!({}),
         feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
         effect: ToolEffectContract::read_only(),
-        memory_exposure: MemoryExposureContract::none(),
         distillable: false,
         handler,
     }

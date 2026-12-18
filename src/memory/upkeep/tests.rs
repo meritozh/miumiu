@@ -68,7 +68,6 @@ fn tool(name: &str, distillable: bool) -> Tool {
         output_schema: serde_json::json!({}),
         feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).unwrap(),
         effect: ToolEffectContract::read_only(),
-        memory_exposure: Default::default(),
         distillable,
         handler: Arc::new(Noop),
     }
@@ -128,7 +127,6 @@ impl Fixture {
                 tool_call_id: id.clone(),
                 arguments: serde_json::json!({}),
                 effect_contract: ToolEffectContract::read_only(),
-                memory_exposure: Default::default(),
             })
             .await
             .unwrap();

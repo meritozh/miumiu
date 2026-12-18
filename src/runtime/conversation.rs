@@ -621,7 +621,7 @@ fn now_u64() -> u64 {
 mod tests {
     use super::*;
     use miumiu_contracts::llm::StopReason;
-    use miumiu_core::tool::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+    use miumiu_core::tool::{ToolEffectContract, ToolOutcome};
 
     fn projector() -> ConversationProjector {
         ConversationProjector::new(ConversationTurnRecord::new("session", "run", RunKind::Chat, "hello"))
@@ -662,14 +662,12 @@ mod tests {
             tool_call_id: "call-1".into(),
             arguments: serde_json::json!({"path": "one"}),
             effect_contract: ToolEffectContract::read_only(),
-            memory_exposure: MemoryExposureContract::none(),
         });
         projector.apply_agent_event(AgentEvent::ToolStart {
             tool_name: "grep".into(),
             tool_call_id: "call-2".into(),
             arguments: serde_json::json!({"pattern": "two"}),
             effect_contract: ToolEffectContract::read_only(),
-            memory_exposure: MemoryExposureContract::none(),
         });
         projector.apply_agent_event(AgentEvent::ToolEnd {
             tool_name: "grep".into(),
@@ -716,7 +714,6 @@ mod tests {
             tool_call_id: "call".into(),
             arguments: serde_json::json!({"command": "false"}),
             effect_contract: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: MemoryExposureContract::none(),
         });
         failed.apply_agent_event(AgentEvent::Error { message: "provider failed".into() });
         assert_eq!(failed.turn().status, ConversationStatus::Failed);

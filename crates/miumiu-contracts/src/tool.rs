@@ -1,6 +1,6 @@
 //! Built-in tools receive a cancellation check. The host retains execution
 //! leases, provenance, idempotency receipts and the final dispatch decision.
-pub use miumiu_core::tool::{MemoryExposureContract, ToolEffectContract};
+pub use miumiu_core::tool::ToolEffectContract;
 use miumiu_core::FeatureId;
 
 /// A single tool: schema, owning feature, effect metadata, and handler.
@@ -18,7 +18,6 @@ pub struct Tool<H> {
     pub output_schema: serde_json::Value,
     pub feature: FeatureId,
     pub effect: ToolEffectContract,
-    pub memory_exposure: MemoryExposureContract,
     /// Whether the memory distiller may learn knowledge from this tool's
     /// results. Off unless the tool says so; only reading the public web does.
     pub distillable: bool,
@@ -33,7 +32,6 @@ impl<H> std::fmt::Debug for Tool<H> {
             .field("output_schema", &self.output_schema)
             .field("feature", &self.feature)
             .field("effect", &self.effect)
-            .field("memory_exposure", &self.memory_exposure)
             .field("distillable", &self.distillable)
             .finish()
     }

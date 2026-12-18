@@ -1795,7 +1795,7 @@ mod tests {
     use crate::llm::router::LlmRouterTrait;
     use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, StopReason};
     use crate::runtime::run::RunStatus;
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+    use crate::tools::types::{ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
     use miumiu_contracts::model::ModelMessage;
     use std::sync::atomic::Ordering;
@@ -1832,7 +1832,6 @@ mod tests {
                                 tool_call_id: "tool-outcome-1".into(),
                                 arguments: serde_json::json!({"title": "Lunch"}),
                                 effect_contract: ToolEffectContract::idempotent_write().with_idempotency_key_support(),
-                                memory_exposure: MemoryExposureContract::none(),
                             },
                             AgentEvent::ToolEnd {
                                 tool_name: "calendar.create".into(),
@@ -2116,7 +2115,7 @@ mod tests {
             active.emit(AgentEvent::ToolStart {
                 tool_name: "write_once".into(), tool_call_id: id.into(),
                 arguments: serde_json::json!({"operation": id}),
-                effect_contract: ToolEffectContract::non_idempotent_write(), memory_exposure: MemoryExposureContract::none(),
+                effect_contract: ToolEffectContract::non_idempotent_write(),
             }).await.unwrap();
         }
         runtime.context.append(&run, format!("{}:tool:native-finished:result", run.run_id),

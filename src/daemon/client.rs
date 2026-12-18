@@ -726,7 +726,6 @@ fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent>
                 tool_call_id: p.tool_call_id,
                 arguments: p.arguments,
                 effect_contract: p.effect_contract,
-                memory_exposure: crate::tools::types::MemoryExposureContract::none(),
             }
         }
         "tool_end" => {

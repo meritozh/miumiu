@@ -5,7 +5,7 @@
 use super::*;
 use crate::agent::types::AgentEvent;
 use crate::runtime::conversation::ConversationStatus;
-use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolResult};
+use crate::tools::types::{ToolEffectContract, ToolResult};
 
 const INTERRUPTED: &str = "tool operation ended before its result was recorded";
 const RESULT_UNAVAILABLE: &str = "the recorded result of this tool operation is no longer available";
@@ -55,14 +55,12 @@ impl ContextCoordinator {
         tool_name: &str,
         input: &Value,
         effect_contract: ToolEffectContract,
-        memory_exposure: MemoryExposureContract,
     ) -> anyhow::Result<()> {
         let call = AgentEvent::ToolStart {
             tool_name: tool_name.to_owned(),
             tool_call_id: run.run_id.clone(),
             arguments: input.clone(),
             effect_contract,
-            memory_exposure,
         };
         self.append_marked(
             run,

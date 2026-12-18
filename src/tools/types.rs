@@ -254,7 +254,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn effect_and_exposure_contracts_enforce_invariants() {
+    fn effect_contracts_enforce_invariants() {
         let effect = ToolEffectContract::default();
         assert_eq!((effect.effect_class, effect.effect_class.is_retry_safe(), effect.supports_idempotency_key), (EffectClass::NonIdempotentWrite, false, false));
 
@@ -268,14 +268,5 @@ mod tests {
         assert!(!ToolEffectContract::non_idempotent_write().accepts_graph_declaration(EffectClass::ReadOnly));
         assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::read_only()), ToolOutcome::FailedNoEffect);
         assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()), ToolOutcome::EffectUnknown);
-
-        assert!(MemoryExposureContract::default().argument_fields().is_empty());
-        for bad in [vec!["".into()], vec!["/a~2b".into()], vec!["/same".into(), "/same".into()], vec![format!("/{}", "x".repeat(MAX_MEMORY_EXPOSURE_POINTER_BYTES))]] {
-            assert!(MemoryExposureContract::json_pointers(bad, vec![], vec![], 128).is_err());
-        }
-        assert!(MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], 0).is_err());
-        assert!(MemoryExposureContract::json_pointers(vec!["/safe".into()], vec![], vec![], MAX_MEMORY_EXPOSURE_BYTES + 1).is_err());
-        let ok = MemoryExposureContract::json_pointers(vec!["/place".into(), "/a~1b".into()], vec!["/weather/summary".into()], vec!["/code".into()], 512).unwrap();
-        assert_eq!((ok.schema_version(), ok.max_bytes()), (MEMORY_EXPOSURE_SCHEMA_VERSION, 512));
     }
 }

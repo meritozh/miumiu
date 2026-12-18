@@ -1246,7 +1246,6 @@ mod tests {
                     output_schema: json!({"type": "object"}),
                     feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                     effect: ToolEffectContract::pure(),
-                    memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                     distillable: false,
                     handler: Arc::new(EchoHandler),
                 },
@@ -1695,7 +1694,6 @@ mod tests {
                         output_schema: json!({"type":"object"}),
                         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                         effect: ToolEffectContract::pure(),
-                        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         distillable: false,
                         handler: Arc::new(EchoHandler),
                     },
@@ -1717,7 +1715,6 @@ mod tests {
                         output_schema: json!({"type":"object"}),
                         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                         effect: ToolEffectContract::pure(),
-                        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
                         distillable: false,
                         handler: Arc::new(ReplaceDuringCall {
                             registry: registry.clone(),

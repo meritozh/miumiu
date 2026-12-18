@@ -577,7 +577,7 @@ mod tests {
     use crate::features::{
         FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, WORKSPACE_READ,
     };
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolHandler};
+    use crate::tools::types::{ToolEffectContract, ToolHandler};
     use serde_json::json;
 
     struct Echo;
@@ -601,7 +601,6 @@ mod tests {
             output_schema: json!({"type": "object"}),
             feature: FeatureId::new(WORKSPACE_READ).unwrap(),
             effect: ToolEffectContract::read_only(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(Echo),
         }

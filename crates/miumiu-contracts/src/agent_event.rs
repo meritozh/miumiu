@@ -47,7 +47,6 @@ pub enum AgentEvent {
         tool_call_id: String,
         arguments: serde_json::Value,
         effect_contract: miumiu_core::tool::ToolEffectContract,
-        memory_exposure: miumiu_core::tool::MemoryExposureContract,
     },
     ToolEnd {
         tool_name: String,

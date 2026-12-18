@@ -176,7 +176,6 @@ impl AttemptCoordinator {
             output_schema: json!({"type":"object"}),
             feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).expect("static feature"),
             effect: miumiu_contracts::tool::ToolEffectContract::read_only(),
-            memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(ReadEvidence(Arc::downgrade(self))),
         }

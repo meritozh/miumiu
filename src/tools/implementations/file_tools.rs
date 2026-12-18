@@ -1,7 +1,7 @@
 use crate::rooted_file::PinnedTarget;
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use miumiu_contracts::tool::{MemoryExposureContract, PreparedEffect};
+use miumiu_contracts::tool::PreparedEffect;
 use miumiu_core::profiles::{FeatureId, WORKSPACE_READ, WORKSPACE_WRITE};
 use std::io::Read;
 use std::path::Path;
@@ -385,7 +385,6 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(ReadHandler {
                 sandbox: sandbox.clone(),
@@ -409,7 +408,6 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(WriteHandler {
                 approved: None,
@@ -435,7 +433,6 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_WRITE).expect("static feature id is valid"),
             effect: ToolEffectContract::non_idempotent_write(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(EditHandler {
                 approved: None,
@@ -465,7 +462,6 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(GlobHandler {
                 sandbox: sandbox.clone(),
@@ -502,7 +498,6 @@ pub fn file_tools(sandbox: Arc<Sandbox>) -> Vec<Tool> {
             }),
             feature: FeatureId::new(WORKSPACE_READ).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            memory_exposure: MemoryExposureContract::none(),
             distillable: false,
             handler: Arc::new(GrepHandler { sandbox }),
         },
