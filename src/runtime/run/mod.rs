@@ -68,14 +68,6 @@ impl RunEngine {
             .collect()
     }
 
-    pub fn tool_receipts(
-        &self,
-        run: &str,
-        after: Option<&[u8]>,
-    ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)> {
-        self.store.tool_receipts(run, after)
-    }
-
     pub async fn begin(&self, context: RunContext) -> anyhow::Result<RunGuard> {
         anyhow::ensure!(
             context.work.is_none() && context.kind != RunKind::Work,

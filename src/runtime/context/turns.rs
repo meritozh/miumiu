@@ -72,6 +72,51 @@ fn ended_status(status: RunStatus) -> Option<ConversationStatus> {
 pub(super) const UNPAIRED_CALL: &str =
     "the turn ended before this call recorded its result; reconcile the existing effect before retrying";
 
+/// One tool call of a turn: who was called, and how it ended once it has a result.
+#[cfg(feature = "feature-work")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallReceipt {
+    pub id: String,
+    pub name: String,
+    /// `None` while the call has no result.
+    pub outcome: Option<crate::tools::types::ToolOutcome>,
+}
+
+/// The tool calls recorded in the turn of `run` in `session`, in call identity
+/// order, read from the turn's call index alone.
+#[cfg(feature = "feature-work")]
+pub(crate) fn turn_receipts(store: &ContextStore<'_>, session: &str, run: &str) -> anyhow::Result<Vec<CallReceipt>> {
+    turn_calls(store, session, run)?
+        .into_iter()
+        .map(|call| {
+            let Some(HistoryEntry { kind: HistoryKind::ToolCall { tool_name, .. }, .. }) = call.call.history else {
+                anyhow::bail!("a turn's call index references a record that is not a tool call");
+            };
+            let outcome = match call.result.and_then(|result| result.history) {
+                None => None,
+                Some(HistoryEntry { kind: HistoryKind::ToolResult { outcome, .. }, .. }) => {
+                    Some(super::recovery::runtime_outcome(outcome))
+                }
+                Some(_) => anyhow::bail!("a call's result index references a record that is not a tool result"),
+            };
+            Ok(CallReceipt { id: call.call_id, name: tool_name, outcome })
+        })
+        .collect()
+}
+
+fn turn_calls(store: &ContextStore<'_>, session: &str, run: &str) -> ContextResult<Vec<TurnCall>> {
+    let mut calls = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = store.turn_calls(session, run, after.as_deref(), 100)?;
+        calls.extend(page.calls);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(calls),
+        }
+    }
+}
+
 /// Gives each call of the run's open turn that has no result an `EffectUnknown`
 /// result, written under the call's own provenance so it continues the same
 /// turn. A call whose original is unavailable, or at the dependency depth
@@ -79,17 +124,11 @@ pub(super) const UNPAIRED_CALL: &str =
 /// Returns the settled call identities.
 fn settle_unpaired_calls(database: &Database, session: &str, run: &str) -> anyhow::Result<Vec<String>> {
     let reader = database.context(ContextAccess::new(OWNER, Actor::System))?;
-    let mut unpaired = Vec::new();
-    let mut after: Option<String> = None;
-    loop {
-        let page = reader.turn_calls(session, run, after.as_deref(), 100)?;
-        unpaired.extend(page.calls.into_iter().filter(|c| c.result.is_none()).map(|c| c.call));
-        match page.next {
-            Some(next) => after = Some(next),
-            None => break,
-        }
-    }
-    unpaired.iter().map(|call| settle_call(database, call)).collect()
+    turn_calls(&reader, session, run)?
+        .into_iter()
+        .filter(|call| call.result.is_none())
+        .map(|call| settle_call(database, &call.call))
+        .collect()
 }
 
 fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<String> {

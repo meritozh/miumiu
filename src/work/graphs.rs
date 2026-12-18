@@ -687,27 +687,18 @@ impl super::WorkRuntime {
                 .iter()
                 .filter(|r| r.binding.cycle_no == state.cycle_no)
             {
-                let mut cursor = None;
-                loop {
-                    let (calls, next) = self
-                        .runtime
-                        .tool_receipts(&round.run_id, cursor.as_deref())
-                        .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-                    for call in calls.into_iter().filter(|c| {
-                        !c.terminal || c.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown)
-                    }) {
-                        if call.id != owner.invocation_id
-                            || round.run_id != owner.root_run_id
-                            || !matches!(call.name.as_str(), "delegate" | "work_graph")
-                        {
-                            return Ok(false);
-                        }
-                        matched = true;
+                for call in self
+                    .round_receipts(round)?
+                    .into_iter()
+                    .filter(|c| c.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown))
+                {
+                    if call.id != owner.invocation_id
+                        || round.run_id != owner.root_run_id
+                        || !matches!(call.name.as_str(), "delegate" | "work_graph")
+                    {
+                        return Ok(false);
                     }
-                    cursor = next;
-                    if cursor.is_none() {
-                        break;
-                    }
+                    matched = true;
                 }
             }
             round_cursor = page.next;

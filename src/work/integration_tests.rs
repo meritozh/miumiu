@@ -258,7 +258,14 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let report_tool = grants.iter().find(|t| t.tool.name == "work_request_input").unwrap().tool.handler.clone();
     let mut start = f2.work.claim_execution(&runs2, &reg, input.clone(), grants).unwrap().unwrap();
     let ctx2 = ContextCoordinator::new(f2.db.clone(), f2.runtime.clone()).unwrap();
-    ctx2.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
+    let round_turn = ctx2.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
+    // A call the round recorded but never saw end: its effect is unknown to the settlement.
+    round_turn.emit(crate::agent::types::AgentEvent::ToolStart {
+        tool_name: "work_save_artifact".into(), tool_call_id: "dangling".into(), arguments: json!({}),
+        effect_contract: crate::tools::types::ToolEffectContract::non_idempotent_write(),
+        memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+    }).await.unwrap();
+    drop(round_turn);
     let h = start.scope.handle();
     let inv = crate::tools::types::ToolInvocationContext::new(h.scope(), h.features()).with_run(input.run).with_execution(Some(h.clone())).with_invocation_id("stable-report");
     let payload = json!({"body":"saved","question":"Proceed?","choices":["Yes","No"],"processed_inputs":[1],"artifacts":[],"new_sources":[]});
@@ -274,6 +281,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let d2 = start_driver(&f2, &rt2, ctx2, runs2, reg, 1, m2.clone()).await;
     let v2 = f2.view(wid);
     assert!(v2.attention.is_none() && v2.current_delivery.is_none() && v2.recovery.contains(&RecoveryReason::Interrupted) && m2.request_count() == 0);
+    assert!(v2.recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", v2.recovery);
     d2.stop(Duration::from_secs(1)).await.unwrap();
 }
 

@@ -492,32 +492,21 @@ impl WorkDriver {
                         row.binding == round.binding && row.draft == **proposal
                     });
             let mut unknown = false;
-            let mut after = None;
-            loop {
-                let (calls, next) = self.runs.tool_receipts(run_id, after.as_deref())?;
-                for call in calls {
-                    use crate::tools::types::ToolOutcome;
-                    unknown |= !call.terminal
-                        || call.outcome.is_none()
-                        || call.outcome == Some(ToolOutcome::EffectUnknown);
-                    if call.terminal
-                        && call.outcome == Some(ToolOutcome::Succeeded)
-                        && matches!(
-                            call.name.as_str(),
-                            "work_report" | "work_request_input" | "work_graph" | "delegate"
-                        )
-                    {
-                        if let Some(report) = &report {
-                            report_succeeded |= self.runtime.context.matches_receipt(
-                                &format!("tool/{run_id}/{}/body", call.id),
-                                &report.draft.report,
-                            )?;
-                        }
+            for call in self.runtime.round_receipts(&round)? {
+                use crate::tools::types::ToolOutcome;
+                unknown |= call.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown);
+                if call.outcome == Some(ToolOutcome::Succeeded)
+                    && matches!(
+                        call.name.as_str(),
+                        "work_report" | "work_request_input" | "work_graph" | "delegate"
+                    )
+                {
+                    if let Some(report) = &report {
+                        report_succeeded |= self.runtime.context.matches_receipt(
+                            &format!("tool/{run_id}/{}/body", call.id),
+                            &report.draft.report,
+                        )?;
                     }
-                }
-                after = next;
-                if after.is_none() {
-                    break;
                 }
             }
             if unknown

@@ -1241,6 +1241,25 @@ impl WorkRuntime {
         Ok(())
     }
 
+    /// The tool calls a round's run made, from its turn in the session the round
+    /// was assigned to, each with its outcome once it has one.
+    pub(super) fn round_receipts(
+        &self,
+        round: &ExecutionRound,
+    ) -> WorkResult<Vec<crate::runtime::context::CallReceipt>> {
+        let binding = round.binding;
+        let assignment: Assignment = self.store.require(&format!(
+            "work/{}/assignment/{}",
+            binding.work_id, binding.assignment_id
+        ))?;
+        let context = self
+            .database
+            .context(self.access.clone())
+            .map_err(WorkError::SourceUnavailable)?;
+        crate::runtime::context::turn_receipts(&context, &assignment.session_id, &round.run_id)
+            .map_err(|e| WorkError::Corrupt(e.to_string()))
+    }
+
     pub(super) fn verify_execution_sources(
         &self,
         snapshot: &Snapshot,

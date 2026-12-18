@@ -32,7 +32,6 @@ const NS_RUNS: &str = "runtime.runs";
 const NS_PROJECTS: &str = "runtime.projects";
 
 pub use crate::runtime::run::ToolCallEntry;
-pub(crate) use crate::runtime::run::ToolReceiptFact;
 pub use miumiu_contracts::log::ChatTurnEntry;
 pub use miumiu_contracts::session::ProjectRecord;
 
@@ -522,35 +521,6 @@ impl RuntimeStore {
             return Ok(Some(context.tool_view(call.clone()).await?));
         }
         Ok(call)
-    }
-
-    pub(crate) fn tool_receipts(
-        &self,
-        turn_id: &str,
-        after: Option<&[u8]>,
-    ) -> anyhow::Result<(Vec<ToolReceiptFact>, Option<Vec<u8>>)> {
-        let prefix = scoped_prefix(turn_id);
-        anyhow::ensure!(after.is_none_or(|a| a.starts_with(&prefix)), "invalid tool receipt cursor");
-        let page = self.state.scan_page_after(NS_TOOL_CALLS_BY_TURN, &prefix, after, 50, 200)?;
-        let mut facts = Vec::new();
-        for index in page.entries {
-            let id: String = serde_json::from_value(index.value)?;
-            let call: ToolCallEntry = self
-                .get_state(NS_TOOL_CALLS, id.as_bytes())?
-                .ok_or_else(|| anyhow::anyhow!("tool receipt index has no call"))?;
-            anyhow::ensure!(call.turn_id == turn_id, "tool receipt belongs to another turn");
-            facts.push(ToolReceiptFact {
-                role: call
-                    .effect_contract
-                    .work_role
-                    .unwrap_or(crate::tools::types::WorkToolRole::Unknown),
-                id,
-                name: call.tool_name,
-                outcome: call.outcome,
-                terminal: call.completed_at_ts.is_some(),
-            });
-        }
-        Ok((facts, page.next_after))
     }
 
     /// Caches a turn's projection. A non-chat turn is also presented in history:
@@ -1208,8 +1178,6 @@ mod tests {
         assert_eq!((sessions.len(), sessions[0].session_id.as_str(), sessions[0].source.as_str()), (1, "session-1", "chat"));
         let receipt = reopened.get_tool_call("call-1").await.unwrap().unwrap();
         assert_eq!((receipt.effect_contract, receipt.memory_exposure, receipt.outcome, receipt.status.as_str()), (contract, memory_exposure, Some(ToolOutcome::EffectUnknown), "failed"));
-        let receipts: Vec<_> = reopened.tool_receipts("turn-1", None).unwrap().0.into_iter().filter(|r| r.outcome.is_some()).map(|r| r.id).collect();
-        assert_eq!(receipts, vec!["call-1"]);
 
         let assistant = RuntimeStore::conversation_source(reopened.state(), "session-1", "turn-1", "assistant-1").unwrap().unwrap();
         assert_eq!(RuntimeStore::resolve_source(reopened.state(), &assistant.session_id, &assistant.run_id, assistant.observed_state_revision, &assistant.source).unwrap(), b"I will remember");

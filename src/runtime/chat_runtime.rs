@@ -2323,7 +2323,9 @@ mod tests {
         let persisted_txt = ModelMessage::to_chat_messages(&runtime.context.restore_window("canonical-session").await.unwrap())
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
         assert!(persisted_txt.contains("What is my name?") && persisted_txt.contains("canonical answer") && !persisted_txt.contains("Context:"));
-        assert_eq!(runtime.store.tool_receipts(&run_id, None).unwrap().0.into_iter().filter(|r| r.outcome.is_some()).map(|r| r.id).collect::<Vec<_>>(), vec!["tool-outcome-1"]);
+        let calls = runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.turn_calls("canonical-session", &run_id, None, 10)).await.unwrap();
+        assert!(matches!(calls.calls.as_slice(), [call] if call.call_id == "tool-outcome-1"
+            && matches!(call.result.as_ref().and_then(|r| r.history.as_ref()).map(|h| &h.kind), Some(mmdb::context::HistoryKind::ToolResult { outcome: mmdb::context::ToolOutcome::Succeeded, .. }))));
 
         for reason in [StopReason::IterationLimit, StopReason::TokenBudget, StopReason::Deadline] {
             let sid = format!("budget-{reason}");

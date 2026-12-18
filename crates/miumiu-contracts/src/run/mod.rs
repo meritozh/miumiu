@@ -104,11 +104,3 @@ pub struct RecoveryReport {
     pub runs: usize,
     pub steps: usize,
 }
-
-pub struct ToolReceiptFact {
-    pub role: miumiu_core::tool::WorkToolRole,
-    pub id: String,
-    pub name: String,
-    pub outcome: Option<miumiu_core::tool::ToolOutcome>,
-    pub terminal: bool,
-}
