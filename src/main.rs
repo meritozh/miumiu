@@ -109,6 +109,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Service { subcommand } => run_service(subcommand).await,
         Commands::Config => run_config(),
+        Commands::Reset => run_reset(),
         Commands::Harness { data_root, subcommand } => {
             miumiu::transport::harness::run(&resolve_data_root(data_root)?, subcommand).await
         }
@@ -546,6 +547,27 @@ fn operation_observed_at_ms(operation_id: OperationId) -> Result<i64> {
 
 fn parse_ulid(value: &str, kind: &str) -> Result<ulid::Ulid> {
     value.parse::<ulid::Ulid>().with_context(|| format!("invalid {kind} ULID `{value}`"))
+}
+
+fn run_reset() -> Result<()> {
+    let paths = resolve_paths();
+    let status = service::service_status(&paths);
+    if status.running {
+        let owner = status.pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        anyhow::bail!("the miumiu service{owner} is running; stop it with `miumiu service stop` first");
+    }
+    println!(
+        "This sets all conversations, runs, Work and context records in {} aside and starts empty.\nConfig, skills and the workspace stay. The old state is moved under {}, not deleted.",
+        paths.state_dir, paths.retired_dir
+    );
+    print!("Type `reset` to continue: ");
+    io::stdout().flush()?;
+    let mut confirmation = String::new();
+    io::stdin().read_line(&mut confirmation)?;
+    anyhow::ensure!(confirmation.trim() == "reset", "nothing was reset");
+    let retired = miumiu::runtime::state_reset::retire_state(&paths)?;
+    println!("Old state moved to {}. Delete it when you no longer need it.", retired.display());
+    Ok(())
 }
 
 fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {

@@ -267,6 +267,7 @@ impl CoreComposition {
         };
         validate_bundle_config::<B>(&config)?;
 
+        crate::runtime::state_reset::check_store_formats(paths)?;
         let state = Arc::new(crate::runtime::store::open_state_store(&paths.runtime_store_dir)?);
         crate::work::validate_existing_storage(&state)?;
         let store = Arc::new(RuntimeStore::new(state));

@@ -20,6 +20,8 @@ pub struct RuntimePaths {
     pub catalog: String,
     /// The tools' workspace when the config names none.
     pub default_workspace: String,
+    /// State directories set aside by a reset, kept until the user deletes them.
+    pub retired_dir: String,
 }
 
 impl RuntimePaths {
@@ -53,12 +55,14 @@ impl RuntimePaths {
             catalog_dir: s(&catalog_dir),
             catalog: s(&catalog_dir.join("catalog.json")),
             default_workspace: s(&root_path.join("workspace")),
+            retired_dir: s(&root_path.join("retired")),
         }
     }
 
     /// Everything in the data root the daemon owns, which is all of it but the default
-    /// workspace: config with API keys, stores and capabilities, pid and logs, runtime
-    /// data, and the agent, skill, hook, and catalog definitions the daemon executes.
+    /// workspace: config with API keys, stores and capabilities (current and retired),
+    /// pid and logs, runtime data, and the agent, skill, hook, and catalog definitions
+    /// the daemon executes.
     pub fn daemon_owned(&self) -> Vec<PathBuf> {
         [
             &self.config,
@@ -69,6 +73,7 @@ impl RuntimePaths {
             &self.skills_dir,
             &self.hooks_dir,
             &self.catalog_dir,
+            &self.retired_dir,
         ]
         .map(PathBuf::from)
         .into()
@@ -132,7 +137,7 @@ mod tests {
             paths.memory_operator_capability(),
             Path::new("/tmp/miumiu/state-v2/memory-operator.capability")
         );
-        assert_eq!(paths.default_workspace, "/tmp/miumiu/workspace");
+        assert_eq!((paths.default_workspace.as_str(), paths.retired_dir.as_str()), ("/tmp/miumiu/workspace", "/tmp/miumiu/retired"));
     }
 
     #[test]

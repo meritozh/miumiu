@@ -43,6 +43,9 @@ pub enum Commands {
     /// Open the native NSH desktop app.
     Desktop,
     Config,
+    /// Set all conversation, run and context state aside so the next start begins
+    /// empty, e.g. after an upgrade changed a store format. Requires a stopped daemon.
+    Reset,
     Service {
         #[command(subcommand)]
         subcommand: ServiceCommands,

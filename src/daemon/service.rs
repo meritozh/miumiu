@@ -87,6 +87,8 @@ async fn try_start(paths: &RuntimePaths) -> Result<u32, (Option<u32>, String)> {
     if status.running {
         return Err((status.pid, "already running".into()));
     }
+    // The daemon would refuse these stores too, but only its log would say why.
+    crate::runtime::state_reset::check_store_formats(paths).map_err(|e| (None, format!("{e:#}")))?;
     let daemon_port = crate::runtime::config::load_daemon_config(paths)
         .map_err(|e| (None, format!("cannot load daemon config: {e}")))?
         .port;

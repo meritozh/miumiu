@@ -13,7 +13,7 @@ use crate::runtime::conversation::{
 use crate::runtime::run::{RunKind, RunRecord};
 use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
-const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
+pub(crate) const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
 
 pub fn runtime_store_format() -> StoreFormatDescriptor {
     StoreFormatDescriptor::new(RUNTIME_STORE_FORMAT_ID)
