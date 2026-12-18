@@ -15,7 +15,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 | 分组 | 主要端点 | 说明 |
 | --- | --- | --- |
 | 生命周期与引导 | `GET /health`, `GET /v1/bootstrap`, `GET /v1/setup/status`, `POST /v1/setup`, `POST /v1/setup/skip`, `GET/POST /v1/settings` | 身份校验、启动引导、设置读写与模型注册表热重载（配置文件改动通过 `SIGHUP` 重载）。 |
-| 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更与 harness 状态；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。 |
+| 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更与 harness 状态；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。项目与会话列表的变更走 `ControlEvents`（`src/runtime/control_events.rs`，组合根创建）：HTTP 处理器与后台的过期都用 `sessions_changed()` 推送当前的会话列表（至多 100 个）。 |
 | 项目、会话与话题 | `POST /v1/projects`（列表随 `/v1/bootstrap` 与 `projects_changed` 下发）, `PATCH/DELETE /v1/projects/{project_id}`, `GET/PATCH /v1/sessions/{session_id}`, `GET /v1/sessions/{session_id}/topics`, `PATCH /v1/sessions/{session_id}/topics/{topic_id}`, `POST /v1/sessions/{session_id}/clear\|history\|fork`, `GET/POST /v1/sessions/{session_id}/purge` | 项目管理、分页会话快照（`nextCursor`）、话题管理、历史截断重提与分叉；清除会话的预览与带摘要的确认（`src/daemon/purge.rs`，语义在 `src/runtime/session_purge.rs`）。会话没有删除路由，去掉一个会话就清除它。 |
 | 对话与路由 | `POST /chat`, `POST /chat/new`, `POST /chat/{session_id}/cancel`, `POST /v1/models/chat-route`, `GET /v1/workspace/files` | 幂等聊天提交与 SSE 流式响应、显式取消、实时模型/推理强度切换、按会话或话题解析工作区文件。 |
 | 上下文与记忆 | `POST /context/read`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `GET/POST /v1/memories`, `GET/PATCH/DELETE /v1/memories/{id}`, `POST /v1/memories/clear` | 源码分页、工作上下文检查、记忆的列出/查看/手写/改写/遗忘/清除（`src/daemon/memories.rs`，语义在 `ContextCoordinator`）。 |

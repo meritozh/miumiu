@@ -14,6 +14,8 @@ use crate::runtime::chat_runtime::Runtime;
 #[cfg(feature = "feature-memory")]
 use crate::runtime::chat_runtime::SessionRuntime;
 use crate::runtime::context::ContextCoordinator;
+#[cfg(feature = "feature-memory")]
+use crate::runtime::control_events::ControlEvents;
 use crate::runtime::graph::GraphStore;
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
@@ -102,19 +104,26 @@ pub(crate) enum Expiry {
 }
 
 /// Expires idle chat sessions (M3 §5): it keeps the title and preview the
-/// session list shows, ends the session in mmdb and wakes the sweep of its
-/// originals. The memories taken from it stay.
+/// session list shows, ends the session in mmdb, wakes the sweep of its
+/// originals and tells clients the session list changed. The memories taken
+/// from it stay.
 #[cfg(feature = "feature-memory")]
 pub(crate) struct SessionExpirer {
     guard: SessionEndGuard,
     sessions: Arc<SessionRuntime>,
     sweeper: Arc<SessionSweeper>,
+    events: ControlEvents,
 }
 
 #[cfg(feature = "feature-memory")]
 impl SessionExpirer {
-    pub(crate) fn new(guard: SessionEndGuard, sessions: Arc<SessionRuntime>, sweeper: Arc<SessionSweeper>) -> Self {
-        Self { guard, sessions, sweeper }
+    pub(crate) fn new(
+        guard: SessionEndGuard,
+        sessions: Arc<SessionRuntime>,
+        sweeper: Arc<SessionSweeper>,
+        events: ControlEvents,
+    ) -> Self {
+        Self { guard, sessions, sweeper, events }
     }
 
     /// Expires `session` unless something keeps it; with `covered`, only
@@ -140,6 +149,7 @@ impl SessionExpirer {
         drop(_history);
         self.sessions.drop_session(session).await;
         self.sweeper.wake();
+        self.events.sessions_changed().await;
         Ok(Expiry::Expired)
     }
 }
@@ -238,7 +248,12 @@ impl Runtime {
     /// root wires it.
     #[cfg(all(test, feature = "feature-memory"))]
     pub(crate) fn session_expirer(&self) -> SessionExpirer {
-        SessionExpirer::new(self.session_end_guard(), self.session_runtime.clone(), self.session_sweeper.clone())
+        SessionExpirer::new(
+            self.session_end_guard(),
+            self.session_runtime.clone(),
+            self.session_sweeper.clone(),
+            self.control_events().clone(),
+        )
     }
 
     fn session_end_guard(&self) -> SessionEndGuard {

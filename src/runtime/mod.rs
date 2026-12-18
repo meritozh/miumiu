@@ -3,6 +3,7 @@ pub mod chat_requests;
 pub mod chat_runtime;
 pub mod config;
 pub mod context;
+pub mod control_events;
 pub mod conversation;
 pub(crate) mod execution;
 pub mod graph;

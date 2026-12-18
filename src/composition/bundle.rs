@@ -258,6 +258,7 @@ pub struct CoreComposition {
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     pub(crate) sessions: Arc<SessionRuntime>,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
+    pub(crate) control_events: crate::runtime::control_events::ControlEvents,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
@@ -312,6 +313,7 @@ async fn start_services<B: Bundle>(
     context.set_shadow_planner(config.shadow_planner_enabled);
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     context.attach_topics(topics.clone());
+    let control_events = crate::runtime::control_events::ControlEvents::new(store.clone());
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
@@ -547,7 +549,12 @@ async fn start_services<B: Bundle>(
             #[cfg(feature = "feature-work")]
             work.as_ref().map(|services| services.runtime.clone()),
         );
-        let expirer = crate::runtime::session_purge::SessionExpirer::new(guard, sessions.clone(), session_sweeper.clone());
+        let expirer = crate::runtime::session_purge::SessionExpirer::new(
+            guard,
+            sessions.clone(),
+            session_sweeper.clone(),
+            control_events.clone(),
+        );
         start_memory_upkeep(&config, &store, &context, &llm_router, &tools, expirer, cleanup);
     }
 
@@ -566,6 +573,7 @@ async fn start_services<B: Bundle>(
         metrics,
         sessions,
         session_sweeper,
+        control_events,
         graph,
         skills,
         mcp,

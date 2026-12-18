@@ -541,7 +541,8 @@ async fn an_unfinished_work_keeps_the_session_that_authorized_it_from_expiring()
         crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state()),
     );
     let guard = SessionEndGuard::new(context.clone(), f.runtime.clone(), Some(work.clone()));
-    let expirer = SessionExpirer::new(guard, sessions, SessionSweeper::new(context.clone(), copies));
+    let events = crate::runtime::control_events::ControlEvents::new(f.runtime.clone());
+    let expirer = SessionExpirer::new(guard, sessions, SessionSweeper::new(context.clone(), copies), events);
 
     let blocked = expirer.expire("front", None).await.unwrap();
     assert_eq!(blocked, Expiry::Blocked(vec![PurgeBlocker::Work { work_id: id.to_string() }]));

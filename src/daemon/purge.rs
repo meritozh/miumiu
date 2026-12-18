@@ -1,6 +1,6 @@
 //! Authenticated HTTP adapter for purging a chat session: a preview, then a
 //! confirmation with its digest. The runtime owns what a purge does.
-use super::server::{broadcast_sessions, ApiError};
+use super::server::ApiError;
 use crate::runtime::chat_runtime::Runtime;
 use crate::runtime::session_purge::PurgeRefusal;
 use axum::{
@@ -54,7 +54,7 @@ async fn purge(
         .purge_session(&session_id, &request.digest)
         .await
         .map_err(|e| purge_error("purgeSession", &e))?;
-    broadcast_sessions(&runtime).await;
+    runtime.control_events().sessions_changed().await;
     Ok(Json(receipt))
 }
 
@@ -225,9 +225,17 @@ mod tests {
         let refused = client.submit_chat("expired", &message).await.err().expect("refused").to_string();
         assert!(refused.contains("409") && refused.contains("expired"), "{refused}");
         let preview = client.purge_preview("expired").await.unwrap();
+        let mut events = runtime.control_events().subscribe();
         client.purge_session("expired", &preview.digest).await.unwrap();
         assert!(runtime.context.is_purged("expired").await.unwrap());
         assert!(client.session("expired").await.unwrap_err().to_string().contains("404"));
+        // Clients are told: the session list they get no longer has it.
+        match events.try_recv() {
+            Ok(crate::daemon::protocol::DaemonEventPayload::SessionsChanged(sessions)) => {
+                assert!(sessions.iter().all(|s| s.session_id != "expired"));
+            }
+            other => panic!("a purge pushes the session list, got {other:?}"),
+        }
         runtime.shutdown(Duration::from_millis(100)).await.unwrap();
     }
 }

@@ -457,9 +457,18 @@ async fn with_distillation_off_a_decayed_session_expires_and_is_shown_expired() 
     assert!(!before.conversations.is_empty() && before.expired_at_ts.is_none());
     let off = MemoryConfig { distill: crate::runtime::config::DistillConfig { enabled: false, ..Default::default() }, ..Default::default() };
     let distiller = Scripted::replying([]);
+    let mut events = f.runtime.control_events().subscribe();
     f.upkeep(distiller.clone(), off).run_once(later).await;
     assert!(distiller.shown().is_empty());
     let SessionState::Expired { at_ms } = f.context.session_state("old").await.unwrap() else { panic!("expired") };
+    // Clients are told: the session list they get shows it expired.
+    let mut told = false;
+    while let Ok(event) = events.try_recv() {
+        if let crate::daemon::protocol::DaemonEventPayload::SessionsChanged(sessions) = event {
+            told |= sessions.iter().any(|s| s.session_id == "old" && s.expired_at_ts == Some(at_ms as u64));
+        }
+    }
+    assert!(told, "an expiry pushes the session list");
 
     let snapshot = client.session("old").await.unwrap();
     assert!(snapshot.conversations.is_empty() && snapshot.tools.is_empty());

@@ -13,6 +13,7 @@ use crate::daemon::protocol::{
 use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::context::DirectToolRecord;
+use crate::runtime::control_events::SESSION_LIST_LIMIT;
 use crate::runtime::graph::journal::Stored;
 use crate::runtime::graph::model::GraphRun;
 use crate::runtime::graph::redaction::redact_public_json;
@@ -532,7 +533,7 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         feature_snapshot: runtime.feature_snapshot().clone(),
         tools: default_session.agent.tool_definitions(),
         projects: runtime.store.list_projects().await.context("list bootstrap projects")?,
-        sessions: runtime.store.list_chat_sessions(100).await.context("list bootstrap sessions")?,
+        sessions: runtime.store.list_chat_sessions(SESSION_LIST_LIMIT).await.context("list bootstrap sessions")?,
         providers,
         models: build_model_summaries(runtime, None),
         chat_route: runtime.llm_registry.route_for(TaskType::Chat),
@@ -711,7 +712,7 @@ async fn session_history_handler(
                 .await
                 .map_err(|e| ApiError::internal("restoreTruncatedWindow", &e))?;
             session.agent.restore_model_window(window).await;
-            broadcast_sessions(&runtime).await;
+            runtime.control_events().sessions_changed().await;
             Ok(Json(SessionHistoryResponse { removed_messages: removed }))
         }
     }
@@ -740,7 +741,7 @@ async fn fork_session_handler(
                 ApiError::bad_request(msg)
             }
         })?;
-    broadcast_sessions(&runtime).await;
+    runtime.control_events().sessions_changed().await;
     Ok((StatusCode::CREATED, Json(summary)))
 }
 
@@ -900,13 +901,7 @@ async fn catalog_reset_handler(
 
 async fn broadcast_projects(runtime: &Runtime) {
     if let Ok(projects) = runtime.store.list_projects().await {
-        runtime.emit_control_event(DaemonEventPayload::ProjectsChanged(projects));
-    }
-}
-
-pub(super) async fn broadcast_sessions(runtime: &Runtime) {
-    if let Ok(sessions) = runtime.store.list_chat_sessions(100).await {
-        runtime.emit_control_event(DaemonEventPayload::SessionsChanged(sessions));
+        runtime.control_events().emit(DaemonEventPayload::ProjectsChanged(projects));
     }
 }
 
@@ -956,7 +951,7 @@ async fn delete_project_handler(
         return Err(ApiError::not_found("unknown project"));
     }
     broadcast_projects(&runtime).await;
-    broadcast_sessions(&runtime).await;
+    runtime.control_events().sessions_changed().await;
     Ok(Json(json!({ "ok": true, "deleted": true })))
 }
 
@@ -978,7 +973,7 @@ async fn update_session_handler(
             }
         })?
         .ok_or_else(|| ApiError::not_found("unknown session"))?;
-    broadcast_sessions(&runtime).await;
+    runtime.control_events().sessions_changed().await;
     Ok(Json(summary))
 }
 
@@ -1505,7 +1500,7 @@ async fn event_stream_handler(
     let mut conversation = session.subscribe_conversation();
     let mut presentations = runtime.context.subscribe_presentations();
     let mut topics = runtime.topics().subscribe();
-    let mut control = runtime.subscribe_control_events();
+    let mut control = runtime.control_events().subscribe();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let owner = runtime.clone();
     runtime
@@ -1564,7 +1559,7 @@ async fn event_stream_handler(
                 );
                 let mut payloads = vec![payload];
                 if turn_finished {
-                    match owner.store.list_chat_sessions(100).await {
+                    match owner.store.list_chat_sessions(SESSION_LIST_LIMIT).await {
                         Ok(sessions) => payloads.push(DaemonEventPayload::SessionsChanged(sessions)),
                         Err(error) => tracing::warn!(%error, "listing sessions after a finished turn"),
                     }
@@ -1662,7 +1657,7 @@ async fn chat_new_handler(
         .create_session_metadata(&id, "chat", request.title, request.project_id)
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    broadcast_sessions(&runtime).await;
+    runtime.control_events().sessions_changed().await;
     Ok(Json(json!({ "ok": true, "sessionId": id, "session": summary })))
 }
 

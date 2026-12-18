@@ -1290,7 +1290,7 @@ pub struct Runtime {
     queue_recovered: tokio::sync::OnceCell<()>,
     pub(crate) queue_stop: tokio_util::sync::CancellationToken,
     pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
-    control_events: broadcast::Sender<crate::daemon::protocol::DaemonEventPayload>,
+    control_events: crate::runtime::control_events::ControlEvents,
 }
 
 impl Runtime {
@@ -1338,14 +1338,8 @@ impl Runtime {
         self.session_runtime.prompts()
     }
 
-    pub fn subscribe_control_events(
-        &self,
-    ) -> broadcast::Receiver<crate::daemon::protocol::DaemonEventPayload> {
-        self.control_events.subscribe()
-    }
-
-    pub fn emit_control_event(&self, payload: crate::daemon::protocol::DaemonEventPayload) {
-        let _ = self.control_events.send(payload);
+    pub fn control_events(&self) -> &crate::runtime::control_events::ControlEvents {
+        &self.control_events
     }
 
     pub async fn tool_contracts(&self) -> anyhow::Result<Vec<crate::runtime::graph::ToolContract>> {
@@ -1406,6 +1400,7 @@ impl Runtime {
             metrics,
             sessions,
             session_sweeper,
+            control_events,
             graph,
             skills,
             mcp,
@@ -1444,7 +1439,7 @@ impl Runtime {
             queue_recovered: Default::default(),
             queue_stop: tokio_util::sync::CancellationToken::new(),
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
-            control_events: broadcast::channel(64).0,
+            control_events,
         };
 
         let post_start = async {
