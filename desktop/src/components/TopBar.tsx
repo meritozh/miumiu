@@ -4,8 +4,8 @@ import {
   activeSession,
   createNewChat,
   inspectorOpen,
+  mainPanel,
   openPurgeConfirmation,
-  settingsOpen,
   sidebarOpen,
   toggleInspector,
 } from "../store";
@@ -15,7 +15,7 @@ export function TopBar() {
   const barHeight = () => Math.max(44, titleBar().height);
   const collapsedLeftInset = () => Math.max(76, titleBar().left + 10);
   const titleText = () => {
-    if (settingsOpen()) return "Settings";
+    if (mainPanel() === "settings") return "Settings";
     return activeSession()?.title || "New Chat";
   };
 
@@ -65,7 +65,7 @@ export function TopBar() {
 
       {/* Session actions and the inspector drawer toggle */}
       <View class="flex-row items-center gap-1">
-        <If when={settingsOpen() ? null : activeSession()}>
+        <If when={mainPanel() === "chat" ? activeSession() : null}>
           {(session) => (
             <View
               testID="purge-session-btn"

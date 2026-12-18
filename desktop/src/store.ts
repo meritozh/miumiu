@@ -29,6 +29,8 @@ import type {
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
+/** What the main area shows beside the sidebar. */
+export type MainPanel = "chat" | "settings";
 
 /**
  * A purge the owner is confirming: the session's preview once fetched, and a
@@ -125,7 +127,12 @@ export const editingText = signal("");
 // Layout & drawers
 export const sidebarOpen = signal(true);
 export const inspectorOpen = signal(false);
-export const settingsOpen = signal(false);
+export const mainPanel = signal<MainPanel>("chat");
+
+/** Opens `panel`, or goes back to the chat when it is already open. */
+export function toggleMainPanel(panel: Exclude<MainPanel, "chat">): void {
+  mainPanel.update((open) => (open === panel ? "chat" : panel));
+}
 export const projectModal = signal<ProjectModalState>(null);
 export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 export const expandedProjects = signal<Record<string, boolean>>({});
@@ -489,7 +496,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     projects.set(sortedProjects);
     sessions.set(sortedSessions);
     activeSessionId.set(initialSessionId);
-    settingsOpen.set(false);
+    mainPanel.set("chat");
     phase.set("ready");
   });
 
@@ -527,7 +534,7 @@ export async function selectSession(sessionId: string): Promise<void> {
   const changed = activeSessionId() !== sessionId;
   batch(() => {
     activeSessionId.set(sessionId);
-    settingsOpen.set(false);
+    mainPanel.set("chat");
     editingRunId.set(null);
     editingText.set("");
     if (changed) {

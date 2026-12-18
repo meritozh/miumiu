@@ -7,10 +7,11 @@ import {
   isProjectExpanded,
   projectModal,
   projects,
+  mainPanel,
   selectSession,
   sessions,
-  settingsOpen,
   sidebarOpen,
+  toggleMainPanel,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -28,7 +29,7 @@ import {
 import { IconButton } from "./ui";
 
 function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) {
-  const isSelected = () => !settingsOpen() && activeSessionId() === props.session.session_id;
+  const isSelected = () => mainPanel() === "chat" && activeSessionId() === props.session.session_id;
   return (
     <View
       testID={`session-row-${props.session.session_id}`}
@@ -192,11 +193,11 @@ export function Sidebar() {
           role="button"
           accessibilityLabel="Settings"
           class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-            settingsOpen()
+            mainPanel() === "settings"
               ? "bg-sidebar-accent"
               : "hover:bg-sidebar-accent active:bg-sidebar-accent"
           }`}
-          onPress={() => settingsOpen.update((open) => !open)}
+          onPress={() => toggleMainPanel("settings")}
         >
           <SettingsIcon size={15} />
           <Text class="text-[13px] font-medium text-sidebar-foreground">Settings</Text>

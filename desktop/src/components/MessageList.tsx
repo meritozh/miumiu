@@ -20,7 +20,7 @@ import {
   replyToTopic,
   selectedTopicFilterId,
   selectTopicFilter,
-  settingsOpen,
+  mainPanel,
   startEditTurn,
   streamingAttachments,
   streamingElapsedSec,
@@ -587,7 +587,7 @@ export function MessageList() {
                 label="Open Settings"
                 class="rounded-xl bg-primary px-4 py-2 mt-1"
                 textClass="text-[13px] font-semibold text-white"
-                onPress={() => settingsOpen.set(true)}
+                onPress={() => mainPanel.set("settings")}
               />
             </If>
           </View>

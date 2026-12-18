@@ -6,7 +6,7 @@ import {
   chatRoute,
   formatReasoningEffort,
   saveSettingsPatch,
-  settingsOpen,
+  mainPanel,
   settingsSnapshot,
   updateAppearance,
   workspaceRoot,
@@ -127,7 +127,7 @@ export function SettingsView() {
             label="Back to Chat"
             class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
             textClass="text-[13px] font-medium text-foreground"
-            onPress={() => settingsOpen.set(false)}
+            onPress={() => mainPanel.set("chat")}
           />
         </View>
 

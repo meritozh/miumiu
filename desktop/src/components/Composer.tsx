@@ -19,7 +19,7 @@ import {
   selectedModelSupportsReasoning,
   sendMessage,
   setModelAndEffort,
-  settingsOpen,
+  mainPanel,
 } from "../store";
 import type { ModelSummary, ReasoningEffort } from "../types";
 import {
@@ -251,7 +251,7 @@ export function Composer() {
                       textClass="text-[12px] font-medium text-white"
                       onPress={() => {
                         pickerOpen.set(false);
-                        settingsOpen.set(true);
+                        mainPanel.set("settings");
                       }}
                     />
                   </View>

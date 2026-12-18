@@ -25,7 +25,7 @@ import {
   initApp,
   phase,
   setupProviders,
-  settingsOpen,
+  mainPanel,
   sidebarOpen,
   skipOnboarding,
   toastError,
@@ -172,7 +172,7 @@ function MainWorkspace() {
         </If>
 
         <If
-          when={settingsOpen()}
+          when={mainPanel() === "settings"}
           else={
             <View class="flex-1 flex-col">
               <MessageList />
