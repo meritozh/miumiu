@@ -5,6 +5,7 @@ use super::{
     drivers::*,
     ledger::*,
     native::NativeAttempt,
+    round::Rounds,
     routing::{HarnessRouter, Requirements, BUILTIN},
     Candidate, HarnessSelection, RoutingDecision,
 };
@@ -41,8 +42,6 @@ pub struct AttemptCoordinator {
     pub(super) drafts: super::draft::LiveDrafts,
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: std::sync::OnceLock<std::sync::Weak<ContextCoordinator>>,
-    #[cfg(feature = "feature-work")]
-    pub(crate) work: std::sync::OnceLock<std::sync::Weak<crate::work::driver::WorkDriver>>,
     #[cfg(feature = "feature-work")]
     pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
     #[cfg(feature = "feature-work")]
@@ -115,8 +114,6 @@ impl AttemptCoordinator {
             ledger,
             store,
             context: Default::default(),
-            #[cfg(feature = "feature-work")]
-            work: Default::default(),
             #[cfg(feature = "feature-work")]
             work_runtime: Default::default(),
             #[cfg(feature = "feature-work")]
@@ -918,11 +915,18 @@ impl AttemptCoordinator {
 
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
+        let rounds = self.rounds();
+        self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, rounds.as_deref(), key).await
+    }
+
+    /// The owner of the rounds attempts run for, once `restore` bound it.
+    /// Until `RoundOwner` replaces the Work-specific rebuild in `observe`,
+    /// the binding is Work's runtime itself.
+    pub(super) fn rounds(&self) -> Option<Arc<dyn Rounds>> {
         #[cfg(feature = "feature-work")]
-        let work = self.work.get().and_then(std::sync::Weak::upgrade);
+        return self.work_runtime.get().and_then(std::sync::Weak::upgrade).map(|work| work as Arc<dyn Rounds>);
         #[cfg(not(feature = "feature-work"))]
-        let work: Option<Arc<()>> = None;
-        self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, work.as_deref(), key).await
+        None
     }
 
     fn orders_digest(&self, select: &HarnessSelection) -> Option<String> {

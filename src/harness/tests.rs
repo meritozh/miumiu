@@ -4,7 +4,7 @@ use super::ledger::{
     AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict,
 };
-use super::round::RoundGuards;
+use super::round::{RoundGuards, Rounds};
 use super::{HarnessSelection, RoutingDecision};
 use crate::daemon::HumanMessageOrigin;
 use crate::llm::types::ChatContentPart;
@@ -338,6 +338,77 @@ fn a_ledger_without_round_guards_refuses_round_attempts() {
     assert!(error.to_string().contains("Work owner unavailable"));
     assert!(ledger.snapshot("round-1").unwrap().is_none());
     assert!(ledger.dispatch(&run_ctx("chat-1", "chat"), None, decision_builtin(), scope_ws(None, true)).is_ok());
+}
+
+/// A round owner that records what it was asked to reconcile and, like Work,
+/// acknowledges the attempt's projection once the round took the outcome.
+#[derive(Default)]
+struct FakeRounds {
+    reconciled: std::sync::Mutex<Vec<super::ledger::AttemptKey>>,
+}
+
+#[async_trait::async_trait]
+impl Rounds for FakeRounds {
+    fn meter(&self, _: WorkBinding) -> anyhow::Result<crate::work::WorkUsage> {
+        Ok(Default::default())
+    }
+
+    async fn reconcile(&self, ledger: &AttemptLedger, attempt: &super::ledger::AttemptRecord) -> anyhow::Result<()> {
+        self.reconciled.lock().unwrap().push(attempt.key.clone());
+        ledger.ack_projection(&attempt.key)
+    }
+}
+
+/// When a reconciliation decides a round's attempt, the ledger projects the
+/// outcome into the run record and hands the round to its owner before the
+/// attempt's turn may end; with no owner the projection stays pending for the
+/// owner to pick up at startup.
+#[tokio::test]
+async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
+    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
+    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
+    let ledger = AttemptLedger::new(store.shared_state(), Some(Arc::new(FakeGuards::default())));
+    let runs = crate::runtime::run::RunEngine::new(store.clone());
+    // The round's run is reserved the way Work reserves it, authorized by a chat message.
+    let chat = RunContext::chat("front", &crate::features::standard_snapshot());
+    let record = crate::runtime::conversation::ConversationTurnRecord::new("front", &chat.run_id, RunKind::Chat, "start the round");
+    let authorization = context.begin_turn(chat, vec![ChatContentPart::text("start the round")], record, None).await.unwrap();
+    let mut run = RunContext::root("worker-round", RunKind::Work, &FeatureSnapshot::default());
+    run.work = Some(round_binding());
+    let input = crate::runtime::execution::ExecutionInput {
+        predecessor_run: None, plan_grant: None, continuation_sources: vec![], resume_child: None, environment_id: None,
+        schema_version: 1, run: run.clone(), spec_revision: 1, control_revision: 1,
+        authorization_source: authorization.user.pin.clone(), goal: "settle the round".into(),
+        constraints: vec![], requirements: Default::default(), inputs: vec![],
+    };
+    runs.reserve_work(&input).unwrap().apply_with(&store.shared_state(), vec![]).unwrap();
+    // Its attempt ended with an effect in doubt, then a reconciliation decided it.
+    let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
+    ledger.accepted(&a.key, None).unwrap();
+    ledger.action_started(&a.key, "act-1", "digest-1").unwrap();
+    let a = ledger.finish(&a.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+    assert_eq!(a.phase, AttemptPhase::NeedsReconciliation);
+    let receipt = ledger
+        .control(&a.key, &ControlCommand {
+            command_id: "reconcile-1".into(),
+            control_revision: a.control_revision,
+            action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the write did not land".into(), actor: "owner".into() },
+        })
+        .unwrap();
+    assert_eq!(receipt.status, ControlStatus::Accepted);
+
+    let error = ledger.project_control(&runs, &context, None, &a.key).await.unwrap_err();
+    assert!(error.to_string().contains("Work owner unavailable"));
+    assert!(ledger.pending_projections().unwrap().iter().any(|p| p.key == a.key));
+
+    let rounds = FakeRounds::default();
+    ledger.project_control(&runs, &context, Some(&rounds), &a.key).await.unwrap();
+    assert_eq!(*rounds.reconciled.lock().unwrap(), [a.key.clone()]);
+    assert!(ledger.pending_projections().unwrap().is_empty());
+    let projected = runs.get_run(&run.run_id).unwrap().unwrap();
+    assert_eq!(projected.status, crate::runtime::run::RunStatus::Failed);
 }
 
 #[test]

@@ -249,20 +249,9 @@ impl Package {
 
 impl AttemptCoordinator {
     pub(super) fn work_usage(&self, binding: Option<miumiu_core::WorkBinding>) -> Result<Option<WorkUsage>> {
-        #[cfg(feature = "feature-work")]
-        {
-            binding
-                .map(|b| {
-                    let authority = self.work_runtime.get().and_then(|w| w.upgrade()).context("Work budget authority unavailable")?;
-                    Ok(authority.store.usage(b.work_id)?)
-                })
-                .transpose()
-        }
-        #[cfg(not(feature = "feature-work"))]
-        {
-            ensure!(binding.is_none(), "Work budget authority unavailable");
-            Ok(None)
-        }
+        binding
+            .map(|round| self.rounds().context("Work budget authority unavailable")?.meter(round))
+            .transpose()
     }
 
     pub(super) async fn preflight_handoff(&self, key: &AttemptKey, cmd: &ControlCommand, profile: &str) -> Result<Option<(u64, Option<String>)>> {

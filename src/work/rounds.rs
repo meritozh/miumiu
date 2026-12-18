@@ -12,7 +12,7 @@ use super::{
 use crate::{
     harness::{
         ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
-        round::RoundGuards,
+        round::{RoundGuards, Rounds},
     },
     runtime::run::{RunEngine, RunStatus},
 };
@@ -47,6 +47,17 @@ impl RoundGuards for WorkGuards {
             writes.push(settle_harness_usage(state, round.work_id, report)?);
         }
         Ok((writes, applicable))
+    }
+}
+
+#[async_trait::async_trait]
+impl Rounds for WorkRuntime {
+    fn meter(&self, round: WorkBinding) -> anyhow::Result<WorkUsage> {
+        Ok(self.store.usage(round.work_id)?)
+    }
+
+    async fn reconcile(&self, ledger: &AttemptLedger, attempt: &AttemptRecord) -> anyhow::Result<()> {
+        self.reconcile_attempt(ledger, attempt).await.map(drop)
     }
 }
 

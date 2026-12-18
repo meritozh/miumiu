@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::types::AgentEvent;
+use crate::harness::round::Rounds;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{ConversationDisposition, ConversationTurnRecord};
 use crate::runtime::run::{RunEngine, RunStatus};
@@ -249,8 +250,7 @@ impl AttemptLedger {
         &self,
         runs: &RunEngine,
         context: &ContextCoordinator,
-        #[cfg(feature = "feature-work")] work_driver: Option<&crate::work::driver::WorkDriver>,
-        #[cfg(not(feature = "feature-work"))] _work_driver: Option<&()>,
+        rounds: Option<&dyn Rounds>,
         key: &AttemptKey,
     ) -> Result<()> {
         let current = self.current(&key.run_id)?.context("attempt missing")?;
@@ -259,12 +259,9 @@ impl AttemptLedger {
             return Ok(());
         }
         self.replay_one(runs, context, &current).await?;
-        #[cfg(feature = "feature-work")]
         if current.work.is_some() {
-            work_driver.context("Work owner unavailable; projection remains pending")?.reconcile_attempt(&current).await?;
+            rounds.context("Work owner unavailable; projection remains pending")?.reconcile(self, &current).await?;
         }
-        #[cfg(not(feature = "feature-work"))]
-        ensure!(current.work.is_none(), "Work owner unavailable; projection remains pending");
         context.close_ended_turn(&current.session_id, &key.run_id).await?;
         Ok(())
     }

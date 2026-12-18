@@ -969,7 +969,6 @@ async fn start_work(
     )
     .await?;
     driver.attach_intake(intake.clone());
-    harness.work.get_or_init(|| Arc::downgrade(&driver));
     harness.work_intake.get_or_init(|| Arc::downgrade(&intake));
     cleanup.work_driver = Some(driver.clone());
     Ok(Arc::new(WorkRuntimeServices {

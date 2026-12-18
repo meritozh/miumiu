@@ -1,7 +1,8 @@
 //! Ports to the task that owns a round of attempts (today: a Work round). The
 //! harness owns these interfaces; the owning task implements them, and the
 //! composition root hands the implementations in.
-use super::ledger::AttemptReport;
+use super::ledger::{AttemptLedger, AttemptRecord, AttemptReport};
+use crate::work::WorkUsage;
 use anyhow::Result;
 use miumiu_core::WorkBinding;
 use mmdb::{NamespacedStateMutation, StateStore};
@@ -29,4 +30,18 @@ pub(crate) trait RoundGuards: Send + Sync {
         report: &AttemptReport,
         unmetered: bool,
     ) -> Result<(Vec<NamespacedStateMutation>, bool)>;
+}
+
+/// Asked without a live request: when a handoff measures what a round has
+/// spent and when a reconciliation decides one of its attempts. The owner binds
+/// it to the coordinator in `restore`, before its rounds start.
+#[async_trait::async_trait]
+pub(crate) trait Rounds: Send + Sync {
+    /// Everything the round has used so far, its graph nodes, checkpoints and
+    /// children included.
+    fn meter(&self, round: WorkBinding) -> Result<WorkUsage>;
+    /// Settles the round from `attempt`, now decided, reading and
+    /// acknowledging its projection through `ledger`. The caller ends the
+    /// attempt's turn afterwards.
+    async fn reconcile(&self, ledger: &AttemptLedger, attempt: &AttemptRecord) -> Result<()>;
 }

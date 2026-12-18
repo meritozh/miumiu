@@ -82,6 +82,7 @@
 - H 线前的决定（2026-12-18）：主人在 H 线完成后一次重置数据、改用新版；H 线所有改格式的变更合并成一次执行态格式升级，FeatureInstance 层与 `orchestration/workflow` 改名也放进这一次。Claude 暂缓：以后研究如何在 Rust 生态里用 ACP 驱动 Claude，现有 Claude 驱动先保留，H4 先做 `agy acp`。
 - H1 第 1 步，git checkout broker 移到 `tools/pinned_checkout.rs`，带着它自己的有界 git 运行器；Work、内置的固定检出审阅、路由与两个外部驱动改从 `tools` 引用它，行为不变，并补了读固定修订的测试。驱动进程的 `command` 与 `Connection` 留在 `drivers/process.rs`（见 [H 线设计](2026-12-h-line.md) §2.5）。
 - H1 第 1 步补正：broker 测试建仓库用的 git 也像运行器一样用 `/usr/bin/git`、清空环境、不读全局与系统配置。以前它继承调用者的 `GIT_DIR`、`GIT_INDEX_FILE`，在 Git 钩子里跑测试时会把夹具写进正在提交的仓库。
+- H1 第 2 步，账本端口：组合根只构造一个 `AttemptLedger`，交给 coordinator、启动的轮次巡检、会话清除与 `WorkDriver`；账本对 Work 的四处调用改走 harness 定义的 `RoundGuards`（Work 的 `WorkGuards` 实现，构造账本时交入），`project_control` 与交接计量改走 `Rounds`（`WorkRuntime` 实现，回合结算从 `WorkDriver` 移到 `work/rounds.rs`），`src/harness/ledger` 不再有 `feature-work`；`FakeGuards`、`FakeRounds` 测试经账本的公开入口。`meter` 暂返回 `WorkUsage`、`reconcile` 收账本参数、`reopen` 留到第 4 步，见 [H 线设计](2026-12-h-line.md) §2.6。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
