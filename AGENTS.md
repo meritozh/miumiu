@@ -22,12 +22,13 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。各项能力通过�
 
 - `crates/miumiu-contracts/` 定义能力包与宿主共享的接口及持久数据契约。`src/composition/` 在编译期静态装配各模块并管理有序停机，无 WASM 或运行时动态加载。
 - `crates/mmdb` 为工作区内嵌的记忆/上下文与运行时状态存储。
-- `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.9.0`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
+- `nsh.json` 与 `nsh.lock` 位于仓库根目录，定义以 `desktop/App.tsx` 为入口、以 `desktop/theme.json` 为主题的标准 NSH (`0.10.0`) 应用；`desktop/` 存放 TSX 前端与 `desktop/tsconfig.json`；`crates/miumiu-native/` 提供原生模块 `"miumiu/native"` 及其默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）；`src/transport/desktop/mod.rs` 为 Cargo/CLI 的 macOS 桌面宿主入口。
 
 ### Gotchas
 
 - `bundle-standard` 默认启用，且在多个 bundle 同时启用时优先。验证 Minimal 或 Research 时使用 `--no-default-features --features bundle-minimal` 或 `--no-default-features --features bundle-research`。
 - 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
+- shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10.0 的调试构建（`nsh test`、`nsh run`）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
 
 ## Principles
 

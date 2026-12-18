@@ -1,4 +1,4 @@
-import { effect, Overlay, signal, Text, View } from "nsh";
+import { linkedSignal, Overlay, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { bridge } from "../bridge";
 import { createProject, deleteProject, projectModal, updateProject } from "../store";
@@ -6,18 +6,15 @@ import { CloseIcon, TrashIcon } from "./Icons";
 import { Button, Field, FolderField, IconButton, INPUT_CLASS } from "./ui";
 
 export function ProjectModal() {
-  const name = signal("");
-  const workspace = signal("");
-  const instructions = signal("");
-  const saving = signal(false);
-
-  effect(() => {
+  // The fields start from the project being edited (empty for a new one) each time the modal opens.
+  const editedProject = () => {
     const state = projectModal();
-    if (!state) return;
-    name.set(state.mode === "edit" ? state.project.name : "");
-    workspace.set(state.mode === "edit" ? state.project.workspaceRoot ?? "" : "");
-    instructions.set(state.mode === "edit" ? state.project.instructions ?? "" : "");
-  });
+    return state?.mode === "edit" ? state.project : null;
+  };
+  const name = linkedSignal(() => editedProject()?.name ?? "");
+  const workspace = linkedSignal(() => editedProject()?.workspaceRoot ?? "");
+  const instructions = linkedSignal(() => editedProject()?.instructions ?? "");
+  const saving = signal(false);
 
   const handleBrowse = async () => {
     const picked = await bridge.pickFolder();

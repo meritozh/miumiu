@@ -1,4 +1,4 @@
-import { cleanup, effect, ErrorBoundary, mount, Scroll, signal, Text, View } from "nsh";
+import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { Composer } from "./src/components/Composer";
 import { InspectorDrawer } from "./src/components/InspectorDrawer";
@@ -33,33 +33,13 @@ import {
 } from "./src/store";
 
 function OnboardingScreen() {
-  const selectedId = signal("");
-  const apiKey = signal("");
-  const baseUrl = signal("");
-  const model = signal("");
-  const initialized = signal(false);
-
-  effect(() => {
-    const list = setupProviders();
-    if (!initialized() && list.length > 0) {
-      initialized.set(true);
-      selectedId.set(list[0].id);
-      baseUrl.set(list[0].defaultBaseUrl);
-      model.set(list[0].defaultModel);
-    }
-  });
-
+  const selectedId = linkedSignal(() => setupProviders()[0]?.id ?? "");
   const currentProvider = () =>
     setupProviders().find((p) => p.id === selectedId()) ?? setupProviders()[0];
-
-  const handleSelectProvider = (id: string) => {
-    const found = setupProviders().find((p) => p.id === id);
-    selectedId.set(id);
-    if (found) {
-      baseUrl.set(found.defaultBaseUrl);
-      model.set(found.defaultModel);
-    }
-  };
+  const apiKey = signal("");
+  // The chosen provider's defaults; an edit holds until another provider is chosen.
+  const baseUrl = linkedSignal(() => currentProvider()?.defaultBaseUrl ?? "");
+  const model = linkedSignal(() => currentProvider()?.defaultModel ?? "");
 
   const handleSubmit = () => {
     const prov = currentProvider();
@@ -94,7 +74,7 @@ function OnboardingScreen() {
                   testID={`onboarding-provider-${p().id}`}
                   label={p().label}
                   active={currentProvider()?.id === p().id}
-                  onPress={() => handleSelectProvider(p().id)}
+                  onPress={() => selectedId.set(p().id)}
                 />
               )}
             </Each>

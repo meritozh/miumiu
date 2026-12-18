@@ -1,4 +1,4 @@
-import { effect, Scroll, signal, Text, View } from "nsh";
+import { linkedSignal, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { bridge } from "../bridge";
 import {
@@ -15,6 +15,7 @@ import type {
   AppearanceMode,
   ProviderSettingsPatch,
   ProviderSettingsView,
+  SettingsSnapshot,
   UpdateSettingsRequest,
 } from "../types";
 import { Button, Field, FolderField, INPUT_CLASS, PillOption } from "./ui";
@@ -25,27 +26,24 @@ const APPEARANCE_MODES: { value: AppearanceMode; label: string }[] = [
   { value: "dark", label: "Dark" },
 ];
 
-export function SettingsView() {
-  const wsDraft = signal("");
-  const apiKeyDrafts = signal<Record<string, string>>({});
-  const baseUrlDrafts = signal<Record<string, string>>({});
-  const defaultProviderDraft = signal("");
-  const defaultModelDraft = signal("");
-  const routeDirty = signal(false);
-  const saving = signal(false);
-  const statusBanner = signal<string | null>(null);
+/** A draft that starts from the saved settings and starts over when they change (after a save). */
+function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
+  return linkedSignal(() => fromSaved(settingsSnapshot()));
+}
 
-  effect(() => {
-    const snap = settingsSnapshot();
-    wsDraft.set(snap?.workspaceRoot ?? workspaceRoot());
+export function SettingsView() {
+  const wsDraft = draftOf((snap) => snap?.workspaceRoot ?? workspaceRoot());
+  const apiKeyDrafts = draftOf<Record<string, string>>(() => ({}));
+  const baseUrlDrafts = draftOf((snap) => {
     const urls: Record<string, string> = {};
     for (const p of snap?.providers ?? []) urls[p.id] = p.baseUrl ?? "";
-    baseUrlDrafts.set(urls);
-    apiKeyDrafts.set({});
-    defaultProviderDraft.set(snap?.chatRoute?.provider ?? "");
-    defaultModelDraft.set(snap?.chatRoute?.model ?? "");
-    routeDirty.set(false);
+    return urls;
   });
+  const defaultProviderDraft = draftOf((snap) => snap?.chatRoute?.provider ?? "");
+  const defaultModelDraft = draftOf((snap) => snap?.chatRoute?.model ?? "");
+  const routeDirty = draftOf(() => false);
+  const saving = signal(false);
+  const statusBanner = signal<string | null>(null);
 
   const handleBrowseWorkspace = async () => {
     const picked = await bridge.pickFolder();

@@ -28,6 +28,6 @@ axum = "0.8"
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-base.workspace = true
 nsh-engine.workspace = true
-nsh-testing = { version = "=0.9.0", features = ["bundle"] }
+nsh-testing = { version = "=0.10.0", features = ["bundle"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }

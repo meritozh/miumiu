@@ -307,6 +307,7 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 
 两条线之间的依赖：
 - M2 的「每会话一个打开轮次」要等 H3 的子会话完成。
+- NSH 升到 0.10.0：mise 固定的 CLI、`nsh-*` crate 与 `Cargo.lock` 一起升级（传递依赖的 `nsh-*` 也锁在 0.10.0）。Rust 一侧的接口不用改；0.10.0 在调试构建里警告「在 effect 中写 signal」，桌面端引导页、设置页与项目对话框的草稿改用 `linkedSignal` 从来源派生。模块替身收到的回调仍是 `null`（`nsh-testing` 0.10.0 的 `FakeArgs` 未变），实时事件照旧只能按上文的方式测。
 - H4 的 ACP 输出写进该次调用所在的轮次，所以排在 M2 之后。
 
 ### Phase 0 护栏
