@@ -1290,6 +1290,7 @@ pub struct Runtime {
     queue_recovered: tokio::sync::OnceCell<()>,
     pub(crate) queue_stop: tokio_util::sync::CancellationToken,
     pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
+    distill_enabled: bool,
     control_events: crate::runtime::control_events::ControlEvents,
 }
 
@@ -1379,6 +1380,20 @@ impl Runtime {
         self.store.clear_chat_session_data(session_id).await
     }
 
+    /// Whether memories are being distilled now: the owner may have turned it off, or
+    /// no route may be trusted with conversation content (routes change live).
+    pub(crate) fn distillation_state(&self) -> miumiu_contracts::memory::DistillationState {
+        use miumiu_contracts::memory::DistillationState;
+        if !self.distill_enabled {
+            return DistillationState::Disabled;
+        }
+        #[cfg(feature = "feature-memory")]
+        if crate::memory::distill::distill_task(self.router.registry()).is_none() {
+            return DistillationState::Unrouted;
+        }
+        DistillationState::Active
+    }
+
     pub async fn start<B: crate::composition::Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let composition = crate::composition::CoreComposition::start::<B>(paths).await?;
         Self::attach_services::<B>(paths, composition).await
@@ -1406,6 +1421,7 @@ impl Runtime {
             mcp,
             #[cfg(feature = "feature-work")]
             work: work_services,
+            distill_enabled,
             cleanup,
         } = composition;
         let workspace_root = sandbox.root().to_path_buf();
@@ -1440,6 +1456,7 @@ impl Runtime {
             queue_stop: tokio_util::sync::CancellationToken::new(),
             sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
             control_events,
+            distill_enabled,
         };
 
         let post_start = async {

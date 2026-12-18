@@ -374,8 +374,10 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
 async fn list_memories(client: &daemon_client::DaemonClient, class: Option<MemoryClass>, json: bool) -> Result<()> {
     let mut query = MemoryListQuery { class, cursor: None, limit: Some(100) };
     let mut memories = Vec::new();
+    let mut distillation = None;
     loop {
         let page = client.memories(&query).await?;
+        distillation = distillation.or(page.distillation);
         memories.extend(page.memories);
         match page.next {
             Some(next) => query.cursor = Some(next),
@@ -384,6 +386,15 @@ async fn list_memories(client: &daemon_client::DaemonClient, class: Option<Memor
     }
     if json {
         return print_json(&memories);
+    }
+    match distillation {
+        Some(miumiu_contracts::memory::DistillationState::Disabled) => {
+            eprintln!("Memory distillation is off (memory.distill.enabled is false); no new memories are added.");
+        }
+        Some(miumiu_contracts::memory::DistillationState::Unrouted) => eprintln!(
+            "Memory distillation is not running: no route is trusted with conversation content. Route llm.routing.memory or general to the chat provider, or list the provider in llm.memoryInference.trustedProviders."
+        ),
+        _ => {}
     }
     if memories.is_empty() {
         println!("No memories.");

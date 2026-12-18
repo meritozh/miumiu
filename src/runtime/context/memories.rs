@@ -114,15 +114,15 @@ impl ContextCoordinator {
                 memories.extend(page.memories.iter().map(view));
                 if let Some(next) = page.next {
                     let next = ListCursor { class: at.class, after: Some(next) };
-                    return Ok(wire::MemoryPage { memories, next: Some(next.encode()) });
+                    return Ok(wire::MemoryPage { memories, next: Some(next.encode()), distillation: None });
                 }
                 position += 1;
                 let Some(class) = classes.get(position) else {
-                    return Ok(wire::MemoryPage { memories, next: None });
+                    return Ok(wire::MemoryPage { memories, next: None, distillation: None });
                 };
                 at = ListCursor { class: *class, after: None };
                 if memories.len() == limit {
-                    return Ok(wire::MemoryPage { memories, next: Some(at.encode()) });
+                    return Ok(wire::MemoryPage { memories, next: Some(at.encode()), distillation: None });
                 }
             }
         })

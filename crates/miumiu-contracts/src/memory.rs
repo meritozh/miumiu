@@ -54,6 +54,22 @@ pub struct MemoryPage {
     /// Pass back as `cursor` for the next page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// Whether new memories are being distilled from conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distillation: Option<DistillationState>,
+}
+
+/// Whether the daemon distills memories from conversations right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DistillationState {
+    Active,
+    /// `memory.distill.enabled` is false.
+    Disabled,
+    /// No route is trusted with conversation content: neither `llm.routing.memory`
+    /// nor `general` goes to the chat provider or a provider listed in
+    /// `llm.memoryInference.trustedProviders`.
+    Unrouted,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

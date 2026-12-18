@@ -272,10 +272,14 @@ export interface MemoryView {
   sourceCount: number;
 }
 
+/** Whether the daemon distills new memories from conversations right now. */
+export type DistillationState = "active" | "disabled" | "unrouted";
+
 export interface MemoryPage {
   memories: MemoryView[];
   /** The cursor of the next page, when there is one. */
   next?: string | null;
+  distillation?: DistillationState | null;
 }
 
 /** What became of a history record a memory came from. */

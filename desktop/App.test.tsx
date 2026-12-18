@@ -15,6 +15,8 @@ interface StubOptions {
   extraSessions?: Record<string, unknown>[];
   /** What keeps the default session from being purged. */
   purgeBlockers?: Record<string, unknown>[];
+  /** What `/v1/memories` says about distillation (default "active"). */
+  distillation?: "active" | "disabled" | "unrouted";
   /** The `desktop.language` the daemon has saved (default "system"). */
   language?: "system" | "zh" | "en";
   /** The system's locale the app opens in (default `en-US`, as `nsh test` opens it). */
@@ -141,6 +143,7 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({
         memories: second ? listed.slice(2) : listed.slice(0, 2),
         next: !second && listed.length > 2 ? "page-2" : null,
+        distillation: opts.distillation ?? "active",
       });
     }
     if (method === "POST" && path === "/v1/memories") {
@@ -687,6 +690,23 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
 
   await app.press("id:memories-back-btn");
   await app.waitFor("id:composer-input");
+});
+
+test("the memories view says when distillation is not running", async () => {
+  const active = await openApp({ needsSetup: false });
+  await active.app.press("id:memories-btn");
+  await active.app.waitFor("id:memory-m3");
+  expect(active.app.shows("id:memories-distillation-notice")).toBe(false);
+
+  const unrouted = await openApp({ needsSetup: false, distillation: "unrouted" });
+  await unrouted.app.press("id:memories-btn");
+  await unrouted.app.waitFor("id:memories-distillation-notice");
+  expect(unrouted.app.texts().some((text) => text.startsWith("Distillation is not running"))).toBe(true);
+
+  const disabled = await openApp({ needsSetup: false, distillation: "disabled", locale: "zh-CN" });
+  await disabled.app.press("id:memories-btn");
+  await disabled.app.waitFor("id:memories-distillation-notice");
+  expect(disabled.app.texts().some((text) => text.startsWith("记忆提炼已关闭"))).toBe(true);
 });
 
 test("clearing the distilled memories asks first and keeps the hand-written ones", async () => {

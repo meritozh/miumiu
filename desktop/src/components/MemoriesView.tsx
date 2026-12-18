@@ -9,6 +9,7 @@ import {
   forgetMemory,
   mainPanel,
   memoryDetail,
+  memoryDistillation,
   memoryList,
   memoryListError,
   memoryListLoading,
@@ -206,6 +207,14 @@ export function MemoriesView() {
             onPress={() => mainPanel.set("chat")}
           />
         </View>
+
+        <If when={memoryDistillation() === "disabled" || memoryDistillation() === "unrouted"}>
+          <View testID="memories-distillation-notice" class="rounded-xl border border-border bg-secondary px-4 py-2.5">
+            <Text class="text-[13px] text-foreground">
+              {memoryDistillation() === "disabled" ? t("memories.distillation.disabled") : t("memories.distillation.unrouted")}
+            </Text>
+          </View>
+        </If>
 
         <If when={forgottenCount() !== null}>
           <View testID="memories-banner" class="rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5">

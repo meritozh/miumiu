@@ -44,12 +44,13 @@ async fn list(
     Query(query): Query<MemoryListQuery>,
 ) -> Result<Json<MemoryPage>, ApiError> {
     require_memory(&runtime)?;
-    runtime
+    let mut page = runtime
         .context
         .memories(query.class, query.cursor, query.limit.unwrap_or(DEFAULT_PAGE))
         .await
-        .map(Json)
-        .map_err(|e| ApiError::context("listMemories", &e))
+        .map_err(|e| ApiError::context("listMemories", &e))?;
+    page.distillation = Some(runtime.distillation_state());
+    Ok(Json(page))
 }
 
 async fn show(
@@ -132,6 +133,43 @@ mod tests {
         let harness = runtime.context.database.context(runtime.context.access(None, mmdb::Actor::System)).unwrap();
         let body = MemoryBody { class, text: text.into(), origin: mmdb::context::MemoryOrigin::Distilled };
         harness.save_memory(OperationId::new(), MemoryInput { body, sources }).unwrap().pin.record.id.to_string()
+    }
+
+    /// A runtime whose config.json is the test default with `edit` applied.
+    async fn runtime_with(dir: &tempfile::TempDir, edit: impl FnOnce(&mut serde_json::Value)) -> Arc<Runtime> {
+        use serde_json::json;
+        let paths = crate::memory::paths::RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let route = json!({"provider":"openai","model":"gpt-4o"});
+        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::standard_profile());
+        let mut config = json!({"workspaceRoot":dir.path(),"agents":agents,
+            "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}});
+        edit(&mut config);
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_memory_list_says_whether_distillation_runs() {
+        use miumiu_contracts::memory::DistillationState;
+        let cases: [(fn(&mut serde_json::Value), DistillationState); 3] = [
+            (|_| {}, DistillationState::Active),
+            (|c| c["memory"] = serde_json::json!({"distill": {"enabled": false}}), DistillationState::Disabled),
+            // Conversation content may go only to the chat provider or a trusted one.
+            (|c| {
+                c["llm"]["providers"]["anthropic"] = serde_json::json!({"apiKey": "test-only", "baseUrl": "http://127.0.0.1:1"});
+                c["llm"]["routing"]["general"] = serde_json::json!({"provider": "anthropic", "model": "claude-sonnet-4-5"});
+            }, DistillationState::Unrouted),
+        ];
+        for (edit, expected) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let runtime = runtime_with(&dir, edit).await;
+            let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+            let page = server.client.memories(&MemoryListQuery::default()).await.unwrap();
+            assert_eq!(page.distillation, Some(expected));
+            drop(server);
+            runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -264,6 +264,8 @@ pub struct CoreComposition {
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
     #[cfg(feature = "feature-work")]
     pub(crate) work: Option<Arc<WorkRuntimeServices>>,
+    /// The owner's `memory.distill.enabled`, where memory upkeep runs at all.
+    pub(crate) distill_enabled: bool,
     pub(crate) cleanup: CompositionCleanup,
 }
 
@@ -540,9 +542,13 @@ async fn start_services<B: Bundle>(
     };
 
     #[cfg(feature = "feature-memory")]
-    if compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
-        && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
-    {
+    let memory_upkeep = compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
+        && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
+    #[cfg(not(feature = "feature-memory"))]
+    let memory_upkeep = false;
+    let distill_enabled = memory_upkeep && config.memory.distill.enabled;
+    #[cfg(feature = "feature-memory")]
+    if memory_upkeep {
         let guard = crate::runtime::session_purge::SessionEndGuard::new(
             context.clone(),
             store.clone(),
@@ -579,6 +585,7 @@ async fn start_services<B: Bundle>(
         mcp,
         #[cfg(feature = "feature-work")]
         work,
+        distill_enabled,
         cleanup: owned_cleanup,
     })
 }

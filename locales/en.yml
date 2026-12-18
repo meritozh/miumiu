@@ -239,6 +239,9 @@ project:
 memories:
   title: "Memories"
   subtitle: "Distilled from your chats or written by you. Personal memories come along in every conversation; knowledge memories when they are relevant."
+  distillation:
+    disabled: "Distillation is off (memory.distill.enabled is false), so no new memories are added from chats."
+    unrouted: "Distillation is not running: no model route is trusted with conversation content. Route memory or general to your chat provider, or list the provider in llm.memoryInference.trustedProviders."
   forgotten: "Distilled memories forgotten: %{count}."
   loading: "Loading memories…"
   section: "%{label} (%{count})"

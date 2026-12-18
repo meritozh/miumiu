@@ -9,6 +9,7 @@ import type {
   AttachmentRef,
   ChatSessionSummary,
   ChatStreamEvent,
+  DistillationState,
   ComposerReplyTarget,
   ConversationEvent,
   DaemonBootstrap,
@@ -158,6 +159,8 @@ export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 
 // The memories view: every memory not forgotten, as last fetched.
 export const memoryList = signal<MemoryView[]>([]);
+/** What the last memory list said about distillation; `null` until it loads. */
+export const memoryDistillation = signal<DistillationState | null>(null);
 export const memoryListError = signal<MemoryListError | null>(null);
 export const memoryListLoading = signal(false);
 export const expandedProjects = signal<Record<string, boolean>>({});
@@ -713,8 +716,10 @@ export async function loadMemories(): Promise<void> {
     const all: MemoryView[] = [];
     const seen = new Set<string>();
     let cursor: string | null = null;
+    let distillation: DistillationState | null = null;
     do {
       const page = await bridge.listMemories(cursor);
+      distillation ??= page.distillation ?? null;
       all.push(...page.memories);
       cursor = page.next ?? null;
       if (cursor !== null && seen.has(cursor)) throw new Error(t("errors.memoryPageRepeated"));
@@ -722,6 +727,7 @@ export async function loadMemories(): Promise<void> {
     } while (cursor !== null);
     batch(() => {
       memoryList.set(all);
+      memoryDistillation.set(distillation);
       memoryListError.set(null);
     });
   } catch (err) {

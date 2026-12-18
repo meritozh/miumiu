@@ -239,6 +239,9 @@ project:
 memories:
   title: "记忆"
   subtitle: "从聊天中提炼或由你手写。个人记忆每次对话都会带上，知识记忆在相关时带上。"
+  distillation:
+    disabled: "记忆提炼已关闭（memory.distill.enabled 为 false），聊天不会再产生新记忆。"
+    unrouted: "记忆提炼没有运行：没有哪条模型路由被允许接收对话内容。把 memory 或 general 路由到聊天所用的 provider，或把该 provider 列入 llm.memoryInference.trustedProviders。"
   forgotten: "已遗忘 %{count} 条提炼的记忆。"
   loading: "正在读取记忆…"
   section: "%{label}（%{count}）"
