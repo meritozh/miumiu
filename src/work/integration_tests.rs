@@ -450,12 +450,11 @@ fn isolated_git(cwd: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
-/// A read-only round on a fixed Git checkout runs on the builtin harness with
-/// the round's pinned source: its attempt records the admitted revision, and
-/// the model's file read returns that revision, not the edited working copy.
-#[tokio::test]
-async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
-    let f = Fixture::new();
+/// A request for read-only Work on a Git checkout under `f`, which the Work
+/// names as its harness workspace: `value.txt` is committed as "pinned text"
+/// and then edited to "edited text" in the working copy. Returns the checkout
+/// root, its commit and the request.
+fn git_checkout_request(f: &Fixture) -> (PathBuf, String, WorkCreateRequest) {
     let repo = f.dir.path().canonicalize().unwrap().join("checkout");
     std::fs::create_dir(&repo).unwrap();
     isolated_git(&repo, &["init", "-q"]);
@@ -464,14 +463,24 @@ async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
     isolated_git(&repo, &["commit", "-qm", "base"]);
     let commit = isolated_git(&repo, &["rev-parse", "HEAD"]);
     std::fs::write(repo.join("value.txt"), "edited text\n").unwrap();
+    let mut req = create_request(f);
+    req.spec.directories = vec![repo.clone()];
+    (req.spec.harness.workspace, req.spec.harness.read_only) = (Some(repo.clone()), true);
+    (repo, commit, req)
+}
+
+/// A read-only round on a fixed Git checkout runs on the builtin harness with
+/// the round's pinned source: its attempt records the admitted revision, and
+/// the model's file read returns that revision, not the edited working copy.
+#[tokio::test]
+async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
+    let f = Fixture::new();
+    let (_, commit, req) = git_checkout_request(&f);
     let model = MockModel::from_stream_turns([
         vec![MockStreamEvent::tool_call("read", "read_file", json!({"path": "value.txt"})), MockStreamEvent::final_response_with_total_tokens(10)],
         decision_turn(vec![1]),
     ]);
     let (rt, _, _, _, driver) = boot_driver(&f, 1, model.clone()).await;
-    let mut req = create_request(&f);
-    req.spec.directories = vec![repo.clone()];
-    (req.spec.harness.workspace, req.spec.harness.read_only) = (Some(repo.clone()), true);
     let id = rt.create(features(), req).unwrap().work_id;
     wait_for(&f, id, WorkPhase::NeedsAnswer).await;
     driver.stop(Duration::from_secs(5)).await.unwrap();
