@@ -395,6 +395,7 @@ impl PreparedChatTurn {
         self.route_decision = Some(decision);
     }
 
+    #[cfg(test)]
     pub(crate) fn bind_topic_id(
         &mut self,
         topic_id: Option<miumiu_core::TopicId>,
@@ -516,6 +517,8 @@ impl SessionAgent {
         )
     }
 
+    /// Rebuilds the turn a queued input would start; tests drive queued inputs with it.
+    #[cfg(test)]
     pub(crate) fn restore_queued(&self, input: &crate::harness::inbox::InputEnvelope) -> PreparedChatTurn {
         let attachments = input
             .canonical
@@ -1645,85 +1648,49 @@ impl Runtime {
             let Some(next) = next else { break };
             after = Some(next);
         }
-        let owner = self.clone();
-        self.spawn_tracked(async move {
-            if let Err(error) = owner.resume_pending_inputs().await {
-                tracing::warn!(%error, "pending chat recovery stopped");
-            }
-        })
-        .await;
-        Ok(())
+        self.withdraw_unstarted_inputs().await
     }
 
-    async fn resume_pending_inputs(&self) -> anyhow::Result<()> {
+    /// Inputs queued before a restart are not run on their own: the owner may have
+    /// left since. They are withdrawn, and each affected session gets a notice
+    /// asking to resend what is still wanted.
+    async fn withdraw_unstarted_inputs(&self) -> anyhow::Result<()> {
         use crate::harness::inbox::{self, Delivery};
-        use std::collections::BTreeSet;
+        use std::collections::BTreeMap;
         let state = self.store.shared_state();
-        let mut tasks = JoinSet::new();
-        let mut active = BTreeSet::new();
+        let mut unstarted: Vec<(String, String)> = Vec::new();
+        let mut after = None;
         loop {
-            let mut after = None;
-            let mut deferred = false;
-            while let Some(joined) = tasks.try_join_next() {
-                active.remove(&joined?);
-            }
-            loop {
-                if self.queue_stop.is_cancelled() {
-                    break;
-                }
-                let (rows, next) = inbox::pending_page(&state, after.as_deref())?;
-                for input in rows {
-                    let r = &input.receipt;
-                    if r.delivery != Delivery::Pending {
-                        continue;
-                    }
-                    let id = (r.session_id.clone(), r.message_id.clone());
-                    if active.contains(&id) {
-                        continue;
-                    }
-                    if tasks.len() >= 256 {
-                        deferred = true;
-                        break;
-                    }
-                    let session = match self.try_create_session(&r.session_id).await {
-                        Ok(s) => s,
-                        Err(e) if e.is::<crate::runtime::session_pool::SessionCapacity>() => {
-                            deferred = true;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    let prepared = session.restore_queued(&input);
-                    let stop = self.queue_stop.clone();
-                    let wake = session.subscribe_queue();
-                    active.insert(id.clone());
-                    tasks.spawn(async move {
-                        if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
-                            tracing::warn!(error = %e, "recovered chat input stopped");
-                        }
-                        id
-                    });
-                }
-                if tasks.len() >= 256 {
-                    deferred = true;
-                    break;
-                }
-                let Some(next) = next else { break };
-                after = Some(next);
-            }
-            if !deferred || self.queue_stop.is_cancelled() {
-                break;
-            }
-            tokio::select! {
-                _ = self.queue_stop.cancelled() => break,
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(joined) = joined { active.remove(&joined?); }
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            let (rows, next) = inbox::pending_page(&state, after.as_deref())?;
+            unstarted.extend(
+                rows.into_iter()
+                    .filter(|input| input.receipt.delivery == Delivery::Pending)
+                    .map(|input| (input.receipt.session_id, input.receipt.request_id)),
+            );
+            let Some(next) = next else { break };
+            after = Some(next);
+        }
+        let mut withdrawn: BTreeMap<String, usize> = BTreeMap::new();
+        for (session, request) in unstarted {
+            if inbox::withdraw(&state, &session, &request)? {
+                *withdrawn.entry(session).or_default() += 1;
             }
         }
-        while let Some(joined) = tasks.join_next().await {
-            joined?;
+        for (session, count) in withdrawn {
+            let mut notice = ConversationTurnRecord::new(
+                &session,
+                format!("restart-withdrawn-{}", uuid::Uuid::new_v4()),
+                RunKind::Task,
+                "",
+            );
+            notice.status = ConversationStatus::Completed;
+            notice.items[0].content = ConversationItemContent::Notice {
+                level: crate::runtime::conversation::NoticeLevel::Warning,
+                text: format!(
+                    "{count} message(s) queued before the daemon restarted were not run. Send them again if you still need them."
+                ),
+            };
+            self.context.present_receipt(&notice, Vec::new()).await?;
         }
         Ok(())
     }
@@ -2035,6 +2002,21 @@ mod tests {
             .await
             .expect("the failed request kept the head of the queue")
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn inputs_queued_before_a_restart_are_withdrawn_with_a_notice_not_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(build_runtime(&temp).await);
+        let input = queued_input(&runtime, "s", "1", "left behind", RunKind::Chat);
+        runtime.recover_chat_queue().await.unwrap();
+        let state = runtime.store.shared_state();
+        let receipt = crate::harness::inbox::receipt(&state, "s", &input.receipt.message_id).unwrap().unwrap();
+        assert_eq!(receipt.delivery, crate::harness::inbox::Delivery::Withdrawn);
+        assert!(RunEngine::new(runtime.store.clone()).get_run(&input.admission.run.run_id).unwrap().is_none());
+        let turns = runtime.context.conversation("s").await.unwrap();
+        assert!(turns.iter().flat_map(|t| &t.items).any(|i| matches!(&i.content,
+            ConversationItemContent::Notice { text, .. } if text.starts_with("1 message(s) queued before the daemon restarted"))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

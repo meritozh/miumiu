@@ -61,9 +61,9 @@
 - M2.5 删除运行时缓存（`miumiu-runtime-v3`，需 `miumiu reset`）：`runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn`、只写不读的 `runtime.session_view_revision` 及其全部写入者删除（`upsert_conversation_turn`、`cache_conversation_turn`、`record_tool_call_start/end`、启动恢复的工具调用重建、era 切换时的清洗、分叉与清空里的缓存维护），`ToolCallEntry` 随之删除；实时事件照常广播。生产中从未用到的运行中非聊天轮次快照（`record_presentation`）一并删除。随后清掉只为 v2 执行态数据存在的兼容代码（见 §4「格式」）。M2 完成，「每会话一个打开轮次」按 §8 等 H3 的子会话。
 - M 线开始（2026-12-18 确认先做 M 线，可直接重置数据）：`miumiu reset` 把整个 `state-v2/` 移到 `retired/`，格式不符时启动报错会指名这个命令；修正准入的两个问题：认领后在开始运行前失败的请求不再堵住会话队列，排队等锁时被撤回的请求立即结束。
 - M2 收尾：`miumiu service start|stop` 失败时退出码非 0（已在运行时再 start、未运行时再 stop 仍算成功）。桌面端拉起 daemon 时，如果存储格式不符，错误页显示的 daemon 日志末尾就是同一条指名 `miumiu reset` 的提示（已实测）。
+- daemon 重启后，排队但尚未开始的输入不再自动执行：启动时撤回，并在所在会话留一条提示请你重发（2026-12-18 决定）。
 - 已知问题（未修）：
   - 直接调用工具的 API 在 `miumiu memory reset` 之后：历史没了而请求摘要还在，用旧的 `operationId` 重试会再次执行工具。M3 让「重置记忆」不再清历史后消失。
-  - daemon 重启后，inbox 里恢复的旧请求按先进先出先于新请求执行，即使用户已经离开。这是取舍问题，不是缺陷，留待确认。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
 ## 1. 目标形态

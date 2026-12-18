@@ -35,7 +35,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 ### 1. 会话与对话调度（`src/runtime/`）
 
 - **`Runtime`（`src/runtime/chat_runtime.rs`）**：daemon 持有的运行时入口，聚合已装配服务并对缺失的可选能力显式返回 `feature_unavailable`；它目前同时承担会话轮次编排、会话构建与配置重载（收窄见 `docs/plans/2026-12-roadmap.md`）。
-- **`SessionPool`（`src/runtime/session_pool.rs`）**：管理会话容量与空闲清理；`conversation.rs` 负责对话投影。`Steer`/`Followup` 输入队列在 `src/harness/inbox.rs`，重启后的队列恢复由 `Runtime::recover_chat_inputs` 在 daemon 启动时执行。
+- **`SessionPool`（`src/runtime/session_pool.rs`）**：管理会话容量与空闲清理；`conversation.rs` 负责对话投影。`Steer`/`Followup` 输入队列在 `src/harness/inbox.rs`，重启后的队列恢复由 `Runtime::recover_chat_inputs` 在 daemon 启动时执行：补写已投影的步输入，退回没有建立 run 的认领，再撤回所有尚未开始的输入并给相应会话写一条提示，不自动执行。
 - **`RunEngine`（`src/runtime/run/`）**：管理 `Run` 持久身份、输入、预算预留与结算以及中止/终止原因。一个 run 的工具调用与结果不在这里，读 MMDB 中该 run 轮次的调用索引（`context::turn_receipts`）；Work 结算回合时按回合所在会话读它。
 
 ### 2. 话题注册与前置路由（`src/runtime/topic/`）
