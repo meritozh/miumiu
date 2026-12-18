@@ -326,6 +326,7 @@ mod tests {
             feature: FeatureId::new(WORKSPACE_READ).unwrap(),
             effect,
             memory_exposure: MemoryExposureContract::json_pointers(vec!["/x".into()], vec!["/echoed/x".into()], vec![], 256).unwrap(),
+            distillable: false,
             handler,
         }
     }

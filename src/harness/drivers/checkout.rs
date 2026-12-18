@@ -195,6 +195,7 @@ pub(crate) async fn snapshot(
             feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ)?,
             effect: ToolEffectContract::read_only().with_concurrent_reads(),
             memory_exposure: MemoryExposureContract::none(),
+            distillable: false,
             handler: std::sync::Arc::new(PinnedRead {
                 name,
                 checkout: checkout.clone(),

@@ -229,6 +229,7 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            distillable: true,
             handler: Arc::new(WebSearchHandler { http: http.clone() }),
         },
         Tool {
@@ -260,6 +261,7 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+            distillable: true,
             handler: Arc::new(WebFetchHandler { http }),
         },
     ]

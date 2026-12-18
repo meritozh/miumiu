@@ -83,6 +83,7 @@ pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
         effect: ToolEffectContract::non_idempotent_write()
             .with_cooperative_timeout(MAX_TIMEOUT_SECS * 1000),
         memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+        distillable: false,
         handler: Arc::new(ShellHandler { sandbox }),
     }
 }

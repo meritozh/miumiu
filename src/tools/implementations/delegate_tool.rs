@@ -194,6 +194,7 @@ pub fn build_delegate_tool(
         feature: FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid"),
         effect: ToolEffectContract::non_idempotent_write(),
         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+        distillable: false,
         handler: Arc::new(handler),
     }
 }

@@ -146,6 +146,7 @@ fn imported_tool(manager: Arc<McpClientManager>, tool: &McpToolInfo) -> Tool {
         // protocol metadata can make a narrower declaration.
         effect: ToolEffectContract::non_idempotent_write(),
         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+        distillable: false,
         handler: Arc::new(handler),
     }
 }
@@ -185,6 +186,7 @@ mod tests {
             feature: FeatureId::new(EXTENSION_MCP).unwrap(),
             effect: ToolEffectContract::pure(),
             memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+            distillable: false,
             handler: Arc::new(Handler),
         }
     }

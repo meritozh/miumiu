@@ -154,6 +154,7 @@ fn registry(bytes: usize, calls: Arc<AtomicUsize>) -> TestRegistry {
         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
         effect: ToolEffectContract::read_only(),
         memory_exposure: MemoryExposureContract::none(),
+        distillable: false,
         handler: Arc::new(Echo { calls, bytes }),
     });
     reg

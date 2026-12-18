@@ -1247,6 +1247,7 @@ mod tests {
                     feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                     effect: ToolEffectContract::pure(),
                     memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                    distillable: false,
                     handler: Arc::new(EchoHandler),
                 },
             )
@@ -1695,6 +1696,7 @@ mod tests {
                         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                        distillable: false,
                         handler: Arc::new(EchoHandler),
                     },
                 )?);
@@ -1716,6 +1718,7 @@ mod tests {
                         feature: FeatureId::new(WORKSPACE_READ).unwrap(),
                         effect: ToolEffectContract::pure(),
                         memory_exposure: crate::tools::types::MemoryExposureContract::none(),
+                        distillable: false,
                         handler: Arc::new(ReplaceDuringCall {
                             registry: registry.clone(),
                             registration: registration.clone(),

@@ -252,6 +252,7 @@ pub(super) fn tool(
         feature: FeatureId::new(feature).expect("static feature"),
         effect,
         memory_exposure: MemoryExposureContract::none(),
+        distillable: false,
         handler,
     }
 }

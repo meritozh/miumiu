@@ -19,6 +19,9 @@ pub struct Tool<H> {
     pub feature: FeatureId,
     pub effect: ToolEffectContract,
     pub memory_exposure: MemoryExposureContract,
+    /// Whether the memory distiller may learn knowledge from this tool's
+    /// results. Off unless the tool says so; only reading the public web does.
+    pub distillable: bool,
     pub handler: H,
 }
 
@@ -31,6 +34,7 @@ impl<H> std::fmt::Debug for Tool<H> {
             .field("feature", &self.feature)
             .field("effect", &self.effect)
             .field("memory_exposure", &self.memory_exposure)
+            .field("distillable", &self.distillable)
             .finish()
     }
 }

@@ -98,6 +98,7 @@ pub(super) fn assemble(
                     feature: FeatureId::new(feature).unwrap(),
                     effect,
                     memory_exposure: MemoryExposureContract::none(),
+                    distillable: false,
                     handler: Arc::new(Bound {
                         approved_file: None,
                         runtime: runtime.clone(),

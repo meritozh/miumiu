@@ -58,6 +58,7 @@ fn tool(
         feature: FeatureId::new(ORCHESTRATION_WORK).expect("static feature"),
         effect,
         memory_exposure: MemoryExposureContract::none(),
+        distillable: false,
         handler,
     }
 }

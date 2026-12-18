@@ -196,6 +196,7 @@ impl ContextCoordinator {
             feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id"),
             effect: ToolEffectContract::read_only(),
             memory_exposure: MemoryExposureContract::none(),
+            distillable: false,
             handler: Arc::new(ContextTool(self.clone())),
         }
     }

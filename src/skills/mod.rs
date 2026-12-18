@@ -172,6 +172,7 @@ pub fn script_tools(packages: &[SkillPackage]) -> Vec<Tool> {
                 feature: FeatureId::new(EXTENSION_SKILLS).expect("static feature id is valid"),
                 effect: ToolEffectContract::non_idempotent_write(),
                 memory_exposure: miumiu_contracts::tool::MemoryExposureContract::none(),
+                distillable: false,
                 handler: Arc::new(SkillScriptHandler {
                     script_path: PathBuf::from(&script.path),
                     root_path: PathBuf::from(&package.root_path),

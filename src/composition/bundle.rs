@@ -1021,6 +1021,7 @@ mod tests {
                     feature: feature.clone(),
                     effect: ToolEffectContract::read_only(),
                     memory_exposure: MemoryExposureContract::none(),
+                    distillable: false,
                     handler: Arc::new(Echo),
                 },
             )
@@ -1200,6 +1201,19 @@ mod tests {
             composition.memory.is_some(),
             DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
         );
+        // Only reading the public web feeds the memory distiller.
+        let features = DefaultBundle::default_profile().snapshot().unwrap();
+        let distillable: Vec<String> = composition
+            .tools
+            .snapshot(FeatureScopeId::GLOBAL, &features)
+            .list_tools()
+            .into_iter()
+            .filter(|tool| tool.distillable)
+            .map(|tool| tool.name)
+            .collect();
+        let web = DefaultBundle::compiled_features().contains(&crate::features::NETWORK_WEB);
+        let expected: &[&str] = if web { &["web_fetch", "web_search"] } else { &[] };
+        assert_eq!(distillable, expected);
         composition.shutdown().await.unwrap();
     }
 

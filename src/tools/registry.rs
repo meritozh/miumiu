@@ -591,6 +591,7 @@ mod tests {
             feature: FeatureId::new(WORKSPACE_READ).unwrap(),
             effect: ToolEffectContract::read_only(),
             memory_exposure: MemoryExposureContract::none(),
+            distillable: false,
             handler: Arc::new(Echo),
         }
     }
