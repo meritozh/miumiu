@@ -1474,15 +1474,10 @@ async fn an_answer_settles_as_cancelled_once_its_disclosure_changed() {
     use super::fake::{Ending, FakeDriver, Script, Step};
     let fake = Arc::new(FakeDriver::new("fake", []));
     let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
-    let elsewhere = RunContext::chat("elsewhere", &crate::features::standard_snapshot());
-    let record = crate::runtime::conversation::ConversationTurnRecord::new("elsewhere", &elsewhere.run_id, RunKind::Chat, "unrelated");
-    let unrelated = f.context.begin_turn(elsewhere, vec![ChatContentPart::text("unrelated")], record, None).await.unwrap();
     // While the attempt runs, a message of another session is withdrawn.
-    let (database, access, pin) = (f.context.database.clone(), f.context.access(None, mmdb::Actor::User), unrelated.user.pin.clone());
-    let withdraw = Step::Act(Box::new(move || {
-        database.context(access).unwrap().retract(mmdb::OperationId::new(), pin).unwrap();
-    }));
-    fake.push(Script { steps: vec![Step::Accept, withdraw], ending: Ending::Answer("a stale review".into()) });
+    let unrelated = unrelated_turn(&f).await;
+    let steps = vec![Step::Accept, Step::Act(Box::new(withdraw(&f.context, &unrelated)))];
+    fake.push(Script { steps, ending: Ending::Answer("a stale review".into()) });
     ask_the_fake(&f, "stale", "review this change").await.unwrap_err();
 
     let attempt = attempt_in(&f, "stale");
@@ -1543,4 +1538,92 @@ async fn a_handoff_moves_a_turn_from_a_driver_outside_the_daemon_to_the_builtin(
     let sent = serde_json::to_string(&model.requests()).unwrap();
     assert!(sent.contains(REASON), "{sent}");
     assert_eq!(answered_in(&f, "handed").await.0, ["the builtin's review"]);
+}
+
+/// Withdraws the owner's message `unrelated` of another session, which moves
+/// the global availability epoch: a step the fake takes, or a test's own.
+fn withdraw(context: &crate::runtime::context::ContextCoordinator, unrelated: &crate::runtime::context::ContextTurn) -> impl FnOnce() + Send + 'static {
+    let (database, access, pin) = (context.database.clone(), context.access(None, mmdb::Actor::User), unrelated.user.pin.clone());
+    move || {
+        database.context(access).unwrap().retract(mmdb::OperationId::new(), pin).unwrap();
+    }
+}
+
+/// A turn in another session, whose message a test may withdraw.
+async fn unrelated_turn(f: &ChatSessions) -> Arc<crate::runtime::context::ContextTurn> {
+    let elsewhere = RunContext::chat("elsewhere", &crate::features::standard_snapshot());
+    let record = crate::runtime::conversation::ConversationTurnRecord::new("elsewhere", &elsewhere.run_id, RunKind::Chat, "unrelated");
+    f.context.begin_turn(elsewhere, vec![ChatContentPart::text("unrelated")], record, None).await.unwrap()
+}
+
+/// The host stops a driver it disclosed a package to as soon as the
+/// disclosure loses its authority, without waiting for its answer.
+#[tokio::test]
+async fn a_disclosure_that_changed_stops_the_driver_it_was_given_to() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let fake = Arc::new(FakeDriver::new("fake", []));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let unrelated = unrelated_turn(&f).await;
+    let steps = vec![Step::Accept, Step::Act(Box::new(withdraw(&f.context, &unrelated))), Step::AwaitStop];
+    fake.push(Script { steps, ending: Ending::Outcome(DriverOutcome::Cancelled) });
+    tokio::time::timeout(std::time::Duration::from_secs(30), ask_the_fake(&f, "watched", "review this change"))
+        .await
+        .expect("the host stops the driver")
+        .unwrap_err();
+
+    let attempt = attempt_in(&f, "watched");
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("cancelled by driver")));
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+}
+
+/// Answers from `script` once the test lets the first request go on.
+struct HeldUntilReleased {
+    script: crate::llm::providers::mock::MockModel,
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl miumiu_contracts::model::ModelClient for HeldUntilReleased {
+    fn model_id(&self) -> &str {
+        self.script.model_id()
+    }
+
+    async fn complete(&self, request: miumiu_contracts::model::ModelRequest) -> Result<miumiu_contracts::model::ModelResponse, miumiu_contracts::model::ModelError> {
+        self.script.complete(request).await
+    }
+
+    async fn stream(&self, request: miumiu_contracts::model::ModelRequest) -> Result<miumiu_contracts::model::ModelStream, miumiu_contracts::model::ModelError> {
+        self.reached.notify_one();
+        self.release.notified().await;
+        self.script.stream(request).await
+    }
+}
+
+/// A builtin attempt reads its session through guards of its own, so a
+/// source withdrawn elsewhere while it runs does not stop it: it settles
+/// with its answer after the host checked it several times.
+#[tokio::test]
+async fn a_builtin_attempt_runs_on_when_a_source_elsewhere_is_withdrawn() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let script = MockModel::from_stream_turns([vec![MockStreamEvent::text("the builtin's answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let model = Arc::new(HeldUntilReleased { script, reached: Default::default(), release: Default::default() });
+    let f = chat_sessions(model.clone()).await;
+    let unrelated = unrelated_turn(&f).await;
+    let session = f.sessions.try_create_session("steady").await.unwrap();
+    let withdraw_meanwhile = async {
+        model.reached.notified().await;
+        withdraw(&f.context, &unrelated)();
+        // Long enough for the host to check the attempt a few times.
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        model.release.notify_one();
+    };
+    let both = async { tokio::join!(Box::pin(session.run_test_turn("where do I live?")), withdraw_meanwhile) };
+    let (turn, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), Box::pin(both)).await.expect("the turn ends");
+    turn.unwrap();
+
+    let attempt = attempt_in(&f, "steady");
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.phase), (Some("builtin"), AttemptPhase::Settled));
+    assert_eq!(answered_in(&f, "steady").await.0, ["the builtin's answer"]);
 }

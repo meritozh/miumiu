@@ -97,6 +97,7 @@
 - H1 第 5b 步前补测：脚本化的 `FakeDriver`（`harness/fake.rs`，只在测试里编译）是 `HarnessDriver` 的第四个适配器，经会话入口固定外部路径今天的行为：回答连同用量投影进轮次；`NotStarted` 记 `Failed` 并标 `not_started`；`NeedsReconciliation` 保留会话租约；停止会取消驱动的 `stop`；披露 epoch 变了，回答结算为 `Cancelled`；重启后观察到的回答，来源已撤回时判 `Cancelled`；从它交接给内置驱动，内置尝试的模型看到交接记录。Work 的集成测试里，回合的检出在派发后有了新提交时，外部回答判 `Failed`、回合没有报告；重启后 `reopen` 重建的主人不以尝试所在目录为根时，观察到的回答不结算，以它为根时结算成回合的报告。以前这些路径只有真实的 Codex、Claude 进程走得到（[H 线设计](2026-12-h-line.md) §2.8）。
 - H1 第 5b 步，先改两个类型，行为不变：尝试报告的 `projection` 从字符串改为枚举 `OutcomeProjection { Live, Answer }`，持久化的值仍是 `"builtin"`、`"external"`（新测试固定）；驱动运行时报告的事件改名为 `DriverEvent`，从 contracts 移进 `harness::driver`，`Progress` 改叫 `Draft`，contracts 不再依赖 tokio。`Evidence` 保留名字、不加 `Activity` 的理由见 [H 线设计](2026-12-h-line.md) §2.2。
 - H1 第 5b 步，一个泵、一个结算、一个投影：coordinator 不再分内置与外部两条执行路径。每个驱动都由同一个事件泵看守（账本通知或每 100 ms 检查停止，读披露文本的驱动还看披露 epoch，停了就取消 `DriverTurn.stop`），由同一个 `settle` 把结果变成阶段与报告（保留 epoch 与来源授权两道检查，都判 `Cancelled`），再由与启动重放相同的 `project` 按 `OutcomeProjection` 写进轮次；内置驱动不再自己看守停止，模型开始之前仍同步问一次。行为不变：第 5b 步前补测的 `FakeDriver` 测试与原有测试的断言没动。与设计的出入（`observe` 仍单独结算、run 记录仍由会话收尾、实时只在结算后投影回答等）见 [H 线设计](2026-12-h-line.md) §2.2。
+- H1 第 5b 步补测：泵只对读披露文本的驱动看守披露 epoch。别处有来源撤回时，宿主取消 fake 的 `stop`（它等着停，没有回答），而内置尝试照常跑完、结算出回答。以前去掉这个条件或把它反过来都没有测试失败。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
