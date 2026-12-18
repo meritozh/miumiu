@@ -53,6 +53,9 @@ struct ChatSessionRecord {
     source: String,
     created_at_ts: u64,
     updated_at_ts: u64,
+    /// The session this one was forked from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
 }
 
 #[derive(Clone)]
@@ -238,6 +241,7 @@ impl RuntimeStore {
             source: source.to_string(),
             created_at_ts: now,
             updated_at_ts: now,
+            forked_from: None,
         })
     }
 
@@ -291,7 +295,7 @@ impl RuntimeStore {
         let history = self.history()?;
         let mut records = Vec::new();
         for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
-            if self.is_chat_session(&record.session_id)? {
+            if self.is_chat_session(&record.session_id)? && !history.is_purged(&record.session_id).await? {
                 records.push(record);
             }
         }
@@ -419,8 +423,9 @@ impl RuntimeStore {
         }
     }
 
+    /// A chat session as listed; `None` for one unknown or purged.
     pub async fn get_chat_session_summary(&self, session_id: &str) -> anyhow::Result<Option<ChatSessionSummary>> {
-        if !self.is_chat_session(session_id)? {
+        if !self.is_chat_session(session_id)? || self.history()?.is_purged(session_id).await? {
             return Ok(None);
         }
         let rec: Option<ChatSessionRecord> = self.get_state(NS_CHAT_SESSIONS, session_id.as_bytes())?;
@@ -511,6 +516,28 @@ impl RuntimeStore {
         Ok(true)
     }
 
+    /// Drops a purged chat session's record (its title among it). The session
+    /// keeps its ownership row, so nothing else can claim the id.
+    pub(crate) fn forget_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
+        if self.state.get(NS_CHAT_SESSIONS, session_id)?.is_some() {
+            self.state.apply(
+                NS_CHAT_SESSIONS,
+                vec![StateMutation::Delete { key: session_id.as_bytes().to_vec(), expected_revision: None }],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The chat sessions forked from `session_id`, with their titles.
+    pub(crate) fn forks_of(&self, session_id: &str) -> anyhow::Result<Vec<(String, Option<String>)>> {
+        Ok(self
+            .scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?
+            .into_iter()
+            .filter(|record| record.forked_from.as_deref() == Some(session_id))
+            .map(|record| (record.session_id, record.title))
+            .collect())
+    }
+
     pub async fn truncate_conversation_from(&self, session_id: &str, run_id: &str) -> anyhow::Result<usize> {
         self.claim_chat_session(session_id)?;
         let history = self.history()?;
@@ -564,6 +591,7 @@ impl RuntimeStore {
                 source: "chat".to_owned(),
                 created_at_ts: now,
                 updated_at_ts: now,
+                forked_from: Some(source_session.to_owned()),
             },
         )?;
         self.get_chat_session_summary(&new_session_id)

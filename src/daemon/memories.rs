@@ -122,22 +122,11 @@ async fn clear(State(runtime): State<Arc<Runtime>>) -> Result<Json<ClearMemories
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::paths::RuntimePaths;
-    use crate::runtime::config::AgentProfilesConfig;
+    use crate::daemon::testing::standard_runtime as runtime;
     use crate::runtime::run::{RunContext, RunKind};
     use miumiu_contracts::memory::{MemoryClass, MemoryOrigin, MemorySourceState, MemoryState};
     use mmdb::context::{MemoryBody, MemoryInput};
     use mmdb::OperationId;
-    use serde_json::json;
-
-    pub(crate) async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
-        let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        let route = json!({"provider":"openai","model":"gpt-4o"});
-        std::fs::write(&paths.config, json!({"workspaceRoot":dir.path(),"agents":AgentProfilesConfig::from_profile(crate::features::standard_profile()),
-            "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}}).to_string()).unwrap();
-        Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())
-    }
 
     fn distilled(runtime: &Runtime, class: mmdb::context::MemoryClass, text: &str, sources: Vec<mmdb::context::RecordPin>) -> String {
         let harness = runtime.context.database.context(runtime.context.access(None, mmdb::Actor::System)).unwrap();

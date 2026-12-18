@@ -575,3 +575,14 @@ mod integration_tests;
 #[cfg(feature = "feature-work")]
 #[path = "intake_tests.rs"]
 mod intake_tests;
+
+#[test]
+fn an_unfinished_work_names_the_chat_session_that_authorized_it() {
+    let f = Fixture::new();
+    let id = f.create(CompletionPolicy::OnDelivery);
+    assert_eq!(f.work.unfinished_authorized_by("front").unwrap(), [id]);
+    assert!(f.work.unfinished_authorized_by("elsewhere").unwrap().is_empty());
+    f.command(id, WorkUserAction::Cancel).unwrap();
+    assert_eq!(f.view(id).phase, WorkPhase::EndedWithoutDelivery);
+    assert!(f.work.unfinished_authorized_by("front").unwrap().is_empty());
+}

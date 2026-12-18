@@ -52,7 +52,7 @@ pub enum ContextError {
     Unavailable(ContextRef),
     #[error("context record's session has expired and its content is gone: {}", .0.id)]
     Expired(ContextRef),
-    #[error("session {session} is {state} and takes no new records")]
+    #[error("session {session} is {state}")]
     SessionInactive { session: String, state: SessionState },
     #[error("session {} has an open turn of run {}", .0.session, .0.run)]
     TurnStillOpen(OpenTurn),

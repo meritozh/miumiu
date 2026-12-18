@@ -17,6 +17,7 @@ use miumiu_contracts::daemon::{
     sse_fields, verify_daemon_identity_proof, SseDecoder, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
 };
+use miumiu_contracts::session::{SessionPurgePreview, SessionPurgeReceipt, SessionPurgeRequest};
 use miumiu_contracts::memory::{
     ClearMemoriesResponse, EditMemoryRequest, ForgetMemoryQuery, MemoryDetail, MemoryListQuery,
     MemoryPage, MemoryView, NewMemoryRequest,
@@ -659,6 +660,19 @@ impl DaemonClient {
     /// Forgets every distilled memory; the owner's own stay.
     pub async fn clear_memories(&self) -> anyhow::Result<ClearMemoriesResponse> {
         self.send_json(self.client.post(format!("{}/v1/memories/clear", self.base_url)), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    /// What purging a chat session would do, and the digest that confirms it.
+    pub async fn purge_preview(&self, session_id: &str) -> anyhow::Result<SessionPurgePreview> {
+        let url = format!("{}/v1/sessions/{}/purge", self.base_url, path_segment(session_id)?);
+        self.send_json(self.client.get(url), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    /// Purges a chat session whose preview `digest` still holds.
+    pub async fn purge_session(&self, session_id: &str, digest: &str) -> anyhow::Result<SessionPurgeReceipt> {
+        let url = format!("{}/v1/sessions/{}/purge", self.base_url, path_segment(session_id)?);
+        let body = SessionPurgeRequest { digest: digest.to_owned() };
+        self.send_json(self.client.post(url).json(&body), MAX_CONTROL_RESPONSE_BYTES).await
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> anyhow::Result<T> {

@@ -10,6 +10,7 @@ pub mod memory_record;
 pub mod metrics;
 pub mod run;
 pub mod session_pool;
+pub mod session_purge;
 pub mod state_reset;
 pub mod store;
 pub mod topic;

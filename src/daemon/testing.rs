@@ -35,6 +35,19 @@ impl Drop for TestServer {
     }
 }
 
+/// A daemon runtime with the standard bundle's features and an OpenAI route to
+/// a dead port: everything but a model answer works.
+pub(crate) async fn standard_runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
+    use serde_json::json;
+    let paths = crate::memory::paths::RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
+    paths.bootstrap_directories().unwrap();
+    let route = json!({"provider":"openai","model":"gpt-4o"});
+    let agents = crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::standard_profile());
+    std::fs::write(&paths.config, json!({"workspaceRoot":dir.path(),"agents":agents,
+        "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}}).to_string()).unwrap();
+    Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())
+}
+
 /// Uses the same sealed ingress admission and canonical history write as /chat.
 pub(crate) struct TestHumanTurn {
     pub turn: Arc<crate::runtime::context::ContextTurn>,

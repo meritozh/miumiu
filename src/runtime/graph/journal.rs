@@ -249,6 +249,36 @@ impl GraphStore {
         Ok(runs)
     }
 
+    /// Graph runs of a session that have not ended.
+    pub(crate) fn unfinished_runs(&self, session: &str) -> Result<Vec<GraphRun>> {
+        Ok(self
+            .scan::<GraphRun>(b"run/", usize::MAX, "list graph runs")?
+            .into_iter()
+            .map(|run| run.value)
+            .filter(|run| run.session_id == session && !run.status.is_terminal())
+            .collect())
+    }
+
+    /// Drops the ended graph runs of a purged session, with their plans,
+    /// node executions, events and effect receipts: they hold what the
+    /// session's agents produced. Unfinished runs stay (a purge waits for them).
+    pub(crate) fn forget_session(&self, session: &str) -> Result<()> {
+        let state = self.runtime.state();
+        for run in self.scan::<GraphRun>(b"run/", usize::MAX, "list graph runs")? {
+            let run = run.value;
+            if run.session_id != session || !run.status.is_terminal() {
+                continue;
+            }
+            for kind in ["plan", "node", "event", "effect"] {
+                state
+                    .replace_prefix(GRAPH_STATE_NAMESPACE, scope_prefix(kind, &run.run_id, ""), Vec::new())
+                    .context("forget graph run records")?;
+            }
+            self.apply(vec![StateMutation::Delete { key: run_key(&run.run_id), expected_revision: None }], "forget graph run")?;
+        }
+        Ok(())
+    }
+
     pub fn get_plan(&self, run_id: &str, revision: u32) -> Result<Option<Stored<PlanRevision>>> {
         self.get(&plan_key(run_id, revision), "read graph plan revision")
     }
@@ -525,6 +555,29 @@ mod tests {
             created_at_ts: 10,
         };
         (run, plan, event)
+    }
+
+    /// A purge waits for a session's unfinished graph runs and drops its ended
+    /// ones with their plans and events; other sessions' runs stay.
+    #[test]
+    fn a_purged_session_keeps_unfinished_runs_and_drops_ended_ones() {
+        let (_tmp, store) = setup();
+        for (run_id, session, status) in [
+            ("running", "purged", GraphRunStatus::Suspended),
+            ("ended", "purged", GraphRunStatus::Completed),
+            ("elsewhere", "kept", GraphRunStatus::Completed),
+        ] {
+            let (mut run, plan, event) = initial_records(run_id);
+            (run.session_id, run.status) = (session.to_string(), status);
+            store.create_run(run, plan, event).unwrap();
+        }
+        let unfinished: Vec<_> = store.unfinished_runs("purged").unwrap().into_iter().map(|r| r.run_id).collect();
+        assert_eq!(unfinished, ["running"]);
+        store.forget_session("purged").unwrap();
+        assert!(store.get_run("ended").unwrap().is_none() && store.list_plans("ended").unwrap().is_empty());
+        assert!(store.list_events("ended", None, 10).unwrap().is_empty());
+        assert!(store.get_run("running").unwrap().is_some() && store.get_run("elsewhere").unwrap().is_some());
+        assert_eq!(store.list_plans("elsewhere").unwrap().len(), 1);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
     McpCommands, MemoryClaimDomainArg, MemoryCommands, MemoryFeedbackKindArg, MemoryPurgeCommands,
-    ServiceCommands, SkillsCommands, WorkflowCommands,
+    ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
 };
 use miumiu_contracts::memory::{
     EditMemoryRequest, ForgetMemoryQuery, MemoryClass, MemoryListQuery, MemoryOrigin, MemoryState,
@@ -121,6 +121,7 @@ async fn run(cli: Cli) -> Result<()> {
             miumiu::transport::work::run(&resolve_data_root(data_root)?, subcommand).await
         }
         Commands::Memory { subcommand } => run_memory(subcommand).await,
+        Commands::Session { subcommand } => run_session(subcommand).await,
         Commands::Context { subcommand } => {
             run_context_at(&resolve_paths(), subcommand).await
         }
@@ -617,6 +618,49 @@ fn print_memory(memory: &MemoryView) {
         memory.revision,
         terminal_safe_bounded(&memory.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
     );
+}
+
+async fn run_session(subcommand: SessionCommands) -> Result<()> {
+    let paths = resolve_paths();
+    paths.bootstrap_directories()?;
+    let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
+    match subcommand {
+        SessionCommands::Purge { session, yes } => purge_session(&client, &session, yes).await,
+    }
+}
+
+async fn purge_session(client: &daemon_client::DaemonClient, session: &str, yes: bool) -> Result<()> {
+    let preview = client.purge_preview(session).await?;
+    println!("Purging {} erases its history and these memories:", terminal_safe_bounded(&preview.session_id, 128));
+    if preview.memories.is_empty() {
+        println!("  (none)");
+    }
+    for memory in &preview.memories {
+        print!("  ");
+        print_memory(memory);
+    }
+    for fork in &preview.forks {
+        let title = fork.title.as_deref().unwrap_or("untitled");
+        println!("Fork {} ({}) keeps its own copy.", terminal_safe_bounded(&fork.session_id, 128), terminal_safe_bounded(title, 128));
+    }
+    if !preview.blockers.is_empty() {
+        for blocker in &preview.blockers {
+            println!("Blocked by {}", serde_json::to_string(blocker)?);
+        }
+        anyhow::bail!("nothing was purged: end what blocks it first");
+    }
+    let prefix = preview.digest.get(..8).unwrap_or(&preview.digest);
+    if !yes {
+        print!("Type `{prefix}` or `purge` to purge it: ");
+        io::stdout().flush()?;
+        let mut confirmation = String::new();
+        io::stdin().read_line(&mut confirmation)?;
+        let typed = confirmation.trim();
+        anyhow::ensure!(typed == "purge" || typed == prefix, "nothing was purged");
+    }
+    let receipt = client.purge_session(session, &preview.digest).await?;
+    println!("Purged {}; {} memories erased.", terminal_safe_bounded(&receipt.session_id, 128), receipt.memories_erased);
+    Ok(())
 }
 
 fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {

@@ -848,6 +848,10 @@ impl ContextStore<'_> {
             ));
         }
         let _guard = self.db.write_lock.lock();
+        // A purged session's records are unavailable in every view, its listing too.
+        if let state @ SessionState::Purged { .. } = self.session_state_locked(session)? {
+            return Err(ContextError::SessionInactive { session: session.to_owned(), state });
+        }
         let prefix = meta_key(TAG_HISTORY_ORDER, &session_key(&self.access.owner, session));
         let mut start = prefix.clone();
         start.extend_from_slice(&after_sequence.to_be_bytes());

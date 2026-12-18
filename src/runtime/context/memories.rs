@@ -38,7 +38,7 @@ fn class(class: wire::MemoryClass) -> MemoryClass {
     }
 }
 
-fn view(memory: &MemoryRecord) -> wire::MemoryView {
+pub(super) fn view(memory: &MemoryRecord) -> wire::MemoryView {
     wire::MemoryView {
         id: memory.pin.record.id.to_string(),
         revision: memory.pin.revision,

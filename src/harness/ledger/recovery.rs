@@ -106,6 +106,34 @@ impl AttemptLedger {
             .collect()
     }
 
+    /// Drops what the ledger keeps of a purged session's content: the answer
+    /// texts of its attempts (a blob another session's attempt still names is
+    /// kept, since blobs are shared by digest), the projections still to
+    /// replay into it, and its last-success pointer. Attempt records stay.
+    pub fn forget_session(&self, session: &str) -> Result<()> {
+        let attempts: Vec<AttemptRecord> = self.index("attempt/")?;
+        let (purged, kept): (Vec<_>, Vec<_>) = attempts.into_iter().partition(|a| a.session_id == session);
+        let still_named: BTreeSet<&str> = kept.iter().flat_map(|a| a.artifacts.iter().map(|f| f.digest.as_str())).collect();
+        let mut names: BTreeSet<String> = purged
+            .iter()
+            .flat_map(|a| a.artifacts.iter())
+            .filter(|f| f.id == "answer" && !still_named.contains(f.digest.as_str()))
+            .map(|f| format!("blob/{}", f.digest))
+            .collect();
+        names.extend(purged.iter().map(|a| format!("projection/{}", a.key.attempt_id)));
+        names.insert(format!("last_success/{}", hash(session)));
+        let mut deletes = Vec::new();
+        for name in names {
+            if self.state.get(NS, &name)?.is_some() {
+                deletes.push(NamespacedStateMutation::new(NS, StateMutation::Delete { key: name.into_bytes(), expected_revision: None }));
+            }
+        }
+        if !deletes.is_empty() {
+            self.state.apply_namespaced(deletes)?;
+        }
+        Ok(())
+    }
+
     pub fn pending_projections(&self) -> Result<Vec<AttemptRecord>> {
         self.index::<(AttemptKey, u64)>("projection/")?
             .into_iter()

@@ -56,6 +56,11 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: MemoryCommands,
     },
+    /// Manage chat sessions.
+    Session {
+        #[command(subcommand)]
+        subcommand: SessionCommands,
+    },
     /// Read full, source-addressed session history.
     Context {
         #[command(subcommand)]
@@ -82,6 +87,18 @@ pub enum Commands {
     Log {
         #[command(subcommand)]
         subcommand: LogCommands,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SessionCommands {
+    /// Purge a chat session: preview what goes, then confirm. Its history and
+    /// every memory taken from it are erased; forks keep their copies.
+    Purge {
+        session: String,
+        /// Confirm without the prompt (still refused if the session changed).
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -516,6 +533,15 @@ mod tests {
             parse(&["miumiu", "memory", "source-export", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "canonical.txt"]).command,
             Commands::Memory { subcommand: MemoryCommands::SourceExport { output, .. } } if output == "canonical.txt"
         ));
+    }
+
+    #[test]
+    fn session_purge_parses() {
+        assert!(matches!(
+            parse(&["miumiu", "session", "purge", "chat-1"]).command,
+            Commands::Session { subcommand: SessionCommands::Purge { session, yes: false } } if session == "chat-1"
+        ));
+        assert!(Cli::try_parse_from(["miumiu", "session", "purge"]).is_err());
     }
 
     #[test]

@@ -632,6 +632,20 @@ async fn open_history_session(
     open_session(runtime, session_id).await
 }
 
+/// Refuses a write into a session that has ended: 404 once purged, 409 once
+/// expired, the same answer mmdb would give the write itself.
+async fn require_active_session(runtime: &Runtime, session_id: &str) -> Result<(), ApiError> {
+    use mmdb::context::{ContextError, SessionState};
+    match runtime.context.session_state(session_id).await {
+        Ok(SessionState::Active) => Ok(()),
+        Ok(state) => {
+            let refusal = ContextError::SessionInactive { session: session_id.to_owned(), state };
+            Err(ApiError::context("sessionState", &refusal.into()))
+        }
+        Err(error) => Err(ApiError::context("sessionState", &error)),
+    }
+}
+
 fn lock_session_history<'a>(
     session: &'a SessionAgent,
 ) -> Result<tokio::sync::MutexGuard<'a, ()>, ApiError> {
@@ -645,6 +659,7 @@ async fn session_clear_handler(
     Path(session_id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     let session = open_history_session(&runtime, &session_id, false).await?;
+    require_active_session(&runtime, &session_id).await?;
     let _guard = lock_session_history(&session)?;
     runtime
         .clear_chat_session_data(&session_id)
@@ -660,6 +675,7 @@ async fn session_history_handler(
     Json(request): Json<SessionHistoryRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let session = open_history_session(&runtime, &session_id, true).await?;
+    require_active_session(&runtime, &session_id).await?;
     let _guard = lock_session_history(&session)?;
     match request {
         SessionHistoryRequest::TruncateFrom { run_id } => {
@@ -718,6 +734,7 @@ async fn execute_tool_handler(
 ) -> Result<Json<ToolExecuteResponse>, ApiError> {
     validate_identifier("operationId", &request.operation_id)?;
     let session = open_history_session(&runtime, &request.session_id, false).await?;
+    require_active_session(&runtime, &request.session_id).await?;
     let _operation_guard = session.lock_operation().await;
     execute_tool_request(&runtime, &session, request)
         .await
@@ -871,7 +888,7 @@ async fn broadcast_projects(runtime: &Runtime) {
     }
 }
 
-async fn broadcast_sessions(runtime: &Runtime) {
+pub(super) async fn broadcast_sessions(runtime: &Runtime) {
     if let Ok(sessions) = runtime.store.list_chat_sessions(100).await {
         runtime.emit_control_event(DaemonEventPayload::SessionsChanged(sessions));
     }
@@ -1757,12 +1774,13 @@ async fn context_read_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(request): Json<crate::runtime::context::ContextReadRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    runtime
-        .context
-        .read_context(request)
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::graph("readContext", &e))
+    runtime.context.read_context(request).await.map(Json).map_err(|e| {
+        if e.chain().any(|cause| cause.is::<mmdb::context::ContextError>()) {
+            ApiError::context("readContext", &e)
+        } else {
+            ApiError::graph("readContext", &e)
+        }
+    })
 }
 
 async fn graph_runs_handler(
@@ -1955,6 +1973,9 @@ async fn chat_handler(
         Ok(session) => session,
         Err(error) => return error.into_response(),
     };
+    if let Err(error) = require_active_session(&runtime, &session_id).await {
+        return error.into_response();
+    }
     let message_id = body.message_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let request_id = uuid::Uuid::new_v4().to_string();
     tracing::info!(request_id = %request_id, session_id = %session_id, "chat request received");
@@ -2427,6 +2448,7 @@ impl ChatServer {
             .merge(super::work::routes())
             .merge(super::harness::routes())
             .merge(super::memories::routes())
+            .merge(super::purge::routes())
             .route("/health", get(health_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))

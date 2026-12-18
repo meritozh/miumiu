@@ -405,3 +405,34 @@ async fn external_package_discloses_standing_orders_only_when_granted_and_never_
         assert!(prompt.get("personal_preferences").is_none() && !package.prompt.contains("Lyon"));
     }
 }
+
+/// Purging a session drops its answers from the ledger, except a blob another
+/// session's attempt still names, and its projections still to replay.
+#[test]
+fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone());
+    let settle = |run: &str, session: &str, answers: &[&str]| {
+        let attempt = ledger.dispatch(&run_ctx(run, session), None, decision_builtin(), scope_ws(None, false)).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        let artifacts: Vec<_> = answers.iter().enumerate()
+            .map(|(i, text)| ledger.artifact(&attempt.key, if i == 0 { "answer" } else { "evidence" }, text).unwrap())
+            .collect();
+        ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+        artifacts
+    };
+    let purged = settle("run-purged", "purged", &["only the purged session said this"]);
+    let shared = settle("run-purged-2", "purged", &["both sessions answered this"]);
+    let kept = settle("run-kept", "kept", &["both sessions answered this"]);
+    assert_eq!(ledger.pending_projections().unwrap().len(), 3);
+
+    ledger.forget_session("purged").unwrap();
+    assert!(ledger.read_artifact(&purged[0]).is_err(), "the purged session's own answer is gone");
+    assert_eq!(ledger.read_artifact(&kept[0]).unwrap(), "both sessions answered this");
+    assert_eq!(shared[0].digest, kept[0].digest);
+    let pending: Vec<_> = ledger.pending_projections().unwrap().into_iter().map(|a| a.session_id).collect();
+    assert_eq!(pending, ["kept"]);
+    assert!(ledger.recent_success("purged").unwrap().is_none());
+    // Forgetting again changes nothing.
+    ledger.forget_session("purged").unwrap();
+}

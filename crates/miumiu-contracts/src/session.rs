@@ -567,6 +567,58 @@ impl ConversationEvent {
     }
 }
 
+/// What purging a chat session would do, from `GET /v1/sessions/{id}/purge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPurgePreview {
+    pub session_id: String,
+    /// The memories taken from this session, which purging erases.
+    pub memories: Vec<crate::memory::MemoryView>,
+    /// Sessions forked from this one; they keep their copies.
+    pub forks: Vec<SessionFork>,
+    /// What must end first; a purge is refused while any remain.
+    pub blockers: Vec<PurgeBlocker>,
+    /// Confirms this preview: it changes when the session gains a record or
+    /// the set of memories changes.
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFork {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PurgeBlocker {
+    /// A turn is still running in the session.
+    OpenTurn { run_id: String },
+    /// An unfinished Work this session authorized.
+    Work { work_id: String },
+    /// An unfinished workflow graph run of this session.
+    GraphRun { run_id: String },
+    /// The daemon's default session is cleared, never purged.
+    DefaultSession,
+}
+
+/// `POST /v1/sessions/{id}/purge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionPurgeRequest {
+    /// The `digest` of the preview being confirmed.
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionPurgeReceipt {
+    pub session_id: String,
+    pub memories_erased: usize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

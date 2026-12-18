@@ -1487,6 +1487,10 @@ fn purging_a_session_withdraws_its_records_and_what_depends_on_them() {
     let unrelated = record_in(&store, "other", "own", "beta unrelated", Vec::new());
 
     store.purge_session("withdrawn").unwrap();
+    assert!(matches!(
+        store.history("withdrawn", 0, 10),
+        Err(ContextError::SessionInactive { state: SessionState::Purged { .. }, .. })
+    ));
     for pin in [&original, &copy] {
         assert!(matches!(store.read_payload(pin, 0, 64), Err(ContextError::Unavailable(_))));
         assert!(matches!(store.read(pin), Err(ContextError::Unavailable(_))));

@@ -1058,6 +1058,35 @@ impl IntakeAction {
     }
 }
 
+/// Drops what Work intake keeps of a purged chat session: its frozen
+/// proposals (they quote the owner's messages), its dialogue bindings, the
+/// notices waiting to be shown there, and the return channel of the Works it
+/// started, which can no longer write into it.
+pub(crate) fn forget_session(state: &mmdb::StateStore, session: &str) -> anyhow::Result<()> {
+    use mmdb::{NamespacedStateMutation, StateMutation};
+    let delete = |ns: &str, key: Vec<u8>| NamespacedStateMutation::new(ns, StateMutation::Delete { key, expected_revision: None });
+    let mut deletes = Vec::new();
+    for entry in state.scan_prefix(NS, "message/", usize::MAX)? {
+        if entry.value.get("session").and_then(serde_json::Value::as_str) == Some(session) {
+            deletes.push(delete(NS, entry.key));
+        }
+    }
+    if state.get(NS, session_index(session))?.is_some() {
+        deletes.push(delete(NS, session_index(session).into_bytes()));
+    }
+    for entry in state.scan_prefix(DIALOGUE_NS, "origin/", usize::MAX)? {
+        if entry.value.get("session_id").and_then(serde_json::Value::as_str) == Some(session) {
+            deletes.push(delete(DIALOGUE_NS, entry.key));
+        }
+    }
+    if !deletes.is_empty() {
+        state.apply_namespaced(deletes)?;
+    }
+    state.replace_prefix(DIALOGUE_NS, format!("session/{}/", operation(session)), Vec::new())?;
+    state.replace_prefix(DIALOGUE_NS, pending_return_prefix(session), Vec::new())?;
+    Ok(())
+}
+
 fn message_key(session: &str, message: &str) -> String {
     format!(
         "message/{}",

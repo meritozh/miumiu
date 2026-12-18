@@ -1026,6 +1026,32 @@ impl WorkRuntime {
         result
     }
 
+    /// Unfinished Works a chat session authorized: the original that created
+    /// one, or its current spec's authorization, is a record in that session.
+    /// Purging the session waits until they end.
+    pub fn unfinished_authorized_by(&self, session: &str) -> WorkResult<Vec<WorkId>> {
+        let store = self.database.context(self.access.clone()).map_err(WorkError::SourceUnavailable)?;
+        let in_session = |pin: &RecordPin| -> WorkResult<bool> {
+            let header = store.inspect_header(pin).map_err(WorkError::SourceUnavailable)?;
+            Ok(header.history.is_some_and(|history| history.session == session))
+        };
+        let mut works = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = self.store.list(after.as_deref(), 100)?;
+            for state in page.items.into_iter().filter(|state| state.outcome.is_none()) {
+                let spec = self.store.spec(state.work_id, state.spec_revision)?;
+                if in_session(&state.origin)? || in_session(&spec.authorization_source)? {
+                    works.push(state.work_id);
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => return Ok(works),
+            }
+        }
+    }
+
     pub fn query(&self, query: WorkQuery) -> WorkResult<WorkQueryResult> {
         match query {
             WorkQuery::PendingAttention { after, limit } => {

@@ -501,6 +501,40 @@ pub(crate) fn withdraw(state: &StateStore, session: &str, request: &str) -> Resu
     })
 }
 
+/// Drops everything queued for a purged session: inputs (they hold the
+/// owner's text), its queue and its step projections, so nothing replays
+/// into it after a restart.
+pub(crate) fn forget_session(state: &StateStore, session: &str) -> Result<()> {
+    let session = hash(session);
+    for prefix in [format!("input/{session}/"), format!("project/{session}/")] {
+        state.replace_prefix(NS, prefix, Vec::new())?;
+    }
+    if state.get(NS, format!("queue/{session}"))?.is_some() {
+        state.apply(NS, vec![StateMutation::Delete { key: format!("queue/{session}").into_bytes(), expected_revision: None }])?;
+    }
+    Ok(())
+}
+
+/// The sessions with inputs still queued or projections still to replay.
+pub(crate) fn sessions_with_inputs(state: &StateStore) -> Result<BTreeSet<String>> {
+    let mut sessions = BTreeSet::new();
+    let mut after = None;
+    loop {
+        let (rows, next) = pending_page(state, after.as_deref())?;
+        sessions.extend(rows.into_iter().map(|row| row.receipt.session_id));
+        let Some(next) = next else { break };
+        after = Some(next);
+    }
+    let mut after = None;
+    loop {
+        let (rows, next) = projection_page(state, after.as_deref())?;
+        sessions.extend(rows.into_iter().map(|row| row.input.session_id));
+        let Some(next) = next else { break };
+        after = Some(next);
+    }
+    Ok(sessions)
+}
+
 pub(crate) fn projection_page(state: &StateStore, after: Option<&[u8]>) -> Result<(Vec<Projection>, Option<Vec<u8>>)> {
     let page = state.scan_page_after(NS, "project/", after, 32, 128)?;
     Ok((page.entries.into_iter().map(|e| serde_json::from_value(e.value)).collect::<Result<_, _>>()?, page.next_after))

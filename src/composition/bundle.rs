@@ -189,6 +189,7 @@ pub struct CompositionCleanup {
     sessions: Option<Arc<SessionRuntime>>,
     #[cfg(feature = "feature-work")]
     work_driver: Option<Arc<crate::work::driver::WorkDriver>>,
+    sweeper: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
 }
 
 impl CompositionCleanup {
@@ -201,6 +202,7 @@ impl CompositionCleanup {
             sessions: None,
             #[cfg(feature = "feature-work")]
             work_driver: None,
+            sweeper: None,
         }
     }
 
@@ -210,6 +212,10 @@ impl CompositionCleanup {
             allow(unused_mut)
         )]
         let mut errors: Vec<String> = Vec::new();
+        if let Some((stop, sweeper)) = self.sweeper.take() {
+            stop.cancel();
+            let _ = sweeper.await;
+        }
         #[cfg(feature = "feature-work")]
         if let Some(driver) = self.work_driver.take() {
             if let Err(err) = driver.stop(Duration::from_secs(5)).await {
@@ -248,6 +254,7 @@ pub struct CoreComposition {
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     pub(crate) sessions: Arc<SessionRuntime>,
+    pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     pub(crate) memory: Option<Arc<MemoryRuntimeServices>>,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
@@ -342,6 +349,15 @@ async fn start_services<B: Bundle>(
     // read the turns this leaves.
     let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
+    // A purge the last process confirmed but did not finish first loses the
+    // session's copies, so nothing below replays into the purged session.
+    let session_sweeper = crate::runtime::session_purge::SessionSweeper::new(
+        context.clone(),
+        crate::runtime::session_purge::SessionCopies::new(store.clone(), ledger.clone(), topics.clone()),
+    );
+    session_sweeper.forget_copies_of_pending_purges().await?;
+    let stop_sweeping = tokio_util::sync::CancellationToken::new();
+    cleanup.sweeper = Some((stop_sweeping.clone(), session_sweeper.clone().spawn(stop_sweeping)));
     ledger.recover()?;
     ledger.replay_projections(&runs, &context).await?;
     let recovery = runs.recover_incomplete().await?;
@@ -544,6 +560,7 @@ async fn start_services<B: Bundle>(
         tools,
         metrics,
         sessions,
+        session_sweeper,
         memory,
         graph,
         skills,

@@ -101,6 +101,30 @@ impl RunEngine {
         Ok(runs)
     }
 
+    /// Drops the run records of a purged session, with their steps and
+    /// progress: their errors may quote what the session said.
+    pub(crate) fn forget_session(&self, session: &str) -> anyhow::Result<()> {
+        use mmdb::{NamespacedStateMutation, StateMutation};
+        let delete = |ns: &str, key: Vec<u8>| NamespacedStateMutation::new(ns, StateMutation::Delete { key, expected_revision: None });
+        let mut deletes = Vec::new();
+        for run in self.scan_state_prefix::<RunRecord>(NS_RUNS, &[])? {
+            if run.session_id != session {
+                continue;
+            }
+            for step in self.list_steps(&run.run_id)?.into_iter().filter(|step| step.run_id == run.run_id) {
+                deletes.push(delete(NS_RUN_STEPS, format!("{}:{:020}", step.run_id, step.step_id).into_bytes()));
+            }
+            if self.get_agent_progress(&run.run_id)?.is_some() {
+                deletes.push(delete(NS_AGENT_PROGRESS, run.run_id.clone().into_bytes()));
+            }
+            deletes.push(delete(NS_RUNS, run.run_id.into_bytes()));
+        }
+        if !deletes.is_empty() {
+            self.state().apply_namespaced(deletes)?;
+        }
+        Ok(())
+    }
+
     pub fn list_steps(&self, run_id: &str) -> anyhow::Result<Vec<StepRecord>> {
         let mut steps = self.scan_state_prefix::<StepRecord>(NS_RUN_STEPS, format!("{run_id}:").as_bytes())?;
         steps.sort_by_key(|step| step.step_id);

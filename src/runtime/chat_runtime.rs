@@ -1285,6 +1285,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     session_runtime: Arc<SessionRuntime>,
+    pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     #[cfg(feature = "feature-work")]
     work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
@@ -1421,6 +1422,7 @@ impl Runtime {
             tools,
             metrics,
             sessions,
+            session_sweeper,
             memory: memory_services,
             graph,
             skills,
@@ -1454,6 +1456,7 @@ impl Runtime {
             skills,
             llm_registry,
             session_runtime: sessions,
+            session_sweeper,
             metrics,
             tool_registry: tools,
             paths: paths.clone(),
@@ -1625,6 +1628,12 @@ impl Runtime {
     async fn recover_chat_inputs(self: &Arc<Self>) -> anyhow::Result<()> {
         use crate::harness::inbox::{self, Delivery};
         let state = self.store.shared_state();
+        // An input admitted while its session was being purged has nowhere to go.
+        for session in inbox::sessions_with_inputs(&state)? {
+            if self.context.is_purged(&session).await? {
+                inbox::forget_session(&state, &session)?;
+            }
+        }
         let mut after = None;
         loop {
             let (rows, next) = inbox::projection_page(&state, after.as_deref())?;
@@ -2017,6 +2026,46 @@ mod tests {
         let turns = runtime.context.conversation("s").await.unwrap();
         assert!(turns.iter().flat_map(|t| &t.items).any(|i| matches!(&i.content,
             ConversationItemContent::Notice { text, .. } if text.starts_with("1 message(s) queued before the daemon restarted"))));
+    }
+
+    /// A purge the last process confirmed in mmdb but did not finish loses its
+    /// copies at the next start, before anything replays into the session, and
+    /// its sweep resumes; an input that slipped in during a purge is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_purge_finishes_at_the_next_start() {
+        use crate::harness::inbox;
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(build_runtime(&temp).await);
+        for session in ["half-purged", "raced"] {
+            runtime.store.record_chat_activity(session).await.unwrap();
+            let run = RunContext::chat(session, runtime.feature_snapshot());
+            runtime.context.append_once(&run, format!("{session}-said"), mmdb::context::HistoryKind::Notice, serde_json::json!({"said": session})).await.unwrap();
+        }
+        let queued = queued_input(&runtime, "half-purged", "1", "queued before the purge", RunKind::Chat);
+        // "half-purged" stopped right after mmdb's purge; "raced" was purged and swept
+        // completely before an input admitted alongside the purge arrived.
+        runtime.context.purge_session("half-purged").await.unwrap();
+        runtime.context.purge_session("raced").await.unwrap();
+        while runtime.context.sweep_batch("raced").await.unwrap() == mmdb::context::SweepProgress::More {}
+        let raced = queued_input(&runtime, "raced", "2", "admitted during the purge", RunKind::Chat);
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
+        drop(runtime);
+
+        let runtime = Arc::new(build_runtime(&temp).await);
+        runtime.recover_chat_queue().await.unwrap();
+        let state = runtime.store.shared_state();
+        assert!(inbox::receipt(&state, "half-purged", &queued.receipt.message_id).unwrap().is_none());
+        assert!(inbox::receipt(&state, "raced", &raced.receipt.message_id).unwrap().is_none());
+        assert!(runtime.store.state().get("runtime.chat_sessions", "half-purged").unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !runtime.context.pending_sweeps().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the interrupted sweep resumes and finishes");
+        drop(state);
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

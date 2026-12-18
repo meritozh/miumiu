@@ -8,6 +8,7 @@ mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};
 pub(crate) mod planner;
 mod recovery;
+mod session_end;
 mod session_index;
 #[cfg(test)]
 mod tests;
