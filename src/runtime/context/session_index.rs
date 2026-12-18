@@ -280,6 +280,10 @@ impl ContextCoordinator {
             _ => None,
         };
         let e = value.and_then(|v| serde_json::from_value::<AgentEvent>(v).ok()).or_else(|| {
+            // A content-free result only pairs its call: the call's item ends with the turn.
+            if h.payload.bytes == 0 {
+                return None;
+            }
             if let HistoryKind::ToolResult { call_id, outcome } = &history.kind {
                 Some(AgentEvent::ToolEnd {
                     tool_name: "tool".into(),

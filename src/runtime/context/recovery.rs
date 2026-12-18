@@ -3,7 +3,6 @@ use super::*;
 use crate::agent::types::AgentEvent;
 use crate::llm::types::ChatMessage;
 use crate::runtime::conversation::{ConversationDisposition, ConversationStatus};
-use crate::runtime::run::{RunKind, RunRecord, RunStatus};
 use crate::tools::types::ToolOutcome as RuntimeOutcome;
 use miumiu_contracts::model::{AssistantContent, ModelMessage, ModelToolCall, UserContent};
 use std::collections::{BTreeMap, HashMap};
@@ -21,13 +20,6 @@ pub(super) fn unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ContextError>()
         .is_some_and(|e| matches!(e, ContextError::Unavailable(_)))
-}
-
-/// The write was refused because the run's turn is no longer open.
-fn turn_closed(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<ContextError>()
-        .is_some_and(|e| matches!(e, ContextError::Turn(_)))
 }
 
 pub(super) fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
@@ -72,11 +64,26 @@ fn push_tool_pair(
     Ok(bytes)
 }
 
+/// The run a record was written as, to write more records into the same turn.
+fn record_writer(header: &RecordHeader) -> RunContext {
+    let session = header.history.as_ref().map_or("", |h| h.session.as_str());
+    let run_id = header.provenance.run.as_deref().unwrap_or_default();
+    let mut run = RunContext::external(session, run_id, &crate::features::FeatureSnapshot::default())
+        .with_topic(header.topic_id().and_then(|raw| raw.parse::<miumiu_core::TopicId>().ok()));
+    run.parent_run_id = header.provenance.parent_run.clone();
+    run.profile_id = header.provenance.agent.clone().unwrap_or_default();
+    run
+}
+
 impl ContextCoordinator {
     /// Read an event payload only if its source is available and small enough for projection.
     pub(super) async fn event_value(&self, header: &RecordHeader) -> anyhow::Result<Option<Value>> {
         if header.state != mmdb::RecordState::Active {
             return Err(ContextError::Unavailable(header.pin.record.clone()).into());
+        }
+        // A content-free record (an unknown tool outcome) has no value to read.
+        if header.payload.bytes == 0 {
+            return Ok(None);
         }
         let non_json = header.history.as_ref().is_some_and(|h| {
             !h.media_type
@@ -192,6 +199,10 @@ impl ContextCoordinator {
         call.arguments_json = None;
         call.result_json = None;
         for header in [original_call, original_result].into_iter().flatten() {
+            // A content-free result adds nothing to the outcome already recorded.
+            if header.payload.bytes == 0 {
+                continue;
+            }
             let value = match self.event_value(&header).await {
                 Ok(v) => v,
                 Err(error) if unavailable(&error) => {
@@ -461,6 +472,9 @@ impl ContextCoordinator {
             Some(AgentEvent::ToolEnd { result, error, .. }) => serde_json::json!({
                 "result": result, "outcome": outcome, "error": error, "source": header.pin
             }),
+            None if header.payload.bytes == 0 => serde_json::json!({
+                "outcome": outcome, "source": header.pin, "error": super::turns::UNPAIRED_CALL
+            }),
             _ => serde_json::json!({
                 "outcome": outcome,
                 "source": header.pin,
@@ -471,151 +485,104 @@ impl ContextCoordinator {
         Ok(Some(bounded_tool_output(&output, 4096)))
     }
 
-    /// Startup reconciliation closes incomplete messages/calls conservatively,
-    /// then closes the turns of runs that ended. Returns how many messages and
-    /// calls it settled.
+    /// Startup: ends every conversation turn the previous process left open
+    /// that no live owner will end (see `restart_end`). It walks only open
+    /// turns, and for each reads only its tool-call index and the history from
+    /// the record that opened it: it rebuilds the runtime's records of the
+    /// turn's calls, closes its unfinished assistant messages as interrupted,
+    /// and closes the turn, which first gives each call still without a result
+    /// an `EffectUnknown` one. Closed turns are not read. Returns how many
+    /// messages and calls it settled.
     pub async fn recover_interrupted(&self) -> anyhow::Result<usize> {
-        let recovered = self.settle_interrupted_operations().await?;
-        let closed = self.close_ended_turns().await?;
-        if closed > 0 {
-            tracing::info!(turns = closed, "closed turns of runs that ended before restart");
-        }
-        Ok(recovered)
-    }
-
-    async fn settle_interrupted_operations(&self) -> anyhow::Result<usize> {
-        let mut recovered = 0;
-        let mut session_cursor = None;
+        let ledger = crate::harness::ledger::AttemptLedger::new(self.state.clone());
+        let (mut settled, mut closed) = (0, 0);
+        let mut after: Option<TurnCursor> = None;
         loop {
-            let after = session_cursor.clone();
-            let sessions = self
+            let cursor = after.clone();
+            let page = self
                 .call(self.access(None, Actor::System), move |store| {
-                    store.history_sessions(100, after.as_deref())
+                    store.open_turns(None, cursor.as_ref(), 100)
                 })
                 .await?;
-            for session_id in sessions.sessions {
-                let mut pending_messages = BTreeMap::new();
-                let mut pending_tools = BTreeMap::new();
-                let mut cursor = 0;
-                loop {
-                    let page = self.history(&session_id, cursor, 100).await?;
-                    for header in page.entries {
-                        let Some(history) = &header.history else { continue };
-                        if history.kind == HistoryKind::Notice && header.payload.bytes <= 4096 {
-                            if let Some(val) = self.event_value_available(&header).await? {
-                                if val.get("session_clear").and_then(Value::as_bool) == Some(true)
-                                    || val.get("disposition").is_some()
-                                {
-                                    self.bump_dialogue_revision(&session_id, history.sequence)?;
-                                }
-                            }
-                        }
-                        self.rebuild_tool_projection(&header).await?;
-                        match &history.kind {
-                            HistoryKind::AssistantStarted { message_id } => {
-                                pending_messages.insert(message_id.clone(), header.clone());
-                            }
-                            HistoryKind::AssistantTerminal { message_id, .. } => {
-                                pending_messages.remove(message_id);
-                            }
-                            HistoryKind::ToolCall { call_id, tool_name, .. } => {
-                                pending_tools.insert(call_id.clone(), (tool_name.clone(), header));
-                            }
-                            HistoryKind::ToolResult { call_id, .. } => {
-                                pending_tools.remove(call_id);
-                            }
-                            _ => {}
-                        }
-                    }
-                    match page.next_sequence {
-                        Some(next) => cursor = next,
-                        None => break,
-                    }
-                }
-                for (message_id, header) in pending_messages {
-                    let Some(run) = self.interrupted_run(&header)? else { continue };
-                    if !self.original_available(&header.pin).await? {
-                        continue;
-                    }
-                    match self
-                        .append(
-                            &run,
-                            format!("{message_id}:terminal"),
-                            HistoryKind::AssistantTerminal { message_id, status: MessageStatus::Interrupted },
-                            serde_json::json!({ "reason": "process interrupted before model completion" }),
-                        )
-                        .await
-                    {
-                        Ok(_) => recovered += 1,
-                        // The turn closed without settling this message; it stays as recorded.
-                        Err(error) if turn_closed(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                for (call_id, (tool_name, header)) in pending_tools {
-                    let Some(run) = self.interrupted_run(&header)? else { continue };
-                    let saved: Option<crate::runtime::store::ToolCallEntry> =
-                        self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
-                    if saved.as_ref().is_some_and(|c| c.outcome.is_some()) {
-                        continue;
-                    }
-                    if !self.original_available(&header.pin).await? {
-                        self.runtime
-                            .record_tool_call_end(
-                                &call_id,
-                                "",
-                                RuntimeOutcome::EffectUnknown,
-                                Some("original source is unavailable; prior effect requires reconciliation"),
-                            )
-                            .await?;
-                        recovered += 1;
-                        continue;
-                    }
-                    let interrupted_reason = "process interrupted after dispatch intent; reconcile the existing effect before retrying";
-                    let event = AgentEvent::ToolEnd {
-                        tool_name,
-                        tool_call_id: call_id.clone(),
-                        result: String::new(),
-                        success: false,
-                        outcome: RuntimeOutcome::EffectUnknown,
-                        error: Some(interrupted_reason.into()),
-                    };
-                    let original = self
-                        .append(
-                            &run,
-                            format!("{}:tool:{call_id}:result", run.run_id),
-                            HistoryKind::ToolResult {
-                                call_id: call_id.clone(),
-                                outcome: ToolOutcome::EffectUnknown,
-                            },
-                            serde_json::to_value(event)?,
-                        )
-                        .await;
-                    let reason = match original {
-                        Ok(_) => interrupted_reason,
-                        Err(error)
-                            if unavailable(&error)
-                                || matches!(error.downcast_ref::<ContextError>(), Some(ContextError::BudgetExceeded)) =>
-                        {
-                            "original result source is unavailable or exceeds its dependency budget; prior effect requires reconciliation"
-                        }
-                        Err(error) if turn_closed(&error) => {
-                            "the call's turn closed without its result; prior effect requires reconciliation"
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    self.runtime
-                        .record_tool_call_end(&call_id, "", RuntimeOutcome::EffectUnknown, Some(reason))
-                        .await?;
-                    recovered += 1;
-                }
+            for open in page.turns {
+                let Some((run, outcome)) = self.restart_end(&ledger, &open)? else { continue };
+                settled += self.settle_interrupted_turn(&open).await?;
+                self.close_turn(&run, outcome, None).await?;
+                closed += 1;
             }
-            match sessions.next {
-                Some(next) => session_cursor = Some(next),
+            match page.next {
+                Some(next) => after = Some(next),
                 None => break,
             }
         }
-        Ok(recovered)
+        if closed > 0 {
+            tracing::info!(turns = closed, "closed turns the previous process left open");
+        }
+        Ok(settled)
+    }
+
+    /// Brings an open turn's records to where its close can follow: the
+    /// runtime's records of its calls match history, and every assistant
+    /// message it started has a terminal. Returns how many messages it closed
+    /// plus how many calls still wait for a result (the close settles those).
+    async fn settle_interrupted_turn(&self, open: &OpenTurn) -> anyhow::Result<usize> {
+        let mut unpaired = 0;
+        let mut after: Option<String> = None;
+        loop {
+            let (session, run, cursor) = (open.session.clone(), open.run.clone(), after.clone());
+            let page = self
+                .call(self.access(None, Actor::System), move |store| {
+                    store.turn_calls(&session, &run, cursor.as_deref(), 100)
+                })
+                .await?;
+            for call in &page.calls {
+                self.rebuild_tool_projection(&call.call, call.result.as_ref()).await?;
+                unpaired += usize::from(call.result.is_none());
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        let mut started = BTreeMap::new();
+        let mut cursor = open.opened_sequence.saturating_sub(1);
+        loop {
+            let page = self.history(&open.session, cursor, 100).await?;
+            for header in page.entries {
+                let Some(history) = &header.history else { continue };
+                if history.turn_run.as_deref() != Some(open.run.as_str()) {
+                    continue;
+                }
+                match &history.kind {
+                    HistoryKind::AssistantStarted { message_id } => {
+                        started.insert(message_id.clone(), header.clone());
+                    }
+                    HistoryKind::AssistantTerminal { message_id, .. } => {
+                        started.remove(message_id);
+                    }
+                    _ => {}
+                }
+            }
+            match page.next_sequence {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        let mut interrupted = 0;
+        for (message_id, header) in started {
+            if !self.original_available(&header.pin).await? {
+                continue;
+            }
+            self.append(
+                &record_writer(&header),
+                format!("{message_id}:terminal"),
+                HistoryKind::AssistantTerminal { message_id, status: MessageStatus::Interrupted },
+                serde_json::json!({ "reason": "process interrupted before model completion" }),
+            )
+            .await?;
+            interrupted += 1;
+        }
+        Ok(interrupted + unpaired)
     }
 
     async fn original_available(&self, pin: &RecordPin) -> anyhow::Result<bool> {
@@ -626,96 +593,79 @@ impl ContextCoordinator {
         }
     }
 
-    async fn rebuild_tool_projection(&self, header: &RecordHeader) -> anyhow::Result<()> {
-        let Some(run) = self.interrupted_run(header)? else { return Ok(()) };
-        let Some(history) = &header.history else { return Ok(()) };
-        if !matches!(history.kind, HistoryKind::ToolCall { .. } | HistoryKind::ToolResult { .. }) {
-            return Ok(());
+    /// Makes the runtime's record of one call (and its result, when there is
+    /// one) match its originals in history.
+    async fn rebuild_tool_projection(
+        &self,
+        call: &RecordHeader,
+        result: Option<&RecordHeader>,
+    ) -> anyhow::Result<()> {
+        let Some(HistoryEntry { kind: HistoryKind::ToolCall { call_id, tool_name, .. }, session, .. }) =
+            &call.history
+        else {
+            anyhow::bail!("a turn's call index references a record that is not a tool call");
+        };
+        let existing: Option<crate::runtime::store::ToolCallEntry> =
+            self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
+        if existing.is_none() {
+            let event = self
+                .event_value_available(call)
+                .await?
+                .and_then(|v| serde_json::from_value::<AgentEvent>(v).ok());
+            let (arguments, effect, exposure) = match event {
+                Some(AgentEvent::ToolStart { arguments, effect_contract, memory_exposure, .. }) => {
+                    (arguments, effect_contract, memory_exposure)
+                }
+                _ => (
+                    serde_json::json!({"source": call.pin, "read": "paged original"}),
+                    crate::tools::types::ToolEffectContract::default(),
+                    crate::tools::types::MemoryExposureContract::none(),
+                ),
+            };
+            self.runtime
+                .record_tool_call_start(
+                    session,
+                    call.provenance.run.as_deref().unwrap_or_default(),
+                    call_id,
+                    tool_name,
+                    &arguments,
+                    effect,
+                    exposure,
+                    true,
+                )
+                .await?;
         }
-        let event = self
-            .event_value_available(header)
-            .await?
-            .and_then(|v| serde_json::from_value::<AgentEvent>(v).ok());
-        match &history.kind {
-            HistoryKind::ToolCall { call_id, tool_name, .. } => {
-                let existing: Option<crate::runtime::store::ToolCallEntry> =
-                    self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
-                if existing.is_none() {
-                    let (arguments, effect, exposure) = match event {
-                        Some(AgentEvent::ToolStart { arguments, effect_contract, memory_exposure, .. }) => {
-                            (arguments, effect_contract, memory_exposure)
-                        }
-                        _ => (
-                            serde_json::json!({"source": header.pin, "read": "paged original"}),
-                            crate::tools::types::ToolEffectContract::default(),
-                            crate::tools::types::MemoryExposureContract::none(),
-                        ),
-                    };
-                    self.runtime
-                        .record_tool_call_start(
-                            &run.session_id,
-                            &run.run_id,
-                            call_id,
-                            tool_name,
-                            &arguments,
-                            effect,
-                            exposure,
-                            true,
-                        )
-                        .await?;
-                }
+        let Some(result) = result else { return Ok(()) };
+        let Some(HistoryEntry { kind: HistoryKind::ToolResult { outcome, .. }, .. }) = &result.history else {
+            anyhow::bail!("tool result index references a different event kind");
+        };
+        let (output, error) = if result.payload.bytes == 0 {
+            (String::new(), Some(super::turns::UNPAIRED_CALL.to_owned()))
+        } else {
+            match self
+                .event_value_available(result)
+                .await?
+                .and_then(|v| serde_json::from_value::<AgentEvent>(v).ok())
+            {
+                Some(AgentEvent::ToolEnd { result, error, .. }) => (result, error),
+                _ => (
+                    serde_json::json!({"source": result.pin, "read": "paged original"}).to_string(),
+                    None,
+                ),
             }
-            HistoryKind::ToolResult { call_id, outcome } => {
-                let (output, error) = match event {
-                    Some(AgentEvent::ToolEnd { result, error, .. }) => (result, error),
-                    _ => (
-                        serde_json::json!({"source": header.pin, "read": "paged original"}).to_string(),
-                        None,
-                    ),
-                };
-                let existing: Option<crate::runtime::store::ToolCallEntry> =
-                    self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
-                if !existing.as_ref().is_some_and(|call| {
-                    call.outcome == Some(runtime_outcome(*outcome))
-                        && call.result_json.as_deref() == Some(output.as_str())
-                        && call.error == error
-                }) {
-                    self.runtime
-                        .record_tool_call_end(call_id, &output, runtime_outcome(*outcome), error.as_deref())
-                        .await?;
-                }
-            }
-            _ => {}
+        };
+        let existing: Option<crate::runtime::store::ToolCallEntry> =
+            self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
+        if !existing.as_ref().is_some_and(|c| {
+            c.outcome == Some(runtime_outcome(*outcome))
+                && c.result_json.as_deref() == Some(output.as_str())
+                && c.error == error
+        }) {
+            self.runtime
+                .record_tool_call_end(call_id, &output, runtime_outcome(*outcome), error.as_deref())
+                .await?;
         }
         Ok(())
-    }
-
-    fn interrupted_run(&self, header: &RecordHeader) -> anyhow::Result<Option<RunContext>> {
-        let Some(run_id) = &header.provenance.run else { return Ok(None) };
-        let stored: Option<RunRecord> = self.runtime.get_state("runtime.runs", run_id.as_bytes())?;
-        if stored.as_ref().is_some_and(|r| r.status == RunStatus::Running) {
-            return Ok(None);
-        }
-        Ok(Some(RunContext {
-            run_id: run_id.clone(),
-            session_id: header.history.as_ref().expect("history header").session.clone(),
-            topic_id: stored.as_ref().and_then(|r| r.topic_id).or_else(|| {
-                header
-                    .topic_id()
-                    .and_then(|raw| raw.parse::<miumiu_core::TopicId>().ok())
-            }),
-            parent_run_id: header.provenance.parent_run.clone(),
-            step_id: 0,
-            profile_id: stored
-                .as_ref()
-                .map(|r| r.profile_id.clone())
-                .unwrap_or_else(|| header.provenance.agent.clone().unwrap_or_default()),
-            profile_revision: stored.as_ref().map_or(0, |r| r.profile_revision),
-            feature_digest: stored.as_ref().map(|r| r.feature_digest.clone()).unwrap_or_default(),
-            attempt: 1,
-            kind: stored.as_ref().map_or(RunKind::Chat, |r| r.kind),
-            work: stored.as_ref().and_then(|r| r.work),
-        }))
     }
 
     async fn write_presentation(

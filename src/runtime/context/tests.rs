@@ -349,6 +349,108 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
     assert_eq!(coordinator.runtime.get_tool_call("orphan").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
     assert_eq!(coordinator.runtime.get_tool_call("deep").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
+    // Both results are in history too: content-free, since neither call can be
+    // depended on (one is unavailable, the other at the depth limit).
+    for (session, call_id) in [("purged-orphan", "orphan"), ("deep-orphan", "deep")] {
+        let (session, call_id) = (session.to_owned(), call_id.to_owned());
+        let (_, result) = coordinator
+            .call(coordinator.access(None, Actor::System), move |store| store.tool_history(&session, &call_id))
+            .await
+            .unwrap();
+        let result = result.expect("an unpaired call gets a result in history");
+        assert!(matches!(result.history.as_ref().unwrap().kind, HistoryKind::ToolResult { outcome: ToolOutcome::EffectUnknown, .. }));
+        assert_eq!((result.payload.bytes, result.sources.len()), (0, 0));
+    }
+    for (session, run) in [("purged-orphan", &purged.run.run_id), ("deep-orphan", &deep_run.run_id)] {
+        assert!(matches!(coordinator.turn_state(session, run).await.unwrap(), Some(TurnState::Closed(s)) if s.outcome.status == TurnStatus::Interrupted));
+    }
+}
+
+#[tokio::test]
+async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
+    use crate::harness::ledger::{AttemptLedger, AttemptPhase, AttemptReport, AttemptScope};
+    let (tmp, coordinator) = coordinator();
+    let start = |id: &str| AgentEvent::ToolStart {
+        tool_name: "echo".into(), tool_call_id: id.into(), arguments: json!({"id": id}),
+        effect_contract: ToolEffectContract::non_idempotent_write(), memory_exposure: MemoryExposureContract::none(),
+    };
+    // A chat turn the process died in, mid-answer and after dispatching a call.
+    let crashed = turn(&coordinator, "crashed").await;
+    crashed.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    crashed.emit(AgentEvent::TextDelta { delta: "working on it".into() }).await.unwrap();
+    crashed.emit(start("crashed-call")).await.unwrap();
+    // A turn closed without its leftovers settled: recovery leaves it as it is.
+    let closed = turn(&coordinator, "closed-elsewhere").await;
+    closed.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    closed.emit(start("closed-call")).await.unwrap();
+    coordinator
+        .append_marked(&closed.run, TurnMark::Close { outcome: TurnOutcome::new(TurnStatus::Completed) },
+            format!("{}:closed", closed.run.run_id), HistoryKind::Notice, Value::Null, Vec::new())
+        .await
+        .unwrap();
+    let closed_history = history(&coordinator, "closed-elsewhere").await.len();
+    // Two harness runs: one attempt awaits reconciliation of an effect in doubt
+    // (a live owner), the other settled but its outcome was never projected.
+    let ledger = AttemptLedger::new(coordinator.state.clone());
+    let decision = crate::harness::RoutingDecision {
+        policy_version: 1, host: "local".into(), advice: None, selected: Some("builtin".into()),
+        reason: "builtin_default".into(), candidates: vec![], workspace: None, profile_rev: None,
+    };
+    let scope = |name: &str| {
+        let ws = tmp.path().join(name);
+        std::fs::create_dir_all(&ws).unwrap();
+        AttemptScope { workspace: Some(ws), ..Default::default() }
+    };
+    let owned = turn(&coordinator, "owned").await;
+    let attempt = ledger.dispatch(&owned.run, None, decision.clone(), scope("owned-ws")).unwrap();
+    ledger.accepted(&attempt.key, None).unwrap();
+    ledger.action_started(&attempt.key, "act-1", "digest-1").unwrap();
+    let decided = turn(&coordinator, "decided").await;
+    let attempt = ledger.dispatch(&decided.run, None, decision, scope("decided-ws")).unwrap();
+    ledger.accepted(&attempt.key, None).unwrap();
+    ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+    // The restart: the attempt with an effect in doubt needs reconciliation.
+    ledger.recover().unwrap();
+    assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == attempt.key));
+
+    // The crashed turn's message and call.
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
+    let ended = |session: &'static str, run: String| {
+        let coordinator = coordinator.clone();
+        async move {
+            match coordinator.turn_state(session, &run).await.unwrap() {
+                Some(TurnState::Closed(summary)) => Some(summary.outcome.status),
+                Some(TurnState::Open(_)) => None,
+                None => panic!("{session} has no turn"),
+            }
+        }
+    };
+    assert_eq!(ended("crashed", crashed.run.run_id.clone()).await, Some(TurnStatus::Interrupted));
+    assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
+    assert_eq!(ended("decided", decided.run.run_id.clone()).await, Some(TurnStatus::Completed));
+
+    // The unpaired call has an unknown outcome in history, the runtime record and the view.
+    let (_, result) = coordinator
+        .call(coordinator.access(None, Actor::System), |store| store.tool_history("crashed", "crashed-call"))
+        .await
+        .unwrap();
+    assert!(matches!(result.unwrap().history.unwrap().kind, HistoryKind::ToolResult { outcome: ToolOutcome::EffectUnknown, .. }));
+    assert_eq!(coordinator.runtime.get_tool_call("crashed-call").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
+    let view = coordinator.conversation("crashed").await.unwrap();
+    assert_eq!(view[0].status, ConversationStatus::Interrupted);
+    let call = view[0].items.iter().find(|i| i.item_id == "tool:crashed-call").unwrap();
+    assert!(matches!(&call.content, ConversationItemContent::ToolCall { summary, .. } if summary.starts_with("Used echo failed")));
+    assert_eq!(call.status, ConversationStatus::Failed);
+    assert!(view[0].items.iter().all(|i| i.status != ConversationStatus::Running));
+
+    // The closed turn was not read: no record added, its call's runtime record untouched.
+    assert_eq!(history(&coordinator, "closed-elsewhere").await.len(), closed_history);
+    let untouched = coordinator.runtime.get_tool_call("closed-call").await.unwrap().unwrap();
+    assert_eq!((untouched.outcome, untouched.status.as_str()), (None, "running"));
+
+    // A second walk has nothing left to end; the owned turn stays open for its reconciler.
+    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
 }
 
 #[tokio::test]

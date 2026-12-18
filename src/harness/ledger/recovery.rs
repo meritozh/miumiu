@@ -5,7 +5,30 @@ use crate::runtime::conversation::{ConversationDisposition, ConversationTurnReco
 use crate::runtime::run::{RunEngine, RunStatus};
 use mmdb::context::{HistoryKind, MessageStatus, RecordPin};
 
+/// What the attempt ledger has decided about a run's harness outcome.
+pub(crate) enum RunAttempt {
+    /// The run never went through the harness.
+    None,
+    /// Its current attempt awaits reconciliation or a handoff; whoever resolves
+    /// it projects the outcome and ends the run's turn.
+    Undecided,
+    /// Its current attempt ended with this outcome, at this time.
+    Decided { status: RunStatus, error: Option<String>, ended_at_ts: u64 },
+}
+
 impl AttemptLedger {
+    pub(crate) fn run_attempt(&self, run_id: &str) -> Result<RunAttempt> {
+        Ok(match self.current(run_id)? {
+            None => RunAttempt::None,
+            Some(a) if !a.phase.is_terminal() || a.handoff.is_some() => RunAttempt::Undecided,
+            Some(a) => RunAttempt::Decided {
+                status: run_status(a.phase)?,
+                error: a.report.as_ref().and_then(|r| r.error.clone()),
+                ended_at_ts: terminal_ts(&a),
+            },
+        })
+    }
+
     /// Legacy cleanup defers both uncertain attempts and terminal facts whose
     /// host projection is still pending. An old run without a head is untouched.
     pub(crate) fn preserve_run(state: &StateStore, id: &str) -> Result<bool> {
@@ -234,7 +257,9 @@ impl AttemptLedger {
     /// the run's turn open: at startup, interrupted messages and calls are settled
     /// after the replay and the turn closes after them
     /// (`ContextCoordinator::recover_interrupted`); a live reconciliation closes it
-    /// in [`Self::project_control`].
+    /// in [`Self::project_control`]. A turn that has already ended takes no more
+    /// records: a restart closed it with this attempt's decided outcome, so a
+    /// later replay projects only the run record.
     pub(crate) async fn replay_one(
         &self,
         runs: &RunEngine,
@@ -251,13 +276,15 @@ impl AttemptLedger {
         let run = record.context();
         let report = a.report.as_ref().context("missing outcome")?;
         let projection = report.projection.as_deref();
-        if projection == Some("builtin") {
+        let open = matches!(ctx.turn_state(&run.session_id, &run.run_id).await?, Some(mmdb::context::TurnState::Open(_)));
+        if !open {
+            tracing::info!(run_id = %run.run_id, "turn already ended; projecting the harness outcome into the run record only");
+        } else if projection == Some("builtin") {
             if let Some(event) = &report.terminal {
                 ensure!(matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }), "invalid native terminal event");
                 ctx.append(&run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
             }
-        }
-        if projection == Some("external") {
+        } else if projection == Some("external") {
             self.project_external(ctx, &run, a).await?;
         }
         runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;

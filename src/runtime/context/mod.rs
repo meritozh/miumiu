@@ -263,6 +263,15 @@ impl ContextCoordinator {
         let is_view_change = kind == HistoryKind::Notice
             && (payload.get("session_clear").and_then(Value::as_bool) == Some(true)
                 || payload.get("disposition").is_some());
+        if is_view_change {
+            // Ahead of the record as well as after it: a crash between the two
+            // can only invalidate a frozen intake that is still current.
+            let session = run.session_id.clone();
+            let position = self
+                .call(self.access(None, Actor::System), move |store| store.history_position(&session))
+                .await?;
+            self.bump_dialogue_revision(&run.session_id, position.saturating_add(1))?;
+        }
         let access = self.access(Some(run), Actor::System);
         let operation = operation_id(&event_id);
         let session = run.session_id.clone();

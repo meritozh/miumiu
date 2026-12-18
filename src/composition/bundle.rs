@@ -334,6 +334,12 @@ async fn start_services<B: Bundle>(
     let tools = Arc::new(ToolRegistry::new());
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
 
+    // Startup recovery, in order: the ledger decides what it can about the
+    // attempts the previous process left (recover), projects decided outcomes
+    // into history and run records (replay), the run records still running
+    // become interrupted, and then the open-turn walk ends every turn without a
+    // live owner. Graph recovery (start_graph) and Work recovery run later and
+    // read the turns this leaves.
     let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
     ledger.recover()?;

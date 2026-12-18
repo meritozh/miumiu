@@ -68,11 +68,88 @@ fn ended_status(status: RunStatus) -> Option<ConversationStatus> {
     }
 }
 
+/// How a call reads once its turn ended without its result.
+pub(super) const UNPAIRED_CALL: &str =
+    "the turn ended before this call recorded its result; reconcile the existing effect before retrying";
+
+/// Gives each call of the run's open turn that has no result an `EffectUnknown`
+/// result, written under the call's own provenance so it continues the same
+/// turn. A call whose original is unavailable, or at the dependency depth
+/// limit, gets a content-free result that pairs with it by identity alone.
+/// Returns the settled call identities.
+fn settle_unpaired_calls(database: &Database, session: &str, run: &str) -> anyhow::Result<Vec<String>> {
+    let reader = database.context(ContextAccess::new(OWNER, Actor::System))?;
+    let mut unpaired = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = reader.turn_calls(session, run, after.as_deref(), 100)?;
+        unpaired.extend(page.calls.into_iter().filter(|c| c.result.is_none()).map(|c| c.call));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    unpaired.iter().map(|call| settle_call(database, call)).collect()
+}
+
+fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<String> {
+    let Some(HistoryEntry {
+        kind: HistoryKind::ToolCall { call_id, tool_name, .. },
+        session,
+        topic_id,
+        ..
+    }) = &call.history
+    else {
+        anyhow::bail!("a turn's call index references a record that is not a tool call");
+    };
+    let writer = call.provenance.run.clone().unwrap_or_default();
+    let mut access = ContextAccess::new(OWNER, Actor::System);
+    access.agent = call.provenance.agent.clone();
+    access.session = Some(session.clone());
+    access.run = call.provenance.run.clone();
+    access.parent_run = call.provenance.parent_run.clone();
+    let store = database.context(access)?;
+    let event_id = format!("{writer}:tool:{call_id}:result");
+    let result = |event_id: &str| HistoryInput {
+        sources: Vec::new(),
+        session: session.clone(),
+        topic_id: topic_id.clone(),
+        event_id: event_id.to_owned(),
+        scope: call.scope.clone(),
+        kind: HistoryKind::ToolResult { call_id: call_id.clone(), outcome: ToolOutcome::EffectUnknown },
+        turn: TurnMark::Continue,
+        media_type: "application/json".into(),
+        occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+        expected_sequence: None,
+    };
+    let ended = serde_json::to_vec(&crate::agent::types::AgentEvent::ToolEnd {
+        tool_name: tool_name.clone(),
+        tool_call_id: call_id.clone(),
+        result: String::new(),
+        success: false,
+        outcome: crate::tools::types::ToolOutcome::EffectUnknown,
+        error: Some(UNPAIRED_CALL.into()),
+    })?;
+    match store.append_history(operation_id(&event_id), result(&event_id), ended.as_slice()) {
+        Ok(_) => {}
+        Err(ContextError::Unavailable(_) | ContextError::BudgetExceeded) => {
+            let event_id = format!("{event_id}:unknown");
+            store.append_history(operation_id(&event_id), result(&event_id), std::io::empty())?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(call_id.clone())
+}
+
 impl ContextCoordinator {
     /// Records that the turn of `run` ended. The first close decides: a turn that
     /// has already closed stays as it is, whoever closes it again and with what.
     /// A run that never opened a turn in its session gets a standalone record of
     /// the outcome. `presentation` becomes the turn's final view when given.
+    ///
+    /// A turn that ends takes no more records, so each of its calls still
+    /// without a result gets an `EffectUnknown` one first: a closed turn has
+    /// every call settled, whoever closed it.
     ///
     /// The close record is `{run}:close`, written under the provenance the turn
     /// was opened with, so every caller writes the same identity.
@@ -85,55 +162,72 @@ impl ContextCoordinator {
         let _guard = self.write.lock().await;
         let event_id = format!("{}:close", run.run_id);
         let operation = operation_id(&event_id);
+        let (session, run_id) = (run.session_id.clone(), run.run_id.clone());
+        // `None` once this close is already recorded.
+        let prior = self
+            .call(self.access(None, Actor::System), move |store| {
+                if store.operation_receipt(operation)?.is_some() {
+                    return Ok(None);
+                }
+                Ok(Some(store.turn(&session, &run_id)?))
+            })
+            .await?;
+        let Some(prior) = prior else { return Ok(()) };
+        let (turn, parent_run, agent) = match prior {
+            Some(TurnState::Closed(_)) => return Ok(()),
+            Some(TurnState::Open(open)) => {
+                self.settle_unpaired(&run.session_id, &run.run_id).await?;
+                (TurnMark::Close { outcome }, open.parent_run, open.agent)
+            }
+            None => (
+                TurnMark::Once { kind: opening_kind(run), outcome },
+                run.parent_run_id.clone(),
+                Some(run.profile_id.clone()),
+            ),
+        };
         let payload = match presentation {
             Some(turn) => serde_json::json!({ "presentation": turn }),
             None => Value::Null,
         };
         let bytes = serde_json::to_vec(&payload)?;
-        let session = run.session_id.clone();
-        let run_id = run.run_id.clone();
-        let topic_id = run.topic_id.map(|id| id.to_string());
-        let unopened = (opening_kind(run), run.parent_run_id.clone(), run.profile_id.clone());
+        let mut access = ContextAccess::new(OWNER, Actor::System);
+        access.agent = agent.filter(|agent| !agent.is_empty());
+        access.session = Some(run.session_id.clone());
+        access.run = Some(run.run_id.clone());
+        access.parent_run = parent_run;
+        let input = HistoryInput {
+            sources: Vec::new(),
+            session: run.session_id.clone(),
+            topic_id: run.topic_id.map(|id| id.to_string()),
+            event_id,
+            scope: Scope::Personal,
+            kind: HistoryKind::Notice,
+            turn,
+            media_type: "application/json".into(),
+            occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+            expected_sequence: None,
+        };
+        self.call(access, move |store| store.append_history(operation, input, bytes.as_slice()))
+            .await?;
+        Ok(())
+    }
+
+    /// Settles the unpaired calls of an open turn in history, then in the
+    /// runtime's tool-call records, before the turn's close is written: a crash
+    /// in between leaves the turn open for startup recovery to finish.
+    async fn settle_unpaired(&self, session: &str, run: &str) -> anyhow::Result<()> {
+        let (session, run) = (session.to_owned(), run.to_owned());
         let database = self.database.clone();
-        self.blocking
-            .run(move || -> anyhow::Result<()> {
-                let reader = database.context(ContextAccess::new(OWNER, Actor::System))?;
-                if reader.operation_receipt(operation)?.is_some() {
-                    return Ok(());
-                }
-                let (turn, parent_run, agent) = match reader.turn(&session, &run_id)? {
-                    Some(TurnState::Closed(_)) => return Ok(()),
-                    Some(TurnState::Open(open)) => {
-                        (TurnMark::Close { outcome }, open.parent_run, open.agent)
-                    }
-                    None => {
-                        let (kind, parent_run, agent) = unopened;
-                        (TurnMark::Once { kind, outcome }, parent_run, Some(agent))
-                    }
-                };
-                let mut access = ContextAccess::new(OWNER, Actor::System);
-                access.agent = agent.filter(|agent| !agent.is_empty());
-                access.session = Some(session.clone());
-                access.run = Some(run_id);
-                access.parent_run = parent_run;
-                let input = HistoryInput {
-                    sources: Vec::new(),
-                    session,
-                    topic_id,
-                    event_id,
-                    scope: Scope::Personal,
-                    kind: HistoryKind::Notice,
-                    turn,
-                    media_type: "application/json".into(),
-                    occurred_at_ms: chrono::Utc::now().timestamp_millis(),
-                    expected_sequence: None,
-                };
-                database
-                    .context(access)?
-                    .append_history(operation, input, bytes.as_slice())?;
-                Ok(())
-            })
-            .await?
+        let settled = self
+            .blocking
+            .run(move || settle_unpaired_calls(&database, &session, &run))
+            .await??;
+        for call_id in settled {
+            self.runtime
+                .record_tool_call_end(&call_id, "", crate::tools::types::ToolOutcome::EffectUnknown, Some(UNPAIRED_CALL))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Closes the turn of a run that has ended, with the status of its durable
@@ -167,28 +261,43 @@ impl ContextCoordinator {
         Ok(true)
     }
 
-    /// Startup: after interrupted messages and tool calls are settled, closes
-    /// every open turn whose run has ended. Returns how many closed.
-    pub(super) async fn close_ended_turns(&self) -> anyhow::Result<usize> {
-        let mut closed = 0;
-        let mut after: Option<TurnCursor> = None;
-        loop {
-            let cursor = after.clone();
-            let page = self
-                .call(self.access(None, Actor::System), move |store| {
-                    store.open_turns(None, cursor.as_ref(), 100)
-                })
-                .await?;
-            for turn in page.turns {
-                if self.close_ended_turn(&turn.session, &turn.run).await? {
-                    closed += 1;
-                }
-            }
-            match page.next {
-                Some(next) => after = Some(next),
-                None => return Ok(closed),
-            }
-        }
+    /// How a turn the previous process left open ends, or `None` while it has a
+    /// live owner.
+    ///
+    /// After a restart nothing runs in memory, so the only live owner is a
+    /// harness attempt whose outcome is still undecided: it awaits
+    /// reconciliation or a handoff, and whoever decides it projects the outcome
+    /// and closes the turn. Every other open turn was cut off by the restart and
+    /// ends now: with its attempt's decided outcome (projected into the run
+    /// record or not), else its run record's terminal status, else Interrupted
+    /// (a run without a record: a graph agent node, a delegated Work child, a
+    /// direct tool call).
+    pub(super) fn restart_end(
+        &self,
+        ledger: &crate::harness::ledger::AttemptLedger,
+        open: &OpenTurn,
+    ) -> anyhow::Result<Option<(RunContext, TurnOutcome)>> {
+        use crate::harness::ledger::RunAttempt;
+        let record: Option<RunRecord> = self.runtime.get_state("runtime.runs", open.run.as_bytes())?;
+        let (status, error, ended_at) = match ledger.run_attempt(&open.run)? {
+            RunAttempt::Undecided => return Ok(None),
+            RunAttempt::Decided { status, error, ended_at_ts } => (status, error, Some(ended_at_ts)),
+            RunAttempt::None => match &record {
+                Some(r) if r.status != RunStatus::Running => (r.status, r.error.clone(), r.completed_at_ts),
+                _ => (RunStatus::Interrupted, Some(RESTART_INTERRUPTION.to_owned()), None),
+            },
+        };
+        let status = ended_status(status).unwrap_or(ConversationStatus::Interrupted);
+        let elapsed_ms = record
+            .as_ref()
+            .zip(ended_at)
+            .map(|(r, end)| end.saturating_sub(r.started_at_ts));
+        let mut run = match &record {
+            Some(record) => record.context(),
+            None => RunContext::external(&open.session, &open.run, &crate::features::FeatureSnapshot::default()),
+        };
+        run.session_id = open.session.clone();
+        Ok(Some((run, turn_outcome(status, error.as_deref(), None, elapsed_ms)?)))
     }
 
     pub(crate) async fn turn_state(&self, session: &str, run: &str) -> anyhow::Result<Option<TurnState>> {
