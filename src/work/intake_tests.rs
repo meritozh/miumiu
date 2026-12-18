@@ -587,7 +587,6 @@ async fn chat_prefixes_reach_the_chat_request_but_not_history_or_a_work_round() 
     let sessions = super::execution_tests::sessions(&f, &work, context.clone(), tools.clone(), super::execution_tests::ledger(&f), model.clone()).await;
     sessions.prompts().add("test/ephemeral", 0, crate::agent::prompt::PromptTarget::Ephemeral, None, |_| EPHEMERAL.into()).unwrap();
     sessions.attach_work_intake(intake.clone());
-    let _ = sessions.harness().work_intake.get_or_init(|| Arc::downgrade(&intake));
 
     let chat = sessions.try_create_session("front").await.unwrap();
     let parts = vec![ChatContentPart::text(ASKED)];

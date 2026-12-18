@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 use crate::agent::core::{Agent, AgentTurn};
 use crate::agent::factory::AgentFactory;
 use crate::agent::types::AgentEvent;
-use crate::features::{FeatureScopeId, FeatureSnapshot};
+use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
@@ -26,7 +26,7 @@ use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase, Ru
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
-use crate::agent::prompt::PromptRuntime;
+use crate::agent::prompt::{PromptRequest, PromptRuntime};
 
 struct ActiveTurn {
     request_id: Option<String>,
@@ -1009,6 +1009,8 @@ impl SessionAgent {
         run.complete_step()?;
 
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
+        let chat = input.work.is_none();
+        let prefixes = if chat { self.chat_prefixes(&model_context) } else { Vec::new() };
         let result = self
             .harness
             .execute(crate::harness::TurnRequest {
@@ -1017,11 +1019,11 @@ impl SessionAgent {
                 run: model_context,
                 turn: agent_turn,
                 agent: &self.agent,
-                prompts: self.prompts.as_ref(),
-                features: &self.feature_snapshot,
                 context: context.clone(),
                 canonical: &input.canonical_user_parts,
                 model_parts: input.model_parts,
+                prefixes,
+                recall_memory: chat && self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
                 #[cfg(feature = "feature-work")]
                 review: input.review.as_ref(),
                 work: input.work.as_ref(),
@@ -1052,6 +1054,28 @@ impl SessionAgent {
         result?;
         self.metrics.inc_turns();
         Ok(())
+    }
+
+    /// What a chat turn's model sees ahead of the user's words: the board of
+    /// the session's other topics, each linked Work tagged with the version
+    /// this session was shown, then the prompt runtime's ephemeral parts.
+    fn chat_prefixes(&self, run: &RunContext) -> Vec<ChatContentPart> {
+        let prompt = self.prompts.render(
+            &self.feature_snapshot,
+            &PromptRequest { session_id: run.session_id.clone(), topic_id: run.topic_id },
+        );
+        let board = run.topic_id.and_then(|focus| {
+            #[cfg(feature = "feature-work")]
+            let presented_works = self
+                .work_intake
+                .get()
+                .map(|intake| intake.presented_work_tags(&run.session_id))
+                .unwrap_or_default();
+            #[cfg(not(feature = "feature-work"))]
+            let presented_works = std::collections::HashMap::new();
+            self.context.render_ephemeral_topics_board(&run.session_id, focus, &presented_works)
+        });
+        board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()
     }
 
     async fn commit_terminal_turn(

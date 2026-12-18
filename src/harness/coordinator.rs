@@ -14,10 +14,9 @@ use crate::work::harness::WorkReview;
 use crate::{
     agent::{
         core::{Agent, AgentTurn},
-        prompt::{PromptRequest, PromptRuntime},
         types::{AgentEvent, TokenUsage},
     },
-    features::{FeatureSnapshot, KNOWLEDGE_MEMORY},
+    features::FeatureSnapshot,
     llm::types::ChatContentPart,
     runtime::{
         context::{ContextCoordinator, ContextTurn},
@@ -44,8 +43,6 @@ pub struct AttemptCoordinator {
     pub(super) context: std::sync::OnceLock<std::sync::Weak<ContextCoordinator>>,
     #[cfg(feature = "feature-work")]
     pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
-    #[cfg(feature = "feature-work")]
-    pub(crate) work_intake: std::sync::OnceLock<std::sync::Weak<crate::work::intake::WorkIntake>>,
     standing_orders: String,
 }
 
@@ -55,11 +52,15 @@ pub(crate) struct TurnRequest<'a> {
     pub run: RunContext,
     pub turn: &'a AgentTurn,
     pub agent: &'a Agent,
-    pub prompts: &'a PromptRuntime,
-    pub features: &'a FeatureSnapshot,
     pub context: Arc<ContextTurn>,
     pub canonical: &'a [ChatContentPart],
     pub model_parts: Vec<ChatContentPart>,
+    /// What a builtin attempt's model sees ahead of the user's words and
+    /// history never keeps, rendered by the caller.
+    pub prefixes: Vec<ChatContentPart>,
+    /// Whether a builtin attempt adds recalled memories after `prefixes`;
+    /// whether personal ones go depends on the model of the profile chosen.
+    pub recall_memory: bool,
     #[cfg(feature = "feature-work")]
     pub review: Option<&'a WorkReview>,
     pub work: Option<&'a ExecutionInput>,
@@ -116,8 +117,6 @@ impl AttemptCoordinator {
             context: Default::default(),
             #[cfg(feature = "feature-work")]
             work_runtime: Default::default(),
-            #[cfg(feature = "feature-work")]
-            work_intake: Default::default(),
             standing_orders: orders,
         })
     }
@@ -483,49 +482,23 @@ impl AttemptCoordinator {
         };
         let local = req.turn.attempt_turn();
         let previous_items = req.context.projected_turn().await.0.items.len();
-        let mut prefixes = Vec::new();
+        let mut prefixes = req.prefixes.clone();
         if req.work.is_none() {
-            let prompt = req.prompts.render(
-                req.features,
-                &PromptRequest {
-                    session_id: req.run.session_id.clone(),
-                    topic_id: req.run.topic_id,
-                },
-            );
-            if let Some(focus_topic_id) = req.run.topic_id {
-                #[cfg(feature = "feature-work")]
-                let presented_works = self
-                    .work_intake
-                    .get()
-                    .and_then(|w| w.upgrade())
-                    .map(|intake| intake.presented_work_tags(&req.run.session_id))
-                    .unwrap_or_default();
-                #[cfg(not(feature = "feature-work"))]
-                let presented_works = std::collections::HashMap::new();
-                if let Some(board) = req.context.coordinator.render_ephemeral_topics_board(
-                    &req.run.session_id,
-                    focus_topic_id,
-                    &presented_works,
-                ) {
-                    prefixes.push(ChatContentPart::text(board));
-                }
-            }
-            prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
             // The answer depends on the message it answers; recalled memories are no source.
             req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
-            if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
-                // Personal memories go only where this turn's model may take
-                // session content: a profile can pin one on another provider.
-                let pinned = selected.profile.as_ref().and_then(|p| p.model.as_ref());
-                let personal = self
-                    .registry
-                    .components
-                    .get()
-                    .is_some_and(|c| c.model.agent_route_trusted(false, pinned));
-                let query = crate::llm::types::content_parts_text(req.canonical);
-                if let Some(memories) = req.context.coordinator.memory_prefix(&query, personal).await? {
-                    prefixes.push(ChatContentPart::text(memories));
-                }
+        }
+        if req.recall_memory {
+            // Personal memories go only where this turn's model may take
+            // session content: a profile can pin one on another provider.
+            let pinned = selected.profile.as_ref().and_then(|p| p.model.as_ref());
+            let personal = self
+                .registry
+                .components
+                .get()
+                .is_some_and(|c| c.model.agent_route_trusted(false, pinned));
+            let query = crate::llm::types::content_parts_text(req.canonical);
+            if let Some(memories) = req.context.coordinator.memory_prefix(&query, personal).await? {
+                prefixes.push(ChatContentPart::text(memories));
             }
         }
         let model_parts = req

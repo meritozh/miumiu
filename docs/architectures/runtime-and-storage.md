@@ -50,7 +50,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 - **`ContextCoordinator`（`mod.rs`, `window.rs`, `turn.rs`, `read.rs`, `recovery.rs`）**：
   - 负责用户原文与工具调用/结果先落盘再曝光给模型；
-  - 按当前焦点 `Topic` 组装非对称窗口（静态 `System` + 焦点与跨引用 `Topic` 切片 + 近期跨话题纯文本短尾 + `Ephemeral` 活跃话题状态板与记忆召回）；
+  - 按当前焦点 `Topic` 组装非对称窗口（静态 `System` + 焦点与跨引用 `Topic` 切片 + 近期跨话题纯文本短尾 + `Ephemeral` 活跃话题状态板与记忆召回）；状态板与记忆前缀由它渲染，聊天轮次的前缀由会话拼好交给 harness（见[执行引擎与模型层](execution-and-llm.md)）；
   - 按 `CheckpointScope::Topic` 对单个超限 `Topic` 生成并推进 `TopicCheckpoint`；
   - 是开、关轮次的唯一位置：`begin_turn`、`begin_execution`、`begin_work_child` 开轮次，`close_turn` 以 `{run}:close` 和开轮次时的来源写入最终状态（先关者为准；从未开轮次的 run 写一条 `Once`）。实时收尾、账本对账、Work 结算、子 agent 回合与启动恢复都调用它。关闭前，轮次里还没有结果的工具调用各写一条 `EffectUnknown` 结果（调用已不可用或依赖链已到深度上限时写空正文的结果），所以关闭的轮次里每个调用都有结果；
   - 启动恢复（`recovery.rs::recover_interrupted`）只遍历未结束的轮次，不读已关闭的轮次。重启后内存里没有任何执行，唯一的「在世主人」是结果尚未决定的 harness 尝试（等待核对或交接）：由决定它的人投影结果并关闭轮次，恢复不动它。其余未结束的轮次都被重启打断：从开轮次的记录读到会话末尾，给没有终止的 assistant 消息补 Interrupted，然后关闭轮次；状态取尝试已决定的结果（即使尚未投影进 run 记录），否则取 run 记录的终止状态，都没有时为 Interrupted（图的 agent 节点、Work 委派子任务、直接工具调用没有 run 记录）。之后账本重放若发现轮次已关闭，只投影 run 记录，不再写历史；

@@ -84,6 +84,7 @@
 - H1 第 1 步补正：broker 测试建仓库用的 git 也像运行器一样用 `/usr/bin/git`、清空环境、不读全局与系统配置。以前它继承调用者的 `GIT_DIR`、`GIT_INDEX_FILE`，在 Git 钩子里跑测试时会把夹具写进正在提交的仓库。
 - H1 第 2 步，账本端口：组合根只构造一个 `AttemptLedger`，交给 coordinator、启动的轮次巡检、会话清除与 `WorkDriver`；账本对 Work 的四处调用改走 harness 定义的 `RoundGuards`（Work 的 `WorkGuards` 实现，构造账本时交入），`project_control` 与交接计量改走 `Rounds`（`WorkRuntime` 实现，回合结算从 `WorkDriver` 移到 `work/rounds.rs`），`src/harness/ledger` 不再有 `feature-work`；`FakeGuards`、`FakeRounds` 测试经账本的公开入口。`meter` 暂返回 `WorkUsage`、`reconcile` 收账本参数、`reopen` 留到第 4 步，见 [H 线设计](2026-12-h-line.md) §2.6。
 - H1 第 2 步补测：Work 回合的尝试在运行中进入 `NeedsReconciliation` 后，经 coordinator 的 `control` 对账，测试确认回合由 `Rounds` 结算、投影确认、轮次关闭。以前只有账本层的 `FakeRounds` 测试，没有测试走这条线上路径。
+- H1 第 3 步，聊天前缀交给调用方：活跃话题板（带本会话展示过的 Work 版本）与 `PromptRuntime` 的 Ephemeral 片段由会话拼好放进 `TurnRequest.prefixes`，要不要召回记忆由会话按自己的特性算好放进 `recall_memory`，召回仍由内置路径按所选 profile 的模型做；coordinator 不再持有 `prompts`、会话特性与 `work_intake`。前缀改在路由之前渲染一次，交接到内置驱动时沿用（不再在派发后重新渲染），其余行为不变：先提交的测试经会话入口固定了前缀的内容、顺序、不进历史与 Work 回合没有前缀，重构时断言没动。见 [H 线设计](2026-12-h-line.md) §2.4。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
