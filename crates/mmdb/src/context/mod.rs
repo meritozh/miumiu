@@ -6,6 +6,7 @@
 
 mod checkpoints;
 mod history;
+mod memories;
 mod records;
 pub(crate) mod search;
 mod sessions;
@@ -28,6 +29,8 @@ pub const MAX_CONTEXT_NAME_BYTES: usize = 256;
 pub const MAX_CONTEXT_SOURCES: usize = 64;
 /// The most records one [`ContextStore::sweep_session`] call deletes payloads of.
 pub const MAX_SWEEP_RECORDS: usize = 1024;
+pub const MAX_MEMORY_TEXT_BYTES: usize = 1024;
+pub const MAX_MEMORY_SOURCES: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {

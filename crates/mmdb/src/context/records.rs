@@ -83,6 +83,11 @@ impl ContextStore<'_> {
                 "type versions cannot be retracted or purged".into(),
             ));
         }
+        if expected.record.kind == RecordKind::Memory {
+            return Err(ContextError::InvalidInput(
+                "retire or purge a memory with retire_memory or purge_memory".into(),
+            ));
+        }
         let privileged = matches!(self.access.actor, Actor::User | Actor::Operator);
         if (state == RecordState::Purged || expected.record.kind == RecordKind::History)
             && !privileged

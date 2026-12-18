@@ -15,6 +15,7 @@ pub enum RecordKind {
     History,
     Checkpoint,
     Action,
+    Memory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -489,6 +490,7 @@ pub enum RecordBody {
     History(HistoryEntry),
     Checkpoint(Value),
     Action(ActionDefinition),
+    Memory(MemoryBody),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,4 +679,78 @@ pub struct ActionPage {
 pub struct HistorySessionPage {
     pub sessions: Vec<String>,
     pub next: Option<String>,
+}
+
+/// What a memory is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryClass {
+    /// About the owner: injected into every chat.
+    Personal,
+    /// About the world: recalled when it matches the conversation.
+    Knowledge,
+}
+
+/// Who wrote a memory revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryOrigin {
+    Distilled,
+    Owner,
+}
+
+/// What one memory revision says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryBody {
+    pub class: MemoryClass,
+    pub text: String,
+    pub origin: MemoryOrigin,
+}
+
+/// A memory revision to write: what it says and the history records it came
+/// from (none for one the owner wrote).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryInput {
+    pub body: MemoryBody,
+    pub sources: Vec<RecordPin>,
+}
+
+/// What has become of a history record a memory came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    Available,
+    /// Its session expired: the record stands, its text is gone.
+    Expired,
+    Purged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemorySource {
+    pub pin: RecordPin,
+    pub session: String,
+    pub sequence: u64,
+    pub state: SourceState,
+}
+
+/// A memory at its latest revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub pin: RecordPin,
+    /// `Active`, or `Retired` once forgotten.
+    pub state: RecordState,
+    pub body: MemoryBody,
+    pub recorded_at_ms: i64,
+    pub sources: Vec<MemorySource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryCursor {
+    pub(super) key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryPage {
+    pub memories: Vec<MemoryRecord>,
+    pub next: Option<MemoryCursor>,
 }

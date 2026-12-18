@@ -1519,3 +1519,279 @@ fn a_session_with_an_open_turn_cannot_end() {
     write(&chat, turn_record("done", HistoryKind::AssistantMessage, close(TurnStatus::Completed))).unwrap();
     assert!(matches!(store.expire_session("turns").unwrap(), SessionState::Expired { .. }));
 }
+
+fn memory_input(class: MemoryClass, origin: MemoryOrigin, text: &str, sources: Vec<RecordPin>) -> MemoryInput {
+    MemoryInput { body: MemoryBody { class, text: text.into(), origin }, sources }
+}
+
+fn distilled(class: MemoryClass, text: &str, sources: Vec<RecordPin>) -> MemoryInput {
+    memory_input(class, MemoryOrigin::Distilled, text, sources)
+}
+
+/// A tool call and its result in `session`, returning the result.
+fn tool_result(store: &ContextStore<'_>, session: &str, call_id: &str, text: &str) -> RecordPin {
+    let call = HistoryKind::ToolCall { call_id: call_id.into(), tool_name: "web_fetch".into(), message_id: None };
+    let input = HistoryInput { kind: call, ..history_input(session, &format!("{call_id}:call")) };
+    store.append_history(OperationId::new(), input, b"{}".as_slice()).unwrap();
+    let result = HistoryKind::ToolResult { call_id: call_id.into(), outcome: ToolOutcome::Succeeded };
+    let input = HistoryInput { kind: result, ..history_input(session, &format!("{call_id}:result")) };
+    store.append_history(OperationId::new(), input, text.as_bytes()).unwrap().pin
+}
+
+fn listed(store: &ContextStore<'_>, class: MemoryClass) -> Vec<MemoryRecord> {
+    store.list_memories(class, None, 100).unwrap().memories
+}
+
+/// Lets the next write take a later millisecond, which orders memory revisions.
+fn tick() {
+    std::thread::sleep(Duration::from_millis(3));
+}
+
+#[test]
+fn memories_take_only_history_sources_and_never_serve_as_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "memory-sources");
+    let stores = Stores::new(&db, access("owner"));
+    let said = record_in(&stores, "chat", "said", "I live in Lisbon", Vec::new());
+    let fetched = tool_result(&stores, "chat", "fetch", "Lisbon is the capital of Portugal");
+
+    let personal = stores
+        .save_memory(OperationId::new(), distilled(MemoryClass::Personal, "Lives in Lisbon", vec![said.clone()]))
+        .unwrap()
+        .pin;
+    assert!(matches!(
+        stores.save_memory(OperationId::new(), distilled(MemoryClass::Personal, "From a page", vec![fetched.clone()])),
+        Err(ContextError::InvalidInput(_))
+    ));
+    stores
+        .save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "Lisbon is Portugal's capital", vec![fetched.clone()]))
+        .unwrap();
+    // The owner's own memory has no sources and may be about anything.
+    let written = memory_input(MemoryClass::Personal, MemoryOrigin::Owner, "Prefers tea", Vec::new());
+    stores.save_memory(OperationId::new(), written).unwrap();
+
+    for bad in [
+        distilled(MemoryClass::Knowledge, " \n ", Vec::new()),
+        distilled(MemoryClass::Knowledge, &"x".repeat(MAX_MEMORY_TEXT_BYTES + 1), Vec::new()),
+        distilled(MemoryClass::Knowledge, "too many", (0..=MAX_MEMORY_SOURCES).map(|i| record_in(&stores, "chat", &format!("many-{i}"), "m", Vec::new())).collect()),
+        distilled(MemoryClass::Knowledge, "twice", vec![said.clone(), said.clone()]),
+        distilled(MemoryClass::Knowledge, "from a memory", vec![personal.clone()]),
+    ] {
+        assert!(matches!(stores.save_memory(OperationId::new(), bad), Err(ContextError::InvalidInput(_))));
+    }
+    let ty = def_type(&stores, "note");
+    let note = stores.memory.save_object(OperationId::new(), object(&ty, &said, "a note")).unwrap().pin;
+    assert!(matches!(
+        stores.save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "from an object", vec![note])),
+        Err(ContextError::InvalidInput(_))
+    ));
+
+    // No write path takes a memory as a source.
+    let cites = HistoryInput { sources: vec![personal.clone()], ..history_input("chat", "cites-memory") };
+    assert!(matches!(stores.append_history(OperationId::new(), cites, b"x".as_slice()), Err(ContextError::InvalidInput(_))));
+    let epoch = stores.availability_epoch().unwrap();
+    let position = stores.history_position("chat").unwrap();
+    assert!(matches!(
+        stores.save_checkpoint(OperationId::new(), checkpoint_input("chat", "run", position, epoch, vec![personal.clone()])),
+        Err(ContextError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        stores.memory.save_object(OperationId::new(), object(&ty, &personal, "from a memory")),
+        Err(ContextError::InvalidInput(_))
+    ));
+    // The generic record lifecycle does not apply to memories.
+    let owner = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    assert!(matches!(owner.retract(OperationId::new(), personal.clone()), Err(ContextError::InvalidInput(_))));
+    assert!(matches!(owner.purge(OperationId::new(), personal.clone()), Err(ContextError::InvalidInput(_))));
+    // A model cannot write memories.
+    let model = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
+    assert!(matches!(
+        model.save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "model says", Vec::new())),
+        Err(ContextError::AccessDenied)
+    ));
+    assert!(matches!(model.retire_memory(OperationId::new(), &personal.record, None), Err(ContextError::AccessDenied)));
+
+    let read = stores.read(&personal).unwrap();
+    assert!(matches!(read.body, RecordBody::Memory(MemoryBody { class: MemoryClass::Personal, .. })));
+    stores.validate_current(std::slice::from_ref(&personal), None).unwrap();
+}
+
+#[test]
+fn revising_retiring_and_purging_memories_leave_the_availability_epoch_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("memory-revisions");
+    let db = Database::create(&root).unwrap();
+    let store = db.context(access("owner")).unwrap();
+    let first = record_in(&store, "chat", "first", "I use vim", Vec::new());
+    let later = record_in(&store, "chat", "later", "I switched to helix", Vec::new());
+    let epoch = store.availability_epoch().unwrap();
+
+    let operation = OperationId::new();
+    let editor = distilled(MemoryClass::Personal, "Uses vim", vec![first.clone()]);
+    let v1 = store.save_memory(operation, editor.clone()).unwrap().pin;
+    assert_eq!(store.save_memory(operation, editor).unwrap().pin, v1);
+    tick();
+    let other = store
+        .save_memory(OperationId::new(), memory_input(MemoryClass::Personal, MemoryOrigin::Owner, "Prefers tea", Vec::new()))
+        .unwrap()
+        .pin;
+    tick();
+    let v2 = store
+        .revise_memory(OperationId::new(), &v1.record, Some(1), distilled(MemoryClass::Personal, "Uses helix", vec![later.clone()]))
+        .unwrap()
+        .pin;
+    assert_eq!(v2.revision, 2);
+    assert!(matches!(
+        store.revise_memory(OperationId::new(), &v1.record, Some(1), distilled(MemoryClass::Personal, "stale", Vec::new())),
+        Err(ContextError::RevisionConflict { expected: 1, actual: 2 })
+    ));
+    assert!(matches!(
+        store.revise_memory(OperationId::new(), &v1.record, None, distilled(MemoryClass::Knowledge, "reclassed", Vec::new())),
+        Err(ContextError::InvalidInput(_))
+    ));
+    // Newest revision first; the old revision stays readable by pin.
+    let personal = listed(&store, MemoryClass::Personal);
+    assert_eq!(personal.iter().map(|m| m.pin.clone()).collect::<Vec<_>>(), vec![v2.clone(), other.clone()]);
+    assert_eq!(personal[0].body.text, "Uses helix");
+    assert_eq!(personal[0].sources[0].pin, later);
+    assert!(matches!(store.read(&v1).unwrap().body, RecordBody::Memory(MemoryBody { text, .. }) if text == "Uses vim"));
+    assert!(listed(&store, MemoryClass::Knowledge).is_empty());
+
+    let page = store.list_memories(MemoryClass::Personal, None, 1).unwrap();
+    assert_eq!(page.memories[0].pin, v2);
+    let rest = store.list_memories(MemoryClass::Personal, page.next.as_ref(), 1).unwrap();
+    assert_eq!((rest.memories[0].pin.clone(), rest.next), (other.clone(), None));
+
+    let retired = store.retire_memory(OperationId::new(), &v1.record, Some(2)).unwrap().pin;
+    assert_eq!(store.memory(&v1.record).unwrap().state, RecordState::Retired);
+    assert_eq!(listed(&store, MemoryClass::Personal).iter().map(|m| m.pin.clone()).collect::<Vec<_>>(), vec![other.clone()]);
+    assert!(matches!(store.validate_current(std::slice::from_ref(&v2), None), Err(ContextError::Unavailable(_))));
+    assert!(matches!(store.read(&v2).unwrap().body, RecordBody::Memory(_)));
+    assert!(matches!(
+        store.revise_memory(OperationId::new(), &v1.record, None, distilled(MemoryClass::Personal, "back", Vec::new())),
+        Err(ContextError::InvalidInput(_))
+    ));
+    assert_eq!(retired.revision, 3);
+
+    store.purge_memory(OperationId::new(), &other.record).unwrap();
+    assert!(matches!(store.memory(&other.record), Err(ContextError::Unavailable(_))));
+    assert!(matches!(store.read(&other), Err(ContextError::Unavailable(_))));
+    assert!(listed(&store, MemoryClass::Personal).is_empty());
+    assert_eq!(store.availability_epoch().unwrap(), epoch);
+
+    drop(store);
+    drop(db);
+    let reopened = Database::open(&root).unwrap();
+    let store = reopened.context(access("owner")).unwrap();
+    assert_eq!(store.memory(&v1.record).unwrap().body.text, "Uses helix");
+    assert_eq!(store.availability_epoch().unwrap(), epoch);
+}
+
+#[test]
+fn a_memory_outlives_its_expired_source_and_dies_with_any_purged_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "memory-sessions");
+    let store = db.context(access("owner")).unwrap();
+    let in_a = record_in(&store, "a", "said", "I have a cat", Vec::new());
+    let in_b = record_in(&store, "b", "said", "The cat is called Miu", Vec::new());
+    let in_c = record_in(&store, "c", "said", "I like jazz", Vec::new());
+
+    let cat = store
+        .save_memory(OperationId::new(), distilled(MemoryClass::Personal, "Has a cat", vec![in_a.clone()]))
+        .unwrap()
+        .pin;
+    // The second revision names only session b, yet the memory came from a too.
+    store
+        .revise_memory(OperationId::new(), &cat.record, None, distilled(MemoryClass::Personal, "Has a cat called Miu", vec![in_b.clone()]))
+        .unwrap();
+    let jazz = store
+        .save_memory(OperationId::new(), distilled(MemoryClass::Personal, "Likes jazz", vec![in_c.clone()]))
+        .unwrap()
+        .pin;
+    let fact = store
+        .save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "Miu is a cat name", vec![in_b.clone()]))
+        .unwrap()
+        .pin;
+
+    store.expire_session("c").unwrap();
+    let kept = store.memory(&jazz.record).unwrap();
+    assert_eq!(kept.sources[0].state, SourceState::Expired);
+    assert_eq!((kept.sources[0].session.as_str(), kept.sources[0].sequence), ("c", 1));
+    assert_eq!(listed(&store, MemoryClass::Personal).len(), 2);
+    // A revision may keep citing an expired source.
+    store
+        .revise_memory(OperationId::new(), &jazz.record, None, distilled(MemoryClass::Personal, "Loves jazz", vec![in_c]))
+        .unwrap();
+
+    let from_a = store.memories_from_session("a", None, 10).unwrap();
+    assert_eq!(from_a.memories.iter().map(|m| m.pin.record.clone()).collect::<Vec<_>>(), vec![cat.record.clone()]);
+    let epoch = store.availability_epoch().unwrap();
+    store.purge_session("a").unwrap();
+    assert_eq!(store.availability_epoch().unwrap(), epoch + 1);
+    assert!(matches!(store.memory(&cat.record), Err(ContextError::Unavailable(_))));
+    assert!(matches!(store.read(&cat), Err(ContextError::Unavailable(_))));
+    assert!(store.memories_from_session("a", None, 10).unwrap().memories.is_empty());
+    assert_eq!(listed(&store, MemoryClass::Personal).iter().map(|m| m.pin.record.clone()).collect::<Vec<_>>(), vec![jazz.record.clone()]);
+    assert_eq!(store.match_knowledge("Miu", 1024).unwrap().len(), 1);
+
+    // Purging the session of the latest revision's source works the same way.
+    let in_d = record_in(&store, "d", "said", "I run", Vec::new());
+    let in_e = record_in(&store, "e", "said", "I run marathons", Vec::new());
+    let running = store
+        .save_memory(OperationId::new(), distilled(MemoryClass::Personal, "Runs", vec![in_d]))
+        .unwrap()
+        .pin;
+    store
+        .revise_memory(OperationId::new(), &running.record, None, distilled(MemoryClass::Personal, "Runs marathons", vec![in_e]))
+        .unwrap();
+    store.purge_session("e").unwrap();
+    assert!(matches!(store.memory(&running.record), Err(ContextError::Unavailable(_))));
+    assert!(store.memories_from_session("d", None, 10).unwrap().memories.is_empty());
+
+    // Purging a single source record also withdraws the memory, computed at read time.
+    let owner = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    owner.purge(OperationId::new(), in_b).unwrap();
+    assert!(matches!(store.memory(&fact.record), Err(ContextError::Unavailable(_))));
+    assert!(store.match_knowledge("Miu", 1024).unwrap().is_empty());
+}
+
+#[test]
+fn knowledge_matches_rank_by_terms_and_fit_the_byte_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "memory-match");
+    let stores = Stores::new(&db, access("owner"));
+    let page = tool_result(&stores, "chat", "fetch", "rust notes");
+    let save = |class, text: &str| stores.save_memory(OperationId::new(), distilled(class, text, vec![page.clone()]));
+    let both = save(MemoryClass::Knowledge, "Rust ownership moves values").unwrap().pin;
+    let one = save(MemoryClass::Knowledge, "Rust has lifetimes").unwrap().pin;
+    let unrelated = save(MemoryClass::Knowledge, "Jazz began in New Orleans").unwrap().pin;
+    let user = record_in(&stores, "chat", "said", "I write rust", Vec::new());
+    stores
+        .save_memory(OperationId::new(), distilled(MemoryClass::Personal, "Writes Rust ownership code", vec![user]))
+        .unwrap();
+
+    let found = |text: &str, budget| {
+        stores.match_knowledge(text, budget).unwrap().into_iter().map(|m| m.pin).collect::<Vec<_>>()
+    };
+    assert_eq!(found("rust ownership", 1024), vec![both.clone(), one.clone()]);
+    // The better match does not fit; the next one does.
+    assert_eq!(found("rust ownership", "Rust has lifetimes".len()), vec![one.clone()]);
+    assert!(found("helix", 1024).is_empty());
+
+    let revised = stores
+        .revise_memory(OperationId::new(), &unrelated.record, None, distilled(MemoryClass::Knowledge, "Rust borrows", vec![page.clone()]))
+        .unwrap()
+        .pin;
+    assert!(found("jazz", 1024).is_empty());
+    assert_eq!(found("borrows", 1024), vec![revised]);
+    stores.retire_memory(OperationId::new(), &one.record, None).unwrap();
+    assert_eq!(found("lifetimes", 1024), Vec::<RecordPin>::new());
+
+    // The old recall shares the lexical stream and leaves memories out.
+    let ty = def_type(&stores, "note");
+    let note = stores.memory.save_object(OperationId::new(), object(&ty, &page, "rust ownership note")).unwrap().pin;
+    let mut seeded = query("rust ownership");
+    seeded.seeds = vec![both.record.clone()];
+    let recalled = stores.memory.recall(seeded).unwrap();
+    assert_eq!(recalled.hits.iter().map(|h| h.record.header.pin.clone()).collect::<Vec<_>>(), vec![note]);
+}

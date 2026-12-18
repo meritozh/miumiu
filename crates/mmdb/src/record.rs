@@ -96,4 +96,6 @@ pub enum RecordState {
     Superseded,
     Unsupported,
     Purged,
+    /// A forgotten memory: no longer listed or recalled. Only memories retire.
+    Retired,
 }

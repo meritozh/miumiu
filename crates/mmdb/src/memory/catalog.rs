@@ -236,6 +236,11 @@ impl ScopedMemory<'_> {
                         "reference property needs a versioned record reference".into(),
                     )
                 })?;
+                if pin.record.kind == RecordKind::Memory {
+                    return Err(ContextError::InvalidInput(
+                        "a reference property cannot point at a memory".into(),
+                    ));
+                }
                 let header = self.records.header_locked(&pin)?;
                 if header.scope != *scope && header.scope != Scope::Personal {
                     return Err(ContextError::AccessDenied);

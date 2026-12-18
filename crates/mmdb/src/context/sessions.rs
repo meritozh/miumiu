@@ -3,8 +3,9 @@
 //! Ending a session is a small tombstone batch: the session head takes its
 //! new state and one more position of its own (no record sits there), so views
 //! keyed on the position notice the change. Purging also advances the owner's
-//! availability epoch, because records elsewhere may depend on this session.
-//! Payloads are deleted afterwards, in bounded sweeps.
+//! availability epoch, because records elsewhere may depend on this session,
+//! and purges every memory that took a source from it. History and checkpoint
+//! payloads are deleted afterwards, in bounded sweeps.
 
 use super::storage::*;
 use super::*;
@@ -144,7 +145,8 @@ impl ContextStore<'_> {
     }
 
     /// Withdraws a session: its records become unavailable in every view, and
-    /// so do records elsewhere that took them as sources. Requires no open turn
+    /// so do records elsewhere that took them as sources; every memory any
+    /// revision of which came from it is purged. Requires no open turn
     /// in the session. Repeating it is a no-op; an expired session can still be
     /// purged. Run [`Self::sweep_session`] afterwards.
     pub fn purge_session(&self, session: &str) -> ContextResult<SessionState> {
@@ -202,6 +204,7 @@ impl ContextStore<'_> {
         if matches!(end, SessionEnd::Purge) {
             let epoch = self.advance_availability_epoch(&mut batch)?;
             self.invalidate_checkpoint_payloads(&mut batch, epoch)?;
+            self.purge_session_memories(&mut batch, session)?;
         }
         batch.commit()?;
         Ok(state)

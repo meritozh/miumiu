@@ -24,6 +24,8 @@ pub(crate) const TAG_TURN: u8 = 15;
 pub(crate) const TAG_TURN_CALL: u8 = 16;
 pub(crate) const TAG_SESSION_SWEEP: u8 = 17;
 pub(crate) const TAG_SESSION_CHECKPOINT: u8 = 18;
+pub(crate) const TAG_MEMORY_SOURCE_SESSION: u8 = 19;
+pub(crate) const TAG_MEMORY_ORDER: u8 = 20;
 
 #[derive(Clone, Copy)]
 pub(crate) enum EvidenceView<'a> {
@@ -94,6 +96,7 @@ pub(crate) fn kind_byte(kind: RecordKind) -> u8 {
         RecordKind::History => 3,
         RecordKind::Checkpoint => 4,
         RecordKind::Action => 5,
+        RecordKind::Memory => 6,
     }
 }
 
@@ -400,6 +403,11 @@ impl ContextStore<'_> {
             Err(error) => return Err(error),
         };
         let head = self.head_locked(&pin.record)?;
+        if pin.record.kind == RecordKind::Memory {
+            path.remove(pin);
+            let current = matches!(view, EvidenceView::Current { .. });
+            return self.memory_available_locked(&header, &head, current);
+        }
         if let Some(checkpoint) = &header.checkpoint {
             let stale = match view {
                 // This transaction advances the epoch that made the checkpoint current.
@@ -500,6 +508,9 @@ impl ContextStore<'_> {
         let mut path = BTreeSet::new();
         let mut memo = BTreeMap::new();
         for source in sources {
+            if source.record.kind == RecordKind::Memory {
+                return Err(ContextError::InvalidInput("a memory is never a source".into()));
+            }
             if !is_history && source.record.kind == RecordKind::Type {
                 return Err(ContextError::InvalidInput(
                     "type definitions are not observation sources".into(),
@@ -730,6 +741,7 @@ impl ContextStore<'_> {
                 RecordKind::Relation => RecordBody::Relation(decode(&bytes)?),
                 RecordKind::Action => RecordBody::Action(decode(&bytes)?),
                 RecordKind::Checkpoint => RecordBody::Checkpoint(decode(&bytes)?),
+                RecordKind::Memory => RecordBody::Memory(decode(&bytes)?),
                 RecordKind::History => unreachable!(),
             }
         };

@@ -180,6 +180,11 @@ impl ScopedMemory<'_> {
                 "a type definition cannot be a relation endpoint".into(),
             ));
         }
+        if reference.kind == RecordKind::Memory {
+            return Err(ContextError::InvalidInput(
+                "a memory cannot be a relation endpoint".into(),
+            ));
+        }
         let header = self.records.head_locked(reference)?;
         if header.scope != *scope && header.scope != Scope::Personal {
             return Err(ContextError::AccessDenied);

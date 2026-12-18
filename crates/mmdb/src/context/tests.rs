@@ -454,3 +454,30 @@ fn sweeping_an_ended_session_deletes_its_payloads_in_batches_across_reopen() {
     assert_eq!(store.sweep_session("idle", 1).unwrap(), SweepProgress::Done);
     assert_eq!(store.read_payload(&kept, 0, 16).unwrap().bytes, b"kept");
 }
+
+#[test]
+fn purging_a_session_erases_the_texts_of_its_memories_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("memory-purge")).unwrap();
+    let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
+    let said = store
+        .append_history(
+            OperationId::new(),
+            history_input("chat", "said", HistoryKind::UserMessage),
+            b"I keep bees".as_slice(),
+        )
+        .unwrap()
+        .pin;
+    let input = |text: &str| MemoryInput {
+        body: MemoryBody { class: MemoryClass::Personal, text: text.into(), origin: MemoryOrigin::Distilled },
+        sources: vec![said.clone()],
+    };
+    let memory = store.save_memory(OperationId::new(), input("Keeps bees")).unwrap().pin;
+    store.revise_memory(OperationId::new(), &memory.record, None, input("Keeps two hives")).unwrap();
+    assert_eq!(payload_chunks(&store, &memory.record), 2);
+    store.purge_session("chat").unwrap();
+    // Before any sweep: the memory's revisions are erased in the tombstone batch.
+    assert_eq!(payload_chunks(&store, &memory.record), 0);
+    assert_eq!(store.head(&memory.record).unwrap().state, RecordState::Purged);
+    assert!(store.list_memories(MemoryClass::Personal, None, 10).unwrap().memories.is_empty());
+}

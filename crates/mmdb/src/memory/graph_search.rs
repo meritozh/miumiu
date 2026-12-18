@@ -424,6 +424,10 @@ impl ScopedMemory<'_> {
 
         for reference in &query.seeds {
             self.records.check_ref(reference)?;
+            // Memories are recalled only through the memory queries.
+            if reference.kind == RecordKind::Memory {
+                continue;
+            }
             if candidates_examined >= budget.max_candidates {
                 candidate_limit = true;
                 break;
@@ -443,6 +447,10 @@ impl ScopedMemory<'_> {
             let SearchRecord::Scoped(pin) = record else {
                 continue;
             };
+            // Knowledge memories share the owner's lexical stream.
+            if pin.record.kind == RecordKind::Memory {
+                continue;
+            }
             if self
                 .records
                 .current_candidate(pin, query.valid_at_ms, &mut memo)?
