@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use mmdb::{NamespacedStateMutation, StateEntry, StateMutation, StateStore, StoreFormatDescriptor};
+use mmdb::{NamespacedStateMutation, StateMutation, StateStore, StoreFormatDescriptor};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -47,37 +47,6 @@ pub struct ChatSessionSummary {
     pub updated_at_ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum RuntimeSourceKind {
-    ConversationItem { item_id: String, item_revision: u64 },
-    ToolCall { tool_call_id: String },
-}
-
-/// A conversation item as an evidence pin would bind it. Only tests pin
-/// evidence now (see `memory::sources::test_support`).
-#[cfg(test)]
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct RuntimeSourceSnapshot {
-    pub(crate) session_id: String,
-    pub(crate) run_id: String,
-    pub(crate) observed_state_revision: u64,
-    pub(crate) source: RuntimeSourceKind,
-    pub(crate) bytes: Vec<u8>,
-}
-
-#[cfg(test)]
-impl std::fmt::Debug for RuntimeSourceSnapshot {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RuntimeSourceSnapshot")
-            .field("session_id", &self.session_id)
-            .field("run_id", &self.run_id)
-            .field("observed_state_revision", &self.observed_state_revision)
-            .field("source", &self.source)
-            .field("bytes", &format_args!("[redacted; {} bytes]", self.bytes.len()))
-            .finish()
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,69 +125,6 @@ impl RuntimeStore {
             self.put_state(NS_TOOL_CALLS, call.tool_call_id.as_bytes(), &call)?;
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn conversation_source(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-        item_id: &str,
-    ) -> anyhow::Result<Option<RuntimeSourceSnapshot>> {
-        let Some((entry, turn)) = conversation_entry(state, session_id, run_id)? else {
-            return Ok(None);
-        };
-        let Some(item) = turn.items.iter().find(|i| i.item_id == item_id) else {
-            return Ok(None);
-        };
-        Ok(Some(RuntimeSourceSnapshot {
-            session_id: turn.session_id,
-            run_id: turn.run_id,
-            observed_state_revision: entry.revision,
-            source: RuntimeSourceKind::ConversationItem {
-                item_id: item.item_id.clone(),
-                item_revision: item.revision,
-            },
-            bytes: conversation_text_bytes(&item.content)?,
-        }))
-    }
-
-    pub(crate) fn resolve_source(
-        state: &StateStore,
-        session_id: &str,
-        run_id: &str,
-        observed_state_revision: u64,
-        source: &RuntimeSourceKind,
-    ) -> anyhow::Result<Vec<u8>> {
-        match source {
-            RuntimeSourceKind::ConversationItem { item_id, item_revision } => {
-                let (entry, turn) = conversation_entry(state, session_id, run_id)?
-                    .ok_or_else(|| anyhow::anyhow!("canonical conversation source is unavailable"))?;
-                anyhow::ensure!(
-                    entry.revision >= observed_state_revision,
-                    "canonical conversation revision moved backwards"
-                );
-                let item = turn
-                    .items
-                    .iter()
-                    .find(|i| i.item_id == *item_id)
-                    .ok_or_else(|| anyhow::anyhow!("canonical conversation item is unavailable"))?;
-                anyhow::ensure!(
-                    item.revision == *item_revision,
-                    "canonical conversation item revision no longer matches its evidence pin"
-                );
-                conversation_text_bytes(&item.content)
-            }
-            RuntimeSourceKind::ToolCall { tool_call_id } => {
-                let (entry, call) = tool_entry(state, session_id, run_id, tool_call_id, "evidence pin")?
-                    .ok_or_else(|| anyhow::anyhow!("canonical tool-call source is unavailable"))?;
-                anyhow::ensure!(
-                    entry.revision == observed_state_revision,
-                    "canonical tool-call revision no longer matches its evidence pin"
-                );
-                Ok(serde_json::to_vec(&call)?)
-            }
-        }
     }
 
     pub(crate) fn work_session_owner(&self, session_id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>> {
@@ -964,51 +870,6 @@ fn turn_tool_call_index_key(turn_id: &str, tool_call_id: &str) -> Vec<u8> {
     key
 }
 
-fn conversation_entry(
-    state: &StateStore,
-    session_id: &str,
-    run_id: &str,
-) -> anyhow::Result<Option<(StateEntry, ConversationTurnRecord)>> {
-    state
-        .get(NS_CONVERSATION_TURNS, conversation_turn_key_from_ids(session_id, run_id))?
-        .map(|entry| {
-            let turn: ConversationTurnRecord = serde_json::from_value(entry.value.clone())?;
-            anyhow::ensure!(
-                turn.session_id == session_id && turn.run_id == run_id,
-                "canonical conversation identity does not match its durable key"
-            );
-            Ok((entry, turn))
-        })
-        .transpose()
-}
-
-fn tool_entry(
-    state: &StateStore,
-    session_id: &str,
-    run_id: &str,
-    tool_call_id: &str,
-    ctx: &str,
-) -> anyhow::Result<Option<(StateEntry, ToolCallEntry)>> {
-    let Some(entry) = state.get(NS_TOOL_CALLS, tool_call_id.as_bytes())? else {
-        return Ok(None);
-    };
-    let call: ToolCallEntry = serde_json::from_value(entry.value.clone())?;
-    anyhow::ensure!(
-        call.session_id == session_id && call.turn_id == run_id && call.tool_call_id == tool_call_id,
-        "canonical tool-call identity does not match the {ctx}"
-    );
-    anyhow::ensure!(call.outcome.is_some(), "running tool calls cannot back terminal memory evidence");
-    Ok(Some((entry, call)))
-}
-
-fn conversation_text_bytes(content: &ConversationItemContent) -> anyhow::Result<Vec<u8>> {
-    match content {
-        ConversationItemContent::UserMessage { text, .. }
-        | ConversationItemContent::AssistantMessage { text } => Ok(text.as_bytes().to_vec()),
-        _ => anyhow::bail!("only user or assistant messages can back text evidence"),
-    }
-}
-
 fn conversation_turn_key(turn: &ConversationTurnRecord) -> Vec<u8> {
     conversation_turn_key_from_ids(&turn.session_id, &turn.run_id)
 }
@@ -1098,7 +959,7 @@ mod tests {
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use miumiu_contracts::model::ModelMessage;
 
-    use super::{tool_entry, RuntimeSourceKind, RuntimeStore, NS_TOOL_CALLS};
+    use super::{RuntimeStore, NS_TOOL_CALLS};
 
     /// A runtime store with the history it reads conversations from.
     fn open_with_history(dir: &Path) -> (Arc<RuntimeStore>, Arc<ContextCoordinator>) {
@@ -1155,11 +1016,6 @@ mod tests {
         let sessions = reopened.list_chat_sessions(10).await.unwrap();
         assert_eq!((sessions.len(), sessions[0].session_id.as_str(), sessions[0].source.as_str()), (1, "session-1", "chat"));
 
-        let assistant = RuntimeStore::conversation_source(reopened.state(), "session-1", "turn-1", "assistant-1").unwrap().unwrap();
-        assert_eq!(RuntimeStore::resolve_source(reopened.state(), &assistant.session_id, &assistant.run_id, assistant.observed_state_revision, &assistant.source).unwrap(), b"I will remember");
-        let (entry, call) = tool_entry(reopened.state(), "session-1", "turn-1", "call-1", "test").unwrap().unwrap();
-        let tool = RuntimeSourceKind::ToolCall { tool_call_id: "call-1".into() };
-        assert_eq!(RuntimeStore::resolve_source(reopened.state(), "session-1", "turn-1", entry.revision, &tool).unwrap(), serde_json::to_vec(&call).unwrap());
     }
 
     #[tokio::test]

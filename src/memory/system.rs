@@ -656,8 +656,6 @@ mod tests {
 
     use crate::memory::sources::evidence_source_pin;
     use crate::memory::sources::test_support::pin_conversation_item;
-    use crate::runtime::conversation::ConversationTurnRecord;
-    use crate::runtime::run::RunKind;
 
     fn open_test_state(path: impl AsRef<std::path::Path>) -> StateStore {
         StateStore::open_path(path, 0, &crate::runtime::store::runtime_store_format()).unwrap()
@@ -681,17 +679,20 @@ mod tests {
         memory: &MemoryStore, store: &RuntimeStore, system: &AssistantMemory, session_id: &str, run_id: &str, text: &str,
     ) -> EvidenceId {
         system.ensure_runtime_era().await.unwrap();
-        store.upsert_conversation_turn(&ConversationTurnRecord::new(session_id, run_id, RunKind::Chat, text)).await.unwrap();
         let evidence = memory.capture_evidence(OperationContext::new(Actor::User), NewEvidence {
             class: EvidenceClass::UserAssertion, scope: Scope::Personal, temporal: TemporalFacts::observed_at(1_700_000_000_000),
             lifecycle: EvidenceLifecycle::Direct, text: text.into(),
         }).unwrap();
-        pin_conversation_item(store.state(), evidence.id, session_id, run_id, &format!("{run_id}:0")).unwrap();
+        pin_conversation_item(store.state(), evidence.id, session_id, run_id, text).unwrap();
         evidence.id
     }
 
+    fn unresolvable(result: anyhow::Result<MemoryResponse>) -> bool {
+        result.is_err_and(|error| error.to_string().contains("no longer resolvable"))
+    }
+
     #[tokio::test]
-    async fn recall_citations_carry_source_pins_that_resolve_until_the_source_changes() {
+    async fn recall_citations_carry_source_pins_that_no_longer_resolve() {
         let (temp, memory, store, system) = test_env();
         let exact = "CANONICAL_SOURCE_SENTINEL exact private source";
         let evidence_id = seed_pinned_evidence(&memory, &store, &system, "session-1", "pinned-user", exact).await;
@@ -703,27 +704,22 @@ mod tests {
         }).unwrap();
         let source = citation.evidence[0]
             .canonical_source.clone().expect("citation should retain a canonical runtime source pin");
-        let MemoryResponse::EvidenceSourceResolved { pin, bytes } = op(&system, OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await
-        else { panic!("expected resolved source") };
-        assert_eq!((pin, bytes), (source, exact.as_bytes().to_vec()));
+        assert_eq!(source, evidence_source_pin(store.state(), evidence_id).unwrap().unwrap());
+        let resolve = OperatorMemoryCommand::ResolveEvidenceSource { evidence_id };
+        assert!(unresolvable(system.execute_operator(ContextAccess::new("local-user", Actor::Operator), resolve.clone()).await));
 
         drop(system);
         drop(store);
         let reopened_store = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
         let reopened = AssistantMemory::new(memory, reopened_store.shared_state());
-        assert!(matches!(op(&reopened, OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await,
-            MemoryResponse::EvidenceSourceResolved { bytes, .. } if bytes == exact.as_bytes()));
-        let tampered = ConversationTurnRecord::new("session-1", "pinned-user", RunKind::Chat, "tampered");
-        reopened_store.upsert_conversation_turn(&tampered).await.unwrap();
-        assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
+        assert!(unresolvable(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), resolve).await));
     }
 
     #[tokio::test]
-    async fn purging_evidence_revokes_source_resolution_and_unblocks_session_clear_across_reopen() {
+    async fn purging_evidence_revokes_its_pin_and_unblocks_session_clear_across_reopen() {
         let (temp, memory, store, system) = test_env();
         let (memory_path, runtime_path) = (temp.path().join("memory"), temp.path().join("runtime"));
         let evidence_id = seed_pinned_evidence(&memory, &store, &system, "session-1", "purge-source", "canonical private source").await;
-        assert!(matches!(op(&system, OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await, MemoryResponse::EvidenceSourceResolved { .. }));
         let clear = system.runtime_handle().clear_chat_session_data(&store, "session-1").await.unwrap_err();
         assert!(clear.to_string().contains("retained memory evidence"));
         let MemoryResponse::PurgePreview { preview_token, .. } = op(
@@ -737,10 +733,10 @@ mod tests {
         let reopened = Arc::new(AssistantMemory::new(memory.clone(), store.shared_state()));
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
 
-        assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
+        let purged = reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await;
+        assert!(purged.is_err_and(|error| error.to_string().contains("purged evidence")));
         assert!(evidence_source_pin(store.state(), evidence_id).unwrap().is_none());
         assert!(store.state().scan_prefix(NS_EVIDENCE_SOURCES_BY_SESSION, evidence_source_session_prefix("session-1"), 1).unwrap().is_empty());
-        assert!(RuntimeStore::conversation_source(store.state(), "session-1", "purge-source", "purge-source:0").unwrap().is_some());
         assert!(memory.inspect_evidence(evidence_id).unwrap().unwrap().text.is_none());
         reopened.runtime_handle().clear_chat_session_data(&store, "session-1").await.unwrap();
     }

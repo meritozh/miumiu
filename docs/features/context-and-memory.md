@@ -41,7 +41,7 @@ relation:<ulid>
 
 ## 运维 CLI
 
-常规记忆命令通过 daemon 的 `POST /memory/operator` 执行（导出原文走原始字节流下载路由，流式校验长度与 BLAKE3 摘要，并拒绝覆盖已有文件），必要时自动连接 daemon：
+常规记忆命令通过 daemon 的 `POST /memory/operator` 执行（导出原文走原始字节流下载路由，流式校验长度与 BLAKE3 摘要，并拒绝覆盖已有文件），必要时自动连接 daemon。`source-export` 目前对任何证据都返回 409：pin 绑定的是运行时存储里会话条目或工具调用的修订号，而这些原文现在只在 MMDB 历史中；M3 的新记忆记录会直接钉在历史原文上。
 
 ```text
 miumiu memory search <query> [--limit <n>] [--json]

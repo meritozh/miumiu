@@ -57,7 +57,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 - **`AssistantMemory`（`system.rs`, `recall.rs`, `sources.rs`, `reset.rs`）**：
   - 执行运维命令：召回、记录与修正用户断言、查看、撤回、两阶段清除、召回反馈与原文解析；Dream/Lawyer 管线已删除，记忆提炼在 M3 重新设计；
-  - 读取 Evidence 到会话原文的精确 pin（`sources.rs`），用于召回引用、原文解析与清除会话前的检查；清除 Evidence 时一并撤销 pin。当前没有写入 pin 的生产路径；
+  - 读取 Evidence 到会话原文的 pin（`sources.rs`），用于召回引用与清除会话前的检查；清除 Evidence 时一并撤销 pin。当前没有写入 pin 的生产路径。pin 绑定的是运行时存储里会话条目或工具调用的修订号，这些原文现在只在 MMDB 历史中，所以原文解析一律以「no longer resolvable」拒绝，M3 一并删除；
   - 离线 `reset.rs` 在校验 daemon 未持有租约后执行 era 切换；daemon 启动时依据持久 era 标记清理运行时旧投影。
 
 ### 5. 工作流图（`src/runtime/graph/`）

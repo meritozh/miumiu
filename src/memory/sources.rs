@@ -1,14 +1,15 @@
 //! Content-free bindings between native evidence and its canonical runtime original.
 //!
-//! Only the read side remains: nothing in production pins new evidence since the
-//! Dream/Lawyer pipeline was deleted, but pins already stored still resolve,
-//! guard session clearing, and are cleaned up by purge.
+//! Only the read side remains, until M3 replaces evidence: nothing in production
+//! pins new evidence since the Dream/Lawyer pipeline was deleted. A stored pin
+//! still guards session clearing and is cleaned up by purge, but no longer
+//! resolves: it names a StateStore revision of a conversation item or tool call,
+//! and those originals now live only in mmdb history.
 use mmdb::RecordState;
 use mmdb::memory::{EvidenceId, MemoryStore, PurgeReceipt, RecordRef};
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use crate::runtime::store::{RuntimeSourceKind, RuntimeStore};
 
 pub const NS_EVIDENCE_SOURCES: &str = "assistant_memory.evidence_sources.v1";
 pub const NS_EVIDENCE_SOURCES_BY_SESSION: &str = "assistant_memory.evidence_sources_by_session.v1";
@@ -58,21 +59,14 @@ pub fn evidence_source_pin(
         .transpose()
 }
 
-/// Called under the host's evidence gate. Recheck native erasure after
-/// resolving storage-owned bytes even when a valid pin and original still exist.
+/// Called under the host's evidence gate. Evidence that still has its text and
+/// a pin is refused all the same: the runtime original a pin names is gone, as
+/// conversation items and tool calls live only in mmdb history, which a
+/// StateStore revision cannot address.
 pub fn resolve_evidence(
     memory: &MemoryStore,
     state: &StateStore,
     evidence_id: EvidenceId,
-) -> anyhow::Result<(CanonicalRuntimeSourcePin, Vec<u8>)> {
-    resolve_evidence_with(memory, state, evidence_id, |pin| read_runtime_source(state, pin))
-}
-
-fn resolve_evidence_with(
-    memory: &MemoryStore,
-    state: &StateStore,
-    evidence_id: EvidenceId,
-    read: impl FnOnce(&CanonicalRuntimeSourcePin) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<(CanonicalRuntimeSourcePin, Vec<u8>)> {
     let evidence = memory
         .inspect_evidence(evidence_id)?
@@ -83,26 +77,14 @@ fn resolve_evidence_with(
     );
     let pin = evidence_source_pin(state, evidence_id)?
         .ok_or_else(|| anyhow::anyhow!("evidence has no canonical runtime source"))?;
-    let bytes = pin.verify(read(&pin)?)?;
-    let current = memory
-        .inspect_evidence(evidence_id)?
-        .ok_or_else(|| anyhow::anyhow!("evidence became unavailable"))?;
-    anyhow::ensure!(
-        current.availability.state != RecordState::Purged && current.text.is_some(),
-        "evidence was purged while resolving its canonical runtime source"
-    );
-    Ok((pin, bytes))
-}
-
-impl CanonicalRuntimeSourcePin {
-    pub fn verify(&self, bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
-        anyhow::ensure!(
-            bytes.len() as u64 == self.byte_len
-                && blake3::hash(&bytes).as_bytes() == &self.content_digest,
-            "canonical runtime source digest no longer matches its evidence pin"
-        );
-        Ok(bytes)
-    }
+    anyhow::bail!(
+        "the canonical runtime source of this evidence ({} in session `{}`) is no longer resolvable",
+        match pin.source {
+            CanonicalRuntimeSourceKind::ConversationItem { .. } => "a conversation item",
+            CanonicalRuntimeSourceKind::ToolCall { .. } => "a tool call",
+        },
+        pin.session_id
+    )
 }
 
 /// Join source cleanup to the caller's purge acknowledgement batch.
@@ -145,31 +127,6 @@ pub fn purge_cleanup(
     Ok(cleanup)
 }
 
-fn read_runtime_source(
-    state: &StateStore,
-    pin: &CanonicalRuntimeSourcePin,
-) -> anyhow::Result<Vec<u8>> {
-    let source = match &pin.source {
-        CanonicalRuntimeSourceKind::ConversationItem {
-            item_id,
-            item_revision,
-        } => RuntimeSourceKind::ConversationItem {
-            item_id: item_id.clone(),
-            item_revision: *item_revision,
-        },
-        CanonicalRuntimeSourceKind::ToolCall { tool_call_id } => RuntimeSourceKind::ToolCall {
-            tool_call_id: tool_call_id.clone(),
-        },
-    };
-    RuntimeStore::resolve_source(
-        state,
-        &pin.session_id,
-        &pin.run_id,
-        pin.observed_state_revision,
-        &source,
-    )
-}
-
 /// Production no longer writes pins; tests seed them to exercise the read side.
 #[cfg(test)]
 pub(crate) mod test_support {
@@ -201,94 +158,24 @@ pub(crate) mod test_support {
         Ok(())
     }
 
-    /// Pin `evidence_id` to the current revision of one conversation item.
+    /// Pin `evidence_id` to a conversation item holding `text`, the way the
+    /// retired pipeline did.
     pub(crate) fn pin_conversation_item(
         state: &StateStore,
         evidence_id: EvidenceId,
         session_id: &str,
         run_id: &str,
-        item_id: &str,
+        text: &str,
     ) -> anyhow::Result<CanonicalRuntimeSourcePin> {
-        let snapshot = RuntimeStore::conversation_source(state, session_id, run_id, item_id)?
-            .ok_or_else(|| anyhow::anyhow!("canonical conversation source is unavailable"))?;
-        let RuntimeSourceKind::ConversationItem { item_id, item_revision } = snapshot.source else {
-            anyhow::bail!("conversation source resolved to a tool call");
-        };
         let pin = CanonicalRuntimeSourcePin {
-            session_id: snapshot.session_id,
-            run_id: snapshot.run_id,
-            observed_state_revision: snapshot.observed_state_revision,
-            source: CanonicalRuntimeSourceKind::ConversationItem { item_id, item_revision },
-            content_digest: *blake3::hash(&snapshot.bytes).as_bytes(),
-            byte_len: snapshot.bytes.len() as u64,
+            session_id: session_id.to_owned(),
+            run_id: run_id.to_owned(),
+            observed_state_revision: 1,
+            source: CanonicalRuntimeSourceKind::ConversationItem { item_id: format!("{run_id}:0"), item_revision: 1 },
+            content_digest: *blake3::hash(text.as_bytes()).as_bytes(),
+            byte_len: text.len() as u64,
         };
         persist_pin(state, evidence_id, &pin)?;
         Ok(pin)
-    }
-}
-
-#[cfg(test)]
-mod operator_source_tests {
-    use mmdb::{Actor, Database, Scope, TemporalFacts};
-    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence, OperationContext, RecordRef};
-    use mmdb::{StateStore, StoreFormatDescriptor};
-    use super::test_support::persist_pin;
-    use super::{resolve_evidence_with, CanonicalRuntimeSourceKind, CanonicalRuntimeSourcePin};
-
-    #[test]
-    fn a_valid_original_pin_cannot_reveal_bytes_after_the_native_record_is_purged() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = StateStore::open_path(
-            dir.path().join("state"),
-            0,
-            &StoreFormatDescriptor::new("test-state-v1").unwrap(),
-        )
-        .unwrap();
-        let memory = Database::create(dir.path().join("memory")).unwrap().memory().clone();
-        let original = b"only accessible to the operator";
-        let id = memory
-            .capture_evidence(
-                OperationContext::new(Actor::User),
-                NewEvidence {
-                    class: EvidenceClass::UserAssertion,
-                    scope: Scope::Personal,
-                    temporal: TemporalFacts::observed_at(1),
-                    lifecycle: EvidenceLifecycle::Direct,
-                    text: "bounded representation".into(),
-                },
-            )
-            .unwrap()
-            .id;
-        let pin = CanonicalRuntimeSourcePin {
-            session_id: "chat".into(),
-            run_id: "one".into(),
-            observed_state_revision: 2,
-            source: CanonicalRuntimeSourceKind::ConversationItem {
-                item_id: "m".into(),
-                item_revision: 1,
-            },
-            content_digest: *blake3::hash(original).as_bytes(),
-            byte_len: original.len() as u64,
-        };
-        persist_pin(&state, id, &pin).unwrap();
-        assert!(resolve_evidence_with(&memory, &state, id, |_| Ok(vec![b'X'; original.len()])).is_err());
-        let (p, bytes) = resolve_evidence_with(&memory, &state, id, |p| {
-            assert_eq!(p, &pin);
-            Ok(original.to_vec())
-        })
-        .unwrap();
-        assert_eq!(p, pin);
-        assert_eq!(bytes, original);
-        let err = resolve_evidence_with(&memory, &state, id, |_| {
-            let preview = memory.preview_purge(Actor::Operator, RecordRef::Evidence(id))?;
-            memory.commit_purge(OperationContext::new(Actor::Operator), preview)?;
-            Ok(original.to_vec())
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("purged while resolving"));
-        assert!(resolve_evidence_with(&memory, &state, id, |_| panic!(
-            "purged sources must not be read"
-        ))
-        .is_err());
     }
 }

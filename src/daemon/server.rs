@@ -3218,7 +3218,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn privileged_memory_http_requires_capability_before_limits_and_ignores_forwarded_ip() {
-        use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (temp, _paths, runtime) = default_bundle_runtime().await;
         let (_shutdown_tx, server, capability, client, test_client) = cap_server(&runtime, "a").await;
@@ -3268,19 +3267,16 @@ mod tests {
         if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
             assert_eq!(accepted.status(), StatusCode::OK);
             let exact = "streamed exact canonical source";
-            runtime.store.upsert_conversation_turn(&crate::runtime::conversation::ConversationTurnRecord::new(
-                "source-session", "source-run", crate::runtime::run::RunKind::Chat, exact,
-            )).await.unwrap();
             let pinned = runtime.context.database.memory().capture_evidence(mmdb::memory::OperationContext::new(mmdb::Actor::User), mmdb::memory::NewEvidence {
                 class: mmdb::memory::EvidenceClass::UserAssertion, scope: mmdb::Scope::Personal, temporal: mmdb::TemporalFacts::observed_at(1),
                 lifecycle: mmdb::memory::EvidenceLifecycle::Direct, text: exact.into(),
             }).unwrap();
-            crate::memory::sources::test_support::pin_conversation_item(runtime.store.state(), pinned.id, "source-session", "source-run", "source-run:0").unwrap();
+            crate::memory::sources::test_support::pin_conversation_item(runtime.store.state(), pinned.id, "source-session", "source-run", exact).unwrap();
+            // A pinned conversation item no longer resolves: nothing is written.
             let out = temp.path().join("source.out");
-            let receipt = test_client.download_evidence_source(pinned.id, &out).await.unwrap();
-            assert_eq!((receipt.byte_len, receipt.source_session_id.as_deref()), (exact.len() as u64, Some("source-session")));
-            assert_eq!(std::fs::read(&out).unwrap(), exact.as_bytes());
-            assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
+            let err = test_client.download_evidence_source(pinned.id, &out).await.unwrap_err().to_string();
+            assert!(err.contains("409") && err.contains("no longer resolvable"), "{err}");
+            assert!(!out.exists());
 
             let MemoryResponse::Remembered { evidence_id, .. } = test_client.execute_memory(&OperatorMemoryCommand::RememberUserClaim {
                 operation_id: mmdb::OperationId::new(), domain: crate::memory::system::UserClaimDomain::Note,
