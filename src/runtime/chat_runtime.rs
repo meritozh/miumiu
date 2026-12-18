@@ -2296,6 +2296,11 @@ mod tests {
         assert!(wording.run_test_prepared(prep, vec![ChatContentPart::text("go")]).await.is_err());
         assert_eq!(run_engine.get_run(&wording_run).unwrap().unwrap().status, RunStatus::Failed);
 
+        // A personal memory reaches the model request and nothing that is kept.
+        const REMEMBERED: &str = "the owner prefers oolong tea x7k";
+        let body = mmdb::context::MemoryBody { class: mmdb::context::MemoryClass::Personal, text: REMEMBERED.into(), origin: mmdb::context::MemoryOrigin::Owner };
+        runtime.context.database.context(runtime.context.access(None, mmdb::Actor::User)).unwrap()
+            .save_memory(mmdb::OperationId::new(), mmdb::context::MemoryInput { body, sources: Vec::new() }).unwrap();
         let captured = Arc::new(StdMutex::new(None));
         let cap_sess = test_session(&runtime, "canonical-session", MockMode::Ok { emit_tools: true, capture_prompt: Some(captured.clone()), answer: Some("canonical answer") });
         let prep = cap_sess.prepare_turn_with_attachments("What is my name?", vec![ChatContentPart::text("What is my name?")], vec![]);
@@ -2303,10 +2308,13 @@ mod tests {
         cap_sess.run_test_prepared(prep, vec![ChatContentPart::text("What is my name?")]).await.unwrap();
         let model_txt = ModelMessage::to_chat_messages(&[captured.lock().unwrap().clone().unwrap()])
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
-        assert!(model_txt.contains("Context:") && model_txt.contains("What is my name?"));
+        assert!(model_txt.contains("Context:") && model_txt.contains("What is my name?") && model_txt.contains(REMEMBERED));
         let persisted_txt = ModelMessage::to_chat_messages(&runtime.context.restore_window("canonical-session").await.unwrap())
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
         assert!(persisted_txt.contains("What is my name?") && persisted_txt.contains("canonical answer") && !persisted_txt.contains("Context:"));
+        let session_history = runtime.context.history("canonical-session", 0, 100).await.unwrap().entries;
+        let originals = futures::future::join_all(session_history.iter().map(|h| runtime.context.read_json(h))).await;
+        assert!(originals.into_iter().flatten().all(|v| !v.to_string().contains(REMEMBERED)), "memories stay out of history");
         let calls = runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.turn_calls("canonical-session", &run_id, None, 10)).await.unwrap();
         assert!(matches!(calls.calls.as_slice(), [call] if call.call_id == "tool-outcome-1"
             && matches!(call.result.as_ref().and_then(|r| r.history.as_ref()).map(|h| &h.kind), Some(mmdb::context::HistoryKind::ToolResult { outcome: mmdb::context::ToolOutcome::Succeeded, .. }))));

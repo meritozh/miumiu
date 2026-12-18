@@ -167,36 +167,40 @@ impl RuntimeGraphExecutor {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
         let run = graph_history_run(request, &self.feature_snapshot);
-        let (prefix, sources) = if let Some(context) = self
+        let task_type = TaskType::General;
+        let memories = match self
             .context
             .as_ref()
             .filter(|_| self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY))
         {
-            context
-                .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), None)
+            Some(context) => context
+                .memory_prefix(prompt, self.router.registry().route_trusted(task_type))
                 .await
-                .map_err(|error| NodeExecutionFailure::permanent("context_read", error.to_string()))?
-        } else {
-            (String::new(), Vec::new())
+                .map_err(|error| NodeExecutionFailure::permanent("context_read", error.to_string()))?,
+            None => None,
         };
-        let messages = vec![ChatMessage::User(format!("{prompt}\n\nInput:\n{input_text}\n\n{prefix}"))];
+        // History keeps the request without the memories put ahead of it.
+        let recorded = format!("{prompt}\n\nInput:\n{input_text}");
         if let Some(context) = &self.context {
             context
-                .append_with_sources(
+                .append(
                     &run,
                     format!("{}:model:input", request.execution_id),
                     HistoryKind::Notice,
-                    json!({ "model_request": messages, "output_schema": output_schema }),
-                    sources.clone(),
+                    json!({ "model_request": [ChatMessage::User(recorded.clone())], "output_schema": output_schema }),
                 )
                 .await
                 .map_err(|error| NodeExecutionFailure::permanent("context_write", error.to_string()))?;
         }
+        let text = match memories {
+            Some(memories) => format!("{recorded}\n\n{memories}"),
+            None => recorded,
+        };
         let result = self
             .router
             .chat(ChatRequest {
-                messages,
-                task_type: TaskType::General,
+                messages: vec![ChatMessage::User(text)],
+                task_type,
                 system_prompt: Some(
                     "You are a restricted workflow node. Do not call tools. Return only the requested result."
                         .to_string(),
@@ -213,12 +217,11 @@ impl RuntimeGraphExecutor {
                 Err(error) => json!({ "model_error": error.to_string() }),
             };
             context
-                .append_with_sources(
+                .append(
                     &run,
                     format!("{}:model:result", request.execution_id),
                     HistoryKind::Notice,
                     payload,
-                    sources.clone(),
                 )
                 .await
                 .map_err(|error| NodeExecutionFailure::permanent("context_write", error.to_string()))?;
@@ -227,7 +230,7 @@ impl RuntimeGraphExecutor {
             result.map_err(|error| NodeExecutionFailure::transient("llm_error", error.to_string()))?;
         let output = finish_restricted_agent_response(response, output_schema, false)?;
         Ok(NodeExecutionOutput {
-            context_sources: sources,
+            context_sources: Vec::new(),
             output,
             external_receipt_id: None,
         })
@@ -530,6 +533,8 @@ pub(crate) async fn run_durable_subagent_turn(
     fallback_run: Option<RunContext>,
     require_nonempty: bool,
 ) -> Result<DurableTurnOutput, DurableTurnError> {
+    // Personal memories go only where the agent's own route may take session content.
+    let personal_trusted = router.agent_route_trusted(config.execution.is_some());
     let agent = Agent::new(router, registry, config);
     let mut rx = agent.subscribe();
     let mut context_sources = Vec::new();
@@ -577,11 +582,9 @@ pub(crate) async fn run_durable_subagent_turn(
                 turn.add_context_sources(vec![turn.user.pin.clone()]).await?;
                 let mut prefixes = Vec::new();
                 if recall_memory {
-                    let (prefix, selected) = context
-                        .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), Some(turn.user.pin.clone()))
-                        .await?;
-                    turn.add_context_sources(selected).await?;
-                    prefixes.push(ChatContentPart::text(prefix));
+                    if let Some(memories) = context.memory_prefix(prompt, personal_trusted).await? {
+                        prefixes.push(ChatContentPart::text(memories));
+                    }
                 }
                 anyhow::Ok(prefixes)
             }
@@ -953,14 +956,18 @@ mod tests {
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{LlmConfig, ModelInfo, ProviderId};
     use crate::runtime::store::RuntimeStore;
-    use mmdb::context::{ContextError, HistoryKind, InformationKind, ObjectInput, TypeDefinition};
+    use mmdb::context::{
+        ContextError, HistoryKind, InformationKind, MemoryBody, MemoryClass, MemoryInput, MemoryOrigin,
+        ObjectInput, TypeDefinition,
+    };
     use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
     use miumiu_contracts::model::{ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream};
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     const QUERY: &str = "zircon_project deployment constraint";
-    const KNOWLEDGE: &str = "PERSONAL_KNOWLEDGE_ONLY_7309";
+    const KNOWLEDGE: &str = "RECALLED_KNOWLEDGE_ONLY_7309";
+    const PERSONAL: &str = "PERSONAL_MEMORY_ONLY_4417";
     const ANSWER: &str = "retained model original";
 
     /// Records every model request and answers it; `fail_agent` rejects the streamed
@@ -1012,6 +1019,12 @@ mod tests {
 
     impl Fixture {
         async fn new(features: FeatureSnapshot, register_context_tool: bool) -> Self {
+            Self::routed(features, register_context_tool, "openai").await
+        }
+
+        /// A fixture whose `chat` route goes to `chat_provider`; `general`
+        /// always goes to the capturing OpenAI model.
+        async fn routed(features: FeatureSnapshot, register_context_tool: bool, chat_provider: &str) -> Self {
             let temp = tempfile::tempdir().unwrap();
             let database = Arc::new(Database::create(temp.path().join("context")).unwrap());
             let runtime = Arc::new(RuntimeStore::open(temp.path().join("runtime")).unwrap());
@@ -1019,24 +1032,24 @@ mod tests {
             let registry = Arc::new(ToolRegistry::new());
             let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());
 
-            let seed_run = RunContext::chat("knowledge-source", &crate::features::standard_snapshot());
-            let seed = context.append_once(&seed_run, "source".into(), HistoryKind::Notice, json!({"evidence": "saved"})).await.unwrap();
-            let knowledge = save_note(&context, &seed_run, &format!("{QUERY}: {KNOWLEDGE}"), vec![seed.pin]).await;
-            assert!(context.recall(&seed_run, QUERY.into()).await.unwrap().hits.iter().any(|h| h.record.header.pin == knowledge));
+            let knowledge = remember(&context, MemoryClass::Knowledge, &format!("{QUERY}: {KNOWLEDGE}"));
+            remember(&context, MemoryClass::Personal, PERSONAL);
 
             let config: LlmConfig = serde_json::from_value(json!({
                 "providers": {"openai": {"apiKey": "test-only"}},
-                "routing": {"chat": {"provider": "openai", "model": "capture"}, "general": {"provider": "openai", "model": "capture"}}
+                "routing": {"chat": {"provider": chat_provider, "model": "capture"}, "general": {"provider": "openai", "model": "capture"}}
             })).unwrap();
-            let model: ModelInfo = serde_json::from_value(json!({
-                "id": "capture", "provider": "openai", "name": "Capture",
-                "limit": {"context": 100000, "output": 4096},
-                "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
-            })).unwrap();
+            let models = ["openai", "anthropic"].map(|provider| -> ModelInfo {
+                serde_json::from_value(json!({
+                    "id": "capture", "provider": provider, "name": "Capture",
+                    "limit": {"context": 100000, "output": 4096},
+                    "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
+                })).unwrap()
+            });
             let capture = Arc::new(CapturingModel { requests: Mutex::new(Vec::new()), fail_agent: Default::default() });
             let connect = capture.clone();
             let provider: crate::llm::providers::ConnectModel = Arc::new(move |_: &RoutedModel, _: &str| Ok(connect.clone() as Arc<dyn ModelClient>));
-            let router = Arc::new(LlmRouter::new(Arc::new(Registry::build(vec![model], &config).unwrap()), [(ProviderId::OpenAi, provider)]));
+            let router = Arc::new(LlmRouter::new(Arc::new(Registry::build(models.to_vec(), &config).unwrap()), [(ProviderId::OpenAi, provider)]));
             Self { _temp: temp, context, registry, features: Arc::new(features), router, model: capture, knowledge, _reg_tool }
         }
 
@@ -1055,7 +1068,9 @@ mod tests {
             run
         }
 
-        async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
+        /// Runs one leaf and checks which memories its model request carried,
+        /// and that neither reached history or the leaf's sources.
+        async fn assert_leaf_recall(&self, node: Value, knowledge: bool, personal: bool) {
             let invoking = self.invoking_turn("recall-session").await;
             let output = self.executor().execute(NodeExecutionRequest {
                 execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "recall-session".into(), topic_id: None,
@@ -1063,11 +1078,20 @@ mod tests {
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
             let requests = self.model.requests.lock().unwrap().clone();
-            assert_eq!((requests.len(), requests[0].to_string().contains(KNOWLEDGE), output.context_sources.contains(&self.knowledge)), (1, recalled, recalled));
+            let sent = requests[0].to_string();
+            assert_eq!((requests.len(), sent.contains(KNOWLEDGE), sent.contains(PERSONAL)), (1, knowledge, personal));
+            assert!(!output.context_sources.contains(&self.knowledge));
             let history = self.context.history("recall-session", 0, 100).await.unwrap();
             let originals = history.entries.iter().filter_map(|h| futures::executor::block_on(self.context.read_json(h)).ok()).map(|v| v.to_string()).collect::<String>();
-            assert!(originals.contains(QUERY) && originals.contains(ANSWER) && originals.contains(KNOWLEDGE) == recalled);
+            assert!(originals.contains(QUERY) && originals.contains(ANSWER));
+            assert!(!originals.contains(KNOWLEDGE) && !originals.contains(PERSONAL), "memories stay out of history");
         }
+    }
+
+    fn remember(context: &ContextCoordinator, class: MemoryClass, text: &str) -> RecordPin {
+        let owner = context.database.context(context.access(None, Actor::User)).unwrap();
+        let body = MemoryBody { class, text: text.into(), origin: MemoryOrigin::Owner };
+        owner.save_memory(OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap().pin
     }
 
     async fn save_note(context: &ContextCoordinator, run: &RunContext, text: &str, sources: Vec<RecordPin>) -> RecordPin {
@@ -1102,15 +1126,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn implicit_recall_gates_and_leaf_boundaries() {
-        for enabled in [false, true] {
-            let features = if enabled { crate::features::standard_snapshot() } else { crate::features::minimal_profile().snapshot().unwrap() };
-            Fixture::new(features.clone(), false).await.assert_leaf_recall(
-                json!({"nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY, "allowedTools": [], "effectClass": "pure"}),
-                enabled,
-            ).await;
-        }
+        let reason = json!({"nodeId": "reason", "kind": "restrictedAgent", "prompt": QUERY, "allowedTools": [], "effectClass": "pure"});
+        Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(reason.clone(), true, true).await;
+        Fixture::new(crate::features::minimal_profile().snapshot().unwrap(), false).await.assert_leaf_recall(reason.clone(), false, false).await;
+        // `general` leaves the chat provider for one nobody trusted with session
+        // content: knowledge still matches, personal memories stay home.
+        Fixture::routed(crate::features::standard_snapshot(), false, "anthropic").await.assert_leaf_recall(reason, true, false).await;
         Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
             json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"}),
+            false,
             false,
         ).await;
     }

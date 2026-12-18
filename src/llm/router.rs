@@ -186,6 +186,12 @@ impl LlmRouter {
         &self.registry
     }
 
+    /// Whether an agent turn, governed by an execution handle or not, routes
+    /// through a provider allowed to receive session content.
+    pub(crate) fn agent_route_trusted(&self, governed: bool) -> bool {
+        self.registry.route_trusted(agent_task(governed))
+    }
+
     /// Whether this runtime mounted the provider.
     pub fn has_provider(&self, provider: ProviderId) -> bool {
         self.providers.contains_key(&provider)
@@ -223,6 +229,16 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
 pub trait LlmRouterTrait: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
     async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput>;
+}
+
+/// The task an agent turn routes on: a governed execution (Work) on `General`,
+/// everything else on `Chat`.
+fn agent_task(governed: bool) -> TaskType {
+    if governed {
+        TaskType::General
+    } else {
+        TaskType::Chat
+    }
 }
 
 // ── Route resolution helpers ──────────────────────────────────────────
@@ -421,11 +437,7 @@ impl LlmRouter {
         params: AgentRunParams,
     ) -> anyhow::Result<AgentRunOutput> {
         params.validate_execution()?;
-        let task = if params.control.execution.is_some() {
-            TaskType::General
-        } else {
-            TaskType::Chat
-        };
+        let task = agent_task(params.control.execution.is_some());
 
         // Resolve primary route.
         let profile_model = params

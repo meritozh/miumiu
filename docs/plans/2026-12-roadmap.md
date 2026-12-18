@@ -64,6 +64,7 @@
 - daemon 重启后，排队但尚未开始的输入不再自动执行：启动时撤回，并在所在会话留一条提示请你重发（2026-12-18 决定）。
 - M3 第 1 步，mmdb 会话状态（`mmdb-content-v4`，需 `miumiu reset`）：数据库 era 与摘要键移到 `context_meta_v1`；会话头带 `Active`/`Expired`/`Purged`，`expire_session`、`purge_session` 写墓碑批次（没有未结束轮次才行，位置加一，清除另推进 epoch），`sweep_session` 分批删正文与 checkpoint 正文；结束的会话拒绝写入，Expired 的正文读出 `ContextError::Expired`，读正文的探测把它当作没有内容，`search_history` 跳过结束的会话。应用还没有调用它们，留给第 3、4 步。与设计初稿的出入记在 [M3 设计](2026-12-m3-memory.md) §2。
 - M3 第 2 步，mmdb 记忆记录：`RecordKind::Memory`（类别、文本、出处）、只以历史记录为来源的浅来源边、`RecordState::Retired`；新增、修订（可带期望修订号）、遗忘、清除都不推进 epoch；「来源会话 → 记忆」与列表索引，知识记忆的词项索引；查询有列表、单条（含来源状态）、知识词项匹配（字节预算）与「某会话来源的记忆」；清除会话时在墓碑批次里清除相关记忆。所有写入路径拒绝以记忆为来源，旧召回跳过记忆。应用仍用旧的召回，第 3 步接入。
+- M3 第 3 步，召回：`ContextCoordinator::memory_prefix` 取代旧的召回前缀，原生聊天、图的受限 agent 节点与持久 agent 轮次都走它；注入的文本不写历史与通知，也不进轮次来源。个人记忆的信任规则与话题路由共用 `Registry::route_trusted`；持久 agent 轮次没有执行句柄，实际走 `chat` 路由，按 `chat` 路由检查（设计里写的是 `general`）。旧的 `recall_prefix_with_sources` 与 `ContextCoordinator::recall` 删除，从这里到第 4 步之间召回为空。
 - 已知问题（未修）：
   - 直接调用工具的 API 在 `miumiu memory reset` 之后：历史没了而请求摘要还在，用旧的 `operationId` 重试会再次执行工具。M3 让「重置记忆」不再清历史后消失。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。

@@ -1,4 +1,3 @@
-use mmdb::memory::{MemoryQuery, RecallBudget};
 use super::*;
 use crate::agent::types::{AgentEvent, TokenUsage};
 use crate::features::{standard_snapshot, FeatureId, FeatureScopeId, WORKSPACE_READ};
@@ -719,32 +718,48 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     assert!(coordinator.read_payload(later, 0, 8192).await.is_err());
 }
 
+fn remember(coordinator: &ContextCoordinator, class: MemoryClass, text: &str) -> RecordPin {
+    let owner = coordinator.database.context(coordinator.access(None, Actor::User)).unwrap();
+    let body = MemoryBody { class, text: text.into(), origin: MemoryOrigin::Owner };
+    owner.save_memory(OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap().pin
+}
+
+fn recalled(prefix: &str, class: &str) -> Vec<String> {
+    let lists: Value = serde_json::from_str(prefix.split_once('\n').unwrap().1).unwrap();
+    lists[class].as_array().map_or_else(Vec::new, |items| items.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
+}
+
 #[tokio::test]
-async fn cross_session_inference_recall_prefix_cap_and_minimal_isolation() {
+async fn memory_prefix_takes_the_newest_personal_memories_and_the_best_knowledge_within_budget() {
     let (_tmp, coordinator) = coordinator();
-    let reg = registry(128, Arc::new(AtomicUsize::new(0)));
-    reg.register_shared(coordinator.tool());
-    let minimal = crate::features::minimal_profile().snapshot().unwrap();
-    assert!(reg.snapshot(FeatureScopeId::GLOBAL, &minimal).get("context").is_none());
+    let query = "when is the zircon deploy window";
+    assert!(coordinator.memory_prefix(query, true).await.unwrap().is_none());
+    // Five personal memories of 611 bytes each: the newest three fit in 2 KiB.
+    for i in 0..5 {
+        remember(&coordinator, MemoryClass::Personal, &format!("personal-{i} {}", "p".repeat(600)));
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    for i in 0..12 {
+        remember(&coordinator, MemoryClass::Knowledge, &format!("zircon fact {i} {}", "k".repeat(900)));
+    }
+    remember(&coordinator, MemoryClass::Knowledge, "the zircon deploy window is Tuesday");
+    remember(&coordinator, MemoryClass::Knowledge, "an unrelated cobalt note");
 
-    let t = turn(&coordinator, "src-session").await;
-    let inv = ToolInvocationContext::global(&standard_snapshot()).with_run(t.run.clone()).with_invocation_id("save-note");
-    let receipt = coordinator.tool().handler.execute(&json!({
-        "command":"save_note","text":"zircon ".repeat(1800),"title":"cobalt","sources":[t.user.pin]
-    }), &inv).await.unwrap();
-    let (prefix, pins) = coordinator.recall_prefix_with_sources(&t.run, "zircon".into(), Some(t.user.pin.clone())).await.unwrap();
-    assert!(prefix.len() <= 8192);
-    let env: Value = serde_json::from_str(prefix.split_once('\n').unwrap().1).unwrap();
-    assert_eq!(env["recalled"][0]["pin"], receipt["pin"]);
-    assert_eq!(env["recalled"][0]["truncated"], true);
-    assert_eq!(pins.len(), 2);
+    let prefix = coordinator.memory_prefix(query, true).await.unwrap().unwrap();
+    assert!(prefix.len() <= 8192, "{} bytes", prefix.len());
+    let personal = recalled(&prefix, "personal");
+    assert_eq!(personal.iter().map(|t| &t[..10]).collect::<Vec<_>>(), ["personal-4", "personal-3", "personal-2"]);
+    let knowledge = recalled(&prefix, "knowledge");
+    assert_eq!(knowledge[0], "the zircon deploy window is Tuesday", "more matched terms rank first");
+    assert!(knowledge.len() > 2 && knowledge.len() < 13, "the budget cuts the matching facts: {}", knowledge.len());
+    assert!(!prefix.contains("cobalt"));
 
-    let worker = standard_snapshot().attenuate("worker", &[WORKSPACE_READ]).unwrap();
-    let mut next = RunContext::chat("other-session", &worker);
-    next.parent_run_id = Some(t.run.run_id.clone());
-    assert_eq!(coordinator.recall(&next, "zircon".into()).await.unwrap().hits.len(), 1);
-    let isolated = coordinator.database.memory().scoped(ContextAccess::new("another-user", Actor::Assistant)).unwrap();
-    assert!(isolated.recall(MemoryQuery { text: "zircon".into(), seeds: vec![], valid_at_ms: None, budget: RecallBudget::default() }).unwrap().hits.is_empty());
+    // A provider not trusted with session content gets no personal memory.
+    let untrusted = coordinator.memory_prefix(query, false).await.unwrap().unwrap();
+    assert!(recalled(&untrusted, "personal").is_empty() && untrusted.contains("Tuesday"));
+    // Without a query only personal memories apply; an overlong query is bounded.
+    assert_eq!(recalled(&coordinator.memory_prefix(" ", true).await.unwrap().unwrap(), "knowledge"), Vec::<String>::new());
+    assert!(coordinator.memory_prefix(&"字".repeat(5000), false).await.unwrap().is_none());
 }
 
 #[tokio::test]

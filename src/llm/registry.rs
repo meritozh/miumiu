@@ -297,6 +297,36 @@ impl Registry {
             .trusted_memory_providers
             .clone()
     }
+
+    /// Whether `task`'s route may carry session content: every provider on its
+    /// chain, fallbacks included, is the chat route's provider or one listed
+    /// under `llm.memoryInference.trustedProviders`. A task without a route is
+    /// not trusted; without a chat route there is nothing to compare against,
+    /// and the route is.
+    pub fn route_trusted(&self, task: TaskType) -> bool {
+        let state = self.state.read().expect("registry lock poisoned");
+        let Some(route) = state.routing.get(&task) else {
+            return false;
+        };
+        let Some(chat) = state.routing.get(&TaskType::Chat) else {
+            return true;
+        };
+        let trusted = |provider: &str| {
+            provider == chat.provider
+                || state
+                    .trusted_memory_providers
+                    .iter()
+                    .any(|p| p.as_route_name() == provider)
+        };
+        let mut link = Some(route);
+        while let Some(route) = link {
+            if !trusted(&route.provider) {
+                return false;
+            }
+            link = route.fallback.as_deref();
+        }
+        true
+    }
 }
 
 fn resolve_locked(

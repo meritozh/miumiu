@@ -2,13 +2,13 @@
 //! bounded 4 KiB prompt budget, provider trust boundary enforcement, 3s timeout,
 //! and deterministic fallback.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
-use miumiu_contracts::llm::{ChatMessage, ChatRequest, RouteConfig, TaskType};
+use miumiu_contracts::llm::{ChatMessage, ChatRequest, TaskType};
 use miumiu_contracts::topic::{
     TopicRecord, TopicRouteDecision, TopicRouteKind, TopicRouteSource, TopicStatus,
 };
@@ -123,40 +123,18 @@ Rules:\n\
 
 /// Selects the model route task for topic classification while enforcing the
 /// provider trust boundary (`TaskType::TopicRouter` -> `TaskType::General`,
-/// falling back to `TaskType::Chat` if the chosen route crosses an untrusted
-/// provider outside `chat.provider` U `llm.memoryInference.trustedProviders`).
+/// falling back to `TaskType::Chat` when the chosen route is not
+/// [`Registry::route_trusted`]).
 pub fn select_trusted_router_task(registry: &Registry) -> TaskType {
     let candidate_task = if registry.route_for(TaskType::TopicRouter).is_some() {
         TaskType::TopicRouter
     } else {
         TaskType::General
     };
-    let Some(candidate_route) = registry.route_for(candidate_task) else {
-        return TaskType::Chat;
-    };
-    let Some(chat_route) = registry.route_for(TaskType::Chat) else {
-        return candidate_task;
-    };
-    let mut allowed: BTreeSet<String> = registry
-        .trusted_memory_providers()
-        .into_iter()
-        .map(|p| p.as_route_name().to_string())
-        .collect();
-    allowed.insert(chat_route.provider);
-    if route_chain_trusted(&candidate_route, &allowed) {
+    if registry.route_trusted(candidate_task) {
         candidate_task
     } else {
         TaskType::Chat
-    }
-}
-
-fn route_chain_trusted(route: &RouteConfig, allowed: &BTreeSet<String>) -> bool {
-    if !allowed.contains(&route.provider) {
-        return false;
-    }
-    match &route.fallback {
-        Some(fallback) => route_chain_trusted(fallback, allowed),
-        None => true,
     }
 }
 

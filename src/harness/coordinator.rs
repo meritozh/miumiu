@@ -513,14 +513,14 @@ impl AttemptCoordinator {
                 }
             }
             prefixes.extend(prompt.ephemeral.into_iter().map(ChatContentPart::text));
+            // The answer depends on the message it answers; recalled memories are no source.
+            req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
             if req.features.contains_feature_id(KNOWLEDGE_MEMORY) {
-                let (prefix, sources) = req
-                    .context
-                    .coordinator
-                    .recall_prefix_with_sources(&req.run, crate::llm::types::content_parts_text(req.canonical), Some(req.context.user.pin.clone()))
-                    .await?;
-                req.context.add_context_sources(sources).await?;
-                prefixes.push(ChatContentPart::text(prefix));
+                // The owner's own chat goes to the provider they chose for it.
+                let query = crate::llm::types::content_parts_text(req.canonical);
+                if let Some(memories) = req.context.coordinator.memory_prefix(&query, true).await? {
+                    prefixes.push(ChatContentPart::text(memories));
+                }
             }
         }
         let model_parts = req
