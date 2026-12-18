@@ -56,6 +56,9 @@ pub struct SessionAgent {
     last_active: std::sync::atomic::AtomicU64,
 }
 
+/// The id of the daemon's default chat session.
+pub(crate) const DEFAULT_SESSION_ID: &str = "default";
+
 pub struct SessionRuntime {
     harness: Arc<crate::harness::AttemptCoordinator>,
     builder: Arc<AgentFactory>,
@@ -68,7 +71,6 @@ pub struct SessionRuntime {
     metrics: Arc<Metrics>,
     #[cfg(feature = "feature-work")]
     work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
-    default_session: Arc<SessionAgent>,
     sessions: crate::runtime::session_pool::SessionPool,
 }
 
@@ -99,24 +101,6 @@ impl SessionRuntime {
             prompts,
             metrics,
         } = dependencies;
-        #[cfg(feature = "feature-work")]
-        let work_intake = Arc::new(std::sync::OnceLock::new());
-        let default_session = Arc::new(build_session_agent(
-            &harness,
-            None,
-            "default",
-            Arc::new(builder.build("default")),
-            &store,
-            &context,
-            &topics,
-            &topic_router,
-            &run_engine,
-            &prompts,
-            &metrics,
-            #[cfg(feature = "feature-work")]
-            work_intake.clone(),
-            builder.default_features().clone(),
-        ));
         Self {
             harness,
             builder,
@@ -128,8 +112,7 @@ impl SessionRuntime {
             prompts,
             metrics,
             #[cfg(feature = "feature-work")]
-            work_intake,
-            default_session,
+            work_intake: Arc::new(std::sync::OnceLock::new()),
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
         }
     }
@@ -139,13 +122,14 @@ impl SessionRuntime {
         let _ = self.work_intake.set(intake);
     }
 
-    pub fn default_session(&self) -> &Arc<SessionAgent> {
-        &self.default_session
+    /// The feature profile chat sessions run with.
+    pub fn default_features(&self) -> &Arc<FeatureSnapshot> {
+        self.builder.default_features()
     }
 
-    pub(crate) async fn restore_default_session(&self) -> anyhow::Result<()> {
-        self.default_session.restore_messages().await?;
-        self.store.ensure_chat_session("default", "chat").await
+    /// The daemon's default chat session, opened like any other session.
+    pub async fn default_session(&self) -> anyhow::Result<Arc<SessionAgent>> {
+        self.try_create_session(DEFAULT_SESSION_ID).await
     }
 
     pub(crate) fn prompts(&self) -> &Arc<PromptRuntime> {
@@ -154,9 +138,6 @@ impl SessionRuntime {
 
     pub async fn try_create_session(&self, id: &str) -> anyhow::Result<Arc<SessionAgent>> {
         self.store.assert_chat_session(id)?;
-        if id == self.default_session.session_id() {
-            return Ok(self.default_session.clone());
-        }
         self.sessions
             .open(id, || async {
                 let session = Arc::new(build_session_agent(
@@ -253,9 +234,6 @@ pub(crate) async fn run_work(
     }
 
     pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
-        if id == self.default_session.session_id() {
-            return Some(self.default_session.clone());
-        }
         self.sessions.get(id).await
     }
 
@@ -287,7 +265,6 @@ pub(crate) async fn run_work(
     }
 
     pub async fn abort_all(&self) {
-        self.default_session.cancel_active_turn();
         self.sessions.cancel_all().await;
     }
 }
@@ -1360,7 +1337,7 @@ impl Runtime {
     }
 
     pub fn feature_snapshot(&self) -> &FeatureSnapshot {
-        self.default_session().feature_snapshot()
+        self.session_runtime.default_features()
     }
 
     pub fn skills(&self) -> &[SkillPackage] {
@@ -1583,8 +1560,8 @@ impl Runtime {
         Ok(serde_json::json!({ "status": "ok", "changes": changes }))
     }
 
-    pub fn default_session(&self) -> &Arc<SessionAgent> {
-        self.session_runtime.default_session()
+    pub async fn default_session(&self) -> anyhow::Result<Arc<SessionAgent>> {
+        self.session_runtime.default_session().await
     }
 
     pub fn workspace_root(&self) -> &std::path::Path {
@@ -2231,7 +2208,7 @@ mod tests {
 
         let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
         assert_eq!(runtime.skills.iter().any(|s| s.name == "demo-skill"), runtime.feature_snapshot().contains_feature_id(crate::features::EXTENSION_SKILLS));
-        let tools: std::collections::HashSet<_> = runtime.default_session().agent.tool_definitions().into_iter().map(|t| t.name).collect();
+        let tools: std::collections::HashSet<_> = runtime.default_session().await.unwrap().agent.tool_definitions().into_iter().map(|t| t.name).collect();
         for (name, feat) in [("read", crate::features::WORKSPACE_READ), ("write", crate::features::WORKSPACE_WRITE), ("shell", crate::features::PROCESS_SHELL), ("web_search", crate::features::NETWORK_WEB), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {
             assert_eq!(tools.contains(name), runtime.feature_snapshot().contains_feature_id(feat));
         }
@@ -2243,7 +2220,7 @@ mod tests {
             assert!(!Arc::ptr_eq(&a.agent, &b.agent));
             assert!(Arc::ptr_eq(&a, &runtime.get_session("sess-a").await.unwrap()));
             assert!(matches!(b.agent.subscribe().try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
-            assert!(Arc::ptr_eq(runtime.default_session(), &runtime.try_create_session("default").await.unwrap()));
+            assert!(Arc::ptr_eq(&runtime.default_session().await.unwrap(), &runtime.try_create_session("default").await.unwrap()));
             assert!(runtime.drop_session("sess-b").await && runtime.get_session("sess-b").await.is_none() && !runtime.drop_session("sess-b").await);
 
             let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -2294,7 +2271,7 @@ mod tests {
         drop(mmdb::Database::open(&paths.memory_store_dir).unwrap());
 
         let reopened = build_runtime(&tmp).await;
-        assert!(reopened.default_session().agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
+        assert!(reopened.default_session().await.unwrap().agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
         reopened.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 

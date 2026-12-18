@@ -520,6 +520,7 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         Ok(m) => m.get_statuses().await,
         Err(_) => Vec::new(),
     };
+    let default_session = runtime.default_session().await.context("open the default session")?;
     Ok(DaemonBootstrap {
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
@@ -527,9 +528,9 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
         compiled_features: runtime.compiled_features().iter().map(|id| (*id).into()).collect(),
         data_root: runtime.paths().root.clone(),
         workspace_root: runtime.workspace_root().to_string_lossy().into_owned(),
-        default_session_id: runtime.default_session().session_id().to_string(),
+        default_session_id: default_session.session_id().to_string(),
         feature_snapshot: runtime.feature_snapshot().clone(),
-        tools: runtime.default_session().agent.tool_definitions(),
+        tools: default_session.agent.tool_definitions(),
         projects: runtime.store.list_projects().await.context("list bootstrap projects")?,
         sessions: runtime.store.list_chat_sessions(100).await.context("list bootstrap sessions")?,
         providers,
@@ -3196,7 +3197,7 @@ mod tests {
             assert_eq!(client.post(format!("http://127.0.0.1:{}{route}", server.port)).json(&json!({})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED, "{route}");
         }
 
-        let context_run = RunContext::chat("http-history", runtime.default_session().feature_snapshot());
+        let context_run = RunContext::chat("http-history", runtime.feature_snapshot());
         let payload = json!({ "text": "完整原文".repeat(6000) });
         let original = runtime.context.append_once(&context_run, "http-original".into(), mmdb::context::HistoryKind::Notice, payload.clone()).await.unwrap();
         let expected = serde_json::to_vec(&payload).unwrap();
@@ -3473,7 +3474,7 @@ mod tests {
     async fn session_topics_http_sse_and_chat_anchors_work_end_to_end() {
         let (temp, runtime) = transport_test_runtime().await;
         let server = TestServer::start(runtime.clone()).await;
-        let session_id = runtime.default_session().session_id().to_string();
+        let session_id = runtime.default_session().await.unwrap().session_id().to_string();
 
         let empty = server.client.list_topics(&session_id).await.unwrap();
         assert_eq!(empty.session_id, session_id);

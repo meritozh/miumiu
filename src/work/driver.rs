@@ -692,7 +692,7 @@ impl WorkDriver {
                             return Ok(None);
                         }
                         Ok(driver.runtime.deliver_due_goals(
-                            driver.sessions.default_session().feature_snapshot(),
+                            driver.sessions.default_features(),
                             after.as_deref(),
                             running_since_ms,
                         )?)

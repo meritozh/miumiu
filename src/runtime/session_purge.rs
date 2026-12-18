@@ -252,7 +252,7 @@ impl Runtime {
             self.store.clone(),
             #[cfg(feature = "feature-work")]
             self.work().ok().cloned(),
-            self.default_session().session_id().to_owned(),
+            crate::runtime::chat_runtime::DEFAULT_SESSION_ID.to_owned(),
         )
     }
 
