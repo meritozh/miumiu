@@ -78,6 +78,8 @@
 - M3 第 6 步，桌面端过期标记：会话列表项与快照的过期时间进了 TS 类型（原生客户端把快照的 `expiredAtTs` 带给前端）；过期的会话在侧边栏标为「已过期」，打开后显示说明、输入框禁用；会话列表事件实时更新这些标记。
 - M3 第 6 步，桌面端清除会话：顶栏的「清除会话」取预览，列出将失效的记忆原文、分叉与阻碍（有阻碍时不能确认），带摘要确认；409 时重新取预览并提示；清除后打开 daemon 当前的默认会话。
 - M3 第 6 步，桌面端记忆视图：侧边栏的「记忆」打开主区面板，列出个人与知识记忆（文本、提炼或手写、修订时间），可以手写、就地编辑、遗忘、按需查看来源（摘录、「原文已过期」或「已清除」）与「清除全部提炼的记忆」（手写的保留）。主区改由一个 `mainPanel` 信号决定显示聊天、设置还是记忆。M3 完成：主人在升级后运行一次 `miumiu reset`（见第 5 步）。
+- M3 真实模型冒烟（2026-12-18，主人同意，codex provider、`gpt-5.6-luna`、独立数据根、合成文本）：一轮聊天正常作答；约 75 秒后提炼器写出 3 条个人记忆（过敏、城市、名字）；新会话里的回答用上了它们；daemon 日志无 ERROR/WARN。桌面端在 0.10.0、双语和新界面之后还没在真实窗口里打开过，只跑了无头测试。
+- H 线前的决定（2026-12-18）：主人在 H 线完成后一次重置数据、改用新版；H 线所有改格式的变更合并成一次执行态格式升级，FeatureInstance 层与 `orchestration/workflow` 改名也放进这一次。Claude 暂缓：以后研究如何在 Rust 生态里用 ACP 驱动 Claude，现有 Claude 驱动先保留，H4 先做 `agy acp`。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
@@ -173,7 +175,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 - **审批决定**：先支持 `accept`、`acceptForSession`、`decline`、`cancel`；`acceptAlways`（持久化规则）推迟。
 - **与模式无关的固定限制**：
   - 内置**文件工具**一律拒绝读写 MiuMiu 数据目录和已知凭据路径；Work 编码回合的 cwd 是该 Work 自己的 worktree。
-  - 内置 **shell** 目前没有任何约束（`/bin/sh -lc`，`src/tools/process.rs:142-152`），它能读到 `config.json` 里的 API key。H2 中参照 Codex 的 Seatbelt 策略用 `sandbox-exec` 限制它（拒绝读数据目录和凭据），M4 再把密钥移进 Keychain。
+  - 内置 **shell** 目前没有任何约束（`/bin/sh -lc`，`src/tools/process.rs:142-152`），它能读到 `config.json` 里的 API key。H2 中参照 Codex 的 Seatbelt 策略用 `sandbox-exec` 限制它（拒绝读数据目录和凭据）。密钥留在本地文件里（2026-12-18 决定，不用 Keychain）。
   - **ACP agent** 只受它自身的沙箱和所选模式约束，MiuMiu 管不到它的文件写入。
 - **会被替代的代码**：`HarnessSelection` 和 `AttemptScope` 里的 `read_only`、`approve_writes` 标志；`routing.rs:205-213` 对外部 agent 的只读限制；`work/harness.rs:67-68` 对编码 Work 的排除。上一版计划里「外部 agent 只读导出、只在 Work worktree 写」的默认值作废，改为由模式决定。
 - **风险**【文档】：ACP 适配器的编辑直接写盘，在 auto 和 full 模式下不会请求权限，这一点与 T3 相同。
@@ -211,7 +213,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - **你的控制**：`/v1/memories` 加 CLI，可以列出、查看来源、添加、编辑、遗忘、清除。
   - **清除会话**（`purge_session`）：从该会话提炼的记忆跟着失效。清除前的预览要列出受影响的记忆，以及其它会话中因为召回过这些记忆而会一并隐藏的 assistant 事件数量。
   - 「重置记忆」以后只清提炼出的记忆，不再连历史一起清。
-- **M4 密钥**：API key 从 `config.json` 明文移到 macOS Keychain，用 `keyring` crate。
+- **M4 密钥**：取消（2026-12-18 主人决定：不往 Keychain 写任何东西，密钥照旧放在本地文件）。`config.json` 已以 0600 写入、文件工具拒绝读写，H2 的 shell 沙箱再拒绝 shell 读取。
 - **格式**：M2 分两步提升了两个格式号，各需一次 `miumiu reset`，现有会话历史会丢：M2.1 把 `DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，M2.5 把 `RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`。M3 改变记忆记录的含义时再升一次，fjall 从 2.x 升到 3.x（3.1.13，【文档】）可以借那次重置做。
   - 一次重置同时覆盖两个存储：`miumiu reset` 把整个 `state-v2/` 移走（M 线开始时完成）。
   - 随 `miumiu-runtime-v3` 删掉了只为 v2 执行态数据存在的兼容代码：`ConversationItemContent::Retired`（Phase 2 删掉的 `command`、`workflow` 条目）、没有写入者的 `ReplanCause::UserConstraints` 与 `RunEventKind::ConstraintsChanged`、Work 授权分类里退役的 `find_action`/`actions_for`、era 对账仍在清理的 `assistant_memory.outbox.v1`。
@@ -241,7 +243,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - `usage_update` 记录为费用和上下文大小。token 和调用次数预算对外部 agent 不适用；截止时间到了就发 `session/cancel`。
   - 重启后：只读回合标记为失败、可以重试；写入回合进入待对账。
   - 测试用 tokio duplex 上的脚本化对端（这算第二个适配器）。
-  - 删掉 `claude.rs`、`claude-sdk/`、`drivers/mod.rs` 的大部分（`codex.rs` 由 H4b 重写）、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置，以及 dependabot 的 npm 条目。
+  - 删掉 `drivers/mod.rs` 的大部分（`codex.rs` 由 H4b 重写）、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置。`claude.rs` 与 `claude-sdk/`（及 dependabot 的 npm 条目）暂时保留：Claude 暂缓到研究出 Rust 生态里的 ACP 接法之后（2026-12-18 决定）。
 - **H4b Codex 原生驱动（决定 13）**：Codex 不走 ACP，由一个 Rust 写的 `HarnessDriver` 直接说 `codex app-server` 协议，与 T3 的做法相同（`CodexAdapter.ts` 的 `codexRuntimeModeTurnDefaults` 把运行模式映射成 approvalPolicy 加 sandboxPolicy）。
   - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0【实测】。协议本身没有版本号可协商，改为读取 userAgent 里的版本，要求不低于 0.178.0；遇到 `requires experimentalApi capability` 错误视为不兼容。
   - 只用稳定接口（`experimentalApi:false`）。协议类型手写，对未知值容错（item 类型、turn 状态、线程状态、服务端请求方法都带 `#[serde(other)] Unknown`）。
@@ -288,7 +290,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | glob 与 grep 工具 | `ignore`、`globset`、`grep-searcher`、`grep-regex`（ripgrep 的 crate，2026-11-22，MSRV ≤ 1.96） | `file_tools.rs` 里的 `glob` 遍历和按子串匹配的 `grep_file`（`:333-353`，不支持正则，也不理会 `.gitignore`） | 采用 |
 | 子进程 | `process-wrap` 11.1.0 | `tools/process.rs`、`harness/drivers/process.rs` 里的进程组处理；skill 脚本超时后不杀进程的问题 | 采用 |
 | 网页正文 | `htmd` 0.8.0（HTML 转 Markdown） | `web_fetch` 现在把原始 HTML 交给模型 | 采用 |
-| 密钥 | `keyring` 4.2.0 | `config.json` 里的明文 API key | 采用（M4） |
+| 密钥 | `keyring` 4.2.0 | `config.json` 里的明文 API key | 不用：主人决定密钥留在本地文件（M4 取消） |
 | schema | `schemars` 1.2.3 | 手写的工具和配置 JSON schema 字面量（已经出现漂移，例如 RecordPin） | 采用 |
 | YAML | `serde-saphyr` 3.1.0 | 已弃用的 `serde_yaml`（skill frontmatter） | 采用；`serde_yml` 0.0.x 不选 |
 | 重试 | `backon` 1.7.1 | `llm/router.rs` 的退避循环；熔断逻辑仍自己写 | 候选 |
@@ -301,7 +303,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 ## 8. 阶段与顺序
 
 ```text
-Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 → M3 记忆 + 提炼（一次重置）→ M4 密钥
+Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 → M3 记忆 + 提炼
                                            └─ Harness：H1 驱动接口 → H2 权限 → H3 统一调用入口 → H4 ACP / H4b Codex → H5 节点类型
 ```
 
