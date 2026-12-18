@@ -10,7 +10,7 @@ use anyhow::{ensure, Result};
 use mmdb::context::RecordPin;
 use serde_json::json;
 
-pub(super) struct Package {
+pub(crate) struct Package {
     pub prompt: String,
     pub sources: Vec<RecordPin>,
     pub epoch: u64,

@@ -85,7 +85,9 @@ where
     let router = Arc::new(crate::llm::router::LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, test_provider(model))]));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
-    let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
+    let builtin = crate::harness::BuiltinDriver::new(ledger.clone(), router.clone(), &crate::features::standard_snapshot());
+    let drivers = crate::harness::Drivers::new(Arc::new(builtin), [], &[]).unwrap();
+    let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, drivers, Default::default(), &crate::features::standard_snapshot(), false, String::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
     harness.restore(&context, &runs, Some(work.clone())).await.unwrap();

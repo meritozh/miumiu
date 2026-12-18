@@ -98,11 +98,11 @@ pub(super) async fn run(
     req: &ExternalStart,
     stop: CancellationToken,
     events: mpsc::Sender<ExternalEvent>,
-) -> ExternalOutcome {
+) -> DriverOutcome {
     let mut peer = match Session::open(state, req.resume.as_ref()).await {
         Ok(p) => p,
         Err(e) => {
-            return ExternalOutcome::NotStarted {
+            return DriverOutcome::NotStarted {
                 reason: e.to_string(),
             }
         }
@@ -113,17 +113,16 @@ pub(super) async fn run(
         storage_id: state.id.clone(),
         profile_rev: req.profile_rev.clone(),
     };
-    let result = if ExternalDriver::ClaudeCode
-        .revision(checkout, &peer.fingerprint)
+    let result = if revision(VERSION, checkout, &peer.fingerprint)
         .ok()
         .as_ref()
         != Some(&req.profile_rev)
     {
-        Ok(ExternalOutcome::NotStarted {
+        Ok(DriverOutcome::NotStarted {
             reason: "Claude profile changed after selection".into(),
         })
     } else if stop.is_cancelled() {
-        Ok(ExternalOutcome::Cancelled)
+        Ok(DriverOutcome::Cancelled)
     } else {
         drive(
             &mut peer.wire,
@@ -136,7 +135,7 @@ pub(super) async fn run(
         .await
     };
     peer.wire.close().await;
-    result.unwrap_or_else(|e| ExternalOutcome::NeedsReconciliation {
+    result.unwrap_or_else(|e| DriverOutcome::NeedsReconciliation {
         reason: e.to_string(),
     })
 }
@@ -148,7 +147,7 @@ async fn drive(
     checkout: &Checkout,
     stop: &CancellationToken,
     events: mpsc::Sender<ExternalEvent>,
-) -> Result<ExternalOutcome> {
+) -> Result<DriverOutcome> {
     wire.send(
         &json!({"kind":"start","session":binding.native_thread_id,"turn":binding.turn_id,"prompt":prompt}),
     )
@@ -227,7 +226,7 @@ async fn drive(
     }
 }
 
-fn outcome(msg: &Value, binding: &NativeBinding) -> Result<ExternalOutcome> {
+fn outcome(msg: &Value, binding: &NativeBinding) -> Result<DriverOutcome> {
     ensure!(
         msg["kind"] == "result"
             && msg["session"] == binding.native_thread_id
@@ -238,15 +237,15 @@ fn outcome(msg: &Value, binding: &NativeBinding) -> Result<ExternalOutcome> {
         "Claude terminal receipt mismatch"
     );
     Ok(match msg["status"].as_str() {
-        Some("completed") => ExternalOutcome::Completed {
+        Some("completed") => DriverOutcome::Answered {
             text: terminal_text(msg["text"].as_str().context("missing Claude report")?)?,
             binding: binding.clone(),
         },
-        Some("cancelled") => ExternalOutcome::Cancelled,
-        Some("failed") => ExternalOutcome::Failed {
+        Some("cancelled") => DriverOutcome::Cancelled,
+        Some("failed") => DriverOutcome::Failed {
             reason: "Claude SDK reported a failed request".into(),
         },
-        _ => ExternalOutcome::NeedsReconciliation {
+        _ => DriverOutcome::NeedsReconciliation {
             reason: "Claude SDK terminal reason unknown".into(),
         },
     })
@@ -254,7 +253,7 @@ fn outcome(msg: &Value, binding: &NativeBinding) -> Result<ExternalOutcome> {
 pub(super) async fn observe(
     state: &NativeState,
     binding: &NativeBinding,
-) -> Result<Option<ExternalOutcome>> {
+) -> Result<Option<DriverOutcome>> {
     let turn = Uuid::parse_str(&binding.turn_id)?;
     let path = state.root.join(format!("receipt-{turn}.json"));
     let file = tokio::fs::File::open(path).await?;
@@ -263,4 +262,70 @@ pub(super) async fn observe(
     file.take(4 * 1024 * 1024 + 1).read_to_end(&mut buf).await?;
     ensure!(buf.len() <= 4 * 1024 * 1024, "oversized Claude receipt");
     Ok(Some(outcome(&serde_json::from_slice(&buf)?, binding)?))
+}
+
+/// The Claude Agent SDK, through its Node adapter, reviewing a pinned
+/// checkout read-only.
+pub(crate) struct ClaudeSdkDriver {
+    state_root: PathBuf,
+}
+
+impl ClaudeSdkDriver {
+    /// Keeps each native session in a private directory under `state_root`.
+    pub(crate) fn new(state_root: PathBuf) -> Self {
+        Self { state_root }
+    }
+}
+
+#[async_trait::async_trait]
+impl Reviewer for ClaudeSdkDriver {
+    fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    fn version(&self) -> &'static str {
+        VERSION
+    }
+
+    async fn configuration(&self, scratch: &NativeState) -> Result<String> {
+        probe(scratch).await
+    }
+
+    async fn turn(
+        &self,
+        state: &NativeState,
+        checkout: &Checkout,
+        start: &ExternalStart,
+        stop: CancellationToken,
+        events: mpsc::Sender<ExternalEvent>,
+    ) -> DriverOutcome {
+        run(state, checkout, start, stop, events).await
+    }
+
+    async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>> {
+        observe(state, binding).await
+    }
+}
+
+#[async_trait::async_trait]
+impl HarnessDriver for ClaudeSdkDriver {
+    fn id(&self) -> &str {
+        "claude-code"
+    }
+
+    fn traits(&self) -> &DriverTraits {
+        &PINNED_REVIEW
+    }
+
+    async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
+        super::probe(self, target).await
+    }
+
+    async fn run(&self, turn: DriverTurn<'_>) -> anyhow::Result<DriverOutcome> {
+        Ok(super::run(self, turn).await)
+    }
+
+    async fn observe(&self, attempt: &AttemptRecord) -> Option<DriverOutcome> {
+        super::observe(self, attempt).await
+    }
 }

@@ -1,7 +1,9 @@
 //! The daemon owns routing, attempt identity and settlement across all harnesses.
+mod builtin;
 mod coordinator;
 mod disclosure;
 mod draft;
+mod driver;
 pub(crate) mod evidence;
 mod handoff;
 pub(crate) mod drivers;
@@ -11,7 +13,10 @@ pub(crate) mod native;
 pub(crate) mod round;
 mod routing;
 
+pub(crate) use builtin::BuiltinDriver;
 pub use coordinator::AttemptCoordinator;
+pub(crate) use driver::{Drivers, HarnessDriver};
+pub(crate) use drivers::{ClaudeSdkDriver, CodexDriver};
 pub(crate) use coordinator::TurnRequest;
 pub use routing::{Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision};
 

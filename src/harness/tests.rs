@@ -561,15 +561,16 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     std::fs::create_dir_all(&topic_ws).unwrap();
 
     let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let coord = crate::harness::AttemptCoordinator::new(
         env._store.clone(),
-        AttemptLedger::new(env.state.clone(), None),
-        dir.path().join("state"),
+        ledger.clone(),
+        test_drivers(&ledger, capture_router(model), Vec::new(), &[]),
         default_ws.clone(),
         &crate::features::standard_snapshot(),
         false,
         String::new(),
-        &["codex".into(), "claude-code".into()],
     );
     let decision = coord
         .registry
@@ -703,7 +704,9 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
-    let harness = super::AttemptCoordinator::new(store.clone(), AttemptLedger::new(store.shared_state(), None), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
+    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let drivers = test_drivers(&ledger, router.clone(), Vec::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
     harness.restore(&context, &runs, None).await.unwrap();
@@ -827,21 +830,44 @@ async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attemp
     }
 }
 
-/// A coordinator routing over the compiled drivers except `disabled`, its
-/// builtin resolving models on `capture_router`. Chat turns run under a hard
-/// model budget when `budget`. Its workspace, `dir/workspace` with a
+/// The drivers a test daemon routes over: the builtin running attempts of
+/// `ledger` on `models`, then `others` unless `disabled`.
+fn test_drivers(
+    ledger: &AttemptLedger,
+    models: Arc<crate::llm::router::LlmRouter>,
+    others: Vec<Arc<dyn super::HarnessDriver>>,
+    disabled: &[String],
+) -> super::Drivers {
+    let builtin = super::BuiltinDriver::new(ledger.clone(), models, &crate::features::standard_snapshot());
+    super::Drivers::new(Arc::new(builtin), others, disabled).unwrap()
+}
+
+/// A coordinator routing over the builtin, resolving models on
+/// `capture_router`, and `others` except `disabled`. Chat turns run under a
+/// hard model budget when `budget`. Its workspace, `dir/workspace` with a
 /// `review` directory, is no Git checkout.
-fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
+fn routed_over(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
     let store = Arc::new(RuntimeStore::open(dir.join("runtime")).unwrap());
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(workspace.join("review")).unwrap();
-    std::fs::create_dir_all(dir.join("state")).unwrap();
     let features = crate::features::standard_snapshot();
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
+    let router = capture_router(model);
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let harness = super::AttemptCoordinator::new(store, ledger, dir.join("state"), workspace, &features, budget, String::new(), disabled);
-    harness.configure(capture_router(model), Arc::new(crate::tools::registry::ToolRegistry::new()), features, false);
+    let drivers = test_drivers(&ledger, router.clone(), others, disabled);
+    let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, budget, String::new());
+    harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, false);
     harness
+}
+
+/// `routed_over` the compiled external reviewers, their native state under
+/// `dir/state`.
+fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
+    let state = dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
+        vec![Arc::new(super::CodexDriver::new(state.clone())), Arc::new(super::ClaudeSdkDriver::new(state))];
+    routed_over(dir, budget, reviewers, disabled)
 }
 
 /// Each candidate as the decision records it, without the time it was probed.
@@ -936,4 +962,147 @@ async fn a_disabled_driver_keeps_its_id_from_custom_profiles() {
     let reviewer = serde_json::from_value(serde_json::json!({"id": "reviewer", "revision": 0})).unwrap();
     harness.save_profile(reviewer).unwrap();
     assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin", "reviewer"]);
+}
+
+/// A driver that declares `traits` and finds every candidate it is asked
+/// about available; it never runs an attempt.
+struct DeclaredDriver {
+    id: &'static str,
+    traits: super::driver::DriverTraits,
+}
+
+#[async_trait::async_trait]
+impl super::HarnessDriver for DeclaredDriver {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn traits(&self) -> &super::driver::DriverTraits {
+        &self.traits
+    }
+
+    async fn probe(&self, _: &super::driver::ProbeTarget<'_>) -> super::driver::Probe {
+        super::driver::Probe {
+            available: true,
+            reason: None,
+            version: "declared-1".into(),
+            profile_rev: format!("{}-rev", self.id),
+            checkout_rev: Some("declared-commit".into()),
+            model: None,
+        }
+    }
+
+    async fn run(&self, _: super::driver::DriverTurn<'_>) -> anyhow::Result<super::driver::DriverOutcome> {
+        anyhow::bail!("a declared driver runs no attempt")
+    }
+
+    async fn observe(&self, _: &super::ledger::AttemptRecord) -> Option<super::driver::DriverOutcome> {
+        None
+    }
+}
+
+/// Routing reads what a driver declares, not its name: a driver registered
+/// under a new id with the reviewers' traits is admitted, probed and
+/// described like them, one with the builtin's traits like the builtin, and
+/// both ids are kept from custom profiles.
+#[tokio::test]
+async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
+    use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
+    use serde_json::json;
+    let reviewer = DriverTraits {
+        in_process: false,
+        observable: true,
+        meters_model_calls: false,
+        input: DriverInputKind::DisclosedText,
+        workspace: WorkspaceNeed::PinnedCheckout,
+        resumes_native_thread: true,
+    };
+    let local = DriverTraits {
+        in_process: true,
+        observable: false,
+        meters_model_calls: true,
+        input: DriverInputKind::SessionWindow,
+        workspace: WorkspaceNeed::Optional,
+        resumes_native_thread: false,
+    };
+    let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
+        vec![Arc::new(DeclaredDriver { id: "declared-local", traits: local }), Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })]
+    };
+    let probed = |id: &str, capabilities: serde_json::Value| json!({
+        "capabilities": capabilities, "checkout_revision": "declared-commit", "model": null, "profile": null,
+        "profile_id": id, "version": "declared-1", "profile_rev": format!("{id}-rev"),
+        "available": true, "reason": null, "detail": null,
+    });
+    let dir = tempfile::tempdir().unwrap();
+
+    let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    let review_only = "external review needs a read-only grant for an explicit checkout";
+    assert_eq!(recorded(&chat)[1..], [
+        probed("declared-local", json!({"read_only": false, "controlled_writes": true, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false})),
+        excluded("declared-review", "builtin-v1", "insufficient_isolation", review_only),
+    ]);
+
+    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let no_baseline = "the requested checkout has no verifiable Git baseline";
+    let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&review).await;
+    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("declared-review"), "eligible_profile"));
+    assert_eq!(recorded(&decision)[1..], [
+        excluded("declared-local", "builtin-read-v1", "insufficient_isolation", no_baseline),
+        probed("declared-review", json!({"read_only": true, "controlled_writes": false, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": true})),
+    ]);
+
+    let unenforceable = "this adapter cannot enforce hard model limits";
+    let harness = routed_over(dir.path(), true, declared(), &[]);
+    let decision = harness.candidates(&review).await;
+    assert_eq!(recorded(&decision)[2], excluded("declared-review", "builtin-read-v1", "budget_unenforceable", unenforceable));
+    for id in ["declared-local", "declared-review"] {
+        let profile = serde_json::from_value(json!({"id": id, "revision": 0})).unwrap();
+        assert_eq!(harness.save_profile(profile).unwrap_err().to_string(), "invalid custom profile id", "{id}");
+    }
+}
+
+/// Each trait counts on its own, not as part of a builtin or reviewer
+/// bundle: an in-process driver that meters no model call is admitted to a
+/// chat turn with host-controlled writes but no hard budget, and excluded
+/// under one; a reviewer that needs no pinned checkout is admitted to a chat
+/// turn without an explicit one.
+#[tokio::test]
+async fn routing_reads_each_declared_trait_on_its_own() {
+    use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
+    use serde_json::json;
+    let unmetered = DriverTraits {
+        in_process: true,
+        observable: false,
+        meters_model_calls: false,
+        input: DriverInputKind::SessionWindow,
+        workspace: WorkspaceNeed::Optional,
+        resumes_native_thread: false,
+    };
+    let open_review = DriverTraits {
+        in_process: false,
+        observable: true,
+        meters_model_calls: false,
+        input: DriverInputKind::DisclosedText,
+        workspace: WorkspaceNeed::Optional,
+        resumes_native_thread: true,
+    };
+    let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
+        vec![Arc::new(DeclaredDriver { id: "declared-open-review", traits: open_review }), Arc::new(DeclaredDriver { id: "declared-unmetered", traits: unmetered })]
+    };
+    let probed = |id: &str, controlled_writes: bool| json!({
+        "capabilities": {"read_only": false, "controlled_writes": controlled_writes, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": false},
+        "checkout_revision": "declared-commit", "model": null, "profile": null,
+        "profile_id": id, "version": "declared-1", "profile_rev": format!("{id}-rev"),
+        "available": true, "reason": null, "detail": null,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    assert_eq!(recorded(&chat)[1..], [probed("declared-open-review", false), probed("declared-unmetered", true)]);
+
+    let unenforceable = "this adapter cannot enforce hard model limits";
+    let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    assert_eq!(recorded(&budgeted)[1..], [
+        excluded("declared-open-review", "builtin-v1", "budget_unenforceable", unenforceable),
+        excluded("declared-unmetered", "builtin-v1", "budget_unenforceable", unenforceable),
+    ]);
 }

@@ -2,6 +2,7 @@
 //! of every preceding fence. Target selection can only narrow that authority.
 use super::{
     disclosure::Package,
+    driver::{DriverInputKind, DriverTraits, WorkspaceNeed},
     ledger::{usage_tokens, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, Spend},
     routing::Requirements,
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
@@ -63,11 +64,11 @@ impl AttemptScope {
         selected: &Candidate,
         decision: &RoutingDecision,
         package: &Package,
-        external: bool,
+        driver: &DriverTraits,
         standing_orders_digest: Option<String>,
     ) -> Result<()> {
         self.run = Some(req.run.clone());
-        self.external_driver = external;
+        self.external_driver = !driver.in_process || !driver.meters_model_calls;
         self.checkout_revision = selected.checkout_revision.clone();
         self.host = decision.host.clone();
         self.sources = package.sources.clone();
@@ -119,7 +120,7 @@ impl AttemptScope {
         })
     }
 
-    pub(super) fn narrow(&mut self, selected: &Candidate, external: bool, work_transfer: bool) -> Result<()> {
+    pub(super) fn narrow(&mut self, selected: &Candidate, driver: &DriverTraits, work_transfer: bool) -> Result<()> {
         self.read_only |= selected.capabilities.read_only;
         if let Some(p) = &selected.profile {
             self.approve_writes |= p.approve_writes;
@@ -134,12 +135,19 @@ impl AttemptScope {
         }
         ensure!(!self.read_only || selected.capabilities.read_only, "target does not enforce read-only access");
         let allowed = |name: &str| self.tools.as_ref().is_none_or(|s| s.contains(name));
-        if external {
-            ensure!(!self.hard() && self.read_only, "target cannot enforce inherited budget or access scope");
+        let unenforced = "target cannot enforce inherited budget or access scope";
+        if !driver.meters_model_calls {
+            ensure!(!self.hard(), unenforced);
+        }
+        // An in-process target reports Work through the host's tools; any
+        // other gives an answer its round's owner settles.
+        if driver.in_process {
+            ensure!(!work_transfer || allowed("work_report") || allowed("work_request_input"), "target has no granted Work reporting tool");
+        }
+        if driver.workspace == WorkspaceNeed::PinnedCheckout {
+            ensure!(self.read_only, unenforced);
             ensure!(allowed("list_files") && allowed("read_file"), "target exceeds tool grant");
             self.tools = Some(["list_files".into(), "read_file".into()].into_iter().collect());
-        } else {
-            ensure!(!work_transfer || allowed("work_report") || allowed("work_request_input"), "target has no granted Work reporting tool");
         }
         self.remaining_budget()?;
         Ok(())
@@ -206,8 +214,9 @@ impl AttemptLedger {
 }
 
 impl Package {
-    pub(super) fn transfer(&mut self, ledger: &AttemptLedger, prior: &AttemptRecord, target: &RoutingDecision, external: bool) -> Result<String> {
+    pub(super) fn transfer(&mut self, ledger: &AttemptLedger, prior: &AttemptRecord, target: &RoutingDecision, input: DriverInputKind) -> Result<String> {
         ensure!(prior.phase.is_terminal() && prior.pending_actions.is_empty(), "handoff has unresolved effects");
+        let external = input == DriverInputKind::DisclosedText;
         let report = prior.report.as_ref();
         let used = report.and_then(|r| r.sources.as_ref()).unwrap_or(&prior.scope.sources).clone();
         let share = !external || used.iter().all(|p| self.sources.contains(p));
@@ -323,11 +332,12 @@ mod tests {
     #[test]
     fn narrow_enforces_monotonic_scope_tools_and_external_limits() {
         let mut g = grant_with(true, None, None);
-        assert!(g.narrow(&candidate("w", false, None, None), false, false).is_err());
-        g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), false, false).unwrap();
+        let (builtin, review) = (&crate::harness::builtin::TRAITS, &crate::harness::drivers::PINNED_REVIEW);
+        assert!(g.narrow(&candidate("w", false, None, None), builtin, false).is_err());
+        g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), builtin, false).unwrap();
         assert_eq!(g.tools.as_ref().unwrap().len(), 2);
-        assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), true, false).is_err());
-        assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), true, false).is_err());
+        assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), review, false).is_err());
+        assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), review, false).is_err());
     }
 
     #[test]

@@ -243,12 +243,12 @@ pub(super) async fn run(
     req: &ExternalStart,
     stop: CancellationToken,
     events: mpsc::Sender<ExternalEvent>,
-) -> ExternalOutcome {
+) -> DriverOutcome {
     let setup = async {
         let (cred, auth) = credentials()?;
         let (mut peer, config) = Peer::open(state).await?;
         ensure!(
-            ExternalDriver::Codex.revision(checkout, &hash(format!("{auth}:{config}")))?
+            revision(VERSION, checkout, &hash(format!("{auth}:{config}")))?
                 == req.profile_rev,
             "Codex selection expired"
         );
@@ -259,18 +259,18 @@ pub(super) async fn run(
     let (mut peer, thread) = match setup.await {
         Ok(s) => s,
         Err(e) => {
-            return ExternalOutcome::NotStarted {
+            return DriverOutcome::NotStarted {
                 reason: e.to_string(),
             }
         }
     };
     let result = if stop.is_cancelled() {
-        Ok(ExternalOutcome::Cancelled)
+        Ok(DriverOutcome::Cancelled)
     } else {
         drive(&mut peer, &thread, state, checkout, req, stop, events).await
     };
     peer.wire.close().await;
-    result.unwrap_or_else(|e| ExternalOutcome::NeedsReconciliation {
+    result.unwrap_or_else(|e| DriverOutcome::NeedsReconciliation {
         reason: e.to_string(),
     })
 }
@@ -283,7 +283,7 @@ async fn drive(
     req: &ExternalStart,
     stop: CancellationToken,
     events: mpsc::Sender<ExternalEvent>,
-) -> Result<ExternalOutcome> {
+) -> Result<DriverOutcome> {
     let start_id=peer.send("turn/start",json!({"threadId":thread,"clientUserMessageId":req.attempt_id,
         "input":[{"type":"text","text":req.prompt,"text_elements":[]}],"environments":[],"runtimeWorkspaceRoots":[],
         "approvalPolicy":"never","permissions":PROFILE})).await?;
@@ -314,7 +314,7 @@ async fn drive(
     .await
     .context("Codex turn receipt unknown")??;
     let Some(turn_id) = receipt else {
-        return Ok(ExternalOutcome::Failed {
+        return Ok(DriverOutcome::Failed {
             reason: "Codex rejected turn/start".into(),
         });
     };
@@ -429,7 +429,7 @@ fn terminal(
     turn: &Value,
     report: Option<String>,
     binding: &NativeBinding,
-) -> Result<ExternalOutcome> {
+) -> Result<DriverOutcome> {
     ensure!(
         turn["id"] == binding.turn_id,
         "Codex terminal identity mismatch"
@@ -441,13 +441,13 @@ fn terminal(
                 .and_then(|items| items.iter().rev().find_map(final_item))
                 .or(report.as_deref())
                 .context("Codex completed without a verifiable report")?;
-            Ok(ExternalOutcome::Completed {
+            Ok(DriverOutcome::Answered {
                 text: terminal_text(text)?,
                 binding: binding.clone(),
             })
         }
-        Some("interrupted") => Ok(ExternalOutcome::Cancelled),
-        Some("failed") => Ok(ExternalOutcome::Failed {
+        Some("interrupted") => Ok(DriverOutcome::Cancelled),
+        Some("failed") => Ok(DriverOutcome::Failed {
             reason: "Codex reported a failed turn".into(),
         }),
         _ => bail!("unrecognized Codex terminal status"),
@@ -456,7 +456,7 @@ fn terminal(
 pub(super) async fn observe(
     state: &NativeState,
     binding: &NativeBinding,
-) -> Result<Option<ExternalOutcome>> {
+) -> Result<Option<DriverOutcome>> {
     let (mut peer, _) = Peer::open(state).await?;
     let observation = async {
         let r = peer
@@ -481,4 +481,70 @@ pub(super) async fn observe(
     .await;
     peer.wire.close().await;
     observation
+}
+
+/// Codex's app-server, reviewing a pinned checkout read-only in a private
+/// `CODEX_HOME`.
+pub(crate) struct CodexDriver {
+    state_root: PathBuf,
+}
+
+impl CodexDriver {
+    /// Keeps each native session in a private directory under `state_root`.
+    pub(crate) fn new(state_root: PathBuf) -> Self {
+        Self { state_root }
+    }
+}
+
+#[async_trait::async_trait]
+impl Reviewer for CodexDriver {
+    fn state_root(&self) -> &Path {
+        &self.state_root
+    }
+
+    fn version(&self) -> &'static str {
+        VERSION
+    }
+
+    async fn configuration(&self, scratch: &NativeState) -> Result<String> {
+        probe(scratch).await
+    }
+
+    async fn turn(
+        &self,
+        state: &NativeState,
+        checkout: &Checkout,
+        start: &ExternalStart,
+        stop: CancellationToken,
+        events: mpsc::Sender<ExternalEvent>,
+    ) -> DriverOutcome {
+        run(state, checkout, start, stop, events).await
+    }
+
+    async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>> {
+        observe(state, binding).await
+    }
+}
+
+#[async_trait::async_trait]
+impl HarnessDriver for CodexDriver {
+    fn id(&self) -> &str {
+        "codex"
+    }
+
+    fn traits(&self) -> &DriverTraits {
+        &PINNED_REVIEW
+    }
+
+    async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
+        super::probe(self, target).await
+    }
+
+    async fn run(&self, turn: DriverTurn<'_>) -> anyhow::Result<DriverOutcome> {
+        Ok(super::run(self, turn).await)
+    }
+
+    async fn observe(&self, attempt: &AttemptRecord) -> Option<DriverOutcome> {
+        super::observe(self, attempt).await
+    }
 }

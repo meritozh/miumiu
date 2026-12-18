@@ -67,6 +67,10 @@ impl Spend {
 #[serde(default)]
 pub struct AttemptScope {
     pub run: Option<RunContext>,
+    /// Set at dispatch from the driver's traits: it runs outside the daemon or
+    /// meters no model call (every driver today is both or neither). Restart
+    /// recovery reads it as "the effect is in doubt", Work and handoffs as
+    /// "no in-process meter counted its usage". Step 7a persists the two apart.
     pub external_driver: bool,
     pub checkout_revision: Option<String>,
     pub host: String,
@@ -386,11 +390,6 @@ fn bounded_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn external_work_meter(scope: &AttemptScope, decision: &RoutingDecision) -> bool {
-    scope.external_driver
-        || decision.selected.as_deref().is_some_and(|id| matches!(id, "codex" | "claude-code"))
-}
-
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -707,7 +706,7 @@ impl AttemptLedger {
             if let Some(binding) = run.work {
                 let guards = self.guards()?;
                 tx.writes.push(guards.dispatch_guard(&self.state, binding, &run.run_id)?);
-                if external_work_meter(&scope, &decision) {
+                if scope.external_driver {
                     tx.writes.push(guards.reserve_unmetered(&self.state, binding)?);
                 }
             }
@@ -1236,7 +1235,7 @@ impl AttemptLedger {
         if phase.is_terminal() {
             let (work, unmetered) = {
                 let cur = tx.current(key)?;
-                (cur.work, external_work_meter(&cur.scope, &cur.decision))
+                (cur.work, cur.scope.external_driver)
             };
             if let Some(binding) = work {
                 let (writes, current) =

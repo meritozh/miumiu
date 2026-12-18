@@ -105,31 +105,12 @@ pub struct RoutingDecision {
     pub profile_rev: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Probe {
-    pub available: bool,
-    pub version: String,
-    pub reason: Option<String>,
-    pub profile_rev: String,
-    pub checkout_rev: Option<String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeBinding {
     pub native_thread_id: String,
     pub turn_id: String,
     pub profile_rev: String,
     pub storage_id: String,
-}
-
-pub struct ExternalStart {
-    pub run_id: String,
-    pub attempt_id: String,
-    pub fence: u64,
-    pub profile_rev: String,
-    pub workspace: PathBuf,
-    pub prompt: String,
-    pub resume: Option<NativeBinding>,
 }
 
 pub enum ExternalEvent {
@@ -150,23 +131,5 @@ pub enum ExternalEvent {
     Usage {
         input_tokens: u64,
         output_tokens: u64,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub enum ExternalOutcome {
-    Completed {
-        text: String,
-        binding: NativeBinding,
-    },
-    Failed {
-        reason: String,
-    },
-    NotStarted {
-        reason: String,
-    },
-    Cancelled,
-    NeedsReconciliation {
-        reason: String,
     },
 }

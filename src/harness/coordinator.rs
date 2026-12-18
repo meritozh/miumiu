@@ -2,11 +2,11 @@
 //! drivers run outside MMDB transactions.
 use super::{
     disclosure::Package,
-    drivers::*,
+    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
+    drivers::{ExternalEvent, NativeBinding},
     ledger::*,
-    native::NativeAttempt,
     round::{Round, RoundOwner, Rounds},
-    routing::{HarnessRouter, Requirements, BUILTIN},
+    routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
 };
 use crate::{
@@ -18,15 +18,15 @@ use crate::{
     llm::types::ChatContentPart,
     runtime::{
         context::{ContextCoordinator, ContextTurn},
-        conversation::{ConversationItemContent, ConversationStatus, ConversationTurnRecord},
+        conversation::ConversationTurnRecord,
         run::{RunContext, RunEngine},
         store::RuntimeStore,
     },
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use mmdb::Actor;
 use serde_json::json;
-use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -63,7 +63,8 @@ pub(crate) struct TurnRequest<'a> {
     pub round: Option<Round<'a>>,
 }
 
-async fn watch_tick(ledger: &AttemptLedger, clock: &mut tokio::time::Interval) {
+/// Waits for the next change to the ledger, or for `clock`'s next tick.
+pub(super) async fn watch_tick(ledger: &AttemptLedger, clock: &mut tokio::time::Interval) {
     tokio::select! {
         _ = ledger.notified() => {}
         _ = clock.tick() => {}
@@ -85,25 +86,18 @@ impl AttemptCoordinator {
     pub(crate) fn new(
         store: Arc<RuntimeStore>,
         ledger: AttemptLedger,
-        state_root: PathBuf,
+        drivers: Drivers,
         workspace: PathBuf,
         features: &FeatureSnapshot,
         budget: bool,
         orders: String,
-        disabled: &[String],
     ) -> Arc<Self> {
-        let external_drivers = [("codex", ExternalDriver::Codex), ("claude-code", ExternalDriver::ClaudeCode)]
-            .into_iter()
-            .filter(|(id, _)| !disabled.iter().any(|d| d == id))
-            .collect::<BTreeMap<_, _>>();
         Arc::new(Self {
             registry: HarnessRouter {
                 state: store.shared_state(),
                 components: Default::default(),
-                feature_digest: features.digest.clone(),
-                state_root,
+                drivers,
                 workspace,
-                external_drivers,
                 read_feature: features.contains_feature_id(crate::features::WORKSPACE_READ),
                 hard_chat_budget: budget,
             },
@@ -132,8 +126,7 @@ impl AttemptCoordinator {
     }
 
     fn known(&self, id: &str) -> Result<bool> {
-        Ok(id == BUILTIN
-            || self.registry.driver(id).is_some()
+        Ok(self.registry.drivers.routes(id)
             || super::routing::catalog(self.store.state())?.0.contains_key(id))
     }
 
@@ -220,7 +213,7 @@ impl AttemptCoordinator {
                 );
             }
         }
-        scope.narrow(selected, self.registry.driver(&selected.profile_id).is_some(), work_transfer)?;
+        scope.narrow(selected, self.registry.drivers.for_profile(&selected.profile_id).traits(), work_transfer)?;
         Ok(selected)
     }
 
@@ -284,34 +277,35 @@ impl AttemptCoordinator {
                 self.ledger.blocked(&req.run, decision.clone())?;
                 anyhow::bail!("harness admission blocked: {}", decision.reason);
             };
-            let driver = self.registry.driver(id);
-            let mut package = if driver.is_some() {
-                match &req.round {
+            let driver = self.registry.drivers.for_profile(id);
+            let traits = *driver.traits();
+            let mut package = match traits.input {
+                DriverInputKind::DisclosedText => match &req.round {
                     Some(round) => Package {
                         epoch: req.context.coordinator.availability_epoch().await?,
                         sources: round.input.guard_sources(),
                         prompt: round.owner.disclose().await?,
                     },
                     None => Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical).await?,
-                }
-            } else {
-                Package {
+                },
+                DriverInputKind::SessionWindow => Package {
                     epoch: req.context.coordinator.availability_epoch().await?,
                     sources: vec![req.context.user.pin.clone()],
                     prompt: String::new(),
-                }
+                },
             };
             if let Some(previous) = &prior {
-                let note = package.transfer(&self.ledger, previous, &decision, driver.is_some())?;
-                if driver.is_some() {
-                    package.prompt.push_str(&note);
-                } else {
-                    req.context.add_context_sources(package.sources.clone()).await?;
-                    req.model_parts.push(ChatContentPart::text(note));
+                let note = package.transfer(&self.ledger, previous, &decision, traits.input)?;
+                match traits.input {
+                    DriverInputKind::DisclosedText => package.prompt.push_str(&note),
+                    DriverInputKind::SessionWindow => {
+                        req.context.add_context_sources(package.sources.clone()).await?;
+                        req.model_parts.push(ChatContentPart::text(note));
+                    }
                 }
             }
             let mut resume = None;
-            if driver.is_some() && prior.is_none() && req.selection.disclose_history && req.round.is_none() {
+            if traits.resumes_native_thread && prior.is_none() && req.selection.disclose_history && req.round.is_none() {
                 if let Some(last) = &recent {
                     if last.decision.selected.as_deref() == Some(id)
                         && last.decision.profile_rev == decision.profile_rev
@@ -336,7 +330,7 @@ impl AttemptCoordinator {
                 prior.is_some() && req.round.is_some(),
                 true,
             )?;
-            scope.bind_attempt(&req, selected, &decision, &package, driver.is_some(), self.orders_digest(&req.selection))?;
+            scope.bind_attempt(&req, selected, &decision, &package, &traits, self.orders_digest(&req.selection))?;
             let attempt = {
                 validate_guard(&req.context.coordinator, Some(&req.run), &package.sources, Some(package.epoch))?;
                 ensure!(!req.turn.is_aborted(), "turn cancelled before dispatch");
@@ -364,17 +358,17 @@ impl AttemptCoordinator {
                     AttemptPhase::Cancelled,
                     AttemptReport { not_started: true, ..AttemptReport::error("cancelled before dispatch") },
                 )
-            } else if let Some(external) = driver {
-                Box::pin(self.external(&req, external, &decision, key, package, resume)).await
+            } else if traits.in_process {
+                Box::pin(self.in_process(&req, driver, &decision, key)).await
             } else {
-                Box::pin(self.native(&req, &decision, key)).await
+                Box::pin(self.external(&req, driver, &decision, key, package, resume)).await
             };
             let record = match execution {
                 Ok(record) => record,
                 Err(e) => {
                     let current = self.ledger.current(&key.run_id)?.context("attempt missing")?;
                     if !current.phase.is_terminal() {
-                        let never_started = driver.is_none() && current.phase == AttemptPhase::Dispatching;
+                        let never_started = traits.in_process && current.phase == AttemptPhase::Dispatching;
                         let phase = if never_started { AttemptPhase::Failed } else { AttemptPhase::NeedsReconciliation };
                         self.ledger.finish(
                             key,
@@ -393,7 +387,7 @@ impl AttemptCoordinator {
                     continue;
                 }
             }
-            if driver.is_none() && record.phase.is_terminal() {
+            if traits.in_process && record.phase.is_terminal() {
                 if let Some(event) = record.report.as_ref().and_then(|r| r.terminal.clone()) {
                     req.context.emit(event.clone()).await?;
                     req.turn.publish(event);
@@ -403,7 +397,7 @@ impl AttemptCoordinator {
                 let detail = record.report.as_ref().and_then(|r| r.error.as_deref()).unwrap_or("driver stopped");
                 anyhow::bail!("harness {:?}: {}", record.phase, detail)
             }
-            if driver.is_some() {
+            if !traits.in_process {
                 if let Some(round) = &req.round {
                     let proposal = record.report.as_ref().and_then(|r| r.work_proposal.as_ref()).context("missing Work proposal")?;
                     round.owner.submit(&key.attempt_id, proposal).await?;
@@ -420,161 +414,41 @@ impl AttemptCoordinator {
         }
     }
 
-    async fn native(&self, req: &TurnRequest<'_>, decision: &RoutingDecision, key: &AttemptKey) -> Result<AttemptRecord> {
-        let selected = decision
-            .candidates
-            .iter()
-            .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
-            .context("missing selected candidate")?;
-        let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        let (read_only, approve_writes) = (grant.read_only, grant.approve_writes);
-        let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
-            match &req.round {
-                Some(round) => {
-                    let snapshot = req.agent.bounded_tools(Some(path), true)?;
-                    Some(round.owner.pinned_tools(snapshot, path, revision).await?)
-                }
-                None => Some(req.agent.pinned_review_tools(path, revision).await?),
-            }
-        } else if read_only || approve_writes {
-            Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
-        } else if req.round.is_none() {
-            match req.chat_workspace_root.as_deref() {
-                Some(workspace) => Some(
-                    req.agent
-                        .workspace_tools_snapshot(workspace, req.context.user_turn())?,
-                ),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let native = NativeAttempt {
-            grant: grant.clone(),
-            key: key.clone(),
-            ledger: self.ledger.clone(),
-            tools,
-            approve_writes,
-            profile: selected.profile.clone(),
-        };
-        let local = req.turn.attempt_turn();
-        let previous_items = req.context.projected_turn().await.0.items.len();
-        let mut prefixes = req.prefixes.clone();
-        if req.round.is_none() {
-            // The answer depends on the message it answers; recalled memories are no source.
-            req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
+    /// Runs an attempt whose driver writes the turn's history itself, and ends
+    /// it as the driver reports.
+    async fn in_process(
+        &self,
+        req: &TurnRequest<'_>,
+        driver: &dyn HarnessDriver,
+        decision: &RoutingDecision,
+        key: &AttemptKey,
+    ) -> Result<AttemptRecord> {
+        let stop_requested = || self.should_stop(req, key);
+        let input = DriverInput::Local { request: req, stop_requested: &stop_requested };
+        match driver.run(DriverTurn { key, decision, input }).await? {
+            DriverOutcome::Finished { phase, report } => self.ledger.finish(key, phase, report),
+            _ => bail!("an in-process driver reports its finished attempt"),
         }
-        if req.recall_memory {
-            // Personal memories go only where this turn's model may take
-            // session content: a profile can pin one on another provider.
-            let pinned = selected.profile.as_ref().and_then(|p| p.model.as_ref());
-            let personal = self
-                .registry
-                .components
-                .get()
-                .is_some_and(|c| c.model.agent_route_trusted(false, pinned));
-            let query = crate::llm::types::content_parts_text(req.canonical);
-            if let Some(memories) = req.context.coordinator.memory_prefix(&query, personal).await? {
-                prefixes.push(ChatContentPart::text(memories));
-            }
-        }
-        let model_parts = req
-            .context
-            .coordinator
-            .frozen_model_parts(req.canonical, &req.context.user_parts, req.model_parts.clone())
-            .await?;
-        if self.should_stop(req, key)? {
-            return self.ledger.finish(
-                key,
-                AttemptPhase::Cancelled,
-                AttemptReport { not_started: true, ..AttemptReport::error("cancelled before native model") },
-            );
-        }
-        self.ledger.accepted(key, None)?;
-        *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = Some(native);
-        let mut task = Box::pin(req.agent.prompt_turn(crate::agent::core::TurnInput {
-            canonical_parts: req.context.user_parts.clone(),
-            model_parts: Some(model_parts),
-            ephemeral_prefixes: prefixes,
-            run_context: Some(req.run.clone()),
-            context: Some(req.context.clone()),
-            turn: Some(&local),
-        }));
-        let mut watch_error = None;
-        let mut clock = tokio::time::interval(Duration::from_millis(100));
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
-            tokio::select! {
-                out = &mut task => break out,
-                _ = watch_tick(&self.ledger, &mut clock) => match self.should_stop(req, key) {
-                    Ok(true) => local.abort(),
-                    Err(error) => { local.abort(); watch_error = Some(error); }
-                    Ok(false) => {}
-                }
-            }
-        };
-        *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(error) = watch_error {
-            return Err(error);
-        }
-        // A builtin attempt always ends in its real phase. Usage that could not be
-        // confirmed stays unknown in the attempt's meter; a successor under a hard budget
-        // refuses to dispatch on unknown prior spend (`remaining_budget`), and Work keeps
-        // its own uncertainty in WorkUsage.
-        let (phase, error) = match result {
-            Ok(()) => (AttemptPhase::Settled, None),
-            Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),
-            Err(e) => (AttemptPhase::Failed, Some(e.to_string())),
-        };
-        let mut report = AttemptReport { projection: Some("builtin".into()), error, ..Default::default() };
-        if phase == AttemptPhase::Settled {
-            let (turn, _) = req.context.projected_turn().await;
-            if let Some(text) = turn
-                .items
-                .iter()
-                .skip(previous_items)
-                .rev()
-                .filter(|i| i.status == ConversationStatus::Completed)
-                .find_map(|i| match &i.content {
-                    ConversationItemContent::AssistantMessage { text } if !text.is_empty() => Some(text),
-                    _ => None,
-                })
-            {
-                report.artifact = Some(self.ledger.artifact(key, "answer", text)?);
-            }
-        }
-        report.terminal = local.take_terminal();
-        report.usage = report.terminal.as_ref().and_then(|ev| match ev {
-            AgentEvent::Done { usage, .. } => usage.clone(),
-            _ => None,
-        });
-        report.sources = Some(req.context.context_sources().await);
-        self.ledger.finish(key, phase, report)
     }
 
+    /// Runs an attempt whose driver is given only the disclosed package: takes
+    /// in what it reports while it runs, stops it when the attempt must stop,
+    /// and settles the answer it gives.
     async fn external(
         &self,
         req: &TurnRequest<'_>,
-        driver: ExternalDriver,
+        driver: &dyn HarnessDriver,
         decision: &RoutingDecision,
         key: &AttemptKey,
         pkg: Package,
         resume: Option<NativeBinding>,
     ) -> Result<AttemptRecord> {
         let root = decision.workspace.as_ref().context("checkout missing")?;
-        let rev = decision.profile_rev.as_ref().context("profile revision missing")?;
+        decision.profile_rev.as_ref().context("profile revision missing")?;
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(32);
-        let start = ExternalStart {
-            attempt_id: key.attempt_id.clone(),
-            run_id: key.run_id.clone(),
-            fence: key.fence,
-            profile_rev: rev.clone(),
-            workspace: root.clone(),
-            prompt: pkg.prompt,
-            resume,
-        };
-        let task = driver.run(&self.registry.state_root, start, cancel.clone(), tx);
+        let input = DriverInput::Disclosed { package: &pkg, resume, stop: cancel.clone(), events: tx };
+        let task = driver.run(DriverTurn { key, decision, input });
         tokio::pin!(task);
         let mut draft = self.drafts.open(key);
         let (mut usage, mut outcome, mut events_open, mut ingress_error) = (None, None, true, None);
@@ -637,8 +511,9 @@ impl AttemptCoordinator {
         if let Some(error) = ingress_error {
             return Err(error);
         }
-        let (phase, report) = match outcome.context("driver outcome missing")? {
-            ExternalOutcome::Completed { text, binding } => {
+        let (phase, report) = match outcome.context("driver outcome missing")?? {
+            DriverOutcome::Finished { phase, report } => (phase, report),
+            DriverOutcome::Answered { text, binding } => {
                 self.ledger.accepted(key, Some(binding))?;
                 if req.context.coordinator.availability_epoch().await? != pkg.epoch {
                     return self.ledger.finish(
@@ -668,10 +543,10 @@ impl AttemptCoordinator {
                 }
                 (phase, report)
             }
-            ExternalOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
-            ExternalOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
-            ExternalOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage: usage.clone(), ..AttemptReport::error("cancelled by driver") }),
-            ExternalOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
+            DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
+            DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
+            DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage: usage.clone(), ..AttemptReport::error("cancelled by driver") }),
+            DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
         };
         if phase == AttemptPhase::Settled && validate_guard(&req.context.coordinator, Some(&req.run), &pkg.sources, Some(pkg.epoch)).is_err() {
             return self.ledger.finish(key, AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("authorization changed before settlement") });
@@ -755,10 +630,11 @@ impl AttemptCoordinator {
     }
 
     async fn observe(&self, record: &AttemptRecord) -> Result<()> {
-        let Some(driver) = record.decision.selected.as_deref().and_then(|id| self.registry.driver(id)) else { return Ok(()) };
+        let driver = record.decision.selected.as_deref().map(|id| self.registry.drivers.for_profile(id));
+        let Some(driver) = driver.filter(|d| d.traits().observable) else { return Ok(()) };
         let Some(binding) = record.native.clone() else { return Ok(()) };
         let workspace = record.scope.workspace.clone().context("missing workspace scope")?;
-        let observed = driver.observe(&self.registry.state_root, &workspace, &binding).await;
+        let observed = driver.observe(record).await;
         let (phase, report) = match observed {
             None => {
                 if record.phase != AttemptPhase::NeedsReconciliation {
@@ -766,7 +642,8 @@ impl AttemptCoordinator {
                 }
                 return Ok(());
             }
-            Some(ExternalOutcome::Completed { text, binding: recovered }) => {
+            Some(DriverOutcome::Finished { phase, report }) => (phase, report),
+            Some(DriverOutcome::Answered { text, binding: recovered }) => {
                 ensure!(recovered == binding, "recovered result changed native binding");
                 let owner = match record.work {
                     Some(_) => {
@@ -782,13 +659,13 @@ impl AttemptCoordinator {
                 };
                 self.settle_external_completion(&record.key, &workspace, &text, None, true, owner.as_deref(), None).await?
             }
-            Some(ExternalOutcome::Failed { reason } | ExternalOutcome::NotStarted { reason }) => {
+            Some(DriverOutcome::Failed { reason } | DriverOutcome::NotStarted { reason }) => {
                 (AttemptPhase::Failed, AttemptReport::external_error(reason, true, None))
             }
-            Some(ExternalOutcome::Cancelled) => {
+            Some(DriverOutcome::Cancelled) => {
                 (AttemptPhase::Cancelled, AttemptReport::external_error("driver confirmed cancellation", true, None))
             }
-            Some(ExternalOutcome::NeedsReconciliation { .. }) => return Ok(()),
+            Some(DriverOutcome::NeedsReconciliation { .. }) => return Ok(()),
         };
         if phase == AttemptPhase::Settled {
             let context = self.context.get().and_then(std::sync::Weak::upgrade).context("restored context unavailable")?;

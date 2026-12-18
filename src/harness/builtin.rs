@@ -1,0 +1,261 @@
+//! The builtin harness: the daemon's own agent loop runs the attempt in the
+//! session's window, through the host's tool gates (`NativeAttempt`). Every
+//! custom profile configures it.
+use super::{
+    coordinator::watch_tick,
+    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
+    native::NativeAttempt,
+    routing::BUILTIN,
+    ModelBinding,
+};
+use crate::{
+    agent::types::AgentEvent,
+    features::FeatureSnapshot,
+    llm::{
+        router::LlmRouter,
+        types::{ChatContentPart, ProviderId, TaskType},
+    },
+    runtime::conversation::{ConversationItemContent, ConversationStatus},
+};
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::json;
+use std::{sync::Arc, time::Duration};
+
+pub(super) const TRAITS: DriverTraits = DriverTraits {
+    in_process: true,
+    observable: false,
+    meters_model_calls: true,
+    input: DriverInputKind::SessionWindow,
+    workspace: WorkspaceNeed::Optional,
+    resumes_native_thread: false,
+};
+
+/// The profile revision a candidate records before any probe admitted it.
+pub(super) fn unprobed_revision(read_only: bool) -> &'static str {
+    if read_only {
+        "builtin-read-v1"
+    } else {
+        "builtin-v1"
+    }
+}
+
+/// The model a builtin attempt calls: the one its profile pins, or else the
+/// route for its kind of turn. Refuses one whose adapter or credentials are
+/// missing.
+pub(super) fn resolve_model(models: &LlmRouter, pinned: Option<&ModelBinding>, work: bool) -> Result<ModelBinding> {
+    let registry = models.registry();
+    let route = if let Some(binding) = pinned {
+        let id = ProviderId::from_route_name(&binding.provider).context("unknown profile provider")?;
+        registry.resolve_provider_model(id, &binding.model)?
+    } else {
+        registry.resolve_route(if work { TaskType::General } else { TaskType::Chat })?
+    };
+    ensure!(
+        models.has_provider(route.provider.id) && route.provider.is_authenticated(),
+        "model adapter or credentials unavailable"
+    );
+    Ok(ModelBinding {
+        provider: route.route.provider,
+        model: route.route.model,
+    })
+}
+
+pub(crate) struct BuiltinDriver {
+    ledger: AttemptLedger,
+    models: Arc<LlmRouter>,
+    feature_digest: String,
+}
+
+impl BuiltinDriver {
+    /// Runs attempts of `ledger` on `models`, under the daemon's `features`.
+    pub(crate) fn new(ledger: AttemptLedger, models: Arc<LlmRouter>, features: &FeatureSnapshot) -> Self {
+        Self {
+            ledger,
+            models,
+            feature_digest: features.digest.clone(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl HarnessDriver for BuiltinDriver {
+    fn id(&self) -> &str {
+        BUILTIN
+    }
+
+    fn traits(&self) -> &DriverTraits {
+        &TRAITS
+    }
+
+    async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
+        let pinned = target.profile.and_then(|p| p.model.as_ref());
+        let model = match resolve_model(&self.models, pinned, target.is_work) {
+            Ok(model) => model,
+            Err(error) => {
+                return Probe {
+                    available: false,
+                    reason: Some(error.to_string()),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    profile_rev: unprobed_revision(target.read_only).into(),
+                    checkout_rev: None,
+                    model: None,
+                }
+            }
+        };
+        let checkout_rev = target.read_only.then(|| target.pinned_checkout.map(str::to_owned)).flatten();
+        let identity = json!([
+            self.feature_digest,
+            target.profile,
+            model,
+            target.read_only,
+            target.approve_writes,
+            target.workspace,
+            checkout_rev
+        ]);
+        Probe {
+            available: true,
+            reason: None,
+            version: env!("CARGO_PKG_VERSION").into(),
+            profile_rev: blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
+            checkout_rev,
+            model: Some(model),
+        }
+    }
+
+    async fn run(&self, turn: DriverTurn<'_>) -> Result<DriverOutcome> {
+        let DriverInput::Local { request: req, stop_requested } = turn.input else {
+            bail!("the builtin harness runs only in the session's window")
+        };
+        let (decision, key) = (turn.decision, turn.key);
+        let selected = decision
+            .candidates
+            .iter()
+            .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
+            .context("missing selected candidate")?;
+        let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
+        let (read_only, approve_writes) = (grant.read_only, grant.approve_writes);
+        let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
+            match &req.round {
+                Some(round) => {
+                    let snapshot = req.agent.bounded_tools(Some(path), true)?;
+                    Some(round.owner.pinned_tools(snapshot, path, revision).await?)
+                }
+                None => Some(req.agent.pinned_review_tools(path, revision).await?),
+            }
+        } else if read_only || approve_writes {
+            Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
+        } else if req.round.is_none() {
+            match req.chat_workspace_root.as_deref() {
+                Some(workspace) => Some(
+                    req.agent
+                        .workspace_tools_snapshot(workspace, req.context.user_turn())?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let native = NativeAttempt {
+            grant: grant.clone(),
+            key: key.clone(),
+            ledger: self.ledger.clone(),
+            tools,
+            approve_writes,
+            profile: selected.profile.clone(),
+        };
+        let local = req.turn.attempt_turn();
+        let previous_items = req.context.projected_turn().await.0.items.len();
+        let mut prefixes = req.prefixes.clone();
+        if req.round.is_none() {
+            // The answer depends on the message it answers; recalled memories are no source.
+            req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
+        }
+        if req.recall_memory {
+            // Personal memories go only where this turn's model may take
+            // session content: a profile can pin one on another provider.
+            let pinned = selected.profile.as_ref().and_then(|p| p.model.as_ref());
+            let personal = self.models.agent_route_trusted(false, pinned);
+            let query = crate::llm::types::content_parts_text(req.canonical);
+            if let Some(memories) = req.context.coordinator.memory_prefix(&query, personal).await? {
+                prefixes.push(ChatContentPart::text(memories));
+            }
+        }
+        let model_parts = req
+            .context
+            .coordinator
+            .frozen_model_parts(req.canonical, &req.context.user_parts, req.model_parts.clone())
+            .await?;
+        if stop_requested()? {
+            return Ok(DriverOutcome::Finished {
+                phase: AttemptPhase::Cancelled,
+                report: AttemptReport { not_started: true, ..AttemptReport::error("cancelled before native model") },
+            });
+        }
+        self.ledger.accepted(key, None)?;
+        *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = Some(native);
+        let mut task = Box::pin(req.agent.prompt_turn(crate::agent::core::TurnInput {
+            canonical_parts: req.context.user_parts.clone(),
+            model_parts: Some(model_parts),
+            ephemeral_prefixes: prefixes,
+            run_context: Some(req.run.clone()),
+            context: Some(req.context.clone()),
+            turn: Some(&local),
+        }));
+        let mut watch_error = None;
+        let mut clock = tokio::time::interval(Duration::from_millis(100));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let result = loop {
+            tokio::select! {
+                out = &mut task => break out,
+                _ = watch_tick(&self.ledger, &mut clock) => match stop_requested() {
+                    Ok(true) => local.abort(),
+                    Err(error) => { local.abort(); watch_error = Some(error); }
+                    Ok(false) => {}
+                }
+            }
+        };
+        *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(error) = watch_error {
+            return Err(error);
+        }
+        // A builtin attempt always ends in its real phase. Usage that could not be
+        // confirmed stays unknown in the attempt's meter; a successor under a hard budget
+        // refuses to dispatch on unknown prior spend (`remaining_budget`), and Work keeps
+        // its own uncertainty in WorkUsage.
+        let (phase, error) = match result {
+            Ok(()) => (AttemptPhase::Settled, None),
+            Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),
+            Err(e) => (AttemptPhase::Failed, Some(e.to_string())),
+        };
+        let mut report = AttemptReport { projection: Some("builtin".into()), error, ..Default::default() };
+        if phase == AttemptPhase::Settled {
+            let (turn, _) = req.context.projected_turn().await;
+            if let Some(text) = turn
+                .items
+                .iter()
+                .skip(previous_items)
+                .rev()
+                .filter(|i| i.status == ConversationStatus::Completed)
+                .find_map(|i| match &i.content {
+                    ConversationItemContent::AssistantMessage { text } if !text.is_empty() => Some(text),
+                    _ => None,
+                })
+            {
+                report.artifact = Some(self.ledger.artifact(key, "answer", text)?);
+            }
+        }
+        report.terminal = local.take_terminal();
+        report.usage = report.terminal.as_ref().and_then(|ev| match ev {
+            AgentEvent::Done { usage, .. } => usage.clone(),
+            _ => None,
+        });
+        report.sources = Some(req.context.context_sources().await);
+        Ok(DriverOutcome::Finished { phase, report })
+    }
+
+    /// Never asked: nothing of a builtin attempt outlives the daemon.
+    async fn observe(&self, _: &AttemptRecord) -> Option<DriverOutcome> {
+        None
+    }
+}

@@ -1,9 +1,17 @@
-//! External drivers operate only on host-projected Git blobs and bounded input.
-//! Each native session has a private state directory under the owning daemon.
+//! The two pinned-checkout reviewers, Codex and the Claude SDK, operate only
+//! on host-projected Git blobs and bounded input. Each native session has a
+//! private state directory under the owning daemon.
 mod claude;
 mod codex;
 mod process;
 
+pub(crate) use claude::ClaudeSdkDriver;
+pub(crate) use codex::CodexDriver;
+
+use super::{
+    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    ledger::AttemptRecord,
+};
 use anyhow::{ensure, Context, Result};
 use crate::tools::pinned_checkout::Checkout;
 use std::{
@@ -14,15 +22,20 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExternalDriver {
-    Codex,
-    ClaudeCode,
-}
+pub use miumiu_contracts::harness::{ExternalEvent, NativeBinding};
 
-pub use miumiu_contracts::harness::{
-    ExternalEvent, ExternalOutcome, ExternalStart, NativeBinding, Probe,
+/// Both reviewers: out of the daemon, unmetered, given the disclosed text,
+/// reading only the pinned commit, observable and resumable through their
+/// native thread.
+pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
+    in_process: false,
+    observable: true,
+    meters_model_calls: false,
+    input: DriverInputKind::DisclosedText,
+    workspace: WorkspaceNeed::PinnedCheckout,
+    resumes_native_thread: true,
 };
+
 pub(super) async fn emit(
     events: &mpsc::Sender<ExternalEvent>,
     event: ExternalEvent,
@@ -31,6 +44,18 @@ pub(super) async fn emit(
         .send(event)
         .await
         .context("attempt event sink closed")
+}
+
+/// What a reviewer's process is asked to run: one attempt's disclosed
+/// prompt, bound to the attempt and the profile revision it was admitted on.
+struct ExternalStart {
+    run_id: String,
+    attempt_id: String,
+    fence: u64,
+    profile_rev: String,
+    workspace: PathBuf,
+    prompt: String,
+    resume: Option<NativeBinding>,
 }
 
 /// A backend can only receive a blob page after the host has committed the
@@ -183,137 +208,162 @@ fn hash(data: impl AsRef<[u8]>) -> String {
     blake3::hash(data.as_ref()).to_hex().to_string()
 }
 const PROTOCOL_REV: &str = "readonly-git-evidence-v2";
-impl ExternalDriver {
-    fn version(self) -> &'static str {
-        match self {
-            Self::Codex => codex::VERSION,
-            Self::ClaudeCode => claude::VERSION,
-        }
-    }
-    async fn prepare(self, root: &Path, workspace: &Path) -> Result<(Checkout, String)> {
-        let checkout = Checkout::open(workspace)
-            .await
-            .context("a fixed readable Git checkout is required")?;
-        let tmp = tempfile::tempdir_in(NativeState::parent(root)?)?;
-        let scratch = NativeState {
-            id: String::new(),
-            root: tmp.path().to_owned(),
-            cwd: tmp.path().to_owned(),
-        };
-        let config = match self {
-            Self::Codex => codex::probe(&scratch).await?,
-            Self::ClaudeCode => claude::probe(&scratch).await?,
-        };
-        let revision = self.revision(&checkout, &config)?;
-        Ok((checkout, revision))
-    }
-    fn revision(self, checkout: &Checkout, config: &str) -> Result<String> {
-        let meta = checkout.root.metadata()?;
-        Ok(hash(serde_json::to_vec(&(
-            PROTOCOL_REV,
-            self.version(),
-            config,
-            &checkout.root,
-            meta.dev(),
-            meta.ino(),
-            &checkout.commit,
-        ))?))
-    }
-    pub async fn probe(self, state_root: &Path, workspace: &Path) -> Probe {
-        match self.prepare(state_root, workspace).await {
-            Ok((checkout, profile_rev)) => Probe {
-                available: true,
-                version: self.version().into(),
-                reason: None,
-                profile_rev,
-                checkout_rev: Some(checkout.commit),
-            },
-            Err(e) => Probe {
-                available: false,
-                version: self.version().into(),
-                reason: Some(e.to_string()),
-                profile_rev: String::new(),
-                checkout_rev: None,
-            },
-        }
-    }
-    pub async fn run(
-        self,
-        state_root: &Path,
-        request: ExternalStart,
-        cancellation: CancellationToken,
+
+/// What tells the two reviewers apart: the process each speaks to, and how
+/// it runs and recovers a turn. The checkout, the private native state and
+/// the revision that binds them to an attempt are shared, below.
+#[async_trait::async_trait]
+trait Reviewer: Send + Sync {
+    fn state_root(&self) -> &Path;
+    fn version(&self) -> &'static str;
+    /// The fingerprint of the configuration its process reports, probed in
+    /// `scratch`.
+    async fn configuration(&self, scratch: &NativeState) -> Result<String>;
+    async fn turn(
+        &self,
+        state: &NativeState,
+        checkout: &Checkout,
+        start: &ExternalStart,
+        stop: CancellationToken,
         events: mpsc::Sender<ExternalEvent>,
-    ) -> ExternalOutcome {
-        let prepare = async {
-            ensure!(
-                !request.run_id.is_empty() && !request.attempt_id.is_empty() && request.fence > 0,
-                "invalid dispatch binding"
-            );
-            ensure!(
-                request.prompt.len() <= 512 * 1024,
-                "external prompt exceeds disclosure limit"
-            );
-            let (checkout, rev) = self.prepare(state_root, &request.workspace).await?;
-            ensure!(
-                rev == request.profile_rev,
-                "harness profile, credentials or checkout changed"
-            );
-            let state = if let Some(binding) = &request.resume {
-                ensure!(
-                    binding.profile_rev == rev,
-                    "native history disclosure scope changed"
-                );
-                NativeState::reopen(state_root, binding)?
-            } else {
-                let id = hash(serde_json::to_vec(&(
-                    &request.run_id,
-                    &request.attempt_id,
-                    request.fence,
-                ))?);
-                NativeState::create(state_root, &id)?
-            };
-            anyhow::Ok((checkout, state))
+    ) -> DriverOutcome;
+    async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>>;
+}
+
+async fn prepare(reviewer: &impl Reviewer, workspace: &Path) -> Result<(Checkout, String)> {
+    let checkout = Checkout::open(workspace)
+        .await
+        .context("a fixed readable Git checkout is required")?;
+    let tmp = tempfile::tempdir_in(NativeState::parent(reviewer.state_root())?)?;
+    let scratch = NativeState {
+        id: String::new(),
+        root: tmp.path().to_owned(),
+        cwd: tmp.path().to_owned(),
+    };
+    let config = reviewer.configuration(&scratch).await?;
+    let revision = revision(reviewer.version(), &checkout, &config)?;
+    Ok((checkout, revision))
+}
+
+fn revision(version: &str, checkout: &Checkout, config: &str) -> Result<String> {
+    let meta = checkout.root.metadata()?;
+    Ok(hash(serde_json::to_vec(&(
+        PROTOCOL_REV,
+        version,
+        config,
+        &checkout.root,
+        meta.dev(),
+        meta.ino(),
+        &checkout.commit,
+    ))?))
+}
+
+async fn probe(reviewer: &impl Reviewer, target: &ProbeTarget<'_>) -> Probe {
+    let prepared = match target.workspace {
+        Some(workspace) => prepare(reviewer, workspace).await,
+        None => Err(anyhow::anyhow!("missing workspace grant")),
+    };
+    match prepared {
+        Ok((checkout, profile_rev)) => Probe {
+            available: true,
+            version: reviewer.version().into(),
+            reason: None,
+            profile_rev,
+            checkout_rev: Some(checkout.commit),
+            model: None,
+        },
+        Err(e) => Probe {
+            available: false,
+            version: reviewer.version().into(),
+            reason: Some(e.to_string()),
+            profile_rev: String::new(),
+            checkout_rev: None,
+            model: None,
+        },
+    }
+}
+
+async fn run(reviewer: &impl Reviewer, turn: DriverTurn<'_>) -> DriverOutcome {
+    let DriverInput::Disclosed { package, resume, stop, events } = turn.input else {
+        return DriverOutcome::NotStarted {
+            reason: "a pinned-checkout reviewer takes only disclosed text".into(),
         };
-        let (checkout, state) = match tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => return ExternalOutcome::Cancelled,
-            result = prepare => result
-        } {
-            Ok(v) => v,
-            Err(e) => {
-                return ExternalOutcome::NotStarted {
-                    reason: e.to_string(),
-                }
-            }
+    };
+    let (Some(workspace), Some(profile_rev)) = (&turn.decision.workspace, &turn.decision.profile_rev) else {
+        return DriverOutcome::NotStarted {
+            reason: "checkout or profile revision missing".into(),
         };
-        match self {
-            Self::Codex => codex::run(&state, &checkout, &request, cancellation, events).await,
-            Self::ClaudeCode => {
-                claude::run(&state, &checkout, &request, cancellation, events).await
+    };
+    let request = ExternalStart {
+        attempt_id: turn.key.attempt_id.clone(),
+        run_id: turn.key.run_id.clone(),
+        fence: turn.key.fence,
+        profile_rev: profile_rev.clone(),
+        workspace: workspace.clone(),
+        prompt: package.prompt.clone(),
+        resume,
+    };
+    let state_root = reviewer.state_root();
+    let setup = async {
+        ensure!(
+            !request.run_id.is_empty() && !request.attempt_id.is_empty() && request.fence > 0,
+            "invalid dispatch binding"
+        );
+        ensure!(
+            request.prompt.len() <= 512 * 1024,
+            "external prompt exceeds disclosure limit"
+        );
+        let (checkout, rev) = prepare(reviewer, &request.workspace).await?;
+        ensure!(
+            rev == request.profile_rev,
+            "harness profile, credentials or checkout changed"
+        );
+        let state = if let Some(binding) = &request.resume {
+            ensure!(
+                binding.profile_rev == rev,
+                "native history disclosure scope changed"
+            );
+            NativeState::reopen(state_root, binding)?
+        } else {
+            let id = hash(serde_json::to_vec(&(
+                &request.run_id,
+                &request.attempt_id,
+                request.fence,
+            ))?);
+            NativeState::create(state_root, &id)?
+        };
+        anyhow::Ok((checkout, state))
+    };
+    let (checkout, state) = match tokio::select! {
+        biased;
+        _ = stop.cancelled() => return DriverOutcome::Cancelled,
+        result = setup => result
+    } {
+        Ok(v) => v,
+        Err(e) => {
+            return DriverOutcome::NotStarted {
+                reason: e.to_string(),
             }
         }
+    };
+    reviewer.turn(&state, &checkout, &request, stop, events).await
+}
+
+async fn observe(reviewer: &impl Reviewer, attempt: &AttemptRecord) -> Option<DriverOutcome> {
+    let (Some(binding), Some(workspace)) = (&attempt.native, &attempt.scope.workspace) else {
+        return None;
+    };
+    let result = async {
+        let (_, rev) = prepare(reviewer, workspace).await?;
+        ensure!(
+            rev == binding.profile_rev,
+            "bound checkout or profile changed"
+        );
+        let state = NativeState::reopen(reviewer.state_root(), binding)?;
+        reviewer.recover(&state, binding).await
     }
-    pub async fn observe(
-        self,
-        state_root: &Path,
-        workspace: &Path,
-        binding: &NativeBinding,
-    ) -> Option<ExternalOutcome> {
-        let result = async {
-            let (_, rev) = self.prepare(state_root, workspace).await?;
-            ensure!(
-                rev == binding.profile_rev,
-                "bound checkout or profile changed"
-            );
-            let state = NativeState::reopen(state_root, binding)?;
-            match self {
-                Self::Codex => codex::observe(&state, binding).await,
-                Self::ClaudeCode => claude::observe(&state, binding).await,
-            }
-        }
-        .await;
-        result.ok().flatten()
-    }
+    .await;
+    result.ok().flatten()
 }
 
 fn terminal_text(text: &str) -> Result<String> {

@@ -476,17 +476,31 @@ async fn start_services<B: Bundle>(
 
 
     let budget = &config.agents.run_budget;
+    // The harness drivers this daemon was built with: the builtin, and the
+    // external reviewers `disabledHarnesses` may turn off.
+    let state_dir = PathBuf::from(&paths.state_dir);
+    let drivers = crate::harness::Drivers::new(
+        Arc::new(crate::harness::BuiltinDriver::new(
+            ledger.clone(),
+            llm_router.clone(),
+            agents.default_features(),
+        )),
+        [
+            Arc::new(crate::harness::CodexDriver::new(state_dir.clone())) as Arc<dyn crate::harness::HarnessDriver>,
+            Arc::new(crate::harness::ClaudeSdkDriver::new(state_dir)),
+        ],
+        &config.disabled_harnesses,
+    )?;
     let harness = crate::harness::AttemptCoordinator::new(
         store.clone(),
         ledger.clone(),
-        PathBuf::from(&paths.state_dir),
+        drivers,
         sandbox.root().into(),
         agents.default_features(),
         budget.max_total_tokens.is_some()
             || budget.max_model_iterations.is_some()
             || budget.max_duration_secs.is_some(),
         format_standing_orders(&config.standing_orders),
-        &config.disabled_harnesses,
     );
     harness.configure(
         llm_router.clone(),
