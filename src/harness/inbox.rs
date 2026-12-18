@@ -520,6 +520,25 @@ pub(crate) fn entered_run(state: &StateStore, session: &str, message_id: &str) -
     })
 }
 
+/// Releases a claimed input whose run never started, so the inputs behind it can start.
+/// It reads as withdrawn and will not run; an input that entered its run is left alone.
+pub(crate) fn abandon_start(state: &StateStore, session: &str, message_id: &str) -> Result<()> {
+    cas_session(state, session, "input start release changed repeatedly", |q, q_rev| {
+        let Some(pos) = q.queue.iter().position(|p| p.message_id == message_id) else {
+            return Ok((Some(()), vec![]));
+        };
+        let (mut row, rev) = read(state, session, message_id)?.context("missing claimed input")?;
+        if !matches!(row.receipt.delivery, Delivery::Turn { .. }) {
+            return Ok((Some(()), vec![]));
+        }
+        row.receipt.delivery = Delivery::Withdrawn;
+        row.model.clear();
+        row.canonical.clear();
+        q.queue.remove(pos);
+        Ok((Some(()), vec![put(id_key(session, message_id), &row, rev)?, put(queue_key(session), &*q, q_rev)?]))
+    })
+}
+
 /// Called before opening daemon ingress; only claims without a created Run return to pending.
 pub(crate) fn recover_claim(state: &StateStore, row: &InputEnvelope, run_exists: bool) -> Result<()> {
     let r = &row.receipt;

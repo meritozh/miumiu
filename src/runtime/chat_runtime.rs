@@ -688,6 +688,7 @@ impl SessionAgent {
         mut change: tokio::sync::watch::Receiver<u64>,
     ) -> anyhow::Result<()> {
         use crate::harness::inbox::{self, Claim};
+        let (session, message) = (input.receipt.session_id.clone(), input.receipt.message_id.clone());
         loop {
             let guard = tokio::select! {
                 biased;
@@ -711,8 +712,13 @@ impl SessionAgent {
                     prepared.bind_human_input(human);
                     self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
                     let result = self.run_prepared_locked(prepared, input.model, guard).await;
-                    if result.is_ok() {
-                        inbox::clear_payload(&self.store.shared_state(), &input.receipt)?;
+                    match &result {
+                        Ok(()) => inbox::clear_payload(&self.store.shared_state(), &input.receipt)?,
+                        Err(error) => {
+                            if let Err(release) = inbox::abandon_start(&self.store.shared_state(), &session, &message) {
+                                return Err(release.context(format!("releasing the session queue after: {error:#}")));
+                            }
+                        }
                     }
                     self.wake_input_waiters();
                     return result;
@@ -1969,6 +1975,56 @@ mod tests {
             Arc::new(std::sync::OnceLock::new()),
             Arc::new(crate::features::standard_snapshot()),
         )
+    }
+
+    fn queued_input(
+        runtime: &Runtime,
+        session: &str,
+        id: &str,
+        text: &str,
+        kind: RunKind,
+    ) -> crate::harness::inbox::InputEnvelope {
+        let parts = vec![ChatContentPart::text(text)];
+        let mut run = RunContext::chat(session, runtime.feature_snapshot());
+        run.kind = kind;
+        let admission = crate::runtime::chat_requests::ChatRequestReceipt {
+            schema_version: 1,
+            session_id: session.into(),
+            message_id: format!("msg-{id}"),
+            request_id: format!("req-{id}"),
+            run,
+            content_digest: crate::runtime::chat_requests::content_digest(&parts, &parts).unwrap(),
+        };
+        crate::harness::inbox::enqueue(
+            crate::daemon::HumanMessageOrigin::for_test(),
+            &runtime.store.shared_state(),
+            crate::harness::inbox::InputKind::Followup,
+            admission,
+            parts.clone(),
+            parts,
+            Default::default(),
+        )
+        .unwrap()
+        .record
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_fails_before_its_run_starts_does_not_block_the_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&temp).await;
+        let session = test_session(&runtime, "s", MockMode::Ok { emit_tools: false, capture_prompt: None, answer: None });
+        // RunEngine::begin refuses a Work-kind run, after the input has been claimed.
+        let failing = queued_input(&runtime, "s", "1", "first", RunKind::Work);
+        let next = queued_input(&runtime, "s", "2", "second", RunKind::Chat);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let run = |input: crate::harness::inbox::InputEnvelope| {
+            session.run_queued(session.restore_queued(&input), input, stop.clone(), session.subscribe_queue())
+        };
+        assert!(run(failing).await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(20), run(next))
+            .await
+            .expect("the failed request kept the head of the queue")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
