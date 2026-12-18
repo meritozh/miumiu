@@ -369,8 +369,13 @@ pub struct GraphRun {
     /// which cannot be resumed automatically.
     #[serde(default)]
     pub tool_snapshot_digest: String,
+    /// The parent graph run, for nested graphs. Never a chat or agent run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run_id: Option<String>,
+    /// The run whose conversation turn this graph's history records continue:
+    /// the chat, agent-node or tool run that invoked the graph. Work graphs have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoking_run_id: Option<String>,
     pub active_plan_revision: u32,
     pub status: GraphRunStatus,
     pub inputs: Value,

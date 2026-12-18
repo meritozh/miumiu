@@ -44,6 +44,8 @@ pub struct GraphRunRequest {
     pub session_id: String,
     pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
+    /// See [`GraphRun::invoking_run_id`].
+    pub invoking_run_id: Option<String>,
     pub graph: GraphDefinition,
     pub inputs: Value,
 }
@@ -59,6 +61,7 @@ impl GraphRunRequest {
             session_id: session_id.into(),
             topic_id: None,
             parent_run_id: None,
+            invoking_run_id: None,
             graph,
             inputs,
         }
@@ -279,6 +282,7 @@ impl GraphEngine {
             feature_digest: features.digest,
             tool_snapshot_digest: tool_snapshot_digest(contracts),
             parent_run_id: request.parent_run_id,
+            invoking_run_id: request.invoking_run_id,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: request.inputs,
@@ -1450,6 +1454,7 @@ impl GraphEngine {
                 let request = NodeExecutionRequest {
                     execution_id: attempt.execution.execution_id.clone(),
                     run_id: attempt.run.run_id.clone(),
+                    invoking_run_id: attempt.run.invoking_run_id.clone(),
                     session_id: attempt.run.session_id.clone(),
                     topic_id: attempt.run.topic_id,
                     plan_revision: attempt.run.active_plan_revision,
@@ -2237,7 +2242,8 @@ fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
         run_id: run.run_id.clone(),
         session_id: run.session_id.clone(),
         topic_id: run.topic_id,
-        parent_run_id: run.parent_run_id.clone(),
+        // History lineage follows the invoking run, not the parent graph.
+        parent_run_id: run.invoking_run_id.clone(),
         step_id: 0,
         profile_id: run.profile_id.clone(),
         profile_revision: run.profile_revision,

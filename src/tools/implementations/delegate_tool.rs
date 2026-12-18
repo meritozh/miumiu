@@ -53,6 +53,14 @@ impl ToolHandler for DelegateToolHandler {
             .map(|run| run.session_id.clone())
             .unwrap_or_else(|| format!("delegate:{}", uuid::Uuid::new_v4()));
         let topic_id = context.run.as_ref().and_then(|run| run.topic_id);
+        // The child's history continues the turn this delegate call is recorded in.
+        // A graph leaf records under its graph run, which continues its own invoking
+        // run's turn; any other caller owns the turn it runs in.
+        let invoking_run_id = if context.graph.is_some() {
+            context.run.as_ref().and_then(|run| run.parent_run_id.clone())
+        } else {
+            context.run_id().map(str::to_owned)
+        };
         let request = GraphRunRequest {
             context: Default::default(),
             run_id: None,
@@ -68,6 +76,7 @@ impl ToolHandler for DelegateToolHandler {
             } else {
                 None
             },
+            invoking_run_id,
             graph,
             inputs: json!({"task": task, "label": label}),
         };

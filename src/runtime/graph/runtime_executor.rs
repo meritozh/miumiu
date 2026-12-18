@@ -122,10 +122,7 @@ impl RuntimeGraphExecutor {
         let run = execution
             .as_ref()
             .map(|e| e.run().clone())
-            .unwrap_or_else(|| {
-                RunContext::external(&request.session_id, &request.run_id, features)
-                    .with_topic(request.topic_id)
-            });
+            .unwrap_or_else(|| graph_history_run(request, features));
         let context = ToolInvocationContext::new(feature_scope, features)
             .with_run(run)
             .with_execution(execution)
@@ -169,8 +166,7 @@ impl RuntimeGraphExecutor {
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
-        let run = RunContext::external(&request.session_id, &request.run_id, &self.feature_snapshot)
-            .with_topic(request.topic_id);
+        let run = graph_history_run(request, &self.feature_snapshot);
         let (prefix, sources) = if let Some(context) = self
             .context
             .as_ref()
@@ -348,6 +344,16 @@ impl RuntimeGraphExecutor {
     }
 }
 
+/// The identity under which a graph run's own history is written: the graph run,
+/// with the run that invoked it as its history parent, so its records continue
+/// that run's conversation turn.
+fn graph_history_run(request: &NodeExecutionRequest, features: &FeatureSnapshot) -> RunContext {
+    let mut run = RunContext::external(&request.session_id, &request.run_id, features)
+        .with_topic(request.topic_id);
+    run.parent_run_id = request.invoking_run_id.clone();
+    run
+}
+
 pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
     snapshot
         .list_tools()
@@ -393,8 +399,7 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let run = RunContext::external(&request.session_id, &request.run_id, &self.feature_snapshot)
-            .with_topic(request.topic_id);
+        let run = graph_history_run(&request, &self.feature_snapshot);
         let call_id = request.execution_id.clone();
         let name = match &request.node.kind {
             NodeKind::Tool { tool_name, .. } => tool_name.clone(),
@@ -1013,7 +1018,7 @@ mod tests {
 
         async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
             let output = self.executor().execute(NodeExecutionRequest {
-                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), session_id: "recall-session".into(), topic_id: None,
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: None, session_id: "recall-session".into(), topic_id: None,
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -1045,7 +1050,7 @@ mod tests {
             let input = json!({"request":{"command": "inspect", "pin": source}});
             let node = json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"});
             let out = f.executor().execute(NodeExecutionRequest {
-                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), session_id: run.session_id.clone(), topic_id: run.topic_id,
+                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), invoking_run_id: None, session_id: run.session_id.clone(), topic_id: run.topic_id,
                 plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input, attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -1076,11 +1081,76 @@ mod tests {
         f.model.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
         let node = json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"});
         let failure = f.executor().execute(NodeExecutionRequest {
-            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), session_id: "fail-session".into(), topic_id: None,
+            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), invoking_run_id: None, session_id: "fail-session".into(), topic_id: None,
             plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
             input: json!({}), attempt: 1, idempotency_key: None,
         }).await.unwrap_err();
         assert_eq!((failure.code.as_str(), failure.effect_unknown, failure.effect_may_have_started), ("delegate_before_tools", false, false));
+    }
+
+    /// A chat turn's delegate call runs a child graph whose leaf records continue
+    /// the chat turn, while the agent node opens its own turn under the graph.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_turn_delegates_and_the_child_graph_continues_its_turn() {
+        use crate::runtime::conversation::ConversationTurnRecord;
+        use crate::tools::implementations::delegate_tool::DelegateToolHandler;
+        use crate::tools::types::ToolHandler;
+        let f = Fixture::new(crate::features::standard_snapshot(), false).await;
+        let engine = Arc::new(
+            super::super::engine::GraphEngine::new(
+                super::super::GraphStore::new(f.context.runtime.clone()),
+                Arc::new(f.executor()),
+            )
+            .with_context(f.context.clone()),
+        );
+        let run = RunContext::chat("delegate-session", &f.features);
+        let record = ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Chat, "delegate it");
+        let turn = f
+            .context
+            .begin_turn(run.clone(), vec![ChatContentPart::text("delegate it")], record, None)
+            .await
+            .unwrap();
+        let arguments = json!({"task": QUERY});
+        turn.emit(AgentEvent::ToolStart {
+            tool_name: "delegate".into(),
+            tool_call_id: "delegate-call".into(),
+            arguments: arguments.clone(),
+            effect_contract: ToolEffectContract::non_idempotent_write(),
+            memory_exposure: MemoryExposureContract::none(),
+        })
+        .await
+        .unwrap();
+        let handler = DelegateToolHandler { graph_engine: Arc::downgrade(&engine), system_prompt: "test".into() };
+        let invocation = ToolInvocationContext::new(FeatureScopeId::GLOBAL, &f.features).with_run(run.clone());
+        let output = handler.execute(&arguments, &invocation).await.unwrap();
+        assert_eq!(output["output"], ANSWER);
+        turn.emit(AgentEvent::ToolEnd {
+            tool_name: "delegate".into(),
+            tool_call_id: "delegate-call".into(),
+            result: output.to_string(),
+            success: true,
+            outcome: ToolOutcome::Succeeded,
+            error: None,
+        })
+        .await
+        .unwrap();
+
+        let graph_id = output["childRunId"].as_str().unwrap();
+        let graph = engine.store().get_run(graph_id).unwrap().unwrap().value;
+        assert_eq!((graph.invoking_run_id.as_deref(), graph.parent_run_id.as_deref()), (Some(run.run_id.as_str()), None));
+        let history = f.context.history(&run.session_id, 0, 100).await.unwrap().entries;
+        let leaf_calls: Vec<_> = history
+            .iter()
+            .filter(|h| h.provenance.run.as_deref() == Some(graph_id))
+            .filter(|h| matches!(h.history.as_ref().map(|e| &e.kind), Some(HistoryKind::ToolCall { .. } | HistoryKind::ToolResult { .. })))
+            .collect();
+        assert_eq!(leaf_calls.len(), 2);
+        assert!(leaf_calls.iter().all(|h| h.provenance.parent_run.as_deref() == Some(run.run_id.as_str())));
+        let agent_input = history
+            .iter()
+            .find(|h| h.history.as_ref().is_some_and(|e| e.kind == HistoryKind::UserMessage) && h.provenance.run.as_deref() != Some(run.run_id.as_str()))
+            .expect("the agent node opens its own turn");
+        assert_eq!(agent_input.provenance.parent_run.as_deref(), Some(graph_id));
     }
 
     #[test]
