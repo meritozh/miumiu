@@ -275,12 +275,15 @@ async fn run_chat(
     Ok(())
 }
 
-fn print_service_status(ok: bool, yes: &str, no: &str, pid: Option<u32>, reason: Option<String>) {
+/// Prints the outcome; a failed start or stop is an error so the exit code shows it.
+fn report_service_status(ok: bool, yes: &str, no: &str, pid: Option<u32>, reason: Option<String>) -> Result<()> {
+    let reason = reason.map(|r| format!(": {r}")).unwrap_or_default();
     match (ok, pid) {
         (true, Some(pid)) => println!("{yes} (pid: {pid})"),
         (true, None) => println!("{yes}"),
-        (false, _) => println!("{no}{}", reason.map(|r| format!(": {r}")).unwrap_or_default()),
+        (false, _) => anyhow::bail!("{no}{reason}"),
     }
+    Ok(())
 }
 
 async fn run_service(subcommand: ServiceCommands) -> Result<()> {
@@ -293,16 +296,28 @@ async fn run_service(subcommand: ServiceCommands) -> Result<()> {
     match subcommand {
         ServiceCommands::Status => {
             let s = service::service_status(&paths);
-            print_service_status(s.running, "running", "not running", s.pid, None);
+            match (s.running, s.pid) {
+                (true, Some(pid)) => println!("running (pid: {pid})"),
+                (true, None) => println!("running"),
+                (false, _) => println!("not running"),
+            }
         }
         ServiceCommands::Start { foreground: true } => service::run_foreground(paths).await?,
         ServiceCommands::Start { foreground: false } => {
             let s = service::service_start(&paths).await;
-            print_service_status(s.started, "started", "not started", s.pid, s.reason);
+            if s.was_running {
+                report_service_status(true, "already running", "", s.pid, None)?;
+            } else {
+                report_service_status(s.started, "started", "not started", s.pid, s.reason)?;
+            }
         }
         ServiceCommands::Stop => {
             let s = service::service_stop(&paths).await;
-            print_service_status(s.stopped, "stopped", "not stopped", s.pid, s.reason);
+            if s.was_not_running {
+                println!("{}", s.reason.as_deref().unwrap_or("not running"));
+            } else {
+                report_service_status(s.stopped, "stopped", "not stopped", s.pid, s.reason)?;
+            }
         }
     }
     Ok(())

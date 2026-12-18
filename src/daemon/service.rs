@@ -43,12 +43,16 @@ pub struct ServiceStatusResult {
 
 pub struct ServiceStartResult {
     pub started: bool,
+    /// A daemon was already running, so none was started; `started` is false.
+    pub was_running: bool,
     pub pid: Option<u32>,
     pub reason: Option<String>,
 }
 
 pub struct ServiceStopResult {
     pub stopped: bool,
+    /// Nothing was running, so there was nothing to stop; `stopped` is false.
+    pub was_not_running: bool,
     pub pid: Option<u32>,
     pub reason: Option<String>,
 }
@@ -68,14 +72,25 @@ pub fn service_status(paths: &RuntimePaths) -> ServiceStatusResult {
 }
 
 pub async fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
+    let status = service_status(paths);
+    if status.running {
+        return ServiceStartResult {
+            started: false,
+            was_running: true,
+            pid: status.pid,
+            reason: Some("already running".into()),
+        };
+    }
     match try_start(paths).await {
         Ok(pid) => ServiceStartResult {
             started: true,
+            was_running: false,
             pid: Some(pid),
             reason: None,
         },
         Err((pid, reason)) => ServiceStartResult {
             started: false,
+            was_running: false,
             pid,
             reason: Some(reason),
         },
@@ -83,10 +98,6 @@ pub async fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
 }
 
 async fn try_start(paths: &RuntimePaths) -> Result<u32, (Option<u32>, String)> {
-    let status = service_status(paths);
-    if status.running {
-        return Err((status.pid, "already running".into()));
-    }
     // The daemon would refuse these stores too, but only its log would say why.
     crate::runtime::state_reset::check_store_formats(paths).map_err(|e| (None, format!("{e:#}")))?;
     let daemon_port = crate::runtime::config::load_daemon_config(paths)
@@ -172,6 +183,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     let Some(pid) = read_pid_file(pid_path) else {
         return ServiceStopResult {
             stopped: false,
+            was_not_running: true,
             pid: None,
             reason: Some("not running".into()),
         };
@@ -180,6 +192,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
         try_remove_pid_file_if_matches(pid_path, pid);
         return ServiceStopResult {
             stopped: false,
+            was_not_running: true,
             pid: Some(pid),
             reason: Some("not running (stale pid file removed)".into()),
         };
@@ -187,6 +200,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
         return ServiceStopResult {
             stopped: false,
+            was_not_running: false,
             pid: Some(pid),
             reason: Some(format!(
                 "cannot signal daemon {pid}: {}",
@@ -201,6 +215,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
             try_remove_pid_file_if_matches(pid_path, pid);
             return ServiceStopResult {
                 stopped: true,
+                was_not_running: false,
                 pid: Some(pid),
                 reason: None,
             };
@@ -214,6 +229,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     if is_pid_alive(pid) {
         return ServiceStopResult {
             stopped: false,
+            was_not_running: false,
             pid: Some(pid),
             reason: Some(format!("process {pid} survived SIGKILL")),
         };
@@ -221,6 +237,7 @@ pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {
     try_remove_pid_file_if_matches(pid_path, pid);
     ServiceStopResult {
         stopped: true,
+        was_not_running: false,
         pid: Some(pid),
         reason: None,
     }
