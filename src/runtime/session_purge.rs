@@ -42,6 +42,55 @@ fn confirmation_digest(session: &str, position: u64, memories: &[MemoryView]) ->
     blake3::hash(facts.to_string().as_bytes()).to_hex().to_string()
 }
 
+/// What keeps a chat session from ending, by purge or by expiry: a turn
+/// still open in it, a Work it authorized that has not ended, a workflow run
+/// in it still going, and the daemon's default session itself.
+pub(crate) struct SessionEndGuard {
+    context: Arc<ContextCoordinator>,
+    store: Arc<RuntimeStore>,
+    #[cfg(feature = "feature-work")]
+    work: Option<Arc<crate::work::WorkRuntime>>,
+    default_session: String,
+}
+
+impl SessionEndGuard {
+    pub(crate) fn new(
+        context: Arc<ContextCoordinator>,
+        store: Arc<RuntimeStore>,
+        #[cfg(feature = "feature-work")] work: Option<Arc<crate::work::WorkRuntime>>,
+        default_session: String,
+    ) -> Self {
+        Self {
+            context,
+            store,
+            #[cfg(feature = "feature-work")]
+            work,
+            default_session,
+        }
+    }
+
+    pub(crate) async fn blockers(&self, session: &str) -> anyhow::Result<Vec<PurgeBlocker>> {
+        let mut blockers: Vec<PurgeBlocker> = self
+            .context
+            .open_runs(session)
+            .await?
+            .into_iter()
+            .map(|run_id| PurgeBlocker::OpenTurn { run_id })
+            .collect();
+        if session == self.default_session {
+            blockers.push(PurgeBlocker::DefaultSession);
+        }
+        #[cfg(feature = "feature-work")]
+        if let Some(work) = &self.work {
+            let works = work.unfinished_authorized_by(session)?;
+            blockers.extend(works.into_iter().map(|id| PurgeBlocker::Work { work_id: id.to_string() }));
+        }
+        let graphs = GraphStore::new(self.store.clone()).unfinished_runs(session)?;
+        blockers.extend(graphs.into_iter().map(|run| PurgeBlocker::GraphRun { run_id: run.run_id }));
+        Ok(blockers)
+    }
+}
+
 /// Where a chat session has copies outside mmdb.
 pub(crate) struct SessionCopies {
     store: Arc<RuntimeStore>,
@@ -132,6 +181,16 @@ impl SessionSweeper {
 }
 
 impl Runtime {
+    fn session_end_guard(&self) -> SessionEndGuard {
+        SessionEndGuard::new(
+            self.context.clone(),
+            self.store.clone(),
+            #[cfg(feature = "feature-work")]
+            self.work().ok().cloned(),
+            self.default_session().session_id().to_owned(),
+        )
+    }
+
     /// What purging a chat session would do, and the digest that confirms it.
     /// A session removed from the list (`DELETE`) keeps its history, so it can
     /// still be purged.
@@ -143,18 +202,7 @@ impl Runtime {
         if facts.position == 0 && self.store.get_chat_session_summary(session).await?.is_none() {
             return Err(PurgeRefusal::Unknown.into());
         }
-        let mut blockers: Vec<PurgeBlocker> =
-            facts.open_runs.into_iter().map(|run_id| PurgeBlocker::OpenTurn { run_id }).collect();
-        if session == self.default_session().session_id() {
-            blockers.push(PurgeBlocker::DefaultSession);
-        }
-        #[cfg(feature = "feature-work")]
-        if let Ok(work) = self.work() {
-            let works = work.unfinished_authorized_by(session)?;
-            blockers.extend(works.into_iter().map(|id| PurgeBlocker::Work { work_id: id.to_string() }));
-        }
-        let graphs = GraphStore::new(self.store.clone()).unfinished_runs(session)?;
-        blockers.extend(graphs.into_iter().map(|run| PurgeBlocker::GraphRun { run_id: run.run_id }));
+        let blockers = self.session_end_guard().blockers(session).await?;
         let mut forks = Vec::new();
         for (session_id, title) in self.store.forks_of(session)? {
             if !self.context.is_purged(&session_id).await? {

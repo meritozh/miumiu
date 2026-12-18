@@ -12,8 +12,6 @@ pub(crate) struct PurgeFacts {
     pub position: u64,
     /// The memories it would erase, forgotten ones included.
     pub memories: Vec<wire::MemoryView>,
-    /// Runs with a turn still open in it.
-    pub open_runs: Vec<String>,
 }
 
 impl ContextCoordinator {
@@ -41,6 +39,15 @@ impl ContextCoordinator {
                     None => break,
                 }
             }
+            Ok(PurgeFacts { position, memories })
+        })
+        .await
+    }
+
+    /// The runs with a turn still open in `session`.
+    pub(crate) async fn open_runs(&self, session: &str) -> anyhow::Result<Vec<String>> {
+        let session = session.to_owned();
+        self.call(self.access(None, Actor::System), move |store| {
             let mut open_runs = Vec::new();
             let mut after = None;
             loop {
@@ -48,10 +55,9 @@ impl ContextCoordinator {
                 open_runs.extend(page.turns.into_iter().map(|turn| turn.run));
                 match page.next {
                     Some(next) => after = Some(next),
-                    None => break,
+                    None => return Ok(open_runs),
                 }
             }
-            Ok(PurgeFacts { position, memories, open_runs })
         })
         .await
     }
