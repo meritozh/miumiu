@@ -305,28 +305,40 @@ impl Registry {
     /// and the route is.
     pub fn route_trusted(&self, task: TaskType) -> bool {
         let state = self.state.read().expect("registry lock poisoned");
-        let Some(route) = state.routing.get(&task) else {
-            return false;
-        };
-        let Some(chat) = state.routing.get(&TaskType::Chat) else {
-            return true;
-        };
-        let trusted = |provider: &str| {
-            provider == chat.provider
-                || state
-                    .trusted_memory_providers
-                    .iter()
-                    .any(|p| p.as_route_name() == provider)
-        };
-        let mut link = Some(route);
-        while let Some(route) = link {
-            if !trusted(&route.provider) {
-                return false;
-            }
-            link = route.fallback.as_deref();
-        }
-        true
+        state
+            .routing
+            .get(&task)
+            .is_some_and(|route| chain_trusted(&state, route))
     }
+
+    /// [`Self::route_trusted`] for a route that is no task's, such as the
+    /// model a harness profile pins.
+    pub fn chain_trusted(&self, route: &RouteConfig) -> bool {
+        chain_trusted(&self.state.read().expect("registry lock poisoned"), route)
+    }
+}
+
+/// Whether every provider on `route`'s chain is the chat route's provider or
+/// one listed under `llm.memoryInference.trustedProviders`.
+fn chain_trusted(state: &RegistryState, route: &RouteConfig) -> bool {
+    let Some(chat) = state.routing.get(&TaskType::Chat) else {
+        return true;
+    };
+    let trusted = |provider: &str| {
+        provider == chat.provider
+            || state
+                .trusted_memory_providers
+                .iter()
+                .any(|p| p.as_route_name() == provider)
+    };
+    let mut link = Some(route);
+    while let Some(route) = link {
+        if !trusted(&route.provider) {
+            return false;
+        }
+        link = route.fallback.as_deref();
+    }
+    true
 }
 
 fn resolve_locked(

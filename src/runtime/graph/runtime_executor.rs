@@ -533,8 +533,9 @@ pub(crate) async fn run_durable_subagent_turn(
     fallback_run: Option<RunContext>,
     require_nonempty: bool,
 ) -> Result<DurableTurnOutput, DurableTurnError> {
-    // Personal memories go only where the agent's own route may take session content.
-    let personal_trusted = router.agent_route_trusted(config.execution.is_some());
+    // Personal memories go only where the agent's own route may take session
+    // content; a durable turn runs no harness profile, so nothing pins its model.
+    let personal_trusted = router.agent_route_trusted(config.execution.is_some(), None);
     let agent = Agent::new(router, registry, config);
     let mut rx = agent.subscribe();
     let mut context_sources = Vec::new();

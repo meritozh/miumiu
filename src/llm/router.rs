@@ -186,10 +186,19 @@ impl LlmRouter {
         &self.registry
     }
 
-    /// Whether an agent turn, governed by an execution handle or not, routes
-    /// through a provider allowed to receive session content.
-    pub(crate) fn agent_route_trusted(&self, governed: bool) -> bool {
-        self.registry.route_trusted(agent_task(governed))
+    /// Whether an agent turn routes through providers allowed to receive
+    /// session content. The turn takes the route `run_current_route` does: the
+    /// model its harness profile `pinned`, else its task's route, a governed
+    /// execution's (Work) or chat's.
+    pub(crate) fn agent_route_trusted(
+        &self,
+        governed: bool,
+        pinned: Option<&miumiu_contracts::harness::ModelBinding>,
+    ) -> bool {
+        match pinned {
+            Some(binding) => self.registry.chain_trusted(&binding.route()),
+            None => self.registry.route_trusted(agent_task(governed)),
+        }
     }
 
     /// Whether this runtime mounted the provider.
