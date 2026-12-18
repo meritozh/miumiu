@@ -165,10 +165,12 @@ pub(crate) fn render(input: &DistillInput) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
-    changes: Vec<ProposedChange>,
+    changes: Vec<serde_json::Value>,
 }
 
-/// The changes in a model reply: one JSON object, possibly fenced.
+/// The changes in a model reply: one JSON object, possibly fenced, holding
+/// only `changes`. A change that does not match the schema is dropped with
+/// a log line, so one malformed change cannot hold a session back forever.
 pub(crate) fn parse_reply(raw: &str) -> anyhow::Result<Vec<ProposedChange>> {
     let trimmed = raw.trim();
     let unfenced = trimmed
@@ -181,7 +183,14 @@ pub(crate) fn parse_reply(raw: &str) -> anyhow::Result<Vec<ProposedChange>> {
         (Some(start), Some(end)) if start < end => &unfenced[start..=end],
         _ => anyhow::bail!("the distiller's reply holds no JSON object"),
     };
-    Ok(serde_json::from_str::<Reply>(object)?.changes)
+    let mut changes = Vec::new();
+    for (index, change) in serde_json::from_str::<Reply>(object)?.changes.into_iter().enumerate() {
+        match serde_json::from_value(change) {
+            Ok(change) => changes.push(change),
+            Err(error) => tracing::info!(change = index, "dropped a malformed proposed memory change: {error}"),
+        }
+    }
+    Ok(changes)
 }
 
 /// The distiller that asks a model.
@@ -340,7 +349,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reply_parses_fenced_or_bare_and_rejects_unknown_fields() {
+    fn a_reply_parses_fenced_or_bare_and_drops_malformed_changes() {
         let reply = "```json\n{\"changes\": [{\"op\": \"add\", \"class\": \"personal\", \"text\": \"likes tea\", \"sources\": [1]}, {\"op\": \"forget\", \"memory\": \"m2\"}]}\n```";
         assert_eq!(
             parse_reply(reply).unwrap(),
@@ -350,12 +359,15 @@ mod tests {
             ]
         );
         assert_eq!(parse_reply("Here you go: {\"changes\": []}").unwrap(), []);
-        for invalid in [
-            "no json",
-            "{\"changes\": [{\"op\": \"add\", \"class\": \"personal\", \"text\": \"x\", \"sources\": [1], \"why\": \"y\"}]}",
-            "{\"changes\": [{\"op\": \"merge\", \"memory\": \"m1\"}]}",
-            "{\"changes\": [], \"notes\": \"\"}",
-        ] {
+        // A change off the schema is dropped; the others stand.
+        let mixed = r#"{"changes": [
+            {"op": "add", "class": "personal", "text": "x", "sources": [1], "why": "y"},
+            {"op": "merge", "memory": "m1"},
+            {"op": "forget", "memory": 2},
+            {"op": "forget", "memory": "m3"}
+        ]}"#;
+        assert_eq!(parse_reply(mixed).unwrap(), [ProposedChange::Forget { memory: "m3".into() }]);
+        for invalid in ["no json", "{\"changes\": [], \"notes\": \"\"}", "{\"changes\": {}}"] {
             assert!(parse_reply(invalid).is_err(), "{invalid}");
         }
     }

@@ -463,6 +463,8 @@ async fn with_distillation_off_a_decayed_session_expires_and_is_shown_expired() 
     let snapshot = client.session("old").await.unwrap();
     assert!(snapshot.conversations.is_empty() && snapshot.tools.is_empty());
     assert_eq!(snapshot.expired_at_ts, Some(at_ms as u64));
+    // A read that loads the session still answers.
+    assert_eq!(client.list_topics("old").await.unwrap().session_id, "old");
     let listed = client.bootstrap().await.unwrap().sessions;
     let old = listed.iter().find(|s| s.session_id == "old").expect("still listed");
     assert_eq!((old.title.as_str(), old.expired_at_ts), ("My cat is called Tofu", Some(at_ms as u64)));
