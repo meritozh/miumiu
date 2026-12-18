@@ -664,16 +664,10 @@ struct ChatSessions {
     sessions: crate::runtime::chat_runtime::SessionRuntime,
 }
 
-async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> ChatSessions {
-    use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
-    let dir = tempfile::tempdir().unwrap();
-    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
-    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
-    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
-    let body = MemoryBody { class: MemoryClass::Personal, text: PERSONAL.into(), origin: MemoryOrigin::Owner };
-    context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
-        .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
-
+/// A router that sends every request to `model`: the chat and general routes
+/// run it on `openai`, and a profile may pin it on `anthropic`, a provider
+/// nobody trusted.
+fn capture_router(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> Arc<crate::llm::router::LlmRouter> {
     let config: miumiu_contracts::llm::LlmConfig = serde_json::from_value(serde_json::json!({
         "providers": {"openai": {"apiKey": "test-only"}, "anthropic": {"apiKey": "test-only"}},
         "routing": {"chat": {"provider": "openai", "model": "capture"}, "general": {"provider": "openai", "model": "capture"}}
@@ -688,8 +682,20 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
         Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| Ok(model.clone()))
     };
     let providers = [crate::llm::types::ProviderId::OpenAi, crate::llm::types::ProviderId::Anthropic].map(|id| (id, connect()));
-    let router = Arc::new(crate::llm::router::LlmRouter::new(registry, providers));
+    Arc::new(crate::llm::router::LlmRouter::new(registry, providers))
+}
 
+async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> ChatSessions {
+    use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
+    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
+    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
+    let body = MemoryBody { class: MemoryClass::Personal, text: PERSONAL.into(), origin: MemoryOrigin::Owner };
+    context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
+        .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
+
+    let router = capture_router(model);
     let features = crate::features::standard_snapshot();
     let tools = Arc::new(crate::tools::registry::ToolRegistry::new());
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
@@ -819,4 +825,115 @@ async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attemp
         assert_eq!((request.matches(BOARD).count(), request.matches(PERSONAL).count()), (1, 1), "{request}");
         assert!(request.contains("Research B") && !request.contains("Research C"), "{request}");
     }
+}
+
+/// A coordinator routing over the compiled drivers except `disabled`, its
+/// builtin resolving models on `capture_router`. Chat turns run under a hard
+/// model budget when `budget`. Its workspace, `dir/workspace` with a
+/// `review` directory, is no Git checkout.
+fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
+    let store = Arc::new(RuntimeStore::open(dir.join("runtime")).unwrap());
+    let workspace = dir.join("workspace");
+    std::fs::create_dir_all(workspace.join("review")).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let features = crate::features::standard_snapshot();
+    let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
+    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let harness = super::AttemptCoordinator::new(store, ledger, dir.join("state"), workspace, &features, budget, String::new(), disabled);
+    harness.configure(capture_router(model), Arc::new(crate::tools::registry::ToolRegistry::new()), features, false);
+    harness
+}
+
+/// Each candidate as the decision records it, without the time it was probed.
+fn recorded(decision: &RoutingDecision) -> Vec<serde_json::Value> {
+    let candidate = |c| {
+        let mut value = serde_json::to_value(c).unwrap();
+        value.as_object_mut().unwrap().remove("probed_at_ms");
+        value
+    };
+    decision.candidates.iter().map(candidate).collect()
+}
+
+/// A candidate excluded before any probe ran.
+fn excluded(id: &str, profile_rev: &str, reason: &str, detail: &str) -> serde_json::Value {
+    serde_json::json!({
+        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
+        "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
+        "version": env!("CARGO_PKG_VERSION"), "profile_rev": profile_rev,
+        "available": false, "reason": reason, "detail": detail,
+    })
+}
+
+/// Routing admits each driver by the scope it can enforce and records every
+/// candidate it weighed: the builtin runs a chat turn on the chat route; the
+/// external reviewers need a read-only grant for an explicit Git checkout
+/// and no hard model budget, and are probed only once admitted.
+#[tokio::test]
+async fn routing_admits_each_driver_by_the_scope_it_enforces() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let chat = routed(dir.path(), false, &[]).candidates(&HarnessSelection::default()).await;
+    let root = workspace.canonicalize().unwrap();
+    assert_eq!((chat.selected.as_deref(), chat.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
+    let model = json!({"provider": "openai", "model": "capture"});
+    let identity = json!([crate::features::standard_snapshot().digest, null, model, false, false, root, null]);
+    let builtin = json!({
+        "capabilities": {"read_only": false, "controlled_writes": true, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false},
+        "checkout_revision": null, "model": model, "profile": null, "profile_id": "builtin",
+        "version": env!("CARGO_PKG_VERSION"), "profile_rev": blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
+        "available": true, "reason": null, "detail": null,
+    });
+    let review_only = "external review needs a read-only grant for an explicit checkout";
+    assert_eq!(recorded(&chat), [
+        builtin,
+        excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
+        excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
+    ]);
+
+    // A read-only review of a directory that is no Git checkout: the builtin
+    // has no baseline to pin, and each reviewer's probe finds no checkout.
+    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let no_baseline = "the requested checkout has no verifiable Git baseline";
+    let unprobed = |id: &str, version: &str| json!({
+        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
+        "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
+        "version": version, "profile_rev": "",
+        "available": false, "reason": "unavailable", "detail": "a fixed readable Git checkout is required",
+    });
+    let decision = routed(dir.path(), false, &[]).candidates(&review).await;
+    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
+    assert_eq!(decision.workspace, Some(root.join("review")));
+    assert_eq!(recorded(&decision), [
+        excluded("builtin", "builtin-read-v1", "insufficient_isolation", no_baseline),
+        unprobed("claude-code", "claude-agent-sdk/0.3.322"),
+        unprobed("codex", "codex-app-server/0.167.2"),
+    ]);
+
+    // Under a hard model budget no reviewer is admitted, so none is probed.
+    let unenforceable = "this adapter cannot enforce hard model limits";
+    let decision = routed(dir.path(), true, &[]).candidates(&review).await;
+    assert_eq!(recorded(&decision), [
+        excluded("builtin", "builtin-read-v1", "insufficient_isolation", no_baseline),
+        excluded("claude-code", "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded("codex", "builtin-read-v1", "budget_unenforceable", unenforceable),
+    ]);
+}
+
+/// A disabled driver is never a candidate, and its id stays reserved: no
+/// custom profile may take it.
+#[tokio::test]
+async fn a_disabled_driver_keeps_its_id_from_custom_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed(dir.path(), false, &["codex".into(), "claude-code".into()]);
+    let ids = |decision: RoutingDecision| decision.candidates.into_iter().map(|c| c.profile_id).collect::<Vec<_>>();
+    assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin"]);
+    for id in ["builtin", "codex", "claude-code"] {
+        let profile = serde_json::from_value(serde_json::json!({"id": id, "revision": 0})).unwrap();
+        let refused = harness.save_profile(profile).unwrap_err().to_string();
+        assert_eq!(refused, "invalid custom profile id", "{id}");
+    }
+    let reviewer = serde_json::from_value(serde_json::json!({"id": "reviewer", "revision": 0})).unwrap();
+    harness.save_profile(reviewer).unwrap();
+    assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin", "reviewer"]);
 }
