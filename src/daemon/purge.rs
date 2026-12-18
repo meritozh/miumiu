@@ -113,8 +113,7 @@ mod tests {
         let stale = client.purge_session("purge-me", &preview.digest).await.unwrap_err().to_string();
         assert!(stale.contains("409") && stale.contains("preview it again"), "{stale}");
 
-        // The default session is never purged; an unknown one is not found.
-        assert!(client.purge_preview("default").await.unwrap().blockers.contains(&PurgeBlocker::DefaultSession));
+        // An unknown session is not found.
         assert!(client.purge_preview("never-was").await.unwrap_err().to_string().contains("404"));
 
         // The distiller's rows of the session go with it; another session's stay.
@@ -153,6 +152,61 @@ mod tests {
         let state = runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.turn(&session, &chat_run)).await.unwrap();
         assert!(matches!(state, Some(TurnState::Closed(summary)) if summary.outcome.error.is_none()));
         runtime.shutdown(Duration::from_millis(100)).await.unwrap();
+    }
+
+    /// The default session ends like any other. The next request for it gets
+    /// a fresh one, and an ended one is never handed out again, also after a
+    /// restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_session_is_replaced_once_purged_or_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let first = client.bootstrap().await.unwrap().default_session_id;
+        assert!(first.starts_with("chat-"));
+        let run = RunContext::chat(&first, runtime.feature_snapshot());
+        runtime.context.append_once(&run, "said".into(), mmdb::context::HistoryKind::Notice, json!({"said": "hi"})).await.unwrap();
+
+        // Purged: it is gone, and a fresh session takes its place.
+        let preview = client.purge_preview(&first).await.unwrap();
+        assert!(preview.blockers.is_empty());
+        client.purge_session(&first, &preview.digest).await.unwrap();
+        let boot = client.bootstrap().await.unwrap();
+        let second = boot.default_session_id;
+        assert!(second != first && second.starts_with("chat-"));
+        assert!(boot.sessions.iter().any(|s| s.session_id == second));
+        assert!(boot.sessions.iter().all(|s| s.session_id != first));
+        assert!(client.session(&first).await.unwrap_err().to_string().contains("404"));
+
+        // Expired: it takes no message, and a fresh session takes its place.
+        let expiring = second.clone();
+        runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.expire_session(&expiring)).await.unwrap();
+        let third = client.bootstrap().await.unwrap().default_session_id;
+        assert!(third != second && third != first);
+        let message = crate::daemon::client::ChatSubmission::new("hello?".into(), "hello?".into());
+        let refused = client.submit_chat(&second, &message).await.err().expect("refused").to_string();
+        assert!(refused.contains("409"), "{refused}");
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) > 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the server lets go of the runtime");
+        drop(runtime);
+
+        // After a restart the default is still the third; neither ended one comes back.
+        let runtime = standard_runtime(&dir).await;
+        let boot = crate::daemon::server::build_bootstrap(&runtime).await.unwrap();
+        assert_eq!(boot.default_session_id, third);
+        assert!(boot.sessions.iter().all(|s| s.session_id != first));
+        assert!(boot.sessions.iter().any(|s| s.session_id == second && s.expired_at_ts.is_some()));
+        assert!(runtime.store.state().get("runtime.chat_sessions", &first).unwrap().is_none());
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     /// A session removed from the list keeps its history and can still be

@@ -540,7 +540,7 @@ async fn an_unfinished_work_keeps_the_session_that_authorized_it_from_expiring()
         crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state()),
         crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state()),
     );
-    let guard = SessionEndGuard::new(context.clone(), f.runtime.clone(), Some(work.clone()), "default".into());
+    let guard = SessionEndGuard::new(context.clone(), f.runtime.clone(), Some(work.clone()));
     let expirer = SessionExpirer::new(guard, sessions, SessionSweeper::new(context.clone(), copies));
 
     let blocked = expirer.expire("front", None).await.unwrap();

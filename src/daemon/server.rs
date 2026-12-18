@@ -2757,6 +2757,7 @@ mod tests {
     async fn large_tool_and_text_sse_keep_completion_and_exact_original_pages() {
         use crate::tools::types::ToolEffectContract;
         let (temp, runtime) = transport_test_runtime().await;
+        runtime.try_create_session("main").await.unwrap();
         let original = "原文\n".repeat(300_000);
         assert!(original.len() > 2 * 1024 * 1024);
         std::fs::write(temp.path().join("large.txt"), &original).unwrap();
@@ -2764,14 +2765,14 @@ mod tests {
         let read: ToolExecuteResponse = original_server
             .client
             .post_json("/v1/tools/execute", &ToolExecuteRequest {
-                operation_id: "large-read".into(), session_id: "default".into(),
+                operation_id: "large-read".into(), session_id: "main".into(),
                 tool: "read".into(), input: json!({ "path": "large.txt" }),
             })
             .await
             .unwrap();
         assert!(read.result.success && read.result.output["content"] == original && read.result.output["truncated"] == false);
         // The direct call was a turn of its own: its result closed it.
-        match runtime.context.turn_state("default", "large-read").await.unwrap() {
+        match runtime.context.turn_state("main", "large-read").await.unwrap() {
             Some(mmdb::context::TurnState::Closed(summary)) => {
                 assert_eq!((summary.kind, summary.outcome.status), (mmdb::context::TurnKind::Tool, mmdb::context::TurnStatus::Completed))
             }
@@ -2782,7 +2783,7 @@ mod tests {
         let replayed: ToolExecuteResponse = original_server
             .client
             .post_json("/v1/tools/execute", &ToolExecuteRequest {
-                operation_id: "large-read".into(), session_id: "default".into(),
+                operation_id: "large-read".into(), session_id: "main".into(),
                 tool: "read".into(), input: json!({ "path": "large.txt" }),
             })
             .await
@@ -2794,7 +2795,7 @@ mod tests {
             arguments: json!({ "path": "large.txt", "note": "x".repeat(2 * 1024 * 1024) }),
             effect_contract: ToolEffectContract::read_only(),
         };
-        let run = RunContext::external("default", "transport-sse", runtime.feature_snapshot());
+        let run = RunContext::external("main", "transport-sse", runtime.feature_snapshot());
         runtime
             .context
             .append_marked(&run, mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Tool }, "large-arguments:call".into(), mmdb::context::HistoryKind::ToolCall {
@@ -2828,7 +2829,7 @@ mod tests {
                     for event in events.iter() { sender.send(event.clone()).unwrap(); }
                     Ok(())
                 };
-                tokio::spawn(drive_chat_sse(turn, receiver, tx, "bounded-test", "default", Some(context), None));
+                tokio::spawn(drive_chat_sse(turn, receiver, tx, "bounded-test", "main", Some(context), None));
                 let mut resp = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response();
                 resp.headers_mut().insert(DAEMON_REQUEST_ID_HEADER, HeaderValue::from_static("bounded-test"));
                 resp
@@ -2838,7 +2839,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = DaemonClient::connected_for_test(port, "test-cap-000000000000000000000000".into());
-        let events = match client.submit_chat("default", &ChatSubmission::new("hi".into(), "hi".into())).await.unwrap() {
+        let events = match client.submit_chat("main", &ChatSubmission::new("hi".into(), "hi".into())).await.unwrap() {
             ChatResponse::Stream { mut events, .. } => drain_events(&mut events).await,
             _ => panic!("expected sse stream"),
         };
@@ -3008,9 +3009,10 @@ mod tests {
     #[tokio::test]
     async fn chat_cancel_handler_accepts_an_existing_session() {
         let (_temp, runtime) = transport_test_runtime().await;
+        runtime.try_create_session("main").await.unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(DAEMON_REQUEST_ID_HEADER, HeaderValue::from_static("req-1"));
-        let resp = chat_cancel_handler(State(runtime.clone()), Path("default".into()), headers.clone()).await.unwrap().into_response();
+        let resp = chat_cancel_handler(State(runtime.clone()), Path("main".into()), headers.clone()).await.unwrap().into_response();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         let missing = chat_cancel_handler(State(runtime), Path("does-not-exist".into()), headers).await;
         assert!(matches!(missing, Err(ApiError(StatusCode::NOT_FOUND, _))));
@@ -3023,7 +3025,8 @@ mod tests {
         assert_eq!(boot_resp.status(), StatusCode::OK);
         assert_eq!(boot_resp.headers()[DAEMON_API_VERSION_HEADER].to_str().unwrap(), DAEMON_API_VERSION.to_string());
         let bootstrap: DaemonBootstrap = resp_json(boot_resp).await;
-        assert!(bootstrap.data_root == paths.root && bootstrap.default_session_id == "default" && !bootstrap.tools.is_empty());
+        assert!(bootstrap.data_root == paths.root && bootstrap.default_session_id.starts_with("chat-") && !bootstrap.tools.is_empty());
+        assert!(bootstrap.sessions.iter().any(|s| s.session_id == bootstrap.default_session_id));
 
         // Reading an unknown session is a 404; it no longer creates the session.
         assert!(matches!(session_snapshot_handler(State(runtime.clone()), Path("remote-ui".into()), Query(SessionPageQuery::default())).await, Err(ApiError(StatusCode::NOT_FOUND, _))));
@@ -3047,9 +3050,10 @@ mod tests {
         drop(_guard);
 
         // No workspaceRoot is configured, so tools run in the default workspace.
+        runtime.try_create_session("main").await.unwrap();
         std::fs::write(runtime.workspace_root().join("Cargo.toml"), "[package]\n").unwrap();
         let tool_req = ToolExecuteRequest {
-            operation_id: "direct-read-1".into(), session_id: "default".into(),
+            operation_id: "direct-read-1".into(), session_id: "main".into(),
             tool: "read".into(), input: json!({ "path": "Cargo.toml" }),
         };
         let first = execute_tool_handler(State(runtime.clone()), Json(tool_req.clone())).await.unwrap().0;
@@ -3058,7 +3062,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&again).unwrap(), serde_json::to_value(&first).unwrap());
 
         let conc = ToolExecuteRequest {
-            operation_id: "direct-read-2".into(), session_id: "default".into(),
+            operation_id: "direct-read-2".into(), session_id: "main".into(),
             tool: "read".into(), input: json!({ "path": "Cargo.toml" }),
         };
         let (r1, r2) = tokio::join!(
@@ -3069,13 +3073,13 @@ mod tests {
         // Each operation recorded one call, in a turn of its own.
         for op in ["direct-read-1", "direct-read-2"] {
             let calls = runtime.context
-                .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("default", op, None, 10))
+                .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("main", op, None, 10))
                 .await.unwrap();
             assert!(matches!(calls.calls.as_slice(), [call] if call.call_id == op && call.result.is_some()));
         }
 
         let (orig_call, orig_res) = runtime.context
-            .call(runtime.context.access(None, mmdb::Actor::System), |s| s.tool_history("default", "direct-read-1"))
+            .call(runtime.context.access(None, mmdb::Actor::System), |s| s.tool_history("main", "direct-read-1"))
             .await.unwrap();
         let call_ev: AgentEvent = serde_json::from_value(runtime.context.read_json(&orig_call.unwrap()).await.unwrap()).unwrap();
         assert!(matches!(call_ev, AgentEvent::ToolStart { tool_call_id, .. } if tool_call_id == "direct-read-1"));
@@ -3086,25 +3090,25 @@ mod tests {
             let effect_file = temp.path().join("command-effects.txt");
             let command = format!("printf x >> '{}'", effect_file.display());
             let direct = ToolExecuteRequest {
-                operation_id: "direct-effect-once".into(), session_id: "default".into(),
+                operation_id: "direct-effect-once".into(), session_id: "main".into(),
                 tool: "shell".into(), input: json!({ "command": command }),
             };
             let ran = execute_tool_handler(State(runtime.clone()), Json(direct.clone())).await.unwrap().0;
             assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
             // Clearing the session hides its history from view but keeps it:
             // the retry replays the recorded result and runs nothing.
-            assert!(session_clear_handler(State(runtime.clone()), Path("default".into())).await.is_ok());
+            assert!(session_clear_handler(State(runtime.clone()), Path("main".into())).await.is_ok());
             let replayed = execute_tool_handler(State(runtime.clone()), Json(direct)).await.unwrap().0;
             assert_eq!(serde_json::to_value(&replayed).unwrap(), serde_json::to_value(&ran).unwrap());
             assert_eq!(std::fs::read_to_string(&effect_file).unwrap(), "x");
         } else {
             let disabled = execute_tool_handler(State(runtime.clone()), Json(ToolExecuteRequest {
-                operation_id: "disabled-shell".into(), session_id: "default".into(),
+                operation_id: "disabled-shell".into(), session_id: "main".into(),
                 tool: "shell".into(), input: json!({ "command": "exit 0" }),
             })).await.unwrap().into_response();
             let res: ToolExecuteResponse = resp_json(disabled).await;
             assert!(!res.result.success && res.result.outcome == crate::tools::types::ToolOutcome::RejectedBeforeDispatch);
-            assert!(runtime.context.turn_state("default", "disabled-shell").await.unwrap().is_none());
+            assert!(runtime.context.turn_state("main", "disabled-shell").await.unwrap().is_none());
         }
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
@@ -3113,9 +3117,10 @@ mod tests {
     async fn a_retried_direct_tool_operation_returns_what_history_recorded() {
         use crate::tools::types::{ToolEffectContract, ToolOutcome};
         let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        runtime.try_create_session("main").await.unwrap();
         std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
         let request = |op: &str| ToolExecuteRequest {
-            operation_id: op.into(), session_id: "default".into(), tool: "read".into(), input: json!({ "path": "notes.txt" }),
+            operation_id: op.into(), session_id: "main".into(), tool: "read".into(), input: json!({ "path": "notes.txt" }),
         };
         let execute = |request: ToolExecuteRequest| {
             let runtime = runtime.clone();
@@ -3126,7 +3131,7 @@ mod tests {
             let runtime = runtime.clone();
             async move {
                 claim_operation(&runtime, "daemon.tool_operations", op, &request(op)).unwrap();
-                let run = RunContext::external("default", op, runtime.feature_snapshot());
+                let run = RunContext::external("main", op, runtime.feature_snapshot());
                 runtime.context
                     .begin_direct_tool(&run, "read", &request(op).input, ToolEffectContract::read_only())
                     .await
@@ -3137,7 +3142,7 @@ mod tests {
             let runtime = runtime.clone();
             async move {
                 runtime.context
-                    .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("default", op, None, 10))
+                    .call(runtime.context.access(None, mmdb::Actor::System), move |s| s.turn_calls("main", op, None, 10))
                     .await
                     .unwrap()
                     .calls
@@ -3166,7 +3171,7 @@ mod tests {
         cut_off("unwritten").await;
         let unknown = execute(request("unwritten")).await.unwrap();
         assert!(!unknown.result.success && unknown.result.outcome == ToolOutcome::EffectUnknown);
-        match runtime.context.turn_state("default", "unwritten").await.unwrap() {
+        match runtime.context.turn_state("main", "unwritten").await.unwrap() {
             Some(mmdb::context::TurnState::Closed(summary)) => {
                 assert_eq!((summary.kind, summary.outcome.status), (mmdb::context::TurnKind::Tool, mmdb::context::TurnStatus::Interrupted))
             }
@@ -3178,7 +3183,7 @@ mod tests {
         let mut other = request("claimed-only");
         other.input = json!({ "path": "elsewhere.txt" });
         assert!(matches!(execute(other).await, Err(ApiError(StatusCode::CONFLICT, _))));
-        let chat = seed_completed_chat_turn(&runtime, "default", "hello", "hi", 1).await;
+        let chat = seed_completed_chat_turn(&runtime, "main", "hello", "hi", 1).await;
         assert!(matches!(execute(request(&chat)).await, Err(ApiError(StatusCode::CONFLICT, _))));
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

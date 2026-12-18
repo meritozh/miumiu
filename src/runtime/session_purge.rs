@@ -45,14 +45,14 @@ fn confirmation_digest(session: &str, position: u64, memories: &[MemoryView]) ->
 }
 
 /// What keeps a chat session from ending, by purge or by expiry: a turn
-/// still open in it, a Work it authorized that has not ended, a workflow run
-/// in it still going, and the daemon's default session itself.
+/// still open in it, a Work it authorized that has not ended, and a workflow
+/// run in it still going. The default session may end too: the next request
+/// for it gets a fresh one.
 pub(crate) struct SessionEndGuard {
     context: Arc<ContextCoordinator>,
     store: Arc<RuntimeStore>,
     #[cfg(feature = "feature-work")]
     work: Option<Arc<crate::work::WorkRuntime>>,
-    default_session: String,
 }
 
 impl SessionEndGuard {
@@ -60,14 +60,12 @@ impl SessionEndGuard {
         context: Arc<ContextCoordinator>,
         store: Arc<RuntimeStore>,
         #[cfg(feature = "feature-work")] work: Option<Arc<crate::work::WorkRuntime>>,
-        default_session: String,
     ) -> Self {
         Self {
             context,
             store,
             #[cfg(feature = "feature-work")]
             work,
-            default_session,
         }
     }
 
@@ -79,9 +77,6 @@ impl SessionEndGuard {
             .into_iter()
             .map(|run_id| PurgeBlocker::OpenTurn { run_id })
             .collect();
-        if session == self.default_session {
-            blockers.push(PurgeBlocker::DefaultSession);
-        }
         #[cfg(feature = "feature-work")]
         if let Some(work) = &self.work {
             let works = work.unfinished_authorized_by(session)?;
@@ -252,7 +247,6 @@ impl Runtime {
             self.store.clone(),
             #[cfg(feature = "feature-work")]
             self.work().ok().cloned(),
-            crate::runtime::chat_runtime::DEFAULT_SESSION_ID.to_owned(),
         )
     }
 

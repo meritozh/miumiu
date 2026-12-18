@@ -546,7 +546,6 @@ async fn start_services<B: Bundle>(
             store.clone(),
             #[cfg(feature = "feature-work")]
             work.as_ref().map(|services| services.runtime.clone()),
-            crate::runtime::chat_runtime::DEFAULT_SESSION_ID.to_owned(),
         );
         let expirer = crate::runtime::session_purge::SessionExpirer::new(guard, sessions.clone(), session_sweeper.clone());
         start_memory_upkeep(&config, &store, &context, &llm_router, &tools, expirer, cleanup);

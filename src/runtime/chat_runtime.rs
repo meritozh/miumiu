@@ -56,8 +56,9 @@ pub struct SessionAgent {
     last_active: std::sync::atomic::AtomicU64,
 }
 
-/// The id of the daemon's default chat session.
-pub(crate) const DEFAULT_SESSION_ID: &str = "default";
+/// Where the id of the daemon's default chat session is kept.
+const NS_DEFAULT_SESSION: &str = "runtime.default_session_v1";
+const CURRENT_DEFAULT_SESSION: &str = "current";
 
 pub struct SessionRuntime {
     harness: Arc<crate::harness::AttemptCoordinator>,
@@ -72,6 +73,8 @@ pub struct SessionRuntime {
     #[cfg(feature = "feature-work")]
     work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     sessions: crate::runtime::session_pool::SessionPool,
+    /// Held while the default session is chosen, so one fresh id replaces an ended one.
+    default_choice: Mutex<()>,
 }
 
 pub(crate) struct SessionRuntimeDependencies {
@@ -114,6 +117,7 @@ impl SessionRuntime {
             #[cfg(feature = "feature-work")]
             work_intake: Arc::new(std::sync::OnceLock::new()),
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
+            default_choice: Mutex::new(()),
         }
     }
 
@@ -127,9 +131,29 @@ impl SessionRuntime {
         self.builder.default_features()
     }
 
-    /// The daemon's default chat session, opened like any other session.
+    /// The daemon's default chat session: the one `miumiu chat` and a
+    /// client's first view use. Its id is kept in StateStore. Once that
+    /// session has expired or been purged it is never handed out again: a
+    /// fresh `chat-<ulid>` session takes its place and is kept instead.
     pub async fn default_session(&self) -> anyhow::Result<Arc<SessionAgent>> {
-        self.try_create_session(DEFAULT_SESSION_ID).await
+        let id = self.default_session_id().await?;
+        self.try_create_session(&id).await
+    }
+
+    async fn default_session_id(&self) -> anyhow::Result<String> {
+        let _choosing = self.default_choice.lock().await;
+        let state = self.store.state();
+        if let Some(entry) = state.get(NS_DEFAULT_SESSION, CURRENT_DEFAULT_SESSION)? {
+            let id: String = serde_json::from_value(entry.value)?;
+            if self.context.session_state(&id).await? == mmdb::context::SessionState::Active {
+                return Ok(id);
+            }
+        }
+        let id = format!("chat-{}", ulid::Ulid::new());
+        self.store.ensure_chat_session(&id, "chat").await?;
+        state.put(NS_DEFAULT_SESSION, CURRENT_DEFAULT_SESSION, serde_json::Value::String(id.clone()))?;
+        state.confirm_durable()?;
+        Ok(id)
     }
 
     pub(crate) fn prompts(&self) -> &Arc<PromptRuntime> {
@@ -2056,7 +2080,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let listed = |sessions: Vec<ChatSessionSummary>| -> Vec<(String, u64)> {
-            sessions.into_iter().filter(|s| s.session_id != "default").map(|s| (s.session_id, s.updated_at_ts)).collect()
+            sessions.into_iter().filter(|s| ["older", "newer"].contains(&s.session_id.as_str())).map(|s| (s.session_id, s.updated_at_ts)).collect()
         };
         let before = listed(runtime.store.list_chat_sessions(10).await.unwrap());
         assert_eq!(before.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["newer", "older"]);
@@ -2213,6 +2237,7 @@ mod tests {
             assert_eq!(tools.contains(name), runtime.feature_snapshot().contains_feature_id(feat));
         }
 
+        let default_id = runtime.default_session().await.unwrap().session_id().to_owned();
         {
             // Pool lookup, concurrency, default singleton, drop, subscribe, reservation, and restart persistence
             let a = runtime.try_create_session("sess-a").await.unwrap();
@@ -2220,7 +2245,8 @@ mod tests {
             assert!(!Arc::ptr_eq(&a.agent, &b.agent));
             assert!(Arc::ptr_eq(&a, &runtime.get_session("sess-a").await.unwrap()));
             assert!(matches!(b.agent.subscribe().try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
-            assert!(Arc::ptr_eq(&runtime.default_session().await.unwrap(), &runtime.try_create_session("default").await.unwrap()));
+            assert!(default_id.starts_with("chat-"));
+            assert!(Arc::ptr_eq(&runtime.default_session().await.unwrap(), &runtime.try_create_session(&default_id).await.unwrap()));
             assert!(runtime.drop_session("sess-b").await && runtime.get_session("sess-b").await.is_none() && !runtime.drop_session("sess-b").await);
 
             let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -2257,8 +2283,8 @@ mod tests {
             assert!(pool_sessions.get_session("active").await.is_none());
 
             // History restore on reopen & drop
-            let run = RunContext::chat("default", runtime.feature_snapshot());
-            let ctx = runtime.context.begin_turn(run.clone(), vec![ChatContentPart::text("persisted")], ConversationTurnRecord::new("default", &run.run_id, RunKind::Chat, "persisted"), None).await.unwrap();
+            let run = RunContext::chat(&default_id, runtime.feature_snapshot());
+            let ctx = runtime.context.begin_turn(run.clone(), vec![ChatContentPart::text("persisted")], ConversationTurnRecord::new(&default_id, &run.run_id, RunKind::Chat, "persisted"), None).await.unwrap();
             ctx.finish_model(&ModelMessage::assistant("ok")).await.unwrap();
             ctx.emit(AgentEvent::Done { stop_reason: StopReason::Stop, usage: Default::default() }).await.unwrap();
         }
@@ -2270,8 +2296,12 @@ mod tests {
         assert_ne!(paths.runtime_store_dir, paths.memory_store_dir);
         drop(mmdb::Database::open(&paths.memory_store_dir).unwrap());
 
+        // The default session stays the same across a restart, history and all.
         let reopened = build_runtime(&tmp).await;
-        assert!(reopened.default_session().await.unwrap().agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
+        let default = reopened.default_session().await.unwrap();
+        assert_eq!(default.session_id(), default_id);
+        assert!(default.agent.messages().await.iter().any(|m| matches!(m, ChatMessage::User(t) if t == "persisted")));
+        drop(default);
         reopened.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 

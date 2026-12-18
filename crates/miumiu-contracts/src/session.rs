@@ -620,8 +620,6 @@ pub enum PurgeBlocker {
     Work { work_id: String },
     /// An unfinished workflow graph run of this session.
     GraphRun { run_id: String },
-    /// The daemon's default session is cleared, never purged.
-    DefaultSession,
 }
 
 /// `POST /v1/sessions/{id}/purge`.

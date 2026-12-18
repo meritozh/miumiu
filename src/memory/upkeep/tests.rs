@@ -399,6 +399,7 @@ async fn a_decayed_session_expires_only_once_distilled_and_keeps_its_memories() 
     let f = Fixture::new().await;
     let later = decayed_session(&f).await;
     let listed = f.store.get_chat_session_summary("old").await.unwrap().unwrap();
+    let default = f.runtime.default_session().await.unwrap().session_id().to_owned();
     let distiller = Scripted::replying([
         Err(DistillError::Failed(anyhow::anyhow!("the model is down"))),
         Ok(vec![add(Class::Personal, "the owner's cat Tofu is three", &[1, 3])]),
@@ -415,14 +416,16 @@ async fn a_decayed_session_expires_only_once_distilled_and_keeps_its_memories() 
     assert_eq!(memories.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["the owner's cat Tofu is three"]);
     let detail = f.context.memory_detail(&memories[0].id).await.unwrap();
     assert!(detail.sources.iter().all(|s| s.state == wire::MemorySourceState::Expired));
-    // The list keeps what it showed, marked expired; the default session never expires.
+    // The list keeps what it showed, marked expired.
     let expired = f.store.get_chat_session_summary("old").await.unwrap().unwrap();
     assert_eq!(
         (&expired.title, &expired.preview, expired.turn_count, expired.updated_at_ts),
         (&listed.title, &listed.preview, listed.turn_count, listed.updated_at_ts)
     );
     assert!(expired.expired_at_ts.is_some() && listed.expired_at_ts.is_none());
-    assert_eq!(f.context.session_state("default").await.unwrap(), SessionState::Active);
+    // The idle default session expires as well, and a fresh one takes its place.
+    assert!(matches!(f.context.session_state(&default).await.unwrap(), SessionState::Expired { .. }));
+    assert_ne!(f.runtime.default_session().await.unwrap().session_id(), default);
     f.finish().await;
 }
 
