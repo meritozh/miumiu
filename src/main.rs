@@ -19,6 +19,10 @@ use miumiu::transport::cli::{
     McpCommands, MemoryClaimDomainArg, MemoryCommands, MemoryFeedbackKindArg, MemoryPurgeCommands,
     ServiceCommands, SkillsCommands, WorkflowCommands,
 };
+use miumiu_contracts::memory::{
+    EditMemoryRequest, ForgetMemoryQuery, MemoryClass, MemoryListQuery, MemoryOrigin, MemoryState,
+    MemoryView, NewMemoryRequest,
+};
 #[cfg(test)]
 use mmdb::Database;
 use mmdb::OperationId;
@@ -395,6 +399,32 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
     }
 
     match subcommand {
+        MemoryCommands::List { class, json } => list_memories(&operator, class.map(Into::into), json).await?,
+        MemoryCommands::Show { id, json } => show_memory(&operator, &id, json).await?,
+        MemoryCommands::Add { class, text } => {
+            let request = NewMemoryRequest { class: class.into(), text, operation_id: Some(OperationId::new()) };
+            print_memory(&operator.add_memory(&request).await?);
+        }
+        MemoryCommands::Edit { id, text, expected_revision } => {
+            let request = EditMemoryRequest { text, expected_revision, operation_id: Some(OperationId::new()) };
+            print_memory(&operator.edit_memory(&id, &request).await?);
+        }
+        MemoryCommands::Forget { id, expected_revision } => {
+            let query = ForgetMemoryQuery { expected_revision, operation_id: Some(OperationId::new()) };
+            let memory = operator.forget_memory(&id, &query).await?;
+            println!("{}@{} forgotten", memory.id, memory.revision);
+        }
+        MemoryCommands::Clear { yes } => {
+            if !yes {
+                print!("This forgets every distilled memory; the ones you wrote or rewrote stay.\nType `clear` to continue: ");
+                io::stdout().flush()?;
+                let mut confirmation = String::new();
+                io::stdin().read_line(&mut confirmation)?;
+                anyhow::ensure!(confirmation.trim() == "clear", "nothing was forgotten");
+            }
+            let cleared = operator.clear_memories().await?;
+            println!("{} distilled memories forgotten", cleared.forgotten);
+        }
         MemoryCommands::Search { query, limit, json } => {
             exec_op!(
                 OperatorMemoryCommand::Recall { query, limit },
@@ -523,6 +553,70 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
         MemoryCommands::Reset => unreachable!(),
     }
     Ok(())
+}
+
+async fn list_memories(client: &daemon_client::DaemonClient, class: Option<MemoryClass>, json: bool) -> Result<()> {
+    let mut query = MemoryListQuery { class, cursor: None, limit: Some(100) };
+    let mut memories = Vec::new();
+    loop {
+        let page = client.memories(&query).await?;
+        memories.extend(page.memories);
+        match page.next {
+            Some(next) => query.cursor = Some(next),
+            None => break,
+        }
+    }
+    if json {
+        return print_json(&memories);
+    }
+    if memories.is_empty() {
+        println!("No memories.");
+    }
+    for memory in &memories {
+        print_memory(memory);
+    }
+    Ok(())
+}
+
+async fn show_memory(client: &daemon_client::DaemonClient, id: &str, json: bool) -> Result<()> {
+    let detail = client.memory(id).await?;
+    if json {
+        return print_json(&detail);
+    }
+    print_memory(&detail.memory);
+    if detail.memory.state == MemoryState::Forgotten {
+        println!("  (forgotten)");
+    }
+    if detail.sources.is_empty() {
+        println!("  no sources: written by you");
+    }
+    for source in &detail.sources {
+        let text = source.state.note().map(str::to_owned).or_else(|| source.excerpt.clone()).unwrap_or_default();
+        println!(
+            "  from {}#{}: {}",
+            terminal_safe_bounded(&source.session_id, 128),
+            source.sequence,
+            terminal_safe_bounded(&text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+        );
+    }
+    Ok(())
+}
+
+fn print_memory(memory: &MemoryView) {
+    let class = match memory.class {
+        MemoryClass::Personal => "personal",
+        MemoryClass::Knowledge => "knowledge",
+    };
+    let origin = match memory.origin {
+        MemoryOrigin::Owner => "yours",
+        MemoryOrigin::Distilled => "distilled",
+    };
+    println!(
+        "{}@{} [{class}, {origin}] {}",
+        memory.id,
+        memory.revision,
+        terminal_safe_bounded(&memory.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+    );
 }
 
 fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {

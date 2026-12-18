@@ -99,6 +99,33 @@ impl ApiError {
             json!({ "ok": false, "code": "feature_unavailable", "error": sanitize_error(error) }),
         )
     }
+    /// Maps a context-store refusal found anywhere in `error`'s chain to the
+    /// status a client can act on; anything else is internal.
+    pub(super) fn context(operation: &str, error: &anyhow::Error) -> Self {
+        use mmdb::context::{ContextError, SessionState};
+        let Some(refusal) = error.chain().find_map(|cause| cause.downcast_ref::<ContextError>()) else {
+            return Self::internal(operation, error);
+        };
+        let status = match refusal {
+            ContextError::NotFound(_)
+            | ContextError::Unavailable(_)
+            | ContextError::SessionInactive { state: SessionState::Purged { .. }, .. } => StatusCode::NOT_FOUND,
+            ContextError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            ContextError::AccessDenied => StatusCode::FORBIDDEN,
+            ContextError::RevisionConflict { .. }
+            | ContextError::IdempotencyConflict
+            | ContextError::Expired(_)
+            | ContextError::SessionInactive { .. }
+            | ContextError::TurnStillOpen(_) => StatusCode::CONFLICT,
+            _ => return Self::internal(operation, error),
+        };
+        let mut body = json!({ "ok": false, "error": sanitize_error_str(&refusal.to_string()) });
+        if let ContextError::RevisionConflict { expected, actual } = refusal {
+            body["expectedRevision"] = (*expected).into();
+            body["currentRevision"] = (*actual).into();
+        }
+        Self(status, body)
+    }
     fn graph(operation: &str, error: &anyhow::Error) -> Self {
         let sanitized = sanitize_error(error);
         tracing::warn!(operation, error = %sanitized, "graph operator request failed");
@@ -2399,6 +2426,7 @@ impl ChatServer {
         let app = Router::new()
             .merge(super::work::routes())
             .merge(super::harness::routes())
+            .merge(super::memories::routes())
             .route("/health", get(health_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))

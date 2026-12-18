@@ -1,6 +1,7 @@
 pub mod client;
 pub mod harness;
 pub mod r#loop;
+mod memories;
 pub mod protocol;
 pub mod server;
 pub mod service;

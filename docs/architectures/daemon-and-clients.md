@@ -18,7 +18,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 | 实时事件流 | `GET /v1/events` | 带单调序号的多路复用 SSE，推送会话、`topic_updated`、项目/会话变更与 harness 状态；落后或断连客户端收到 resync 信号后从 `GET /v1/sessions/{session_id}` 重载快照。 |
 | 项目、会话与话题 | `POST /v1/projects`（列表随 `/v1/bootstrap` 与 `projects_changed` 下发）, `PATCH/DELETE /v1/projects/{project_id}`, `GET/PATCH/DELETE /v1/sessions/{session_id}`, `GET /v1/sessions/{session_id}/topics`, `PATCH /v1/sessions/{session_id}/topics/{topic_id}`, `POST /v1/sessions/{session_id}/clear\|history\|fork` | 项目管理、分页会话快照（`nextCursor`）、话题管理、历史截断重提与分叉。 |
 | 对话与路由 | `POST /chat`, `POST /chat/new`, `POST /chat/{session_id}/cancel`, `POST /v1/models/chat-route`, `GET /v1/workspace/files` | 幂等聊天提交与 SSE 流式响应、显式取消、实时模型/推理强度切换、按会话或话题解析工作区文件。 |
-| 上下文与记忆 | `POST /context/read`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `POST /memory/operator`, `GET /memory/evidence/{evidence_id}/source` | 源码分页、工作上下文检查、证据记忆运维与原始字节传输。 |
+| 上下文与记忆 | `POST /context/read`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `GET/POST /v1/memories`, `GET/PATCH/DELETE /v1/memories/{id}`, `POST /v1/memories/clear`, `POST /memory/operator`, `GET /memory/evidence/{evidence_id}/source` | 源码分页、工作上下文检查、记忆的列出/查看/手写/改写/遗忘/清除（`src/daemon/memories.rs`，语义在 `ContextCoordinator`），以及旧证据栈的运维与原始字节传输（M3 第 5 步删除）。 |
 | 持续工作 | `/v1/work-items*`, `/v1/attention`, `/v1/sessions/{session}/goals` | Work 列表、创建、版本化命令、事件/输入/待决关注/交付/周期/产物读取。 |
 | 执行 Harness | `/v1/harness/*`, `/v1/sessions/{session}/harness`, `/v1/sessions/{session}/receipts/{message}` | 候选检查、只读审阅提交、回执与事件查询、Attempt 控制/观测、产物读取与本地 Profile 保存。 |
 | 工作流与图 | `/graph/runs*` | 图运行的查看与控制（约束、取消、挂起、恢复、审批、效果核对）。图由 delegate 与持续工作创建。 |

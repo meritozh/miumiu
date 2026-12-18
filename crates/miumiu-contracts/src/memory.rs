@@ -1,5 +1,153 @@
-//! Secret-shaped text detection, kept for the memory distiller planned in M3 so
+//! Memory wire types for the owner's controls (`/v1/memories`), and
+//! secret-shaped text detection kept for the memory distiller planned in M3 so
 //! memory content can be withheld before it reaches a model provider.
+
+use mmdb::OperationId;
+use serde::{Deserialize, Serialize};
+
+/// What a memory is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryClass {
+    /// About the owner: put ahead of every chat.
+    Personal,
+    /// About the world: recalled when it matches the conversation.
+    Knowledge,
+}
+
+/// Who wrote a memory's latest revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryOrigin {
+    /// Distilled from conversations.
+    Distilled,
+    /// Written or rewritten by the owner.
+    Owner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryState {
+    Active,
+    /// Forgotten: no longer listed or recalled.
+    Forgotten,
+}
+
+/// A memory at its latest revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryView {
+    pub id: String,
+    pub revision: u64,
+    pub class: MemoryClass,
+    pub origin: MemoryOrigin,
+    pub state: MemoryState,
+    pub text: String,
+    pub revised_at_ms: i64,
+    pub source_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryPage {
+    pub memories: Vec<MemoryView>,
+    /// Pass back as `cursor` for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryListQuery {
+    /// Both classes, personal first, when absent.
+    #[serde(default)]
+    pub class: Option<MemoryClass>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// What has become of the history record a memory came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemorySourceState {
+    Available,
+    /// Its session expired: the record stands, its text is gone.
+    Expired,
+    Purged,
+}
+
+impl MemorySourceState {
+    /// What to show instead of an excerpt, if anything.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Available => None,
+            Self::Expired => Some("原文已过期"),
+            Self::Purged => Some("已清除"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySourceView {
+    pub session_id: String,
+    pub sequence: u64,
+    pub state: MemorySourceState,
+    /// The start of the original's text while it is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryDetail {
+    pub memory: MemoryView,
+    pub sources: Vec<MemorySourceView>,
+}
+
+/// `POST /v1/memories`: a memory the owner writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NewMemoryRequest {
+    pub class: MemoryClass,
+    pub text: String,
+    /// Retrying with the same id returns the first result.
+    #[serde(default)]
+    pub operation_id: Option<OperationId>,
+}
+
+/// `PATCH /v1/memories/{id}`: the owner's rewrite, a new revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EditMemoryRequest {
+    pub text: String,
+    /// Refuse with 409 unless this is still the latest revision.
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub operation_id: Option<OperationId>,
+}
+
+/// Query of `DELETE /v1/memories/{id}`: forget a memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForgetMemoryQuery {
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+    #[serde(default)]
+    pub operation_id: Option<OperationId>,
+}
+
+/// `POST /v1/memories/clear`: every distilled memory is forgotten; the
+/// owner's own stay. Repeating it forgets what was distilled since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearMemoriesResponse {
+    pub forgotten: usize,
+}
+
 
 pub const SENSITIVE_ITEM_WITHHELD: &str = "[sensitive item withheld]";
 

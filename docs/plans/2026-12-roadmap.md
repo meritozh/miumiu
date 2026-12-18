@@ -67,6 +67,7 @@
 - M3 第 3 步，召回：`ContextCoordinator::memory_prefix` 取代旧的召回前缀，原生聊天、图的受限 agent 节点与持久 agent 轮次都走它；注入的文本不写历史与通知，也不进轮次来源。个人记忆的信任规则与话题路由共用 `Registry::route_trusted`；持久 agent 轮次没有执行句柄，实际走 `chat` 路由，按 `chat` 路由检查（设计里写的是 `general`）。旧的 `recall_prefix_with_sources` 与 `ContextCoordinator::recall` 删除，从这里到第 4 步之间召回为空。
 - M3 第 3 步，context 工具只读：删除 `define_type`、`find_type`、`list_types`、`save`、`revise`、`relate`、`revise_relation`、`relations`、`recall`、`save_note`，保留 `search_history`、`history`、`inspect`、`read`，效果契约改为只读。`inspect`/`read` 拒绝记忆的 pin（直接调用也拒绝），过期会话的原文返回「原文已过期」。pin 的 schema 只列 `history` 与 `checkpoint`，Work 的 context 工具共用同一个 schema；Work 授权分类删掉不再存在的命令。工具描述与 `CONTEXT_PROMPT_GUIDANCE` 不再要求模型保存目标与状态。
 - M3 第 3 步，披露（`miumiu-runtime-v4`，需 `miumiu reset`）：删除 `preference_sources` 与 CLI 的 `--preference-source`（把记忆 pin 发给外部 agent 的路径）；`disclose_preferences` 改名为 `disclose_standing_orders`（CLI `--disclose-standing-orders`），只管 standing orders，Work 照旧拒绝。`HarnessSelection` 拒绝未知字段，并存在输入队列与 Work 规格里，所以执行态格式升一版。
+- M3 第 3 步，你的控制：`/v1/memories`（列出、查看含来源摘录或「原文已过期」、手写、改写为你的新修订、遗忘、清除提炼出的记忆）与 `miumiu memory list|show|add|edit|forget|clear`，wire 类型在 `miumiu-contracts::memory`，客户端方法在 `DaemonClient`。旧的 `memory search|…|reset` 与 `/memory/operator` 保留到第 5 步；`memory forget` 以前是已退役的命令名，现在归新命令。
 - 已知问题（未修）：
   - 直接调用工具的 API 在 `miumiu memory reset` 之后：历史没了而请求摘要还在，用旧的 `operationId` 重试会再次执行工具。M3 让「重置记忆」不再清历史后消失。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。

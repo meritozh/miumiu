@@ -50,7 +50,8 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: ServiceCommands,
     },
-    /// Search and manage semantic memory.
+    /// List, show, write, rewrite and forget memories; the evidence commands
+    /// (search..reset) stay until M3 removes the old store.
     Memory {
         #[command(subcommand)]
         subcommand: MemoryCommands,
@@ -134,6 +135,46 @@ pub enum ServiceCommands {
 
 #[derive(Subcommand)]
 pub enum MemoryCommands {
+    /// List active memories: personal first, newest revision first.
+    List {
+        #[arg(long, value_enum)]
+        class: Option<MemoryClassArg>,
+        /// Emit the memories as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one memory and what became of the conversations it came from.
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a memory yourself.
+    Add {
+        #[arg(long, value_enum)]
+        class: MemoryClassArg,
+        text: String,
+    },
+    /// Rewrite a memory: the new revision is yours and has no sources.
+    Edit {
+        id: String,
+        text: String,
+        /// Refuse unless this is still the memory's latest revision.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Forget a memory: it is no longer listed or recalled.
+    Forget {
+        id: String,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Forget every distilled memory; the ones you wrote or rewrote stay.
+    Clear {
+        /// Skip the confirmation prompt.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Recall native evidence and claims.
     Search {
         query: String,
@@ -216,6 +257,23 @@ pub enum MemoryCommands {
     },
     /// Reset the closed context store, including original history, after exact confirmation.
     Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MemoryClassArg {
+    /// About you: put ahead of every chat.
+    Personal,
+    /// About the world: recalled when it matches the conversation.
+    Knowledge,
+}
+
+impl From<MemoryClassArg> for miumiu_contracts::memory::MemoryClass {
+    fn from(class: MemoryClassArg) -> Self {
+        match class {
+            MemoryClassArg::Personal => Self::Personal,
+            MemoryClassArg::Knowledge => Self::Knowledge,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -461,10 +519,33 @@ mod tests {
     }
 
     #[test]
+    fn memory_owner_commands_parse() {
+        assert!(matches!(
+            parse(&["miumiu", "memory", "add", "--class", "personal", "I am vegetarian"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Add { class: MemoryClassArg::Personal, text } } if text == "I am vegetarian"
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "list", "--class", "knowledge", "--json"]).command,
+            Commands::Memory { subcommand: MemoryCommands::List { class: Some(MemoryClassArg::Knowledge), json: true } }
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "edit", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "new text", "--expected-revision", "2"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Edit { expected_revision: Some(2), .. } }
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "forget", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Forget { expected_revision: None, .. } }
+        ));
+        assert!(matches!(parse(&["miumiu", "memory", "show", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command, Commands::Memory { subcommand: MemoryCommands::Show { json: false, .. } }));
+        assert!(matches!(parse(&["miumiu", "memory", "clear", "--yes"]).command, Commands::Memory { subcommand: MemoryCommands::Clear { yes: true } }));
+    }
+
+    #[test]
     fn rejects_invalid_and_retired_commands() {
         for invalid in [
-            &["miumiu", "memory", "forget", "01ABC"][..],
-            &["miumiu", "memory", "maintain"],
+            &["miumiu", "memory", "maintain"][..],
+            &["miumiu", "memory", "add", "no class"],
+            &["miumiu", "memory", "list", "--class", "evidence"],
             &["miumiu", "memory", "artifacts", "search", "oolong", "--collection", "artifact-collection:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
             &["miumiu", "memory", "artifacts", "snapshot-export", "artifact-snapshot:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "book.txt"],
             &["miumiu", "memory", "proposals", "list", "--queue", "awaiting-adjudication"],

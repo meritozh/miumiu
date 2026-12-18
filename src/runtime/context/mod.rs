@@ -2,6 +2,7 @@
 //! holds ephemeral execution state and caches, never a second history.
 mod direct_tool;
 pub(crate) use direct_tool::DirectToolRecord;
+mod memories;
 mod memory_prefix;
 mod read;
 pub use read::{ContextReadRequest, ContextSourcePage};

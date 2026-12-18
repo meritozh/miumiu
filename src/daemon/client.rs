@@ -17,6 +17,10 @@ use miumiu_contracts::daemon::{
     sse_fields, verify_daemon_identity_proof, SseDecoder, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
 };
+use miumiu_contracts::memory::{
+    ClearMemoriesResponse, EditMemoryRequest, ForgetMemoryQuery, MemoryDetail, MemoryListQuery,
+    MemoryPage, MemoryView, NewMemoryRequest,
+};
 use mmdb::OperationId;
 use mmdb::memory::{EvidenceId, MAX_EVIDENCE_TEXT_BYTES};
 use std::collections::HashMap;
@@ -625,6 +629,36 @@ impl DaemonClient {
             MAX_CONTROL_RESPONSE_BYTES,
         )
         .await
+    }
+
+    /// Active memories, newest first; `query.cursor` continues a page.
+    pub async fn memories(&self, query: &MemoryListQuery) -> anyhow::Result<MemoryPage> {
+        self.send_json(self.client.get(format!("{}/v1/memories", self.base_url)).query(query), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    /// One memory with what has become of each of its sources.
+    pub async fn memory(&self, id: &str) -> anyhow::Result<MemoryDetail> {
+        let url = format!("{}/v1/memories/{}", self.base_url, path_segment(id)?);
+        self.send_json(self.client.get(url), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    pub async fn add_memory(&self, request: &NewMemoryRequest) -> anyhow::Result<MemoryView> {
+        self.send_json(self.client.post(format!("{}/v1/memories", self.base_url)).json(request), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    pub async fn edit_memory(&self, id: &str, request: &EditMemoryRequest) -> anyhow::Result<MemoryView> {
+        let url = format!("{}/v1/memories/{}", self.base_url, path_segment(id)?);
+        self.send_json(self.client.patch(url).json(request), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    pub async fn forget_memory(&self, id: &str, query: &ForgetMemoryQuery) -> anyhow::Result<MemoryView> {
+        let url = format!("{}/v1/memories/{}", self.base_url, path_segment(id)?);
+        self.send_json(self.client.delete(url).query(query), MAX_CONTROL_RESPONSE_BYTES).await
+    }
+
+    /// Forgets every distilled memory; the owner's own stay.
+    pub async fn clear_memories(&self) -> anyhow::Result<ClearMemoriesResponse> {
+        self.send_json(self.client.post(format!("{}/v1/memories/clear", self.base_url)), MAX_CONTROL_RESPONSE_BYTES).await
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> anyhow::Result<T> {

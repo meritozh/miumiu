@@ -1,21 +1,55 @@
-# 持久上下文与证据记忆
+# 持久上下文与记忆
 
-MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下文**与面向可审计知识管理的**证据记忆**。所有记录带有显式版本号与来源引用（`RecordPin`）。
+MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下文**与从对话中提炼的**记忆**。所有记录带有显式版本号与来源引用（`RecordPin`）。
 
 ## 持久上下文与会话连续性
 
 - **全量原文留痕**：所有 Bundle 都会持久化用户原文、助手消息、工具调用与工具结果；工具调用与结果先落盘，再向模型提供受限视图。
 - **轮次**：每条原文都属于一个轮次。聊天消息、Work 回合、委派任务和直接工具调用各开一轮；delegate 的子图把工具调用写进发起它的聊天轮次，图里的 agent 节点另开一轮。轮次结束时，状态、错误、用量与耗时写进 MMDB 的关闭记录，会话视图与会话列表都从这里读状态，未结束的轮次显示为运行中；清空会话、撤销、Work 回执等是自成一轮的单条记录。重启后，除了等待核对的 harness 尝试，未正常结束的轮次都会关闭（尝试已有结果的用该结果，否则为 Interrupted），轮次里没有结果的工具调用记为效果未知，发起轮次已关闭的子图不再续跑。
-- **记忆召回**：启用 `knowledge/memory` 后，每个轮次的第一个模型请求前带上记忆（`ContextCoordinator::memory_prefix`）：个人记忆按最近修订排序，全部注入，上限 `2 KiB`；知识记忆按与用户消息的词项匹配排序，补足到总计 `8 KiB`（含说明文字）。注入的文本只在请求里，不写进历史、通知或产物，也不算轮次的来源，所以修改、遗忘或清除记忆不影响任何已有回答。原生聊天总是带个人记忆；图的受限 agent 节点与持久 agent 轮次只在所走的路由通过与话题路由相同的可信 provider 检查（`Registry::route_trusted`：路由链上的 provider 都是聊天所用的 provider 或列在 `llm.memoryInference.trustedProviders` 里）时才带；Work 不注入。记忆的写入入口在 M3 第 4 步（提炼器）之前只有主人自己。
+- **记忆召回**：启用 `knowledge/memory` 后，每个轮次的第一个模型请求前带上记忆（`ContextCoordinator::memory_prefix`）：个人记忆按最近修订排序，全部注入，上限 `2 KiB`；知识记忆按与用户消息的词项匹配排序，补足到总计 `8 KiB`（含说明文字）。注入的文本只在请求里，不写进历史、通知或产物，也不算轮次的来源，所以修改、遗忘或清除记忆不影响任何已有回答。原生聊天总是带个人记忆；图的受限 agent 节点与持久 agent 轮次只在所走的路由通过与话题路由相同的可信 provider 检查（`Registry::route_trusted`：路由链上的 provider 都是聊天所用的 provider 或列在 `llm.memoryInference.trustedProviders` 里）时才带；Work 不注入。在 M3 第 4 步（提炼器）之前，只有你自己写入记忆。
 - **`context` 工具**（`knowledge/memory`）：只读，命令是 `search_history`（按文本跨会话或在一个会话里找记录）、`history`（按顺序列出一个会话的记录）、`inspect`（按精确 pin 看一条记录）与 `read`（按字节分页读原文）。它不保存任何东西，也不接受记忆的 pin，所以记忆不会出现在工具结果里；会话已过期的原文显示为「原文已过期」。Work 有自己的 `context` 工具（读本 Work 的输入、来源、笔记与产物，可保存带来源的笔记），不受影响。
 - **工作上下文（Working Context）**：每次 `Run` 保留最多 8 个工作上下文修订，记录输入、授权目标、来源、检查点、近期事件引用及非对称话题窗口的 token 差值遥测。普通聊天可通过 `GET /v1/sessions/{session}/runs/{run}/working-context` 查看；开启 `shadowPlannerEnabled` 时仅对比候选规划与实际请求而不替换模型输入。
 - **交互入口**：
   - CLI：`miumiu context history <session>`、`miumiu context topics <session>`、`miumiu context source <session> <sequence> --offset 0 --limit 8192`。
   - 终端会话命令（`miumiu chat`）：`/topics`、`/topic <id|auto>`、`/reply <item_id>`、`/quit`。查看历史与原文用上面的 `miumiu context` 子命令。
 
-## 证据记忆模型
+## 记忆
 
-证据记忆采用四层权威模型，所有可变记录均带显式版本号，修改操作必须提供 `--expected-revision` 并拒绝并发冲突：
+记忆只存两类东西：关于你的个人信息（`personal`）和关于外界的知识（`knowledge`）。每条记忆是一段不超过 `1 KiB` 的文本，带修订号，出处是「从对话提炼」（`distilled`）或「你写的」（`owner`）。提炼出的记忆以原始历史记录为来源，每个修订至多 8 个；个人记忆只来自你发的消息。你写或改写的记忆没有来源。
+
+- **召回**：见上文「记忆召回」。回答不依赖记忆，所以改写、遗忘或清除一条记忆不会隐藏任何已有回答。
+- **来源的状态**：查看一条记忆时，每个来源显示所在会话、序号与开头的原文；会话过期后显示「原文已过期」（记忆照常可用），会话被清除后这条记忆也一并失效。
+- **写入**：提炼器在 M3 第 4 步接入，在那之前只有你自己写入。
+
+### 你的控制
+
+daemon 路由（与其它路由同一份本地能力认证；未启用 `knowledge/memory` 时返回 `503 feature_unavailable`）：
+
+| 路由 | 作用 |
+| --- | --- |
+| `GET /v1/memories?class=&cursor=&limit=` | 列出未遗忘的记忆，最新修订在前；不带 `class` 时先个人后知识。`next` 是下一页的 `cursor`。 |
+| `GET /v1/memories/{id}` | 查看一条记忆（含已遗忘的）及每个来源的会话、序号、状态与摘录。 |
+| `POST /v1/memories` | 手写一条：`{"class":"personal","text":"…","operationId":"<ulid>"}`，返回 201。 |
+| `PATCH /v1/memories/{id}` | 改写：`{"text":"…","expectedRevision":2}`。写一个新修订，出处变为你，来源清空；修订号不符返回 409。 |
+| `DELETE /v1/memories/{id}?expectedRevision=` | 遗忘：不再列出、不再召回，旧修订仍可按 id 查看。 |
+| `POST /v1/memories/clear` | 遗忘所有提炼出的记忆，你写的和改写过的保留，返回 `{"forgotten": n}`。 |
+
+`operationId` 可选：带上同一个值重试会得到第一次的结果。记忆 id 是 ULID。
+
+CLI（经由 daemon）：
+
+```text
+miumiu memory list [--class personal|knowledge] [--json]
+miumiu memory show <id> [--json]
+miumiu memory add --class personal|knowledge <text>
+miumiu memory edit <id> <text> [--expected-revision <n>]
+miumiu memory forget <id> [--expected-revision <n>]
+miumiu memory clear [--yes]
+```
+
+## 旧的证据记忆（M3 第 5 步删除）
+
+证据记忆栈仍在，但已不参与召回，模型也不能再写入。它采用四层权威模型，所有可变记录均带显式版本号，修改操作必须提供 `--expected-revision` 并拒绝并发冲突：
 
 1. **Exact Evidence**：对观察事实的权威记录（用户原话与修正等）。记录头与审计事件不含可擦除正文，正文存放于独立 payload 记录。
 2. **Claims & Entities**：由 Evidence ID 支撑的可修订解释。Claim 涵盖 `user_profile`、`user_preference`、`user_note`、`external_fact`、`workspace_fact`、`artifact_content`、`system_fact`、`assistant_commitment` 等领域。
@@ -31,7 +65,7 @@ relation:<ulid>
 
 旧数据中的 `proposal:`、`review:`、`artifact-collection:`、`artifact-snapshot:`、`artifact-passage:` 记录仍可按类型前缀查看、撤回与清除；生成它们的 Dream/Lawyer 管线与导入入口已删除，存储随 M3 格式升级删除。
 
-## 撤回（Retract）、清除（Purge）与重置（Reset）
+### 旧栈的撤回（Retract）、清除（Purge）与重置（Reset）
 
 | 操作 | 语义 |
 | --- | --- |
@@ -39,7 +73,7 @@ relation:<ulid>
 | **Purge** | 两阶段（`preview` + `confirm` 令牌）清除单条记录及其依赖闭包的 payload 并撤销源码 pin，保留无正文的结构审计记录（底层 LSM 写入 tombstone）。 |
 | **Reset** | 离线命令 `miumiu memory reset`（要求 daemon 已停止）：经预览与完整摘要确认后，将旧 `state-v2/content-v2` 移入同级隔离目录并新建新 era，保留 `state-v2/runtime-context-v1` 运行时身份并失效旧内容投影。 |
 
-## 运维 CLI
+### 旧栈的运维 CLI
 
 常规记忆命令通过 daemon 的 `POST /memory/operator` 执行（导出原文走原始字节流下载路由，流式校验长度与 BLAKE3 摘要，并拒绝覆盖已有文件），必要时自动连接 daemon。`source-export` 目前对任何证据都返回 409：pin 绑定的是运行时存储里会话条目或工具调用的修订号，而这些原文现在只在 MMDB 历史中；M3 的新记忆记录会直接钉在历史原文上。
 
