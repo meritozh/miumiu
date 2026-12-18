@@ -328,8 +328,9 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     let frag_header = history(&coordinator, "historical-clock").await.into_iter().find(|h| h.pin == first_frag).unwrap();
     assert_eq!(recovered[0].items[1].started_at_ts, frag_header.temporal.observed_at_ms as u64);
 
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 1);
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    let ledger = crate::harness::ledger::AttemptLedger::new(coordinator.state.clone());
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 1);
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 0);
     assert_eq!(recorded_outcome(&coordinator, "native-only", "finished-call").await, Some(ToolOutcome::Succeeded));
     assert_eq!(recorded_outcome(&coordinator, "native-only", "interrupted-call").await, Some(ToolOutcome::EffectUnknown));
     // The settled result, then the close of the turn whose run ended with the process.
@@ -365,8 +366,8 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
         tool_name: "echo".into(), tool_call_id: "deep".into(), arguments: json!({}),
         effect_contract: ToolEffectContract::default(),
     }).unwrap(), vec![pin]).await.unwrap();
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 2);
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 0);
     // Both results are in history too: content-free, since neither call can be
     // depended on (one is unavailable, the other at the depth limit).
     for (session, call_id) in [("purged-orphan", "orphan"), ("deep-orphan", "deep")] {
@@ -464,7 +465,7 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == attempt.key));
 
     // The crashed turn's message and call.
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 2);
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 2);
     let ended = |session: &'static str, run: String| {
         let coordinator = coordinator.clone();
         async move {
@@ -497,7 +498,7 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     assert_eq!(recorded_outcome(&coordinator, "closed-elsewhere", "closed-call").await, None);
 
     // A second walk has nothing left to end; the owned turn stays open for its reconciler.
-    assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 0);
     assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
 }
 

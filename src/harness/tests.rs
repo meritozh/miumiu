@@ -351,6 +351,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     let env = HarnessEnv::new();
     let coord = crate::harness::AttemptCoordinator::new(
         env._store.clone(),
+        AttemptLedger::new(env.state.clone()),
         dir.path().join("state"),
         default_ws.clone(),
         &crate::features::standard_snapshot(),
@@ -477,7 +478,7 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
-    let harness = super::AttemptCoordinator::new(store.clone(), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), AttemptLedger::new(store.shared_state()), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
     harness.restore(&context, &runs, #[cfg(feature = "feature-work")] None).await.unwrap();

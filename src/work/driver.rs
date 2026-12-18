@@ -10,6 +10,7 @@ use super::{
     *,
 };
 use crate::{
+    harness::ledger::AttemptLedger,
     runtime::{
         chat_runtime::SessionRuntime,
         run::{RunEngine, RunStatus},
@@ -36,6 +37,7 @@ pub(crate) struct WorkDriver {
     runs: Arc<RunEngine>,
     sessions: Arc<SessionRuntime>,
     tools: Arc<ToolRegistry>,
+    ledger: AttemptLedger,
     intake: std::sync::OnceLock<Arc<super::intake::WorkIntake>>,
     max_active: usize,
     graph_recovered: bool,
@@ -52,6 +54,7 @@ impl WorkDriver {
         runs: Arc<RunEngine>,
         sessions: Arc<SessionRuntime>,
         tools: Arc<ToolRegistry>,
+        ledger: AttemptLedger,
     ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!((1..=4).contains(&max_active), "invalid work slot count");
         let driver = Arc::new(Self {
@@ -61,6 +64,7 @@ impl WorkDriver {
             runs,
             sessions,
             tools,
+            ledger,
             intake: std::sync::OnceLock::new(),
             stopping: AtomicBool::new(false),
             force_stop: AtomicBool::new(false),
@@ -148,9 +152,8 @@ impl WorkDriver {
     }
 
     async fn recover(&self) -> anyhow::Result<()> {
-        let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
-        for record in ledger
+        for record in self
+            .ledger
             .pending_projections()?
             .into_iter()
             .filter(|a| a.work.is_some() && a.handoff.is_none())
@@ -164,7 +167,8 @@ impl WorkDriver {
             let page = self.runtime.store.unfinished(after.as_deref(), 50)?;
             for work in page.items {
                 if let Some(run_id) = work.active_run.as_ref() {
-                    if ledger
+                    if self
+                        .ledger
                         .current(run_id)?
                         .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
                     {
@@ -369,9 +373,9 @@ impl WorkDriver {
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        use crate::harness::ledger::{AttemptLedger, AttemptPhase};
-        let ledger = AttemptLedger::new(self.runtime.runtime.shared_state());
-        let current = ledger
+        use crate::harness::ledger::AttemptPhase;
+        let current = self
+            .ledger
             .current(&attempt.key.run_id)?
             .ok_or_else(|| anyhow::anyhow!("attempt missing"))?;
         anyhow::ensure!(
@@ -384,7 +388,7 @@ impl WorkDriver {
         let scoped = self.runtime.store.work(binding.work_id)?;
         if scoped.active_run.as_deref() != Some(&attempt.key.run_id) {
             // A later revision or round has already consumed the old outcome.
-            return ledger.ack_projection(&current.key);
+            return self.ledger.ack_projection(&current.key);
         }
         let status = match current.phase {
             AttemptPhase::Settled => RunStatus::Completed,
@@ -413,8 +417,6 @@ impl WorkDriver {
     }
 
     fn settle(&self, id: WorkId) -> anyhow::Result<()> {
-        let ledger =
-            crate::harness::ledger::AttemptLedger::new(self.runtime.runtime.shared_state());
         for _ in 0..8 {
             let work = self.runtime.store.work(id)?;
             let Some(run_id) = work.active_run.as_ref() else {
@@ -427,7 +429,7 @@ impl WorkDriver {
             if matches!(round.status, RoundStatus::Settled { .. }) {
                 anyhow::bail!("settled round is still active");
             }
-            let attempt = ledger.current(run_id)?;
+            let attempt = self.ledger.current(run_id)?;
             if attempt
                 .as_ref()
                 .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
@@ -546,7 +548,7 @@ impl WorkDriver {
                 result => {
                     result?;
                     if let Some(attempt) = &attempt {
-                        ledger.ack_projection(&attempt.key)?;
+                        self.ledger.ack_projection(&attempt.key)?;
                     }
                     self.runtime.wake.notify_one();
                     return Ok(());

@@ -63,11 +63,17 @@ where
         Ok(Arc::new(model.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>)
     })
 }
+/// The attempt ledger a test shares between the harness and Work, as the
+/// composition root does.
+pub(super) fn ledger(f: &Fixture) -> crate::harness::ledger::AttemptLedger {
+    crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state())
+}
 pub(super) async fn sessions<M>(
     f: &Fixture,
     work: &Arc<WorkRuntime>,
     context: Arc<ContextCoordinator>,
     tools: Arc<ToolRegistry>,
+    ledger: crate::harness::ledger::AttemptLedger,
     model: M,
 ) -> crate::runtime::chat_runtime::SessionRuntime
 where
@@ -79,7 +85,7 @@ where
     let router = Arc::new(crate::llm::router::LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, test_provider(model))]));
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
-    let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
+    let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
     harness.restore(&context, &runs, Some(work)).await.unwrap();
@@ -341,7 +347,7 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     context.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
     assert!(context.request_compaction(&input.run.session_id).await.unwrap());
     let work = f.work_runtime();
-    let sessions = sessions(&f, &work, context.clone(), tools, model.clone()).await;
+    let sessions = sessions(&f, &work, context.clone(), tools, ledger(&f), model.clone()).await;
     assert!(sessions.try_create_session(&input.run.session_id).await.is_err());
     sessions.run_work(start).await.unwrap();
     assert_eq!((model.request_count(), f.view(id).usage.model_calls, f.view(id).usage.total_tokens, f.view(id).usage.open_segments), (2, 2, 180, 0));
@@ -534,10 +540,11 @@ async fn an_unfinished_work_keeps_the_session_that_authorized_it_from_expiring()
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let work = f.work_runtime();
     let model = crate::llm::providers::mock::MockModel::default();
-    let sessions = Arc::new(sessions(&f, &work, context.clone(), Arc::new(ToolRegistry::new()), model).await);
+    let ledger = ledger(&f);
+    let sessions = Arc::new(sessions(&f, &work, context.clone(), Arc::new(ToolRegistry::new()), ledger.clone(), model).await);
     let copies = SessionCopies::new(
         f.runtime.clone(),
-        crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state()),
+        ledger,
         crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state()),
     );
     let guard = SessionEndGuard::new(context.clone(), f.runtime.clone(), Some(work.clone()));

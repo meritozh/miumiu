@@ -88,6 +88,7 @@ fn validate_guard(
 impl AttemptCoordinator {
     pub(crate) fn new(
         store: Arc<RuntimeStore>,
+        ledger: AttemptLedger,
         state_root: PathBuf,
         workspace: PathBuf,
         features: &FeatureSnapshot,
@@ -111,7 +112,7 @@ impl AttemptCoordinator {
                 hard_chat_budget: budget,
             },
             drafts: Default::default(),
-            ledger: AttemptLedger::new(store.shared_state()),
+            ledger,
             store,
             context: Default::default(),
             #[cfg(feature = "feature-work")]

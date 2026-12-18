@@ -2163,7 +2163,7 @@ mod tests {
         let history = restarted.context.history(&run.session_id, 0, 100).await.unwrap();
         assert!(history.entries.iter().any(|h| matches!(h.history.as_ref().unwrap().kind, HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. })));
         assert!(!restarted.context.read_payload(orig, 0, 8192).await.unwrap().bytes.is_empty());
-        assert_eq!(restarted.context.recover_interrupted().await.unwrap(), 0);
+        assert_eq!(restarted.context.recover_interrupted(restarted.harness().ledger()).await.unwrap(), 0);
         // The turn closed as interrupted, after the records that settled it.
         let entries = &history.entries;
         let close = entries.iter().position(|h| h.history.as_ref().unwrap().event_id == format!("{}:close", run.run_id)).unwrap();
@@ -2179,7 +2179,7 @@ mod tests {
         // A second restart finds nothing left to settle or close.
         let again = build_runtime(&temp).await;
         assert_eq!(again.context.history(&run.session_id, 0, 100).await.unwrap().entries.len(), entries.len());
-        assert_eq!(again.context.recover_interrupted().await.unwrap(), 0);
+        assert_eq!(again.context.recover_interrupted(again.harness().ledger()).await.unwrap(), 0);
         again.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
     }
 

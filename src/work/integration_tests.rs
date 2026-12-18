@@ -28,8 +28,9 @@ async fn start_driver<M>(
 where
     M: ModelClient + Clone + 'static,
 {
-    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), model).await;
-    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg).await.unwrap()
+    let ledger = super::execution_tests::ledger(f);
+    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), ledger.clone(), model).await;
+    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg, ledger).await.unwrap()
 }
 async fn boot_driver<M>(
     f: &Fixture,
@@ -302,8 +303,8 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     assert!(model.active.load(Ordering::SeqCst) == 1 && driver.stop(Duration::from_millis(30)).await.is_err());
     assert_eq!((model.active.load(Ordering::SeqCst), f.view(id).usage.unsettled_calls, f.view(id).usage.open_segments), (0, 1, 1));
     drop(driver);
-    use crate::harness::ledger::{AttemptLedger, AttemptPhase};
-    let ledger = AttemptLedger::new(f.runtime.shared_state());
+    use crate::harness::ledger::AttemptPhase;
+    let ledger = super::execution_tests::ledger(&f);
     let run = f.view(id).core.active_run.unwrap();
     let original = ledger.current(&run).unwrap().unwrap();
     ledger.recover().unwrap();

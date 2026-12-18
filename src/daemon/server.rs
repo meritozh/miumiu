@@ -3134,7 +3134,7 @@ mod tests {
         // Stopped after the call was recorded: the tool may have run. The restart
         // ends the turn, and every retry returns the unknown outcome it recorded.
         cut_off("restarted").await;
-        runtime.context.recover_interrupted().await.unwrap();
+        runtime.context.recover_interrupted(runtime.harness().ledger()).await.unwrap();
         let unknown = execute(request("restarted")).await.unwrap();
         assert!(!unknown.result.success && unknown.result.outcome == ToolOutcome::EffectUnknown && unknown.result.output.is_null());
         assert!(unknown.result.error.as_deref().unwrap().contains("reconcile the existing effect"));

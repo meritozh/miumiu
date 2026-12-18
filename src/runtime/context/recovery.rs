@@ -444,8 +444,7 @@ impl ContextCoordinator {
     /// as interrupted, and closes the turn, which first gives each call still
     /// without a result an `EffectUnknown` one. Closed turns are not read.
     /// Returns how many messages and calls it settled.
-    pub async fn recover_interrupted(&self) -> anyhow::Result<usize> {
-        let ledger = crate::harness::ledger::AttemptLedger::new(self.state.clone());
+    pub async fn recover_interrupted(&self, ledger: &crate::harness::ledger::AttemptLedger) -> anyhow::Result<usize> {
         let (mut settled, mut closed) = (0, 0);
         let mut after: Option<TurnCursor> = None;
         loop {
@@ -456,7 +455,7 @@ impl ContextCoordinator {
                 })
                 .await?;
             for open in page.turns {
-                let Some((run, outcome)) = self.restart_end(&ledger, &open)? else { continue };
+                let Some((run, outcome)) = self.restart_end(ledger, &open)? else { continue };
                 settled += self.settle_interrupted_turn(&open).await?;
                 self.close_turn(&run, outcome, None).await?;
                 closed += 1;

@@ -352,7 +352,8 @@ async fn start_services<B: Bundle>(
     // into history and run records (replay), the run records still running
     // become interrupted, and then the open-turn walk ends every turn without a
     // live owner. Graph recovery (start_graph) and Work recovery run later and
-    // read the turns this leaves.
+    // read the turns this leaves. This is the only attempt ledger: every module
+    // that reads or writes attempts receives it from here.
     let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
     // A purge the last process confirmed but did not finish first loses the
@@ -367,7 +368,7 @@ async fn start_services<B: Bundle>(
     ledger.recover()?;
     ledger.replay_projections(&runs, &context).await?;
     let recovery = runs.recover_incomplete().await?;
-    let native_recovery = context.recover_interrupted().await?;
+    let native_recovery = context.recover_interrupted(&ledger).await?;
     if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 {
         tracing::warn!(
             runs = recovery.runs,
@@ -471,6 +472,7 @@ async fn start_services<B: Bundle>(
     let budget = &config.agents.run_budget;
     let harness = crate::harness::AttemptCoordinator::new(
         store.clone(),
+        ledger.clone(),
         PathBuf::from(&paths.state_dir),
         sandbox.root().into(),
         agents.default_features(),
@@ -527,6 +529,7 @@ async fn start_services<B: Bundle>(
                 &runs,
                 &sessions,
                 &harness,
+                &ledger,
                 &tools,
                 &llm_router,
                 &prompts,
@@ -903,6 +906,7 @@ async fn start_work(
     runs: &Arc<RunEngine>,
     sessions: &Arc<SessionRuntime>,
     harness: &Arc<crate::harness::AttemptCoordinator>,
+    ledger: &crate::harness::ledger::AttemptLedger,
     tools: &Arc<ToolRegistry>,
     router: &Arc<LlmRouter>,
     prompts: &PromptRuntime,
@@ -955,6 +959,7 @@ async fn start_work(
         runs.clone(),
         sessions.clone(),
         tools.clone(),
+        ledger.clone(),
     )
     .await?;
     driver.attach_intake(intake.clone());
