@@ -1290,3 +1290,27 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         excluded("declared-unmetered", "builtin-read-v1", "budget_unenforceable", unenforceable),
     ]);
 }
+
+/// The registry refuses a driver, the builtin, an enabled or a disabled one,
+/// whose traits disagree on where it runs: in the daemon but given only
+/// disclosed text or continuing a native thread; outside it but given the
+/// session window or metered by the daemon.
+#[test]
+fn the_registry_refuses_a_driver_whose_traits_disagree() {
+    use super::driver::{DriverInputKind, DriverTraits};
+    let (local, remote) = (super::builtin::TRAITS, super::drivers::PINNED_REVIEW);
+    let driver = |id: &'static str, traits: DriverTraits| -> Arc<dyn super::HarnessDriver> { Arc::new(DeclaredDriver { id, traits }) };
+    let refused = |result: anyhow::Result<super::Drivers>| result.err().expect("contradictory traits were accepted").to_string();
+    let contradictions = [
+        (DriverTraits { input: DriverInputKind::DisclosedText, ..local }, "harness driver odd must read the session window exactly when it runs in the daemon"),
+        (DriverTraits { resumes_native_thread: true, ..local }, "harness driver odd runs in the daemon, so it has no native thread to resume"),
+        (DriverTraits { input: DriverInputKind::SessionWindow, ..remote }, "harness driver odd must read the session window exactly when it runs in the daemon"),
+        (DriverTraits { meters_model_calls: true, ..remote }, "harness driver odd runs outside the daemon, so no daemon meter sees its model calls"),
+    ];
+    for (traits, reason) in contradictions {
+        assert_eq!(refused(super::Drivers::new(driver("odd", traits), [], &[])), reason);
+        assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &[])), reason);
+        assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &["odd".into()])), reason);
+    }
+    assert!(super::Drivers::new(driver("builtin", local), [driver("reviewer", remote)], &[]).is_ok());
+}

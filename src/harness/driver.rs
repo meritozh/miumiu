@@ -44,6 +44,29 @@ impl DriverTraits {
     pub(crate) fn needs_read_only(&self) -> bool {
         !self.in_process || self.workspace == WorkspaceNeed::PinnedCheckout
     }
+
+    /// Refuses traits that disagree on where the driver runs. An in-process
+    /// driver is given the session window, which has no native thread to
+    /// continue; any other is given the disclosed text, and no daemon meter
+    /// sees its model calls. Until one pump runs every driver (step 5b), the
+    /// coordinator packages by `input` but dispatches by `in_process`, so
+    /// traits that disagree would lose the package, a handoff note or the
+    /// thread to resume without a word.
+    fn check(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.in_process == (self.input == DriverInputKind::SessionWindow),
+            "harness driver {id} must read the session window exactly when it runs in the daemon"
+        );
+        ensure!(
+            !(self.in_process && self.resumes_native_thread),
+            "harness driver {id} runs in the daemon, so it has no native thread to resume"
+        );
+        ensure!(
+            self.in_process || !self.meters_model_calls,
+            "harness driver {id} runs outside the daemon, so no daemon meter sees its model calls"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,16 +179,19 @@ pub(crate) struct Drivers {
 
 impl Drivers {
     /// `builtin` runs every custom profile and cannot be disabled; any of
-    /// `others` named in `disabled` is.
+    /// `others` named in `disabled` is. Refuses a driver, enabled or not,
+    /// whose traits disagree.
     pub(crate) fn new(
         builtin: Arc<dyn HarnessDriver>,
         others: impl IntoIterator<Item = Arc<dyn HarnessDriver>>,
         disabled: &[String],
     ) -> Result<Self> {
+        builtin.traits().check(builtin.id())?;
         let mut reserved = BTreeSet::from([builtin.id().to_owned()]);
         let mut enabled = BTreeMap::new();
         for driver in others {
             let id = driver.id().to_owned();
+            driver.traits().check(&id)?;
             ensure!(reserved.insert(id.clone()), "two harness drivers share the id {id}");
             if !disabled.contains(&id) {
                 enabled.insert(id, driver);
