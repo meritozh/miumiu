@@ -187,7 +187,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
     - 会话列表改用 `runtime.chat_sessions` 加 mmdb。
   - **直接调用工具的 API** 每次调用开一轮、关一轮，幂等改由 mmdb 事件 id 保证，`daemon.tool_operations` 只保留请求摘要。
   - **格式**：第一次改变已存数据含义的提交同时把两个格式号升一位，用 `miumiu reset` 重置；M3 若与 M2 分开落地，再升一次。
-- **M3 记忆**：
+- **M3 记忆**（设计见 [2026-12-m3-memory.md](2026-12-m3-memory.md)，2026-12-18 按主人的决定修订：过期只删原文、记忆保留；清除只让记忆失效，不隐藏回答；以下各条以该文为准）：
   - 同一次格式升级里删掉 MMDB 一侧：`crates/mmdb/src/memory.rs`（证据、断言、实体、关系、提案、导入产物）、Operator 受众与 `memory_metadata_v1` 分区、通用 context 本体 Type/Object/Relation/Action、`MemoryExposureContract`、以 StateStore 行为来源的证据 pin、第二道 era 栅栏 `assistant_memory.era.v1`。通用本体是 agent 今天唯一能召回的东西，所以它和新的 Memory 记录在同一步替换，中间不出现「没有召回」的空档。
   - 新增 `RecordKind::Memory`。来源只能是历史原始记录（用户消息、普通工具结果）。
   - **提炼器**：会话闲置 10 分钟或累积 32 轮时触发，调一次模型，产出新增、更新、遗忘三种变更（参考 mem0 的 ADD/UPDATE/DELETE/NOOP）。变更计划先持久化，按幂等操作 id 执行，每个会话维护一个进度水位。只提炼聊天会话。
