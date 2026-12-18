@@ -551,6 +551,55 @@ fn tool_call_and_result_pairing_follows_revisions_and_purge() {
 }
 
 #[test]
+fn an_empty_unknown_result_settles_a_call_it_cannot_depend_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_fresh(&dir, "context");
+    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    let call = |event: &str, call_id: &str, sources: Vec<RecordPin>| {
+        let mut input = history_input("session-a", event);
+        input.kind = HistoryKind::ToolCall { message_id: None, call_id: call_id.into(), tool_name: "echo".into() };
+        input.sources = sources;
+        store.append_history(OperationId::new(), input, b"args".as_slice()).unwrap()
+    };
+    let result = |event: &str, call_id: &str, outcome: ToolOutcome, payload: &[u8]| {
+        let mut input = history_input("session-a", event);
+        input.kind = HistoryKind::ToolResult { call_id: call_id.into(), outcome };
+        store.append_history(OperationId::new(), input, payload)
+    };
+
+    // The call's source is purged: a result depending on it is refused, a
+    // content-free unknown outcome pairs by identity alone.
+    let raw = source(&store, "purged-source", "gone");
+    call("purged-call", "purged", vec![raw.clone()]);
+    store.purge(OperationId::new(), raw).unwrap();
+    assert!(matches!(result("r1", "purged", ToolOutcome::EffectUnknown, b"{}"), Err(ContextError::Unavailable(_))));
+    assert!(matches!(result("r2", "purged", ToolOutcome::FailedNoEffect, b""), Err(ContextError::Unavailable(_))));
+    let settled = result("r3", "purged", ToolOutcome::EffectUnknown, b"").unwrap();
+    assert!(store.read(&settled.pin).unwrap().header.sources.is_empty());
+    assert!(store.read_payload(&settled.pin, 0, 1).unwrap().bytes.is_empty());
+    assert_eq!(store.tool_history("session-a", "purged").unwrap().1.unwrap().pin, settled.pin);
+    assert!(matches!(result("r4", "purged", ToolOutcome::EffectUnknown, b""), Err(ContextError::IdempotencyConflict)));
+
+    // The call sits at the dependency depth limit: a result adding it as a
+    // source exceeds the budget, a content-free unknown outcome does not.
+    let mut pin = source(&store, "c0", "root");
+    for depth in 1..=31 {
+        let mut input = history_input("session-a", &format!("c{depth}"));
+        input.sources = vec![pin];
+        pin = store.append_history(OperationId::new(), input, b"link".as_slice()).unwrap().pin;
+    }
+    call("deep-call", "deep", vec![pin]);
+    assert!(matches!(result("d1", "deep", ToolOutcome::EffectUnknown, b"{}"), Err(ContextError::BudgetExceeded)));
+    let deep = result("d2", "deep", ToolOutcome::EffectUnknown, b"").unwrap();
+    assert!(store.read(&deep.pin).unwrap().header.sources.is_empty());
+    drop(store);
+    drop(db);
+    let reopened = Database::open(dir.path().join("context")).unwrap();
+    let store = reopened.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    assert_eq!(store.tool_history("session-a", "deep").unwrap().1.unwrap().pin, deep.pin);
+}
+
+#[test]
 fn revision_updates_postings_blocks_cycles_and_preserves_history() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("context");

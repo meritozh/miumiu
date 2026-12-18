@@ -64,6 +64,20 @@ fn turn_call_key(owner: &str, session: &str, run: &str, call_id: &str) -> Vec<u8
     key
 }
 
+/// Reads up to one chunk, returning how many bytes it holds (zero at the end).
+fn fill_chunk<R: Read>(payload: &mut R, buffer: &mut [u8]) -> ContextResult<usize> {
+    let mut used = 0;
+    while used < buffer.len() {
+        match payload.read(&mut buffer[used..]) {
+            Ok(0) => break,
+            Ok(count) => used += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(used)
+}
+
 fn validate_outcome(outcome: &TurnOutcome) -> ContextResult<()> {
     if outcome
         .error
@@ -150,6 +164,11 @@ impl ContextStore<'_> {
         self.validate_history_input(&input)?;
         let event_key = identity_key(TAG_EVENT, &self.access.owner, &input.session, &input.event_id);
         let pin = self.fresh_pin(RecordKind::History);
+        // The first chunk shows whether the payload is empty, which decides how
+        // a tool result pairs with its call.
+        let mut buffer = vec![0; PAYLOAD_CHUNK_BYTES];
+        let mut used = fill_chunk(&mut payload, &mut buffer)?;
+        let empty = used == 0;
         let needs_upload = {
             let _guard = self.db.write_lock.lock();
             if self.stored_operation(operation)?.is_some()
@@ -157,28 +176,15 @@ impl ContextStore<'_> {
             {
                 false
             } else {
-                self.prepare_history(&input)?;
+                self.prepare_history(&input, empty)?;
                 true
             }
         };
-        let mut buffer = vec![0; PAYLOAD_CHUNK_BYTES];
         let mut hasher = blake3::Hasher::new_keyed(&self.db.digest_key);
         let mut length = 0_u64;
         let mut chunk = 0_u64;
         let mut chunks = self.db.durable_batch();
-        loop {
-            let mut used = 0;
-            while used < buffer.len() {
-                match payload.read(&mut buffer[used..]) {
-                    Ok(0) => break,
-                    Ok(count) => used += count,
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if used == 0 {
-                break;
-            }
+        while used > 0 {
             hasher.update(&buffer[..used]);
             length = length
                 .checked_add(used as u64)
@@ -191,6 +197,7 @@ impl ContextStore<'_> {
                 }
             }
             chunk += 1;
+            used = fill_chunk(&mut payload, &mut buffer)?;
         }
         if !chunks.is_empty() {
             chunks.commit()?;
@@ -226,7 +233,7 @@ impl ContextStore<'_> {
             call_sources,
             message_transition,
             turn,
-        } = self.prepare_history(&input)?;
+        } = self.prepare_history(&input, empty)?;
         let history = HistoryEntry {
             session: input.session.clone(),
             topic_id: input.topic_id.clone(),
@@ -322,7 +329,7 @@ impl ContextStore<'_> {
         self.commit_operation(batch, operation, digest, receipt)
     }
 
-    fn prepare_history(&self, input: &HistoryInput) -> ContextResult<HistoryPosition> {
+    fn prepare_history(&self, input: &HistoryInput, empty: bool) -> ContextResult<HistoryPosition> {
         let head = self.session_head_locked(&input.session)?;
         if let Some(head) = &head {
             if head.scope != input.scope {
@@ -340,7 +347,7 @@ impl ContextStore<'_> {
                 });
             }
         }
-        let mut call_sources = self.validate_call_link(input)?;
+        let mut call_sources = self.validate_call_link(input, empty)?;
         call_sources.extend(input.sources.clone());
         self.validate_history_sources(&input.scope, &call_sources)?;
         let message_transition = self.message_transition(input)?;
@@ -711,7 +718,12 @@ impl ContextStore<'_> {
         Ok(())
     }
 
-    fn validate_call_link(&self, input: &HistoryInput) -> ContextResult<Vec<RecordPin>> {
+    /// Checks a tool record against its pair and returns the availability
+    /// dependency a result takes on its call. A result with an empty payload and
+    /// an unknown outcome copies nothing from the call: it only records that the
+    /// call's effect is unknown, so it pairs with the call by identity alone and
+    /// can settle a call that is unavailable or at the dependency depth limit.
+    fn validate_call_link(&self, input: &HistoryInput, empty: bool) -> ContextResult<Vec<RecordPin>> {
         match &input.kind {
             HistoryKind::ToolCall {
                 call_id,
@@ -746,7 +758,7 @@ impl ContextStore<'_> {
                     return Err(ContextError::IdempotencyConflict);
                 }
             }
-            HistoryKind::ToolResult { call_id, .. } => {
+            HistoryKind::ToolResult { call_id, outcome } => {
                 let reference: ContextRef = self
                     .get_meta(&identity_key(
                         TAG_CALL,
@@ -759,18 +771,27 @@ impl ContextStore<'_> {
                             "tool result has no preceding call in this session".into(),
                         )
                     })?;
+                let paired = |tag| {
+                    self.parts.meta.contains_key(identity_key(
+                        tag,
+                        &self.access.owner,
+                        &input.session,
+                        call_id,
+                    ))
+                };
+                if empty && *outcome == ToolOutcome::EffectUnknown {
+                    if paired(TAG_RESULT)? {
+                        return Err(ContextError::IdempotencyConflict);
+                    }
+                    return Ok(Vec::new());
+                }
                 let header = self.head_locked(&reference)?;
                 // Pair immutable originals using historical readability; purge
                 // and message unavailability still invalidate the link.
                 if !self.available_locked(&header.pin, false)? {
                     return Err(ContextError::Unavailable(reference));
                 }
-                if self.parts.meta.contains_key(identity_key(
-                    TAG_RESULT,
-                    &self.access.owner,
-                    &input.session,
-                    call_id,
-                ))? {
+                if paired(TAG_RESULT)? {
                     return Err(ContextError::IdempotencyConflict);
                 }
                 return Ok(vec![header.pin]);

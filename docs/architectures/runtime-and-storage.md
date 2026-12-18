@@ -22,7 +22,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 - **`StateStore`（`crates/mmdb/src/state.rs`）**：承载 `runtime-context-v1`，提供命名空间隔离的 JSON KV 存储、乐观 CAS 修订检查与跨命名空间原子批量提交（用于 Run、Topic、Work、Harness Ledger、Graph Journal 等执行态记录）。
 - **`Database`（`crates/mmdb/src/database.rs`, `context/`, `memory/`）**：承载 `content-v2`，在同一数据库快照下提供：
-  - **Context 账本**：按 `(session, sequence)` 单调递增保存用户原文、助手输出、工具调用/结果与 `TopicCheckpoint`；
+  - **Context 账本**：按 `(session, sequence)` 单调递增保存用户原文、助手输出、工具调用/结果与 `TopicCheckpoint`。工具结果以调用为可用性依赖，调用被清除后结果随之不可用；例外是正文为空、结果为 `EffectUnknown` 的结果：它只说明调用的效果未知，不复制调用的任何内容，只按调用标识配对，因此也能给已不可用或依赖链已到深度上限的调用记下结果；
   - **会话轮次**：每条历史记录带轮次标记 `TurnMark`：`Open { kind }` 开启写入 run 的轮次，`Continue` 写入该 run 或其直接父 run 的未结束轮次，`Close { outcome }` 由开启轮次的 run 关闭，`Once { kind, outcome }` 是自成一轮的单条记录（可以没有 run，不留轮次摘要）。一个 run 在一个会话里最多开一轮，同一会话可有多个未结束轮次。`context_meta_v1` 维护未结束轮次 `(会话, run)`、已关闭轮次摘要（类型、结果、开闭序号）与每轮工具调用索引；违反规则的写入返回 `ContextError::Turn`，已提交事件的精确重试在轮次关闭后仍返回原回执；
   - **Memory 本体**：Evidence（无正文头部 + 独立可擦除 payload）、Claim、Entity、Semantic Relation、Proposal/Review 与 Artifact（Collection / Snapshot blob / Passage）；
   - **统一索引（`lexical.rs` / `search_index.rs`）**：权限感知的词项索引与显式关系图展开。
