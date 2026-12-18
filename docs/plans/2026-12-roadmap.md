@@ -62,6 +62,7 @@
 - M 线开始（2026-12-18 确认先做 M 线，可直接重置数据）：`miumiu reset` 把整个 `state-v2/` 移到 `retired/`，格式不符时启动报错会指名这个命令；修正准入的两个问题：认领后在开始运行前失败的请求不再堵住会话队列，排队等锁时被撤回的请求立即结束。
 - M2 收尾：`miumiu service start|stop` 失败时退出码非 0（已在运行时再 start、未运行时再 stop 仍算成功）。桌面端拉起 daemon 时，如果存储格式不符，错误页显示的 daemon 日志末尾就是同一条指名 `miumiu reset` 的提示（已实测）。
 - daemon 重启后，排队但尚未开始的输入不再自动执行：启动时撤回，并在所在会话留一条提示请你重发（2026-12-18 决定）。
+- M3 第 1 步，mmdb 会话状态（`mmdb-content-v4`，需 `miumiu reset`）：数据库 era 与摘要键移到 `context_meta_v1`；会话头带 `Active`/`Expired`/`Purged`，`expire_session`、`purge_session` 写墓碑批次（没有未结束轮次才行，位置加一，清除另推进 epoch），`sweep_session` 分批删正文与 checkpoint 正文；结束的会话拒绝写入，Expired 的正文读出 `ContextError::Expired`，读正文的探测把它当作没有内容，`search_history` 跳过结束的会话。应用还没有调用它们，留给第 3、4 步。与设计初稿的出入记在 [M3 设计](2026-12-m3-memory.md) §2。
 - 已知问题（未修）：
   - 直接调用工具的 API 在 `miumiu memory reset` 之后：历史没了而请求摘要还在，用旧的 `operationId` 重试会再次执行工具。M3 让「重置记忆」不再清历史后消失。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。

@@ -315,6 +315,36 @@ impl TurnMark {
     }
 }
 
+/// Where a session's history stands. Only an active session takes new records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SessionState {
+    Active,
+    /// Its originals were deleted after it sat idle. Record headers and source
+    /// edges remain, so records that depend on it stay available.
+    Expired { at_ms: i64 },
+    /// The owner withdrew it: its records are unavailable in every view.
+    Purged { at_ms: i64 },
+}
+
+impl std::fmt::Display for SessionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Active => "active",
+            Self::Expired { .. } => "expired",
+            Self::Purged { .. } => "purged",
+        })
+    }
+}
+
+/// Whether sweeping an expired or purged session has deleted all its payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SweepProgress {
+    Done,
+    More,
+}
+
 /// A turn that has opened and not yet closed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTurn {

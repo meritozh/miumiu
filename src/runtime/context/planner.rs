@@ -289,7 +289,7 @@ impl ContextCoordinator {
                     .and_then(|()| store.read(&header.pin))
                 {
                     Ok(record) => Ok(Some(record)),
-                    Err(ContextError::Unavailable(_)) => Ok(None),
+                    Err(ContextError::Unavailable(_) | ContextError::Expired(_)) => Ok(None),
                     Err(error) => Err(error),
                 }
             })

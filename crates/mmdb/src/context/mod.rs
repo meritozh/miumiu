@@ -8,6 +8,7 @@ mod checkpoints;
 mod history;
 mod records;
 pub(crate) mod search;
+mod sessions;
 pub(crate) mod storage;
 mod types;
 
@@ -25,6 +26,8 @@ pub const MAX_PAYLOAD_PAGE_BYTES: usize = 1024 * 1024;
 pub const MAX_RECORD_BYTES: usize = 128 * 1024;
 pub const MAX_CONTEXT_NAME_BYTES: usize = 256;
 pub const MAX_CONTEXT_SOURCES: usize = 64;
+/// The most records one [`ContextStore::sweep_session`] call deletes payloads of.
+pub const MAX_SWEEP_RECORDS: usize = 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
@@ -44,6 +47,12 @@ pub enum ContextError {
     NotFound(ContextRef),
     #[error("context record or its source is unavailable: {}", .0.id)]
     Unavailable(ContextRef),
+    #[error("context record's session has expired and its content is gone: {}", .0.id)]
+    Expired(ContextRef),
+    #[error("session {session} is {state} and takes no new records")]
+    SessionInactive { session: String, state: SessionState },
+    #[error("session {} has an open turn of run {}", .0.session, .0.run)]
+    TurnStillOpen(OpenTurn),
     #[error("context revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict { expected: u64, actual: u64 },
     #[error("context availability conflict: expected {expected}, actual {actual}")]

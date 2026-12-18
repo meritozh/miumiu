@@ -42,6 +42,18 @@ fn find_bytes(haystack: &[u8], needle: &[u8], table: &[usize]) -> Option<usize> 
     None
 }
 
+/// The session of a history order key: the owner's order prefix, then the
+/// length-prefixed session, then an 8-byte sequence.
+fn order_key_session(key: &[u8], sessions_at: usize) -> ContextResult<&str> {
+    let corrupt = || ContextError::Corrupt("invalid history order key".into());
+    let tail = key.get(sessions_at..key.len().checked_sub(8).ok_or_else(corrupt)?).ok_or_else(corrupt)?;
+    let length = tail.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes).ok_or_else(corrupt)?;
+    if length as usize != tail.len() - 4 {
+        return Err(corrupt());
+    }
+    std::str::from_utf8(&tail[4..]).map_err(|_| corrupt())
+}
+
 pub(crate) fn validate_cursor(
     cursor_digest: [u8; 32],
     expected_digest: [u8; 32],
@@ -157,48 +169,23 @@ impl ContextStore<'_> {
             bytes_examined: 0,
             events_examined: 0,
         };
-        for entry in self.parts.meta.range(start.clone()..) {
-            let (key, reference) = entry?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            let mut offset = query
-                .cursor
-                .as_ref()
-                .filter(|cursor| cursor.key.as_slice() == key.as_ref())
-                .map_or(0, |cursor| cursor.offset);
-            if result.events_examined == query.max_events || result.matches.len() == query.limit {
-                result.cursor = Some(HistorySearchCursor {
-                    query_digest: digest,
-                    key: key.to_vec(),
-                    offset,
-                });
-                return Ok(result);
-            }
-            result.events_examined += 1;
-            let header = match self.head_locked(&decode(&reference)?) {
-                Ok(header) => header,
-                Err(ContextError::AccessDenied) => continue,
-                Err(error) => return Err(error),
-            };
-            if !self.available_locked(&header.pin, false)? {
-                continue;
-            }
-            if let Some(expected_topic) = &query.topic_id {
-                if header.history.as_ref().and_then(|h| h.topic_id.as_deref())
-                    != Some(expected_topic.as_str())
-                {
-                    continue;
+        let sessions_at = meta_key(TAG_HISTORY_ORDER, &owner_key(&self.access.owner)).len();
+        let mut start = start;
+        // The last session seen and whether it is active, so each session's
+        // state is read once and an ended session is skipped with one seek.
+        let mut seen: Option<(Vec<u8>, bool)> = None;
+        'sessions: loop {
+            for entry in self.parts.meta.range(start.clone()..) {
+                let (key, reference) = entry?;
+                if !key.starts_with(&prefix) {
+                    break 'sessions;
                 }
-            }
-            if offset > header.payload.bytes {
-                return Err(ContextError::InvalidInput(
-                    "history cursor exceeds payload length".into(),
-                ));
-            }
-            while header.payload.bytes - offset >= needle.len() as u64 {
-                let remaining = query.max_bytes - result.bytes_examined;
-                if remaining < needle.len() {
+                let mut offset = query
+                    .cursor
+                    .as_ref()
+                    .filter(|cursor| cursor.key.as_slice() == key.as_ref())
+                    .map_or(0, |cursor| cursor.offset);
+                if result.events_examined == query.max_events || result.matches.len() == query.limit {
                     result.cursor = Some(HistorySearchCursor {
                         query_digest: digest,
                         key: key.to_vec(),
@@ -206,24 +193,69 @@ impl ContextStore<'_> {
                     });
                     return Ok(result);
                 }
-                let page = self.payload_slice_locked(
-                    &header,
-                    offset,
-                    remaining.min(MAX_PAYLOAD_PAGE_BYTES),
-                )?;
-                result.bytes_examined += page.bytes.len();
-                if let Some(at) = find_bytes(&page.bytes, &needle, &table) {
-                    result.matches.push(HistoryMatch {
-                        header: header.clone(),
-                        byte_offset: offset + at as u64,
-                    });
-                    break;
+                result.events_examined += 1;
+                let session = &key[..key.len().saturating_sub(8)];
+                if seen.as_ref().is_none_or(|(prefix, _)| prefix.as_slice() != session) {
+                    let active = self.session_state_locked(order_key_session(&key, sessions_at)?)?
+                        == SessionState::Active;
+                    seen = Some((session.to_vec(), active));
                 }
-                if page.next_offset.is_none() {
-                    break;
+                if seen.as_ref().is_some_and(|(_, active)| !active) {
+                    // Every order key of a session is its prefix plus 8 bytes.
+                    start = session.to_vec();
+                    start.extend_from_slice(&[0xff; 9]);
+                    continue 'sessions;
                 }
-                offset += (page.bytes.len() - needle.len() + 1) as u64;
+                let header = match self.head_locked(&decode(&reference)?) {
+                    Ok(header) => header,
+                    Err(ContextError::AccessDenied) => continue,
+                    Err(error) => return Err(error),
+                };
+                if !self.available_locked(&header.pin, false)? {
+                    continue;
+                }
+                if let Some(expected_topic) = &query.topic_id {
+                    if header.history.as_ref().and_then(|h| h.topic_id.as_deref())
+                        != Some(expected_topic.as_str())
+                    {
+                        continue;
+                    }
+                }
+                if offset > header.payload.bytes {
+                    return Err(ContextError::InvalidInput(
+                        "history cursor exceeds payload length".into(),
+                    ));
+                }
+                while header.payload.bytes - offset >= needle.len() as u64 {
+                    let remaining = query.max_bytes - result.bytes_examined;
+                    if remaining < needle.len() {
+                        result.cursor = Some(HistorySearchCursor {
+                            query_digest: digest,
+                            key: key.to_vec(),
+                            offset,
+                        });
+                        return Ok(result);
+                    }
+                    let page = self.payload_slice_locked(
+                        &header,
+                        offset,
+                        remaining.min(MAX_PAYLOAD_PAGE_BYTES),
+                    )?;
+                    result.bytes_examined += page.bytes.len();
+                    if let Some(at) = find_bytes(&page.bytes, &needle, &table) {
+                        result.matches.push(HistoryMatch {
+                            header: header.clone(),
+                            byte_offset: offset + at as u64,
+                        });
+                        break;
+                    }
+                    if page.next_offset.is_none() {
+                        break;
+                    }
+                    offset += (page.bytes.len() - needle.len() + 1) as u64;
+                }
             }
+            break;
         }
         Ok(result)
     }

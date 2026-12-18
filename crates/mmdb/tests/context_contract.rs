@@ -1349,3 +1349,173 @@ fn a_once_record_is_a_whole_turn_and_retries_replay_after_a_close() {
     // After its turn closed, the run may still add standalone records.
     write(&chat, turn_record("chat:late", notice, TurnMark::once(TurnKind::Notice))).unwrap();
 }
+
+fn record_in(store: &ContextStore<'_>, session: &str, event: &str, text: &str, sources: Vec<RecordPin>) -> RecordPin {
+    let input = HistoryInput { sources, ..history_input(session, event) };
+    store.append_history(OperationId::new(), input, text.as_bytes()).unwrap().pin
+}
+
+fn text_query(text: &str, session: Option<&str>) -> HistoryQuery {
+    HistoryQuery {
+        text: text.into(),
+        session: session.map(Into::into),
+        topic_id: None,
+        cursor: None,
+        max_events: 100,
+        max_bytes: 64 * 1024,
+        limit: 10,
+    }
+}
+
+fn inactive(result: Result<WriteReceipt, ContextError>) -> SessionState {
+    match result {
+        Err(ContextError::SessionInactive { state, .. }) => state,
+        other => panic!("expected an inactive session, got {other:?}"),
+    }
+}
+
+#[test]
+fn an_ended_session_refuses_new_records_but_replays_committed_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "ended");
+    let store = db.context(access("owner")).unwrap();
+    let operation = OperationId::new();
+    let committed = store
+        .append_history(operation, history_input("idle", "first"), b"first words".as_slice())
+        .unwrap();
+    assert_eq!(store.session_state("idle").unwrap(), SessionState::Active);
+
+    let epoch = store.availability_epoch().unwrap();
+    let expired = store.expire_session("idle").unwrap();
+    assert!(matches!(expired, SessionState::Expired { .. }));
+    assert_eq!(store.session_state("idle").unwrap(), expired);
+    // The state change takes a position of its own; expiry leaves the epoch alone.
+    assert_eq!(store.history_position("idle").unwrap(), 2);
+    assert_eq!(store.availability_epoch().unwrap(), epoch);
+    assert_eq!(store.expire_session("idle").unwrap(), expired);
+    assert_eq!(store.history_position("idle").unwrap(), 2);
+
+    assert!(matches!(
+        inactive(store.append_history(OperationId::new(), history_input("idle", "later"), b"x".as_slice())),
+        SessionState::Expired { .. }
+    ));
+    assert_eq!(
+        store.append_history(operation, history_input("idle", "first"), b"first words".as_slice()).unwrap(),
+        committed
+    );
+    assert!(matches!(
+        store.save_checkpoint(OperationId::new(), checkpoint_input("idle", "run", 1, epoch, vec![])),
+        Err(ContextError::SessionInactive { state: SessionState::Expired { .. }, .. })
+    ));
+
+    // An expired session can still be purged; a purged one never expires.
+    let purged = store.purge_session("idle").unwrap();
+    assert!(matches!(purged, SessionState::Purged { .. }));
+    assert_eq!(store.history_position("idle").unwrap(), 3);
+    assert_eq!(store.availability_epoch().unwrap(), epoch + 1);
+    assert_eq!(store.purge_session("idle").unwrap(), purged);
+    assert_eq!((store.history_position("idle").unwrap(), store.availability_epoch().unwrap()), (3, epoch + 1));
+    assert!(matches!(
+        store.expire_session("idle"),
+        Err(ContextError::SessionInactive { state: SessionState::Purged { .. }, .. })
+    ));
+    assert!(matches!(
+        inactive(store.append_history(OperationId::new(), history_input("idle", "again"), b"x".as_slice())),
+        SessionState::Purged { .. }
+    ));
+
+    // A session that never had history ends too, and stays closed to writes.
+    assert!(matches!(store.expire_session("empty").unwrap(), SessionState::Expired { .. }));
+    assert_eq!(store.history_position("empty").unwrap(), 1);
+    assert!(matches!(
+        inactive(store.append_history(OperationId::new(), history_input("empty", "late"), b"x".as_slice())),
+        SessionState::Expired { .. }
+    ));
+
+    // A model cannot end a session, and a session-bound handle only its own.
+    let model = db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap();
+    assert!(matches!(model.purge_session("other"), Err(ContextError::AccessDenied)));
+    let mut bound = access("owner");
+    bound.session = Some("mine".into());
+    assert!(matches!(db.context(bound).unwrap().expire_session("other"), Err(ContextError::AccessDenied)));
+
+    drop(store);
+    drop(db);
+    let reopened = Database::open(temp.path().join("ended")).unwrap();
+    assert_eq!(reopened.context(access("owner")).unwrap().session_state("idle").unwrap(), purged);
+}
+
+#[test]
+fn an_expired_session_keeps_its_records_available_without_their_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "expired");
+    let store = db.context(access("owner")).unwrap();
+    let original = record_in(&store, "old", "said", "alpha original", Vec::new());
+    let epoch = store.availability_epoch().unwrap();
+    let checkpoint = store
+        .save_checkpoint(OperationId::new(), checkpoint_input("old", "run", 1, epoch, vec![original.clone()]))
+        .unwrap()
+        .pin;
+    let copy = record_in(&store, "new", "copied", "alpha copy", vec![original.clone()]);
+
+    store.expire_session("old").unwrap();
+    // Before any sweep, the originals already read as expired.
+    assert!(matches!(store.read_payload(&original, 0, 64), Err(ContextError::Expired(r)) if r == original.record));
+    assert!(matches!(store.read(&checkpoint), Err(ContextError::Expired(_))));
+    assert!(matches!(store.read(&original).unwrap().body, RecordBody::History(_)));
+    // Dependents stay available and current; the originals stay current sources.
+    assert_eq!(store.read_payload(&copy, 0, 64).unwrap().bytes, b"alpha copy");
+    store.validate_current(&[copy.clone(), original.clone()], None).unwrap();
+    record_in(&store, "new", "cites-expired", "still cites it", vec![original.clone()]);
+
+    let found = store.search_history(text_query("alpha", None)).unwrap();
+    assert_eq!(found.matches.iter().map(|m| m.header.pin.clone()).collect::<Vec<_>>(), vec![copy.clone()]);
+    assert!(store.search_history(text_query("alpha", Some("old"))).unwrap().matches.is_empty());
+
+    while store.sweep_session("old", 1).unwrap() == SweepProgress::More {}
+    assert!(matches!(store.read_payload(&original, 0, 64), Err(ContextError::Expired(_))));
+    assert_eq!(store.read_payload(&copy, 0, 64).unwrap().bytes, b"alpha copy");
+}
+
+#[test]
+fn purging_a_session_withdraws_its_records_and_what_depends_on_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "purged");
+    let store = db.context(access("owner")).unwrap();
+    let original = record_in(&store, "withdrawn", "said", "beta original", Vec::new());
+    let copy = record_in(&store, "other", "copied", "beta copy", vec![original.clone()]);
+    let unrelated = record_in(&store, "other", "own", "beta unrelated", Vec::new());
+
+    store.purge_session("withdrawn").unwrap();
+    for pin in [&original, &copy] {
+        assert!(matches!(store.read_payload(pin, 0, 64), Err(ContextError::Unavailable(_))));
+        assert!(matches!(store.read(pin), Err(ContextError::Unavailable(_))));
+        assert!(matches!(store.validate_current(std::slice::from_ref(pin), None), Err(ContextError::Unavailable(_))));
+    }
+    assert_eq!(store.read_payload(&unrelated, 0, 64).unwrap().bytes, b"beta unrelated");
+    assert!(matches!(
+        store.append_history(
+            OperationId::new(),
+            HistoryInput { sources: vec![original], ..history_input("other", "cites-purged") },
+            b"x".as_slice(),
+        ),
+        Err(ContextError::Unavailable(_))
+    ));
+    let found = store.search_history(text_query("beta", None)).unwrap();
+    assert_eq!(found.matches.iter().map(|m| m.header.pin.clone()).collect::<Vec<_>>(), vec![unrelated]);
+}
+
+#[test]
+fn a_session_with_an_open_turn_cannot_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "open-turn");
+    let chat = run_store(&db, Some("chat"), None);
+    write(&chat, turn_record("ask", HistoryKind::UserMessage, open(TurnKind::Chat))).unwrap();
+    let store = db.context(access("owner")).unwrap();
+    for result in [store.expire_session("turns"), store.purge_session("turns")] {
+        assert!(matches!(result, Err(ContextError::TurnStillOpen(open)) if open.run == "chat"));
+    }
+    assert_eq!(store.session_state("turns").unwrap(), SessionState::Active);
+    write(&chat, turn_record("done", HistoryKind::AssistantMessage, close(TurnStatus::Completed))).unwrap();
+    assert!(matches!(store.expire_session("turns").unwrap(), SessionState::Expired { .. }));
+}

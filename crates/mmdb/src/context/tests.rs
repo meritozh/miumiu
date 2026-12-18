@@ -375,3 +375,82 @@ fn database_era_and_digest_key_live_in_context_meta_and_survive_reopen() {
     .unwrap();
     assert!(old.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_none());
 }
+
+fn payload_chunks(store: &ContextStore<'_>, record: &ContextRef) -> usize {
+    store.db.records.payloads.prefix(storage::table_key(record).into_bytes()).count()
+}
+
+#[test]
+fn sweeping_an_ended_session_deletes_its_payloads_in_batches_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("sweep");
+    let large = vec![b'x'; PAYLOAD_CHUNK_BYTES * 2 + 1];
+    let (records, checkpoints, kept) = {
+        let db = Database::create(&root).unwrap();
+        let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
+        let mut records = Vec::new();
+        for i in 0..4 {
+            let body: &[u8] = if i == 0 { &large } else { b"small" };
+            let input = history_input("idle", &format!("event-{i}"), HistoryKind::UserMessage);
+            records.push(store.append_history(OperationId::new(), input, body).unwrap().pin);
+        }
+        let epoch = store.availability_epoch().unwrap();
+        let mut checkpoints = Vec::new();
+        let mut previous = None;
+        for sequence in [2, 4] {
+            let pin = store
+                .save_checkpoint(
+                    OperationId::new(),
+                    CheckpointInput {
+                        scope: CheckpointScope::Session,
+                        session: "idle".into(),
+                        run: "run".into(),
+                        history_sequence: sequence,
+                        expected_previous: previous.clone(),
+                        expected_availability_epoch: epoch,
+                        sources: Vec::new(),
+                        payload: json!({ "summary": sequence }),
+                    },
+                )
+                .unwrap()
+                .pin;
+            previous = Some(pin.clone());
+            checkpoints.push(pin);
+        }
+        let kept = store
+            .append_history(
+                OperationId::new(),
+                history_input("busy", "event", HistoryKind::UserMessage),
+                b"kept".as_slice(),
+            )
+            .unwrap()
+            .pin;
+        assert_eq!(payload_chunks(&store, &records[0].record), 3);
+        assert!(matches!(store.sweep_session("idle", 1), Err(ContextError::InvalidInput(_))));
+        store.expire_session("idle").unwrap();
+        assert!(matches!(store.sweep_session("idle", 0), Err(ContextError::InvalidInput(_))));
+        assert_eq!(store.sweep_session("idle", 1).unwrap(), SweepProgress::More);
+        assert_eq!(payload_chunks(&store, &records[0].record), 0);
+        assert_eq!(payload_chunks(&store, &records[1].record), 1);
+        (records, checkpoints, kept)
+    };
+    // The cursor is durable: a reopened store continues where the sweep stopped.
+    let db = Database::open(&root).unwrap();
+    let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
+    let mut calls = 0;
+    while store.sweep_session("idle", 2).unwrap() == SweepProgress::More {
+        calls += 1;
+        assert!(calls < 10);
+    }
+    // Three history records and two checkpoints remained: two full batches, then the last.
+    assert_eq!(calls, 2);
+    for pin in records.iter().chain(&checkpoints) {
+        assert_eq!(payload_chunks(&store, &pin.record), 0);
+    }
+    assert_eq!(payload_chunks(&store, &kept.record), 1);
+    assert_eq!(store.sweep_session("idle", 2).unwrap(), SweepProgress::Done);
+    // Purging after the sweep finished leaves nothing more to sweep.
+    store.purge_session("idle").unwrap();
+    assert_eq!(store.sweep_session("idle", 1).unwrap(), SweepProgress::Done);
+    assert_eq!(store.read_payload(&kept, 0, 16).unwrap().bytes, b"kept");
+}

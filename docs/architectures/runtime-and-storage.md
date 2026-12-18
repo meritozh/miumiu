@@ -26,6 +26,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 - **`Database`（`crates/mmdb/src/database.rs`, `context/`, `memory/`）**：承载 `content-v2`，数据库自身的 era 与摘要键存在 `context_meta_v1`，在同一数据库快照下提供：
   - **Context 账本**：按 `(session, sequence)` 单调递增保存用户原文、助手输出、工具调用/结果与 `TopicCheckpoint`。工具结果以调用为可用性依赖，调用被清除后结果随之不可用；例外是正文为空、结果为 `EffectUnknown` 的结果：它只说明调用的效果未知，不复制调用的任何内容，只按调用标识配对，因此也能给已不可用或依赖链已到深度上限的调用记下结果；
   - **会话轮次**：每条历史记录带轮次标记 `TurnMark`：`Open { kind }` 开启写入 run 的轮次，`Continue` 写入该 run 或其直接父 run 的未结束轮次，`Close { outcome }` 由开启轮次的 run 关闭，`Once { kind, outcome }` 是自成一轮的单条记录（可以没有 run，不留轮次摘要）。一个 run 在一个会话里最多开一轮，同一会话可有多个未结束轮次。`context_meta_v1` 维护未结束轮次 `(会话, run)`、已关闭轮次摘要（类型、结果、开闭序号）与每轮工具调用索引；违反规则的写入返回 `ContextError::Turn`，已提交事件的精确重试在轮次关闭后仍返回原回执；
+  - **会话状态**：会话头带状态 `Active`、`Expired { at }`、`Purged { at }`。`expire_session` / `purge_session` 要求会话没有未结束的轮次，写一个小墓碑批次：会话头换状态并多占一个没有记录的位置（`history_position` 加一，按位置失效的会话视图缓存因此失效），清除还推进可用性 epoch 与 checkpoint 的 redaction epoch。之后会话拒绝写入（`ContextError::SessionInactive`）；Expired 会话的正文读出 `ContextError::Expired`，记录头与来源边保留，依赖它的记录照常可用；Purged 会话的记录及依赖它们的记录在所有视图里不可用；`search_history` 跳过两者。正文由 `sweep_session` 分批删除（先历史，再按「会话 → checkpoint」索引删 checkpoint），游标随批次提交，重启后继续；
   - **Memory 本体**：Evidence（无正文头部 + 独立可擦除 payload）、Claim、Entity、Semantic Relation、Proposal/Review 与 Artifact（Collection / Snapshot blob / Passage）；
   - **统一索引（`lexical.rs` / `search_index.rs`）**：权限感知的词项索引与显式关系图展开。
 - **`store_format`（`crates/mmdb/src/store_format.rs`）**：管理存储格式标识校验、进程级独占租约（防止多进程并发打开同一目录）以及带 reset journal 的可恢复 era 隔离重置。

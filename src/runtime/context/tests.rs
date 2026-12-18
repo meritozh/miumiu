@@ -1394,3 +1394,25 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         "copied tool call and tool result must survive topic-filtered restoration after fork"
     );
 }
+
+#[tokio::test]
+async fn an_expired_session_reads_as_empty_and_stays_a_source_elsewhere() {
+    let (_tmp, coordinator) = coordinator();
+    let idle = turn(&coordinator, "idle").await;
+    emit_assistant(&idle, "remembered-answer").await;
+    finish(&idle).await;
+    let reader = coordinator.session_reader("idle").await.unwrap();
+    let shown = |turns: &Vec<ConversationTurnRecord>| serde_json::to_string(turns).unwrap();
+    assert!(shown(&coordinator.conversation("idle").await.unwrap()).contains("remembered-answer"));
+    let live = turn(&coordinator, "live").await;
+    live.add_context_sources(vec![idle.user.pin.clone()]).await.unwrap();
+
+    let store = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
+    store.expire_session("idle").unwrap();
+    assert!(!reader.current().await.unwrap());
+    assert!(!shown(&coordinator.conversation("idle").await.unwrap()).contains("remembered-answer"));
+    // The expired original keeps its source edge: purging its session later still reaches this turn.
+    live.retain_available_sources().await.unwrap();
+    assert_eq!(live.context_sources().await, vec![idle.user.pin.clone()]);
+    finish(&live).await;
+}

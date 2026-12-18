@@ -1,14 +1,8 @@
-use crate::{Actor, OperationId, Scope, TemporalFacts};
+use crate::{Actor, OperationId, TemporalFacts};
+use super::sessions::{session_head_key, SessionHead};
 use super::storage::*;
 use super::*;
-use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Read};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionHead {
-    sequence: u64,
-    scope: Scope,
-}
 
 fn history_message_id(kind: &HistoryKind) -> Option<&str> {
     match kind {
@@ -92,17 +86,6 @@ fn validate_outcome(outcome: &TurnOutcome) -> ContextResult<()> {
 }
 
 impl ContextStore<'_> {
-    fn session_head_locked(&self, session: &str) -> ContextResult<Option<SessionHead>> {
-        let head: Option<SessionHead> = self.get_meta(&meta_key(
-            TAG_HISTORY_HEAD,
-            &session_key(&self.access.owner, session),
-        ))?;
-        if let Some(head) = &head {
-            self.check_scope(&head.scope)?;
-        }
-        Ok(head)
-    }
-
     /// Enumerate native history without relying on an application projection.
     /// This recovery catalog requires trusted harness authority.
     pub fn history_sessions(
@@ -233,7 +216,19 @@ impl ContextStore<'_> {
             call_sources,
             message_transition,
             turn,
-        } = self.prepare_history(&input, empty)?;
+        } = match self.prepare_history(&input, empty) {
+            Ok(position) => position,
+            Err(error) => {
+                // The session may have ended during the upload: no record will
+                // ever reach these chunks, and no sweep would find them.
+                let mut discard = self.db.durable_batch();
+                self.delete_payloads(&mut discard, &pin.record)?;
+                if !discard.is_empty() {
+                    discard.commit()?;
+                }
+                return Err(error);
+            }
+        };
         let history = HistoryEntry {
             session: input.session.clone(),
             topic_id: input.topic_id.clone(),
@@ -272,10 +267,11 @@ impl ContextStore<'_> {
         batch.insert(&self.parts.meta, order_key, encode(&pin.record)?);
         batch.insert(
             &self.parts.meta,
-            meta_key(TAG_HISTORY_HEAD, &session_tail),
+            session_head_key(&self.access.owner, &input.session),
             encode(&SessionHead {
                 sequence: next_sequence,
                 scope: input.scope,
+                state: SessionState::Active,
             })?,
         );
         batch.insert(
@@ -332,6 +328,12 @@ impl ContextStore<'_> {
     fn prepare_history(&self, input: &HistoryInput, empty: bool) -> ContextResult<HistoryPosition> {
         let head = self.session_head_locked(&input.session)?;
         if let Some(head) = &head {
+            if head.state != SessionState::Active {
+                return Err(ContextError::SessionInactive {
+                    session: input.session.clone(),
+                    state: head.state,
+                });
+            }
             if head.scope != input.scope {
                 return Err(ContextError::InvalidInput(
                     "a session's history scope cannot change".into(),
@@ -801,6 +803,9 @@ impl ContextStore<'_> {
         Ok(Vec::new())
     }
 
+    /// The session's position: the sequence of its last record, zero for a
+    /// session without history. Expiring or purging a session takes one more
+    /// position, with no record at it, so views keyed on it see the change.
     pub fn history_position(&self, session: &str) -> ContextResult<u64> {
         validate_name(session, "session")?;
         let _guard = self.db.write_lock.lock();

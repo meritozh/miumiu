@@ -22,6 +22,8 @@ pub(crate) const TAG_REDACTION_EPOCH: u8 = 13;
 pub(crate) const TAG_OPEN_TURN: u8 = 14;
 pub(crate) const TAG_TURN: u8 = 15;
 pub(crate) const TAG_TURN_CALL: u8 = 16;
+pub(crate) const TAG_SESSION_SWEEP: u8 = 17;
+pub(crate) const TAG_SESSION_CHECKPOINT: u8 = 18;
 
 #[derive(Clone, Copy)]
 pub(crate) enum EvidenceView<'a> {
@@ -420,6 +422,12 @@ impl ContextStore<'_> {
                 return Ok(false);
             }
         }
+        // An expired session's records stay available on their own heads,
+        // which expiry leaves alone; only purging withdraws them.
+        if self.session_purged_locked(&header)? {
+            path.remove(pin);
+            return Ok(false);
+        }
         if head.state == RecordState::Purged
             || header.state == RecordState::Purged
             || (matches!(view, EvidenceView::Current { .. })
@@ -633,6 +641,7 @@ impl ContextStore<'_> {
                 "invalid bounded payload range".into(),
             ));
         }
+        self.require_content_locked(header)?;
         let end = header
             .payload
             .bytes

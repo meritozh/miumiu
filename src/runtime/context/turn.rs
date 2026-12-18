@@ -539,6 +539,9 @@ impl ContextTurn {
         self.state.lock().await.context_sources.clone()
     }
 
+    /// Drops sources that are no longer available. A source whose session
+    /// expired stays: its content is gone, but what this turn copied from it
+    /// still depends on it, so purging that session later reaches this turn.
     pub(crate) async fn retain_available_sources(&self) -> anyhow::Result<()> {
         let pins = self.context_sources().await;
         let available = self
@@ -546,7 +549,7 @@ impl ContextTurn {
             .call(self.coordinator.access(Some(&self.run), Actor::System), move |store| {
                 pins.into_iter()
                     .filter_map(|pin| match store.read_payload(&pin, 0, 1) {
-                        Ok(_) => Some(Ok(pin)),
+                        Ok(_) | Err(ContextError::Expired(_)) => Some(Ok(pin)),
                         Err(ContextError::Unavailable(_)) => None,
                         Err(error) => Some(Err(error)),
                     })

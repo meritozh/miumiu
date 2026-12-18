@@ -16,10 +16,12 @@ pub(super) struct SessionView {
     pub(super) dispositions: HashMap<String, ConversationDisposition>,
 }
 
+/// Whether a read found no content: the record or a source was withdrawn, or
+/// its session expired and its originals are gone.
 pub(super) fn unavailable(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<ContextError>()
-        .is_some_and(|e| matches!(e, ContextError::Unavailable(_)))
+        .is_some_and(|e| matches!(e, ContextError::Unavailable(_) | ContextError::Expired(_)))
 }
 
 pub(super) fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
@@ -265,7 +267,7 @@ impl ContextCoordinator {
                     .and_then(|()| store.read(&header.pin))
                 {
                     Ok(record) => Ok(Some(record)),
-                    Err(ContextError::Unavailable(_)) => Ok(None),
+                    Err(ContextError::Unavailable(_) | ContextError::Expired(_)) => Ok(None),
                     Err(error) => Err(error),
                 }
             })

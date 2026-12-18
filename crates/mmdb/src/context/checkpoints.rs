@@ -94,6 +94,7 @@ impl ContextStore<'_> {
         if let Some(receipt) = self.replay(operation, digest)? {
             return Ok(receipt);
         }
+        self.require_active_session_locked(&input.session)?;
         if self.availability_epoch_locked()? != input.expected_availability_epoch {
             return Err(ContextError::InvalidInput(
                 "context changed while checkpoint was being generated".into(),
@@ -123,6 +124,8 @@ impl ContextStore<'_> {
         }
         self.validate_sources(&anchor.scope, &sources, InformationKind::Inference, None)?;
         let pin = self.fresh_pin(RecordKind::Checkpoint);
+        let session_index =
+            super::sessions::session_checkpoint_key(&self.access.owner, &input.session, &pin.record);
         let header = self.build_header(
             pin.clone(),
             anchor.scope,
@@ -148,6 +151,8 @@ impl ContextStore<'_> {
         self.put_payload(&mut batch, &pin, &bytes);
         self.put_header(&mut batch, &header)?;
         batch.insert(&self.parts.meta, key, encode(&pin)?);
+        // Lets a sweep find every checkpoint of the session, not just the latest.
+        batch.insert(&self.parts.meta, session_index, encode(&pin.record)?);
         self.commit_operation(
             batch,
             operation,
