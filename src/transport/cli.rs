@@ -305,25 +305,23 @@ pub enum CatalogCommands {
     Diff,
 }
 
+/// Parses the command line. A bare `miumiu` prints the full help and returns `None`;
+/// `--help` and `--version` print and exit 0; anything clap rejects (an unknown or
+/// retired subcommand, a bad flag) prints clap's error to stderr and exits 2.
 pub fn parse_args_help() -> Option<Cli> {
     use clap::CommandFactory;
-    let result = Cli::try_parse();
-    match result {
+    use clap::error::ErrorKind;
+    match Cli::try_parse() {
         Ok(cli) => Some(cli),
-        Err(e) => {
-            if matches!(
-                e.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                print!("{e}");
-            } else if e.use_stderr() {
-                let mut buf = Vec::new();
-                let _ = Cli::command().write_long_help(&mut buf);
-                let help = String::from_utf8(buf).unwrap_or_default();
-                println!("{help}");
-            }
+        Err(e) if std::env::args_os().len() <= 1
+            && matches!(e.kind(), ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) =>
+        {
+            let mut buf = Vec::new();
+            let _ = Cli::command().write_long_help(&mut buf);
+            println!("{}", String::from_utf8(buf).unwrap_or_default());
             None
         }
+        Err(e) => e.exit(),
     }
 }
 
