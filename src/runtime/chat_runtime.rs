@@ -126,6 +126,13 @@ impl SessionRuntime {
         let _ = self.work_intake.set(intake);
     }
 
+    /// The coordinator its sessions' turns run through, for tests that control
+    /// an attempt the way the daemon's harness API does.
+    #[cfg(all(test, feature = "feature-work"))]
+    pub(crate) fn harness(&self) -> &Arc<crate::harness::AttemptCoordinator> {
+        &self.harness
+    }
+
     /// The feature profile chat sessions run with.
     pub fn default_features(&self) -> &Arc<FeatureSnapshot> {
         self.builder.default_features()

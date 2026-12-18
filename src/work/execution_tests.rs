@@ -399,6 +399,66 @@ async fn session_worker_checkpoint_budget_and_exclusive_session_owner() {
     assert_eq!((f.runtime.work_session_owner(&session).unwrap(), f.view(race_id).active_run.is_some()), (work_won.then_some(race_id), work_won));
 }
 
+/// A write whose connection drops after it was sent: the effect may have landed.
+struct LostWrite;
+#[async_trait::async_trait]
+impl ToolHandler for LostWrite {
+    async fn execute(&self, _: &serde_json::Value, _: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("connection lost after the write was sent")
+    }
+}
+
+/// An operator's reconciliation of a round's attempt goes through the
+/// coordinator's live control path: the harness hands the decided attempt to
+/// Work through the `Rounds` port bound in `restore`, which settles the round
+/// and acknowledges the projection, and only then does the worker turn close.
+#[tokio::test]
+async fn reconciling_a_round_attempt_settles_the_round_and_ends_its_turn() {
+    use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand, ControlStatus};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use mmdb::context::TurnState;
+    let f = Fixture::new();
+    let id = create(&f, WorkBudget::default());
+    let input = reserve(&f, id);
+    let (session, run_id) = (input.run.session_id.clone(), input.run.run_id.clone());
+    let mut write = read_tool("save_draft", Arc::new(LostWrite));
+    write.feature = crate::features::FeatureId::new(crate::features::ORCHESTRATION_WORK).unwrap();
+    write.effect = ToolEffectContract::idempotent_write();
+    let tools = Arc::new(ToolRegistry::new());
+    let start = claim(&f, &tools, input.clone(), vec![ExecutionTool::work(write, ExecutionOperation::SaveArtifact)]);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let model = MockModel::from_stream_turns([vec![
+        MockStreamEvent::tool_call("save", "save_draft", json!({})),
+        MockStreamEvent::final_response_with_total_tokens(10),
+    ]]);
+    let work = f.work_runtime();
+    let ledger = ledger(&f);
+    let sessions = sessions(&f, &work, context.clone(), tools, ledger.clone(), model).await;
+    // The write's effect is unknown, so the round's attempt awaits reconciliation
+    // and the round and its turn stay open.
+    let _ = sessions.run_work(start).await;
+    let attempt = ledger.current(&run_id).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::NeedsReconciliation);
+    assert_eq!(f.view(id).active_run.as_deref(), Some(run_id.as_str()));
+    assert!(matches!(context.turn_state(&session, &run_id).await.unwrap(), Some(TurnState::Open(_))));
+
+    let receipt = sessions
+        .harness()
+        .control(&attempt.key, &ControlCommand {
+            command_id: "reconcile-lost-write".into(),
+            control_revision: attempt.control_revision,
+            action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the draft was not saved".into(), actor: "owner".into() },
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipt.status, ControlStatus::Accepted);
+    let round: ExecutionRound = f.work.store.require(&super::super::store::round_key(id, &run_id)).unwrap();
+    assert!(matches!(round.status, RoundStatus::Settled { outcome: RoundOutcome::Failed, .. }), "{:?}", round.status);
+    assert!(f.view(id).active_run.is_none());
+    assert!(ledger.pending_projections().unwrap().iter().all(|p| p.key != attempt.key));
+    assert!(matches!(context.turn_state(&session, &run_id).await.unwrap(), Some(TurnState::Closed(_))));
+}
+
 #[tokio::test]
 async fn child_lease_shares_limits_and_revocation() {
     let f = Fixture::new();
