@@ -687,13 +687,22 @@ impl SessionAgent {
         stop: tokio_util::sync::CancellationToken,
         mut change: tokio::sync::watch::Receiver<u64>,
     ) -> anyhow::Result<()> {
-        use crate::harness::inbox::{self, Claim};
+        use crate::harness::inbox::{self, Claim, Delivery};
         let (session, message) = (input.receipt.session_id.clone(), input.receipt.message_id.clone());
         loop {
             let guard = tokio::select! {
                 biased;
                 _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
                 guard = self.prompt_lock.lock() => guard,
+                // A withdrawal must not wait for whoever holds the session lock.
+                status = change.changed() => {
+                    status?;
+                    let receipt = inbox::receipt(&self.store.shared_state(), &session, &message)?;
+                    if receipt.is_some_and(|r| r.delivery == Delivery::Withdrawn) {
+                        anyhow::bail!("cancelled before queued input started");
+                    }
+                    continue;
+                }
             };
             let state = self.store.shared_state();
             let claim = {
@@ -2025,6 +2034,29 @@ mod tests {
             .await
             .expect("the failed request kept the head of the queue")
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn withdrawing_a_request_parked_on_the_session_lock_ends_it_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&temp).await;
+        let session = test_session(&runtime, "s", MockMode::Ok { emit_tools: false, capture_prompt: None, answer: None });
+        let input = queued_input(&runtime, "s", "1", "parked", RunKind::Chat);
+        let held = session.lock_operation().await;
+        let parked = session.run_queued(
+            session.restore_queued(&input),
+            input,
+            tokio_util::sync::CancellationToken::new(),
+            session.subscribe_queue(),
+        );
+        tokio::pin!(parked);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), &mut parked).await.is_err());
+        assert_eq!(session.cancel_input_request("req-1").unwrap(), "withdrawn");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), &mut parked)
+            .await
+            .expect("the withdrawn request waited for the session lock");
+        assert!(ended.unwrap_err().to_string().contains("cancelled"));
+        drop(held);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
