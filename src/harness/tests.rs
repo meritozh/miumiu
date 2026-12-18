@@ -653,7 +653,10 @@ const PERSONAL: &str = "the owner lives in Lyon";
 /// trusted. The owner has one personal memory, `PERSONAL`.
 struct ChatSessions {
     _dir: TempDir,
+    context: Arc<crate::runtime::context::ContextCoordinator>,
     harness: Arc<super::AttemptCoordinator>,
+    runs: Arc<crate::runtime::run::RunEngine>,
+    topics: Arc<crate::runtime::topic::TopicRegistry>,
     sessions: crate::runtime::chat_runtime::SessionRuntime,
 }
 
@@ -699,12 +702,12 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
         agents,
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
-            harness: harness.clone(), store, context, topics, topic_router, run_engine: runs, prompts,
-            metrics: Arc::new(crate::runtime::metrics::Metrics::new()),
+            harness: harness.clone(), store, context: context.clone(), topics: topics.clone(), topic_router,
+            run_engine: runs.clone(), prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()),
         },
         4,
     );
-    ChatSessions { _dir: dir, harness, sessions }
+    ChatSessions { _dir: dir, context, harness, runs, topics, sessions }
 }
 
 /// A native chat turn carries the personal memories only when the model it
@@ -728,4 +731,88 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     assert_eq!(sent.len(), 2);
     assert!(!sent[0].contains(PERSONAL), "an untrusted pinned provider gets no personal memory");
     assert!(sent[1].contains(PERSONAL), "the chat route's provider gets them");
+}
+
+/// Answers from `script`, except that the first request never answers: its
+/// attempt waits on it until something stops the attempt.
+struct HoldsFirstRequest {
+    script: crate::llm::providers::mock::MockModel,
+    held: std::sync::atomic::AtomicBool,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl miumiu_contracts::model::ModelClient for HoldsFirstRequest {
+    fn model_id(&self) -> &str {
+        self.script.model_id()
+    }
+
+    async fn complete(&self, request: miumiu_contracts::model::ModelRequest) -> Result<miumiu_contracts::model::ModelResponse, miumiu_contracts::model::ModelError> {
+        self.script.complete(request).await
+    }
+
+    async fn stream(&self, request: miumiu_contracts::model::ModelRequest) -> Result<miumiu_contracts::model::ModelStream, miumiu_contracts::model::ModelError> {
+        let answer = self.script.stream(request).await?;
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            return Ok(Box::pin(futures::stream::pending()));
+        }
+        Ok(answer)
+    }
+}
+
+/// When the owner hands a chat turn from one builtin attempt to another, each
+/// attempt's model request carries the session's prefixes once and the
+/// recalled memories once. The second attempt reuses the board rendered before
+/// routing (the design's §2.4): a topic opened while the first attempt ran is
+/// not on it.
+#[tokio::test]
+async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attempt() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use miumiu_contracts::topic::TopicRouteSource;
+    const BOARD: &str = "[Active Topics Board";
+    const ASKED: &str = "where do I live?";
+    let answer = vec![MockStreamEvent::text("noted"), MockStreamEvent::final_response_with_default_usage()];
+    // The held first request takes the empty turn and never streams it.
+    let script = MockModel::from_stream_turns([Vec::new(), answer]);
+    let model = Arc::new(HoldsFirstRequest { script, held: true.into(), reached: Default::default() });
+    let f = chat_sessions(model.clone()).await;
+    f.context.attach_topics(f.topics.clone());
+    let open = |title: &str| f.topics.create_topic("handoff", title.into(), None, None, TopicRouteSource::ModelRouter).unwrap();
+    let focus = open("Research A");
+    open("Research B");
+    let second = serde_json::from_value(serde_json::json!({"id": "second", "revision": 0})).unwrap();
+    f.harness.save_profile(second).unwrap();
+
+    let session = f.sessions.try_create_session("handoff").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_topic_id(Some(focus.topic_id), None);
+    let hand_off = async {
+        model.reached.notified().await;
+        open("Research C");
+        let run_id = f.runs.list_runs(1).unwrap().remove(0).run_id;
+        let attempt = f.harness.ledger().current(&run_id).unwrap().unwrap();
+        let command = ControlCommand {
+            command_id: "hand-to-second".into(),
+            control_revision: attempt.control_revision,
+            action: ControlAction::Handoff { profile_id: "second".into(), reason: "the owner moved the turn".into() },
+        };
+        (run_id, f.harness.control(&attempt.key, &command).await.unwrap())
+    };
+    let both = async { tokio::join!(session.run_test_prepared(prepared, parts), hand_off) };
+    let (turn, (run_id, receipt)) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("the handoff stops the held attempt");
+    assert_eq!(receipt.status, ControlStatus::Accepted);
+    turn.unwrap();
+    let last = f.harness.ledger().current(&run_id).unwrap().unwrap();
+    assert_eq!((last.key.fence, last.decision.selected.as_deref(), last.phase), (2, Some("second"), AttemptPhase::Settled));
+
+    let sent: Vec<String> = model.script.requests().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
+    assert_eq!(sent.len(), 2);
+    for request in &sent {
+        assert_eq!((request.matches(BOARD).count(), request.matches(PERSONAL).count()), (1, 1), "{request}");
+        assert!(request.contains("Research B") && !request.contains("Research C"), "{request}");
+    }
 }
