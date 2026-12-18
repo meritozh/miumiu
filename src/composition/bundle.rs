@@ -190,6 +190,8 @@ pub struct CompositionCleanup {
     #[cfg(feature = "feature-work")]
     work_driver: Option<Arc<crate::work::driver::WorkDriver>>,
     sweeper: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
+    #[cfg(feature = "feature-memory")]
+    memory_upkeep: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
 }
 
 impl CompositionCleanup {
@@ -203,6 +205,8 @@ impl CompositionCleanup {
             #[cfg(feature = "feature-work")]
             work_driver: None,
             sweeper: None,
+            #[cfg(feature = "feature-memory")]
+            memory_upkeep: None,
         }
     }
 
@@ -212,6 +216,11 @@ impl CompositionCleanup {
             allow(unused_mut)
         )]
         let mut errors: Vec<String> = Vec::new();
+        #[cfg(feature = "feature-memory")]
+        if let Some((stop, upkeep)) = self.memory_upkeep.take() {
+            stop.cancel();
+            let _ = upkeep.await;
+        }
         if let Some((stop, sweeper)) = self.sweeper.take() {
             stop.cancel();
             let _ = sweeper.await;
@@ -546,6 +555,13 @@ async fn start_services<B: Bundle>(
         None
     };
 
+    #[cfg(feature = "feature-memory")]
+    if compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
+        && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
+    {
+        start_memory_upkeep(&config, &store, &context, &llm_router, &tools, cleanup);
+    }
+
     let mut owned_cleanup = CompositionCleanup::new();
     std::mem::swap(&mut owned_cleanup, cleanup);
 
@@ -722,6 +738,28 @@ async fn start_memory(
         runtime: memory.runtime_handle(),
         memory,
     }))
+}
+
+/// The one background task that distills chat sessions into memories. It runs
+/// with distillation off too: it also expires idle sessions.
+#[cfg(feature = "feature-memory")]
+fn start_memory_upkeep(
+    config: &AppConfig,
+    store: &Arc<RuntimeStore>,
+    context: &Arc<ContextCoordinator>,
+    router: &Arc<LlmRouter>,
+    tools: &Arc<ToolRegistry>,
+    cleanup: &mut CompositionCleanup,
+) {
+    let upkeep = crate::memory::upkeep::MemoryUpkeep::new(
+        context.clone(),
+        store.clone(),
+        Arc::new(crate::memory::distill::LlmDistiller::new(router.clone())),
+        tools.clone(),
+        config.memory.clone(),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    cleanup.memory_upkeep = Some((stop.clone(), upkeep.spawn(stop)));
 }
 
 /// Paths no file tool may read or write, wherever the workspace is: everything the
@@ -1199,6 +1237,12 @@ mod tests {
         );
         assert_eq!(
             composition.memory.is_some(),
+            DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
+        );
+        // The memory upkeep task runs where knowledge/memory is compiled and granted.
+        #[cfg(feature = "feature-memory")]
+        assert_eq!(
+            composition.cleanup.memory_upkeep.is_some(),
             DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
         );
         // Only reading the public web feeds the memory distiller.

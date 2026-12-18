@@ -117,9 +117,17 @@ mod tests {
         assert!(client.purge_preview("default").await.unwrap().blockers.contains(&PurgeBlocker::DefaultSession));
         assert!(client.purge_preview("never-was").await.unwrap_err().to_string().contains("404"));
 
+        // The distiller's rows of the session go with it; another session's stay.
+        let state = runtime.store.state();
+        for key in ["plan/purge-me", "watermark/purge-me", "watermark/other"] {
+            state.put("memory.distill_v1", key, serde_json::json!({"through": 1})).unwrap();
+        }
+
         let preview = client.purge_preview("purge-me").await.unwrap();
         let receipt = client.purge_session("purge-me", &preview.digest).await.unwrap();
         assert_eq!(receipt.memories_erased, 1);
+        let rows: Vec<_> = state.scan_prefix("memory.distill_v1", b"", 10).unwrap().into_iter().map(|e| String::from_utf8(e.key).unwrap()).collect();
+        assert_eq!(rows, ["watermark/other"]);
         for gone in [client.session("purge-me").await.err(), client.purge_preview("purge-me").await.err(), client.memory(&distilled.record.id.to_string()).await.err()] {
             assert!(gone.expect("refused").to_string().contains("404"));
         }

@@ -69,6 +69,7 @@
 - M3 第 3 步，披露（`miumiu-runtime-v4`，需 `miumiu reset`）：删除 `preference_sources` 与 CLI 的 `--preference-source`（把记忆 pin 发给外部 agent 的路径）；`disclose_preferences` 改名为 `disclose_standing_orders`（CLI `--disclose-standing-orders`），只管 standing orders，Work 照旧拒绝。`HarnessSelection` 拒绝未知字段，并存在输入队列与 Work 规格里，所以执行态格式升一版。
 - M3 第 3 步，你的控制：`/v1/memories`（列出、查看含来源摘录或「原文已过期」、手写、改写为你的新修订、遗忘、清除提炼出的记忆）与 `miumiu memory list|show|add|edit|forget|clear`，wire 类型在 `miumiu-contracts::memory`，客户端方法在 `DaemonClient`。旧的 `memory search|…|reset` 与 `/memory/operator` 保留到第 5 步；`memory forget` 以前是已退役的命令名，现在归新命令。
 - M3 第 3 步，清除会话：`GET/POST /v1/sessions/{id}/purge`（预览：要失效的记忆、分叉、阻止清除的轮次/Work/图运行/默认会话，以及位置加记忆集合的确认摘要；确认：摘要不符或有阻碍 409，未知或已清除 404）与 `miumiu session purge <id>`。清除后 MMDB 之外的副本按模块删除（输入队列、账本的回答与待投影结果、话题、Work 前台受理、已结束的图运行、运行记录、会话记录），`SessionSweeper` 在后台清扫并在重启后接着做，启动时先补删上次没删完的副本。会话列表与快照不返回已清除的会话；默认会话不能清除。`DELETE /v1/sessions/{id}` 留到第 6 步。
+- M3 第 4 步，提炼器：原生聊天按这一轮实际所走的路由判断能否带个人记忆（harness profile 可以把模型钉在别的 provider 上）。工具注册带 `distillable`，只有 `web_search`、`web_fetch` 打开。新增可选路由 `memory`（缺省走 `general`）与 `memory` 配置节。`MemoryDistiller`（LLM 实现与测试替身）在后台任务 `MemoryUpkeep` 里每分钟检查聊天会话，闲置满 10 分钟或关闭轮次满 32 个时提炼：读水位之后已稳定的用户消息、assistant 回答（只作上下文）与可提炼工具的结果，每条至多 8 KiB、一轮至多 32 KiB，调一次可信路由上的模型，校验后的变更先存为 `memory.distill_v1` 里的计划，按幂等操作 id 写入，再推进水位；启动先写完遗留的计划，清除会话时删掉这两行。与设计的出入记在 [M3 设计](2026-12-m3-memory.md) §4。
 - 已知问题（未修）：
   - 直接调用工具的 API 在 `miumiu memory reset` 之后：历史没了而请求摘要还在，用旧的 `operationId` 重试会再次执行工具。M3 让「重置记忆」不再清历史后消失。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。

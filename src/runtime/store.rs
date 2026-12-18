@@ -289,6 +289,18 @@ impl RuntimeStore {
         Ok(turns)
     }
 
+    /// The chat sessions with a session record, in no particular order.
+    #[cfg(feature = "feature-memory")]
+    pub(crate) fn chat_session_ids(&self) -> anyhow::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
+            if self.is_chat_session(&record.session_id)? {
+                ids.push(record.session_id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// Chat sessions, most recently active first. The session record orders the
     /// list; title, preview, count and status come from each listed session's history.
     pub async fn list_chat_sessions(&self, limit: usize) -> anyhow::Result<Vec<ChatSessionSummary>> {

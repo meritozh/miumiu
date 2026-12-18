@@ -56,8 +56,9 @@ impl SessionCopies {
 
     /// Deletes a purged session's copies: its queued inputs and the ledger's
     /// projections first (a restart would replay them into the session), then
-    /// the ledger's answers, its topics, Work intake, finished workflow runs,
-    /// run records and the session record. Repeating it does nothing more.
+    /// the ledger's answers, its topics, Work intake, the distiller's plan and
+    /// watermark, finished workflow runs, run records and the session record.
+    /// Repeating it does nothing more.
     pub(crate) fn forget(&self, session: &str) -> anyhow::Result<()> {
         let state = self.store.state();
         crate::harness::inbox::forget_session(state, session)?;
@@ -65,6 +66,8 @@ impl SessionCopies {
         self.topics.clear_session(session)?;
         #[cfg(feature = "feature-work")]
         crate::work::intake::forget_session(state, session)?;
+        #[cfg(feature = "feature-memory")]
+        crate::memory::upkeep::forget_session(state, session)?;
         GraphStore::new(self.store.clone()).forget_session(session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
         self.store.forget_chat_session(session)

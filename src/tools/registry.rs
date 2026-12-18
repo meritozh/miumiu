@@ -463,6 +463,17 @@ impl ToolRegistry {
         Ok(registrations)
     }
 
+    /// Whether a tool registered as `name`, in any scope, lets the memory
+    /// distiller learn from its results. An unknown name is not distillable.
+    #[cfg(feature = "feature-memory")]
+    pub(crate) fn distillable(&self, name: &str) -> bool {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        state
+            .tools
+            .iter()
+            .any(|((_, registered), entry)| registered == name && entry.tool.distillable)
+    }
+
     pub fn snapshot(&self, scope: FeatureScopeId, features: &FeatureSnapshot) -> ToolSetSnapshot {
         self.snapshot_for_user(scope, features, None)
     }
