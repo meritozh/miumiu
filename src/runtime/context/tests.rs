@@ -585,7 +585,7 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
     let loaded = coordinator.restore_window("tool-purge").await.unwrap();
     let s = serde_json::to_string(&loaded).unwrap();
     assert!(!s.contains("withdraw-secret") && !s.contains("private-call-copy"));
-    assert!(!serde_json::to_string(&coordinator.runtime.load_conversation_turns("tool-purge").await.unwrap()).unwrap().contains("private-call-copy"));
+    assert!(!serde_json::to_string(&coordinator.conversation("tool-purge").await.unwrap()).unwrap().contains("private-call-copy"));
 }
 
 #[tokio::test]
@@ -710,7 +710,8 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let first = history(&coordinator, "pres").await.pop().unwrap().pin;
     p_rec.status = ConversationStatus::Completed;
     p_rec.items[0].content = ConversationItemContent::UserMessage { text: "later purged".into(), attachments: vec![] };
-    coordinator.runtime.upsert_conversation_turn(&p_rec).await.unwrap();
+    let outcome = turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
+    coordinator.close_turn(&p_run, outcome, Some(&p_rec)).await.unwrap();
     let later = history(&coordinator, "pres").await.pop().unwrap().pin;
     coordinator.database.context(ContextAccess::new(OWNER, Actor::User)).unwrap().purge(OperationId::new(), later.clone()).unwrap();
     let view = coordinator.conversation("pres").await.unwrap();

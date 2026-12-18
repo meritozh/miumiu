@@ -438,11 +438,10 @@ impl ContextCoordinator {
     /// Startup: ends every conversation turn the previous process left open
     /// that no live owner will end (see `restart_end`). It walks only open
     /// turns, and for each reads only its tool-call index and the history from
-    /// the record that opened it: it rebuilds the runtime's records of the
-    /// turn's calls, closes its unfinished assistant messages as interrupted,
-    /// and closes the turn, which first gives each call still without a result
-    /// an `EffectUnknown` one. Closed turns are not read. Returns how many
-    /// messages and calls it settled.
+    /// the record that opened it: it closes its unfinished assistant messages
+    /// as interrupted, and closes the turn, which first gives each call still
+    /// without a result an `EffectUnknown` one. Closed turns are not read.
+    /// Returns how many messages and calls it settled.
     pub async fn recover_interrupted(&self) -> anyhow::Result<usize> {
         let ledger = crate::harness::ledger::AttemptLedger::new(self.state.clone());
         let (mut settled, mut closed) = (0, 0);
@@ -471,10 +470,10 @@ impl ContextCoordinator {
         Ok(settled)
     }
 
-    /// Brings an open turn's records to where its close can follow: the
-    /// runtime's records of its calls match history, and every assistant
-    /// message it started has a terminal. Returns how many messages it closed
-    /// plus how many calls still wait for a result (the close settles those).
+    /// Brings an open turn's records to where its close can follow: every
+    /// assistant message it started has a terminal. Returns how many messages
+    /// it closed plus how many calls still wait for a result (the close
+    /// settles those).
     async fn settle_interrupted_turn(&self, open: &OpenTurn) -> anyhow::Result<usize> {
         let mut unpaired = 0;
         let mut after: Option<String> = None;
@@ -485,10 +484,7 @@ impl ContextCoordinator {
                     store.turn_calls(&session, &run, cursor.as_deref(), 100)
                 })
                 .await?;
-            for call in &page.calls {
-                self.rebuild_tool_projection(&call.call, call.result.as_ref()).await?;
-                unpaired += usize::from(call.result.is_none());
-            }
+            unpaired += page.calls.iter().filter(|call| call.result.is_none()).count();
             match page.next {
                 Some(next) => after = Some(next),
                 None => break,
@@ -543,88 +539,12 @@ impl ContextCoordinator {
         }
     }
 
-    /// Makes the runtime's record of one call (and its result, when there is
-    /// one) match its originals in history.
-    async fn rebuild_tool_projection(
-        &self,
-        call: &RecordHeader,
-        result: Option<&RecordHeader>,
-    ) -> anyhow::Result<()> {
-        let Some(HistoryEntry { kind: HistoryKind::ToolCall { call_id, tool_name, .. }, session, .. }) =
-            &call.history
-        else {
-            anyhow::bail!("a turn's call index references a record that is not a tool call");
-        };
-        let existing: Option<crate::runtime::store::ToolCallEntry> =
-            self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
-        if existing.is_none() {
-            let event = self
-                .event_value_available(call)
-                .await?
-                .and_then(|v| serde_json::from_value::<AgentEvent>(v).ok());
-            let (arguments, effect, exposure) = match event {
-                Some(AgentEvent::ToolStart { arguments, effect_contract, memory_exposure, .. }) => {
-                    (arguments, effect_contract, memory_exposure)
-                }
-                _ => (
-                    serde_json::json!({"source": call.pin, "read": "paged original"}),
-                    crate::tools::types::ToolEffectContract::default(),
-                    crate::tools::types::MemoryExposureContract::none(),
-                ),
-            };
-            self.runtime
-                .record_tool_call_start(
-                    session,
-                    call.provenance.run.as_deref().unwrap_or_default(),
-                    call_id,
-                    tool_name,
-                    &arguments,
-                    effect,
-                    exposure,
-                    true,
-                )
-                .await?;
-        }
-        let Some(result) = result else { return Ok(()) };
-        let Some(HistoryEntry { kind: HistoryKind::ToolResult { outcome, .. }, .. }) = &result.history else {
-            anyhow::bail!("tool result index references a different event kind");
-        };
-        let (output, error) = if result.payload.bytes == 0 {
-            (String::new(), Some(super::turns::UNPAIRED_CALL.to_owned()))
-        } else {
-            match self
-                .event_value_available(result)
-                .await?
-                .and_then(|v| serde_json::from_value::<AgentEvent>(v).ok())
-            {
-                Some(AgentEvent::ToolEnd { result, error, .. }) => (result, error),
-                _ => (
-                    serde_json::json!({"source": result.pin, "read": "paged original"}).to_string(),
-                    None,
-                ),
-            }
-        };
-        let existing: Option<crate::runtime::store::ToolCallEntry> =
-            self.runtime.get_state("runtime.tool_calls", call_id.as_bytes())?;
-        if !existing.as_ref().is_some_and(|c| {
-            c.outcome == Some(runtime_outcome(*outcome))
-                && c.result_json.as_deref() == Some(output.as_str())
-                && c.error == error
-        }) {
-            self.runtime
-                .record_tool_call_end(call_id, &output, runtime_outcome(*outcome), error.as_deref())
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn write_presentation(
+    /// Presents a finished receipt (a Work intake or return notice) as a turn of
+    /// its own, and announces it to live sessions.
+    pub(crate) async fn present_receipt(
         &self,
         turn: &ConversationTurnRecord,
-        mark: TurnMark,
-        event_id: String,
         sources: Vec<RecordPin>,
-        broadcast: bool,
     ) -> anyhow::Result<WriteReceipt> {
         let run = RunContext::external(
             &turn.session_id,
@@ -632,62 +552,23 @@ impl ContextCoordinator {
             &crate::features::FeatureSnapshot::default(),
         )
         .with_topic(turn.topic_id);
+        let outcome = super::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms)?;
         let receipt = self
             .append_marked(
                 &run,
-                mark,
-                event_id,
+                TurnMark::Once { kind: TurnKind::Notice, outcome },
+                format!("{}:receipt", turn.run_id),
                 HistoryKind::Notice,
                 serde_json::json!({ "presentation": turn }),
                 sources,
             )
             .await?;
-        if broadcast {
-            self.runtime.cache_conversation_turn(turn)?;
-            let _ = self.presentations.send(ConversationEvent::TurnStarted {
-                session_id: turn.session_id.clone(),
-                run_id: turn.run_id.clone(),
-                turn: turn.clone(),
-            });
-        }
+        let _ = self.presentations.send(ConversationEvent::TurnStarted {
+            session_id: turn.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            turn: turn.clone(),
+        });
         Ok(receipt)
-    }
-
-    /// A snapshot of a non-chat turn that is still running, in its open turn.
-    /// A turn that ended presents its final view through [`Self::close_turn`].
-    pub(crate) async fn record_presentation(&self, turn: &ConversationTurnRecord) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            turn.status == ConversationStatus::Running,
-            "an ended turn presents itself when it closes"
-        );
-        let payload = serde_json::json!({ "presentation": turn });
-        let hash = blake3::hash(&serde_json::to_vec(&payload)?).to_hex().to_string();
-        self.write_presentation(
-            turn,
-            TurnMark::Continue,
-            format!("{}:view:{hash}", turn.run_id),
-            Vec::new(),
-            false,
-        )
-        .await?;
-        Ok(())
-    }
-
-    /// Presents a finished receipt (a Work intake or return notice) as a turn of its own.
-    pub(crate) async fn present_receipt(
-        &self,
-        turn: &ConversationTurnRecord,
-        sources: Vec<RecordPin>,
-    ) -> anyhow::Result<WriteReceipt> {
-        let outcome = super::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms)?;
-        self.write_presentation(
-            turn,
-            TurnMark::Once { kind: TurnKind::Notice, outcome },
-            format!("{}:receipt", turn.run_id),
-            sources,
-            true,
-        )
-        .await
     }
 
     pub(crate) async fn fork_session_history(

@@ -639,8 +639,7 @@ pub(crate) async fn run_durable_subagent_turn(
                 usage.as_ref(),
                 completed.elapsed_ms,
             )?;
-            context.close_turn(&run, outcome, None).await?;
-            context.runtime.cache_conversation_turn(&completed)
+            context.close_turn(&run, outcome, None).await
         }
         .await;
         recorded.map_err(|error| DurableTurnError::PostDispatch {
@@ -712,7 +711,7 @@ pub(crate) async fn record_durable_tool_start(
         tool_name: tool_name.to_owned(),
         arguments: arguments.clone(),
         effect_contract,
-        memory_exposure: memory_exposure.clone(),
+        memory_exposure,
     })
     .map_err(|e| ("context_encode", e.into()))?;
     context
@@ -727,21 +726,8 @@ pub(crate) async fn record_durable_tool_start(
             encoded,
         )
         .await
-        .map_err(|e| ("context_write", e))?;
-    context
-        .runtime
-        .record_tool_call_start(
-            &run.session_id,
-            &run.run_id,
-            call_id,
-            tool_name,
-            arguments,
-            effect_contract,
-            memory_exposure,
-            true,
-        )
-        .await
-        .map_err(|e| ("context_projection", e))
+        .map(|_| ())
+        .map_err(|e| ("context_write", e))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -766,10 +752,10 @@ pub(crate) async fn record_durable_tool_end(
     let encoded = serde_json::to_value(AgentEvent::ToolEnd {
         tool_call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
-        result: result_str.clone(),
+        result: result_str,
         success,
         outcome,
-        error: error.clone(),
+        error,
     })
     .map_err(|e| ("context_encode", e.into()))?;
     context
@@ -784,12 +770,8 @@ pub(crate) async fn record_durable_tool_end(
             sources,
         )
         .await
-        .map_err(|e| ("context_write", e))?;
-    context
-        .runtime
-        .record_tool_call_end(call_id, &result_str, outcome, error.as_deref())
-        .await
-        .map_err(|e| ("context_projection", e))
+        .map(|_| ())
+        .map_err(|e| ("context_write", e))
 }
 
 fn finish_restricted_agent_response(

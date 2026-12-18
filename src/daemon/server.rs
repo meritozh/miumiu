@@ -2678,8 +2678,15 @@ mod tests {
         });
         let outcome = crate::runtime::context::turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
         runtime.context.close_turn(&run, outcome, Some(&turn)).await.unwrap();
-        runtime.store.upsert_conversation_turn(&turn).await.unwrap();
         run_id
+    }
+
+    /// Records a non-chat turn that already ended as one standalone record presenting it.
+    async fn present_ended(runtime: &Runtime, turn: &ConversationTurnRecord) {
+        let mut run = RunContext::external(&turn.session_id, &turn.run_id, runtime.feature_snapshot()).with_topic(turn.topic_id);
+        run.kind = turn.run_kind;
+        let outcome = crate::runtime::context::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms).unwrap();
+        runtime.context.close_turn(&run, outcome, Some(turn)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2717,7 +2724,7 @@ mod tests {
         let mut conflict = submission.clone();
         conflict.canonical_message.push('!');
         assert!(server.client.submit_chat(&session, &conflict).await.err().unwrap().to_string().contains("409"));
-        let turns = runtime.store.load_conversation_turns(&session).await.unwrap();
+        let turns = runtime.context.conversation(&session).await.unwrap();
         assert_eq!(turns.iter().filter(|t| t.run_kind == RunKind::Chat).count(), 1);
         assert!(matches!(&turns[0].items[0].content, ConversationItemContent::UserMessage { text, .. } if text == &submission.canonical_message));
         let fresh = ChatSubmission::new(submission.canonical_message.clone(), submission.model_message.clone());
@@ -2884,7 +2891,7 @@ mod tests {
                 "default", format!("page-turn-{index}"), RunKind::Workflow, format!("turn-{index}:{}", "z".repeat(256 * 1024)),
             );
             turn.status = ConversationStatus::Completed;
-            runtime.store.upsert_conversation_turn(&turn).await.unwrap();
+            present_ended(&runtime, &turn).await;
             expected.push(turn);
         }
         let mut wide = ConversationTurnRecord::new("default", "many-items", RunKind::Workflow, "wide");
@@ -2892,7 +2899,7 @@ mod tests {
         for index in 1..140 {
             wide.items.push(notice_item(format!("wide:{index}"), index, wide.started_at_ts, format!("row {index}")));
         }
-        runtime.store.upsert_conversation_turn(&wide).await.unwrap();
+        present_ended(&runtime, &wide).await;
         expected.push(wide);
         assert!(serde_json::to_vec(&expected).unwrap().len() > 16 * 1024 * 1024);
 
@@ -2915,7 +2922,7 @@ mod tests {
 
         let mut extra = ConversationTurnRecord::new("default", "late-turn", RunKind::Workflow, "new");
         extra.status = ConversationStatus::Completed;
-        runtime.store.upsert_conversation_turn(&extra).await.unwrap();
+        present_ended(&runtime, &extra).await;
         let stale = session_snapshot_handler(State(runtime.clone()), Path("default".into()), Query(SessionPageQuery { cursor: first.next_cursor })).await;
         assert!(matches!(stale, Err(ApiError(StatusCode::CONFLICT, _))));
         drop(server);
@@ -2931,7 +2938,7 @@ mod tests {
         let mut retired = notice_item("old-turn:1".into(), 1, turn.started_at_ts, "gone".into());
         retired.content = ConversationItemContent::Retired;
         turn.items.push(retired);
-        runtime.store.upsert_conversation_turn(&turn).await.unwrap();
+        present_ended(&runtime, &turn).await;
 
         let page: SessionSnapshot = server.client.get_json("/v1/sessions/default", &[]).await.unwrap();
         let items = &page.conversations.iter().find(|t| t.run_id == "old-turn").unwrap().items;

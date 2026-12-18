@@ -84,7 +84,7 @@ impl ContextCoordinator {
                 ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
-                runtime.invalidate_context_projections()?;
+                runtime.forget_chat_sessions()?;
             }
         }
         state.put("context.era", "current", era)?;
@@ -366,7 +366,7 @@ impl ContextCoordinator {
                 Vec::new(),
             )
             .await?;
-        self.finish_init_turn(run, receipt, turn, events, parts, None, Vec::new(), Vec::new(), true)
+        self.finish_init_turn(run, receipt, turn, events, parts, None, Vec::new(), Vec::new())
             .await
     }
 
@@ -416,7 +416,6 @@ impl ContextCoordinator {
             goal,
             sources.clone(),
             sources,
-            false,
         )
         .await
     }
@@ -463,7 +462,6 @@ impl ContextCoordinator {
             Some(input.authorization_source.clone()),
             input.continuation_sources.clone(),
             input.guard_sources(),
-            true,
         )
         .await
     }
@@ -479,13 +477,9 @@ impl ContextCoordinator {
         goal: Option<RecordPin>,
         constraints: Vec<RecordPin>,
         context_sources: Vec<RecordPin>,
-        cache_turn: bool,
     ) -> anyhow::Result<Arc<ContextTurn>> {
         if let Some(first) = turn.items.first_mut() {
             first.source = Some(receipt.pin.clone());
-        }
-        if cache_turn {
-            self.runtime.cache_conversation_turn(&turn)?;
         }
         let epoch = self.availability_epoch().await?;
         self.working_boundary(

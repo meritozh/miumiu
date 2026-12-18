@@ -20,7 +20,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 | `llm`, `model`, `agent_loop`, `agent_event` | 模型请求、用量、模型客户端 `ModelClient`、轮次阶段与流式事件 | 每个 Provider 实现 `ModelClient`；`LlmRouter` 绑定路由，由内置 `BuiltinLoop`（`AgentLoop` 的唯一生产实现）经宿主授权推进轮次。 |
 | `tool`, `prompt`, `workspace` | 工具定义/执行处理器、提示词贡献/渲染、沙箱资源约束 | `ToolRegistry` 管理作用域与派发校验；`PromptRuntime` 负责排序与按能力过滤；`Sandbox` 校验工作区目标。 |
 | `execution`, `harness`, `work` | 模型预算预留与结算、Harness 能力与原生回执、版本化 Work 命令/授权/结果 | 宿主签发执行租约、选择 Harness、提交效果并结算用量。 |
-| `session`, `run`, `topic`, `context`, `working_context`, `memory` | 会话事件、运行输入与工具回执、话题状态、源码分页、单次运行 pin 与敏感文本识别 | `SessionRuntime` 与 `RunEngine` 投影持久事实；上下文与记忆模块读取时核对访问权与最新源码版本。 |
+| `session`, `run`, `topic`, `context`, `working_context`, `memory` | 会话事件、运行输入与结果、话题状态、源码分页、单次运行 pin 与敏感文本识别 | `SessionRuntime` 与 `RunEngine` 投影持久事实；上下文与记忆模块读取时核对访问权与最新源码版本。 |
 | `graph`, `extensions`, `mcp` | 图规划与节点执行请求、效果不确定性、Skill 发现与 MCP 工具调用 | `GraphEngine` 持久化恢复决策；工作流、扩展与 MCP 管理器各自持有执行资源。 |
 | `daemon`, `log` | 守护进程协议类型与日志查询 | 由存储与追踪组件发布，HTTP 与桌面端共享同一视图。 |
 
@@ -36,6 +36,6 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 - **`ToolRegistry`（`src/tools/registry.rs`）**：
   - 按 `(FeatureScopeId, name)` 索引工具。同作用域重名直接失败关闭（fail-closed）；局部作用域覆盖全局注册；每条注册带代次编号，释放 `ToolRegistration` 守卫时仅卸载自身代次。
   - 每次轮次或图节点派发前，依据 `FeatureSnapshot` 冻结不可变 `ToolSetSnapshot`；实际派发时再次核对 `FeatureScopeId` 与 `feature_digest`，保证模型可见集合与可执行集合完全一致。
-  - 能力可见性与副作用分类分离：`ToolEffectContract`（`pure` / `read_only` / `idempotent_write` / `non_idempotent_write`）驱动重试与恢复语义；`MemoryExposureContract` 声明该工具的入参/结果中允许记忆处理读取的字段；记忆后台管线已删除，该契约目前只随工具回执持久化，M3 一并删除。
+  - 能力可见性与副作用分类分离：`ToolEffectContract`（`pure` / `read_only` / `idempotent_write` / `non_idempotent_write`）驱动重试与恢复语义；`MemoryExposureContract` 声明该工具的入参/结果中允许记忆处理读取的字段；记忆后台管线已删除，该契约目前只随工具调用原文（MMDB 中的 `ToolStart` 记录）持久化，M3 一并删除。
 - **`PromptRuntime`（`src/agent/prompt.rs`）**：按 ID、优先级、目标位置（静态 `System` 或动态 `Ephemeral`）与可选 `FeatureId` 条件管理提示词片段，在渲染轮次时按 `FeatureSnapshot` 过滤，核心人设不提前声明未启用的可选工具。
 - **`AgentFactory`（`src/agent/factory.rs`）**：为每个 Agent 分配独立的进程内 `FeatureScopeId`、不可变 `FeatureSnapshot`、按快照过滤的提示词快照及同作用域的 `ToolRegistry` 视图。

@@ -180,7 +180,7 @@ mod tests {
                 b"old-evidence",
                 serde_json::json!({"sessionId": "session-1"}),
             ),
-            ("runtime.conversation_turns", b"session-1/old-run", serde_json::json!({"status": "completed"})),
+            ("runtime.chat_sessions", b"session-1", serde_json::json!({"sessionId": "session-1"})),
             ("runtime.workflow_runs", b"workflow-1", serde_json::json!({"status": "completed"})),
         ] {
             runtime.put(ns, key, value).unwrap();
@@ -214,7 +214,7 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(runtime
-            .get("runtime.conversation_turns", b"session-1/old-run")
+            .get("runtime.chat_sessions", b"session-1")
             .unwrap()
             .is_some());
         assert!(runtime.get("runtime.workflow_runs", b"workflow-1").unwrap().is_some());

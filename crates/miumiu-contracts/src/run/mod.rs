@@ -1,10 +1,8 @@
 //! Durable run inputs, outcomes and the projections used during recovery.
 mod input;
-mod tool_receipt;
 pub use input::*;
 use miumiu_core::{RunKind, RunPhase};
 use serde::{Deserialize, Serialize};
-pub use tool_receipt::ToolCallEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -728,8 +728,11 @@ mod tests {
         ).await else { panic!("unexpected purge preview response") };
         drop((system, memory, store));
 
-        let memory = Database::open(&memory_path).unwrap().memory().clone();
+        let database = Arc::new(Database::open(&memory_path).unwrap());
+        let memory = database.memory().clone();
         let store = Arc::new(RuntimeStore::open(&runtime_path).unwrap());
+        // Clearing a session writes to its history, which the context coordinator owns.
+        let _history = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
         let reopened = Arc::new(AssistantMemory::new(memory.clone(), store.shared_state()));
         op(&reopened, OperatorMemoryCommand::ConfirmPurge { preview_token }).await;
 

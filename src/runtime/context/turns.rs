@@ -121,17 +121,15 @@ fn turn_calls(store: &ContextStore<'_>, session: &str, run: &str) -> ContextResu
 /// result, written under the call's own provenance so it continues the same
 /// turn. A call whose original is unavailable, or at the dependency depth
 /// limit, gets a content-free result that pairs with it by identity alone.
-/// Returns the settled call identities.
-fn settle_unpaired_calls(database: &Database, session: &str, run: &str) -> anyhow::Result<Vec<String>> {
+fn settle_unpaired_calls(database: &Database, session: &str, run: &str) -> anyhow::Result<()> {
     let reader = database.context(ContextAccess::new(OWNER, Actor::System))?;
-    turn_calls(&reader, session, run)?
-        .into_iter()
-        .filter(|call| call.result.is_none())
-        .map(|call| settle_call(database, &call.call))
-        .collect()
+    for call in turn_calls(&reader, session, run)?.into_iter().filter(|call| call.result.is_none()) {
+        settle_call(database, &call.call)?;
+    }
+    Ok(())
 }
 
-fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<String> {
+fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<()> {
     let Some(HistoryEntry {
         kind: HistoryKind::ToolCall { call_id, tool_name, .. },
         session,
@@ -177,7 +175,7 @@ fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<Strin
         }
         Err(error) => return Err(error.into()),
     }
-    Ok(call_id.clone())
+    Ok(())
 }
 
 impl ContextCoordinator {
@@ -251,22 +249,14 @@ impl ContextCoordinator {
         Ok(())
     }
 
-    /// Settles the unpaired calls of an open turn in history, then in the
-    /// runtime's tool-call records, before the turn's close is written: a crash
-    /// in between leaves the turn open for startup recovery to finish.
+    /// Settles the unpaired calls of an open turn before its close is written:
+    /// a crash in between leaves the turn open for startup recovery to finish.
     async fn settle_unpaired(&self, session: &str, run: &str) -> anyhow::Result<()> {
         let (session, run) = (session.to_owned(), run.to_owned());
         let database = self.database.clone();
-        let settled = self
-            .blocking
+        self.blocking
             .run(move || settle_unpaired_calls(&database, &session, &run))
-            .await??;
-        for call_id in settled {
-            self.runtime
-                .record_tool_call_end(&call_id, "", crate::tools::types::ToolOutcome::EffectUnknown, Some(UNPAIRED_CALL))
-                .await?;
-        }
-        Ok(())
+            .await?
     }
 
     /// Closes the turn of a run that has ended, with the status of its durable

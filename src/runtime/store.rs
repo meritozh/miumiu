@@ -10,9 +10,8 @@ use crate::runtime::conversation::{
     ConversationDisposition, ConversationItemContent, ConversationStatus, ConversationTurnRecord,
 };
 use crate::runtime::run::{RunKind, RunRecord};
-use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
 
-pub(crate) const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v2";
+pub(crate) const RUNTIME_STORE_FORMAT_ID: &str = "miumiu-runtime-v3";
 
 pub fn runtime_store_format() -> StoreFormatDescriptor {
     StoreFormatDescriptor::new(RUNTIME_STORE_FORMAT_ID)
@@ -25,13 +24,9 @@ pub(crate) fn open_state_store(path: impl AsRef<Path>) -> anyhow::Result<StateSt
 
 const NS_CHAT_SESSIONS: &str = "runtime.chat_sessions";
 const NS_WORK_SESSIONS: &str = "runtime.work_sessions";
-const NS_TOOL_CALLS: &str = "runtime.tool_calls";
-const NS_TOOL_CALLS_BY_TURN: &str = "runtime.tool_calls_by_turn";
-const NS_CONVERSATION_TURNS: &str = "runtime.conversation_turns";
 const NS_RUNS: &str = "runtime.runs";
 const NS_PROJECTS: &str = "runtime.projects";
 
-pub use crate::runtime::run::ToolCallEntry;
 pub use miumiu_contracts::log::ChatTurnEntry;
 pub use miumiu_contracts::session::ProjectRecord;
 
@@ -114,16 +109,9 @@ impl RuntimeStore {
         Arc::clone(&self.state)
     }
 
-    pub(crate) fn invalidate_context_projections(&self) -> anyhow::Result<()> {
-        for namespace in [NS_CONVERSATION_TURNS, NS_CHAT_SESSIONS] {
-            self.state.replace_prefix(namespace, [], Vec::new())?;
-        }
-        for mut call in self.scan_state::<ToolCallEntry>(NS_TOOL_CALLS)? {
-            call.arguments_json = None;
-            call.result_json = None;
-            call.error = Some("original context store was reset".into());
-            self.put_state(NS_TOOL_CALLS, call.tool_call_id.as_bytes(), &call)?;
-        }
+    /// Forgets the chat sessions of a context era that was reset: their history is gone.
+    pub(crate) fn forget_chat_sessions(&self) -> anyhow::Result<()> {
+        self.state.replace_prefix(NS_CHAT_SESSIONS, [], Vec::new())?;
         Ok(())
     }
 
@@ -278,96 +266,6 @@ impl RuntimeStore {
         Ok(visible)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_tool_call_start(
-        &self,
-        session_id: &str,
-        turn_id: &str,
-        tool_call_id: &str,
-        tool_name: &str,
-        arguments: &Value,
-        effect_contract: ToolEffectContract,
-        memory_exposure: MemoryExposureContract,
-        allow_replace: bool,
-    ) -> anyhow::Result<()> {
-        let existing_entry = self.state.get(NS_TOOL_CALLS, tool_call_id.as_bytes())?;
-        anyhow::ensure!(
-            allow_replace || existing_entry.is_none(),
-            "tool call `{tool_call_id}` already exists"
-        );
-        let existing = existing_entry
-            .as_ref()
-            .map(|e| serde_json::from_value::<ToolCallEntry>(e.value.clone()))
-            .transpose()?;
-        let call = ToolCallEntry {
-            tool_call_id: tool_call_id.to_string(),
-            session_id: session_id.to_string(),
-            turn_id: turn_id.to_string(),
-            tool_name: tool_name.to_string(),
-            effect_contract,
-            memory_exposure,
-            arguments_json: Some(serde_json::to_string(arguments)?),
-            result_json: None,
-            status: "running".to_string(),
-            outcome: None,
-            error: None,
-            started_at_ts: existing.as_ref().map_or_else(now_u64, |c| c.started_at_ts),
-            completed_at_ts: None,
-        };
-        let index_key = turn_tool_call_index_key(turn_id, tool_call_id);
-        let index_entry = self.state.get(NS_TOOL_CALLS_BY_TURN, &index_key)?;
-        self.state.apply_namespaced(vec![
-            NamespacedStateMutation::new(
-                NS_TOOL_CALLS,
-                StateMutation::Put {
-                    key: tool_call_id.as_bytes().to_vec(),
-                    value: serde_json::to_value(call)?,
-                    expected_revision: Some(if allow_replace {
-                        existing_entry.as_ref().map_or(0, |e| e.revision)
-                    } else {
-                        0
-                    }),
-                },
-            ),
-            NamespacedStateMutation::new(
-                NS_TOOL_CALLS_BY_TURN,
-                StateMutation::Put {
-                    key: index_key,
-                    value: serde_json::to_value(tool_call_id)?,
-                    expected_revision: Some(index_entry.as_ref().map_or(0, |e| e.revision)),
-                },
-            ),
-        ])?;
-        Ok(())
-    }
-
-    pub async fn record_tool_call_end(
-        &self,
-        tool_call_id: &str,
-        result: &str,
-        outcome: ToolOutcome,
-        error: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let Some(entry) = self.state.get(NS_TOOL_CALLS, tool_call_id.as_bytes())? else {
-            return Ok(());
-        };
-        let mut call: ToolCallEntry = serde_json::from_value(entry.value)?;
-        call.result_json = Some(result.to_string());
-        call.status = if outcome.is_success() { "completed" } else { "failed" }.to_string();
-        call.outcome = Some(outcome);
-        call.error = error.map(str::to_string);
-        call.completed_at_ts = Some(now_u64());
-        self.state.apply_namespaced(vec![NamespacedStateMutation::new(
-            NS_TOOL_CALLS,
-            StateMutation::Put {
-                key: tool_call_id.as_bytes().to_vec(),
-                value: serde_json::to_value(call)?,
-                expected_revision: Some(entry.revision),
-            },
-        )])?;
-        Ok(())
-    }
-
     pub async fn list_recent_turns(&self, limit: usize) -> anyhow::Result<Vec<ChatTurnEntry>> {
         let mut turns: Vec<_> = self
             .scan_state::<RunRecord>(NS_RUNS)?
@@ -405,54 +303,6 @@ impl RuntimeStore {
             sessions.push(summarize_session(&record.session_id.clone(), Some(record), &turns));
         }
         Ok(sessions)
-    }
-
-    /// Caches a turn's projection. A non-chat turn is also presented in history:
-    /// while it runs, as a snapshot in its open turn; once it ended, as the final
-    /// view its turn closes with.
-    pub async fn upsert_conversation_turn(&self, turn: &ConversationTurnRecord) -> anyhow::Result<()> {
-        if turn.run_kind != RunKind::Chat {
-            if let Some(context) = self.context() {
-                if turn.status == ConversationStatus::Running {
-                    context.record_presentation(turn).await?;
-                } else {
-                    let mut run = crate::runtime::run::RunContext::external(
-                        &turn.session_id,
-                        &turn.run_id,
-                        &crate::features::FeatureSnapshot::default(),
-                    )
-                    .with_topic(turn.topic_id);
-                    run.kind = turn.run_kind;
-                    let outcome = crate::runtime::context::turn_outcome(
-                        turn.status,
-                        turn.error.as_deref(),
-                        None,
-                        turn.elapsed_ms,
-                    )?;
-                    context.close_turn(&run, outcome, Some(turn)).await?;
-                }
-            }
-        }
-        self.cache_conversation_turn(turn)
-    }
-
-    pub(crate) fn cache_conversation_turn(&self, turn: &ConversationTurnRecord) -> anyhow::Result<()> {
-        self.state.apply_namespaced(vec![
-            turn_view_changed(&turn.session_id),
-            NamespacedStateMutation::new(
-                NS_CONVERSATION_TURNS,
-                StateMutation::Put {
-                    key: conversation_turn_key(turn),
-                    value: serde_json::to_value(turn)?,
-                    expected_revision: None,
-                },
-            ),
-        ])?;
-        Ok(())
-    }
-
-    pub async fn load_conversation_turns(&self, session_id: &str) -> anyhow::Result<Vec<ConversationTurnRecord>> {
-        self.history()?.conversation(session_id).await
     }
 
     pub async fn get_conversation_turn(&self, session_id: &str, run_id: &str) -> anyhow::Result<Option<ConversationTurnRecord>> {
@@ -699,13 +549,9 @@ impl RuntimeStore {
             .unwrap_or_else(|| format!("{} (Fork)", source_summary.title));
         let new_session_id = uuid::Uuid::new_v4().to_string();
 
-        for turn in self
-            .history()?
+        self.history()?
             .fork_session_history(source_session, &new_session_id, up_to_run_id)
-            .await?
-        {
-            self.cache_conversation_turn(&turn)?;
-        }
+            .await?;
 
         let now = now_u64();
         self.put_state(
@@ -725,38 +571,10 @@ impl RuntimeStore {
             .ok_or_else(|| anyhow::anyhow!("forked session missing from store"))
     }
 
+    /// Hides the session's history from its view; the originals stay in history.
     async fn clear_session_entries_only(&self, session_id: &str) -> anyhow::Result<()> {
         self.claim_chat_session(session_id)?;
-        if let Some(context) = self.context() {
-            context.clear_session_view(session_id).await?;
-        }
-        self.state.replace_prefix(NS_CONVERSATION_TURNS, scoped_prefix(session_id), Vec::new())?;
-        let tool_calls = self
-            .scan_state::<ToolCallEntry>(NS_TOOL_CALLS)?
-            .into_iter()
-            .filter(|call| call.session_id == session_id)
-            .flat_map(|call| {
-                let index_key = turn_tool_call_index_key(&call.turn_id, &call.tool_call_id);
-                [
-                    NamespacedStateMutation::new(
-                        NS_TOOL_CALLS,
-                        StateMutation::Delete {
-                            key: call.tool_call_id.into_bytes(),
-                            expected_revision: None,
-                        },
-                    ),
-                    NamespacedStateMutation::new(
-                        NS_TOOL_CALLS_BY_TURN,
-                        StateMutation::Delete {
-                            key: index_key,
-                            expected_revision: None,
-                        },
-                    ),
-                ]
-            })
-            .collect();
-        self.state.apply_namespaced(tool_calls)?;
-        Ok(())
+        self.history()?.clear_session_view(session_id).await
     }
 
     pub(crate) async fn clear_chat_session_data_unchecked(&self, session_id: &str) -> anyhow::Result<()> {
@@ -846,41 +664,6 @@ fn summarize_session(
     }
 }
 
-fn turn_view_changed(session: &str) -> NamespacedStateMutation {
-    NamespacedStateMutation::new(
-        "runtime.session_view_revision",
-        StateMutation::Put {
-            key: session.as_bytes().to_vec(),
-            value: Value::Null,
-            expected_revision: None,
-        },
-    )
-}
-
-fn scoped_prefix(scope: &str) -> Vec<u8> {
-    let mut key = Vec::with_capacity(4 + scope.len());
-    key.extend_from_slice(&(scope.len() as u32).to_be_bytes());
-    key.extend_from_slice(scope.as_bytes());
-    key
-}
-
-fn turn_tool_call_index_key(turn_id: &str, tool_call_id: &str) -> Vec<u8> {
-    let mut key = scoped_prefix(turn_id);
-    key.extend_from_slice(tool_call_id.as_bytes());
-    key
-}
-
-fn conversation_turn_key(turn: &ConversationTurnRecord) -> Vec<u8> {
-    conversation_turn_key_from_ids(&turn.session_id, &turn.run_id)
-}
-
-fn conversation_turn_key_from_ids(session_id: &str, run_id: &str) -> Vec<u8> {
-    let mut key = scoped_prefix(session_id);
-    key.extend_from_slice(&(run_id.len() as u32).to_be_bytes());
-    key.extend_from_slice(run_id.as_bytes());
-    key
-}
-
 fn conversation_user_text(turn: &ConversationTurnRecord) -> Option<&str> {
     turn.items.iter().find_map(|item| match &item.content {
         ConversationItemContent::UserMessage { text, .. } => Some(text.as_str()),
@@ -951,15 +734,11 @@ mod tests {
     use crate::agent::types::AgentEvent;
     use crate::llm::types::ChatContentPart;
     use crate::runtime::context::{turn_outcome, ContextCoordinator};
-    use crate::runtime::conversation::{
-        ConversationDisposition, ConversationItemContent, ConversationItemRecord, ConversationStatus,
-        ConversationTurnRecord,
-    };
+    use crate::runtime::conversation::{ConversationDisposition, ConversationStatus, ConversationTurnRecord};
     use crate::runtime::run::{RunContext, RunKind};
-    use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use miumiu_contracts::model::ModelMessage;
 
-    use super::{RuntimeStore, NS_TOOL_CALLS};
+    use super::RuntimeStore;
 
     /// A runtime store with the history it reads conversations from.
     fn open_with_history(dir: &Path) -> (Arc<RuntimeStore>, Arc<ContextCoordinator>) {
@@ -982,40 +761,6 @@ mod tests {
         let outcome = turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
         context.close_turn(&run, outcome, None).await.unwrap();
         run.run_id
-    }
-
-    #[tokio::test]
-    async fn runtime_records_receipts_and_sources_roundtrip() {
-        let temp = tempfile::tempdir().unwrap();
-        let contract = ToolEffectContract::idempotent_write().with_idempotency_key_support();
-        let memory_exposure = MemoryExposureContract::json_pointers(
-            vec!["/title".into()], vec!["/eventId".into()], vec!["/code".into()], 512,
-        ).unwrap();
-
-        let (store, context) = open_with_history(temp.path());
-        store.ensure_chat_session("session-1", "chat").await.unwrap();
-        let mut turn = ConversationTurnRecord::new("session-1", "turn-1", RunKind::Chat, "Remember tea");
-        turn.items.push(ConversationItemRecord {
-            source: None,
-            item_id: "assistant-1".into(),
-            sequence: 1,
-            revision: 1,
-            status: ConversationStatus::Completed,
-            started_at_ts: 40,
-            completed_at_ts: Some(42),
-            content: ConversationItemContent::AssistantMessage { text: "I will remember".into() },
-        });
-        store.upsert_conversation_turn(&turn).await.unwrap();
-        store.record_tool_call_start("session-1", "turn-1", "call-1", "calendar.create", &serde_json::json!({"title": "Lunch"}), contract, memory_exposure.clone(), true).await.unwrap();
-        store.record_tool_call_end("call-1", r#"{"error":"connection reset"}"#, ToolOutcome::EffectUnknown, Some("connection reset")).await.unwrap();
-        store.record_tool_call_start("session-1", "turn-1", "call-running", "calendar.create", &serde_json::json!({"title": "Dinner"}), contract, MemoryExposureContract::none(), true).await.unwrap();
-        store.state().put(NS_TOOL_CALLS, b"unrelated-corrupt-record", serde_json::json!({"not": "a tool call"})).unwrap();
-        drop((store, context));
-
-        let (reopened, _context) = open_with_history(temp.path());
-        let sessions = reopened.list_chat_sessions(10).await.unwrap();
-        assert_eq!((sessions.len(), sessions[0].session_id.as_str(), sessions[0].source.as_str()), (1, "session-1", "chat"));
-
     }
 
     #[tokio::test]
@@ -1057,12 +802,12 @@ mod tests {
         let second = completed_turn(&context, "sess-src", "Second question", Some("Second answer")).await;
         let forked = store.fork_session("sess-src", Some(&first), None).await.unwrap();
         assert_eq!((forked.title.as_str(), forked.project_id.as_deref()), ("Original Thread (Fork)", Some(proj.id.as_str())));
-        assert_eq!(store.load_conversation_turns(&forked.session_id).await.unwrap()[0].items.len(), 2);
+        assert_eq!(context.conversation(&forked.session_id).await.unwrap()[0].items.len(), 2);
 
         assert_eq!(store.truncate_conversation_from("sess-src", &second).await.unwrap(), 1);
-        let src_visible: Vec<_> = store.load_conversation_turns("sess-src").await.unwrap().into_iter().filter(|t| t.disposition == ConversationDisposition::Visible).collect();
+        let src_visible: Vec<_> = context.conversation("sess-src").await.unwrap().into_iter().filter(|t| t.disposition == ConversationDisposition::Visible).collect();
         assert_eq!((src_visible.len(), src_visible[0].run_id.as_str()), (1, first.as_str()));
-        assert_eq!(store.load_conversation_turns(&forked.session_id).await.unwrap().len(), 1);
+        assert_eq!(context.conversation(&forked.session_id).await.unwrap().len(), 1);
         assert!(!store.commit_session_undo("sess-src", &second).await.unwrap());
         assert!(store.commit_session_undo("sess-src", &first).await.unwrap());
         assert_eq!(store.get_chat_session_summary("sess-src").await.unwrap().unwrap().turn_count, 0);

@@ -79,12 +79,12 @@ mod tests {
         drop(crate::runtime::context::open_database(&paths.memory_store_dir).unwrap());
         check_store_formats(&paths).unwrap();
 
-        // A runtime store an older build wrote.
+        // A runtime store in the previous format, which still held the M2 caches.
         std::fs::remove_dir_all(&paths.runtime_store_dir).unwrap();
-        let old = StoreFormatDescriptor::new("miumiu-runtime-v0").unwrap();
+        let old = StoreFormatDescriptor::new("miumiu-runtime-v2").unwrap();
         let held = StateStore::open_path(&paths.runtime_store_dir, 0, &old).unwrap();
         let error = check_store_formats(&paths).unwrap_err().to_string();
-        assert!(error.contains("format `miumiu-runtime-v0`"), "{error}");
+        assert!(error.contains("format `miumiu-runtime-v2`"), "{error}");
         assert!(error.contains(RESET_COMMAND), "{error}");
 
         // A daemon holding a store blocks the reset and changes nothing.

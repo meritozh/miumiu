@@ -127,7 +127,6 @@ impl ContextTurn {
                     .projector
                     .apply_step_input(payload.event_id(), payload.text, receipt.pin, at)
             {
-                self.coordinator.runtime.cache_conversation_turn(state.projector.turn())?;
                 if let Some(events) = &self.events {
                     let _ = events.send(event);
                 }
@@ -357,45 +356,15 @@ impl ContextTurn {
         state.last_sequence = receipt.history_sequence.expect("history receipt sequence");
         let source = receipt.pin;
         state.last_source = Some(source.clone());
-        match &event {
-            AgentEvent::ToolStart {
-                tool_name,
-                tool_call_id,
-                arguments,
-                effect_contract,
-                memory_exposure,
-            } => {
-                self.coordinator
-                    .runtime
-                    .record_tool_call_start(
-                        &self.run.session_id,
-                        &self.run.run_id,
-                        tool_call_id,
-                        tool_name,
-                        arguments,
-                        *effect_contract,
-                        memory_exposure.clone(),
-                        true,
-                    )
-                    .await?;
-            }
-            AgentEvent::ToolEnd { tool_call_id, result, outcome, error, .. } => {
-                self.coordinator
-                    .runtime
-                    .record_tool_call_end(tool_call_id, result, *outcome, error.as_deref())
-                    .await?;
-            }
-            AgentEvent::Progress { epoch, model_iterations, compacted_messages, usage } => {
-                crate::runtime::run::RunEngine::new(self.coordinator.runtime.clone())
-                    .record_agent_progress(
-                        &self.run.run_id,
-                        *epoch,
-                        *model_iterations,
-                        *compacted_messages,
-                        usage,
-                    )?;
-            }
-            _ => {}
+        if let AgentEvent::Progress { epoch, model_iterations, compacted_messages, usage } = &event {
+            crate::runtime::run::RunEngine::new(self.coordinator.runtime.clone())
+                .record_agent_progress(
+                    &self.run.run_id,
+                    *epoch,
+                    *model_iterations,
+                    *compacted_messages,
+                    usage,
+                )?;
         }
         let milestone = match &event {
             AgentEvent::Done { .. } => Some(miumiu_contracts::working_context::Milestone::Finished),
@@ -426,14 +395,6 @@ impl ContextTurn {
         let updates = state
             .projector
             .apply_saved_event_at(event, source.clone(), message_id, occurred_at_ms);
-        let mut running = state.projector.turn().clone();
-        if running.status != crate::runtime::conversation::ConversationStatus::Running {
-            running.status = crate::runtime::conversation::ConversationStatus::Running;
-            running.completed_at_ts = None;
-            running.elapsed_ms = None;
-            running.error = None;
-        }
-        self.coordinator.runtime.cache_conversation_turn(&running)?;
         for event in updates {
             if matches!(event, ConversationEvent::TurnCompleted { .. }) {
                 state.terminal = Some(event);
@@ -519,7 +480,6 @@ impl ContextTurn {
                 receipt.pin.clone(),
                 chrono::Utc::now().timestamp_millis().max(0) as u64,
             );
-            self.coordinator.runtime.cache_conversation_turn(state.projector.turn())?;
             for update in updates {
                 if let Some(tx) = &self.events {
                     let _ = tx.send(update);

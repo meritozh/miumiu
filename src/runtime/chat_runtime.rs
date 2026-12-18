@@ -832,7 +832,6 @@ impl SessionAgent {
             run_id: turn_id.clone(),
             turn: initial_turn.clone(),
         };
-        self.store.upsert_conversation_turn(&initial_turn).await?;
         let _ = self.conversation_tx.send(start_event);
 
         let run_context = context.clone();
@@ -855,7 +854,6 @@ impl SessionAgent {
                 if let Err(close) = self.context.close_turn(&run_context, outcome, None).await {
                     tracing::warn!(run_id = %turn_id, error = %close, "could not record the failed turn start");
                 }
-                let _ = self.store.upsert_conversation_turn(&initial_turn).await;
                 let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
                     session_id: self.session_id.clone(),
                     run_id: turn_id.clone(),
@@ -899,9 +897,6 @@ impl SessionAgent {
         agent_turn: &AgentTurn,
     ) -> anyhow::Result<()> {
         let turn_id = run.context().run_id.clone();
-        if input.work.is_some() {
-            self.store.cache_conversation_turn(&input.initial_turn)?;
-        }
         let mut execution_state = TurnExecutionState {
             recorded_turn: Some(input.initial_turn.clone()),
             terminal_event: None,
@@ -1099,7 +1094,6 @@ impl SessionAgent {
         self.context
             .close_turn(&durable_run.context(), outcome, presentation)
             .await?;
-        self.store.cache_conversation_turn(&turn)?;
         Ok(ConversationEvent::TurnCompleted {
             session_id: self.session_id.clone(),
             run_id: durable_run.run_id.clone(),
@@ -2132,9 +2126,21 @@ mod tests {
 
         let restarted = build_runtime(&temp).await;
         assert_eq!(RunEngine::new(restarted.store.clone()).get_run(&run.run_id).unwrap().unwrap().status, RunStatus::Interrupted);
-        let uncertain: crate::runtime::store::ToolCallEntry = restarted.store.get_state("runtime.tool_calls", b"native-uncertain").unwrap().unwrap();
-        let finished: crate::runtime::store::ToolCallEntry = restarted.store.get_state("runtime.tool_calls", b"native-finished").unwrap().unwrap();
-        assert_eq!((uncertain.outcome, finished.outcome, finished.result_json.as_deref()), (Some(ToolOutcome::EffectUnknown), Some(ToolOutcome::Succeeded), Some("durable result before projection")));
+        let outcome = |call_id: &'static str| {
+            let (context, session) = (restarted.context.clone(), run.session_id.clone());
+            async move {
+                let (_, result) = context
+                    .call(context.access(None, mmdb::Actor::System), move |store| store.tool_history(&session, call_id))
+                    .await
+                    .unwrap();
+                match result.unwrap().history.unwrap().kind {
+                    HistoryKind::ToolResult { outcome, .. } => outcome,
+                    other => panic!("a result index references {other:?}"),
+                }
+            }
+        };
+        assert_eq!(outcome("native-uncertain").await, mmdb::context::ToolOutcome::EffectUnknown);
+        assert_eq!(outcome("native-finished").await, mmdb::context::ToolOutcome::Succeeded);
         let history = restarted.context.history(&run.session_id, 0, 100).await.unwrap();
         assert!(history.entries.iter().any(|h| matches!(h.history.as_ref().unwrap().kind, HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. })));
         assert!(!restarted.context.read_payload(orig, 0, 8192).await.unwrap().bytes.is_empty());
@@ -2191,10 +2197,6 @@ mod tests {
         drop(runtime);
 
         let restarted = build_runtime(&temp).await;
-        // Nothing of the runtime's own conversation cache takes part in the read.
-        for namespace in ["runtime.conversation_turns", "runtime.session_view_revision"] {
-            restarted.store.state().replace_prefix(namespace, [], Vec::new()).unwrap();
-        }
         let turn = restarted.store.get_conversation_turn("cancelled-session", &cancelled).await.unwrap().unwrap();
         assert_eq!(turn.status, ConversationStatus::Cancelled);
         assert!(turn.completed_at_ts.is_some() && turn.error.is_some());
