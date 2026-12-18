@@ -218,6 +218,162 @@ pub struct MessageState {
     pub unavailable: bool,
 }
 
+/// What started a conversation turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnKind {
+    /// A human message to a root chat run.
+    Chat,
+    /// A model turn the harness started for a child run, such as a graph agent node.
+    Agent,
+    /// The execution input of a Work round.
+    Work,
+    /// A task a Work round delegated to its child run.
+    Delegated,
+    /// A direct tool invocation outside any model turn.
+    Tool,
+    /// A change to how the session is viewed: clearing it or a turn's disposition.
+    Control,
+    /// A standalone record outside any model turn: a receipt, a notice, saved content.
+    Notice,
+}
+
+/// How a turn ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+/// Model usage a turn consumed, as its writer accounted it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// The longest error text a turn outcome keeps.
+pub const MAX_TURN_ERROR_BYTES: usize = 4096;
+
+/// A closed turn's final status. Once a turn closes, this is the only place its
+/// status, error, usage and duration are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOutcome {
+    pub status: TurnStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+impl TurnOutcome {
+    pub fn new(status: TurnStatus) -> Self {
+        Self {
+            status,
+            error: None,
+            usage: None,
+            elapsed_ms: None,
+        }
+    }
+}
+
+/// A history record's place in its conversation turn. A turn belongs to one run
+/// in one session; several runs may hold open turns in a session at once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mark", rename_all = "snake_case")]
+pub enum TurnMark {
+    /// Belongs to the open turn of the writing run, or else of its parent run.
+    Continue,
+    /// Opens the writing run's turn. A run opens at most one turn per session.
+    Open { kind: TurnKind },
+    /// Closes the writing run's open turn.
+    Close { outcome: TurnOutcome },
+    /// A record that is a whole turn by itself. Its writer must hold no open turn
+    /// in the session; it may have no run, and it leaves no turn summary.
+    Once { kind: TurnKind, outcome: TurnOutcome },
+}
+
+impl TurnMark {
+    /// A standalone record that completed.
+    pub fn once(kind: TurnKind) -> Self {
+        Self::Once {
+            kind,
+            outcome: TurnOutcome::new(TurnStatus::Completed),
+        }
+    }
+}
+
+/// A turn that has opened and not yet closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTurn {
+    pub session: String,
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    pub kind: TurnKind,
+    pub opened_sequence: u64,
+}
+
+/// A turn that opened and closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSummary {
+    pub session: String,
+    pub run: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
+    pub kind: TurnKind,
+    pub outcome: TurnOutcome,
+    pub opened_sequence: u64,
+    pub closed_sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TurnState {
+    Open(OpenTurn),
+    Closed(TurnSummary),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCursor {
+    pub session: String,
+    pub run: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTurnPage {
+    pub turns: Vec<OpenTurn>,
+    pub next: Option<TurnCursor>,
+}
+
+/// One tool call recorded in a turn, with its result once there is one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCall {
+    pub call_id: String,
+    pub call: RecordHeader,
+    pub result: Option<RecordHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCallPage {
+    pub calls: Vec<TurnCall>,
+    pub next: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryInput {
     /// Availability dependencies for material copied into this original (for
@@ -230,6 +386,7 @@ pub struct HistoryInput {
     pub event_id: String,
     pub scope: Scope,
     pub kind: HistoryKind,
+    pub turn: TurnMark,
     pub media_type: String,
     pub occurred_at_ms: i64,
     /// Last committed sequence; zero denotes an empty session. None appends
@@ -245,6 +402,10 @@ pub struct HistoryEntry {
     pub event_id: String,
     pub sequence: u64,
     pub kind: HistoryKind,
+    pub turn: TurnMark,
+    /// The run whose turn this record belongs to; none for a run-less `Once`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_run: Option<String>,
     pub media_type: String,
 }
 

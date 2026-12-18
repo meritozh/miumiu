@@ -13,7 +13,7 @@ use std::{fs, io, path::Path, sync::Arc};
 use ulid::Ulid;
 
 /// The on-disk format shared by Context and Memory.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v2";
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v3";
 
 pub(crate) const MEMORY_INDEX_PARTITION: &str = "memory_metadata_v1";
 pub(crate) const DATABASE_METADATA_KEY: u8 = 0x09;

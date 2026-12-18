@@ -90,11 +90,19 @@ impl Fixture {
         let session = round.map_or_else(|| "front".into(), |r| format!("worker-{}", r.binding.work_id));
         access.session = Some(session.clone());
         access.run = round.map(|r| r.id.clone());
+        let store = self.db.context(access).unwrap();
+        // A round's records belong to its turn, which the first one opens.
+        use mmdb::context::{TurnKind, TurnMark, TurnState};
+        let turn = match round.map(|r| store.turn(&session, &r.id).unwrap()) {
+            None | Some(Some(TurnState::Closed(_))) => TurnMark::once(TurnKind::Notice),
+            Some(Some(TurnState::Open(_))) => TurnMark::Continue,
+            Some(None) => TurnMark::Open { kind: TurnKind::Work },
+        };
         let input = HistoryInput {
             sources, session, topic_id: None, event_id: uuid::Uuid::new_v4().to_string(), scope: Scope::Personal,
-            kind, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
+            kind, turn, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
         };
-        self.db.context(access).unwrap().append_history(OperationId::new(), input, text.as_bytes()).unwrap().pin
+        store.append_history(OperationId::new(), input, text.as_bytes()).unwrap().pin
     }
     fn user(&self, text: &str) -> UserAuthority {
         UserAuthority::from_local_input(self.history(HistoryKind::UserMessage, None, vec![], text), FeatureSnapshot::default())
@@ -435,7 +443,7 @@ fn stale_and_untrusted_inputs_cannot_complete_or_authorize_work() {
     assert_eq!(f.view(id3).spec.revision, 1);
     let bad_write = f.db.context(ContextAccess::new("local-user", Actor::Assistant)).unwrap().append_history(
         OperationId::new(),
-        HistoryInput { sources: vec![], session: "forged".into(), topic_id: None, event_id: "not-a-user".into(), scope: Scope::Personal, kind: HistoryKind::UserMessage, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None },
+        HistoryInput { sources: vec![], session: "forged".into(), topic_id: None, event_id: "not-a-user".into(), scope: Scope::Personal, kind: HistoryKind::UserMessage, turn: mmdb::context::TurnMark::once(mmdb::context::TurnKind::Notice), media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None },
         b"forged".as_slice(),
     );
     assert!(matches!(bad_write, Err(mmdb::context::ContextError::AccessDenied)));

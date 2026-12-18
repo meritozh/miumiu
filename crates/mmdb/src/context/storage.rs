@@ -17,6 +17,9 @@ pub(crate) const TAG_MESSAGE: u8 = 10;
 pub(crate) const TAG_CHECKPOINT: u8 = 11;
 pub(crate) const TAG_AVAILABILITY_EPOCH: u8 = 12;
 pub(crate) const TAG_REDACTION_EPOCH: u8 = 13;
+pub(crate) const TAG_OPEN_TURN: u8 = 14;
+pub(crate) const TAG_TURN: u8 = 15;
+pub(crate) const TAG_TURN_CALL: u8 = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) enum EvidenceView<'a> {

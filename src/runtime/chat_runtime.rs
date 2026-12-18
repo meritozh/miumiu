@@ -188,6 +188,11 @@ impl SessionRuntime {
     }
 
     #[cfg(feature = "feature-work")]
+    pub(crate) fn context(&self) -> &Arc<ContextCoordinator> {
+        &self.context
+    }
+
+    #[cfg(feature = "feature-work")]
 pub(crate) async fn run_work(
         &self,
         start: crate::work::execution::WorkExecutionStart,
@@ -829,6 +834,7 @@ impl SessionAgent {
         self.store.upsert_conversation_turn(&initial_turn).await?;
         let _ = self.conversation_tx.send(start_event);
 
+        let run_context = context.clone();
         let run = match self.run_engine.begin(context).await {
             Ok(run) => run,
             Err(error) => {
@@ -837,6 +843,17 @@ impl SessionAgent {
                 initial_turn.completed_at_ts = Some(completed_at_ts);
                 initial_turn.elapsed_ms = Some(completed_at_ts.saturating_sub(initial_turn.started_at_ts));
                 initial_turn.error = Some(error.to_string());
+                // The run never started, so it never opened a turn: this records
+                // its outcome as a standalone record.
+                let outcome = crate::runtime::context::turn_outcome(
+                    ConversationStatus::Failed,
+                    initial_turn.error.as_deref(),
+                    None,
+                    initial_turn.elapsed_ms,
+                )?;
+                if let Err(close) = self.context.close_turn(&run_context, outcome, None).await {
+                    tracing::warn!(run_id = %turn_id, error = %close, "could not record the failed turn start");
+                }
                 let _ = self.store.upsert_conversation_turn(&initial_turn).await;
                 let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
                     session_id: self.session_id.clone(),
@@ -1070,7 +1087,19 @@ impl SessionAgent {
             let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
             let _ = self.topics.bind_items(&self.session_id, &item_ids, topic_id);
         }
-        self.store.upsert_conversation_turn(&turn).await?;
+        let outcome = crate::runtime::context::turn_outcome(
+            status,
+            terminal_error.as_deref(),
+            usage.as_ref(),
+            turn.elapsed_ms,
+        )?;
+        // A non-chat turn's final view is its presentation; a chat turn projects
+        // from its records.
+        let presentation = (turn.run_kind != RunKind::Chat).then_some(&turn);
+        self.context
+            .close_turn(&durable_run.context(), outcome, presentation)
+            .await?;
+        self.store.cache_conversation_turn(&turn)?;
         Ok(ConversationEvent::TurnCompleted {
             session_id: self.session_id.clone(),
             run_id: durable_run.run_id.clone(),
@@ -2069,7 +2098,7 @@ mod tests {
         for id in ["older", "newer"] {
             runtime.store.record_chat_activity(id).await.unwrap();
             let run = RunContext::chat(id, runtime.feature_snapshot());
-            runtime.context.append(&run, format!("{id}-seed"), HistoryKind::Notice, serde_json::json!({"seed": id})).await.unwrap();
+            runtime.context.append_once(&run, format!("{id}-seed"), HistoryKind::Notice, serde_json::json!({"seed": id})).await.unwrap();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let listed = |sessions: Vec<ChatSessionSummary>| -> Vec<(String, u64)> {
@@ -2132,7 +2161,23 @@ mod tests {
         assert!(history.entries.iter().any(|h| matches!(h.history.as_ref().unwrap().kind, HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. })));
         assert!(!restarted.context.read_payload(orig, 0, 8192).await.unwrap().bytes.is_empty());
         assert_eq!(restarted.context.recover_interrupted().await.unwrap(), 0);
+        // The turn closed as interrupted, after the records that settled it.
+        let entries = &history.entries;
+        let close = entries.iter().position(|h| h.history.as_ref().unwrap().event_id == format!("{}:close", run.run_id)).unwrap();
+        let settled = entries.iter().rposition(|h| matches!(h.history.as_ref().unwrap().kind, HistoryKind::ToolResult { .. } | HistoryKind::AssistantTerminal { .. })).unwrap();
+        assert!(settled < close && close == entries.len() - 1);
+        match restarted.context.turn_state(&run.session_id, &run.run_id).await.unwrap() {
+            Some(mmdb::context::TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, mmdb::context::TurnStatus::Interrupted),
+            other => panic!("expected the interrupted turn to be closed, got {other:?}"),
+        }
         restarted.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
+        drop(restarted);
+
+        // A second restart finds nothing left to settle or close.
+        let again = build_runtime(&temp).await;
+        assert_eq!(again.context.history(&run.session_id, 0, 100).await.unwrap().entries.len(), entries.len());
+        assert_eq!(again.context.recover_interrupted().await.unwrap(), 0);
+        again.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2281,7 +2326,7 @@ mod tests {
         let canonical = session.agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(canonical.contains("What time is it?") && !canonical.contains(SKILL_ONLY));
         let run = RunContext::chat("operator-knowledge", runtime.feature_snapshot());
-        let original = runtime.context.append(&run, "seed".into(), mmdb::context::HistoryKind::Notice, serde_json::json!("verified source")).await.unwrap().pin;
+        let original = runtime.context.append_once(&run, "seed".into(), mmdb::context::HistoryKind::Notice, serde_json::json!("verified source")).await.unwrap().pin;
         let knowledge = runtime.context.database.memory().scoped(runtime.context.access(Some(&run), mmdb::Actor::System)).unwrap();
         let type_pin = knowledge.define_type(mmdb::OperationId::new(), mmdb::context::TypeDefinition::note(mmdb::Scope::Personal)).unwrap().pin;
         let saved = knowledge.save_object(mmdb::OperationId::new(), mmdb::context::ObjectInput {

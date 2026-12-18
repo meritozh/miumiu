@@ -1143,7 +1143,7 @@ impl GraphEngine {
                     Some(GraphRunStatus::Planned | GraphRunStatus::Running)
                 )
             });
-            if orphan {
+            if orphan || self.invoking_turn_ended(&stored.value).await? {
                 let _ = self.cancel(&run_id).await;
                 continue;
             }
@@ -1152,6 +1152,18 @@ impl GraphEngine {
         report.resumable_run_ids = final_resumable;
         report.resumed = report.resumable_run_ids.len();
         Ok(report)
+    }
+
+    /// A graph's history continues its invoking run's turn. Once that turn has
+    /// closed, the graph has nowhere to record its work and must not resume.
+    async fn invoking_turn_ended(&self, run: &GraphRun) -> anyhow::Result<bool> {
+        let (Some(context), Some(invoking)) = (&self.context, run.invoking_run_id.as_deref()) else {
+            return Ok(false);
+        };
+        Ok(!matches!(
+            context.turn_state(&run.session_id, invoking).await?,
+            Some(mmdb::context::TurnState::Open(_))
+        ))
     }
 
     async fn try_replan(
@@ -2815,6 +2827,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_cancels_a_graph_whose_invoking_turn_has_closed() {
+        use mmdb::context::{HistoryKind, TurnKind, TurnMark, TurnOutcome, TurnStatus};
+        let temp = tempfile::tempdir().unwrap();
+        let db = Arc::new(mmdb::Database::create(temp.path().join("ctx")).unwrap());
+        let rt = Arc::new(crate::runtime::store::RuntimeStore::open(temp.path().join("rt")).unwrap());
+        let ctx = crate::runtime::context::ContextCoordinator::new(db, rt.clone()).unwrap();
+        let engine = GraphEngine::new(GraphStore::new(rt), Arc::new(MockExecutor::new([]))).with_context(ctx.clone());
+        let mut runs = Vec::new();
+        for closed in [false, true] {
+            let invoking = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());
+            ctx.append_marked(&invoking, TurnMark::Open { kind: TurnKind::Chat }, format!("{}:open", invoking.run_id), HistoryKind::Notice, json!({}), Vec::new())
+                .await
+                .unwrap();
+            if closed {
+                ctx.close_turn(&invoking, TurnOutcome::new(TurnStatus::Interrupted), None).await.unwrap();
+            }
+            let mut request = GraphRunRequest::new("p", graph(vec![tool_node("read", EffectClass::ReadOnly)], vec![]), json!({}));
+            request.invoking_run_id = Some(invoking.run_id);
+            runs.push(engine.create_run(request).await.unwrap().run_id);
+        }
+        let report = engine.recover_incomplete().await.unwrap();
+        assert_eq!(report.resumable_run_ids, vec![runs[0].clone()]);
+        assert_eq!(engine.store().get_run(&runs[1]).unwrap().unwrap().value.status, GraphRunStatus::Cancelled);
+    }
+
+    #[tokio::test]
     async fn stale_context_references_fail_new_and_running_runs() {
         use mmdb::context::{InformationKind, ObjectInput, TypeDefinition};
         use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
@@ -2823,7 +2861,7 @@ mod tests {
         let rt = Arc::new(crate::runtime::store::RuntimeStore::open(temp.path().join("rt")).unwrap());
         let ctx = crate::runtime::context::ContextCoordinator::new(db.clone(), rt.clone()).unwrap();
         let arun = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());
-        let orig = ctx.append(&arun, "init".into(), mmdb::context::HistoryKind::UserMessage, json!("orig")).await.unwrap();
+        let orig = ctx.append_once(&arun, "init".into(), mmdb::context::HistoryKind::UserMessage, json!("orig")).await.unwrap();
         let native = db.memory().scoped(ctx.access(Some(&arun), Actor::System)).unwrap();
         let kind = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
         let up = native.save_object(OperationId::new(), ObjectInput { type_pin: kind.clone(), scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("up"))]), sources: vec![orig.pin.clone()], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap().pin;

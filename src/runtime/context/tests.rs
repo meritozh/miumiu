@@ -39,6 +39,8 @@ async fn finish(turn: &ContextTurn) {
         .await
         .unwrap();
     let (record, _) = turn.projected_turn().await;
+    let outcome = turn_outcome(ConversationStatus::Completed, None, None, record.elapsed_ms).unwrap();
+    turn.coordinator.close_turn(&turn.run, outcome, None).await.unwrap();
     turn.coordinator.runtime.upsert_conversation_turn(&record).await.unwrap();
 }
 
@@ -280,9 +282,11 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
             effect_contract: ToolEffectContract::non_idempotent_write(),
             memory_exposure: MemoryExposureContract::none(),
         };
-        coordinator.append(&run, format!("{}:tool:{id}:call", run.run_id), HistoryKind::ToolCall {
+        // A native turn whose first record is its call; the process dies mid-turn.
+        let mark = if id == "finished-call" { TurnMark::Open { kind: TurnKind::Chat } } else { TurnMark::Continue };
+        coordinator.append_marked(&run, mark, format!("{}:tool:{id}:call", run.run_id), HistoryKind::ToolCall {
             message_id: None, call_id: id.into(), tool_name: "echo".into(),
-        }, serde_json::to_value(start).unwrap()).await.unwrap();
+        }, serde_json::to_value(start).unwrap(), Vec::new()).await.unwrap();
     }
     let end = AgentEvent::ToolEnd {
         tool_name: "echo".into(), tool_call_id: "finished-call".into(),
@@ -303,7 +307,14 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     assert_eq!(coordinator.recover_interrupted().await.unwrap(), 0);
     assert_eq!(coordinator.runtime.get_tool_call("finished-call").await.unwrap().unwrap().result_json.as_deref(), Some("retained original"));
     assert_eq!(coordinator.runtime.get_tool_call("interrupted-call").await.unwrap().unwrap().outcome, Some(crate::tools::types::ToolOutcome::EffectUnknown));
-    assert_eq!(history(&coordinator, "native-only").await.len(), 4);
+    // The settled result, then the close of the turn whose run ended with the process.
+    let native = history(&coordinator, "native-only").await;
+    assert_eq!(native.len(), 5);
+    assert!(matches!(
+        &native[4].history.as_ref().unwrap().turn,
+        TurnMark::Close { outcome } if outcome.status == TurnStatus::Interrupted
+    ));
+    assert!(matches!(coordinator.turn_state("native-only", &run.run_id).await.unwrap(), Some(TurnState::Closed(_))));
 
     // Purged call source and max-depth source chains both settle interrupted calls cleanly.
     let purged = turn(&coordinator, "purged-orphan").await;
@@ -315,7 +326,11 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     coordinator.database.context(coordinator.access(None, Actor::User)).unwrap().purge(OperationId::new(), src).unwrap();
 
     let deep_run = RunContext::chat("deep-orphan", &standard_snapshot());
-    let mut pin = coordinator.append(&deep_run, "c0".into(), HistoryKind::Notice, Value::Null).await.unwrap().pin;
+    let mut pin = coordinator
+        .append_marked(&deep_run, TurnMark::Open { kind: TurnKind::Chat }, "c0".into(), HistoryKind::Notice, Value::Null, Vec::new())
+        .await
+        .unwrap()
+        .pin;
     for d in 1..=31 {
         pin = coordinator.append_with_sources(&deep_run, format!("c{d}"), HistoryKind::Notice, Value::Null, vec![pin]).await.unwrap().pin;
     }
@@ -336,7 +351,7 @@ async fn utf8_paging_for_terminal_model_read_and_budgeted_output() {
     let (_tmp, coordinator) = coordinator();
     let run = RunContext::chat("utf8", &standard_snapshot());
     let original = json!({"text": "完整原文😀跨页".repeat(500)});
-    let receipt = coordinator.append(&run, "utf8-doc".into(), HistoryKind::Notice, original.clone()).await.unwrap();
+    let receipt = coordinator.append_once(&run, "utf8-doc".into(), HistoryKind::Notice, original.clone()).await.unwrap();
     let expected = original.to_string();
 
     {
@@ -530,16 +545,21 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let sys = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
     let raw = sys.append_history(OperationId::new(), HistoryInput {
         sources: vec![], session: "lagged".into(), topic_id: None, event_id: "raw-notice".into(), scope: Scope::Personal,
-        kind: HistoryKind::Notice, media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
+        kind: HistoryKind::Notice, turn: TurnMark::once(TurnKind::Notice), media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
     }, br#"{"session_clear":true}"#.as_slice()).unwrap();
     assert_eq!(serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap(), expected);
     assert_eq!(coordinator.read_payload(raw.pin, 0, 8192).await.unwrap().bytes, br#"{"session_clear":true}"#);
 
-    // Presentation preview falls back to earlier readable source after later purge.
+    // Presentation preview falls back to earlier readable source after later purge:
+    // the turn opens with one snapshot and closes with its final one.
     let mut p_rec = ConversationTurnRecord::new("pres", "pres-run", RunKind::Workflow, "earlier original");
-    p_rec.status = ConversationStatus::Completed;
-    coordinator.runtime.upsert_conversation_turn(&p_rec).await.unwrap();
+    let p_run = RunContext::external("pres", "pres-run", &standard_snapshot());
+    coordinator
+        .append_marked(&p_run, TurnMark::Open { kind: TurnKind::Agent }, "pres-run:view".into(), HistoryKind::Notice, json!({ "presentation": p_rec }), Vec::new())
+        .await
+        .unwrap();
     let first = history(&coordinator, "pres").await.pop().unwrap().pin;
+    p_rec.status = ConversationStatus::Completed;
     p_rec.items[0].content = ConversationItemContent::UserMessage { text: "later purged".into(), attachments: vec![] };
     coordinator.runtime.upsert_conversation_turn(&p_rec).await.unwrap();
     let later = history(&coordinator, "pres").await.pop().unwrap().pin;
@@ -727,7 +747,7 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     for i in 1..=12 {
         let r = ctx.append_history(OperationId::new(), HistoryInput {
             sources: vec![], session: "wc-session".into(), topic_id: None, event_id: format!("ev-{i}"),
-            scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
+            scope: Scope::Personal, kind: HistoryKind::Notice, turn: TurnMark::Continue, media_type: "text/plain".into(),
             occurred_at_ms: i, expected_sequence: None,
         }, b"PRIVATE PAYLOAD".as_slice()).unwrap();
         working::apply_boundary(&coordinator.database, &coordinator.state, &access, miumiu_contracts::working_context::Boundary::Event(
@@ -752,12 +772,74 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
 }
 
 #[tokio::test]
+async fn two_runs_hold_open_turns_in_one_session() {
+    let (_tmp, coordinator) = coordinator();
+    let first = turn(&coordinator, "shared").await;
+    let second = turn(&coordinator, "shared").await;
+    // Both turns accept records while the other is open, in either order.
+    emit_assistant(&second, "second answers first").await;
+    emit_assistant(&first, "first answers later").await;
+    let open = coordinator
+        .call(coordinator.access(None, Actor::System), |store| store.open_turns(Some("shared"), None, 10))
+        .await
+        .unwrap();
+    let mut runs: Vec<_> = open.turns.iter().map(|t| t.run.clone()).collect();
+    runs.sort();
+    let mut expected = vec![first.run.run_id.clone(), second.run.run_id.clone()];
+    expected.sort();
+    assert_eq!(runs, expected);
+    assert!(open.turns.iter().all(|t| t.kind == TurnKind::Chat));
+
+    finish(&second).await;
+    assert!(matches!(coordinator.turn_state("shared", &second.run.run_id).await.unwrap(), Some(TurnState::Closed(_))));
+    // The closed turn takes no more records; the other one still does.
+    assert!(matches!(
+        second.emit(AgentEvent::TurnStart { turn: 2 }).await.unwrap_err().downcast_ref::<ContextError>(),
+        Some(ContextError::Turn(TurnViolation::NoOpenTurn))
+    ));
+    emit_assistant(&first, "still open").await;
+    finish(&first).await;
+    // A second close by any caller leaves the first outcome in place.
+    let outcome = turn_outcome(ConversationStatus::Failed, Some("late"), None, None).unwrap();
+    coordinator.close_turn(&first.run, outcome, None).await.unwrap();
+    match coordinator.turn_state("shared", &first.run.run_id).await.unwrap() {
+        Some(TurnState::Closed(summary)) => assert_eq!((summary.outcome.status, summary.outcome.error), (TurnStatus::Completed, None)),
+        other => panic!("expected a closed turn, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_step_input_recovered_after_its_turn_closed_stays_in_the_window() {
+    use crate::harness::inbox::{Delivery, InputKind, InputReceipt, Projection};
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "late-step").await;
+    emit_assistant(&active, "first answer").await;
+    finish(&active).await;
+    let receipt = InputReceipt {
+        session_id: "late-step".into(),
+        message_id: "m-1".into(),
+        request_id: "r-1".into(),
+        sequence: 7,
+        kind: InputKind::Steer,
+        delivery: Delivery::Step { run_id: active.run.run_id.clone(), step: 1 },
+        topic_id: None,
+    };
+    let projection = Projection::new(&active.run, &receipt, &[ChatContentPart::text("LATE STEER TEXT")]);
+    let (written, _) = coordinator.write_step_input(&projection).await.unwrap();
+    let header = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap().head(&written.pin.record).unwrap();
+    assert_eq!(header.provenance.run.as_deref(), Some(active.run.run_id.as_str()));
+    assert!(matches!(header.history.unwrap().turn, TurnMark::Once { kind: TurnKind::Notice, .. }));
+    let window = serde_json::to_string(&coordinator.restore_window("late-step").await.unwrap()).unwrap();
+    assert!(window.contains("LATE STEER TEXT"));
+}
+
+#[tokio::test]
 async fn session_reader_cache_pagination_and_purge_invalidation() {
     let (_tmp, coordinator) = coordinator();
     for i in 0..70 {
         let mut rec = ConversationTurnRecord::new("pages", format!("run-{i}"), RunKind::Workflow, format!("task {i}"));
         rec.status = ConversationStatus::Completed;
-        coordinator.record_presentation(&rec).await.unwrap();
+        coordinator.present_receipt(&rec, Vec::new()).await.unwrap();
     }
     let first = coordinator.session_reader("pages").await.unwrap();
     let token = first.token().unwrap();
@@ -1133,6 +1215,19 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
     // Reply-to-item lookup also resolves copied turn items in the fork.
     let forked_turns = coordinator.conversation(&forked.session_id).await.unwrap();
     assert_eq!(forked_turns.len(), 8);
+    // Every copied turn is closed in the fork, with its source's status.
+    let forked_session = forked.session_id.clone();
+    let open = coordinator
+        .call(coordinator.access(None, Actor::System), move |store| store.open_turns(Some(&forked_session), None, 100))
+        .await
+        .unwrap();
+    assert!(open.turns.is_empty());
+    for turn in &forked_turns {
+        match coordinator.turn_state(&forked.session_id, &turn.run_id).await.unwrap() {
+            Some(TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, TurnStatus::Completed),
+            other => panic!("forked turn {} is not closed: {other:?}", turn.run_id),
+        }
+    }
     let first_item_id = &forked_turns[0].items[0].item_id;
     assert_eq!(
         topics.lookup_item_topic(&forked.session_id, first_item_id).unwrap(),

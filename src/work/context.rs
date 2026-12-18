@@ -169,6 +169,9 @@ impl WorkContext {
                     } else {
                         HistoryKind::Notice
                     },
+                    // Saved content is addressed by pin, never read as a dialogue:
+                    // each record is a turn by itself in the Work's content session.
+                    turn: TurnMark::once(TurnKind::Notice),
                     media_type: "text/plain; charset=utf-8".into(),
                     occurred_at_ms,
                     expected_sequence: None,

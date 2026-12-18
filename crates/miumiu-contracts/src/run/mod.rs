@@ -53,6 +53,25 @@ pub struct RunRecord {
     pub error: Option<String>,
 }
 
+impl RunRecord {
+    /// The run's identity as its writers saw it, at its first step.
+    pub fn context(&self) -> miumiu_core::RunContext {
+        miumiu_core::RunContext {
+            run_id: self.run_id.clone(),
+            session_id: self.session_id.clone(),
+            topic_id: self.topic_id,
+            parent_run_id: self.parent_run_id.clone(),
+            step_id: 0,
+            profile_id: self.profile_id.clone(),
+            profile_revision: self.profile_revision,
+            feature_digest: self.feature_digest.clone(),
+            attempt: self.attempt,
+            kind: self.kind,
+            work: self.work,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepRecord {

@@ -10,7 +10,7 @@ MiuMiu 将所有本地状态组织在单一数据根目录（默认 `~/.miumiu/`
 |-- catalog/catalog.json              # 本地模型清单覆盖/刷新缓存
 |-- state-v2/
 |   |-- runtime-context-v1/           # 执行态存储 (格式 ID: `miumiu-runtime-v2`, MMDB StateStore)
-|   |-- content-v2/                   # 内容与记忆存储 (格式 ID: `mmdb-content-v2`, MMDB Database)
+|   |-- content-v2/                   # 内容与记忆存储 (格式 ID: `mmdb-content-v3`, MMDB Database)
 |   `-- memory-operator.capability    # 特权记忆操作 0600 能力令牌
 |-- run/                              # daemon PID / 端口与运行态文件
 `-- skills/                           # 用户本地 Skills
@@ -23,6 +23,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 - **`StateStore`（`crates/mmdb/src/state.rs`）**：承载 `runtime-context-v1`，提供命名空间隔离的 JSON KV 存储、乐观 CAS 修订检查与跨命名空间原子批量提交（用于 Run、Topic、Work、Harness Ledger、Graph Journal 等执行态记录）。
 - **`Database`（`crates/mmdb/src/database.rs`, `context/`, `memory/`）**：承载 `content-v2`，在同一数据库快照下提供：
   - **Context 账本**：按 `(session, sequence)` 单调递增保存用户原文、助手输出、工具调用/结果与 `TopicCheckpoint`；
+  - **会话轮次**：每条历史记录带轮次标记 `TurnMark`：`Open { kind }` 开启写入 run 的轮次，`Continue` 写入该 run 或其直接父 run 的未结束轮次，`Close { outcome }` 由开启轮次的 run 关闭，`Once { kind, outcome }` 是自成一轮的单条记录（可以没有 run，不留轮次摘要）。一个 run 在一个会话里最多开一轮，同一会话可有多个未结束轮次。`context_meta_v1` 维护未结束轮次 `(会话, run)`、已关闭轮次摘要（类型、结果、开闭序号）与每轮工具调用索引；违反规则的写入返回 `ContextError::Turn`，已提交事件的精确重试在轮次关闭后仍返回原回执；
   - **Memory 本体**：Evidence（无正文头部 + 独立可擦除 payload）、Claim、Entity、Semantic Relation、Proposal/Review 与 Artifact（Collection / Snapshot blob / Passage）；
   - **统一索引（`lexical.rs` / `search_index.rs`）**：权限感知的词项索引与显式关系图展开。
 - **`store_format`（`crates/mmdb/src/store_format.rs`）**：管理存储格式标识校验、进程级独占租约（防止多进程并发打开同一目录）以及带 reset journal 的可恢复 era 隔离重置。
@@ -46,7 +47,8 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
   - 负责用户原文与工具调用/结果先落盘再曝光给模型；
   - 按当前焦点 `Topic` 组装非对称窗口（静态 `System` + 焦点与跨引用 `Topic` 切片 + 近期跨话题纯文本短尾 + `Ephemeral` 活跃话题状态板与记忆召回）；
   - 按 `CheckpointScope::Topic` 对单个超限 `Topic` 生成并推进 `TopicCheckpoint`；
-  - 启动时恢复已提交窗口，将缺少终止结果的派发标记为效果未知。
+  - 启动时恢复已提交窗口，将缺少终止结果的派发标记为效果未知；
+  - 是开、关轮次的唯一位置：`begin_turn`、`begin_execution`、`begin_work_child` 开轮次，`close_turn` 以 `{run}:close` 和开轮次时的来源写入最终状态（先关者为准；从未开轮次的 run 写一条 `Once`）。实时收尾、账本对账、Work 结算、子 agent 回合与启动恢复都调用它；启动恢复先补齐中断的消息与工具结果，再关闭已结束 run 的轮次。读取一侧暂时仍叠加 `runtime.conversation_turns` 缓存。
 - **`WorkingContext`（`working.rs`）**：为每次 `Run` 保留最多 8 个修订，记录输入、授权目标、来源 pin、检查点与 token 差值遥测；`shadowPlannerEnabled`（默认关闭）只做 token 遥测对比。`planner.rs` 是五层非对称话题窗口规划器。
 
 ### 4. 证据记忆运维（`src/memory/`）

@@ -13,6 +13,7 @@ fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput 
         event_id: event.into(),
         scope: Scope::Personal,
         kind,
+        turn: TurnMark::once(TurnKind::Notice),
         media_type: "text/plain".into(),
         occurred_at_ms: 1,
         expected_sequence: None,

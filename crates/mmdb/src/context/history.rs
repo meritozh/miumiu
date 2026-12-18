@@ -28,6 +28,53 @@ struct HistoryPosition {
     next_sequence: u64,
     call_sources: Vec<RecordPin>,
     message_transition: Option<(Vec<u8>, MessageState)>,
+    turn: TurnTransition,
+}
+
+/// What a new record does to the session's turns, decided before it commits.
+enum TurnTransition {
+    Continue { turn_run: String },
+    Open(OpenTurn),
+    Close(TurnSummary),
+    Once { turn_run: Option<String> },
+}
+
+impl TurnTransition {
+    fn turn_run(&self) -> Option<&str> {
+        match self {
+            Self::Continue { turn_run } => Some(turn_run),
+            Self::Open(open) => Some(&open.run),
+            Self::Close(summary) => Some(&summary.run),
+            Self::Once { turn_run } => turn_run.as_deref(),
+        }
+    }
+}
+
+fn open_turn_key(owner: &str, session: &str, run: &str) -> Vec<u8> {
+    identity_key(TAG_OPEN_TURN, owner, session, run)
+}
+
+fn turn_key(owner: &str, session: &str, run: &str) -> Vec<u8> {
+    identity_key(TAG_TURN, owner, session, run)
+}
+
+fn turn_call_key(owner: &str, session: &str, run: &str, call_id: &str) -> Vec<u8> {
+    let mut key = identity_key(TAG_TURN_CALL, owner, session, run);
+    segment(&mut key, call_id.as_bytes());
+    key
+}
+
+fn validate_outcome(outcome: &TurnOutcome) -> ContextResult<()> {
+    if outcome
+        .error
+        .as_ref()
+        .is_some_and(|error| error.len() > MAX_TURN_ERROR_BYTES)
+    {
+        return Err(ContextError::InvalidInput(format!(
+            "a turn error must have at most {MAX_TURN_ERROR_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 impl ContextStore<'_> {
@@ -178,6 +225,7 @@ impl ContextStore<'_> {
             next_sequence,
             call_sources,
             message_transition,
+            turn,
         } = self.prepare_history(&input)?;
         let history = HistoryEntry {
             session: input.session.clone(),
@@ -185,6 +233,8 @@ impl ContextStore<'_> {
             event_id: input.event_id,
             sequence: next_sequence,
             kind: input.kind.clone(),
+            turn: input.turn.clone(),
+            turn_run: turn.turn_run().map(str::to_owned),
             media_type: input.media_type,
         };
         let mut header = self.build_header(
@@ -229,6 +279,33 @@ impl ContextStore<'_> {
                 receipt: receipt.clone(),
             })?,
         );
+        let owner = &self.access.owner;
+        match &turn {
+            TurnTransition::Open(open) => batch.insert(
+                &self.parts.meta,
+                open_turn_key(owner, &input.session, &open.run),
+                encode(open)?,
+            ),
+            TurnTransition::Close(summary) => {
+                batch.remove(
+                    &self.parts.meta,
+                    open_turn_key(owner, &input.session, &summary.run),
+                );
+                batch.insert(
+                    &self.parts.meta,
+                    turn_key(owner, &input.session, &summary.run),
+                    encode(summary)?,
+                );
+            }
+            TurnTransition::Continue { .. } | TurnTransition::Once { .. } => {}
+        }
+        if let (HistoryKind::ToolCall { call_id, .. }, Some(turn_run)) = (&input.kind, turn.turn_run()) {
+            batch.insert(
+                &self.parts.meta,
+                turn_call_key(owner, &input.session, turn_run, call_id),
+                encode(&pin.record)?,
+            );
+        }
         match input.kind {
             HistoryKind::ToolCall { call_id, .. } => batch.insert(
                 &self.parts.meta,
@@ -270,12 +347,208 @@ impl ContextStore<'_> {
         let next_sequence = sequence
             .checked_add(1)
             .ok_or(ContextError::BudgetExceeded)?;
+        let turn = self.turn_transition(input, next_sequence)?;
         Ok(HistoryPosition {
             session_tail: session_key(&self.access.owner, &input.session),
             next_sequence,
             call_sources,
             message_transition,
+            turn,
         })
+    }
+
+    /// Applies the turn rule to a new record. Exact retries of an already
+    /// committed event never reach this check, so they replay after a close.
+    fn turn_transition(&self, input: &HistoryInput, sequence: u64) -> ContextResult<TurnTransition> {
+        let owner = &self.access.owner;
+        let session = input.session.as_str();
+        let open = |run: &str| self.get_meta::<OpenTurn>(&open_turn_key(owner, session, run));
+        let Some(run) = self.access.run.clone() else {
+            // validate_history_input admits only `Once` without a run.
+            return Ok(TurnTransition::Once { turn_run: None });
+        };
+        match &input.turn {
+            TurnMark::Continue => {
+                if open(&run)?.is_some() {
+                    return Ok(TurnTransition::Continue { turn_run: run });
+                }
+                match &self.access.parent_run {
+                    Some(parent) if open(parent)?.is_some() => Ok(TurnTransition::Continue {
+                        turn_run: parent.clone(),
+                    }),
+                    _ => Err(ContextError::Turn(TurnViolation::NoOpenTurn)),
+                }
+            }
+            TurnMark::Open { kind } => {
+                if open(&run)?.is_some() {
+                    return Err(ContextError::Turn(TurnViolation::AlreadyOpen));
+                }
+                if self.parts.meta.contains_key(turn_key(owner, session, &run))? {
+                    return Err(ContextError::Turn(TurnViolation::AlreadyClosed));
+                }
+                Ok(TurnTransition::Open(OpenTurn {
+                    session: session.to_owned(),
+                    run,
+                    parent_run: self.access.parent_run.clone(),
+                    agent: self.access.agent.clone(),
+                    kind: *kind,
+                    opened_sequence: sequence,
+                }))
+            }
+            TurnMark::Close { outcome } => {
+                let opened = open(&run)?.ok_or(ContextError::Turn(TurnViolation::NoOpenTurn))?;
+                Ok(TurnTransition::Close(TurnSummary {
+                    session: opened.session,
+                    run: opened.run,
+                    parent_run: opened.parent_run,
+                    kind: opened.kind,
+                    outcome: outcome.clone(),
+                    opened_sequence: opened.opened_sequence,
+                    closed_sequence: sequence,
+                }))
+            }
+            TurnMark::Once { .. } => {
+                if open(&run)?.is_some() {
+                    return Err(ContextError::Turn(TurnViolation::AlreadyOpen));
+                }
+                Ok(TurnTransition::Once { turn_run: Some(run) })
+            }
+        }
+    }
+
+    /// The run's turn in this session: open, closed, or never opened (`None`).
+    /// A `Once` record leaves no turn state.
+    pub fn turn(&self, session: &str, run: &str) -> ContextResult<Option<TurnState>> {
+        validate_name(session, "session")?;
+        validate_name(run, "run")?;
+        let _guard = self.db.write_lock.lock();
+        self.session_head_locked(session)?;
+        let owner = &self.access.owner;
+        if let Some(open) = self.get_meta::<OpenTurn>(&open_turn_key(owner, session, run))? {
+            return Ok(Some(TurnState::Open(open)));
+        }
+        Ok(self
+            .get_meta::<TurnSummary>(&turn_key(owner, session, run))?
+            .map(TurnState::Closed))
+    }
+
+    /// Open turns of one session, or of every session the handle's scopes can
+    /// read. Listing across sessions is for trusted recovery only.
+    pub fn open_turns(
+        &self,
+        session: Option<&str>,
+        after: Option<&TurnCursor>,
+        limit: usize,
+    ) -> ContextResult<OpenTurnPage> {
+        if session.is_none() && !matches!(self.access.actor, Actor::System | Actor::Operator) {
+            return Err(ContextError::AccessDenied);
+        }
+        if let Some(session) = session {
+            validate_name(session, "session")?;
+        }
+        if let Some(after) = after {
+            validate_name(&after.session, "session cursor")?;
+            validate_name(&after.run, "run cursor")?;
+            if session.is_some_and(|session| session != after.session) {
+                return Err(ContextError::InvalidInput(
+                    "open turn cursor belongs to another session".into(),
+                ));
+            }
+        }
+        let _guard = self.db.write_lock.lock();
+        let owner = &self.access.owner;
+        let prefix = match session {
+            Some(session) => {
+                self.session_head_locked(session)?;
+                meta_key(TAG_OPEN_TURN, &session_key(owner, session))
+            }
+            None => meta_key(TAG_OPEN_TURN, &owner_key(owner)),
+        };
+        let start = after.map_or_else(
+            || prefix.clone(),
+            |cursor| open_turn_key(owner, &cursor.session, &cursor.run),
+        );
+        let (turns, next) = paginate_prefix(
+            &self.parts.meta,
+            &prefix,
+            start,
+            after.is_some(),
+            limit,
+            "open turn page limit must be 1..=100",
+            |_, value| {
+                let open: OpenTurn = decode(value)?;
+                Ok(TurnCursor {
+                    session: open.session,
+                    run: open.run,
+                })
+            },
+            |_, value| {
+                let open: OpenTurn = decode(value)?;
+                match self.session_head_locked(&open.session) {
+                    Ok(_) => Ok(Some(open)),
+                    Err(ContextError::AccessDenied) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            },
+        )?;
+        Ok(OpenTurnPage { turns, next })
+    }
+
+    /// Tool calls recorded in one turn, in call identity order, with their results.
+    pub fn turn_calls(
+        &self,
+        session: &str,
+        run: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> ContextResult<TurnCallPage> {
+        validate_name(session, "session")?;
+        validate_name(run, "run")?;
+        if let Some(after) = after {
+            validate_name(after, "tool call cursor")?;
+        }
+        let _guard = self.db.write_lock.lock();
+        self.session_head_locked(session)?;
+        let owner = &self.access.owner;
+        let prefix = identity_key(TAG_TURN_CALL, owner, session, run);
+        let start = after.map_or_else(
+            || prefix.clone(),
+            |call_id| turn_call_key(owner, session, run, call_id),
+        );
+        let (calls, next) = paginate_prefix(
+            &self.parts.meta,
+            &prefix,
+            start,
+            after.is_some(),
+            limit,
+            "turn call page limit must be 1..=100",
+            |key, _| {
+                let tail = &key[prefix.len()..];
+                let length = tail
+                    .get(..4)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map(u32::from_be_bytes)
+                    .ok_or_else(|| ContextError::Corrupt("invalid turn call index".into()))?;
+                if length as usize != tail.len() - 4 {
+                    return Err(ContextError::Corrupt("invalid turn call key length".into()));
+                }
+                String::from_utf8(tail[4..].to_vec())
+                    .map_err(|_| ContextError::Corrupt("invalid tool call identity".into()))
+            },
+            |call_id, value| {
+                let call = self.head_locked(&decode(value)?)?;
+                let result = self
+                    .get_meta::<ContextRef>(&identity_key(TAG_RESULT, owner, session, call_id))?
+                    .map(|result| self.head_locked(&result))
+                    .transpose()?;
+                Ok(Some(TurnCall {
+                    call_id: call_id.clone(),
+                    call,
+                    result,
+                }))
+            },
+        )?;
+        Ok(TurnCallPage { calls, next })
     }
 
     fn validate_history_input(&self, input: &HistoryInput) -> ContextResult<()> {
@@ -286,6 +559,16 @@ impl ContextStore<'_> {
         }
         validate_name(&input.event_id, "event identity")?;
         validate_name(&input.media_type, "media type")?;
+        match &input.turn {
+            TurnMark::Once { outcome, .. } => validate_outcome(outcome)?,
+            TurnMark::Close { outcome } => validate_outcome(outcome)?,
+            TurnMark::Continue | TurnMark::Open { .. } => {}
+        }
+        if self.access.run.is_none() && !matches!(input.turn, TurnMark::Once { .. }) {
+            return Err(ContextError::InvalidInput(
+                "a record of a multi-record turn requires a run identity".into(),
+            ));
+        }
         if self
             .access
             .session

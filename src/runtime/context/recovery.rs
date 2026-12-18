@@ -23,6 +23,13 @@ pub(super) fn unavailable(error: &anyhow::Error) -> bool {
         .is_some_and(|e| matches!(e, ContextError::Unavailable(_)))
 }
 
+/// The write was refused because the run's turn is no longer open.
+fn turn_closed(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<ContextError>()
+        .is_some_and(|e| matches!(e, ContextError::Turn(_)))
+}
+
 pub(super) fn runtime_outcome(outcome: ToolOutcome) -> RuntimeOutcome {
     match outcome {
         ToolOutcome::Succeeded => RuntimeOutcome::Succeeded,
@@ -100,11 +107,13 @@ impl ContextCoordinator {
     pub(crate) async fn clear_session_view(&self, session: &str) -> anyhow::Result<()> {
         self.runtime.claim_chat_session(session)?;
         let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
-        self.append(
+        self.append_marked(
             &run,
+            TurnMark::once(TurnKind::Control),
             format!("{}:clear", run.run_id),
             HistoryKind::Notice,
             serde_json::json!({ "session_clear": true }),
+            Vec::new(),
         )
         .await?;
         Ok(())
@@ -118,11 +127,13 @@ impl ContextCoordinator {
     ) -> anyhow::Result<()> {
         self.runtime.claim_chat_session(session)?;
         let run = RunContext::chat(session, &crate::features::FeatureSnapshot::default());
-        self.append(
+        self.append_marked(
             &run,
+            TurnMark::once(TurnKind::Control),
             format!("{}:disposition", run.run_id),
             HistoryKind::Notice,
             serde_json::json!({ "disposition": { "run_id": run_id, "value": disposition } }),
+            Vec::new(),
         )
         .await?;
         Ok(())
@@ -460,8 +471,19 @@ impl ContextCoordinator {
         Ok(Some(bounded_tool_output(&output, 4096)))
     }
 
-    /// Startup reconciliation closes incomplete messages/calls conservatively.
+    /// Startup reconciliation closes incomplete messages/calls conservatively,
+    /// then closes the turns of runs that ended. Returns how many messages and
+    /// calls it settled.
     pub async fn recover_interrupted(&self) -> anyhow::Result<usize> {
+        let recovered = self.settle_interrupted_operations().await?;
+        let closed = self.close_ended_turns().await?;
+        if closed > 0 {
+            tracing::info!(turns = closed, "closed turns of runs that ended before restart");
+        }
+        Ok(recovered)
+    }
+
+    async fn settle_interrupted_operations(&self) -> anyhow::Result<usize> {
         let mut recovered = 0;
         let mut session_cursor = None;
         loop {
@@ -515,14 +537,20 @@ impl ContextCoordinator {
                     if !self.original_available(&header.pin).await? {
                         continue;
                     }
-                    self.append(
-                        &run,
-                        format!("{message_id}:terminal"),
-                        HistoryKind::AssistantTerminal { message_id, status: MessageStatus::Interrupted },
-                        serde_json::json!({ "reason": "process interrupted before model completion" }),
-                    )
-                    .await?;
-                    recovered += 1;
+                    match self
+                        .append(
+                            &run,
+                            format!("{message_id}:terminal"),
+                            HistoryKind::AssistantTerminal { message_id, status: MessageStatus::Interrupted },
+                            serde_json::json!({ "reason": "process interrupted before model completion" }),
+                        )
+                        .await
+                    {
+                        Ok(_) => recovered += 1,
+                        // The turn closed without settling this message; it stays as recorded.
+                        Err(error) if turn_closed(&error) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
                 for (call_id, (tool_name, header)) in pending_tools {
                     let Some(run) = self.interrupted_run(&header)? else { continue };
@@ -570,6 +598,9 @@ impl ContextCoordinator {
                                 || matches!(error.downcast_ref::<ContextError>(), Some(ContextError::BudgetExceeded)) =>
                         {
                             "original result source is unavailable or exceeds its dependency budget; prior effect requires reconciliation"
+                        }
+                        Err(error) if turn_closed(&error) => {
+                            "the call's turn closed without its result; prior effect requires reconciliation"
                         }
                         Err(error) => return Err(error),
                     };
@@ -690,6 +721,7 @@ impl ContextCoordinator {
     async fn write_presentation(
         &self,
         turn: &ConversationTurnRecord,
+        mark: TurnMark,
         event_id: String,
         sources: Vec<RecordPin>,
         broadcast: bool,
@@ -701,8 +733,9 @@ impl ContextCoordinator {
         )
         .with_topic(turn.topic_id);
         let receipt = self
-            .append_with_sources(
+            .append_marked(
                 &run,
+                mark,
                 event_id,
                 HistoryKind::Notice,
                 serde_json::json!({ "presentation": turn }),
@@ -720,21 +753,41 @@ impl ContextCoordinator {
         Ok(receipt)
     }
 
+    /// A snapshot of a non-chat turn that is still running, in its open turn.
+    /// A turn that ended presents its final view through [`Self::close_turn`].
     pub(crate) async fn record_presentation(&self, turn: &ConversationTurnRecord) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            turn.status == ConversationStatus::Running,
+            "an ended turn presents itself when it closes"
+        );
         let payload = serde_json::json!({ "presentation": turn });
         let hash = blake3::hash(&serde_json::to_vec(&payload)?).to_hex().to_string();
-        self.write_presentation(turn, format!("{}:view:{hash}", turn.run_id), Vec::new(), false)
-            .await?;
+        self.write_presentation(
+            turn,
+            TurnMark::Continue,
+            format!("{}:view:{hash}", turn.run_id),
+            Vec::new(),
+            false,
+        )
+        .await?;
         Ok(())
     }
 
+    /// Presents a finished receipt (a Work intake or return notice) as a turn of its own.
     pub(crate) async fn present_receipt(
         &self,
         turn: &ConversationTurnRecord,
         sources: Vec<RecordPin>,
     ) -> anyhow::Result<WriteReceipt> {
-        self.write_presentation(turn, format!("{}:receipt", turn.run_id), sources, true)
-            .await
+        let outcome = super::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms)?;
+        self.write_presentation(
+            turn,
+            TurnMark::Once { kind: TurnKind::Notice, outcome },
+            format!("{}:receipt", turn.run_id),
+            sources,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn fork_session_history(
@@ -804,6 +857,11 @@ impl ContextCoordinator {
             .iter()
             .map(|t| (t.run_id.clone(), topic_plan.map_topic(t.topic_id)))
             .collect();
+        let source_by_run: HashMap<&str, &ConversationTurnRecord> =
+            slice.iter().map(|t| (t.run_id.as_str(), *t)).collect();
+        // Each copied turn opens with its first copied record and closes, with its
+        // source's outcome, after the copy.
+        let mut opened: Vec<(RunContext, &ConversationTurnRecord)> = Vec::new();
         let view = self.session_view(source_session).await?;
         let mut msg_map = HashMap::<String, String>::new();
         let mut msg_counter = 0usize;
@@ -841,8 +899,10 @@ impl ContextCoordinator {
                     Err(error) if unavailable(&error) => continue,
                     Err(error) => return Err(error),
                 };
+                // A close record without a presentation carries nothing to copy.
                 if history.kind == HistoryKind::Notice
-                    && (payload.get("session_clear").and_then(Value::as_bool) == Some(true)
+                    && (payload.is_null()
+                        || payload.get("session_clear").and_then(Value::as_bool) == Some(true)
                         || payload.get("disposition").is_some())
                 {
                     continue;
@@ -922,22 +982,40 @@ impl ContextCoordinator {
                     HistoryKind::AssistantFragment { .. } => continue,
                 };
 
+                let source_turn = source_by_run[old_run];
                 let mut run_ctx = RunContext::chat(target_session, &crate::features::FeatureSnapshot::default())
                     .with_topic(forked_topic_id);
                 run_ctx.run_id = new_run;
+                run_ctx.kind = source_turn.run_kind;
                 run_ctx.parent_run_id = header
                     .provenance
                     .parent_run
                     .as_ref()
                     .and_then(|parent| run_map.get(parent))
                     .cloned();
+                let mark = if opened.iter().any(|(run, _)| run.run_id == run_ctx.run_id) {
+                    TurnMark::Continue
+                } else {
+                    opened.push((run_ctx.clone(), source_turn));
+                    TurnMark::Open {
+                        kind: match &history.turn {
+                            TurnMark::Open { kind } | TurnMark::Once { kind, .. } => *kind,
+                            TurnMark::Continue | TurnMark::Close { .. } => super::opening_kind(&run_ctx),
+                        },
+                    }
+                };
                 let event_id = format!("fork:{fork_tag}:{target_session}:{}", history.sequence);
-                self.append(&run_ctx, event_id, new_kind, payload).await?;
+                self.append_marked(&run_ctx, mark, event_id, new_kind, payload, Vec::new())
+                    .await?;
             }
             match page.next_sequence {
                 Some(next) => cursor = next,
                 None => break,
             }
+        }
+        for (run, source) in &opened {
+            let outcome = super::turn_outcome(source.status, source.error.as_deref(), None, source.elapsed_ms)?;
+            self.close_turn(run, outcome, None).await?;
         }
         let forked_turns = self.conversation(target_session).await?;
         for turn in &forked_turns {

@@ -341,7 +341,14 @@ impl ContextTurn {
         };
         let (receipt, occurred_at_ms) = self
             .coordinator
-            .append_timed(&self.run, event_id, kind, serde_json::to_value(&event)?, dependencies)
+            .append_timed(
+                &self.run,
+                TurnMark::Continue,
+                event_id,
+                kind,
+                serde_json::to_value(&event)?,
+                dependencies,
+            )
             .await?;
         if fragment_added {
             state.next_fragment += 1;
@@ -625,13 +632,22 @@ impl ContextTurn {
 }
 
 impl ContextCoordinator {
+    /// Records a mid-turn input the model consumed. It belongs to the run's open
+    /// turn; when recovery finds the run's turn already closed, the input is kept
+    /// as a standalone record of that run, so its text stays in later windows.
     pub(crate) async fn write_step_input(
         &self,
         input: &crate::harness::inbox::Projection,
     ) -> anyhow::Result<(WriteReceipt, u64)> {
+        let open = matches!(
+            self.turn_state(&input.run.session_id, &input.run.run_id).await?,
+            Some(mmdb::context::TurnState::Open(_))
+        );
+        let mark = if open { TurnMark::Continue } else { TurnMark::once(TurnKind::Notice) };
         let receipt = self
             .append_timed(
                 &input.run,
+                mark,
                 input.event_id(),
                 HistoryKind::Notice,
                 serde_json::json!({"step_input": input}),

@@ -882,7 +882,7 @@ mod tests {
             OperationId::new(),
             HistoryInput {
                 sources: Vec::new(), session: "cli-source".into(), topic_id: None, event_id: "cli-original".into(),
-                scope: Scope::Personal, kind: HistoryKind::Notice, media_type: "text/plain".into(),
+                scope: Scope::Personal, kind: HistoryKind::Notice, turn: mmdb::context::TurnMark::once(mmdb::context::TurnKind::Notice), media_type: "text/plain".into(),
                 occurred_at_ms: 1, expected_sequence: None,
             },
             "完整原文😀".repeat(1100).as_bytes(),

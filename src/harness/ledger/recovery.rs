@@ -4,7 +4,7 @@ use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
     ConversationDisposition, ConversationStatus, ConversationTurnRecord,
 };
-use crate::runtime::run::{RunEngine, RunRecord, RunStatus};
+use crate::runtime::run::{RunEngine, RunStatus};
 use crate::runtime::store::RuntimeStore;
 use mmdb::context::{HistoryKind, MessageStatus, RecordPin};
 
@@ -219,6 +219,7 @@ impl AttemptLedger {
         }
         #[cfg(not(feature = "feature-work"))]
         ensure!(current.work.is_none(), "Work owner unavailable; projection remains pending");
+        context.close_ended_turn(&current.session_id, &key.run_id).await?;
         Ok(())
     }
 
@@ -234,6 +235,11 @@ impl AttemptLedger {
         Ok(())
     }
 
+    /// Projects a settled attempt into the run's history and records. It leaves
+    /// the run's turn open: at startup, interrupted messages and calls are settled
+    /// after the replay and the turn closes after them
+    /// (`ContextCoordinator::recover_interrupted`); a live reconciliation closes it
+    /// in [`Self::project_control`].
     pub(crate) async fn replay_one(
         &self,
         store: &RuntimeStore,
@@ -248,7 +254,7 @@ impl AttemptLedger {
             "stale projection"
         );
         let record = runs.get_run(&key.run_id)?.context("harness run record missing")?;
-        let run = run_context(&record);
+        let run = record.context();
         let report = a.report.as_ref().context("missing outcome")?;
         let projection = report.projection.as_deref();
         if projection == Some("builtin") {
@@ -273,22 +279,6 @@ impl AttemptLedger {
             self.ack_projection(key)?;
         }
         Ok(())
-    }
-}
-
-fn run_context(record: &RunRecord) -> RunContext {
-    RunContext {
-        run_id: record.run_id.clone(),
-        session_id: record.session_id.clone(),
-        topic_id: record.topic_id,
-        parent_run_id: record.parent_run_id.clone(),
-        step_id: 0,
-        profile_id: record.profile_id.clone(),
-        profile_revision: record.profile_revision,
-        feature_digest: record.feature_digest.clone(),
-        attempt: record.attempt,
-        kind: record.kind,
-        work: record.work,
     }
 }
 

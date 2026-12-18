@@ -670,7 +670,7 @@ mod tests {
         let features = crate::features::standard_snapshot();
         let run = crate::runtime::run::RunContext::chat("snapshot-source", &features);
         let source = context
-            .append(
+            .append_once(
                 &run,
                 "source".into(),
                 mmdb::context::HistoryKind::Notice,

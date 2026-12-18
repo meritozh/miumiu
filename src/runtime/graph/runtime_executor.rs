@@ -11,7 +11,7 @@ use crate::llm::types::{
     AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, StopReason, TaskType,
 };
 use crate::runtime::context::ContextCoordinator;
-use crate::runtime::conversation::ConversationTurnRecord;
+use crate::runtime::conversation::{ConversationStatus, ConversationTurnRecord};
 use crate::runtime::execution::ExecutionHandle;
 use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
@@ -558,37 +558,52 @@ pub(crate) async fn run_durable_subagent_turn(
         }
         DurableTurnMode::Turn { context, run, recall_memory } => {
             let parts = vec![ChatContentPart::text(prompt)];
-            let turn = context
+            let begun = context
                 .begin_turn(
                     run.clone(),
                     parts.clone(),
                     ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Subagent, prompt),
                     None,
                 )
-                .await
-                .map_err(DurableTurnError::Preflight)?;
-            turn.add_context_sources(vec![turn.user.pin.clone()])
-                .await
-                .map_err(DurableTurnError::Preflight)?;
-            let mut prefixes = Vec::new();
-            if recall_memory {
-                let (prefix, selected) = context
-                    .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), Some(turn.user.pin.clone()))
-                    .await
-                    .map_err(DurableTurnError::Preflight)?;
-                turn.add_context_sources(selected)
-                    .await
-                    .map_err(DurableTurnError::Preflight)?;
-                prefixes.push(ChatContentPart::text(prefix));
+                .await;
+            let turn = match begun {
+                Ok(turn) => turn,
+                Err(error) => {
+                    close_failed_turn(context, &run, &error).await;
+                    return Err(DurableTurnError::Preflight(error));
+                }
+            };
+            let prepared = async {
+                turn.add_context_sources(vec![turn.user.pin.clone()]).await?;
+                let mut prefixes = Vec::new();
+                if recall_memory {
+                    let (prefix, selected) = context
+                        .recall_prefix_with_sources(&run, prompt.chars().take(4096).collect(), Some(turn.user.pin.clone()))
+                        .await?;
+                    turn.add_context_sources(selected).await?;
+                    prefixes.push(ChatContentPart::text(prefix));
+                }
+                anyhow::Ok(prefixes)
             }
+            .await;
+            let prefixes = match prepared {
+                Ok(prefixes) => prefixes,
+                Err(error) => {
+                    close_failed_turn(context, &run, &error).await;
+                    return Err(DurableTurnError::Preflight(error));
+                }
+            };
             Some((context, turn, run, parts, prefixes))
         }
         DurableTurnMode::WorkChild { context, lease, sources } => {
             let parts = vec![ChatContentPart::text(prompt)];
-            let turn = context
-                .begin_work_child(lease, prompt, sources)
-                .await
-                .map_err(DurableTurnError::Preflight)?;
+            let turn = match context.begin_work_child(lease, prompt, sources).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    close_failed_turn(context, lease.run(), &error).await;
+                    return Err(DurableTurnError::Preflight(error));
+                }
+            };
             Some((context, turn, lease.run().clone(), parts, Vec::new()))
         }
     };
@@ -598,12 +613,13 @@ pub(crate) async fn run_durable_subagent_turn(
             .prompt_turn(crate::agent::core::TurnInput {
                 canonical_parts: parts,
                 ephemeral_prefixes: prefixes,
-                run_context: Some(run),
+                run_context: Some(run.clone()),
                 context: Some(turn.clone()),
                 ..Default::default()
             })
             .await
         {
+            close_failed_turn(context, &run, &error).await;
             return Err(DurableTurnError::PostDispatch {
                 error,
                 dispatched_tools: turn.has_dispatched_tools().await,
@@ -611,15 +627,27 @@ pub(crate) async fn run_durable_subagent_turn(
             });
         }
         context_sources = turn.context_sources().await;
-        let (completed, _) = turn.projected_turn().await;
-        context
-            .runtime
-            .cache_conversation_turn(&completed)
-            .map_err(|error| DurableTurnError::PostDispatch {
-                error,
-                dispatched_tools: false,
-                projection: true,
-            })?;
+        let (completed, terminal) = turn.projected_turn().await;
+        let usage = match terminal {
+            Some(crate::runtime::conversation::ConversationEvent::TurnCompleted { usage, .. }) => usage,
+            _ => None,
+        };
+        let recorded = async {
+            let outcome = crate::runtime::context::turn_outcome(
+                ConversationStatus::Completed,
+                None,
+                usage.as_ref(),
+                completed.elapsed_ms,
+            )?;
+            context.close_turn(&run, outcome, None).await?;
+            context.runtime.cache_conversation_turn(&completed)
+        }
+        .await;
+        recorded.map_err(|error| DurableTurnError::PostDispatch {
+            error,
+            dispatched_tools: false,
+            projection: true,
+        })?;
     }
 
     while let Ok(event) = rx.try_recv() {
@@ -648,6 +676,25 @@ pub(crate) async fn run_durable_subagent_turn(
         text: message_text,
         context_sources,
     })
+}
+
+/// Ends a child run's turn after its agent loop stopped with `error`. Reporting
+/// that error matters more than this write; if the write fails as well, startup
+/// recovery closes the turn as interrupted.
+async fn close_failed_turn(context: &ContextCoordinator, run: &RunContext, error: &anyhow::Error) {
+    let closed = async {
+        let outcome = crate::runtime::context::turn_outcome(
+            ConversationStatus::Failed,
+            Some(&error.to_string()),
+            None,
+            None,
+        )?;
+        context.close_turn(run, outcome, None).await
+    }
+    .await;
+    if let Err(close) = closed {
+        tracing::warn!(run_id = %run.run_id, error = %close, "child turn stays open until startup recovery");
+    }
 }
 
 pub(crate) async fn record_durable_tool_start(
@@ -991,7 +1038,7 @@ mod tests {
             let _reg_tool = register_context_tool.then(|| registry.register_scoped(FeatureScopeId::GLOBAL, context.tool()).unwrap());
 
             let seed_run = RunContext::chat("knowledge-source", &crate::features::standard_snapshot());
-            let seed = context.append(&seed_run, "source".into(), HistoryKind::Notice, json!({"evidence": "saved"})).await.unwrap();
+            let seed = context.append_once(&seed_run, "source".into(), HistoryKind::Notice, json!({"evidence": "saved"})).await.unwrap();
             let knowledge = save_note(&context, &seed_run, &format!("{QUERY}: {KNOWLEDGE}"), vec![seed.pin]).await;
             assert!(context.recall(&seed_run, QUERY.into()).await.unwrap().hits.iter().any(|h| h.record.header.pin == knowledge));
 
@@ -1016,9 +1063,20 @@ mod tests {
                 .with_context(self.context.clone())
         }
 
+        /// Opens a chat turn for a graph to continue, as a delegate call would.
+        async fn invoking_turn(&self, session: &str) -> RunContext {
+            let run = RunContext::chat(session, &self.features);
+            self.context
+                .append_marked(&run, mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Chat }, format!("{}:open", run.run_id), HistoryKind::Notice, json!({"task": "invoke"}), Vec::new())
+                .await
+                .unwrap();
+            run
+        }
+
         async fn assert_leaf_recall(&self, node: Value, recalled: bool) {
+            let invoking = self.invoking_turn("recall-session").await;
             let output = self.executor().execute(NodeExecutionRequest {
-                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: None, session_id: "recall-session".into(), topic_id: None,
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "recall-session".into(), topic_id: None,
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -1043,14 +1101,14 @@ mod tests {
     async fn direct_context_inspect_follows_source_purge() {
         {
             let f = Fixture::new(crate::features::standard_snapshot(), true).await;
-            let run = RunContext::chat("graph-inspect-purge", &f.features);
+            let run = f.invoking_turn("graph-inspect-purge").await;
             let seed = f.context.append(&run, "seed".into(), HistoryKind::Notice, json!({"task": "inspect"})).await.unwrap();
             let text = "private-graph-copy-完整原文;".repeat(512);
             let source = save_note(&f.context, &run, &text, vec![seed.pin]).await;
             let input = json!({"request":{"command": "inspect", "pin": source}});
             let node = json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"});
             let out = f.executor().execute(NodeExecutionRequest {
-                execution_id: format!("{}:inspect", run.run_id), run_id: run.run_id.clone(), invoking_run_id: None, session_id: run.session_id.clone(), topic_id: run.topic_id,
+                execution_id: format!("{}:inspect", run.run_id), run_id: "inspect-graph".into(), invoking_run_id: Some(run.run_id.clone()), session_id: run.session_id.clone(), topic_id: run.topic_id,
                 plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input, attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -1080,8 +1138,9 @@ mod tests {
         let f = Fixture::new(crate::features::standard_snapshot(), false).await;
         f.model.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
         let node = json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"});
+        let invoking = f.invoking_turn("fail-session").await;
         let failure = f.executor().execute(NodeExecutionRequest {
-            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), invoking_run_id: None, session_id: "fail-session".into(), topic_id: None,
+            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "fail-session".into(), topic_id: None,
             plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
             input: json!({}), attempt: 1, idempotency_key: None,
         }).await.unwrap_err();
@@ -1151,6 +1210,34 @@ mod tests {
             .find(|h| h.history.as_ref().is_some_and(|e| e.kind == HistoryKind::UserMessage) && h.provenance.run.as_deref() != Some(run.run_id.as_str()))
             .expect("the agent node opens its own turn");
         assert_eq!(agent_input.provenance.parent_run.as_deref(), Some(graph_id));
+
+        // The chat turn stayed open across the delegation and holds both its own
+        // call and the graph's leaf call; the agent node's turn opened alongside it
+        // and closed when its loop finished.
+        use mmdb::context::{TurnMark, TurnState, TurnStatus};
+        let agent_run = agent_input.provenance.run.clone().unwrap();
+        assert!(matches!(f.context.turn_state(&run.session_id, &run.run_id).await.unwrap(), Some(TurnState::Open(_))));
+        match f.context.turn_state(&run.session_id, &agent_run).await.unwrap() {
+            Some(TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, TurnStatus::Completed),
+            other => panic!("agent node turn should be closed, got {other:?}"),
+        }
+        let (session, chat_run) = (run.session_id.clone(), run.run_id.clone());
+        let calls = f
+            .context
+            .call(f.context.access(None, Actor::System), move |store| store.turn_calls(&session, &chat_run, None, 10))
+            .await
+            .unwrap();
+        let mut ids: Vec<_> = calls.calls.iter().map(|c| (c.call_id.as_str(), c.result.is_some())).collect();
+        ids.sort();
+        let leaf = leaf_calls[0].history.as_ref().map(|e| match &e.kind {
+            HistoryKind::ToolCall { call_id, .. } | HistoryKind::ToolResult { call_id, .. } => call_id.clone(),
+            _ => unreachable!(),
+        }).unwrap();
+        let mut expected = vec![("delegate-call", true), (leaf.as_str(), true)];
+        expected.sort();
+        assert_eq!(ids, expected);
+        assert!(leaf_calls.iter().all(|h| h.history.as_ref().unwrap().turn == TurnMark::Continue
+            && h.history.as_ref().unwrap().turn_run.as_deref() == Some(run.run_id.as_str())));
     }
 
     #[test]

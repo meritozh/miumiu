@@ -606,10 +606,30 @@ impl RuntimeStore {
         Ok((facts, page.next_after))
     }
 
+    /// Caches a turn's projection. A non-chat turn is also presented in history:
+    /// while it runs, as a snapshot in its open turn; once it ended, as the final
+    /// view its turn closes with.
     pub async fn upsert_conversation_turn(&self, turn: &ConversationTurnRecord) -> anyhow::Result<()> {
         if turn.run_kind != RunKind::Chat {
             if let Some(context) = self.context() {
-                context.record_presentation(turn).await?;
+                if turn.status == ConversationStatus::Running {
+                    context.record_presentation(turn).await?;
+                } else {
+                    let mut run = crate::runtime::run::RunContext::external(
+                        &turn.session_id,
+                        &turn.run_id,
+                        &crate::features::FeatureSnapshot::default(),
+                    )
+                    .with_topic(turn.topic_id);
+                    run.kind = turn.run_kind;
+                    let outcome = crate::runtime::context::turn_outcome(
+                        turn.status,
+                        turn.error.as_deref(),
+                        None,
+                        turn.elapsed_ms,
+                    )?;
+                    context.close_turn(&run, outcome, Some(turn)).await?;
+                }
             }
         }
         self.cache_conversation_turn(turn)
@@ -1025,7 +1045,9 @@ impl RuntimeStore {
                     item.revision = item.revision.saturating_add(1);
                 }
             }
-            self.upsert_conversation_turn(&turn).await?;
+            // Startup recovery closes the turn in history once its interrupted
+            // messages and calls are settled (`ContextCoordinator::recover_interrupted`).
+            self.cache_conversation_turn(&turn)?;
             interrupted += 1;
         }
         Ok(interrupted)

@@ -405,6 +405,10 @@ impl WorkDriver {
             )
             .await?;
         self.settle(binding.work_id)?;
+        self.sessions
+            .context()
+            .close_ended_turn(&current.session_id, &current.key.run_id)
+            .await?;
         Ok(())
     }
 

@@ -132,6 +132,7 @@ fn history_input(session: &str, event: &str) -> HistoryInput {
         event_id: event.into(),
         scope: Scope::Personal,
         kind: HistoryKind::UserMessage,
+        turn: TurnMark::once(TurnKind::Notice),
         media_type: "text/plain; charset=utf-8".into(),
         occurred_at_ms: 10,
         expected_sequence: None,
@@ -1132,4 +1133,170 @@ fn tight_budget_keeps_rare_evidence_in_english_and_chinese() {
             store.read(&target).unwrap().header.payload.bytes
         );
     }
+}
+
+fn run_store<'a>(db: &'a Database, run: Option<&str>, parent: Option<&str>) -> ContextStore<'a> {
+    let mut access = access("owner");
+    access.run = run.map(Into::into);
+    access.parent_run = parent.map(Into::into);
+    db.context(access).unwrap()
+}
+
+fn turn_record(event: &str, kind: HistoryKind, turn: TurnMark) -> HistoryInput {
+    HistoryInput { kind, turn, ..history_input("turns", event) }
+}
+
+fn write(store: &ContextStore<'_>, input: HistoryInput) -> Result<WriteReceipt, ContextError> {
+    store.append_history(OperationId::new(), input, b"payload".as_slice())
+}
+
+fn violation(result: Result<WriteReceipt, ContextError>) -> TurnViolation {
+    match result {
+        Err(ContextError::Turn(violation)) => violation,
+        other => panic!("expected a turn violation, got {other:?}"),
+    }
+}
+
+fn open(kind: TurnKind) -> TurnMark {
+    TurnMark::Open { kind }
+}
+
+fn close(status: TurnStatus) -> TurnMark {
+    TurnMark::Close { outcome: TurnOutcome::new(status) }
+}
+
+#[test]
+fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "turns");
+    let chat = run_store(&db, Some("chat"), None);
+    let graph = run_store(&db, Some("graph"), Some("chat"));
+    let notice = HistoryKind::Notice;
+
+    // Nothing is open yet: neither the run nor its parent can be continued.
+    assert_eq!(violation(write(&chat, turn_record("early", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&graph, turn_record("early-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert!(matches!(
+        write(&run_store(&db, None, None), turn_record("no-run", notice.clone(), TurnMark::Continue)),
+        Err(ContextError::InvalidInput(_))
+    ));
+
+    write(&chat, turn_record("chat:user", HistoryKind::UserMessage, open(TurnKind::Chat))).unwrap();
+    assert_eq!(violation(write(&chat, turn_record("again", HistoryKind::UserMessage, open(TurnKind::Chat)))), TurnViolation::AlreadyOpen);
+
+    // The child run has no turn of its own and continues its parent's turn.
+    let call = HistoryKind::ToolCall { call_id: "leaf".into(), tool_name: "search".into(), message_id: None };
+    let call_receipt = write(&graph, turn_record("graph:call", call, TurnMark::Continue)).unwrap();
+    let result = HistoryKind::ToolResult { call_id: "leaf".into(), outcome: ToolOutcome::Succeeded };
+    let result_receipt = write(&graph, turn_record("graph:result", result, TurnMark::Continue)).unwrap();
+    let call_header = chat.head(&call_receipt.pin.record).unwrap();
+    let entry = call_header.history.unwrap();
+    assert_eq!((entry.turn, entry.turn_run.as_deref()), (TurnMark::Continue, Some("chat")));
+    assert_eq!(call_header.provenance.parent_run.as_deref(), Some("chat"));
+    let calls = chat.turn_calls("turns", "chat", None, 10).unwrap();
+    assert_eq!(calls.calls.len(), 1);
+    assert_eq!(
+        (calls.calls[0].call_id.as_str(), &calls.calls[0].call.pin, calls.calls[0].result.as_ref().map(|r| &r.pin)),
+        ("leaf", &call_receipt.pin, Some(&result_receipt.pin))
+    );
+    assert!(chat.turn_calls("turns", "graph", None, 10).unwrap().calls.is_empty());
+
+    // Only the opening run closes its turn; afterwards nothing continues it.
+    assert_eq!(violation(write(&graph, turn_record("graph:close", notice.clone(), close(TurnStatus::Completed)))), TurnViolation::NoOpenTurn);
+    let mut outcome = TurnOutcome::new(TurnStatus::Failed);
+    outcome.error = Some("provider failed".into());
+    outcome.elapsed_ms = Some(42);
+    outcome.usage = Some(TurnUsage { input_tokens: 3, output_tokens: 4, total_tokens: 7, ..Default::default() });
+    let closed = write(&chat, turn_record("chat:close", notice.clone(), TurnMark::Close { outcome: outcome.clone() })).unwrap();
+    match chat.turn("turns", "chat").unwrap() {
+        Some(TurnState::Closed(summary)) => assert_eq!(
+            (summary.kind, summary.outcome, summary.opened_sequence, summary.closed_sequence),
+            (TurnKind::Chat, outcome, 1, closed.history_sequence.unwrap())
+        ),
+        other => panic!("expected a closed turn, got {other:?}"),
+    }
+    assert_eq!(violation(write(&chat, turn_record("late", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&graph, turn_record("late-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&chat, turn_record("reopen", notice.clone(), open(TurnKind::Chat)))), TurnViolation::AlreadyClosed);
+    assert_eq!(violation(write(&chat, turn_record("reclose", notice, close(TurnStatus::Completed)))), TurnViolation::NoOpenTurn);
+    assert!(chat.open_turns(Some("turns"), None, 10).unwrap().turns.is_empty());
+
+    let mut long = TurnOutcome::new(TurnStatus::Failed);
+    long.error = Some("x".repeat(MAX_TURN_ERROR_BYTES + 1));
+    let other = run_store(&db, Some("other"), None);
+    write(&other, turn_record("other:open", HistoryKind::Notice, open(TurnKind::Tool))).unwrap();
+    assert!(matches!(
+        write(&other, turn_record("other:close", HistoryKind::Notice, TurnMark::Close { outcome: long })),
+        Err(ContextError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn several_runs_hold_open_turns_in_one_session_and_recovery_lists_them_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "turns");
+    let first = run_store(&db, Some("first"), None);
+    let second = run_store(&db, Some("second"), None);
+    let agent = run_store(&db, Some("agent"), Some("graph"));
+    write(&first, turn_record("first:user", HistoryKind::UserMessage, open(TurnKind::Chat))).unwrap();
+    write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work))).unwrap();
+    write(&agent, turn_record("agent:user", HistoryKind::UserMessage, open(TurnKind::Agent))).unwrap();
+    // Each run continues its own turn while the others stay open.
+    write(&second, turn_record("second:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
+    write(&first, turn_record("first:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
+    let elsewhere = HistoryInput { session: "elsewhere".into(), ..turn_record("first:elsewhere", HistoryKind::UserMessage, open(TurnKind::Chat)) };
+    write(&first, elsewhere).unwrap();
+
+    let in_session = first.open_turns(Some("turns"), None, 10).unwrap();
+    let runs: Vec<_> = in_session.turns.iter().map(|t| (t.run.as_str(), t.kind, t.parent_run.as_deref())).collect();
+    assert_eq!(runs, vec![("agent", TurnKind::Agent, Some("graph")), ("first", TurnKind::Chat, None), ("second", TurnKind::Work, None)]);
+    let page = first.open_turns(None, None, 2).unwrap();
+    let rest = first.open_turns(None, page.next.as_ref(), 2).unwrap();
+    let all: Vec<_> = page.turns.iter().chain(&rest.turns).map(|t| (t.session.as_str(), t.run.as_str())).collect();
+    // Keys order sessions by length-prefixed identity, so "turns" precedes "elsewhere".
+    assert_eq!(all, vec![("turns", "agent"), ("turns", "first"), ("turns", "second"), ("elsewhere", "first")]);
+    assert!(rest.next.is_none());
+    let user = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    assert!(matches!(user.open_turns(None, None, 10), Err(ContextError::AccessDenied)));
+
+    write(&second, turn_record("second:close", HistoryKind::Notice, close(TurnStatus::Interrupted))).unwrap();
+    assert!(matches!(first.turn("turns", "first").unwrap(), Some(TurnState::Open(_))));
+    assert!(matches!(first.turn("turns", "second").unwrap(), Some(TurnState::Closed(_))));
+    assert!(first.turn("turns", "never").unwrap().is_none());
+}
+
+#[test]
+fn a_once_record_is_a_whole_turn_and_retries_replay_after_a_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "turns");
+    let notice = HistoryKind::Notice;
+    // A run-less writer and a run without an open turn may write standalone records,
+    // repeatedly, and they leave no turn state behind.
+    let anonymous = run_store(&db, None, None);
+    write(&anonymous, turn_record("anon-1", notice.clone(), TurnMark::once(TurnKind::Notice))).unwrap();
+    let content = run_store(&db, Some("content"), None);
+    let once = write(&content, turn_record("content-1", notice.clone(), TurnMark::once(TurnKind::Notice))).unwrap();
+    write(&content, turn_record("content-2", notice.clone(), TurnMark::once(TurnKind::Notice))).unwrap();
+    assert!(content.turn("turns", "content").unwrap().is_none());
+    assert_eq!(content.head(&once.pin.record).unwrap().history.unwrap().turn_run.as_deref(), Some("content"));
+
+    let chat = run_store(&db, Some("chat"), None);
+    let open_input = turn_record("chat:user", HistoryKind::UserMessage, open(TurnKind::Chat));
+    let open_operation = OperationId::new();
+    let opened = chat.append_history(open_operation, open_input.clone(), b"payload".as_slice()).unwrap();
+    assert_eq!(violation(write(&chat, turn_record("chat:once", notice.clone(), TurnMark::once(TurnKind::Notice)))), TurnViolation::AlreadyOpen);
+    let step = turn_record("chat:step", notice.clone(), TurnMark::Continue);
+    let step_operation = OperationId::new();
+    let stepped = chat.append_history(step_operation, step.clone(), b"payload".as_slice()).unwrap();
+    write(&chat, turn_record("chat:close", notice.clone(), close(TurnStatus::Completed))).unwrap();
+
+    // Retrying a committed event, by operation or by event identity, returns its
+    // original receipt even though its turn has closed since.
+    assert_eq!(chat.append_history(step_operation, step.clone(), b"payload".as_slice()).unwrap(), stepped);
+    assert_eq!(write(&chat, step.clone()).unwrap(), stepped);
+    assert_eq!(chat.append_history(open_operation, open_input.clone(), b"payload".as_slice()).unwrap(), opened);
+    assert_eq!(write(&chat, open_input).unwrap(), opened);
+    assert!(matches!(chat.append_history(OperationId::new(), step, b"changed".as_slice()), Err(ContextError::IdempotencyConflict)));
+    // After its turn closed, the run may still add standalone records.
+    write(&chat, turn_record("chat:late", notice, TurnMark::once(TurnKind::Notice))).unwrap();
 }

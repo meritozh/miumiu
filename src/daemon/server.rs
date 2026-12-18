@@ -781,13 +781,16 @@ async fn execute_tool_request(
         memory_exposure: tool.memory_exposure.clone(),
     })
     .map_err(|e| ApiError::internal("serializeDirectTool", &e.into()))?;
+    // A direct call is a turn of its own: its call opens it and its result closes it.
     runtime
         .context
-        .append(
+        .append_marked(
             &run,
+            mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Tool },
             format!("daemon:tool:{operation_id}:call"),
             mmdb::context::HistoryKind::ToolCall { message_id: None, call_id: operation_id.clone(), tool_name: request.tool.clone() },
             start,
+            Vec::new(),
         )
         .await
         .map_err(|e| ApiError::internal("recordDirectToolOriginal", &e))?;
@@ -823,10 +826,17 @@ async fn complete_direct_tool(
         outcome: result.outcome,
         error: result.error.clone(),
     };
+    let status = if result.success {
+        crate::runtime::conversation::ConversationStatus::Completed
+    } else {
+        crate::runtime::conversation::ConversationStatus::Failed
+    };
+    let turn_outcome = crate::runtime::context::turn_outcome(status, result.error.as_deref(), None, None)?;
     runtime
         .context
-        .append_with_sources(
+        .append_marked(
             &run,
+            mmdb::context::TurnMark::Close { outcome: turn_outcome },
             format!("daemon:tool:{}:result", request.operation_id),
             HistoryKind::ToolResult {
                 call_id: request.operation_id.clone(),
@@ -2790,7 +2800,8 @@ mod tests {
             completed_at_ts: Some(ts),
             content: ConversationItemContent::AssistantMessage { text: reply.to_string() },
         });
-        runtime.context.present_receipt(&turn, Vec::new()).await.unwrap();
+        let outcome = crate::runtime::context::turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
+        runtime.context.close_turn(&run, outcome, Some(&turn)).await.unwrap();
         runtime.store.upsert_conversation_turn(&turn).await.unwrap();
         run_id
     }
@@ -2898,6 +2909,13 @@ mod tests {
             .await
             .unwrap();
         assert!(read.result.success && read.result.output["content"] == original && read.result.output["truncated"] == false);
+        // The direct call was a turn of its own: its result closed it.
+        match runtime.context.turn_state("default", "large-read").await.unwrap() {
+            Some(mmdb::context::TurnState::Closed(summary)) => {
+                assert_eq!((summary.kind, summary.outcome.status), (mmdb::context::TurnKind::Tool, mmdb::context::TurnStatus::Completed))
+            }
+            other => panic!("expected the tool turn to be closed, got {other:?}"),
+        }
         let full_result = serde_json::to_string(&read.result).unwrap();
 
         let start = AgentEvent::ToolStart {
@@ -2908,9 +2926,9 @@ mod tests {
         let run = RunContext::external("default", "transport-sse", runtime.feature_snapshot());
         runtime
             .context
-            .append(&run, "large-arguments:call".into(), mmdb::context::HistoryKind::ToolCall {
+            .append_marked(&run, mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Tool }, "large-arguments:call".into(), mmdb::context::HistoryKind::ToolCall {
                 call_id: "large-arguments".into(), tool_name: "read".into(), message_id: None,
-            }, serde_json::to_value(&start).unwrap())
+            }, serde_json::to_value(&start).unwrap(), Vec::new())
             .await
             .unwrap();
 
@@ -3247,7 +3265,7 @@ mod tests {
 
         let context_run = RunContext::chat("http-history", runtime.default_session().feature_snapshot());
         let payload = json!({ "text": "完整原文".repeat(6000) });
-        let original = runtime.context.append(&context_run, "http-original".into(), mmdb::context::HistoryKind::Notice, payload.clone()).await.unwrap();
+        let original = runtime.context.append_once(&context_run, "http-original".into(), mmdb::context::HistoryKind::Notice, payload.clone()).await.unwrap();
         let expected = serde_json::to_vec(&payload).unwrap();
         let (mut bytes, mut offset) = (Vec::new(), 0);
         loop {

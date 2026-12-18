@@ -54,6 +54,7 @@
   - context 工具不再提供 `define_action`、`revise_action`、`find_action`、`actions_for`，工具描述里也不再提 Action；MMDB 中的 Action 存储随 M3 一起删。
   - TUI 一行的客户端部分：删掉只为 CLI 配置向导服务的 `connect_for_setup`/`apply_setup`；`miumiu chat` 的 Ctrl-C 调用 `cancel_chat` 取消正在运行的轮次，交互模式回到提示符。
   - 顺带修正：默认工作区移到数据目录内的 `workspace/`、文件工具保护尚未创建的受保护目录、`.gitignore` 的 `miumiu-*` 不再遮住 `crates/miumiu-*`、`mcp.servers` 接受 `.mcp.json` 的 `type` 键、daemon 进入 setup 模式时记录原因、删除 `tower`/`tower-http` 依赖。
+- M2.1 轮次信封与写入一侧（`mmdb-content-v3`，需 `miumiu reset`）：历史记录带 `TurnMark`，mmdb 维护未结束轮次、关闭摘要与每轮工具调用索引并强制写入规则；所有写入者给出标记，`close_turn` 把最终状态写进 mmdb；delegate 子图以发起它的 run 为历史父 run，启动恢复取消发起轮次已关闭的子图。读取仍用 `runtime.conversation_turns`，启动恢复仍按会话扫描，这两项和删除运行时命名空间留给后续步骤。
 - M 线开始（2026-12-18 确认先做 M 线，可直接重置数据）：`miumiu reset` 把整个 `state-v2/` 移到 `retired/`，格式不符时启动报错会指名这个命令；修正准入的两个问题：认领后在开始运行前失败的请求不再堵住会话队列，排队等锁时被撤回的请求立即结束。
 - 已知问题（未修）：
   - daemon 重启后，inbox 里恢复的旧请求按先进先出先于新请求执行，即使用户已经离开。这是取舍问题，不是缺陷，留待确认。

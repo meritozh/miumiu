@@ -54,10 +54,23 @@ pub enum ContextError {
     TypeConflict(String),
     #[error("operation or event identity was reused with different content")]
     IdempotencyConflict,
+    #[error("conversation turn rule: {0}")]
+    Turn(TurnViolation),
     #[error("context commit outcome unknown for operation {0}; inspect its receipt or retry the same operation")]
     CommitUnknown(OperationId),
     #[error("context validation or query budget exceeded")]
     BudgetExceeded,
+}
+
+/// Why a history record does not fit the session's conversation turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TurnViolation {
+    #[error("the record continues or closes a turn that is not open")]
+    NoOpenTurn,
+    #[error("the run already has an open turn in this session")]
+    AlreadyOpen,
+    #[error("the run's turn in this session has already closed")]
+    AlreadyClosed,
 }
 
 impl From<fjall::Error> for ContextError {

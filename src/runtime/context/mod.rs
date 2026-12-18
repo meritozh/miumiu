@@ -10,6 +10,8 @@ mod tests;
 mod tool;
 mod turn;
 pub use turn::ContextTurn;
+mod turns;
+pub(crate) use turns::{opening_kind, turn_outcome};
 mod user_turn;
 #[cfg(test)]
 pub(crate) use user_turn::HumanTurnLease;
@@ -195,6 +197,7 @@ impl ContextCoordinator {
             .map_err(Into::into)
     }
 
+    /// Appends a record to the open turn of `run`, or of its parent run.
     pub(crate) async fn append(
         &self,
         run: &RunContext,
@@ -202,12 +205,11 @@ impl ContextCoordinator {
         kind: HistoryKind,
         payload: Value,
     ) -> anyhow::Result<WriteReceipt> {
-        Ok(self
-            .append_timed(run, event_id, kind, payload, Vec::new())
-            .await?
-            .0)
+        self.append_marked(run, TurnMark::Continue, event_id, kind, payload, Vec::new())
+            .await
     }
 
+    /// [`Self::append`] with availability dependencies.
     pub(crate) async fn append_with_sources(
         &self,
         run: &RunContext,
@@ -216,8 +218,34 @@ impl ContextCoordinator {
         payload: Value,
         sources: Vec<RecordPin>,
     ) -> anyhow::Result<WriteReceipt> {
+        self.append_marked(run, TurnMark::Continue, event_id, kind, payload, sources)
+            .await
+    }
+
+    /// Appends a standalone notice that is a whole turn by itself.
+    #[cfg(test)]
+    pub(crate) async fn append_once(
+        &self,
+        run: &RunContext,
+        event_id: String,
+        kind: HistoryKind,
+        payload: Value,
+    ) -> anyhow::Result<WriteReceipt> {
+        self.append_marked(run, TurnMark::once(TurnKind::Notice), event_id, kind, payload, Vec::new())
+            .await
+    }
+
+    pub(crate) async fn append_marked(
+        &self,
+        run: &RunContext,
+        turn: TurnMark,
+        event_id: String,
+        kind: HistoryKind,
+        payload: Value,
+        sources: Vec<RecordPin>,
+    ) -> anyhow::Result<WriteReceipt> {
         Ok(self
-            .append_timed(run, event_id, kind, payload, sources)
+            .append_timed(run, turn, event_id, kind, payload, sources)
             .await?
             .0)
     }
@@ -225,6 +253,7 @@ impl ContextCoordinator {
     async fn append_timed(
         &self,
         run: &RunContext,
+        turn: TurnMark,
         event_id: String,
         kind: HistoryKind,
         payload: Value,
@@ -259,6 +288,7 @@ impl ContextCoordinator {
                     event_id,
                     scope: Scope::Personal,
                     kind,
+                    turn,
                     media_type: "application/json".into(),
                     occurred_at_ms,
                     expected_sequence: None,
@@ -314,8 +344,9 @@ impl ContextCoordinator {
         })?;
         self.runtime.record_chat_activity(&run.session_id).await?;
         let receipt = self
-            .append_with_sources(
+            .append_marked(
                 &run,
+                TurnMark::Open { kind: opening_kind(&run) },
                 format!("{}:user", run.run_id),
                 HistoryKind::UserMessage,
                 payload,
@@ -353,8 +384,9 @@ impl ContextCoordinator {
             "work": run.work
         });
         let receipt = self
-            .append_with_sources(
+            .append_marked(
                 run,
+                TurnMark::Open { kind: opening_kind(run) },
                 format!("{}:delegate-input", run.run_id),
                 HistoryKind::Notice,
                 payload,
@@ -399,8 +431,9 @@ impl ContextCoordinator {
             turn: turn.clone(),
         })?;
         let receipt = self
-            .append_with_sources(
+            .append_marked(
                 &input.run,
+                TurnMark::Open { kind: opening_kind(&input.run) },
                 format!("{}:work-input", input.run.run_id),
                 HistoryKind::Notice,
                 payload,
