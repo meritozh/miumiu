@@ -102,6 +102,9 @@ struct MockDaemonState {
     events: tokio::sync::broadcast::Sender<String>,
     /// What `/v1/bootstrap` hands out as the default session.
     default_session: String,
+    /// Moves with each record written to the default session: names its purge digest.
+    purge_round: u64,
+    purge_posts: Vec<String>,
 }
 
 impl MockDaemonState {
@@ -132,6 +135,8 @@ impl MockDaemonState {
             run_seq: 0,
             events: tokio::sync::broadcast::channel(16).0,
             default_session: "sess-default".into(),
+            purge_round: 0,
+            purge_posts: vec![],
         }
     }
 
@@ -280,6 +285,33 @@ async fn fork_session_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, 
     s.turns_by_session.insert(new_id, cloned_turns);
     s.sessions.push(summary.clone());
     (StatusCode::CREATED, Json(summary)).into_response()
+}
+
+async fn purge_preview_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Json<Value> {
+    let s = state.lock().unwrap();
+    let memory = |id: &str, text: &str| json!({ "id": id, "revision": 1, "class": "personal", "origin": "distilled", "state": "active", "text": text, "revisedAtMs": 1000, "sourceCount": 1 });
+    let mut memories = vec![memory("m1", "The owner lives in Lyon")];
+    if s.purge_round > 0 {
+        memories.push(memory("m2", "The owner moved to Paris"));
+    }
+    Json(json!({ "sessionId": session_id, "memories": memories, "forks": [], "blockers": [], "digest": format!("digest-{}", s.purge_round) }))
+}
+
+async fn purge_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    let digest = req["digest"].as_str().unwrap_or_default().to_owned();
+    s.purge_posts.push(digest.clone());
+    if digest != format!("digest-{}", s.purge_round) {
+        let body = json!({ "ok": false, "code": "preview_changed", "error": "the session changed since the preview; preview it again" });
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    // As the daemon does: the session goes, the list is pushed, and the next default is a fresh session.
+    s.sessions.retain(|x| x["session_id"] != session_id.as_str());
+    s.sessions.push(session_json("sess-rotated", "Fresh default", "", 60, 0, Value::Null));
+    s.default_session = "sess-rotated".into();
+    let listed = Value::Array(s.sessions.clone());
+    let _ = s.events.send(json!({ "sequence": 10, "payload": { "event": "sessions_changed", "value": listed } }).to_string());
+    Json(json!({ "sessionId": session_id, "memoriesErased": 1 })).into_response()
 }
 
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
@@ -442,6 +474,7 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
         .route("/v1/sessions/{session_id}/topics/{topic_id}", patch(update_session_topic_handler))
         .route("/v1/sessions/{session_id}/history", post(session_history_handler))
         .route("/v1/sessions/{session_id}/fork", post(fork_session_handler))
+        .route("/v1/sessions/{session_id}/purge", get(purge_preview_handler).post(purge_handler))
         .route("/v1/models/chat-route", post(set_chat_route_handler))
         .route("/v1/workspace/files", get(workspace_files_handler))
         .route("/v1/events", get(events_handler))
@@ -743,6 +776,37 @@ fn session_list_events_mark_expired_sessions_and_follow_a_vanished_one() {
     h.app.wait_for_gone("id:expired-session-placeholder", Duration::from_secs(3)).unwrap();
     assert!(h.app.screen().enabled("id:composer-input").unwrap());
     h.app.wait_type("id:composer-input", "Hello fresh default");
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_until("chat sent to the fresh default", Duration::from_secs(3), |_| !h.state.lock().unwrap().chat_requests.is_empty()).unwrap();
+    assert_eq!(h.state.lock().unwrap().chat_requests[0]["sessionId"], "sess-rotated");
+}
+
+#[test]
+fn purging_a_session_rechecks_a_changed_preview_and_opens_the_new_default() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+
+    h.app.wait_press("id:purge-session-btn");
+    h.app.wait_for("id:purge-dialog").unwrap();
+    h.app.wait_for("The owner lives in Lyon").unwrap();
+    assert!(h.app.screen().enabled("id:purge-confirm-btn").unwrap());
+
+    // A record lands after the preview: the daemon refuses its digest (409), and
+    // the app shows the preview as it is now.
+    h.state.lock().unwrap().purge_round += 1;
+    h.app.press("id:purge-confirm-btn").unwrap();
+    h.app.wait_for("id:purge-notice").unwrap();
+    h.app.wait_for("The owner moved to Paris").unwrap();
+    assert!(h.app.screen().matches("id:session-row-sess-default").unwrap());
+
+    h.app.press("id:purge-confirm-btn").unwrap();
+    h.app.wait_for_gone("id:purge-dialog", Duration::from_secs(3)).unwrap();
+    assert_eq!(h.state.lock().unwrap().purge_posts, ["digest-0", "digest-1"]);
+    h.app.wait_for("id:session-row-sess-rotated").unwrap();
+    h.app.wait_for_gone("id:session-row-sess-default", Duration::from_secs(3)).unwrap();
+
+    // The app now chats in the fresh default session.
+    h.app.wait_type("id:composer-input", "Hello again");
     h.app.press("id:send-btn").unwrap();
     h.app.wait_until("chat sent to the fresh default", Duration::from_secs(3), |_| !h.state.lock().unwrap().chat_requests.is_empty()).unwrap();
     assert_eq!(h.state.lock().unwrap().chat_requests[0]["sessionId"], "sess-rotated");

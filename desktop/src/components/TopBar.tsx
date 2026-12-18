@@ -4,11 +4,12 @@ import {
   activeSession,
   createNewChat,
   inspectorOpen,
+  openPurgeConfirmation,
   settingsOpen,
   sidebarOpen,
   toggleInspector,
 } from "../store";
-import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon } from "./Icons";
+import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon, TrashIcon } from "./Icons";
 
 export function TopBar() {
   const barHeight = () => Math.max(44, titleBar().height);
@@ -62,8 +63,22 @@ export function TopBar() {
         </Text>
       </View>
 
-      {/* Right inspector drawer toggle */}
+      {/* Session actions and the inspector drawer toggle */}
       <View class="flex-row items-center gap-1">
+        <If when={settingsOpen() ? null : activeSession()}>
+          {(session) => (
+            <View
+              testID="purge-session-btn"
+              role="button"
+              accessibilityLabel="清除会话"
+              tooltip="清除会话"
+              class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
+              onPress={() => void openPurgeConfirmation(session().session_id, session().title || "New Chat")}
+            >
+              <TrashIcon size={16} />
+            </View>
+          )}
+        </If>
         <View
           testID="inspector-toggle-btn"
           role="button"

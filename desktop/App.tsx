@@ -4,6 +4,7 @@ import { Composer } from "./src/components/Composer";
 import { InspectorDrawer } from "./src/components/InspectorDrawer";
 import { MessageList } from "./src/components/MessageList";
 import { ProjectModal } from "./src/components/ProjectModal";
+import { PurgeDialog } from "./src/components/PurgeDialog";
 import { SettingsView } from "./src/components/SettingsView";
 import { Sidebar } from "./src/components/Sidebar";
 import { TopBar } from "./src/components/TopBar";
@@ -185,6 +186,7 @@ function MainWorkspace() {
 
       <InspectorDrawer />
       <ProjectModal />
+      <PurgeDialog />
     </View>
   );
 }

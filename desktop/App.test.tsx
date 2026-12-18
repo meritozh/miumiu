@@ -13,6 +13,8 @@ interface StubOptions {
   sendRejected?: boolean;
   /** Sessions listed after the default one. */
   extraSessions?: Record<string, unknown>[];
+  /** What keeps the default session from being purged. */
+  purgeBlockers?: Record<string, unknown>[];
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -45,6 +47,8 @@ function createNativeStubs(opts: StubOptions) {
     replyToItemId?: string;
   }[] = [];
   const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
+  const purgeDigests: string[] = [];
+  const loadedSessions: string[] = [];
   let topics = [...(opts.initialTopics ?? [])];
   let focusTopicId = opts.initialFocusTopicId ?? (topics[0]?.topicId as string | undefined) ?? null;
   const authenticated = !opts.unconfigured;
@@ -98,6 +102,30 @@ function createNativeStubs(opts: StubOptions) {
 
   const daemonRequest = (method: string, path: string, payloadJson?: string | null) => {
     const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
+    if (method === "GET" && path === "/v1/bootstrap") {
+      return JSON.stringify(bootstrap);
+    }
+    if (method === "GET" && path === "/v1/sessions/sess-1/purge") {
+      return JSON.stringify({
+        sessionId: "sess-1",
+        memories: [
+          { id: "m1", revision: 2, class: "personal", origin: "distilled", state: "active", text: "Lives in Lyon", revisedAtMs: 1, sourceCount: 1 },
+        ],
+        forks: [{ sessionId: "sess-fork", title: "Fork of the trip" }],
+        blockers: opts.purgeBlockers ?? [],
+        digest: "digest-1",
+      });
+    }
+    if (method === "POST" && path === "/v1/sessions/sess-1/purge") {
+      purgeDigests.push(body.digest as string);
+      // The daemon purges it and hands out a fresh default session from now on.
+      bootstrap.sessions = [
+        ...bootstrap.sessions.filter((s) => s.session_id !== "sess-1"),
+        { ...bootstrap.sessions[0], session_id: "sess-2", title: "Fresh chat", created_at_ts: 9, updated_at_ts: 9 },
+      ];
+      bootstrap.defaultSessionId = "sess-2";
+      return JSON.stringify({ sessionId: "sess-1", memoriesErased: 1 });
+    }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
       return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
     }
@@ -175,6 +203,7 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.connectBootstrap": () => JSON.stringify({ bootstrap, settings }),
         "MiuMiuNative.daemonRequest": daemonRequest,
         "MiuMiuNative.loadSession": (sessionId: string) => {
+          loadedSessions.push(sessionId);
           const listed = bootstrap.sessions.find((s) => s.session_id === sessionId) as
             | { expired_at_ts?: number }
             | undefined;
@@ -203,6 +232,8 @@ function createNativeStubs(opts: StubOptions) {
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
     getTopicPatches: () => topicPatches,
+    getPurgeDigests: () => purgeDigests,
+    getLoadedSessions: () => loadedSessions,
   };
 }
 
@@ -484,4 +515,36 @@ test("an expired session is marked, shows why it is empty, and takes no message"
   await app.waitFor("id:expired-session-placeholder", { state: "gone" });
   expect(app.enabled("id:composer-input")).toBe(true);
   expect(app.shows("id:composer-blocked-reason")).toBe(false);
+});
+
+test("purging the open session shows what it erases, then opens the default session the daemon hands out", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false });
+  await app.press("id:purge-session-btn");
+  await app.waitFor("id:purge-dialog");
+  expect(app.texts()).toContain("Lives in Lyon");
+  expect(app.texts()).toContain("Fork of the trip");
+  expect(app.shows("id:purge-blockers")).toBe(false);
+
+  await app.press("id:purge-confirm-btn");
+  await app.waitFor("id:purge-dialog", { state: "gone" });
+  expect(stubs.getPurgeDigests()).toEqual(["digest-1"]);
+  await app.waitFor("id:session-row-sess-2");
+  expect(app.shows("id:session-row-sess-1")).toBe(false);
+  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-2");
+});
+
+test("a session that cannot be purged yet says why and offers no confirmation", async () => {
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    purgeBlockers: [{ kind: "open_turn", run_id: "run-live" }],
+  });
+  await app.press("id:purge-session-btn");
+  await app.waitFor("id:purge-blockers");
+  expect(app.texts()).toContain("这个会话还有正在进行的回复，结束后再清除。");
+  expect(app.enabled("id:purge-confirm-btn")).toBe(false);
+
+  await app.press("id:purge-cancel-btn");
+  await app.waitFor("id:purge-dialog", { state: "gone" });
+  expect(stubs.getPurgeDigests()).toEqual([]);
+  expect(app.shows("id:session-row-sess-1")).toBe(true);
 });

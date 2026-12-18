@@ -18,6 +18,7 @@ import type {
   ReasoningEffort,
   RouteConfig,
   RuntimeBridgeEvent,
+  SessionPurgePreview,
   SettingsSnapshot,
   SetupProviderOption,
   StreamingToolEntry,
@@ -28,6 +29,19 @@ import type {
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
+
+/**
+ * A purge the owner is confirming: the session's preview once fetched, and a
+ * notice when the daemon refused the last confirmation and the preview was
+ * fetched again.
+ */
+export interface PurgeConfirmation {
+  sessionId: string;
+  title: string;
+  preview: SessionPurgePreview | null;
+  notice: string | null;
+  busy: boolean;
+}
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; project: ProjectRecord } | null;
 
 const VALID_APPEARANCES: readonly AppearanceMode[] = ["system", "light", "dark"];
@@ -113,6 +127,7 @@ export const sidebarOpen = signal(true);
 export const inspectorOpen = signal(false);
 export const settingsOpen = signal(false);
 export const projectModal = signal<ProjectModalState>(null);
+export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 export const expandedProjects = signal<Record<string, boolean>>({});
 export const chatsExpanded = signal(true);
 export const expandedWorkedRuns = signal<Record<string, boolean>>({});
@@ -584,6 +599,62 @@ export async function deleteProject(projectId: string): Promise<void> {
     sessions.update((prev) => prev.map((s) => (s.project_id === projectId ? { ...s, project_id: null } : s)));
     projectModal.set(null);
   });
+}
+
+function updatePurgeConfirmation(sessionId: string, patch: Partial<PurgeConfirmation>): void {
+  purgeConfirmation.update((prev) => (prev?.sessionId === sessionId ? { ...prev, ...patch } : prev));
+}
+
+/** Opens the purge confirmation for a session and fetches what purging it would do. */
+export async function openPurgeConfirmation(sessionId: string, title: string): Promise<void> {
+  purgeConfirmation.set({ sessionId, title, preview: null, notice: null, busy: true });
+  try {
+    updatePurgeConfirmation(sessionId, { preview: await bridge.purgePreview(sessionId), busy: false });
+  } catch (err) {
+    closePurgeConfirmation();
+    showError(err);
+  }
+}
+
+export function closePurgeConfirmation(): void {
+  purgeConfirmation.set(null);
+}
+
+/**
+ * Purges the session with the digest of the preview shown. The daemon refuses
+ * (409) once the session or its memories changed since: the preview is fetched
+ * again for the owner to look over. After the purge the session leaves the list;
+ * when it was open, the default session (a fresh one if it was the default) opens.
+ */
+export async function confirmPurge(): Promise<void> {
+  const pending = purgeConfirmation();
+  if (!pending?.preview || pending.busy || pending.preview.blockers.length > 0) return;
+  const { sessionId, preview } = pending;
+  updatePurgeConfirmation(sessionId, { busy: true });
+  try {
+    await bridge.purgeSession(sessionId, preview.digest);
+  } catch (err) {
+    if (httpStatus(err) !== 409) {
+      updatePurgeConfirmation(sessionId, { busy: false });
+      showError(err);
+      return;
+    }
+    try {
+      const fresh = await bridge.purgePreview(sessionId);
+      updatePurgeConfirmation(sessionId, {
+        preview: fresh,
+        notice: "这个会话在预览之后有了变化，请重新核对再确认。",
+        busy: false,
+      });
+    } catch (refetchErr) {
+      closePurgeConfirmation();
+      showError(refetchErr);
+    }
+    return;
+  }
+  closePurgeConfirmation();
+  sessions.update((prev) => prev.filter((s) => s.session_id !== sessionId));
+  if (activeSessionId() === sessionId) await withErrorToast(openDefaultSession);
 }
 
 export const toggleProjectExpanded = (projectId: string) =>

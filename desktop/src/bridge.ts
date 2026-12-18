@@ -11,6 +11,8 @@ import type {
   ReasoningEffort,
   RouteConfig,
   RuntimeBridgeEvent,
+  SessionPurgePreview,
+  SessionPurgeReceipt,
   SessionTopicsResponse,
   SubmitSetupRequest,
   TopicRecord,
@@ -103,6 +105,16 @@ export const bridge = {
     payload: { upToRunId?: string | null; title?: string | null },
   ): Promise<ChatSessionSummary> {
     return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/fork`, payload);
+  },
+
+  /** What purging the session would do, with the digest that confirms it. */
+  purgePreview(sessionId: string): Promise<SessionPurgePreview> {
+    return api("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/purge`);
+  },
+
+  /** Purges the session; refused with HTTP 409 once the preview no longer holds. */
+  purgeSession(sessionId: string, digest: string): Promise<SessionPurgeReceipt> {
+    return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/purge`, { digest });
   },
 
   listTopics(sessionId: string): Promise<SessionTopicsResponse> {

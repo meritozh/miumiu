@@ -247,6 +247,51 @@ export interface ComposerReplyTarget {
   label: string;
 }
 
+// Memories and purge, as `miumiu-contracts` (`memory.rs`, `session.rs`) serializes them.
+
+export type MemoryClass = "personal" | "knowledge";
+
+/** Who wrote a memory's latest revision: distilled from chats, or written by the owner. */
+export type MemoryOrigin = "distilled" | "owner";
+
+export interface MemoryView {
+  id: string;
+  revision: number;
+  class: MemoryClass;
+  origin: MemoryOrigin;
+  state: "active" | "forgotten";
+  text: string;
+  revisedAtMs: number;
+  sourceCount: number;
+}
+
+export interface SessionFork {
+  sessionId: string;
+  title?: string | null;
+}
+
+/** What must end before a session can be purged. */
+export type PurgeBlocker =
+  | { kind: "open_turn"; run_id: string }
+  | { kind: "work"; work_id: string }
+  | { kind: "graph_run"; run_id: string };
+
+export interface SessionPurgePreview {
+  sessionId: string;
+  /** The memories taken from the session, which purging erases. */
+  memories: MemoryView[];
+  /** Sessions forked from it; they keep their own copies. */
+  forks: SessionFork[];
+  blockers: PurgeBlocker[];
+  /** Confirms this preview; it changes when the session or those memories change. */
+  digest: string;
+}
+
+export interface SessionPurgeReceipt {
+  sessionId: string;
+  memoriesErased: number;
+}
+
 export interface LoadSessionResponse {
   sessionId: string;
   turns: EnrichedTurn[];
