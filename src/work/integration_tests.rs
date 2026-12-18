@@ -432,6 +432,61 @@ async fn b3_two_slots_overlap_and_a_waiter_releases_its_slot() {
     driver.stop(Duration::from_secs(5)).await.unwrap();
 }
 
+/// Git isolated like the checkout broker's runner, so a hook's GIT_DIR or
+/// GIT_INDEX_FILE and the user's Git config never reach the fixture.
+fn isolated_git(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("/usr/bin/git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(cwd)
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+        .args(["-c", "user.name=local", "-c", "user.email=test@invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// A read-only round on a fixed Git checkout runs on the builtin harness with
+/// the round's pinned source: its attempt records the admitted revision, and
+/// the model's file read returns that revision, not the edited working copy.
+#[tokio::test]
+async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
+    let f = Fixture::new();
+    let repo = f.dir.path().canonicalize().unwrap().join("checkout");
+    std::fs::create_dir(&repo).unwrap();
+    isolated_git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("value.txt"), "pinned text\n").unwrap();
+    isolated_git(&repo, &["add", "value.txt"]);
+    isolated_git(&repo, &["commit", "-qm", "base"]);
+    let commit = isolated_git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("value.txt"), "edited text\n").unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("read", "read_file", json!({"path": "value.txt"})), MockStreamEvent::final_response_with_total_tokens(10)],
+        decision_turn(vec![1]),
+    ]);
+    let (rt, _, _, _, driver) = boot_driver(&f, 1, model.clone()).await;
+    let mut req = create_request(&f);
+    req.spec.directories = vec![repo.clone()];
+    (req.spec.harness.workspace, req.spec.harness.read_only) = (Some(repo.clone()), true);
+    let id = rt.create(features(), req).unwrap().work_id;
+    wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+    driver.stop(Duration::from_secs(5)).await.unwrap();
+
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let read = requests[0].tools.iter().find(|t| t.name == "read_file").expect("the round can read its checkout");
+    assert!(read.description.contains("fixed Git revision"), "{}", read.description);
+    let result = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(result.contains("pinned text") && !result.contains("edited text"), "{result}");
+    let rounds = rt.store.page::<ExecutionRound>(&format!("work/{id}/round/"), None, 50).unwrap().items;
+    let attempt = super::execution_tests::ledger(&f).current(&rounds[0].run_id).unwrap().unwrap();
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.scope.checkout_revision.as_deref()), (Some("builtin"), Some(commit.as_str())));
+}
+
 #[cfg(feature = "feature-workspace-write")]
 mod b1 {
     use super::*;
