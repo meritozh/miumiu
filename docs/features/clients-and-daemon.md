@@ -95,7 +95,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 
 - 历史里没有这次操作的调用（包括 daemon 在登记请求后、写入调用前退出）：工具从未执行，重试照常执行。
 - 操作已结束：原样返回它记录的结果，不再执行，清空会话后也一样。
-- 调用已写入但结果没有写入（daemon 在执行中退出，或结果写入失败）：效果未知。重启恢复或这次重试会以 Interrupted 关闭这一轮，之后每次重试都返回 200 和 `outcome: effect_unknown`、`success: false`、`output: null` 的结果，错误提示先核对已有效果再决定是否重做。
+- 调用已写入但结果没有写入（daemon 在执行中退出，或结果写入失败）：效果未知。重启恢复或这次重试会以 Interrupted 关闭这一轮，之后每次重试都返回 200 和 `"outcome": "effectUnknown"`、`"success": false`、`"output": null` 的结果，错误提示先核对已有效果再决定是否重做。
 - 同一 `operationId` 换了请求内容，或它与该会话里另一个 run 同名：返回 409。
 
 工具调用的历史按会话查看（`miumiu context history <session>`）；按工具调用 id 的查询接口 `/v1/tools/calls/{id}` 和 `miumiu log tools` 已删除。
