@@ -43,6 +43,8 @@ export interface ChatSessionSummary {
   created_at_ts: number;
   updated_at_ts: number;
   project_id?: string | null;
+  /** When the session's history expired (ms): it is listed, opens empty and takes no message. */
+  expired_at_ts?: number | null;
 }
 
 export type KeySource = "None" | "Config" | "Subscription" | { Env: string };
@@ -248,6 +250,8 @@ export interface ComposerReplyTarget {
 export interface LoadSessionResponse {
   sessionId: string;
   turns: EnrichedTurn[];
+  /** Set when the session expired: it has no turns left. */
+  expiredAtTs?: number | null;
 }
 
 export interface ChatStreamEvent {

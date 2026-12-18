@@ -2,6 +2,7 @@ import { Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import {
   activeProject,
+  activeSessionExpired,
   cancelActiveRun,
   chatRoute,
   clearReplyTarget,
@@ -61,6 +62,12 @@ export function Composer() {
     <View class="px-8 pb-5 pt-2 bg-background items-center">
       <View class="w-full max-w-[760px]">
         <View class="rounded-2xl border border-border bg-card px-4 py-3 gap-3 shadow-sm">
+          <If when={activeSessionExpired()}>
+            <Text testID="composer-blocked-reason" class="text-[12px] text-muted-foreground">
+              这个会话已过期，不能继续发消息。
+            </Text>
+          </If>
+
           <If when={replyTarget()}>
             {(target) => (
               <View
@@ -108,6 +115,7 @@ export function Composer() {
           <Input
             testID="composer-input"
             placeholder="Ask MiuMiu to do something"
+            disabled={activeSessionExpired()}
             multiline={true}
             submitBehavior="submit"
             value={composerText()}
@@ -120,7 +128,8 @@ export function Composer() {
             <IconButton
               testID="attach-btn"
               accessibilityLabel="Attach files"
-              class="w-7 h-7 rounded-full items-center justify-center hover:bg-secondary active:bg-secondary"
+              class="w-7 h-7 rounded-full items-center justify-center hover:bg-secondary active:bg-secondary disabled:opacity-50"
+              disabled={activeSessionExpired()}
               onPress={() => void pickAttachments()}
             >
               <PlusIcon size={16} />
@@ -153,8 +162,9 @@ export function Composer() {
                     testID="send-btn"
                     accessibilityLabel="Send message"
                     class={`w-8 h-8 rounded-full items-center justify-center ${
-                      hasPayload() ? "bg-primary" : "bg-[#93B4FA] dark:bg-[#1E3A5F]"
+                      hasPayload() && !activeSessionExpired() ? "bg-primary" : "bg-[#93B4FA] dark:bg-[#1E3A5F]"
                     }`}
+                    disabled={activeSessionExpired()}
                     onPress={() => void sendMessage()}
                   >
                     <ArrowUpIcon size={15} color="#ffffff" />

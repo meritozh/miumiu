@@ -56,6 +56,7 @@ export function Button(props: {
   accessibilityLabel?: string;
   class?: string;
   textClass?: string;
+  disabled?: boolean;
   onPress: () => void;
 }) {
   return (
@@ -64,6 +65,7 @@ export function Button(props: {
       role="button"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
       class={props.class}
+      disabled={props.disabled}
       onPress={props.onPress}
     >
       <Text class={props.textClass}>{props.label}</Text>
@@ -75,6 +77,7 @@ export function IconButton(props: {
   testID?: string;
   accessibilityLabel: string;
   class?: string;
+  disabled?: boolean;
   onPress: () => void;
   children?: JSX.Element;
 }) {
@@ -84,6 +87,7 @@ export function IconButton(props: {
       role="button"
       accessibilityLabel={props.accessibilityLabel}
       class={props.class ?? "p-1.5 rounded-md hover:bg-secondary active:bg-secondary"}
+      disabled={props.disabled}
       onPress={props.onPress}
     >
       {props.children}

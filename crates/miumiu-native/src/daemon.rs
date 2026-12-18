@@ -45,6 +45,8 @@ struct RawSessionPage {
     tools: Vec<Value>,
     #[serde(default)]
     next_cursor: Option<String>,
+    #[serde(default)]
+    expired_at_ts: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +202,7 @@ impl DaemonHttpClient {
             let mut merged_tools: Vec<Value> = Vec::new();
             let mut cursor: Option<String> = None;
             let mut seen_cursors = HashSet::new();
+            let mut expired_at_ts: Option<u64> = None;
 
             loop {
                 let mut builder = self.authorize(self.http.get(self.url(&path)));
@@ -212,6 +215,7 @@ impl DaemonHttpClient {
                 }
                 let page: RawSessionPage = serde_json::from_value(decode_json_response(resp).await?)?;
                 anyhow::ensure!(page.session_id == session_id, "session identity changed");
+                expired_at_ts = expired_at_ts.or(page.expired_at_ts);
                 merge_turns(&mut merged_turns, page.conversations)?;
                 if merged_tools.is_empty() && !page.tools.is_empty() {
                     merged_tools = page.tools;
@@ -232,6 +236,7 @@ impl DaemonHttpClient {
                         "sessionId": session_id,
                         "turns": turns,
                         "tools": merged_tools,
+                        "expiredAtTs": expired_at_ts,
                     }));
                 };
                 anyhow::ensure!(

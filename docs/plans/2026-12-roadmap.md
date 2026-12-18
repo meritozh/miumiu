@@ -75,6 +75,7 @@
 - M3 第 6 步，默认会话轮换：默认会话不再是固定在会话池外的 `default`，它的 id 存在 `runtime.default_session_v1`，由 `SessionRuntime` 持有；它过期或被清除后，下一次取默认会话时新建 `chat-<ulid>` 会话代替它，结束的会话不再被当作默认会话。清除与过期不再因默认会话而被阻止（`PurgeBlocker::DefaultSession` 删除）。与设计的出入记在 [M3 设计](2026-12-m3-memory.md) §6。
 - M3 第 6 步，删除 `DELETE /v1/sessions/{id}` 与 `RuntimeStore::delete_session`：它只删会话记录、留下历史与记忆，没有客户端调用它；去掉一个会话只能清除。
 - M3 第 6 步，会话列表事件：过期后也推送 `sessions_changed`（清除本来就推送）；事件通道改由组合根创建的 `ControlEvents` 持有，HTTP 处理器与 `SessionExpirer` 共用。
+- M3 第 6 步，桌面端过期标记：会话列表项与快照的过期时间进了 TS 类型（原生客户端把快照的 `expiredAtTs` 带给前端）；过期的会话在侧边栏标为「已过期」，打开后显示说明、输入框禁用；会话列表事件实时更新这些标记。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

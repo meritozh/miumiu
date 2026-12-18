@@ -1,6 +1,7 @@
 import { Image, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import {
+  activeSessionExpired,
   activeSessionId,
   activeWorkspaceRoot,
   cancelEditTurn,
@@ -567,7 +568,16 @@ export function MessageList() {
           )}
         </If>
 
-        <If when={visibleTurns().length === 0 && !isStreamingActive()}>
+        <If when={activeSessionExpired()}>
+          <View testID="expired-session-placeholder" class="py-20 items-center justify-center gap-2">
+            <Text class="text-[16px] font-semibold text-foreground">会话已过期</Text>
+            <Text class="text-[13px] text-muted-foreground">
+              这个会话已过期，原文已删除；从它提炼的记忆仍然保留。
+            </Text>
+          </View>
+        </If>
+
+        <If when={!activeSessionExpired() && visibleTurns().length === 0 && !isStreamingActive()}>
           <View class="py-20 items-center justify-center gap-3">
             <Text class="text-[18px] font-semibold text-foreground">How can MiuMiu help?</Text>
             <Text class="text-[13px] text-muted-foreground">{emptySubtitle()}</Text>
@@ -583,11 +593,13 @@ export function MessageList() {
           </View>
         </If>
 
-        <Each of={visibleTurns()} key={(t) => t.runId}>
-          {(turn) => <TurnRow turn={turn()} />}
-        </Each>
+        <If when={!activeSessionExpired()}>
+          <Each of={visibleTurns()} key={(t) => t.runId}>
+            {(turn) => <TurnRow turn={turn()} />}
+          </Each>
 
-        <LiveStreamingTurn />
+          <LiveStreamingTurn />
+        </If>
       </View>
     </Scroll>
   );

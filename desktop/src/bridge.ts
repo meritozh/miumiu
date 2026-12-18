@@ -4,6 +4,7 @@ import type {
   ChatSessionSummary,
   ChatStreamEvent,
   ConnectBootstrapResponse,
+  DaemonBootstrap,
   LaunchState,
   LoadSessionResponse,
   ProjectRecord,
@@ -52,6 +53,11 @@ export const bridge = {
 
   async connectBootstrap(): Promise<ConnectBootstrapResponse> {
     return parseJson<ConnectBootstrapResponse>(await MiuMiuNative.connectBootstrap());
+  },
+
+  /** The daemon's current view, its default session among it (a fresh one once the last ended). */
+  bootstrap(): Promise<DaemonBootstrap> {
+    return api("GET", "/v1/bootstrap");
   },
 
   createProject(payload: {

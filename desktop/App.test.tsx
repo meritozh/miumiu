@@ -11,6 +11,8 @@ interface StubOptions {
   initialFocusTopicId?: string | null;
   /** The daemon refuses the message before admitting it (e.g. HTTP 503). */
   sendRejected?: boolean;
+  /** Sessions listed after the default one. */
+  extraSessions?: Record<string, unknown>[];
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -65,6 +67,7 @@ function createNativeStubs(opts: StubOptions) {
         updated_at_ts: 1,
         project_id: null,
       },
+      ...(opts.extraSessions ?? []),
     ],
     providers: [{ id: "openai", keySource: authenticated ? "Config" : "None", enabled: true, authenticated, modelCount: 2 }],
     models: [makeModel("gpt-4o", "GPT-4o", authenticated), makeModel("gpt-4.1", "GPT-4.1", authenticated)],
@@ -171,8 +174,14 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.connectBootstrap": () => JSON.stringify({ bootstrap, settings }),
         "MiuMiuNative.daemonRequest": daemonRequest,
-        "MiuMiuNative.loadSession": (sessionId: string) =>
-          JSON.stringify({ sessionId, turns: opts.initialTurns ?? [] }),
+        "MiuMiuNative.loadSession": (sessionId: string) => {
+          const listed = bootstrap.sessions.find((s) => s.session_id === sessionId) as
+            | { expired_at_ts?: number }
+            | undefined;
+          return listed?.expired_at_ts
+            ? JSON.stringify({ sessionId, turns: [], expiredAtTs: listed.expired_at_ts })
+            : JSON.stringify({ sessionId, turns: opts.initialTurns ?? [] });
+        },
         // NSH module stand-ins get the app's arguments as JSON values, so a callback
         // argument arrives as null and cannot be called: live events cannot be pushed here.
         "MiuMiuNative.subscribeEvents": () => null,
@@ -439,4 +448,40 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
   expect(stubs.getTopicPatches()[0].topicId).toBe(topicA);
   expect(stubs.getTopicPatches()[0].patch.workspaceRoot).toBe("/tmp/topic-a-ws");
 
+});
+
+test("an expired session is marked, shows why it is empty, and takes no message", async () => {
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    extraSessions: [
+      {
+        session_id: "sess-old",
+        title: "Old trip",
+        preview: "",
+        source: "chat",
+        status: "completed",
+        turn_count: 3,
+        created_at_ts: 0,
+        updated_at_ts: 0,
+        project_id: null,
+        expired_at_ts: 5,
+      },
+    ],
+  });
+  await app.waitFor("id:session-expired-sess-old");
+  expect(app.shows("id:session-expired-sess-1")).toBe(false);
+  expect(app.enabled("id:composer-input")).toBe(true);
+
+  await app.press("id:session-row-sess-old");
+  await app.waitFor("id:expired-session-placeholder");
+  expect(app.texts()).toContain("这个会话已过期，原文已删除；从它提炼的记忆仍然保留。");
+  expect(app.texts()).toContain("这个会话已过期，不能继续发消息。");
+  expect(app.enabled("id:composer-input")).toBe(false);
+  expect(app.enabled("id:send-btn")).toBe(false);
+  expect(stubs.getSentMessages().length).toBe(0);
+
+  await app.press("id:session-row-sess-1");
+  await app.waitFor("id:expired-session-placeholder", { state: "gone" });
+  expect(app.enabled("id:composer-input")).toBe(true);
+  expect(app.shows("id:composer-blocked-reason")).toBe(false);
 });

@@ -1,5 +1,6 @@
 import { batch, computed, setColorScheme, signal } from "nsh";
 import { bridge } from "./bridge";
+import { httpStatus } from "./daemonError";
 import { progressed, toolEnded, toolStarted } from "./streamEvents";
 import type {
   AppearanceMode,
@@ -124,6 +125,9 @@ export const activeSession = computed<ChatSessionSummary | null>(() => {
   const sid = activeSessionId();
   return sid ? sessions().find((s) => s.session_id === sid) ?? null : null;
 });
+
+/** The open session expired: its originals are gone, so it shows no turns and takes no message. */
+export const activeSessionExpired = computed(() => Boolean(activeSession()?.expired_at_ts));
 
 export const activeProject = computed<ProjectRecord | null>(() => {
   const pid = activeSession()?.project_id;
@@ -343,7 +347,10 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
   if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
     projects.set(sortProjects(payload.value as ProjectRecord[]));
   } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
-    sessions.set(sortSessions(payload.value as ChatSessionSummary[]));
+    const listed = payload.value as ChatSessionSummary[];
+    sessions.set(sortSessions(listed));
+    const sid = activeSessionId();
+    if (sid && !listed.some((s) => s.session_id === sid)) void followUnlistedSession(sid);
   } else if (payload.event === "topic_updated" && payload.value) {
     const ev = payload.value as TopicUpdatedEvent;
     if (ev.sessionId === activeSessionId() && ev.topic?.topicId) {
@@ -391,8 +398,38 @@ async function loadSessionTurns(sessionId: string): Promise<void> {
   const wsRoot = activeWorkspaceRoot();
   const res = await bridge.loadSession(sessionId, wsRoot);
   if (seq !== sessionLoadSeq || activeSessionId() !== sessionId) return;
+  const expiredAt = res.expiredAtTs;
+  if (expiredAt) {
+    sessions.update((prev) =>
+      prev.map((s) => (s.session_id === sessionId ? { ...s, expired_at_ts: expiredAt } : s)),
+    );
+  }
   turns.set(res.turns ?? []);
   ensureImageDataUrlsForTurns(res.turns ?? [], wsRoot);
+}
+
+/**
+ * Opens the daemon's default session. Once the default session ended (purged or
+ * expired) the daemon hands out a fresh one, which the session list then includes.
+ */
+async function openDefaultSession(): Promise<void> {
+  const boot = await bridge.bootstrap();
+  sessions.set(sortSessions(boot.sessions ?? []));
+  await selectSession(boot.defaultSessionId);
+}
+
+/** The open session left the session list: reload it, and leave it for the default once it is gone. */
+async function followUnlistedSession(sessionId: string): Promise<void> {
+  try {
+    await loadSessionView(sessionId);
+  } catch (err) {
+    if (activeSessionId() !== sessionId) return;
+    if (httpStatus(err) === 404) {
+      await withErrorToast(openDefaultSession);
+    } else {
+      showError(err);
+    }
+  }
 }
 
 export function cleanupStore(): void {
@@ -681,7 +718,7 @@ export async function sendMessage(): Promise<void> {
   const text = composerText().trim();
   const attachments = pendingAttachments();
   const target = replyTarget();
-  if (!sid || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
+  if (!sid || activeSessionExpired() || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
 
   await runStreamingTurn(
     sid,

@@ -98,6 +98,10 @@ struct MockDaemonState {
     project_seq: u64,
     session_seq: u64,
     run_seq: u64,
+    /// `runtime` frames for `/v1/events`, as the daemon sends them.
+    events: tokio::sync::broadcast::Sender<String>,
+    /// What `/v1/bootstrap` hands out as the default session.
+    default_session: String,
 }
 
 impl MockDaemonState {
@@ -126,7 +130,14 @@ impl MockDaemonState {
             project_seq: 0,
             session_seq: 0,
             run_seq: 0,
+            events: tokio::sync::broadcast::channel(16).0,
+            default_session: "sess-default".into(),
         }
+    }
+
+    /// Pushes a daemon event to every `/v1/events` subscriber.
+    fn push_event(&self, sequence: u64, payload: Value) {
+        self.events.send(json!({ "sequence": sequence, "payload": payload }).to_string()).expect("a subscriber");
     }
 
     fn settings_snapshot(&self) -> Value {
@@ -142,7 +153,7 @@ async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> 
         json!({ "id": pid, "keySource": p["keySource"], "enabled": p["enabled"], "authenticated": p["authenticated"], "modelCount": model_count })
     }).collect();
     Json(json!({
-        "dataRoot": s.data_root, "workspaceRoot": s.workspace_root, "defaultSessionId": "sess-default",
+        "dataRoot": s.data_root, "workspaceRoot": s.workspace_root, "defaultSessionId": s.default_session,
         "projects": s.projects, "sessions": s.sessions, "providers": providers, "models": s.models, "chatRoute": s.chat_route,
     }))
 }
@@ -225,9 +236,16 @@ async fn chat_new_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json
     Json(json!({ "ok": true, "sessionId": id, "session": summary }))
 }
 
-async fn load_session_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Json<Value> {
-    let turns = state.lock().unwrap().turns_by_session.get(&session_id).cloned().unwrap_or_default();
-    Json(json!({ "sessionId": session_id, "conversations": turns }))
+async fn load_session_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Response {
+    let s = state.lock().unwrap();
+    let Some(listed) = s.sessions.iter().find(|x| x["session_id"] == session_id.as_str()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "unknown session" }))).into_response();
+    };
+    if let Some(at) = listed.get("expired_at_ts") {
+        return Json(json!({ "sessionId": session_id, "conversations": [], "tools": [], "expiredAtTs": at })).into_response();
+    }
+    let turns = s.turns_by_session.get(&session_id).cloned().unwrap_or_default();
+    Json(json!({ "sessionId": session_id, "conversations": turns })).into_response()
 }
 
 async fn session_history_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>, Json(req): Json<Value>) -> Json<Value> {
@@ -358,8 +376,18 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
     resp
 }
 
-async fn events_handler() -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    Sse::new(stream::pending()).keep_alive(KeepAlive::default())
+async fn events_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let frames = state.lock().unwrap().events.subscribe();
+    let events = stream::unfold(frames, |mut frames| async move {
+        loop {
+            match frames.recv().await {
+                Ok(data) => return Some((Ok(Event::default().event("runtime").data(data)), frames)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(events).keep_alive(KeepAlive::default())
 }
 
 struct TestHost { conn: DaemonConnection, state: Arc<Mutex<MockDaemonState>> }
@@ -659,4 +687,63 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
     assert_eq!(patches[0].2["workspaceRoot"], "/tmp/topic-a-ws");
     assert_eq!(patches[1].1, topic_c);
     assert_eq!(patches[1].2["workspaceRoot"], "/tmp/topic-c-ws");
+}
+
+#[test]
+fn session_list_events_mark_expired_sessions_and_follow_a_vanished_one() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+    h.state.lock().unwrap().sessions.push(json!({
+        "session_id": "sess-old", "title": "Old trip", "preview": "", "source": "chat", "status": "completed",
+        "turn_count": 2, "created_at_ts": 10, "updated_at_ts": 10, "project_id": null, "expired_at_ts": 20,
+    }));
+    h.app.wait_type("id:composer-input", "Draft before expiry");
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+    assert!(h.app.screen().enabled("id:composer-input").unwrap());
+
+    // The open session expires: the pushed list marks it, and the open view follows.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.sessions[0]["expired_at_ts"] = json!(30);
+        let listed = Value::Array(s.sessions.clone());
+        s.push_event(1, json!({ "event": "sessions_changed", "value": listed }));
+    }
+    h.app.wait_for("id:session-expired-sess-default").unwrap();
+    h.app.wait_for("id:expired-session-placeholder").unwrap();
+    assert!(h.app.screen().shows("Old trip") && h.app.screen().matches("id:session-expired-sess-old").unwrap());
+    assert!(!h.app.screen().enabled("id:composer-input").unwrap() && !h.app.screen().enabled("id:send-btn").unwrap());
+    assert!(h.state.lock().unwrap().chat_requests.is_empty());
+
+    // A session the list does not yet show as expired still opens empty when its snapshot says so.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.sessions.push(session_json("sess-stale", "Stale list", "", 5, 1, Value::Null));
+        let listed = Value::Array(s.sessions.clone());
+        s.push_event(2, json!({ "event": "sessions_changed", "value": listed }));
+    }
+    h.app.wait_press("id:session-row-sess-stale");
+    h.app.wait_until("the stale session shows as open", Duration::from_secs(3), |s| !s.matches("id:expired-session-placeholder").unwrap_or(true)).unwrap();
+    h.state.lock().unwrap().sessions.last_mut().unwrap()["expired_at_ts"] = json!(40);
+    h.app.press("id:session-row-sess-default").unwrap();
+    h.app.wait_press("id:session-row-sess-stale");
+    h.app.wait_for("id:session-expired-sess-stale").unwrap();
+    h.app.wait_for("id:expired-session-placeholder").unwrap();
+
+    // Purged elsewhere (the CLI): the open session leaves the list and is gone,
+    // so the app opens the default session the daemon hands out now.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.sessions.retain(|x| x["session_id"] != "sess-stale");
+        s.sessions.push(session_json("sess-rotated", "Fresh default", "", 50, 0, Value::Null));
+        s.default_session = "sess-rotated".into();
+        let listed = Value::Array(s.sessions.clone());
+        s.push_event(3, json!({ "event": "sessions_changed", "value": listed }));
+    }
+    h.app.wait_for_gone("id:session-row-sess-stale", Duration::from_secs(3)).unwrap();
+    h.app.wait_for_gone("id:expired-session-placeholder", Duration::from_secs(3)).unwrap();
+    assert!(h.app.screen().enabled("id:composer-input").unwrap());
+    h.app.wait_type("id:composer-input", "Hello fresh default");
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_until("chat sent to the fresh default", Duration::from_secs(3), |_| !h.state.lock().unwrap().chat_requests.is_empty()).unwrap();
+    assert_eq!(h.state.lock().unwrap().chat_requests[0]["sessionId"], "sess-rotated");
 }

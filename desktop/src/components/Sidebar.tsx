@@ -48,6 +48,14 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       >
         {props.session.title || "New Chat"}
       </Text>
+      <If when={Boolean(props.session.expired_at_ts)}>
+        <Text
+          testID={`session-expired-${props.session.session_id}`}
+          class={`text-[11px] pl-2 ${isSelected() ? "text-white/80" : "text-muted-foreground"}`}
+        >
+          已过期
+        </Text>
+      </If>
     </View>
   );
 }

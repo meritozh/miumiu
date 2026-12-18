@@ -120,7 +120,8 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
   - NSH CLI：`nsh run` / `nsh dev` / `nsh check` / `nsh build` / `nsh test`（运行 `miumiu-native` Rust 单测与 `desktop/App.test.tsx`）。
   - Cargo / CLI 入口：`cargo run --locked --features desktop --bin miumiu-desktop` 或 `miumiu desktop`。
 - **窗口与主题**：隐藏式 macOS 标题栏与可拖拽顶部区域，支持 `System`（跟随系统）、`Light`、`Dark` 三种外观。
-- **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻 `Settings` 入口，输入框下方显示当前激活项目提示。
+- **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻 `Settings` 入口，输入框下方显示当前激活项目提示。会话列表随 `sessions_changed` 实时更新；当前会话从列表里消失并且已不存在时（例如在 CLI 里被清除），切到 daemon 的默认会话。
+- **过期的会话**：侧边栏里带「已过期」标记；打开后不显示消息，只显示「这个会话已过期，原文已删除；从它提炼的记忆仍然保留。」，输入框、附件与发送按钮禁用，并注明「这个会话已过期，不能继续发消息。」。会话在打开时过期也一样（会话列表事件或快照的 `expiredAtTs` 告诉桌面端）。
 - **消息流与操作**：
   - 用户气泡右对齐，支持图片与本地文件附件，提供 `Reply`、`Edit`（`TruncateFrom` 并重提）与 `Copy`。
   - 助手回复左对齐，提供可折叠的 `Worked for Xs >` 思考/工具摘要、流式 Markdown 渲染、可点击的文件产物标签（调用系统打开）、圆角图片预览卡、`Copy`、`Fork` 与 `Reply to topic`。
