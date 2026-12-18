@@ -265,8 +265,14 @@ mod tests {
     use super::*;
     use std::{fs, process::Command};
 
+    /// Isolated like the runner, so a hook's GIT_DIR or GIT_INDEX_FILE and
+    /// the user's Git config never reach the fixture.
     fn git(cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .current_dir(cwd)
             .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
             .args(["-c", "user.name=local", "-c", "user.email=test@invalid"])
