@@ -581,6 +581,27 @@ async fn session_snapshot_handler(
     Path(session_id): Path<String>,
     Query(query): Query<SessionPageQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // An expired session has no content left to show, and is not loaded.
+    if let mmdb::context::SessionState::Expired { at_ms } = runtime
+        .context
+        .session_state(&session_id)
+        .await
+        .map_err(|e| ApiError::context("sessionState", &e))?
+    {
+        runtime
+            .store
+            .get_chat_session_summary(&session_id)
+            .await
+            .map_err(|e| ApiError::internal("openSession", &e))?
+            .ok_or_else(|| ApiError::not_found("unknown session"))?;
+        return Ok(Json(SessionSnapshot {
+            session_id,
+            conversations: Vec::new(),
+            tools: Vec::new(),
+            next_cursor: None,
+            expired_at_ts: Some(at_ms.max(0) as u64),
+        }));
+    }
     let session = open_session(&runtime, &session_id).await?;
     #[cfg(feature = "feature-work")]
     if let Some(intake) = runtime.work_intake() {
@@ -708,6 +729,8 @@ async fn fork_session_handler(
     Path(session_id): Path<String>,
     OptionalJson(request): OptionalJson<ForkSessionRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // An ended session has nothing left to copy.
+    require_active_session(&runtime, &session_id).await?;
     let session = runtime.get_session(&session_id).await;
     let _guard = session.as_ref().map(|s| lock_session_history(s)).transpose()?;
     let summary = runtime

@@ -32,6 +32,11 @@ pub struct ChatSessionSummary {
     pub updated_at_ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// When the session's history expired (ms). An expired session is
+    /// listed with the title, preview and counts it had then, opens empty
+    /// and takes no message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at_ts: Option<u64>,
 }
 
 pub const CONVERSATION_SCHEMA_VERSION: u32 = 1;

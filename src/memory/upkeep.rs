@@ -1,5 +1,5 @@
-//! Memory upkeep (M3 §4): one background task distills chat sessions into
-//! memories. Each chat session has a watermark: every record up to it has
+//! Memory upkeep (M3 §4, §5): one background task distills chat sessions
+//! into memories and expires the ones left idle. Each chat session has a watermark: every record up to it has
 //! been considered. A round reads the settled records past it, asks the
 //! distiller once, persists the validated changes as a plan, writes them
 //! idempotently and then moves the watermark. A leftover plan is always
@@ -23,6 +23,7 @@ use crate::runtime::config::MemoryConfig;
 use crate::runtime::context::{
     operation_id, ContextCoordinator, DistillRecord, DistillSource, DistilledChange, DistilledWrite,
 };
+use crate::runtime::session_purge::{Expiry, SessionExpirer};
 use crate::runtime::store::RuntimeStore;
 use crate::tools::registry::ToolRegistry;
 
@@ -38,6 +39,7 @@ const ROUNDS_PER_TICK: usize = 4;
 /// A session whose round failed waits this long, doubling per failure.
 const RETRY_BASE_MS: i64 = 60_000;
 const RETRY_MAX_MS: i64 = 60 * 60_000;
+const DAY_MS: i64 = 24 * 60 * 60_000;
 
 /// The changes of one round, persisted before any is written.
 #[derive(Debug, Serialize, Deserialize)]
@@ -111,6 +113,7 @@ pub(crate) struct MemoryUpkeep {
     distiller: Arc<dyn MemoryDistiller>,
     tools: Arc<ToolRegistry>,
     config: MemoryConfig,
+    expirer: SessionExpirer,
     /// Sessions a round is running for: at most one per session.
     in_flight: Mutex<HashSet<String>>,
     retries: Mutex<HashMap<String, Retry>>,
@@ -137,6 +140,7 @@ impl MemoryUpkeep {
         distiller: Arc<dyn MemoryDistiller>,
         tools: Arc<ToolRegistry>,
         config: MemoryConfig,
+        expirer: SessionExpirer,
     ) -> Arc<Self> {
         Arc::new(Self {
             context,
@@ -144,6 +148,7 @@ impl MemoryUpkeep {
             distiller,
             tools,
             config,
+            expirer,
             in_flight: Mutex::default(),
             retries: Mutex::default(),
             untrusted: Mutex::default(),
@@ -188,18 +193,19 @@ impl MemoryUpkeep {
     }
 
     /// One tick at `now_ms`: every chat session not already in a round is
-    /// distilled when due. A failing session is logged and retried later.
+    /// distilled when due and expired once decayed. A failing session is
+    /// logged and retried later.
     pub(crate) async fn run_once(&self, now_ms: i64) {
-        let sessions = match self.store.chat_session_ids() {
+        let sessions = match self.store.chat_session_activity() {
             Ok(sessions) => sessions,
             Err(error) => {
                 tracing::warn!("listing chat sessions for memory upkeep failed: {error:#}");
                 return;
             }
         };
-        for session in sessions {
+        for (session, active_at_ms) in sessions {
             let Some(_flight) = self.claim(&session) else { continue };
-            if let Err(error) = self.upkeep_session(&session, now_ms).await {
+            if let Err(error) = self.upkeep_session(&session, active_at_ms, now_ms).await {
                 tracing::warn!(session = %session, "memory upkeep failed; retrying later: {error:#}");
                 self.failed(&session, now_ms);
             }
@@ -216,24 +222,52 @@ impl MemoryUpkeep {
         fresh.then(|| Flight { upkeep: self, session: session.to_owned() })
     }
 
-    async fn upkeep_session(&self, session: &str, now_ms: i64) -> anyhow::Result<()> {
+    /// One session's step in a tick. A session that is no longer active is
+    /// left alone. Otherwise its leftover plan is written first; then it
+    /// distills when idle for `idleMinutes`, after `turns` closed chat turns,
+    /// or once decayed; then, idle past `decayAfterDays`, it expires: with
+    /// distillation on only when the watermark covers its last record.
+    /// `active_at_ms` is when its session record last saw activity.
+    async fn upkeep_session(&self, session: &str, active_at_ms: u64, now_ms: i64) -> anyhow::Result<()> {
         if self.context.session_state(session).await? != SessionState::Active {
             return Ok(());
         }
-        // A leftover plan is written before anything else distills.
         self.write_plan(session).await?;
-        if !self.config.distill.enabled || self.waiting(session, now_ms) {
-            return Ok(());
-        }
         let watermark = self.watermark(session)?;
         let activity = self.context.distill_activity(session, watermark).await?;
-        let idle_ms = i64::from(self.config.distill.idle_minutes) * 60_000;
-        let idle = activity.last_record_ms.is_some_and(|at| now_ms.saturating_sub(at) >= idle_ms);
-        let enough_turns = activity.closed_chat_turns >= self.config.distill.turns as usize;
-        if activity.settled <= watermark || !(idle || enough_turns) {
-            return Ok(());
+        let idle_ms = now_ms.saturating_sub(activity.last_record_ms.unwrap_or(0).max(active_at_ms as i64));
+        let decay = self.config.decay_after_days;
+        let decayed = decay > 0 && idle_ms >= i64::from(decay) * DAY_MS;
+        let due = decayed
+            || idle_ms >= i64::from(self.config.distill.idle_minutes) * 60_000
+            || activity.closed_chat_turns >= self.config.distill.turns as usize;
+        if self.config.distill.enabled && due && activity.settled > watermark && !self.waiting(session, now_ms) {
+            self.catch_up(session, watermark, activity.settled, now_ms).await?;
         }
-        self.catch_up(session, watermark, activity.settled, now_ms).await
+        if decayed {
+            self.expire(session).await?;
+        }
+        Ok(())
+    }
+
+    /// Expires a decayed session. With distillation on it must have been
+    /// distilled to its last record first; it is tried again next tick.
+    async fn expire(&self, session: &str) -> anyhow::Result<()> {
+        let covered = if self.config.distill.enabled {
+            let watermark = self.watermark(session)?;
+            let position = self.context.distill_activity(session, watermark).await?.position;
+            if watermark < position {
+                return Ok(());
+            }
+            Some(position)
+        } else {
+            None
+        };
+        match self.expirer.expire(session, covered).await? {
+            Expiry::Expired => tracing::info!(session = %session, "expired an idle chat session; its memories stay"),
+            not_yet => tracing::debug!(session = %session, ?not_yet, "an idle chat session does not expire yet"),
+        }
+        Ok(())
     }
 
     /// Runs rounds until the watermark reaches the settled records, a round

@@ -522,3 +522,32 @@ async fn child_graph_creation_replay_and_plan_revision() {
     assert!(durable.context.goal == goal && durable.context.references == pins && plans.len() == 2 && plans.iter().all(|p| p.value.context_refs == pins));
     assert!(planner.inputs.lock().unwrap().iter().all(|c| c.goal == goal && c.references == pins && c.records.is_empty()) && store.list_node_executions(&second.run_id).unwrap().len() == 3);
 }
+
+/// A chat session cannot expire while a Work it authorized is unfinished.
+#[cfg(all(feature = "feature-work", feature = "feature-memory"))]
+#[tokio::test]
+async fn an_unfinished_work_keeps_the_session_that_authorized_it_from_expiring() {
+    use crate::runtime::session_purge::{Expiry, SessionCopies, SessionEndGuard, SessionExpirer, SessionSweeper};
+    use miumiu_contracts::session::PurgeBlocker;
+    let f = Fixture::new();
+    // Its creation message is in the chat session "front".
+    let id = f.create(CompletionPolicy::OnDelivery);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let work = f.work_runtime();
+    let model = crate::llm::providers::mock::MockModel::default();
+    let sessions = Arc::new(sessions(&f, &work, context.clone(), Arc::new(ToolRegistry::new()), model).await);
+    let copies = SessionCopies::new(
+        f.runtime.clone(),
+        crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state()),
+        crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state()),
+    );
+    let guard = SessionEndGuard::new(context.clone(), f.runtime.clone(), Some(work.clone()), "default".into());
+    let expirer = SessionExpirer::new(guard, sessions, SessionSweeper::new(context.clone(), copies));
+
+    let blocked = expirer.expire("front", None).await.unwrap();
+    assert_eq!(blocked, Expiry::Blocked(vec![PurgeBlocker::Work { work_id: id.to_string() }]));
+    assert_eq!(context.session_state("front").await.unwrap(), mmdb::context::SessionState::Active);
+    f.command(id, WorkUserAction::Cancel).unwrap();
+    assert_eq!(expirer.expire("front", None).await.unwrap(), Expiry::Expired);
+    assert!(matches!(context.session_state("front").await.unwrap(), mmdb::context::SessionState::Expired { .. }));
+}

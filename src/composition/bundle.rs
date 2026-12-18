@@ -559,7 +559,15 @@ async fn start_services<B: Bundle>(
     if compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
         && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
     {
-        start_memory_upkeep(&config, &store, &context, &llm_router, &tools, cleanup);
+        let guard = crate::runtime::session_purge::SessionEndGuard::new(
+            context.clone(),
+            store.clone(),
+            #[cfg(feature = "feature-work")]
+            work.as_ref().map(|services| services.runtime.clone()),
+            sessions.default_session().session_id().to_owned(),
+        );
+        let expirer = crate::runtime::session_purge::SessionExpirer::new(guard, sessions.clone(), session_sweeper.clone());
+        start_memory_upkeep(&config, &store, &context, &llm_router, &tools, expirer, cleanup);
     }
 
     let mut owned_cleanup = CompositionCleanup::new();
@@ -740,8 +748,8 @@ async fn start_memory(
     }))
 }
 
-/// The one background task that distills chat sessions into memories. It runs
-/// with distillation off too: it also expires idle sessions.
+/// The one background task that distills chat sessions into memories and
+/// expires idle ones. It runs with distillation off too, to expire them.
 #[cfg(feature = "feature-memory")]
 fn start_memory_upkeep(
     config: &AppConfig,
@@ -749,6 +757,7 @@ fn start_memory_upkeep(
     context: &Arc<ContextCoordinator>,
     router: &Arc<LlmRouter>,
     tools: &Arc<ToolRegistry>,
+    expirer: crate::runtime::session_purge::SessionExpirer,
     cleanup: &mut CompositionCleanup,
 ) {
     let upkeep = crate::memory::upkeep::MemoryUpkeep::new(
@@ -757,6 +766,7 @@ fn start_memory_upkeep(
         Arc::new(crate::memory::distill::LlmDistiller::new(router.clone())),
         tools.clone(),
         config.memory.clone(),
+        expirer,
     );
     let stop = tokio_util::sync::CancellationToken::new();
     cleanup.memory_upkeep = Some((stop.clone(), upkeep.spawn(stop)));

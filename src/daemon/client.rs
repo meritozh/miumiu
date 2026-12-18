@@ -386,6 +386,7 @@ impl DaemonClient {
                 conversations: Vec::new(),
                 tools: Vec::new(),
                 next_cursor: None,
+                expired_at_ts: None,
             };
             let mut cursor: Option<String> = None;
             let mut seen_cursors = std::collections::HashSet::new();
@@ -704,6 +705,7 @@ fn merge_session_page(snapshot: &mut SessionSnapshot, page: SessionSnapshot) -> 
         }
     }
     snapshot.tools.extend(page.tools);
+    snapshot.expired_at_ts = snapshot.expired_at_ts.or(page.expired_at_ts);
     Ok(())
 }
 

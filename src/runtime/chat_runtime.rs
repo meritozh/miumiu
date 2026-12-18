@@ -1284,7 +1284,7 @@ pub struct Runtime {
     paths: RuntimePaths,
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
-    session_runtime: Arc<SessionRuntime>,
+    pub(crate) session_runtime: Arc<SessionRuntime>,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     #[cfg(feature = "feature-work")]
     work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,

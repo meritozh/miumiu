@@ -11,6 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::harness::ledger::AttemptLedger;
 use crate::runtime::chat_runtime::Runtime;
+#[cfg(feature = "feature-memory")]
+use crate::runtime::chat_runtime::SessionRuntime;
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::graph::GraphStore;
 use crate::runtime::run::RunEngine;
@@ -88,6 +90,62 @@ impl SessionEndGuard {
         let graphs = GraphStore::new(self.store.clone()).unfinished_runs(session)?;
         blockers.extend(graphs.into_iter().map(|run| PurgeBlocker::GraphRun { run_id: run.run_id }));
         Ok(blockers)
+    }
+}
+
+/// What became of an attempt to expire a session.
+#[cfg(feature = "feature-memory")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Expiry {
+    Expired,
+    /// Something must end first; see [`SessionEndGuard`].
+    Blocked(Vec<PurgeBlocker>),
+    /// A turn is being admitted or runs in the live session.
+    Busy,
+    /// A record was written after the session was distilled.
+    Moved,
+}
+
+/// Expires idle chat sessions (M3 §5): it keeps the title and preview the
+/// session list shows, ends the session in mmdb and wakes the sweep of its
+/// originals. The memories taken from it stay.
+#[cfg(feature = "feature-memory")]
+pub(crate) struct SessionExpirer {
+    guard: SessionEndGuard,
+    sessions: Arc<SessionRuntime>,
+    sweeper: Arc<SessionSweeper>,
+}
+
+#[cfg(feature = "feature-memory")]
+impl SessionExpirer {
+    pub(crate) fn new(guard: SessionEndGuard, sessions: Arc<SessionRuntime>, sweeper: Arc<SessionSweeper>) -> Self {
+        Self { guard, sessions, sweeper }
+    }
+
+    /// Expires `session` unless something keeps it; with `covered`, only
+    /// while its position is still that one. The live session, if loaded,
+    /// admits no turn meanwhile and is dropped afterwards.
+    pub(crate) async fn expire(&self, session: &str, covered: Option<u64>) -> anyhow::Result<Expiry> {
+        let live = self.sessions.get_session(session).await;
+        let _history = match &live {
+            Some(live) => match live.try_lock_history() {
+                Some(guard) => Some(guard),
+                None => return Ok(Expiry::Busy),
+            },
+            None => None,
+        };
+        let blockers = self.guard.blockers(session).await?;
+        if !blockers.is_empty() {
+            return Ok(Expiry::Blocked(blockers));
+        }
+        self.guard.store.freeze_chat_session(session).await?;
+        if !self.guard.context.expire_session(session, covered).await? {
+            return Ok(Expiry::Moved);
+        }
+        drop(_history);
+        self.sessions.drop_session(session).await;
+        self.sweeper.wake();
+        Ok(Expiry::Expired)
     }
 }
 
@@ -181,6 +239,13 @@ impl SessionSweeper {
 }
 
 impl Runtime {
+    /// Expires idle sessions for the memory upkeep tests, as the composition
+    /// root wires it.
+    #[cfg(all(test, feature = "feature-memory"))]
+    pub(crate) fn session_expirer(&self) -> SessionExpirer {
+        SessionExpirer::new(self.session_end_guard(), self.session_runtime.clone(), self.session_sweeper.clone())
+    }
+
     fn session_end_guard(&self) -> SessionEndGuard {
         SessionEndGuard::new(
             self.context.clone(),

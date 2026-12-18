@@ -141,6 +141,7 @@ pub(super) async fn session_page(
             conversations: Vec::new(),
             tools: if cursor.is_none() { tools } else { Vec::new() },
             next_cursor: None,
+            expired_at_ts: None,
         };
         let budget = MAX_SESSION_PAGE_BYTES - 512;
         let mut used_bytes = serde_json::to_vec(&page)?.len();

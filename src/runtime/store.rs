@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use mmdb::context::SessionState;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore, StoreFormatDescriptor};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,18 @@ struct ChatSessionRecord {
     /// The session this one was forked from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     forked_from: Option<String>,
+    /// What the list showed of the session when its history expired: the
+    /// title, preview and counts came from that history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    frozen: Option<FrozenSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FrozenSummary {
+    title: String,
+    preview: String,
+    status: String,
+    turn_count: usize,
 }
 
 #[derive(Clone)]
@@ -228,6 +241,7 @@ impl RuntimeStore {
             created_at_ts: now,
             updated_at_ts: now,
             forked_from: None,
+            frozen: None,
         })
     }
 
@@ -275,36 +289,74 @@ impl RuntimeStore {
         Ok(turns)
     }
 
-    /// The chat sessions with a session record, in no particular order.
+    /// The chat sessions with a session record, each with when its record
+    /// last saw activity (ms), in no particular order.
     #[cfg(feature = "feature-memory")]
-    pub(crate) fn chat_session_ids(&self) -> anyhow::Result<Vec<String>> {
-        let mut ids = Vec::new();
+    pub(crate) fn chat_session_activity(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        let mut sessions = Vec::new();
         for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
             if self.is_chat_session(&record.session_id)? {
-                ids.push(record.session_id);
+                sessions.push((record.session_id, record.updated_at_ts));
             }
         }
-        Ok(ids)
+        Ok(sessions)
+    }
+
+    /// Keeps what the session list shows of a chat session before its
+    /// history expires; `updated_at_ts`, which orders the list, stays.
+    #[cfg(feature = "feature-memory")]
+    pub(crate) async fn freeze_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let Some(mut record) = self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())? else {
+            return Ok(());
+        };
+        let turns = self.history()?.conversation(session_id).await?;
+        let shown = summarize_session(session_id, Some(record.clone()), &turns);
+        record.frozen = Some(FrozenSummary {
+            title: shown.title,
+            preview: shown.preview,
+            status: shown.status,
+            turn_count: shown.turn_count,
+        });
+        self.put_state(NS_CHAT_SESSIONS, session_id.as_bytes(), &record)
     }
 
     /// Chat sessions, most recently active first. The session record orders the
-    /// list; title, preview, count and status come from each listed session's history.
+    /// list; title, preview, count and status come from each listed session's
+    /// history, or for an expired session from what was frozen before it expired.
     pub async fn list_chat_sessions(&self, limit: usize) -> anyhow::Result<Vec<ChatSessionSummary>> {
         let history = self.history()?;
         let mut records = Vec::new();
         for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
-            if self.is_chat_session(&record.session_id)? && !history.is_purged(&record.session_id).await? {
-                records.push(record);
+            if !self.is_chat_session(&record.session_id)? {
+                continue;
+            }
+            match history.session_state(&record.session_id).await? {
+                SessionState::Purged { .. } => {}
+                state => records.push((record, state)),
             }
         }
-        records.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ts));
+        records.sort_by_key(|(s, _)| std::cmp::Reverse(s.updated_at_ts));
         records.truncate(limit);
         let mut sessions = Vec::with_capacity(records.len());
-        for record in records {
-            let turns = history.conversation(&record.session_id).await?;
-            sessions.push(summarize_session(&record.session_id.clone(), Some(record), &turns));
+        for (record, state) in records {
+            sessions.push(self.summary_in(&history, record.session_id.clone(), Some(record), state).await?);
         }
         Ok(sessions)
+    }
+
+    /// A session as listed in `state`, which is not `Purged`.
+    async fn summary_in(
+        &self,
+        history: &crate::runtime::context::ContextCoordinator,
+        session_id: String,
+        rec: Option<ChatSessionRecord>,
+        state: SessionState,
+    ) -> anyhow::Result<ChatSessionSummary> {
+        if let SessionState::Expired { at_ms } = state {
+            return Ok(expired_summary(&session_id, rec, at_ms));
+        }
+        let turns = history.conversation(&session_id).await?;
+        Ok(summarize_session(&session_id, rec, &turns))
     }
 
     pub async fn get_conversation_turn(&self, session_id: &str, run_id: &str) -> anyhow::Result<Option<ConversationTurnRecord>> {
@@ -423,15 +475,24 @@ impl RuntimeStore {
 
     /// A chat session as listed; `None` for one unknown or purged.
     pub async fn get_chat_session_summary(&self, session_id: &str) -> anyhow::Result<Option<ChatSessionSummary>> {
-        if !self.is_chat_session(session_id)? || self.history()?.is_purged(session_id).await? {
+        if !self.is_chat_session(session_id)? {
             return Ok(None);
         }
+        let history = self.history()?;
+        let state = history.session_state(session_id).await?;
         let rec: Option<ChatSessionRecord> = self.get_state(NS_CHAT_SESSIONS, session_id.as_bytes())?;
-        let turns = self.history()?.conversation(session_id).await?;
-        if rec.is_none() && turns.is_empty() {
-            return Ok(None);
+        match state {
+            SessionState::Purged { .. } => Ok(None),
+            SessionState::Expired { .. } if rec.is_none() => Ok(None),
+            SessionState::Expired { .. } => Ok(Some(self.summary_in(&history, session_id.to_owned(), rec, state).await?)),
+            SessionState::Active => {
+                let turns = history.conversation(session_id).await?;
+                if rec.is_none() && turns.is_empty() {
+                    return Ok(None);
+                }
+                Ok(Some(summarize_session(session_id, rec, &turns)))
+            }
         }
-        Ok(Some(summarize_session(session_id, rec, &turns)))
     }
 
     pub async fn create_session_metadata(
@@ -503,7 +564,10 @@ impl RuntimeStore {
         {
             return Ok(false);
         }
-        self.clear_session_entries_only(session_id).await?;
+        // An expired session has no view left to clear, and takes no record.
+        if self.history()?.session_state(session_id).await? == SessionState::Active {
+            self.clear_session_entries_only(session_id).await?;
+        }
         self.state.apply(
             NS_CHAT_SESSIONS,
             vec![StateMutation::Delete {
@@ -590,6 +654,7 @@ impl RuntimeStore {
                 created_at_ts: now,
                 updated_at_ts: now,
                 forked_from: Some(source_session.to_owned()),
+                frozen: None,
             },
         )?;
         self.get_chat_session_summary(&new_session_id)
@@ -636,6 +701,39 @@ impl RuntimeStore {
             .map(|e| serde_json::from_value(e.value))
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
+    }
+}
+
+/// An expired session as listed: what was frozen before its history expired,
+/// under the title it has been renamed to since, if any.
+fn expired_summary(session_id: &str, rec: Option<ChatSessionRecord>, at_ms: i64) -> ChatSessionSummary {
+    let rec = rec.unwrap_or_else(|| ChatSessionRecord {
+        session_id: session_id.to_owned(),
+        title: None,
+        project_id: None,
+        source: "chat".into(),
+        created_at_ts: 0,
+        updated_at_ts: 0,
+        forked_from: None,
+        frozen: None,
+    });
+    let frozen = rec.frozen.clone().unwrap_or_else(|| FrozenSummary {
+        title: session_id.to_owned(),
+        preview: String::new(),
+        status: "idle".into(),
+        turn_count: 0,
+    });
+    ChatSessionSummary {
+        session_id: session_id.to_owned(),
+        title: rec.title.filter(|t| !t.trim().is_empty()).unwrap_or(frozen.title),
+        preview: frozen.preview,
+        source: rec.source,
+        status: frozen.status,
+        turn_count: frozen.turn_count,
+        created_at_ts: rec.created_at_ts,
+        updated_at_ts: rec.updated_at_ts,
+        project_id: rec.project_id,
+        expired_at_ts: Some(at_ms.max(0) as u64),
     }
 }
 
@@ -687,6 +785,7 @@ fn summarize_session(
         created_at_ts,
         updated_at_ts,
         project_id,
+        expired_at_ts: None,
     }
 }
 

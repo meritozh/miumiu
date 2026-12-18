@@ -62,6 +62,28 @@ impl ContextCoordinator {
         .await
     }
 
+    /// Expires a session in mmdb: its originals become unreadable at once and
+    /// a sweep of its payloads is due; its records, sources and the memories
+    /// taken from it stay. With `covered`, only while the session's position
+    /// is still that one (nothing was written since it was distilled).
+    /// Whether it expired; refused with `TurnStillOpen` while a turn is open.
+    #[cfg(feature = "feature-memory")]
+    pub(crate) async fn expire_session(&self, session: &str, covered: Option<u64>) -> anyhow::Result<bool> {
+        let owned = session.to_owned();
+        let expired = self
+            .call(self.access(None, Actor::System), move |store| {
+                if let Some(position) = covered {
+                    if store.history_position(&owned)? != position {
+                        return Ok(false);
+                    }
+                }
+                store.expire_session(&owned).map(|_| true)
+            })
+            .await?;
+        self.session_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        Ok(expired)
+    }
+
     /// Purges a session in mmdb: its records and every memory taken from it
     /// become unavailable at once, and a sweep of its payloads is due.
     /// Refused with `TurnStillOpen` while a turn is open in it.

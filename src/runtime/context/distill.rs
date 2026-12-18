@@ -20,7 +20,7 @@ pub(crate) struct DistillActivity {
     pub settled: u64,
     /// Chat turns that closed after the watermark, up to `settled`.
     pub closed_chat_turns: usize,
-    /// When the last record was written; `None` with nothing past the watermark.
+    /// When the session's last record was written; `None` without records.
     pub last_record_ms: Option<i64>,
 }
 
@@ -77,6 +77,8 @@ impl ContextCoordinator {
             let position = store.history_position(&session)?;
             let mut activity = DistillActivity { position, settled: after, closed_chat_turns: 0, last_record_ms: None };
             if position <= after {
+                let last = store.history(&session, position.saturating_sub(1), 1)?.entries.into_iter().next();
+                activity.last_record_ms = last.map(|header| header.recorded_at_ms);
                 return Ok(activity);
             }
             let mut turns = HashMap::new();

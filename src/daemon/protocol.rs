@@ -250,6 +250,9 @@ pub struct SessionSnapshot {
     pub tools: Vec<crate::agent::types::AgentTool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
+    /// When the session's history expired (ms): it opens empty and takes no message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at_ts: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]

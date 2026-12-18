@@ -78,6 +78,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
   - `distill.turns`（默认 `32`，`1..=1000`）：上次提炼之后关闭的聊天轮次满这么多个就提炼，不等闲置；
   - `decayAfterDays`（默认 `90`，`0..=3650`，`0` 表示不过期）：会话闲置这么多天后过期，历史原文删除。
+- **会话列表与过期**：会话列表（`/v1/bootstrap` 的 `sessions`、会话列表事件）的每一项带 `expired_at_ts`（毫秒，未过期时没有这个字段）。过期的会话照常列出，标题、预览、轮次数与状态是过期前固定下来的（之后改名仍然生效）；`GET /v1/sessions/{id}` 返回空的 `conversations` 与 `tools`，带 `expiredAtTs`；向它发消息、清空、截断重提、直接调用工具与 `POST /v1/sessions/{id}/fork` 返回 409；`DELETE /v1/sessions/{id}` 只把它从列表移除。已清除的会话不再列出，返回 404。
 - `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录中的 `workspace/`（默认 `~/.miumiu/workspace`），不再使用 daemon 进程的当前目录。
 - `mcp.servers` 按名称声明 MCP 服务器，字段决定传输方式：带 `command` 的条目以 stdio 子进程启动（可选 `args`、`env`、`cwd`），带 `url` 的条目经 Streamable HTTP 连接（可选 `headers`，每个请求都会带上）。一个条目不能同时带两类字段，也不接受其它键；可以像 `.mcp.json` 那样带 `"type": "stdio"` 或 `"type": "http"`，但要与字段一致。`url` 须是 `http://` 或 `https://` 绝对地址，加载配置时校验。stdio 子进程不继承 daemon 的环境变量，只拿到 `env` 中声明的变量（需要 `PATH` 时也写在这里）。
 
