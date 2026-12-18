@@ -51,9 +51,9 @@ pub struct HarnessSelection {
     pub read_only: bool,
     pub approve_writes: bool,
     pub disclose_history: bool,
-    pub disclose_preferences: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preference_sources: Vec<mmdb::context::RecordPin>,
+    /// Let an external agent see the owner's standing orders. Personal
+    /// memories are never disclosed to one.
+    pub disclose_standing_orders: bool,
     pub workspace: Option<PathBuf>,
 }
 

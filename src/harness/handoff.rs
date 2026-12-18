@@ -69,7 +69,7 @@ impl AttemptScope {
         decision: &RoutingDecision,
         package: &Package,
         external: bool,
-        preferences_digest: Option<String>,
+        standing_orders_digest: Option<String>,
     ) -> Result<()> {
         self.run = Some(req.run.clone());
         self.external_driver = external;
@@ -78,8 +78,8 @@ impl AttemptScope {
         self.sources = package.sources.clone();
         self.epoch = package.epoch;
         self.disclose_history = req.selection.disclose_history;
-        self.disclose_preferences = req.selection.disclose_preferences;
-        self.preferences_digest = preferences_digest;
+        self.disclose_standing_orders = req.selection.disclose_standing_orders;
+        self.standing_orders_digest = standing_orders_digest;
         self.workspace = decision.workspace.clone();
         self.work = req.run.work;
         self.spec_revision = req.work.map(|w| w.spec_revision);

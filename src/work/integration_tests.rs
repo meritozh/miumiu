@@ -185,6 +185,12 @@ fn ready_order_work_context_and_intake_boundaries() {
     let mut origin = create_request(&f);
     origin.spec.web_origins = vec!["https://example.com/path".into()];
     assert!(rt.create(features(), origin).is_err());
+    // Work never discloses the owner's standing orders or chat history to an external agent.
+    for disclose in [(true, false), (false, true)] {
+        let mut request = create_request(&f);
+        (request.spec.harness.disclose_standing_orders, request.spec.harness.disclose_history) = disclose;
+        assert!(matches!(rt.create(features(), request), Err(WorkError::Invalid(message)) if message.contains("standing orders")));
+    }
 }
 
 #[tokio::test]

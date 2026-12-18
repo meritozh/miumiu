@@ -29,15 +29,9 @@ pub struct SelectionArgs {
     /// Include currently visible and authorized conversation history.
     #[arg(long)]
     disclose_history: bool,
-    /// Include personal instructions and approved memory evidence.
+    /// Include your standing orders (personal memories are never disclosed).
     #[arg(long)]
-    disclose_preferences: bool,
-    /// Disclose this exact personal memory RecordPin (JSON); repeat for multiple pins.
-    #[arg(long="preference-source",value_parser=parse_pin)]
-    preference_sources: Vec<mmdb::context::RecordPin>,
-}
-fn parse_pin(input: &str) -> Result<mmdb::context::RecordPin, String> {
-    serde_json::from_str(input).map_err(|e| e.to_string())
+    disclose_standing_orders: bool,
 }
 impl SelectionArgs {
     fn selection(self) -> HarnessSelection {
@@ -47,8 +41,7 @@ impl SelectionArgs {
             workspace: self.checkout,
             approve_writes: self.approve_writes,
             disclose_history: self.disclose_history,
-            disclose_preferences: self.disclose_preferences || !self.preference_sources.is_empty(),
-            preference_sources: self.preference_sources,
+            disclose_standing_orders: self.disclose_standing_orders,
             ..Default::default()
         }
     }

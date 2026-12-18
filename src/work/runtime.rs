@@ -552,12 +552,9 @@ impl WorkRuntime {
             }
             *root = path;
         }
-        if spec.harness.disclose_history
-            || spec.harness.disclose_preferences
-            || !spec.harness.preference_sources.is_empty()
-        {
+        if spec.harness.disclose_history || spec.harness.disclose_standing_orders {
             return Err(WorkError::Invalid(
-                "Work cannot disclose personal chat history or preferences",
+                "Work cannot disclose personal chat history or standing orders",
             ));
         }
         for origin in &mut spec.web_origins {

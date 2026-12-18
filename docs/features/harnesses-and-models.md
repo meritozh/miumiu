@@ -13,6 +13,7 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 | `claude-code` | 通过 stdio 驱动 `@anthropic-ai/claude-agent-sdk` `0.3.337` 适配器（清单见 `src/harness/drivers/claude-sdk/package.json`），复用同一宿主 Git broker。需配置 `MIUMIU_CLAUDE_SDK_DIR`（指向固定 Node 依赖的绝对路径）及 daemon 的 Anthropic 凭据。 |
 
 - **路由优先级**：自动选择按“会话偏好 -> 启用的 `harnessAdvisor` 建议 -> 近期成功记录 -> `builtin` 默认”依次决定；`disabledHarnesses` 可禁用指定外部适配器。
+- **披露给外部 agent 的内容**：外部适配器只拿到本轮问题与工作区；`--disclose-history` 另外带上最近可见的对话，`--disclose-standing-orders` 带上 standing orders。个人记忆与知识记忆从不发给外部 agent（记忆只在内置驱动的请求里注入）；Work 两样都不披露。
 - **只读审阅与预算门控**：外部适配器用于只读代码审阅；若请求要求的硬预算超出适配器可强制执行的范围，记录阻塞决策而不放行。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
 - **队列、纠偏、交接与恢复**：
   - 排队的 `Followup` 启动新轮次；`Steer` 可进入下一个符合条件的原生执行步，回执记录消费各输入的确切步次。

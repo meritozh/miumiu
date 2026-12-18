@@ -61,7 +61,7 @@ pub struct HarnessGrantView {
     pub read_only: bool,
     pub approve_writes: bool,
     pub disclose_history: bool,
-    pub disclose_preferences: bool,
+    pub disclose_standing_orders: bool,
     pub checkout_revision: Option<String>,
     pub workspace: Option<std::path::PathBuf>,
 }
@@ -89,7 +89,7 @@ impl HarnessRunView {
                 read_only: a.scope.read_only,
                 approve_writes: a.scope.approve_writes,
                 disclose_history: a.scope.disclose_history,
-                disclose_preferences: a.scope.disclose_preferences,
+                disclose_standing_orders: a.scope.disclose_standing_orders,
                 checkout_revision: a.scope.checkout_revision,
                 workspace: a.scope.workspace,
             });

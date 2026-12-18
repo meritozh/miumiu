@@ -78,41 +78,9 @@ impl Package {
             messages.reverse();
         }
         let question = content_parts_text(canonical);
-        ensure!(
-            selection.preference_sources.len() <= 8
-                && (selection.preference_sources.is_empty() || selection.disclose_preferences),
-            "invalid personal memory disclosure grant"
-        );
-        let mut memory = Vec::new();
-        let access = owner.access(Some(&context.run), mmdb::Actor::Assistant);
-        for pin in &selection.preference_sources {
-            ensure!(
-                pin.record.owner == access.owner
-                    && pin.record.kind == mmdb::context::RecordKind::Object,
-                "personal preference must reference an owned memory object"
-            );
-            let pin = pin.clone();
-            let (header, page) = owner
-                .call(access.clone(), move |store| {
-                    let header = store.inspect_header(&pin)?;
-                    let page = store.read_payload(&pin, 0, 4096)?;
-                    Ok((header, page))
-                })
-                .await?;
-            let now = chrono::Utc::now().timestamp_millis();
-            ensure!(
-                header.scope == mmdb::Scope::Personal
-                    && page.next_offset.is_none()
-                    && header.temporal.valid_from_ms.is_none_or(|v| v <= now)
-                    && header.temporal.valid_to_ms.is_none_or(|v| v > now),
-                "personal preference scope, time or size exceeds the disclosure grant"
-            );
-            memory.push(json!({"source":header.pin,"value":std::str::from_utf8(&page.bytes)?}));
-            sources.push(header.pin);
-        }
-        let preferences = selection.disclose_preferences.then_some(orders);
+        let standing_orders = selection.disclose_standing_orders.then_some(orders);
         let prompt = serde_json::to_string(
-            &json!({"task":question,"standing_instructions":preferences,"personal_preferences":memory,"previous_visible_messages":messages}),
+            &json!({"task":question,"standing_instructions":standing_orders,"previous_visible_messages":messages}),
         )?;
         ensure!(
             prompt.len() <= 192 * 1024,

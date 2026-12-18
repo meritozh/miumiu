@@ -379,3 +379,29 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
         Some(topic_ws.canonicalize().unwrap().as_path())
     );
 }
+
+/// An external agent sees the standing orders only when they are disclosed,
+/// and never a memory.
+#[tokio::test]
+async fn external_package_discloses_standing_orders_only_when_granted_and_never_memories() {
+    use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
+    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
+    let context = crate::runtime::context::ContextCoordinator::new(database, store).unwrap();
+    let body = MemoryBody { class: MemoryClass::Personal, text: "the owner lives in Lyon".into(), origin: MemoryOrigin::Owner };
+    context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
+        .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
+    let run = RunContext::chat("external-disclosure", &crate::features::standard_snapshot());
+    let record = crate::runtime::conversation::ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Chat, "review this");
+    let canonical = vec![ChatContentPart::text("review this")];
+    let turn = context.begin_turn(run, canonical.clone(), record, None).await.unwrap();
+    const ORDERS: &str = "Standing orders: answer in French";
+    for disclose in [false, true] {
+        let selection = HarnessSelection { disclose_standing_orders: disclose, ..Default::default() };
+        let package = super::disclosure::Package::chat(&turn, &selection, ORDERS, &canonical).await.unwrap();
+        let prompt: serde_json::Value = serde_json::from_str(&package.prompt).unwrap();
+        assert_eq!(prompt["standing_instructions"].as_str(), disclose.then_some(ORDERS));
+        assert!(prompt.get("personal_preferences").is_none() && !package.prompt.contains("Lyon"));
+    }
+}

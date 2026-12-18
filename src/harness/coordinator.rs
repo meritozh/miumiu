@@ -335,8 +335,8 @@ impl AttemptCoordinator {
                     if last.decision.selected.as_deref() == Some(id)
                         && last.decision.profile_rev == decision.profile_rev
                         && last.scope.epoch == package.epoch
-                        && last.scope.preferences_digest == self.orders_digest(&req.selection)
-                        && last.scope.disclose_preferences == req.selection.disclose_preferences
+                        && last.scope.standing_orders_digest == self.orders_digest(&req.selection)
+                        && last.scope.disclose_standing_orders == req.selection.disclose_standing_orders
                         && last.scope.sources.iter().all(|p| package.sources.contains(p))
                     {
                         resume = last.native.clone();
@@ -918,7 +918,7 @@ impl AttemptCoordinator {
     }
 
     fn orders_digest(&self, select: &HarnessSelection) -> Option<String> {
-        select.disclose_preferences.then(|| blake3::hash(self.standing_orders.as_bytes()).to_hex().to_string())
+        select.disclose_standing_orders.then(|| blake3::hash(self.standing_orders.as_bytes()).to_hex().to_string())
     }
 
     fn should_stop(&self, req: &TurnRequest<'_>, key: &AttemptKey) -> Result<bool> {
