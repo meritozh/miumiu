@@ -79,6 +79,21 @@ pub(super) async fn sessions<M>(
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
+    sessions_over(f, work, context, tools, ledger, model, Vec::new()).await
+}
+/// `sessions` whose harness also routes over `others`.
+pub(super) async fn sessions_over<M>(
+    f: &Fixture,
+    work: &Arc<WorkRuntime>,
+    context: Arc<ContextCoordinator>,
+    tools: Arc<ToolRegistry>,
+    ledger: crate::harness::ledger::AttemptLedger,
+    model: M,
+    others: Vec<Arc<dyn crate::harness::HarnessDriver>>,
+) -> crate::runtime::chat_runtime::SessionRuntime
+where
+    M: miumiu_contracts::model::ModelClient + Clone + 'static,
+{
     let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
     let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
@@ -86,7 +101,7 @@ where
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
     let builtin = crate::harness::BuiltinDriver::new(ledger.clone(), router.clone(), &crate::features::standard_snapshot());
-    let drivers = crate::harness::Drivers::new(Arc::new(builtin), [], &[]).unwrap();
+    let drivers = crate::harness::Drivers::new(Arc::new(builtin), others, &[]).unwrap();
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, drivers, Default::default(), &crate::features::standard_snapshot(), false, String::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);

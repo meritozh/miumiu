@@ -586,6 +586,110 @@ async fn an_external_answer_on_a_git_checkout_reaches_its_round_as_the_report() 
     reopened.submit(&attempt.key.attempt_id, &draft).await.unwrap();
 }
 
+/// A valid report of `input`'s round on `git_checkout_request`'s checkout,
+/// citing value.txt.
+fn checkout_answer(input: &crate::runtime::execution::ExecutionInput) -> String {
+    let [(requirement, _)] = input.requirements.iter().collect::<Vec<_>>()[..] else { panic!("{:?}", input.requirements) };
+    let processed: Vec<_> = input.inputs.iter().map(|i| i.input_id).collect();
+    json!({
+        "summary": "value.txt is the pinned text",
+        "processed_inputs": processed,
+        "artifacts": [{"requirement": requirement, "body": "The committed value is the pinned text.", "paths": ["value.txt"]}],
+    })
+    .to_string()
+}
+
+/// A read-only round on a Git checkout runs on a driver outside the daemon,
+/// which commits to the checkout before it answers. The answer no longer
+/// describes the commit the attempt was admitted on, so the attempt fails and
+/// the round gets no report.
+#[tokio::test]
+async fn an_external_answer_after_its_checkout_moved_fails_without_a_report() {
+    use crate::harness::{fake::{Ending, FakeDriver, Script, Step}, ledger::AttemptPhase};
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let (repo, commit, mut req) = git_checkout_request(&f);
+    // An unmetered driver keeps no hard budget.
+    (req.spec.budget, req.spec.harness.fixed) = (WorkBudget::default(), Some("fake".into()));
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let tools = Arc::new(ToolRegistry::new());
+    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+    let moved = Step::Act(Box::new(move || {
+        std::fs::write(repo.join("other.txt"), "moved\n").unwrap();
+        isolated_git(&repo, &["add", "other.txt"]);
+        isolated_git(&repo, &["commit", "-qm", "moved"]);
+    }));
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept, moved], ending: Ending::Answer(checkout_answer(&input)) }]));
+    let ledger = super::execution_tests::ledger(&f);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let model = MockModel::from_stream_turns(Vec::new());
+    let sessions = super::execution_tests::sessions_over(&f, &rt, context, tools, ledger.clone(), model, vec![fake.clone()]).await;
+    let _ = sessions.run_work(start).await;
+
+    let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.scope.checkout_revision.as_deref()), (Some("fake"), Some(commit.as_str())));
+    let report = attempt.report.unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Failed);
+    assert!(report.error.as_deref().is_some_and(|e| e.contains("checkout changed since dispatch")), "{:?}", report.error);
+    assert!(report.work_proposal.is_none());
+    let proposal: Option<ReportProposal> = rt.store.get(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
+    assert!(proposal.is_none());
+}
+
+/// A restart left a round's attempt on a driver outside the daemon awaiting
+/// reconciliation, and the driver reports the answer it gave. The answer
+/// settles into the round's report only while the owner `reopen` rebuilds
+/// still authorizes the checkout the attempt ran on; for an attempt on
+/// another directory it stays undecided.
+#[tokio::test]
+async fn a_recovered_answer_settles_only_on_the_checkout_its_reopened_owner_covers() {
+    use crate::harness::{fake::{Ending, FakeDriver}, ledger::{AttemptPhase, AttemptScope}, RoutingDecision};
+    for covered in [true, false] {
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let (repo, commit, req) = git_checkout_request(&f);
+        let id = rt.create(features(), req).unwrap().work_id;
+        let input = super::execution_tests::reserve(&f, id);
+        let tools = Arc::new(ToolRegistry::new());
+        let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+        let _context = super::execution_tests::deliver(&f, &start).await;
+        let workspace = if covered { repo.clone() } else { f.dir.path().canonicalize().unwrap() };
+        let decision = RoutingDecision {
+            policy_version: 1,
+            host: "local".into(),
+            advice: None,
+            selected: Some("fake".into()),
+            reason: "fixed".into(),
+            candidates: vec![],
+            workspace: Some(workspace.clone()),
+            profile_rev: Some("fake-rev".into()),
+        };
+        let scope = AttemptScope { external_driver: true, read_only: true, checkout_revision: Some(commit.clone()), workspace: Some(workspace), ..Default::default() };
+        let ledger = super::execution_tests::ledger(&f);
+        let attempt = ledger.dispatch(&input.run, None, decision.clone(), scope).unwrap();
+        ledger.accepted(&attempt.key, Some(FakeDriver::binding(&attempt.key, &decision))).unwrap();
+        let [recovered] = &ledger.recover().unwrap()[..] else { panic!("one attempt was open") };
+        assert_eq!(recovered.phase, AttemptPhase::NeedsReconciliation);
+        let fake = Arc::new(FakeDriver::new("fake", []));
+        fake.observes(Ending::Answer(checkout_answer(&input)));
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let model = MockModel::from_stream_turns(Vec::new());
+        let sessions = super::execution_tests::sessions_over(&f, &rt, context, tools, ledger.clone(), model, vec![fake]).await;
+
+        let now = ledger.current(&input.run.run_id).unwrap().unwrap();
+        if covered {
+            assert_eq!(now.phase, AttemptPhase::Settled);
+            assert!(now.report.unwrap().work_proposal.is_some());
+        } else {
+            assert_eq!(now.phase, AttemptPhase::NeedsReconciliation);
+            let refused = sessions.harness().refresh_observation(&attempt.key).await.unwrap_err();
+            assert_eq!(refused.to_string(), "Work grant no longer covers original checkout");
+            assert_eq!(ledger.current(&input.run.run_id).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation);
+        }
+    }
+}
+
 #[cfg(feature = "feature-workspace-write")]
 mod b1 {
     use super::*;

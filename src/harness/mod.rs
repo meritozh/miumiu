@@ -21,4 +21,6 @@ pub(crate) use coordinator::TurnRequest;
 pub use routing::{Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision};
 
 #[cfg(test)]
+pub(crate) mod fake;
+#[cfg(test)]
 mod tests;

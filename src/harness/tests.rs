@@ -687,6 +687,11 @@ fn capture_router(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> Arc<c
 }
 
 async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> ChatSessions {
+    chat_sessions_over(model, Vec::new()).await
+}
+
+/// `chat_sessions` routing over `others` besides the builtin.
+async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>, others: Vec<Arc<dyn super::HarnessDriver>>) -> ChatSessions {
     use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
@@ -705,7 +710,7 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
     let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let drivers = test_drivers(&ledger, router.clone(), Vec::new(), &[]);
+    let drivers = test_drivers(&ledger, router.clone(), others, &[]);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
@@ -1313,4 +1318,216 @@ fn the_registry_refuses_a_driver_whose_traits_disagree() {
         assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &["odd".into()])), reason);
     }
     assert!(super::Drivers::new(driver("builtin", local), [driver("reviewer", remote)], &[]).is_ok());
+}
+
+/// A chat session whose turns may run on `fake`, beside the builtin answering
+/// from `model`.
+async fn sessions_with_fake(fake: &Arc<super::fake::FakeDriver>, model: crate::llm::providers::mock::MockModel) -> ChatSessions {
+    chat_sessions_over(Arc::new(model), vec![fake.clone()]).await
+}
+
+/// Asks `asked` in a new session `session`, as a read-only turn fixed on the fake.
+async fn ask_the_fake(f: &ChatSessions, session: &str, asked: &str) -> anyhow::Result<()> {
+    let session = f.sessions.try_create_session(session).await.unwrap();
+    let parts = vec![ChatContentPart::text(asked)];
+    let mut prepared = session.prepare_turn_with_attachments(asked, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { fixed: Some("fake".into()), read_only: true, ..Default::default() });
+    Box::pin(session.run_test_prepared(prepared, parts)).await
+}
+
+/// The current attempt of the one run in `session`.
+fn attempt_in(f: &ChatSessions, session: &str) -> super::ledger::AttemptRecord {
+    let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == session).expect("the session ran a turn");
+    f.harness.ledger().current(&run.run_id).unwrap().expect("the run has an attempt")
+}
+
+/// The assistant messages of the one turn in `session`, and its status.
+async fn answered_in(f: &ChatSessions, session: &str) -> (Vec<String>, crate::runtime::conversation::ConversationStatus) {
+    use crate::runtime::conversation::ConversationItemContent;
+    let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == session).unwrap();
+    let turn = f.context.runtime.get_conversation_turn(session, &run.run_id).await.unwrap().unwrap();
+    let texts = turn.items.into_iter().filter_map(|item| match item.content {
+        ConversationItemContent::AssistantMessage { text } => Some(text),
+        _ => None,
+    });
+    (texts.collect(), turn.status)
+}
+
+/// What a test does while the fake waits at its `Pause`, before letting it go on.
+async fn while_paused<T>(fake: &super::fake::FakeDriver, turn: impl std::future::Future<Output = T>, meanwhile: impl std::future::Future<Output = ()>) -> T {
+    let pause = async {
+        fake.reached.notified().await;
+        meanwhile.await;
+        fake.resume.notify_one();
+    };
+    // The turn's future is large; on the heap it leaves the test thread's stack alone.
+    let (out, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), Box::pin(async { tokio::join!(Box::pin(turn), pause) }))
+        .await
+        .expect("the attempt ends once the fake goes on");
+    out
+}
+
+fn control(attempt: &super::ledger::AttemptRecord, id: &str, action: ControlAction) -> ControlCommand {
+    ControlCommand { command_id: id.into(), control_revision: attempt.control_revision, action }
+}
+
+/// An answer a driver outside the daemon gives is kept as the attempt's
+/// answer and projected into the turn, with the usage it reported; the driver
+/// was given the disclosed package, which carries the owner's words.
+#[tokio::test]
+async fn an_answer_from_a_driver_outside_the_daemon_is_projected_into_its_turn() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let script = Script { steps: vec![Step::Accept, Step::Usage { input_tokens: 3, output_tokens: 4 }], ending: Ending::Answer("the fake's review".into()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "answered", "review this change").await.unwrap();
+
+    let attempt = attempt_in(&f, "answered");
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.phase), (Some("fake"), AttemptPhase::Settled));
+    let report = attempt.report.unwrap();
+    let usage = report.usage.unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (3, 4));
+    assert_eq!(f.harness.ledger().read_artifact(&report.artifact.unwrap()).unwrap(), "the fake's review");
+    let (answers, status) = answered_in(&f, "answered").await;
+    assert_eq!((answers, status), (vec!["the fake's review".to_owned()], crate::runtime::conversation::ConversationStatus::Completed));
+    let runs = fake.runs.lock().unwrap();
+    assert!(runs[0].prompt.contains("review this change") && !runs[0].stopped, "{}", runs[0].prompt);
+}
+
+/// A driver that never started its turn fails the attempt as not started and
+/// frees its leases.
+#[tokio::test]
+async fn a_driver_that_never_started_fails_its_attempt_as_not_started() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script};
+    let ending = Ending::Outcome(DriverOutcome::NotStarted { reason: "the fake could not start".into() });
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: Vec::new(), ending }]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let error = ask_the_fake(&f, "unstarted", "review this change").await.unwrap_err();
+    assert!(error.to_string().contains("the fake could not start"), "{error}");
+
+    let attempt = attempt_in(&f, "unstarted");
+    let report = attempt.report.unwrap();
+    assert_eq!((attempt.phase, report.not_started, report.error.as_deref()), (AttemptPhase::Failed, true, Some("the fake could not start")));
+    assert!(f.harness.ledger().unresolved().unwrap().is_empty());
+}
+
+/// An attempt whose driver cannot tell what became of its turn awaits
+/// reconciliation and keeps its session's lease: no other attempt of the
+/// session may dispatch.
+#[tokio::test]
+async fn an_attempt_left_for_reconciliation_keeps_its_lease() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let ending = Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() });
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept], ending }]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "unsettled", "review this change").await.unwrap_err();
+
+    let attempt = attempt_in(&f, "unsettled");
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::NeedsReconciliation, Some("the fake lost its process")));
+    let open: Vec<_> = f.harness.ledger().unresolved().unwrap().into_iter().map(|a| a.key).collect();
+    assert_eq!(open, [attempt.key.clone()]);
+    let error = f.harness.ledger().dispatch(&run_ctx("next", "unsettled"), None, decision_builtin(), scope_ws(None, true)).unwrap_err();
+    assert_eq!(error.downcast_ref::<LeaseConflict>().unwrap().reason, "session_busy");
+}
+
+/// Stopping an attempt cancels its driver's stop, and the attempt ends as
+/// the driver reports.
+#[tokio::test]
+async fn stopping_an_attempt_cancels_its_drivers_stop() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let script = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let cancel = async {
+        let attempt = attempt_in(&f, "stopped");
+        let receipt = f.harness.control(&attempt.key, &control(&attempt, "stop-the-fake", ControlAction::Cancel)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    while_paused(&fake, ask_the_fake(&f, "stopped", "review this change"), cancel).await.unwrap_err();
+
+    let attempt = attempt_in(&f, "stopped");
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("cancelled by driver")));
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+}
+
+/// An answer given after the disclosure it was made from lost its authority
+/// (any source anywhere became unavailable) settles as cancelled, and nothing
+/// of it reaches the turn.
+#[tokio::test]
+async fn an_answer_settles_as_cancelled_once_its_disclosure_changed() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let fake = Arc::new(FakeDriver::new("fake", []));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let elsewhere = RunContext::chat("elsewhere", &crate::features::standard_snapshot());
+    let record = crate::runtime::conversation::ConversationTurnRecord::new("elsewhere", &elsewhere.run_id, RunKind::Chat, "unrelated");
+    let unrelated = f.context.begin_turn(elsewhere, vec![ChatContentPart::text("unrelated")], record, None).await.unwrap();
+    // While the attempt runs, a message of another session is withdrawn.
+    let (database, access, pin) = (f.context.database.clone(), f.context.access(None, mmdb::Actor::User), unrelated.user.pin.clone());
+    let withdraw = Step::Act(Box::new(move || {
+        database.context(access).unwrap().retract(mmdb::OperationId::new(), pin).unwrap();
+    }));
+    fake.push(Script { steps: vec![Step::Accept, withdraw], ending: Ending::Answer("a stale review".into()) });
+    ask_the_fake(&f, "stale", "review this change").await.unwrap_err();
+
+    let attempt = attempt_in(&f, "stale");
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("disclosure changed before settlement")));
+    assert!(answered_in(&f, "stale").await.0.is_empty());
+}
+
+/// After a restart, an answer observed for an attempt left in reconciliation
+/// settles only while the sources that authorized it are still available:
+/// one whose owner's message was withdrawn meanwhile is cancelled.
+#[tokio::test]
+async fn an_observed_answer_settles_only_while_its_sources_authorize_it() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let lost = || Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost(), lost()]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "kept", "review this change").await.unwrap_err();
+    ask_the_fake(&f, "withdrawn", "review that change").await.unwrap_err();
+    let withdrawn = attempt_in(&f, "withdrawn");
+    let store = f.context.database.context(f.context.access(None, mmdb::Actor::User)).unwrap();
+    store.retract(mmdb::OperationId::new(), withdrawn.scope.sources[0].clone()).unwrap();
+    fake.observes(Ending::Answer("the recovered review".into()));
+
+    let kept = attempt_in(&f, "kept");
+    assert_eq!(f.harness.refresh_observation(&kept.key).await.unwrap(), AttemptPhase::Settled);
+    assert_eq!(answered_in(&f, "kept").await.0, ["the recovered review"]);
+    let _ = f.harness.refresh_observation(&withdrawn.key).await;
+    let withdrawn = attempt_in(&f, "withdrawn");
+    let report = withdrawn.report.unwrap();
+    assert_eq!((withdrawn.phase, report.observed, report.error.as_deref()), (AttemptPhase::Cancelled, true, Some("original source authorization expired")));
+}
+
+/// The owner hands a turn from a driver outside the daemon to the builtin:
+/// the driver's stop is cancelled, and the builtin answers in a second
+/// attempt whose model sees the handoff record.
+#[tokio::test]
+async fn a_handoff_moves_a_turn_from_a_driver_outside_the_daemon_to_the_builtin() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const REASON: &str = "the owner moved the review to the builtin";
+    let script = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the builtin's review"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = sessions_with_fake(&fake, model.clone()).await;
+    let hand_off = async {
+        let attempt = attempt_in(&f, "handed");
+        let action = ControlAction::Handoff { profile_id: "builtin".into(), reason: REASON.into() };
+        let receipt = f.harness.control(&attempt.key, &control(&attempt, "hand-to-builtin", action)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    while_paused(&fake, ask_the_fake(&f, "handed", "review this change"), hand_off).await.unwrap();
+
+    let last = attempt_in(&f, "handed");
+    assert_eq!((last.key.fence, last.decision.selected.as_deref(), last.phase), (2, Some("builtin"), AttemptPhase::Settled));
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+    let sent = serde_json::to_string(&model.requests()).unwrap();
+    assert!(sent.contains(REASON), "{sent}");
+    assert_eq!(answered_in(&f, "handed").await.0, ["the builtin's review"]);
 }
