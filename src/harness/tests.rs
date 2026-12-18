@@ -890,29 +890,72 @@ fn excluded(id: &str, profile_rev: &str, reason: &str, detail: &str) -> serde_js
     })
 }
 
+/// What a chat turn asks of routing: a hard model budget when `hard`, and
+/// why external drivers are excluded, if they are.
+fn chat_asks(hard: bool, exclusion: Option<&str>) -> super::routing::Requirements<'_> {
+    super::routing::Requirements {
+        work_root: None,
+        chat_workspace_root: None,
+        is_work: false,
+        needs_work_mutation: false,
+        hard_model_budget: hard,
+        external_exclusion: exclusion,
+        recent_success: None,
+    }
+}
+
+/// What a Work round authorized under `root` asks of routing; `mutation` when
+/// it must change code.
+fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion: Option<&'a str>) -> super::routing::Requirements<'a> {
+    super::routing::Requirements {
+        work_root: root,
+        chat_workspace_root: None,
+        is_work: true,
+        needs_work_mutation: mutation,
+        hard_model_budget: hard,
+        external_exclusion: exclusion,
+        recent_success: None,
+    }
+}
+
+/// The builtin's candidate once its probe admitted it on `workspace`: every
+/// route of `capture_router` names the same model, and no checkout is pinned.
+fn builtin_admitted(read_only: bool, approve_writes: bool, workspace: &Path) -> serde_json::Value {
+    let model = serde_json::json!({"provider": "openai", "model": "capture"});
+    let identity = serde_json::json!([crate::features::standard_snapshot().digest, null, model, read_only, approve_writes, workspace, null]);
+    serde_json::json!({
+        "capabilities": {"read_only": read_only, "controlled_writes": !read_only, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false},
+        "checkout_revision": null, "model": model, "profile": null, "profile_id": "builtin",
+        "version": env!("CARGO_PKG_VERSION"), "profile_rev": blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
+        "available": true, "reason": null, "detail": null,
+    })
+}
+
+/// A reviewer's candidate whose probe found no Git checkout to pin; no
+/// process started.
+fn no_checkout(id: &str, version: &str) -> serde_json::Value {
+    serde_json::json!({
+        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
+        "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
+        "version": version, "profile_rev": "",
+        "available": false, "reason": "unavailable", "detail": "a fixed readable Git checkout is required",
+    })
+}
+
 /// Routing admits each driver by the scope it can enforce and records every
 /// candidate it weighed: the builtin runs a chat turn on the chat route; the
 /// external reviewers need a read-only grant for an explicit Git checkout
 /// and no hard model budget, and are probed only once admitted.
 #[tokio::test]
 async fn routing_admits_each_driver_by_the_scope_it_enforces() {
-    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     let chat = routed(dir.path(), false, &[]).candidates(&HarnessSelection::default()).await;
     let root = workspace.canonicalize().unwrap();
     assert_eq!((chat.selected.as_deref(), chat.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
-    let model = json!({"provider": "openai", "model": "capture"});
-    let identity = json!([crate::features::standard_snapshot().digest, null, model, false, false, root, null]);
-    let builtin = json!({
-        "capabilities": {"read_only": false, "controlled_writes": true, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false},
-        "checkout_revision": null, "model": model, "profile": null, "profile_id": "builtin",
-        "version": env!("CARGO_PKG_VERSION"), "profile_rev": blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
-        "available": true, "reason": null, "detail": null,
-    });
     let review_only = "external review needs a read-only grant for an explicit checkout";
     assert_eq!(recorded(&chat), [
-        builtin,
+        builtin_admitted(false, false, &root),
         excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
         excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
     ]);
@@ -921,19 +964,13 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     // has no baseline to pin, and each reviewer's probe finds no checkout.
     let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
     let no_baseline = "the requested checkout has no verifiable Git baseline";
-    let unprobed = |id: &str, version: &str| json!({
-        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
-        "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
-        "version": version, "profile_rev": "",
-        "available": false, "reason": "unavailable", "detail": "a fixed readable Git checkout is required",
-    });
     let decision = routed(dir.path(), false, &[]).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
     assert_eq!(decision.workspace, Some(root.join("review")));
     assert_eq!(recorded(&decision), [
         excluded("builtin", "builtin-read-v1", "insufficient_isolation", no_baseline),
-        unprobed("claude-code", "claude-agent-sdk/0.3.322"),
-        unprobed("codex", "codex-app-server/0.167.2"),
+        no_checkout("claude-code", "claude-agent-sdk/0.3.322"),
+        no_checkout("codex", "codex-app-server/0.167.2"),
     ]);
 
     // Under a hard model budget no reviewer is admitted, so none is probed.
@@ -962,6 +999,140 @@ async fn a_disabled_driver_keeps_its_id_from_custom_profiles() {
     let reviewer = serde_json::from_value(serde_json::json!({"id": "reviewer", "revision": 0})).unwrap();
     harness.save_profile(reviewer).unwrap();
     assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin", "reviewer"]);
+}
+
+/// A Work round is admitted by the same rules, read in order. Coding Work
+/// goes to the builtin: a reviewer needs a read-only grant, and no read-only
+/// grant can make the code change. A read-only round needs no explicit
+/// checkout from a reviewer; its exclusion, or before that a hard budget,
+/// keeps the reviewers out unprobed, and without either they are probed. A
+/// round without an authorized root resolves no workspace.
+#[tokio::test]
+async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed(dir.path(), false, &[]);
+    let root = dir.path().join("workspace").canonicalize().unwrap();
+    let review_only = "external review needs a read-only grant for an explicit checkout";
+
+    let coding = "coding Work requires environment-specific evidence and scoped mutation tools";
+    let checkout = HarnessSelection { workspace: Some(root.clone()), ..Default::default() };
+    let decision = harness.registry.evaluate(&checkout, round_asks(Some(&root), true, false, Some(coding))).await;
+    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(false, false, &root),
+        excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
+        excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
+    ]);
+    let no_mutation = "a read-only reviewer cannot provide the required coding Work mutation and evidence";
+    let read_checkout = HarnessSelection { read_only: true, ..checkout };
+    let decision = harness.registry.evaluate(&read_checkout, round_asks(Some(&root), true, false, Some(coding))).await;
+    assert_eq!(recorded(&decision), ["builtin", "claude-code", "codex"].map(|id| excluded(id, "builtin-read-v1", "scope_unavailable", no_mutation)));
+
+    let review = HarnessSelection { read_only: true, ..Default::default() };
+    let grants = "review and artifact grants are required";
+    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, Some(grants))).await;
+    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(true, false, &root),
+        excluded("claude-code", "builtin-read-v1", "scope_unavailable", grants),
+        excluded("codex", "builtin-read-v1", "scope_unavailable", grants),
+    ]);
+    let unenforceable = "this adapter cannot enforce hard model limits";
+    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, true, Some(grants))).await;
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(true, false, &root),
+        excluded("claude-code", "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded("codex", "builtin-read-v1", "budget_unenforceable", unenforceable),
+    ]);
+    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, None)).await;
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(true, false, &root),
+        no_checkout("claude-code", "claude-agent-sdk/0.3.322"),
+        no_checkout("codex", "codex-app-server/0.167.2"),
+    ]);
+
+    let rootless = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let unresolved = "checkout does not resolve inside the authorized root";
+    let decision = harness.registry.evaluate(&rootless, round_asks(None, false, false, None)).await;
+    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
+    assert_eq!(recorded(&decision), ["builtin", "claude-code", "codex"].map(|id| excluded(id, "builtin-read-v1", "workspace_unavailable", unresolved)));
+}
+
+/// A chat turn's own scope decides the rest, in order: a workspace that does
+/// not resolve keeps every driver out; a reviewer needs an explicit
+/// checkout even for a read-only turn; a writable turn on a narrower
+/// checkout needs write approvals; a non-text input keeps only the reviewers
+/// out, and only once they would otherwise be probed, after a hard budget;
+/// and a bundle without workspace reads admits no read-only turn.
+#[tokio::test]
+async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed(dir.path(), false, &[]);
+    let root = dir.path().join("workspace").canonicalize().unwrap();
+    let review_only = "external review needs a read-only grant for an explicit checkout";
+    let ids = ["builtin", "claude-code", "codex"];
+
+    let missing = HarnessSelection { workspace: Some("missing".into()), ..Default::default() };
+    let unresolved = "checkout does not resolve inside the authorized root";
+    let decision = harness.registry.evaluate(&missing, chat_asks(false, None)).await;
+    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
+    assert_eq!(recorded(&decision), ids.map(|id| excluded(id, "builtin-v1", "workspace_unavailable", unresolved)));
+
+    let read_only = HarnessSelection { read_only: true, ..Default::default() };
+    let decision = harness.registry.evaluate(&read_only, chat_asks(false, None)).await;
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(true, false, &root),
+        excluded("claude-code", "builtin-read-v1", "insufficient_isolation", review_only),
+        excluded("codex", "builtin-read-v1", "insufficient_isolation", review_only),
+    ]);
+
+    let narrower = HarnessSelection { workspace: Some("review".into()), ..Default::default() };
+    let unapproved = "a narrower chat checkout requires the read-only profile";
+    let decision = harness.registry.evaluate(&narrower, chat_asks(false, None)).await;
+    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, Some(root.join("review").as_path())));
+    assert_eq!(recorded(&decision), [
+        excluded("builtin", "builtin-v1", "insufficient_isolation", unapproved),
+        excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
+        excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
+    ]);
+    let approved = HarnessSelection { approve_writes: true, ..narrower };
+    let decision = harness.registry.evaluate(&approved, chat_asks(false, None)).await;
+    assert_eq!(recorded(&decision)[0], builtin_admitted(false, true, &root.join("review")));
+
+    let unsupported = "unsupported input kind";
+    let decision = harness.registry.evaluate(&HarnessSelection::default(), chat_asks(false, Some(unsupported))).await;
+    assert_eq!(recorded(&decision), [
+        builtin_admitted(false, false, &root),
+        excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
+        excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
+    ]);
+    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let no_baseline = "the requested checkout has no verifiable Git baseline";
+    let decision = harness.registry.evaluate(&review, chat_asks(false, Some(unsupported))).await;
+    assert_eq!(recorded(&decision), [
+        excluded("builtin", "builtin-read-v1", "insufficient_isolation", no_baseline),
+        excluded("claude-code", "builtin-read-v1", "scope_unavailable", unsupported),
+        excluded("codex", "builtin-read-v1", "scope_unavailable", unsupported),
+    ]);
+    let unenforceable = "this adapter cannot enforce hard model limits";
+    let decision = harness.registry.evaluate(&review, chat_asks(true, Some(unsupported))).await;
+    assert_eq!(recorded(&decision)[1..], [
+        excluded("claude-code", "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded("codex", "builtin-read-v1", "budget_unenforceable", unenforceable),
+    ]);
+
+    // A bundle without workspace reads: the same daemon, minus the grant.
+    let store = Arc::new(RuntimeStore::open(dir.path().join("unread")).unwrap());
+    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
+    let state = dir.path().join("state");
+    let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
+        vec![Arc::new(super::CodexDriver::new(state.clone())), Arc::new(super::ClaudeSdkDriver::new(state))];
+    let drivers = test_drivers(&ledger, capture_router(model), reviewers, &[]);
+    let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, String::new());
+    let no_reads = "this bundle has no workspace read grant";
+    let decision = unread.registry.evaluate(&read_only, chat_asks(false, None)).await;
+    assert_eq!(recorded(&decision), ids.map(|id| excluded(id, "builtin-read-v1", "insufficient_isolation", no_reads)));
 }
 
 /// A driver that declares `traits` and finds every candidate it is asked

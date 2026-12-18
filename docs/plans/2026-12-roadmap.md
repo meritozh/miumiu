@@ -91,6 +91,7 @@
 - H1 第 4 步，回合主人：`TurnRequest` 的 `review`、`work`、`lease` 合成 `round`（回合主人、`ExecutionInput`、租约）；coordinator 里 Work 的披露、固定修订读取、外部回答的报告与提交改问 harness 定义的 `RoundOwner`（`WorkReview` 实现，`claim_execution` 认领时建好），重启后观察到的外部回答由 `Rounds::reopen` 重建主人。`src/harness` 不再有 `feature-work`，`tools/verify-architecture.sh` 每次运行先检查这一点。行为不变；新测试经 Work 的公开入口确认回合主人的限额进了尝试，`reopen` 重建的主人与回合跑时的那个限额、披露相同。`disclose` 只返回文本、`settle_answer` 收打开的检出等出入见 [H 线设计](2026-12-h-line.md) §2.6。
 - H1 第 4 步补测：只读的研究 Work 指定一个 Git 检出时，外部驱动的回答经回合主人的 `settle_answer` 与 `submit` 成为回合的报告，引用的文件按准入时的提交读，不读改过的工作副本；`reopen` 为该尝试重建的主人仍授权尝试所在的检出、不排除外部驱动（重启后 `observe` 结算前查的正是这两项），把同一回答结算成同一份报告，再次提交是幂等的。以前没有测试调用 `settle_answer` 与 `submit`。coordinator 里「检出仍是派发时的修订」的比对与 `observe` 的守卫要有驱动才走得到，已列进第 5b 步 `FakeDriver` 的测试（[H 线设计](2026-12-h-line.md) §2.8）。
 - H1 第 5a 步，驱动接口：`HarnessDriver`（`harness/driver.rs`）有三个实现，`BuiltinDriver`（原来的 native 路径）、`CodexDriver` 与 `ClaudeSdkDriver`（两个外部审阅驱动共用固定检出与修订绑定），`ExternalDriver` 枚举删除。coordinator、路由、交接与账本不再按驱动名或「是不是内置」分支，改读驱动声明的 `DriverTraits`。注册表 `Drivers` 在组合根构造，关掉的驱动 id 仍保留。行为不变：先提交的测试固定了路由记下的每个候选、排除原因与保留 id，重构时断言没动；新测试把声明了同样性质的驱动注册在新 id 下，路由照性质对待它。出入见 [H 线设计](2026-12-h-line.md) §2.3。
+- H1 第 5a 步补测：上一条说的先提交的测试只经 `candidates` 走过非 Git 目录上的聊天轮次，准入的其余分支没人固定。新测试直接调 `evaluate`，固定 Work 回合（编码 Work 只给内置；只读回合不要求审阅者给显式检出，回合的排除或更早的硬预算在探测之前挡住它们）、解析不到的工作区、更窄的可写聊天检出、非文本输入与没有工作区读取授权的 bundle。它们对 5a 之前的 `candidate_exclusion` 原样通过；把外部排除挪到固定检出的提前返回之后、去掉 Work 回合免显式检出的条件或去掉更窄检出的规则，都会让它们失败。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
