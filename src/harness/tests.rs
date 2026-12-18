@@ -646,14 +646,19 @@ fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs()
     ledger.forget_session("purged").unwrap();
 }
 
-/// A native chat turn carries the personal memories only when the model it
-/// runs on may take session content: a profile pinning a model on a provider
-/// nobody trusted gets none, the chat route's provider gets them.
-#[tokio::test]
-async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
-    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+const PERSONAL: &str = "the owner lives in Lyon";
+
+/// Chat sessions whose turns all reach one model: the chat route runs it on
+/// `openai`, and a profile may pin it on `anthropic`, a provider nobody
+/// trusted. The owner has one personal memory, `PERSONAL`.
+struct ChatSessions {
+    _dir: TempDir,
+    harness: Arc<super::AttemptCoordinator>,
+    sessions: crate::runtime::chat_runtime::SessionRuntime,
+}
+
+async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> ChatSessions {
     use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
-    const PERSONAL: &str = "the owner lives in Lyon";
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
     let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
@@ -662,8 +667,6 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
         .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
 
-    let answer = || vec![MockStreamEvent::text("noted"), MockStreamEvent::final_response_with_default_usage()];
-    let model = MockModel::from_stream_turns([answer(), answer()]);
     let config: miumiu_contracts::llm::LlmConfig = serde_json::from_value(serde_json::json!({
         "providers": {"openai": {"apiKey": "test-only"}, "anthropic": {"apiKey": "test-only"}},
         "routing": {"chat": {"provider": "openai", "model": "capture"}, "general": {"provider": "openai", "model": "capture"}}
@@ -673,10 +676,11 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
         "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
     })).unwrap());
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog.to_vec(), &config).unwrap());
-    let connect = |model: MockModel| -> crate::llm::providers::ConnectModel {
-        Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| Ok(Arc::new(model.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>))
+    let connect = || -> crate::llm::providers::ConnectModel {
+        let model = model.clone();
+        Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| Ok(model.clone()))
     };
-    let providers = [crate::llm::types::ProviderId::OpenAi, crate::llm::types::ProviderId::Anthropic].map(|id| (id, connect(model.clone())));
+    let providers = [crate::llm::types::ProviderId::OpenAi, crate::llm::types::ProviderId::Anthropic].map(|id| (id, connect()));
     let router = Arc::new(crate::llm::router::LlmRouter::new(registry, providers));
 
     let features = crate::features::standard_snapshot();
@@ -690,10 +694,6 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
     harness.restore(&context, &runs, #[cfg(feature = "feature-work")] None).await.unwrap();
-    let pinned = serde_json::from_value(serde_json::json!({
-        "id": "elsewhere", "revision": 0, "model": {"provider": "anthropic", "model": "capture"}
-    })).unwrap();
-    harness.save_profile(pinned).unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
@@ -704,10 +704,26 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
         },
         4,
     );
+    ChatSessions { _dir: dir, harness, sessions }
+}
 
-    harness.set_preference("pinned-elsewhere", Some("elsewhere")).unwrap();
-    sessions.try_create_session("pinned-elsewhere").await.unwrap().run_test_turn("where do I live?").await.unwrap();
-    sessions.try_create_session("chat-route").await.unwrap().run_test_turn("where do I live?").await.unwrap();
+/// A native chat turn carries the personal memories only when the model it
+/// runs on may take session content: a profile pinning a model on a provider
+/// nobody trusted gets none, the chat route's provider gets them.
+#[tokio::test]
+async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let answer = || vec![MockStreamEvent::text("noted"), MockStreamEvent::final_response_with_default_usage()];
+    let model = MockModel::from_stream_turns([answer(), answer()]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let pinned = serde_json::from_value(serde_json::json!({
+        "id": "elsewhere", "revision": 0, "model": {"provider": "anthropic", "model": "capture"}
+    })).unwrap();
+    f.harness.save_profile(pinned).unwrap();
+
+    f.harness.set_preference("pinned-elsewhere", Some("elsewhere")).unwrap();
+    f.sessions.try_create_session("pinned-elsewhere").await.unwrap().run_test_turn("where do I live?").await.unwrap();
+    f.sessions.try_create_session("chat-route").await.unwrap().run_test_turn("where do I live?").await.unwrap();
     let sent: Vec<String> = model.requests().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
     assert_eq!(sent.len(), 2);
     assert!(!sent[0].contains(PERSONAL), "an untrusted pinned provider gets no personal memory");
