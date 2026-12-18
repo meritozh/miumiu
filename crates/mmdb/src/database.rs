@@ -205,3 +205,81 @@ pub(crate) fn open_partition(keyspace: &Keyspace, name: &str) -> Result<Partitio
         .open_partition(name, PartitionCreateOptions::default())
         .map_err(|error| DatabaseError::Storage(error.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ContextAccess, HistoryInput, HistoryKind, TurnKind, TurnMark};
+    use crate::store_format::{inspect_store_root, StoreRootState, STORE_MANIFEST_FILE};
+    use crate::{Actor, OperationId, Scope};
+    use fjall::PersistMode;
+
+    #[test]
+    fn store_lifecycle_lease_and_internal_metadata_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("context");
+        let first_era = Database::create(&root).unwrap().era_id();
+        let db = Database::open(&root).unwrap();
+        assert_eq!(db.era_id(), first_era);
+        assert!(root.join(STORE_MANIFEST_FILE).is_file());
+
+        // The exclusive lease blocks a concurrent open; the outer manifest names the era.
+        assert!(matches!(Database::open(&root), Err(DatabaseError::StoreFormat(StoreFormatError::Busy(_)))));
+        drop(db);
+        Database::open(&root).unwrap();
+        match inspect_store_root(&root).unwrap().state() {
+            StoreRootState::Managed(manifest) => {
+                assert_eq!(manifest.format_id(), DATABASE_FORMAT_ID);
+                assert_eq!(manifest.store_era_id().as_str(), first_era.to_string());
+            }
+            other => panic!("expected a managed store root, found {other:?}"),
+        }
+
+        // Foreign, format-mismatch, and corrupted internal metadata fail closed.
+        let parent = tempfile::tempdir().unwrap();
+        let empty = parent.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(matches!(Database::open(&empty), Err(DatabaseError::StoreFormat(_))));
+        assert!(matches!(Database::create(&empty), Err(DatabaseError::InvalidInput(_))));
+        let wrong = parent.path().join("wrong");
+        fs::create_dir(&wrong).unwrap();
+        StoreManifest::new("some-other-format", StoreEraId::new()).unwrap().write_new(&wrong).unwrap();
+        assert!(matches!(Database::open(&wrong), Err(DatabaseError::StoreFormat(StoreFormatError::FormatMismatch { .. }))));
+        assert_eq!(fs::read_dir(&wrong).unwrap().count(), 1);
+
+        // Wrong internal era id & missing internal metadata fail closed.
+        {
+            let db = Database::open(&root).unwrap();
+            let input = HistoryInput {
+                sources: Vec::new(),
+                session: "session".into(),
+                topic_id: None,
+                event_id: "metadata".into(),
+                scope: Scope::Personal,
+                kind: HistoryKind::UserMessage,
+                turn: TurnMark::once(TurnKind::Notice),
+                media_type: "text/plain".into(),
+                occurred_at_ms: 10,
+                expected_sequence: None,
+            };
+            db.context(ContextAccess::new("owner", Actor::User))
+                .unwrap()
+                .append_history(OperationId::new(), input, b"metadata".as_slice())
+                .unwrap();
+        }
+        let ks = Config::new(&root).open().unwrap();
+        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        let foreign = DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] };
+        meta.insert(DATABASE_METADATA_KEY, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        ks.persist(PersistMode::SyncAll).unwrap();
+        drop((meta, ks));
+        assert!(matches!(Database::open(&root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
+
+        let ks = Config::new(&root).open().unwrap();
+        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        meta.remove(DATABASE_METADATA_KEY).unwrap();
+        ks.persist(PersistMode::SyncAll).unwrap();
+        drop((meta, ks));
+        assert!(matches!(Database::open(&root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata")));
+    }
+}

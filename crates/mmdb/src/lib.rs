@@ -3,7 +3,7 @@
 //! `mmdb` provides:
 //! - [`StateStore`]: namespaced JSON key-value store with optimistic CAS and multi-namespace batches.
 //! - [`memory`] & [`context`]: evidence-backed semantic memory and durable conversation context.
-//! - [`store_format`]: managed-store format verification, exclusive leases, and recoverable reset.
+//! - [`store_format`]: managed-store format verification and exclusive leases.
 
 pub mod core;
 pub mod context;

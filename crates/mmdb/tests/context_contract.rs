@@ -1,10 +1,10 @@
 use mmdb::memory::{MemoryQuery, RecallBudget};
 use mmdb::context::*;
-use mmdb::{Actor, Database, OperationId, RecordState, Scope, TemporalFacts, DATABASE_FORMAT_ID};
+use mmdb::{Actor, Database, OperationId, RecordState, Scope, TemporalFacts};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 fn access(owner: &str) -> ContextAccess {
     ContextAccess::new(owner, Actor::System)
@@ -803,8 +803,7 @@ fn relation_pages_apply_direction_scope_time_and_type_filters_without_stalling()
 }
 
 #[test]
-fn reset_and_store_identity_isolate_context_eras() {
-    use mmdb::store_format::{commit_reset, ResetPlan, ResetSafety, StoreEraId};
+fn store_identity_isolates_context_eras() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("context");
     let old = {
@@ -814,21 +813,14 @@ fn reset_and_store_identity_isolate_context_eras() {
     let other = Database::create(dir.path().join("other")).unwrap();
     assert!(matches!(other.context(access("owner")).unwrap().read(&old), Err(ContextError::AccessDenied)));
 
-    let safety = ResetSafety::for_current_process(Vec::new()).unwrap();
-    let plan = ResetPlan::build(
-        std::slice::from_ref(&root),
-        DATABASE_FORMAT_ID,
-        SystemTime::now(),
-        Duration::from_secs(60),
-        &safety,
-    )
-    .unwrap();
-    let receipt = commit_reset(&plan, plan.digest().as_str(), StoreEraId::new(), &[]).unwrap();
-    let fresh_db = Database::open(&root).unwrap();
-    let fresh = Stores::new(&fresh_db, access("owner"));
+    // Setting a store aside and creating a fresh one at its path starts a new era.
+    let retired = dir.path().join("context-retired");
+    std::fs::rename(&root, &retired).unwrap();
+    let fresh_db = Database::create(&root).unwrap();
+    let fresh = fresh_db.context(access("owner")).unwrap();
     assert_eq!(fresh.history_position("session-a").unwrap(), 0);
     assert!(matches!(fresh.read(&old), Err(ContextError::AccessDenied)));
-    let prev = Database::open(receipt.quarantine_path()).unwrap();
+    let prev = Database::open(&retired).unwrap();
     assert_eq!(prev.context(access("owner")).unwrap().read_payload(&old, 0, 32).unwrap().bytes, b"old source");
 }
 

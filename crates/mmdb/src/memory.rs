@@ -4530,18 +4530,11 @@ fn audit_key(event: &AuditEvent) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{DatabaseMetadata, DATABASE_METADATA_KEY};
-    use crate::store_format::{
-        ResetPlan, ResetSafety, StoreEraId, StoreFormatError, StoreManifest, STORE_MANIFEST_FILE,
-    };
-    use crate::{Database, DatabaseError, DATABASE_FORMAT_ID};
-    use fjall::{Config, PersistMode};
-    use std::fs;
+    use crate::Database;
     use std::ops::Deref;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier};
     use std::thread;
-    use std::time::{Duration, UNIX_EPOCH};
 
     impl OperatorMemoryRecall {
         fn evidence(&self) -> Vec<&RecallCitation> {
@@ -4767,59 +4760,6 @@ mod tests {
 
     fn loc(ordinal: u32) -> ArtifactLocator {
         ArtifactLocator { ordinal, byte_range: None, page_range: None, time_range_ms: None }
-    }
-
-    #[test]
-    fn store_lifecycle_lease_and_internal_metadata_safety() {
-        let mut t = TestDb::new();
-        let first_era = t.era_id();
-        t.reopen();
-        assert_eq!(t.era_id(), first_era);
-        assert!(t.root.join(STORE_MANIFEST_FILE).is_file());
-
-        // Exclusive lease blocks concurrent open and ResetPlan recognizes outer manifest.
-        assert!(matches!(Database::open(&t.root), Err(DatabaseError::StoreFormat(StoreFormatError::Busy(_)))));
-        t.db.take();
-        Database::open(&t.root).unwrap();
-        let safety = ResetSafety::new(None, Vec::new()).unwrap();
-        let plan = ResetPlan::build(
-            std::slice::from_ref(&fs::canonicalize(&t.root).unwrap()),
-            DATABASE_FORMAT_ID,
-            UNIX_EPOCH + Duration::from_secs(1_000),
-            Duration::from_secs(600),
-            &safety,
-        ).unwrap();
-        assert_eq!(plan.targets()[0].store_era_id().as_str(), first_era.to_string());
-
-        // Foreign, symlink, format-mismatch, and corrupted internal metadata fail closed.
-        let parent = tempfile::tempdir().unwrap();
-        let empty = parent.path().join("empty");
-        fs::create_dir(&empty).unwrap();
-        assert!(matches!(Database::open(&empty), Err(DatabaseError::StoreFormat(_))));
-        assert!(matches!(Database::create(&empty), Err(DatabaseError::InvalidInput(_))));
-        let wrong = parent.path().join("wrong");
-        fs::create_dir(&wrong).unwrap();
-        StoreManifest::new("some-other-format", StoreEraId::new()).unwrap().write_new(&wrong).unwrap();
-        assert!(matches!(Database::open(&wrong), Err(DatabaseError::StoreFormat(StoreFormatError::FormatMismatch { .. }))));
-        assert_eq!(fs::read_dir(&wrong).unwrap().count(), 1);
-
-        // Wrong internal era id & missing internal metadata fail closed.
-        t.reopen();
-        t.user_ev(10, "metadata");
-        t.db.take();
-        let ks = Config::new(&t.root).open().unwrap();
-        let meta = open_partition(&ks, "context_meta_v1").unwrap();
-        meta.insert(DATABASE_METADATA_KEY, encode(&DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
-        ks.persist(PersistMode::SyncAll).unwrap();
-        drop((meta, ks));
-        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
-
-        let ks = Config::new(&t.root).open().unwrap();
-        let meta = open_partition(&ks, "context_meta_v1").unwrap();
-        meta.remove(DATABASE_METADATA_KEY).unwrap();
-        ks.persist(PersistMode::SyncAll).unwrap();
-        drop((meta, ks));
-        assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata")));
     }
 
     #[test]
