@@ -19,6 +19,21 @@ pub struct ProjectRecord {
     pub updated_at_ts: u64,
 }
 
+/// A chat session as the session list shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSessionSummary {
+    pub session_id: String,
+    pub title: String,
+    pub preview: String,
+    pub source: String,
+    pub status: String,
+    pub turn_count: usize,
+    pub created_at_ts: u64,
+    pub updated_at_ts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
 pub const CONVERSATION_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
