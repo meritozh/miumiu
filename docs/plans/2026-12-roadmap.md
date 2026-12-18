@@ -54,8 +54,9 @@
   - context 工具不再提供 `define_action`、`revise_action`、`find_action`、`actions_for`，工具描述里也不再提 Action；MMDB 中的 Action 存储随 M3 一起删。
   - TUI 一行的客户端部分：删掉只为 CLI 配置向导服务的 `connect_for_setup`/`apply_setup`；`miumiu chat` 的 Ctrl-C 调用 `cancel_chat` 取消正在运行的轮次，交互模式回到提示符。
   - 顺带修正：默认工作区移到数据目录内的 `workspace/`、文件工具保护尚未创建的受保护目录、`.gitignore` 的 `miumiu-*` 不再遮住 `crates/miumiu-*`、`mcp.servers` 接受 `.mcp.json` 的 `type` 键、daemon 进入 setup 模式时记录原因、删除 `tower`/`tower-http` 依赖。
+- M 线开始（2026-12-18 确认先做 M 线，可直接重置数据）：`miumiu reset` 把整个 `state-v2/` 移到 `retired/`，格式不符时启动报错会指名这个命令；修正准入的两个问题：认领后在开始运行前失败的请求不再堵住会话队列，排队等锁时被撤回的请求立即结束。
 - 已知问题（未修）：
-  - 已开始执行、但在等会话锁的请求取消不了：`cancel_input_request` 只认 inbox 里的请求和当前轮次，对它返回 `idle`，客户端会一直等。daemon 重启后，inbox 里恢复的旧请求也会先于新请求执行。M2 重做轮次准入时一起解决。
+  - daemon 重启后，inbox 里恢复的旧请求按先进先出先于新请求执行，即使用户已经离开。这是取舍问题，不是缺陷，留待确认。
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
 ## 1. 目标形态
@@ -164,14 +165,21 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 证据提案、任务、导出等运维 CLI。
   - 这些代码在生产中不运行，删掉后既不改变磁盘格式，也不影响 agent 现在的召回。
   - 保留：harness 执行产物、桌面端每轮的工作区产物（这两样和「导入产物」不是一回事）。
-- **M2 轮次（提议，开工前确认）**：
-  - `HistoryInput.turn` 取 `Continue`、`Open`、`Close`，配合 `TurnState`。
-  - 只有打开这一轮的 run（或它的直接子 run）可以写入；维护未结束轮次的索引，可以按轮次列出工具调用。
-  - ContextCoordinator 是唯一开、关轮次的地方，用同一个 `close_turn` 决定最终状态。实时路径、账本重放、Work 恢复、启动恢复都调用它。
-  - 启动恢复只遍历未结束的轮次。
-  - 删掉 StateStore 中的 `runtime.conversation_turns`、`runtime.tool_calls*`。
-  - 直接调用工具的 API（`/v1/tools/execute`）改为自己开一个轮次。
-  - 「每个会话同时只能有一个打开的轮次」要等 H3 把子调用移进子会话后才启用。
+- **M2 轮次**（设计 2026-12-18 定稿；按现状代码核对后修正了原提议的两处假设）：
+  - **mmdb 轮次信封**：`HistoryInput.turn` 取 `Continue`、`Open { kind }`、`Close { outcome }`，只占一条记录的轮次（会话清空、处置、Work 回执、直接调用工具）用 `Once { kind, outcome }`。
+    - 每个会话维护「未结束轮次」索引（键 `(会话, run)`）和每轮的工具调用索引；轮次关闭后，状态、错误、用量和耗时只存在 `Close` 记录里。
+    - 写入规则：`Continue` 记录必须属于一个未结束的轮次，写入者是开轮次的 run，或它的直接父 run 开了这一轮。同一会话允许多个未结束轮次，「一次只开一轮」等 H3 子会话之后再加。
+  - **原提议要改的两处**：
+    - delegate 的图 run 现在没有父 run（图的 `parent_run_id` 只能指向另一个图 run）。改为图 run 另记「调用它的 run」，作为历史记录的父 run，图的叶子工具调用因此写进聊天轮次；agent 节点照旧开自己的一轮。调用方的轮次已关闭时，图写不进去，启动恢复直接取消这类图。
+    - 聊天轮次的最终状态（含 Cancelled、Interrupted）今天只在 `runtime.conversation_turns` 里。必须先让 `close_turn` 把状态写进 mmdb，再删这个命名空间。
+  - **`ContextCoordinator` 是唯一开、关轮次的地方**：`close_turn` 的事件 id 固定为 `{run}:close`，来源也固定为该 run，实时路径、账本重放、Work、启动恢复调用它时内容一致，重复调用幂等。
+  - **启动恢复只遍历未结束的轮次**：补齐未结束的 assistant 消息，给没有结果的工具调用写 `EffectUnknown` 结果（一律写进 mmdb，不再只写 StateStore），再以 Interrupted 关闭轮次。
+  - **删除** `runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn`：
+    - 工具调用状态改从 mmdb 的调用、结果和每轮调用索引读；
+    - Work 按 run 查回执改用每轮调用索引；
+    - 会话列表改用 `runtime.chat_sessions` 加 mmdb。
+  - **直接调用工具的 API** 每次调用开一轮、关一轮，幂等改由 mmdb 事件 id 保证，`daemon.tool_operations` 只保留请求摘要。
+  - **格式**：第一次改变已存数据含义的提交同时把两个格式号升一位，用 `miumiu reset` 重置；M3 若与 M2 分开落地，再升一次。
 - **M3 记忆**：
   - 同一次格式升级里删掉 MMDB 一侧：`crates/mmdb/src/memory.rs`（证据、断言、实体、关系、提案、导入产物）、Operator 受众与 `memory_metadata_v1` 分区、通用 context 本体 Type/Object/Relation/Action、`MemoryExposureContract`、以 StateStore 行为来源的证据 pin、第二道 era 栅栏 `assistant_memory.era.v1`。通用本体是 agent 今天唯一能召回的东西，所以它和新的 Memory 记录在同一步替换，中间不出现「没有召回」的空档。
   - 新增 `RecordKind::Memory`。来源只能是历史原始记录（用户消息、普通工具结果）。
