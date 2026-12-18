@@ -7,6 +7,7 @@ MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下�
 - **全量原文留痕**：所有 Bundle 都会持久化用户原文、助手消息、工具调用与工具结果；工具调用与结果先落盘，再向模型提供受限视图。
 - **轮次**：每条原文都属于一个轮次。聊天消息、Work 回合、委派任务和直接工具调用各开一轮；delegate 的子图把工具调用写进发起它的聊天轮次，图里的 agent 节点另开一轮。轮次结束时，状态、错误、用量与耗时写进 MMDB 的关闭记录，会话视图与会话列表都从这里读状态，未结束的轮次显示为运行中；清空会话、撤销、Work 回执等是自成一轮的单条记录。重启后，除了等待核对的 harness 尝试，未正常结束的轮次都会关闭（尝试已有结果的用该结果，否则为 Interrupted），轮次里没有结果的工具调用记为效果未知，发起轮次已关闭的子图不再续跑。
 - **记忆召回**：启用 `knowledge/memory` 后，每个轮次的第一个模型请求前带上记忆（`ContextCoordinator::memory_prefix`）：个人记忆按最近修订排序，全部注入，上限 `2 KiB`；知识记忆按与用户消息的词项匹配排序，补足到总计 `8 KiB`（含说明文字）。注入的文本只在请求里，不写进历史、通知或产物，也不算轮次的来源，所以修改、遗忘或清除记忆不影响任何已有回答。原生聊天总是带个人记忆；图的受限 agent 节点与持久 agent 轮次只在所走的路由通过与话题路由相同的可信 provider 检查（`Registry::route_trusted`：路由链上的 provider 都是聊天所用的 provider 或列在 `llm.memoryInference.trustedProviders` 里）时才带；Work 不注入。记忆的写入入口在 M3 第 4 步（提炼器）之前只有主人自己。
+- **`context` 工具**（`knowledge/memory`）：只读，命令是 `search_history`（按文本跨会话或在一个会话里找记录）、`history`（按顺序列出一个会话的记录）、`inspect`（按精确 pin 看一条记录）与 `read`（按字节分页读原文）。它不保存任何东西，也不接受记忆的 pin，所以记忆不会出现在工具结果里；会话已过期的原文显示为「原文已过期」。Work 有自己的 `context` 工具（读本 Work 的输入、来源、笔记与产物，可保存带来源的笔记），不受影响。
 - **工作上下文（Working Context）**：每次 `Run` 保留最多 8 个工作上下文修订，记录输入、授权目标、来源、检查点、近期事件引用及非对称话题窗口的 token 差值遥测。普通聊天可通过 `GET /v1/sessions/{session}/runs/{run}/working-context` 查看；开启 `shadowPlannerEnabled` 时仅对比候选规划与实际请求而不替换模型输入。
 - **交互入口**：
   - CLI：`miumiu context history <session>`、`miumiu context topics <session>`、`miumiu context source <session> <sequence> --offset 0 --limit 8192`。

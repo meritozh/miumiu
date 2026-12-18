@@ -1,6 +1,6 @@
-//! Model-facing context tool contract (schema validation, strict normalization,
-//! single-pass MMDB execution).
-use mmdb::memory::MemoryQuery;
+//! Model-facing context tool: read-only access to this owner's original
+//! history (schema validation, strict normalization, single-pass MMDB reads).
+//! Memories are not readable here; recall puts them ahead of the request.
 use super::*;
 use crate::tools::types::{
     DerivedToolOutput, MemoryExposureContract, Tool, ToolEffectContract, ToolHandler,
@@ -9,23 +9,16 @@ use crate::tools::types::{
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+/// What the tool says instead of an original whose session expired.
+const EXPIRED_ORIGINAL: &str = "原文已过期";
+
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Command {
-    DefineType { definition: TypeDefinition },
-    FindType { name: String },
-    ListTypes { limit: usize, after: Option<ContextRef> },
-    Save { input: ObjectInput },
-    Revise { expected: RecordPin, input: ObjectInput },
-    Relate { input: RelationInput },
-    ReviseRelation { expected: RecordPin, input: RelationInput },
-    Relations { query: RelationQuery },
-    Recall { query: MemoryQuery },
     SearchHistory { query: HistoryQuery },
     History { session: String, after: u64, limit: usize },
     Inspect { pin: RecordPin },
     Read { pin: RecordPin, offset: u64, limit: usize },
-    SaveNote { text: String, title: Option<String>, sources: Vec<RecordPin> },
 }
 
 fn object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
@@ -34,122 +27,58 @@ fn object(fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 fn reference(name: &str) -> Value { json!({"$ref": format!("#/$defs/{name}")}) }
-fn array(items: Value) -> Value { json!({"type":"array","items":items}) }
 fn nullable(value: Value) -> Value { json!({"anyOf":[value,{"type":"null"}]}) }
 fn integer(min: u64, max: u64) -> Value { json!({"type":"integer","minimum":min,"maximum":max}) }
-fn tagged(tag: &str, fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
-    object(std::iter::once(("kind", json!({"type":"string","enum":[tag]}))).chain(fields))
-}
 fn op(command: &str, fields: impl IntoIterator<Item = (&'static str, Value)>) -> Value {
     object(std::iter::once(("command", json!({"type":"string","enum":[command]}))).chain(fields))
 }
 
+/// The JSON shape of a [`RecordPin`] a model may hand back: history and
+/// checkpoint records only. Work's context tool takes the same shape.
+pub(crate) fn record_pin_schema() -> Value {
+    let text = json!({"type":"string"});
+    object([
+        (
+            "record",
+            object([
+                ("era", text.clone()),
+                ("owner", text.clone()),
+                ("kind", json!({"type":"string","enum":["history","checkpoint"]})),
+                ("id", text),
+            ]),
+        ),
+        ("revision", integer(1, u64::MAX)),
+    ])
+}
+
 pub(super) fn input_schema() -> Value {
     let text = json!({"type":"string"});
-    let ts = json!({"type":"integer"});
     let pin = reference("RecordPin");
-    let cref = reference("ContextRef");
-    let properties = array(object([("name", text.clone()), ("value", reference("PropertyValue"))]));
-    let prop_defs = array(object([
-        ("name", text.clone()),
-        ("value", object([("value_type", reference("PropertyType")), ("required", json!({"type":"boolean"}))])),
-    ]));
-    let mut object_input = object([
-        ("type_pin", pin.clone()),
-        ("scope", reference("Scope")),
-        ("properties", properties),
-        ("sources", array(pin.clone())),
-        ("information", json!({"type":"string","enum":["observation","inference","instruction"]})),
-        ("temporal", reference("TemporalFacts")),
-    ]);
-    let mut relation_fields = object_input["properties"].as_object().unwrap().clone();
-    relation_fields.insert("from".into(), cref.clone());
-    relation_fields.insert("to".into(), cref.clone());
-    let relation_required: Vec<_> = relation_fields.keys().cloned().collect();
-    let relation_input = json!({"type":"object","properties":relation_fields,"required":relation_required,"additionalProperties":false});
-    object_input["description"] = json!("A sourced object. Property names must match its type. Use inference for model-authored conclusions.");
-    let cursor_fields = [
+    let mut history_cursor_fields = vec![
         ("query_digest", json!({"type":"array","items":integer(0,255),"minItems":32,"maxItems":32})),
-        ("key", array(integer(0, 255))),
+        ("key", json!({"type":"array","items":integer(0, 255)})),
     ];
-    let mut history_cursor_fields = cursor_fields.to_vec();
     history_cursor_fields.push(("offset", integer(0, u64::MAX)));
-    let mut property_kinds: Vec<_> = ["text", "boolean", "integer", "number", "timestamp"]
-        .into_iter()
-        .map(|k| tagged(k, []))
-        .collect();
-    property_kinds.push(tagged("reference", [("target_type", nullable(cref.clone()))]));
-    property_kinds.push(tagged("list", [("element", reference("PropertyType"))]));
-
     let definitions = json!({
-        "ContextRef": object([
-            ("era", text.clone()),
-            ("owner", text.clone()),
-            ("kind", json!({"type":"string","enum":["type","object","relation","history","checkpoint","action","action_execution"]})),
-            ("id", text.clone()),
-        ]),
-        "RecordPin": object([("record", cref.clone()), ("revision", integer(1, u64::MAX))]),
-        "Scope": {"anyOf": [
-            {"type":"string","enum":["Personal","System"]},
-            object([("Workspace", text.clone())]), object([("Session", text.clone())]), object([("Artifact", text.clone())]),
-        ]},
-        "TemporalFacts": object([
-            ("observed_at_ms", ts.clone()), ("source_at_ms", nullable(ts.clone())),
-            ("valid_from_ms", nullable(ts.clone())), ("valid_to_ms", nullable(ts.clone())),
-        ]),
-        "PropertyType": {"anyOf": property_kinds},
-        "PropertyValue": {"anyOf": [text.clone(), {"type":"boolean"}, {"type":"number"}, {"type":"null"}, pin.clone(), array(reference("PropertyValue"))]},
-        "TypeDefinition": object([
-            ("name", text.clone()), ("scope", reference("Scope")),
-            ("kind", json!({"anyOf": [tagged("object", []), tagged("relation", [("from_types", array(cref.clone())), ("to_types", array(cref.clone()))])]})),
-            ("properties", prop_defs),
-        ]),
-        "ObjectInput": object_input,
-        "RelationInput": relation_input,
-        "MemoryQuery": object([
-            ("text", text.clone()), ("seeds", array(cref.clone())), ("valid_at_ms", nullable(ts.clone())),
-            ("budget", object([("max_candidates", integer(1,4096)), ("max_edges", integer(0,4096)), ("max_depth", integer(0,8)), ("max_results", integer(1,100))])),
-        ]),
-        "RelationQuery": object([
-            ("endpoint", cref.clone()), ("direction", json!({"type":"string","enum":["incoming","outgoing","both"]})),
-            ("type_filter", nullable(cref.clone())), ("valid_at_ms", nullable(ts)),
-            ("cursor", nullable(object(cursor_fields))), ("max_edges", integer(1,4096)), ("limit", integer(1,100)),
-        ]),
+        "RecordPin": record_pin_schema(),
         "HistoryQuery": object([
             ("text", text.clone()), ("session", nullable(text.clone())), ("topic_id", nullable(text.clone())), ("cursor", nullable(object(history_cursor_fields))),
             ("max_events", integer(1,4096)), ("max_bytes", integer(1,16*1024*1024)), ("limit", integer(1,100)),
         ]),
     });
     let operations = vec![
-        op("define_type", [("definition", reference("TypeDefinition"))]),
-        op("find_type", [("name", text.clone())]),
-        op("list_types", [("limit", integer(1, 100)), ("after", nullable(cref))]),
-        op("save", [("input", reference("ObjectInput"))]),
-        op("revise", [("expected", pin.clone()), ("input", reference("ObjectInput"))]),
-        op("relate", [("input", reference("RelationInput"))]),
-        op("revise_relation", [("expected", pin.clone()), ("input", reference("RelationInput"))]),
-        op("relations", [("query", reference("RelationQuery"))]),
-        op("recall", [("query", reference("MemoryQuery"))]),
         op("search_history", [("query", reference("HistoryQuery"))]),
-        op("history", [("session", text.clone()), ("after", integer(0, u64::MAX)), ("limit", integer(1, 100))]),
+        op("history", [("session", text), ("after", integer(0, u64::MAX)), ("limit", integer(1, 100))]),
         op("inspect", [("pin", pin.clone())]),
-        op("read", [("pin", pin.clone()), ("offset", integer(0, u64::MAX)), ("limit", integer(4, 65536))]),
-        op("save_note", [("text", text.clone()), ("title", nullable(text)), ("sources", json!({"type":"array","items":pin,"minItems":1}))]),
+        op("read", [("pin", pin), ("offset", integer(0, u64::MAX)), ("limit", integer(4, 65536))]),
     ];
     let mut schema = object([("request", json!({"anyOf": operations}))]);
     schema["$defs"] = definitions;
     schema
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
-    name: String,
-    value: Value,
-}
-
-/// Only the model envelope uses entries. Direct native harness calls retain
-/// the original MMDB-shaped command contract.
+/// Validates a model envelope (`{"request": ...}`) against the schema and
+/// unwraps it. Direct native harness calls pass the command itself.
 pub(super) fn normalize(input: &Value) -> anyhow::Result<Value> {
     let Some(request) = input.get("request") else {
         return Ok(input.clone());
@@ -161,21 +90,70 @@ pub(super) fn normalize(input: &Value) -> anyhow::Result<Value> {
     if let Err(error) = validator.validate(input) {
         anyhow::bail!("invalid context request at {}: {error}", error.instance_path);
     }
-    let mut request = request.clone();
-    let map_path: &[&str] = match request["command"].as_str() {
-        Some("define_type") => &["definition", "properties"],
-        Some("save" | "revise" | "relate" | "revise_relation") => &["input", "properties"],
-        _ => return Ok(request),
-    };
-    let value = &mut request[map_path[0]][map_path[1]];
-    let entries: Vec<Entry> = serde_json::from_value(value.take())?;
-    let mut map = Map::new();
-    for entry in entries {
-        anyhow::ensure!(!map.contains_key(&entry.name), "duplicate context property: {}", entry.name);
-        map.insert(entry.name, entry.value);
+    Ok(request.clone())
+}
+
+/// Memories reach a model only through recall, never as a tool result.
+fn refuse_memory(pin: &RecordPin) -> ContextResult<()> {
+    if pin.record.kind == RecordKind::Memory {
+        return Err(ContextError::InvalidInput(
+            "memories are not readable through the context tool".into(),
+        ));
     }
-    *value = Value::Object(map);
-    Ok(request)
+    Ok(())
+}
+
+/// An expired session's original reads as a note saying so, not as an error.
+fn expired(pin: RecordPin) -> ContextResult<(Value, Vec<RecordPin>)> {
+    let value = json!({ "pin": pin, "expired": true, "text": EXPIRED_ORIGINAL });
+    Ok((value, Vec::new()))
+}
+
+fn to_value(value: impl Serialize) -> ContextResult<Value> {
+    serde_json::to_value(value).map_err(|e| ContextError::InvalidInput(e.to_string()))
+}
+
+fn execute(store: &ContextStore<'_>, command: Command) -> ContextResult<(Value, Vec<RecordPin>)> {
+    match command {
+        Command::SearchHistory { query } => Ok((to_value(store.search_history(query)?)?, Vec::new())),
+        Command::History { session, after, limit } => {
+            Ok((to_value(store.history(&session, after, limit)?)?, Vec::new()))
+        }
+        Command::Inspect { pin } => {
+            refuse_memory(&pin)?;
+            let record = match store.read(&pin) {
+                Ok(record) => record,
+                Err(ContextError::Expired(_)) => return expired(pin),
+                Err(error) => return Err(error),
+            };
+            // A history record's metadata outlives its original; say the original is gone.
+            let gone = match record.header.history.as_ref() {
+                Some(history) => matches!(store.session_state(&history.session)?, SessionState::Expired { .. }),
+                None => false,
+            };
+            let mut value = to_value(record)?;
+            if gone {
+                value["expired"] = json!(true);
+                value["original"] = json!(EXPIRED_ORIGINAL);
+            }
+            Ok((value, vec![pin]))
+        }
+        Command::Read { pin, offset, limit } => {
+            refuse_memory(&pin)?;
+            if !(4..=65536).contains(&limit) {
+                return Err(ContextError::InvalidInput("text page limit must be 4..=65536 bytes".into()));
+            }
+            let from = offset.saturating_sub(3);
+            let page = match store.read_payload(&pin, from, limit + 6) {
+                Ok(page) => page,
+                Err(ContextError::Expired(_)) => return expired(pin),
+                Err(error) => return Err(error),
+            };
+            let mut value = to_value(super::read::text_page(page, from, offset, limit)?)?;
+            value["pin"] = to_value(&pin)?;
+            Ok((value, vec![pin]))
+        }
+    }
 }
 
 struct ContextTool(Arc<ContextCoordinator>);
@@ -191,95 +169,10 @@ impl ToolHandler for ContextTool {
             .run
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("context requires a harness run identity"))?;
-        let identity = invocation
-            .idempotency_key()
-            .ok_or_else(|| anyhow::anyhow!("context requires an invocation identity"))?;
-        let operation = operation_id(&format!("context:{identity}"));
         let command: Command = serde_json::from_value(normalize(input)?)?;
-        let access = self.0.access(Some(run), Actor::Assistant);
-        let memory = self.0.database.memory().clone();
-        let memory_access = access.clone();
         let (value, sources) = self
             .0
-            .call(access, move |store| -> ContextResult<(Value, Vec<RecordPin>)> {
-                let memory = memory.scoped(memory_access)?;
-                let mut sources = Vec::new();
-                let res = match command {
-                    Command::DefineType { definition } => serde_json::to_value(memory.define_type(operation, definition)?),
-                    Command::FindType { name } => {
-                        let out = memory.find_type(&Scope::Personal, &name)?;
-                        sources.extend(out.iter().map(|(p, _)| p.clone()));
-                        serde_json::to_value(out)
-                    }
-                    Command::ListTypes { limit, after } => {
-                        let out = memory.list_types(limit, after.as_ref())?;
-                        sources.extend(out.definitions.iter().map(|(p, _)| p.clone()));
-                        serde_json::to_value(out)
-                    }
-                    Command::Save { input } => serde_json::to_value(memory.save_object(operation, input)?),
-                    Command::Revise { expected, input } => serde_json::to_value(memory.revise_object(operation, expected, input)?),
-                    Command::Relate { input } => serde_json::to_value(memory.save_relation(operation, input)?),
-                    Command::ReviseRelation { expected, input } => serde_json::to_value(memory.revise_relation(operation, expected, input)?),
-                    Command::Relations { query } => {
-                        let out = memory.relations(query)?;
-                        sources.extend(out.relations.iter().map(|r| r.header.pin.clone()));
-                        serde_json::to_value(out)
-                    }
-                    Command::Recall { query } => {
-                        let out = memory.recall(query)?;
-                        sources.extend(out.hits.iter().map(|h| h.record.header.pin.clone()));
-                        serde_json::to_value(out)
-                    }
-                    Command::SearchHistory { query } => serde_json::to_value(store.search_history(query)?),
-                    Command::History { session, after, limit } => serde_json::to_value(store.history(&session, after, limit)?),
-                    Command::Inspect { pin } => {
-                        let out = store.read(&pin)?;
-                        sources.push(pin);
-                        serde_json::to_value(out)
-                    }
-                    Command::Read { pin, offset, limit } => {
-                        if !(4..=65536).contains(&limit) {
-                            return Err(ContextError::InvalidInput("text page limit must be 4..=65536 bytes".into()));
-                        }
-                        let from = offset.saturating_sub(3);
-                        let page = super::read::text_page(store.read_payload(&pin, from, limit + 6)?, from, offset, limit)?;
-                        let mut value = serde_json::to_value(page)
-                            .map_err(|e| ContextError::InvalidInput(e.to_string()))?;
-                        sources.push(pin.clone());
-                        value["pin"] = serde_json::to_value(pin)
-                            .map_err(|e| ContextError::InvalidInput(e.to_string()))?;
-                        return Ok((value, sources));
-                    }
-                    Command::SaveNote { text, title, sources: note_sources } => {
-                        let previous = store
-                            .operation_receipt(operation)?
-                            .map(|r| store.inspect_header(&r.pin))
-                            .transpose()?;
-                        let type_pin = match memory.find_type(&Scope::Personal, "mmdb.note")? {
-                            Some((pin, _)) => pin,
-                            None => memory.define_type(operation_id("context:bootstrap:mmdb.note"), TypeDefinition::note(Scope::Personal))?.pin,
-                        };
-                        let mut properties = std::collections::BTreeMap::from([("text".into(), Value::String(text))]);
-                        if let Some(title) = title {
-                            properties.insert("title".into(), Value::String(title));
-                        }
-                        let type_pin = previous.as_ref().and_then(|h| h.type_pin.clone()).unwrap_or(type_pin);
-                        let temporal = previous.map_or_else(
-                            || mmdb::TemporalFacts::observed_at(chrono::Utc::now().timestamp_millis()),
-                            |h| h.temporal,
-                        );
-                        serde_json::to_value(memory.save_object(operation, ObjectInput {
-                            type_pin,
-                            scope: Scope::Personal,
-                            properties,
-                            sources: note_sources,
-                            information: InformationKind::Inference,
-                            temporal,
-                        })?)
-                    }
-                };
-                Ok((res.map_err(|e| ContextError::InvalidInput(e.to_string()))?, sources))
-            })
+            .call(self.0.access(Some(run), Actor::Assistant), move |store| execute(store, command))
             .await?;
         anyhow::ensure!(
             sources.len() < MAX_CONTEXT_SOURCES,
@@ -297,11 +190,11 @@ impl ContextCoordinator {
     pub fn tool(self: &Arc<Self>) -> Tool {
         Tool {
             name: "context".into(),
-            description: "Save and retrieve reusable task context and complete original history. Supply one request with its command and arguments. Persist goals, constraints, decisions, observations and unfinished work promptly; saved inferences are immediately recallable across this user's sessions and agents. Reuse existing types. Use save_note for a simple sourced finding; sources must be exact RecordPins returned by tools or user_source. Never invent pins. A revision needs independent original sources: neither the revised record itself nor a tool result that read it can be a source for that revision. Old versions remain accessible by their exact pins. Use recall for saved knowledge; search_history for a missing raw detail, then read its pin to expand original bytes. read returns UTF-8 text with its byte offset, next_offset and total_bytes; continue using that same pin and returned next_offset. Limits are 4..65536 bytes. For type definitions and object inputs, properties are arrays of {name,value} entries; values must match the type. Use inference for model conclusions. Use Personal scope by default; other scope IDs and accessibility come from the harness. Set unused optional fields to null. Cursors must be copied from the preceding result, never constructed. Scope/owner/actor authority is enforced by the harness.".into(),
+            description: "Look up this user's original conversation history. Supply one request with its command and arguments. search_history finds records containing a text, across sessions or in one; history lists one session's records in order; inspect returns one record by its exact pin; read returns a record's original bytes as UTF-8 text with its byte offset, next_offset and total_bytes, so continue with the same pin and the returned next_offset (limit 4..65536 bytes). Use search_history for a detail missing from the conversation, then read its pin. Use only exact RecordPins returned by tools; never invent pins. Copy cursors from the preceding result; never construct them. Set unused optional fields to null. An original whose session has expired reads as 原文已过期. Nothing here saves anything.".into(),
             input_schema: input_schema(),
             output_schema: serde_json::json!({}),
             feature: crate::features::FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id"),
-            effect: ToolEffectContract::idempotent_write().with_idempotency_key_support(),
+            effect: ToolEffectContract::read_only(),
             memory_exposure: MemoryExposureContract::none(),
             handler: Arc::new(ContextTool(self.clone())),
         }

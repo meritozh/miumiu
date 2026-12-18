@@ -956,13 +956,9 @@ mod tests {
     use crate::llm::registry::{Registry, RoutedModel};
     use crate::llm::types::{LlmConfig, ModelInfo, ProviderId};
     use crate::runtime::store::RuntimeStore;
-    use mmdb::context::{
-        ContextError, HistoryKind, InformationKind, MemoryBody, MemoryClass, MemoryInput, MemoryOrigin,
-        ObjectInput, TypeDefinition,
-    };
-    use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
+    use mmdb::context::{ContextError, HistoryKind, MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
+    use mmdb::{Actor, Database, OperationId};
     use miumiu_contracts::model::{ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream};
-    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     const QUERY: &str = "zircon_project deployment constraint";
@@ -1094,34 +1090,24 @@ mod tests {
         owner.save_memory(OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap().pin
     }
 
-    async fn save_note(context: &ContextCoordinator, run: &RunContext, text: &str, sources: Vec<RecordPin>) -> RecordPin {
-        let native = context.database.memory().scoped(context.access(Some(run), Actor::System)).unwrap();
-        let type_pin = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-        native.save_object(OperationId::new(), ObjectInput {
-            type_pin, scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!(text))]),
-            sources, information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1),
-        }).unwrap().pin
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_context_inspect_follows_source_purge() {
-        {
-            let f = Fixture::new(crate::features::standard_snapshot(), true).await;
-            let run = f.invoking_turn("graph-inspect-purge").await;
-            let seed = f.context.append(&run, "seed".into(), HistoryKind::Notice, json!({"task": "inspect"})).await.unwrap();
-            let text = "private-graph-copy-完整原文;".repeat(512);
-            let source = save_note(&f.context, &run, &text, vec![seed.pin]).await;
-            let input = json!({"request":{"command": "inspect", "pin": source}});
-            let node = json!({"nodeId": "inspect", "kind": "tool", "toolName": "context", "effectClass": "idempotentWrite"});
-            let out = f.executor().execute(NodeExecutionRequest {
-                execution_id: format!("{}:inspect", run.run_id), run_id: "inspect-graph".into(), invoking_run_id: Some(run.run_id.clone()), session_id: run.session_id.clone(), topic_id: run.topic_id,
-                plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
-                input, attempt: 1, idempotency_key: None,
-            }).await.unwrap();
-            let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
-            f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
-            assert!(matches!(f.context.read_payload(returned.pin, 0, 4096).await.unwrap_err().downcast_ref::<ContextError>(), Some(ContextError::Unavailable(_))));
-        }
+    async fn direct_context_read_follows_source_purge() {
+        let f = Fixture::new(crate::features::standard_snapshot(), true).await;
+        let run = f.invoking_turn("graph-read-purge").await;
+        let text = "private-graph-copy-完整原文;".repeat(512);
+        let elsewhere = RunContext::chat("graph-read-source", &f.features);
+        let source = f.context.append_once(&elsewhere, "seed".into(), HistoryKind::Notice, json!({"text": text})).await.unwrap().pin;
+        let input = json!({"request":{"command": "read", "pin": source, "offset": 0, "limit": 4096}});
+        let node = json!({"nodeId": "read", "kind": "tool", "toolName": "context", "effectClass": "readOnly"});
+        let out = f.executor().execute(NodeExecutionRequest {
+            execution_id: format!("{}:read", run.run_id), run_id: "read-graph".into(), invoking_run_id: Some(run.run_id.clone()), session_id: run.session_id.clone(), topic_id: run.topic_id,
+            plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
+            input, attempt: 1, idempotency_key: None,
+        }).await.unwrap();
+        assert!(out.context_sources.contains(&source));
+        let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
+        f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
+        assert!(matches!(f.context.read_payload(returned.pin, 0, 4096).await.unwrap_err().downcast_ref::<ContextError>(), Some(ContextError::Unavailable(_))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

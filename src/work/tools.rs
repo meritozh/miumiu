@@ -735,7 +735,7 @@ impl ToolHandler for ContextTools {
 }
 
 pub(super) fn pin_schema() -> Value {
-    json!({"type":"object","properties":{"record":{"type":"object","properties":{"era":{"type":"string"},"owner":{"type":"string"},"kind":{"type":"string","enum":["type","object","relation","history","checkpoint","action","action_execution"]},"id":{"type":"string"}},"required":["era","owner","kind","id"],"additionalProperties":false},"revision":{"type":"integer","minimum":1}},"required":["record","revision"],"additionalProperties":false})
+    crate::runtime::context::record_pin_schema()
 }
 fn artifact_schema() -> Value {
     json!({"type":"object","properties":{"requirement":{"type":"string"},"artifact":pin_schema(),"evidence":{"type":"array","items":pin_schema()}},"required":["requirement","artifact","evidence"],"additionalProperties":false})

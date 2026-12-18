@@ -236,29 +236,14 @@ impl ModelClient for WindowModel {
 }
 
 #[test]
-fn schema_strict_parity_all_14_commands_and_envelope_validation() {
+fn schema_strict_parity_for_the_read_commands_and_envelope_validation() {
     let record = json!({"era":"01M225C4A9MSCM96VQ3ZN38QN6","owner":"local-user","kind":"history","id":"01M225C64H2AD6P9Z5ZMD9YJ09"});
     let pin = json!({"record":record,"revision":1});
-    let definition = json!({"name":"research.evidence","scope":"Personal","kind":{"kind":"object"},"properties":{"text":{"value_type":{"kind":"text"},"required":true}}});
-    let input = json!({"type_pin":pin,"scope":"Personal","properties":{"text":"Finding"},"sources":[pin],"information":"inference","temporal":{"observed_at_ms":1,"source_at_ms":null,"valid_from_ms":null,"valid_to_ms":null}});
-    let mut relation = input.clone();
-    relation["from"] = record.clone();
-    relation["to"] = record.clone();
     let native = vec![
-        json!({"command":"define_type","definition":definition}),
-        json!({"command":"find_type","name":"research.evidence"}),
-        json!({"command":"list_types","limit":10,"after":null}),
-        json!({"command":"save","input":input}),
-        json!({"command":"revise","expected":pin,"input":input}),
-        json!({"command":"relate","input":relation}),
-        json!({"command":"revise_relation","expected":pin,"input":relation}),
-        json!({"command":"relations","query":{"endpoint":record,"direction":"both","type_filter":null,"valid_at_ms":null,"cursor":null,"max_edges":100,"limit":10}}),
-        json!({"command":"recall","query":{"text":"evidence","seeds":[record],"valid_at_ms":null,"budget":{"max_candidates":100,"max_edges":100,"max_depth":2,"max_results":10}}}),
         json!({"command":"search_history","query":{"text":"detail","session":null,"topic_id":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
         json!({"command":"history","session":"research","after":0,"limit":10}),
         json!({"command":"inspect","pin":pin}),
         json!({"command":"read","pin":pin,"offset":0,"limit":65536}),
-        json!({"command":"save_note","text":"finding","title":null,"sources":[pin]}),
     ];
     let schema = super::tool::input_schema();
     let strict = crate::llm::providers::openai_responses::ResponsesToolDefinition::function("context", "", schema.clone());
@@ -266,26 +251,60 @@ fn schema_strict_parity_all_14_commands_and_envelope_validation() {
     let validator = jsonschema::validator_for(&strict.parameters).unwrap();
     for expected in native {
         assert!(!validator.is_valid(&json!({"request":{"command":expected["command"]}})));
-        let mut wire = expected.clone();
-        for (parent, field) in [("definition", "properties"), ("input", "properties")] {
-            if let Some(map) = wire.get(parent).and_then(|p| p.get(field)).and_then(Value::as_object) {
-                wire[parent][field] = Value::Array(map.iter().map(|(name, value)| json!({"name":name,"value":value})).collect());
-            }
-        }
-        let envelope = json!({"request":wire});
+        let envelope = json!({"request":expected});
         assert!(validator.is_valid(&envelope), "{}", expected["command"]);
         let normalized = super::tool::normalize(&envelope).unwrap();
         assert_eq!(normalized, expected);
         serde_json::from_value::<super::tool::Command>(normalized).unwrap();
         assert_eq!(super::tool::normalize(&expected).unwrap(), expected);
     }
-    let entry = json!({"name":"text","value":{"value_type":{"kind":"text"},"required":true}});
-    let mut dup = json!({"request":{"command":"define_type","definition":{"name":"evidence","scope":"Personal","kind":{"kind":"object"},"properties":[entry,entry]}}});
-    assert!(super::tool::normalize(&dup).unwrap_err().to_string().contains("duplicate"));
-    dup["request"]["definition"]["properties"] = json!([entry]);
-    assert!(super::tool::normalize(&dup).is_ok());
-    dup["owner"] = json!("someone-else");
-    assert!(super::tool::normalize(&dup).is_err());
+    // The commands that wrote ontology records are gone, and so are pins of kinds a model never gets.
+    for gone in ["save_note", "save", "define_type", "recall", "relations"] {
+        assert!(!validator.is_valid(&json!({"request":{"command":gone}})), "{gone}");
+    }
+    for kind in ["memory", "object", "action_execution"] {
+        let mut other = pin.clone();
+        other["record"]["kind"] = json!(kind);
+        assert!(super::tool::normalize(&json!({"request":{"command":"inspect","pin":other}})).is_err(), "{kind}");
+    }
+    let mut extra = json!({"request":{"command":"history","session":"research","after":0,"limit":10}});
+    extra["owner"] = json!("someone-else");
+    assert!(super::tool::normalize(&extra).is_err());
+    let minimal = crate::features::minimal_profile().snapshot().unwrap();
+    let reg = registry(8, Arc::new(AtomicUsize::new(0)));
+    let (_tmp, coordinator) = coordinator();
+    reg.register_shared(coordinator.tool());
+    assert!(reg.snapshot(FeatureScopeId::GLOBAL, &minimal).get("context").is_none());
+    assert_eq!(coordinator.tool().effect, ToolEffectContract::read_only());
+}
+
+/// The context tool never returns a memory, and an expired original reads as
+/// a note saying so.
+#[tokio::test]
+async fn context_tool_refuses_memories_and_reports_an_expired_original() {
+    let (_tmp, coordinator) = coordinator();
+    let tool = coordinator.tool();
+    let memory = remember(&coordinator, MemoryClass::Personal, "a private fact about the owner");
+    let reader = RunContext::chat("reader", &standard_snapshot());
+    let inv = ToolInvocationContext::global(&standard_snapshot()).with_run(reader.clone()).with_invocation_id("look");
+    // A direct call skips the model envelope's schema, and is still refused.
+    for request in [json!({"command":"inspect","pin":memory}), json!({"command":"read","pin":memory,"offset":0,"limit":64})] {
+        let error = tool.handler.execute(&request, &inv).await.unwrap_err().to_string();
+        assert!(error.contains("memories are not readable"), "{error}");
+    }
+
+    let old = RunContext::chat("old-chat", &standard_snapshot());
+    let original = coordinator.append_once(&old, "said".into(), HistoryKind::Notice, json!({"text":"an old remark"})).await.unwrap();
+    let readable = tool.handler.execute(&json!({"command":"read","pin":original.pin,"offset":0,"limit":64}), &inv).await.unwrap();
+    assert!(readable["text"].as_str().unwrap().contains("an old remark"));
+    coordinator.call(coordinator.access(None, Actor::System), |store| store.expire_session("old-chat")).await.unwrap();
+    let read = tool.handler.execute_with_sources(&json!({"command":"read","pin":original.pin,"offset":0,"limit":64}), &inv).await.unwrap();
+    assert_eq!((read.value["text"].as_str(), read.value["expired"].as_bool()), (Some("原文已过期"), Some(true)));
+    assert!(read.sources.is_empty() && !read.value.to_string().contains("an old remark"));
+    // The record's metadata stays; inspect says its original is gone.
+    let inspected = tool.handler.execute(&json!({"command":"inspect","pin":original.pin}), &inv).await.unwrap();
+    assert_eq!((inspected["original"].as_str(), inspected["expired"].as_bool()), (Some("原文已过期"), Some(true)));
+    assert_eq!(inspected["header"]["pin"], serde_json::to_value(&original.pin).unwrap());
 }
 
 #[tokio::test]
@@ -543,10 +562,9 @@ async fn utf8_paging_for_terminal_model_read_and_budgeted_output() {
 #[tokio::test]
 async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() {
     let (_tmp, coordinator) = coordinator();
+    let elsewhere = RunContext::chat("private-source", &standard_snapshot());
+    let source = coordinator.append_once(&elsewhere, "private".into(), HistoryKind::Notice, json!({"text":"private-derived-text"})).await.unwrap().pin;
     let active = turn(&coordinator, "copied-context").await;
-    let store = coordinator.database.memory().scoped(coordinator.access(Some(&active.run), Actor::System)).unwrap();
-    let kind = store.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-    let source = store.save_object(OperationId::new(), note_input(kind, "private-derived-text", vec![active.user.pin.clone()], InformationKind::Inference)).unwrap().pin;
     let reg = registry(32, Arc::new(AtomicUsize::new(0)));
     reg.register_shared(coordinator.tool());
     let model = MockModel::from_stream_turns([
@@ -585,74 +603,6 @@ async fn purge_invalidates_derived_tool_results_checkpoints_and_display_cache() 
     let s = serde_json::to_string(&loaded).unwrap();
     assert!(!s.contains("withdraw-secret") && !s.contains("private-call-copy"));
     assert!(!serde_json::to_string(&coordinator.conversation("tool-purge").await.unwrap()).unwrap().contains("private-call-copy"));
-}
-
-#[tokio::test]
-async fn inspected_context_revision_and_reference_properties_through_model_tool() {
-    use crate::tools::dispatch::{dispatch_tool_call, ToolCallDispatch};
-    let (tmp, coordinator) = coordinator();
-    let active = turn(&coordinator, "inspect-then-revise").await;
-    let store = coordinator.database.memory().scoped(coordinator.access(Some(&active.run), Actor::System)).unwrap();
-    let kind = store.define_type(OperationId::new(), TypeDefinition {
-        name: "research.ref".into(), scope: Scope::Personal, kind: TypeKind::Object,
-        properties: std::collections::BTreeMap::from([
-            ("text".into(), PropertyDefinition { value_type: PropertyType::Text, required: false }),
-            ("evidence".into(), PropertyDefinition { value_type: PropertyType::Reference { target_type: None }, required: false }),
-        ]),
-    }).unwrap().pin;
-    let mut input = ObjectInput {
-        type_pin: kind, scope: Scope::Personal,
-        properties: std::collections::BTreeMap::from([("text".into(), json!("old decision")), ("evidence".into(), serde_json::to_value(&active.user.pin).unwrap())]),
-        sources: vec![active.user.pin.clone()], information: InformationKind::Inference,
-        temporal: mmdb::TemporalFacts::observed_at(1),
-    };
-    let old = store.save_object(OperationId::new(), input.clone()).unwrap().pin;
-    let reg = registry(32, Arc::new(AtomicUsize::new(0)));
-    let tool = coordinator.tool();
-    reg.register_shared(tool.clone());
-    let snap = reg.snapshot(FeatureScopeId::GLOBAL, &standard_snapshot());
-    dispatch_tool_call(ToolCallDispatch {
-        snapshot: &snap,
-        tool: &tool,
-        call_id: "inspect-old".into(),
-        args: json!({"request":{"command":"inspect","pin":old}}).to_string(),
-        abort: None,
-        run_context: Some(active.run.clone()),
-        events: None,
-        context: Some(&active),
-        result_gate: None,
-    }).await.unwrap();
-    input.properties.insert("text".into(), json!("new decision"));
-    let mut model_input = serde_json::to_value(&input).unwrap();
-    model_input["properties"] = Value::Array(input.properties.iter().map(|(n, v)| json!({"name":n,"value":v})).collect());
-    dispatch_tool_call(ToolCallDispatch {
-        snapshot: &snap,
-        tool: &tool,
-        call_id: "revise-old".into(),
-        args: json!({"request":{"command":"revise","expected":old,"input":model_input}}).to_string(),
-        abort: None,
-        run_context: Some(active.run.clone()),
-        events: None,
-        context: Some(&active),
-        result_gate: None,
-    }).await.unwrap();
-    let store = coordinator.database.context(coordinator.access(Some(&active.run), Actor::System)).unwrap();
-    assert_eq!(store.head(&old.record).unwrap().pin.revision, 2);
-    let (call, result) = store.tool_history(&active.run.session_id, "revise-old").unwrap();
-    assert!(call.unwrap().sources.contains(&old));
-    let result = result.unwrap();
-    drop(store);
-    drop((snap, reg, tool, active, coordinator));
-    let recovered = ContextCoordinator::new(
-        Arc::new(Database::open(tmp.path().join("context")).unwrap()),
-        Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap()),
-    ).unwrap();
-    assert_eq!(recovered.recover_interrupted().await.unwrap(), 0);
-    assert_eq!(recorded_outcome(&recovered, &result.history.as_ref().unwrap().session, "revise-old").await, Some(ToolOutcome::Succeeded));
-    let store = recovered.database.context(recovered.access(None, Actor::User)).unwrap();
-    let cur = store.head(&old.record).unwrap().pin;
-    store.purge(OperationId::new(), cur).unwrap();
-    assert!(matches!(store.read(&result.pin), Err(ContextError::Unavailable(_))));
 }
 
 #[tokio::test]

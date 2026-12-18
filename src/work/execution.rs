@@ -399,9 +399,8 @@ fn validate_tool_grant(
             } else {
                 for cmd in grant.commands.iter().flatten() {
                     let req = match cmd.as_str() {
-                        "inspect" | "read" | "relations" | "recall" | "search_history"
-                        | "history" | "find_type" | "list_types" => WorkAction::Read,
-                        "save_note" | "save" | "relate" => WorkAction::SaveArtifact,
+                        "inspect" | "read" | "recall" | "search_history" | "history" => WorkAction::Read,
+                        "save_note" => WorkAction::SaveArtifact,
                         _ => anyhow::bail!("context operation is outside root work authority"),
                     };
                     anyhow::ensure!(

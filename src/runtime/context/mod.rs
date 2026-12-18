@@ -11,6 +11,8 @@ mod session_index;
 #[cfg(test)]
 mod tests;
 mod tool;
+#[cfg(feature = "feature-work")]
+pub(crate) use tool::record_pin_schema;
 mod turn;
 pub use turn::ContextTurn;
 mod turns;
