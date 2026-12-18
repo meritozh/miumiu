@@ -1,6 +1,7 @@
 //! Seekable in-memory conversation layout cached per MMDB revision.
 //! Only run identities, dispositions and sequence numbers live in RAM; every
-//! byte shown is projected from a currently readable original.
+//! byte shown is projected from a currently readable original, and a turn's
+//! status comes from its close record (a turn without one is still running).
 use super::*;
 use crate::agent::types::AgentEvent;
 use crate::runtime::conversation::{
@@ -20,6 +21,8 @@ struct Revision {
 struct Row {
     run: String,
     sequences: Vec<u64>,
+    /// The record that ended the turn, if it has ended.
+    ended: Option<u64>,
     disposition: Option<ConversationDisposition>,
 }
 
@@ -35,7 +38,6 @@ pub(crate) struct SessionReader<'a> {
     context: &'a ContextCoordinator,
     session: String,
     layout: Arc<CachedSession>,
-    status_revision: u64,
 }
 
 enum Event {
@@ -46,41 +48,128 @@ enum Event {
     Draft(Vec<AgentEvent>, ConversationStatus),
 }
 
-fn apply_event(
-    projector: &mut Option<ConversationProjector>,
-    h: &RecordHeader,
-    ev: Option<Event>,
-) {
-    let at = h.temporal.observed_at_ms.max(0) as u64;
-    match ev {
-        Some(Event::Start(t) | Event::Replace(t)) => *projector = Some(ConversationProjector::new(t)),
-        Some(Event::StepInput(id, text)) => {
-            if let Some(p) = projector {
-                p.apply_step_input(id, text, h.pin.clone(), at);
-            }
-        }
-        Some(Event::Draft(events, status)) => {
-            if let Some(p) = projector {
-                for e in events {
-                    p.apply_saved_event_at(e, h.pin.clone(), None, at);
+/// What one history record contributes to its run's turn view: content, the
+/// turn's outcome, or both (a close record may carry the final presentation).
+struct ReadRecord {
+    event: Option<Event>,
+    end: Option<TurnOutcome>,
+}
+
+/// The outcome a record gives its turn. A close record ends the turn; a
+/// standalone record that presents a turn by itself (a receipt) is that whole
+/// turn. Other standalone records of a run (a late step input) leave its
+/// status alone.
+fn record_end(history: &HistoryEntry, starts_row: bool) -> Option<TurnOutcome> {
+    match &history.turn {
+        TurnMark::Close { outcome } => Some(outcome.clone()),
+        TurnMark::Once { outcome, .. } if starts_row => Some(outcome.clone()),
+        _ => None,
+    }
+}
+
+/// The run kind a turn's opening record stands for, when its payload cannot be read.
+fn opening_run_kind(history: &HistoryEntry) -> RunKind {
+    match &history.turn {
+        TurnMark::Open { kind } | TurnMark::Once { kind, .. } => match kind {
+            TurnKind::Work => RunKind::Work,
+            TurnKind::Delegated | TurnKind::Agent => RunKind::Subagent,
+            TurnKind::Chat | TurnKind::Tool | TurnKind::Control | TurnKind::Notice => RunKind::Chat,
+        },
+        TurnMark::Continue | TurnMark::Close { .. } => RunKind::Chat,
+    }
+}
+
+/// One turn's view while its records are applied in history order.
+#[derive(Default)]
+struct TurnProjection {
+    projector: Option<ConversationProjector>,
+    /// The outcome and the time of the record that ended the turn.
+    end: Option<(TurnOutcome, u64)>,
+}
+
+impl TurnProjection {
+    fn apply(&mut self, h: &RecordHeader, record: ReadRecord) {
+        let at = h.temporal.observed_at_ms.max(0) as u64;
+        match record.event {
+            Some(Event::Start(t) | Event::Replace(t)) => self.projector = Some(ConversationProjector::new(t)),
+            Some(Event::StepInput(id, text)) => {
+                if let Some(p) = &mut self.projector {
+                    p.apply_step_input(id, text, h.pin.clone(), at);
                 }
-                p.settle_draft(status, h.pin.clone(), at);
+            }
+            Some(Event::Draft(events, status)) => {
+                if let Some(p) = &mut self.projector {
+                    for e in events {
+                        p.apply_saved_event_at(e, h.pin.clone(), None, at);
+                    }
+                    p.settle_draft(status, h.pin.clone(), at);
+                }
+            }
+            Some(Event::Apply(e, id)) => {
+                if let Some(p) = &mut self.projector {
+                    p.apply_saved_event_at(e, h.pin.clone(), id, at);
+                }
+            }
+            None => {}
+        }
+        if let Some(outcome) = record.end {
+            self.end = Some((outcome, at));
+        }
+    }
+
+    /// The turn as shown: an ended turn with its recorded outcome, any other
+    /// turn as running, whatever its records last projected.
+    fn finish(self, row: &Row) -> anyhow::Result<ConversationTurnRecord> {
+        let mut turn = self
+            .projector
+            .ok_or_else(|| anyhow::anyhow!("turn source became unavailable"))?
+            .turn()
+            .clone();
+        anyhow::ensure!(turn.run_id == row.run, "invalid projected run");
+        match self.end {
+            Some((outcome, ended_at)) => {
+                let completed_at = outcome
+                    .elapsed_ms
+                    .map(|elapsed| turn.started_at_ts.saturating_add(elapsed))
+                    .or(turn.completed_at_ts)
+                    .unwrap_or(ended_at);
+                crate::runtime::conversation::finish_turn(
+                    &mut turn,
+                    super::turns::conversation_status(outcome.status),
+                    completed_at,
+                    outcome.error,
+                );
+            }
+            None => {
+                turn.status = ConversationStatus::Running;
+                turn.completed_at_ts = None;
+                turn.elapsed_ms = None;
+                turn.error = None;
             }
         }
-        Some(Event::Apply(e, id)) => {
-            if let Some(p) = projector {
-                p.apply_saved_event_at(e, h.pin.clone(), id, at);
-            }
+        if let Some(d) = row.disposition {
+            turn.disposition = d;
         }
-        None => {}
+        Ok(turn)
     }
 }
 
 impl ContextCoordinator {
-    async fn read_event(&self, session: &str, h: &RecordHeader) -> anyhow::Result<Option<Event>> {
+    async fn read_record(&self, session: &str, h: &RecordHeader) -> anyhow::Result<ReadRecord> {
         let Some(history) = &h.history else {
-            return Ok(None);
+            return Ok(ReadRecord { event: None, end: None });
         };
+        let event = self.read_event(session, h, history).await?;
+        let starts_row = matches!(event, Some(Event::Start(_) | Event::Replace(_)));
+        Ok(ReadRecord { end: record_end(history, starts_row), event })
+    }
+
+    async fn read_event(
+        &self,
+        session: &str,
+        h: &RecordHeader,
+        history: &HistoryEntry,
+    ) -> anyhow::Result<Option<Event>> {
         let run_id = h.provenance.run.as_deref().unwrap_or_default();
         let value = match self.event_value(h).await {
             Ok(v) => v,
@@ -113,15 +202,10 @@ impl ContextCoordinator {
             let mut turn = if let Some(v) = value {
                 serde_json::from_value::<UserHistory>(v)?.turn
             } else {
-                let kind = self
-                    .runtime
-                    .cached_conversation_turn(session, run_id)
-                    .await?
-                    .map_or(RunKind::Chat, |t| t.run_kind);
                 ConversationTurnRecord::new_at(
                     session.to_owned(),
                     run_id.to_owned(),
-                    kind,
+                    opening_run_kind(history),
                     format!(
                         "Large original input ({} bytes). Open its source to read the complete content.",
                         h.payload.bytes
@@ -225,23 +309,16 @@ impl ContextCoordinator {
         .await
     }
 
-    fn status_revision(&self, session: &str) -> anyhow::Result<u64> {
-        Ok(self
-            .state
-            .get("runtime.session_view_revision", session)?
-            .map_or(0, |e| e.revision))
-    }
-
     async fn build_layout(
         &self,
         session: &str,
         revision: Revision,
         project: bool,
-    ) -> anyhow::Result<(Arc<CachedSession>, Vec<Option<ConversationProjector>>)> {
+    ) -> anyhow::Result<(Arc<CachedSession>, Vec<TurnProjection>)> {
         let view = self.session_view(session).await?;
         let mut by_run = HashMap::<String, usize>::new();
         let mut rows = Vec::<Row>::new();
-        let mut projectors = Vec::<Option<ConversationProjector>>::new();
+        let mut projections = Vec::<TurnProjection>::new();
         let mut cursor = view.after;
         loop {
             let page = self.history(session, cursor, 100).await?;
@@ -250,16 +327,20 @@ impl ContextCoordinator {
                 if seq > revision.position {
                     break;
                 }
-                let ev = self.read_event(session, &h).await?;
-                match &ev {
+                let record = self.read_record(session, &h).await?;
+                match &record.event {
                     Some(Event::Start(t)) | Some(Event::Replace(t)) if t.run_id.is_empty() => {
                         anyhow::bail!("missing run identity")
                     }
                     Some(Event::Replace(t)) if by_run.contains_key(&t.run_id) => {
                         let idx = by_run[&t.run_id];
-                        rows[idx].sequences = vec![seq];
+                        // A presentation replaces the view; only the turn's end
+                        // outlives it, so an earlier close record stays in the row.
+                        let ended = rows[idx].ended;
+                        rows[idx].sequences = ended.into_iter().chain([seq]).collect();
+                        rows[idx].ended = record.end.is_some().then_some(seq).or(ended);
                         if project {
-                            apply_event(&mut projectors[idx], &h, ev);
+                            projections[idx].apply(&h, record);
                         }
                     }
                     Some(Event::Start(t)) | Some(Event::Replace(t)) => {
@@ -268,22 +349,28 @@ impl ContextCoordinator {
                             disposition: view.dispositions.get(&t.run_id).copied(),
                             run: t.run_id.clone(),
                             sequences: vec![seq],
+                            ended: record.end.is_some().then_some(seq),
                         });
                         if project {
-                            let mut p = None;
-                            apply_event(&mut p, &h, ev);
-                            projectors.push(p);
+                            let mut p = TurnProjection::default();
+                            p.apply(&h, record);
+                            projections.push(p);
                         }
                     }
-                    Some(Event::Apply(..) | Event::StepInput(..) | Event::Draft(..)) => {
+                    Some(Event::Apply(..) | Event::StepInput(..) | Event::Draft(..)) | None => {
+                        if record.event.is_none() && record.end.is_none() {
+                            continue;
+                        }
                         if let Some(&idx) = by_run.get(h.provenance.run.as_deref().unwrap_or_default()) {
                             rows[idx].sequences.push(seq);
+                            if record.end.is_some() {
+                                rows[idx].ended = Some(seq);
+                            }
                             if project {
-                                apply_event(&mut projectors[idx], &h, ev);
+                                projections[idx].apply(&h, record);
                             }
                         }
                     }
-                    None => {}
                 }
             }
             match page.next_sequence {
@@ -300,7 +387,7 @@ impl ContextCoordinator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.to_owned(), layout.clone());
-        Ok((layout, projectors))
+        Ok((layout, projections))
     }
 
     fn cached_layout(&self, session: &str, revision: &Revision) -> Option<Arc<CachedSession>> {
@@ -324,47 +411,12 @@ impl ContextCoordinator {
             context: self,
             session: session.into(),
             layout,
-            status_revision: self.status_revision(session)?,
         })
-    }
-
-    async fn finalize_projected_turn(
-        &self,
-        session: &str,
-        row: &Row,
-        mut turn: ConversationTurnRecord,
-    ) -> anyhow::Result<ConversationTurnRecord> {
-        anyhow::ensure!(turn.run_id == row.run, "invalid projected run");
-        if let Some(cache) = self.runtime.cached_conversation_turn(session, &row.run).await? {
-            turn.status = cache.status;
-            turn.disposition = cache.disposition;
-            turn.completed_at_ts = cache.completed_at_ts;
-            if cache.elapsed_ms.is_some() {
-                turn.elapsed_ms = cache.elapsed_ms;
-            }
-            turn.error = cache.error;
-            for item in &mut turn.items {
-                if item.status == ConversationStatus::Running
-                    && turn.status != ConversationStatus::Running
-                {
-                    item.status = turn.status;
-                    item.completed_at_ts = turn.completed_at_ts;
-                }
-            }
-        }
-        if turn.elapsed_ms.is_none() {
-            turn.elapsed_ms = turn.completed_at_ts.map(|c| c.saturating_sub(turn.started_at_ts));
-        }
-        if let Some(d) = row.disposition {
-            turn.disposition = d;
-        }
-        Ok(turn)
     }
 
     pub async fn conversation(&self, session: &str) -> anyhow::Result<Vec<ConversationTurnRecord>> {
         for _ in 0..3 {
             let revision = self.layout_revision(session).await?;
-            let status_revision = self.status_revision(session)?;
             if let Some(cached) = self.cached_layout(session, &revision) {
                 let reader = SessionReader {
                     #[cfg(test)]
@@ -372,7 +424,6 @@ impl ContextCoordinator {
                     context: self,
                     session: session.into(),
                     layout: cached,
-                    status_revision,
                 };
                 let mut turns = Vec::with_capacity(reader.len());
                 for i in 0..reader.len() {
@@ -383,18 +434,12 @@ impl ContextCoordinator {
                 }
                 continue;
             }
-            let (layout, projectors) = self.build_layout(session, revision.clone(), true).await?;
+            let (layout, projections) = self.build_layout(session, revision.clone(), true).await?;
             let mut turns = Vec::with_capacity(layout.rows.len());
-            for (row, projector) in layout.rows.iter().zip(projectors) {
-                let base = projector
-                    .ok_or_else(|| anyhow::anyhow!("turn source became unavailable"))?
-                    .turn()
-                    .clone();
-                turns.push(self.finalize_projected_turn(session, row, base).await?);
+            for (row, projection) in layout.rows.iter().zip(projections) {
+                turns.push(projection.finish(row)?);
             }
-            if self.layout_revision(session).await? == revision
-                && self.status_revision(session)? == status_revision
-            {
+            if self.layout_revision(session).await? == revision {
                 return Ok(turns);
             }
         }
@@ -412,17 +457,13 @@ impl SessionReader<'_> {
             &self.session,
             &self.layout.revision,
             self.layout.rows.len(),
-            self.status_revision,
         ))?)
         .to_hex()
         .to_string())
     }
 
     pub async fn current(&self) -> anyhow::Result<bool> {
-        Ok(
-            self.context.layout_revision(&self.session).await? == self.layout.revision
-                && self.context.status_revision(&self.session)? == self.status_revision,
-        )
+        Ok(self.context.layout_revision(&self.session).await? == self.layout.revision)
     }
 
     pub async fn find(&self, run: &str) -> anyhow::Result<Option<ConversationTurnRecord>> {
@@ -437,7 +478,7 @@ impl SessionReader<'_> {
     pub async fn turn(&self, index: usize) -> anyhow::Result<ConversationTurnRecord> {
         anyhow::ensure!(index < self.len(), "invalid turn index");
         let row = &self.layout.rows[index];
-        let mut projector = None;
+        let mut projection = TurnProjection::default();
         for &seq in &row.sequences {
             #[cfg(test)]
             self.events_read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -453,13 +494,9 @@ impl SessionReader<'_> {
                 h.history.as_ref().is_some_and(|v| v.sequence == seq),
                 "history position changed"
             );
-            let ev = self.context.read_event(&self.session, &h).await?;
-            apply_event(&mut projector, &h, ev);
+            let record = self.context.read_record(&self.session, &h).await?;
+            projection.apply(&h, record);
         }
-        let base = projector
-            .ok_or_else(|| anyhow::anyhow!("turn source became unavailable"))?
-            .turn()
-            .clone();
-        self.context.finalize_projected_turn(&self.session, row, base).await
+        projection.finish(row)
     }
 }

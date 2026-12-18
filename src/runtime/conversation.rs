@@ -502,6 +502,31 @@ impl ConversationProjector {
     }
 }
 
+/// Ends a turn's view with its final status. Items still running end with the
+/// turn; a cancellation also takes over items that stopped failed or interrupted
+/// on the way. Live delivery and every later read finish a turn this way.
+pub fn finish_turn(
+    turn: &mut ConversationTurnRecord,
+    status: ConversationStatus,
+    completed_at_ts: u64,
+    error: Option<String>,
+) {
+    turn.status = status;
+    turn.completed_at_ts = Some(completed_at_ts);
+    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
+    turn.error = error;
+    for item in &mut turn.items {
+        let finalize = item.status == ConversationStatus::Running
+            || (status == ConversationStatus::Cancelled
+                && matches!(item.status, ConversationStatus::Failed | ConversationStatus::Interrupted));
+        if finalize {
+            item.status = status;
+            item.completed_at_ts = Some(completed_at_ts);
+            item.revision = item.revision.saturating_add(1);
+        }
+    }
+}
+
 pub fn tool_summary(
     tool_name: &str,
     arguments: &Value,

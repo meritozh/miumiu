@@ -344,8 +344,9 @@ pub struct PreparedChatTurn {
     route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
 }
 
-#[derive(Default)]
 struct TurnExecutionState {
+    /// The turn's view to close with: the turn as first presented until the
+    /// harness hands back its projection.
     recorded_turn: Option<ConversationTurnRecord>,
     terminal_event: Option<ConversationEvent>,
 }
@@ -901,7 +902,10 @@ impl SessionAgent {
         if input.work.is_some() {
             self.store.cache_conversation_turn(&input.initial_turn)?;
         }
-        let mut execution_state = TurnExecutionState::default();
+        let mut execution_state = TurnExecutionState {
+            recorded_turn: Some(input.initial_turn.clone()),
+            terminal_event: None,
+        };
         let execution = self.execute_turn(&mut run, input, agent_turn, &mut execution_state).await;
         let attempt = self.harness.ledger().current(&turn_id)?;
         if attempt.as_ref().is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some()) {
@@ -1058,14 +1062,10 @@ impl SessionAgent {
                 anyhow::bail!("run '{}' has no durable terminal decision", durable_run.run_id)
             }
         };
-        let mut turn = match execution_state.recorded_turn.take() {
-            Some(turn) => turn,
-            None => self
-                .store
-                .cached_conversation_turn(&self.session_id, &durable_run.run_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("conversation run '{}' is not durable", durable_run.run_id))?,
-        };
+        let mut turn = execution_state
+            .recorded_turn
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("conversation run '{}' has no view", durable_run.run_id))?;
         let (projected_completed_at, usage) = match execution_state.terminal_event.take() {
             Some(ConversationEvent::TurnCompleted { completed_at_ts, usage, .. }) => {
                 (Some(completed_at_ts), usage)
@@ -1081,7 +1081,7 @@ impl SessionAgent {
                 .or_else(|| Some("turn terminated".to_string())),
             ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
         };
-        finalize_conversation_projection(&mut turn, status, completed_at_ts, terminal_error.clone());
+        crate::runtime::conversation::finish_turn(&mut turn, status, completed_at_ts, terminal_error.clone());
         if let Some(topic_id) = turn.topic_id.or(durable_run.topic_id) {
             turn.topic_id = Some(topic_id);
             let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
@@ -1108,28 +1108,6 @@ impl SessionAgent {
             error: terminal_error,
             usage,
         })
-    }
-}
-
-fn finalize_conversation_projection(
-    turn: &mut ConversationTurnRecord,
-    status: ConversationStatus,
-    completed_at_ts: u64,
-    error: Option<String>,
-) {
-    turn.status = status;
-    turn.completed_at_ts = Some(completed_at_ts);
-    turn.elapsed_ms = Some(completed_at_ts.saturating_sub(turn.started_at_ts));
-    turn.error = error;
-    for item in &mut turn.items {
-        let finalize = item.status == ConversationStatus::Running
-            || (status == ConversationStatus::Cancelled
-                && matches!(item.status, ConversationStatus::Failed | ConversationStatus::Interrupted));
-        if finalize {
-            item.status = status;
-            item.completed_at_ts = Some(completed_at_ts);
-            item.revision = item.revision.saturating_add(1);
-        }
     }
 }
 
@@ -2178,6 +2156,60 @@ mod tests {
         assert_eq!(again.context.history(&run.session_id, 0, 100).await.unwrap().entries.len(), entries.len());
         assert_eq!(again.context.recover_interrupted().await.unwrap(), 0);
         again.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_and_restart_interrupted_turns_read_back_from_history_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = build_runtime(&temp).await;
+        // A chat turn its user cancels.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let session = Arc::new(test_session(&runtime, "cancelled-session", MockMode::AbortWait(entered.clone())));
+        let prep = session.prepare_turn_with_attachments("cancel this turn", vec![ChatContentPart::text("cancel this turn")], vec![]);
+        let cancelled = prep.run_context().run_id.clone();
+        let task = tokio::spawn({
+            let s = session.clone();
+            async move { s.run_test_prepared(prep, vec![ChatContentPart::text("cancel this turn")]).await }
+        });
+        entered.notified().await;
+        assert!(session.cancel_active_turn());
+        assert!(task.await.unwrap().is_err());
+        drop(session);
+        // A chat turn the process dies in, mid-answer.
+        let run = RunContext::chat("crashed-session", runtime.feature_snapshot());
+        let engine = RunEngine::new(runtime.store.clone());
+        let guard = engine.begin(run.clone()).await.unwrap();
+        let running = engine.get_run(&run.run_id).unwrap().unwrap();
+        drop(guard);
+        runtime.store.put_state("runtime.runs", run.run_id.as_bytes(), &running).unwrap();
+        let active = runtime.context.begin_turn(run.clone(), vec![ChatContentPart::text("crash here")],
+            ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Chat, "crash here"), None).await.unwrap();
+        active.emit(AgentEvent::TextDelta { delta: "partial answer".into() }).await.unwrap();
+        assert_eq!(runtime.store.get_conversation_turn("crashed-session", &run.run_id).await.unwrap().unwrap().status, ConversationStatus::Running);
+        drop((active, engine));
+        runtime.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
+        drop(runtime);
+
+        let restarted = build_runtime(&temp).await;
+        // Nothing of the runtime's own conversation cache takes part in the read.
+        for namespace in ["runtime.conversation_turns", "runtime.session_view_revision"] {
+            restarted.store.state().replace_prefix(namespace, [], Vec::new()).unwrap();
+        }
+        let turn = restarted.store.get_conversation_turn("cancelled-session", &cancelled).await.unwrap().unwrap();
+        assert_eq!(turn.status, ConversationStatus::Cancelled);
+        assert!(turn.completed_at_ts.is_some() && turn.error.is_some());
+        assert!(turn.items.iter().all(|item| item.status != ConversationStatus::Running));
+        let turn = restarted.store.get_conversation_turn("crashed-session", &run.run_id).await.unwrap().unwrap();
+        assert_eq!(turn.status, ConversationStatus::Interrupted);
+        assert!(turn.completed_at_ts.is_some() && turn.elapsed_ms.is_some());
+        assert!(turn.items.iter().any(|item| matches!(&item.content, ConversationItemContent::AssistantMessage { text } if text == "partial answer")));
+        assert!(turn.items.iter().all(|item| item.status != ConversationStatus::Running));
+        let status = |id: &'static str| {
+            let store = restarted.store.clone();
+            async move { store.get_chat_session_summary(id).await.unwrap().unwrap().status }
+        };
+        assert_eq!((status("cancelled-session").await.as_str(), status("crashed-session").await.as_str()), ("cancelled", "interrupted"));
+        restarted.shutdown(std::time::Duration::from_secs(2)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

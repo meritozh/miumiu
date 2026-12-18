@@ -812,7 +812,7 @@ impl AttemptCoordinator {
                 tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
             }
         }
-        self.ledger().replay_projections(&self.store, runs, context).await
+        self.ledger().replay_projections(runs, context).await
     }
 
     /// Reinspect an acknowledged original operation without acquiring a new
@@ -914,7 +914,7 @@ impl AttemptCoordinator {
         let work = self.work.get().and_then(std::sync::Weak::upgrade);
         #[cfg(not(feature = "feature-work"))]
         let work: Option<Arc<()>> = None;
-        self.ledger().project_control(&self.store, &RunEngine::new(self.store.clone()), &context, work.as_deref(), key).await
+        self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, work.as_deref(), key).await
     }
 
     fn orders_digest(&self, select: &HarnessSelection) -> Option<String> {

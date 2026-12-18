@@ -1,11 +1,8 @@
 use super::*;
 use crate::agent::types::AgentEvent;
 use crate::runtime::context::ContextCoordinator;
-use crate::runtime::conversation::{
-    ConversationDisposition, ConversationStatus, ConversationTurnRecord,
-};
+use crate::runtime::conversation::{ConversationDisposition, ConversationTurnRecord};
 use crate::runtime::run::{RunEngine, RunStatus};
-use crate::runtime::store::RuntimeStore;
 use mmdb::context::{HistoryKind, MessageStatus, RecordPin};
 
 impl AttemptLedger {
@@ -193,14 +190,12 @@ impl AttemptLedger {
         };
         ctx.append_with_sources(run, format!("{prefix}:terminal"), HistoryKind::Notice, serde_json::to_value(event)?, sources)
             .await?;
-        let mut turn = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")?;
-        finish_turn(&mut turn, a);
-        Ok(turn)
+        // The turn is still open; whoever closes it gives it its final status.
+        ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")
     }
 
     pub(crate) async fn project_control(
         &self,
-        store: &RuntimeStore,
         runs: &RunEngine,
         context: &ContextCoordinator,
         #[cfg(feature = "feature-work")] work_driver: Option<&crate::work::driver::WorkDriver>,
@@ -212,7 +207,7 @@ impl AttemptLedger {
         if self.state.get(NS, format!("projection/{}", key.attempt_id))?.is_none() {
             return Ok(());
         }
-        self.replay_one(store, runs, context, &current).await?;
+        self.replay_one(runs, context, &current).await?;
         #[cfg(feature = "feature-work")]
         if current.work.is_some() {
             work_driver.context("Work owner unavailable; projection remains pending")?.reconcile_attempt(&current).await?;
@@ -223,12 +218,12 @@ impl AttemptLedger {
         Ok(())
     }
 
-    pub(crate) async fn replay_projections(&self, store: &RuntimeStore, runs: &RunEngine, ctx: &ContextCoordinator) -> Result<()> {
+    pub(crate) async fn replay_projections(&self, runs: &RunEngine, ctx: &ContextCoordinator) -> Result<()> {
         for a in self.pending_projections()? {
             if a.handoff.is_some() {
                 continue;
             }
-            if let Err(error) = self.replay_one(store, runs, ctx, &a).await {
+            if let Err(error) = self.replay_one(runs, ctx, &a).await {
                 tracing::warn!(attempt_id=%a.key.attempt_id, error=%error, "harness projection remains pending");
             }
         }
@@ -242,7 +237,6 @@ impl AttemptLedger {
     /// in [`Self::project_control`].
     pub(crate) async fn replay_one(
         &self,
-        store: &RuntimeStore,
         runs: &RunEngine,
         ctx: &ContextCoordinator,
         a: &AttemptRecord,
@@ -263,16 +257,8 @@ impl AttemptLedger {
                 ctx.append(&run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
             }
         }
-        let turn = if projection == Some("external") {
-            Some(self.project_external(ctx, &run, a).await?)
-        } else if let Some(mut turn) = store.cached_conversation_turn(&run.session_id, &run.run_id).await? {
-            finish_turn(&mut turn, a);
-            Some(turn)
-        } else {
-            None
-        };
-        if let Some(turn) = turn {
-            store.cache_conversation_turn(&turn)?;
+        if projection == Some("external") {
+            self.project_external(ctx, &run, a).await?;
         }
         runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;
         if run.work.is_none() {
@@ -294,24 +280,4 @@ fn run_status(phase: AttemptPhase) -> Result<RunStatus> {
 
 fn terminal_ts(a: &AttemptRecord) -> u64 {
     a.updated_at_ms.max(0) as u64
-}
-
-fn finish_turn(turn: &mut ConversationTurnRecord, a: &AttemptRecord) {
-    let status = match a.phase {
-        AttemptPhase::Settled => ConversationStatus::Completed,
-        AttemptPhase::Cancelled => ConversationStatus::Cancelled,
-        AttemptPhase::Interrupted => ConversationStatus::Interrupted,
-        _ => ConversationStatus::Failed,
-    };
-    let at = terminal_ts(a);
-    turn.status = status;
-    turn.completed_at_ts = Some(at);
-    turn.error = a.report.as_ref().and_then(|r| r.error.clone());
-    for item in &mut turn.items {
-        if item.status == ConversationStatus::Running {
-            item.status = status;
-            item.completed_at_ts = Some(at);
-            item.revision = item.revision.saturating_add(1);
-        }
-    }
 }

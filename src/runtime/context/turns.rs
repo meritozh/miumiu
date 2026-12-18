@@ -1,6 +1,6 @@
 //! Conversation turn lifecycle in mmdb: which kind of turn a run opens, and the
-//! one place a turn's final status is written. Readers still overlay the
-//! runtime conversation cache; the close record is the durable status.
+//! one place a turn's final status is written. The close record is the only
+//! home of a turn's final status; readers take it from there.
 use super::*;
 use crate::agent::types::TokenUsage;
 use crate::runtime::conversation::ConversationStatus;
@@ -46,6 +46,16 @@ pub(crate) fn turn_outcome(
         }),
         elapsed_ms,
     })
+}
+
+/// A turn outcome's status as a conversation status.
+pub(crate) fn conversation_status(status: TurnStatus) -> ConversationStatus {
+    match status {
+        TurnStatus::Completed => ConversationStatus::Completed,
+        TurnStatus::Failed => ConversationStatus::Failed,
+        TurnStatus::Cancelled => ConversationStatus::Cancelled,
+        TurnStatus::Interrupted => ConversationStatus::Interrupted,
+    }
 }
 
 fn ended_status(status: RunStatus) -> Option<ConversationStatus> {
@@ -148,20 +158,12 @@ impl ContextCoordinator {
         };
         // A turn is the run's turn in this session.
         run.session_id = session.to_owned();
-        let cached = self.runtime.cached_conversation_turn(session, run_id).await?;
-        let elapsed_ms = cached.as_ref().and_then(|turn| turn.elapsed_ms).or_else(|| {
-            record
-                .as_ref()
-                .and_then(|r| r.completed_at_ts.map(|end| end.saturating_sub(r.started_at_ts)))
-        });
-        // A non-chat turn's final view is its presentation, as when it ends live.
-        let presentation = cached.filter(|turn| turn.run_kind != RunKind::Chat);
-        self.close_turn(
-            &run,
-            turn_outcome(status, error.as_deref(), None, elapsed_ms)?,
-            presentation.as_ref(),
-        )
-        .await?;
+        let elapsed_ms = record
+            .as_ref()
+            .and_then(|r| r.completed_at_ts.map(|end| end.saturating_sub(r.started_at_ts)));
+        // Its records already present the turn; the close adds only the outcome.
+        self.close_turn(&run, turn_outcome(status, error.as_deref(), None, elapsed_ms)?, None)
+            .await?;
         Ok(true)
     }
 

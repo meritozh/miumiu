@@ -41,7 +41,12 @@ async fn finish(turn: &ContextTurn) {
     let (record, _) = turn.projected_turn().await;
     let outcome = turn_outcome(ConversationStatus::Completed, None, None, record.elapsed_ms).unwrap();
     turn.coordinator.close_turn(&turn.run, outcome, None).await.unwrap();
-    turn.coordinator.runtime.upsert_conversation_turn(&record).await.unwrap();
+}
+
+/// Closes a chat turn as completed, as the runtime does once its run ends.
+async fn close_completed(turn: &ContextTurn) {
+    let outcome = turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
+    turn.coordinator.close_turn(&turn.run, outcome, None).await.unwrap();
 }
 
 async fn emit_assistant(turn: &ContextTurn, text: &str) -> RecordPin {
@@ -903,9 +908,7 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         .finish_model(&ModelMessage::assistant("Understood: zero-downtime blue-green swap."))
         .await
         .unwrap();
-    let mut done_a1 = turn_a1.projected_turn().await.0;
-    done_a1.status = ConversationStatus::Completed;
-    coordinator.runtime.upsert_conversation_turn(&done_a1).await.unwrap();
+    close_completed(&turn_a1).await;
 
     // Turn 2 on Topic B with a large tool payload that must stay untouched when Topic A compacts.
     let run_b1 = RunContext::chat("multi-topic", &features).with_topic(Some(topic_b.topic_id));
@@ -953,9 +956,7 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         .finish_model(&ModelMessage::assistant("Keeping high-contrast palette intact."))
         .await
         .unwrap();
-    let mut done_b1 = turn_b1.projected_turn().await.0;
-    done_b1.status = ConversationStatus::Completed;
-    coordinator.runtime.upsert_conversation_turn(&done_b1).await.unwrap();
+    close_completed(&turn_b1).await;
 
     // Request compaction on Topic A and run prepare_window_with_control.
     assert!(coordinator
@@ -1164,9 +1165,7 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         .finish_model(&ModelMessage::assistant("Rotation interval is currently 12 hours."))
         .await
         .unwrap();
-    let mut done_1 = turn_1.projected_turn().await.0;
-    done_1.status = ConversationStatus::Completed;
-    coordinator.runtime.upsert_conversation_turn(&done_1).await.unwrap();
+    close_completed(&turn_1).await;
 
     // Add 7 more turns on Topic A so Turn 1 falls outside the 6-turn Fresh Tail window.
     let mut last_a_run_id = run_1.run_id.clone();
@@ -1193,9 +1192,7 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
             .finish_model(&ModelMessage::assistant(format!("Ack step {idx}")))
             .await
             .unwrap();
-        let mut done_i = turn_i.projected_turn().await.0;
-        done_i.status = ConversationStatus::Completed;
-        coordinator.runtime.upsert_conversation_turn(&done_i).await.unwrap();
+        close_completed(&turn_i).await;
     }
 
     // Fork the session up to `last_a_run_id`.

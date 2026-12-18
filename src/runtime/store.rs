@@ -1,4 +1,3 @@
-use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -131,6 +130,12 @@ impl RuntimeStore {
 
     pub(crate) fn context(&self) -> Option<Arc<crate::runtime::context::ContextCoordinator>> {
         self.context.read().expect("context attachment lock poisoned").upgrade()
+    }
+
+    /// The coordinator that owns conversation history; every conversation read goes through it.
+    fn history(&self) -> anyhow::Result<Arc<crate::runtime::context::ContextCoordinator>> {
+        self.context()
+            .ok_or_else(|| anyhow::anyhow!("conversation history is not attached to the runtime store"))
     }
 
     pub(crate) fn state(&self) -> &StateStore {
@@ -356,56 +361,16 @@ impl RuntimeStore {
 
     pub async fn commit_session_undo(&self, session_id: &str, run_id: &str) -> anyhow::Result<bool> {
         self.claim_chat_session(session_id)?;
-        let Some((entry, turn)) = conversation_entry(&self.state, session_id, run_id)? else {
-            return Ok(false);
-        };
-        if turn.disposition != ConversationDisposition::Visible {
-            return Ok(false);
+        let visible = self
+            .get_conversation_turn(session_id, run_id)
+            .await?
+            .is_some_and(|turn| turn.disposition == ConversationDisposition::Visible);
+        if visible {
+            self.history()?
+                .set_disposition(session_id, run_id, ConversationDisposition::Undone)
+                .await?;
         }
-        self.mark_turns_undone(session_id, &[(turn, Some(entry.revision))], false)
-            .await?;
-        Ok(true)
-    }
-
-    async fn mark_turns_undone(
-        &self,
-        session_id: &str,
-        turns: &[(ConversationTurnRecord, Option<u64>)],
-        ensure_session: bool,
-    ) -> anyhow::Result<()> {
-        if let Some(context) = self.context() {
-            for (turn, _) in turns {
-                context
-                    .set_disposition(session_id, &turn.run_id, ConversationDisposition::Undone)
-                    .await?;
-            }
-        }
-        let mut mutations = Vec::with_capacity(turns.len() + 1);
-        for (turn, expected_revision) in turns {
-            let mut undone = turn.clone();
-            undone.disposition = ConversationDisposition::Undone;
-            let expected_revision = match expected_revision {
-                Some(rev) => Some(*rev),
-                None => self
-                    .state
-                    .get(NS_CONVERSATION_TURNS, conversation_turn_key_from_ids(session_id, &undone.run_id))?
-                    .map(|e| e.revision),
-            };
-            mutations.push(NamespacedStateMutation::new(
-                NS_CONVERSATION_TURNS,
-                StateMutation::Put {
-                    key: conversation_turn_key_from_ids(session_id, &undone.run_id),
-                    value: serde_json::to_value(undone)?,
-                    expected_revision,
-                },
-            ));
-        }
-        mutations.push(turn_view_changed(session_id));
-        self.state.apply_namespaced(mutations)?;
-        if ensure_session {
-            self.record_chat_activity(session_id).await?;
-        }
-        Ok(())
+        Ok(visible)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -517,40 +482,22 @@ impl RuntimeStore {
         Ok(turns)
     }
 
+    /// Chat sessions, most recently active first. The session record orders the
+    /// list; title, preview, count and status come from each listed session's history.
     pub async fn list_chat_sessions(&self, limit: usize) -> anyhow::Result<Vec<ChatSessionSummary>> {
-        let mut explicit_titles = HashSet::new();
-        let mut records: BTreeMap<String, ChatSessionRecord> = self
-            .scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)?
-            .into_iter()
-            .map(|s| {
-                if s.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
-                    explicit_titles.insert(s.session_id.clone());
-                }
-                (s.session_id.clone(), s)
-            })
-            .collect();
-
-        let mut turns_by_session: BTreeMap<String, Vec<ConversationTurnRecord>> = BTreeMap::new();
-        for turn in self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)? {
-            turns_by_session.entry(turn.session_id.clone()).or_default().push(turn);
-        }
-        let ids: HashSet<String> = records.keys().cloned().chain(turns_by_session.keys().cloned()).collect();
-        let mut sessions = Vec::new();
-        for id in ids {
-            if !self.is_chat_session(&id)? {
-                continue;
+        let history = self.history()?;
+        let mut records = Vec::new();
+        for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
+            if self.is_chat_session(&record.session_id)? {
+                records.push(record);
             }
-            let rec = records.remove(&id);
-            let cached = turns_by_session.remove(&id).unwrap_or_default();
-            sessions.push(summarize_session(&id, rec, cached));
         }
-        sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ts));
-        sessions.truncate(limit);
-        if let Some(context) = self.context() {
-            for session in &mut sessions {
-                let turns = context.conversation(&session.session_id).await?;
-                apply_visible_turn_summary(session, &turns, !explicit_titles.contains(&session.session_id));
-            }
+        records.sort_by_key(|s| std::cmp::Reverse(s.updated_at_ts));
+        records.truncate(limit);
+        let mut sessions = Vec::with_capacity(records.len());
+        for record in records {
+            let turns = history.conversation(&record.session_id).await?;
+            sessions.push(summarize_session(&record.session_id.clone(), Some(record), &turns));
         }
         Ok(sessions)
     }
@@ -651,34 +598,19 @@ impl RuntimeStore {
     }
 
     pub async fn load_conversation_turns(&self, session_id: &str) -> anyhow::Result<Vec<ConversationTurnRecord>> {
-        if let Some(context) = self.context() {
-            return context.conversation(session_id).await;
-        }
-        self.cached_conversation_turns(session_id).await
-    }
-
-    pub(crate) async fn cached_conversation_turns(&self, session_id: &str) -> anyhow::Result<Vec<ConversationTurnRecord>> {
-        let mut turns = self.scan_state_prefix::<ConversationTurnRecord>(NS_CONVERSATION_TURNS, scoped_prefix(session_id))?;
-        turns.sort_by_key(|t| t.started_at_ts);
-        Ok(turns)
+        self.history()?.conversation(session_id).await
     }
 
     pub async fn get_conversation_turn(&self, session_id: &str, run_id: &str) -> anyhow::Result<Option<ConversationTurnRecord>> {
-        if let Some(context) = self.context() {
-            for _ in 0..3 {
-                let reader = context.session_reader(session_id).await?;
-                let turn = reader.find(run_id).await;
-                if reader.current().await? {
-                    return turn;
-                }
+        let history = self.history()?;
+        for _ in 0..3 {
+            let reader = history.session_reader(session_id).await?;
+            let turn = reader.find(run_id).await;
+            if reader.current().await? {
+                return turn;
             }
-            anyhow::bail!("conversation changed repeatedly while locating turn");
         }
-        self.cached_conversation_turn(session_id, run_id).await
-    }
-
-    pub(crate) async fn cached_conversation_turn(&self, session_id: &str, run_id: &str) -> anyhow::Result<Option<ConversationTurnRecord>> {
-        self.get_state(NS_CONVERSATION_TURNS, &conversation_turn_key_from_ids(session_id, run_id))
+        anyhow::bail!("conversation changed repeatedly while locating turn");
     }
 
     pub async fn list_projects(&self) -> anyhow::Result<Vec<ProjectRecord>> {
@@ -788,20 +720,11 @@ impl RuntimeStore {
             return Ok(None);
         }
         let rec: Option<ChatSessionRecord> = self.get_state(NS_CHAT_SESSIONS, session_id.as_bytes())?;
-        let cached = self.cached_conversation_turns(session_id).await?;
-        let has_explicit_title = rec.as_ref().and_then(|r| r.title.as_deref()).is_some_and(|t| !t.trim().is_empty());
-        let context_turns = match self.context() {
-            Some(ctx) => Some(ctx.conversation(session_id).await?),
-            None => None,
-        };
-        if rec.is_none() && cached.is_empty() && context_turns.as_ref().is_none_or(Vec::is_empty) {
+        let turns = self.history()?.conversation(session_id).await?;
+        if rec.is_none() && turns.is_empty() {
             return Ok(None);
         }
-        let mut summary = summarize_session(session_id, rec, cached);
-        if let Some(turns) = context_turns {
-            apply_visible_turn_summary(&mut summary, &turns, !has_explicit_title);
-        }
-        Ok(Some(summary))
+        Ok(Some(summarize_session(session_id, rec, &turns)))
     }
 
     pub async fn create_session_metadata(
@@ -886,24 +809,24 @@ impl RuntimeStore {
 
     pub async fn truncate_conversation_from(&self, session_id: &str, run_id: &str) -> anyhow::Result<usize> {
         self.claim_chat_session(session_id)?;
-        let turns = self.load_conversation_turns(session_id).await?;
-        let visible_indices: Vec<usize> = turns
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.disposition == ConversationDisposition::Visible)
-            .map(|(i, _)| i)
+        let history = self.history()?;
+        let visible: Vec<_> = history
+            .conversation(session_id)
+            .await?
+            .into_iter()
+            .filter(|t| t.disposition == ConversationDisposition::Visible)
             .collect();
-        let pos = visible_indices
+        let pos = visible
             .iter()
-            .position(|&idx| turns[idx].run_id == run_id)
+            .position(|t| t.run_id == run_id)
             .ok_or_else(|| anyhow::anyhow!("turn '{run_id}' not found in session '{session_id}'"))?;
-        let to_undo: Vec<_> = visible_indices[pos..]
-            .iter()
-            .map(|&idx| (turns[idx].clone(), None))
-            .collect();
-        let count = to_undo.len();
-        self.mark_turns_undone(session_id, &to_undo, true).await?;
-        Ok(count)
+        for turn in &visible[pos..] {
+            history
+                .set_disposition(session_id, &turn.run_id, ConversationDisposition::Undone)
+                .await?;
+        }
+        self.record_chat_activity(session_id).await?;
+        Ok(visible.len() - pos)
     }
 
     pub async fn fork_session(
@@ -922,51 +845,12 @@ impl RuntimeStore {
             .unwrap_or_else(|| format!("{} (Fork)", source_summary.title));
         let new_session_id = uuid::Uuid::new_v4().to_string();
 
-        if let Some(context) = self.context() {
-            for turn in context.fork_session_history(source_session, &new_session_id, up_to_run_id).await? {
-                self.cache_conversation_turn(&turn)?;
-            }
-        } else {
-            self.claim_chat_session(&new_session_id)?;
-            let source_turns = self.load_conversation_turns(source_session).await?;
-            let visible: Vec<_> = source_turns
-                .iter()
-                .filter(|t| t.disposition == ConversationDisposition::Visible)
-                .collect();
-            anyhow::ensure!(!visible.is_empty(), "source session has no visible turns to fork");
-            let end = match up_to_run_id {
-                Some(target) => {
-                    visible
-                        .iter()
-                        .position(|t| t.run_id == target)
-                        .ok_or_else(|| anyhow::anyhow!("turn '{target}' not found in visible history"))?
-                        + 1
-                }
-                None => visible.len(),
-            };
-            let slice = &visible[..end];
-            anyhow::ensure!(
-                !slice.iter().any(|t| t.status == ConversationStatus::Running),
-                "cannot fork while a selected turn is still running"
-            );
-            let topics_reg = crate::runtime::topic::TopicRegistry::new(self.shared_state());
-            let topic_plan = topics_reg.fork_session_topics(
-                source_session,
-                &new_session_id,
-                slice,
-                up_to_run_id.is_none(),
-            )?;
-            for (index, orig) in slice.iter().enumerate() {
-                let mut cloned = (*orig).clone();
-                cloned.session_id = new_session_id.clone();
-                cloned.run_id = format!("fork-{}-{}", &new_session_id[..8], index);
-                cloned.topic_id = topic_plan.map_topic(cloned.topic_id);
-                if let Some(tid) = cloned.topic_id {
-                    let item_ids: Vec<String> = cloned.items.iter().map(|i| i.item_id.clone()).collect();
-                    topics_reg.bind_items(&new_session_id, &item_ids, tid)?;
-                }
-                self.upsert_conversation_turn(&cloned).await?;
-            }
+        for turn in self
+            .history()?
+            .fork_session_history(source_session, &new_session_id, up_to_run_id)
+            .await?
+        {
+            self.cache_conversation_turn(&turn)?;
         }
 
         let now = now_u64();
@@ -1026,33 +910,6 @@ impl RuntimeStore {
         self.ensure_chat_session(session_id, "chat").await
     }
 
-    pub(crate) async fn interrupt_running_conversation_turns(&self, error: &str) -> anyhow::Result<usize> {
-        let mut interrupted = 0;
-        for mut turn in self.scan_state::<ConversationTurnRecord>(NS_CONVERSATION_TURNS)? {
-            if turn.status != ConversationStatus::Running
-                || crate::harness::ledger::AttemptLedger::preserve_run(&self.state, &turn.run_id)?
-            {
-                continue;
-            }
-            let now = now_u64();
-            turn.status = ConversationStatus::Interrupted;
-            turn.completed_at_ts = Some(now);
-            turn.error = Some(error.to_string());
-            for item in &mut turn.items {
-                if item.status == ConversationStatus::Running {
-                    item.status = ConversationStatus::Interrupted;
-                    item.completed_at_ts = Some(now);
-                    item.revision = item.revision.saturating_add(1);
-                }
-            }
-            // Startup recovery closes the turn in history once its interrupted
-            // messages and calls are settled (`ContextCoordinator::recover_interrupted`).
-            self.cache_conversation_turn(&turn)?;
-            interrupted += 1;
-        }
-        Ok(interrupted)
-    }
-
     pub(crate) fn put_state<T: Serialize>(&self, namespace: &str, key: &[u8], value: &T) -> anyhow::Result<()> {
         self.state.put(namespace, key, serde_json::to_value(value)?)?;
         Ok(())
@@ -1084,66 +941,54 @@ impl RuntimeStore {
     }
 }
 
+/// A session as listed: its record's identity and times, and from its history
+/// the latest turn's status, the visible turn count, and title and preview text.
 fn summarize_session(
     session_id: &str,
     rec: Option<ChatSessionRecord>,
-    mut cached_turns: Vec<ConversationTurnRecord>,
+    turns: &[ConversationTurnRecord],
 ) -> ChatSessionSummary {
-    cached_turns.sort_by_key(|t| t.started_at_ts);
-    let mut summary = match rec {
-        Some(s) => ChatSessionSummary {
-            title: s.title.filter(|t| !t.trim().is_empty()).unwrap_or_else(|| session_id.to_string()),
-            preview: String::new(),
-            session_id: s.session_id,
-            source: s.source,
-            status: "idle".to_string(),
-            turn_count: 0,
-            created_at_ts: s.created_at_ts,
-            updated_at_ts: s.updated_at_ts,
-            project_id: s.project_id,
-        },
+    let explicit_title = rec
+        .as_ref()
+        .and_then(|r| r.title.clone())
+        .filter(|t| !t.trim().is_empty());
+    let (source, created_at_ts, updated_at_ts, project_id) = match rec {
+        Some(r) => (r.source, r.created_at_ts, r.updated_at_ts, r.project_id),
         None => {
-            let started = cached_turns.first().map_or(0, |t| t.started_at_ts);
-            ChatSessionSummary {
-                session_id: session_id.to_string(),
-                title: session_id.to_string(),
-                preview: String::new(),
-                source: "chat".to_string(),
-                status: "idle".to_string(),
-                turn_count: 0,
-                created_at_ts: started,
-                updated_at_ts: started,
-                project_id: None,
-            }
+            let started = turns.first().map_or(0, |t| t.started_at_ts);
+            let updated = turns
+                .iter()
+                .map(|t| t.completed_at_ts.unwrap_or(t.started_at_ts))
+                .max()
+                .unwrap_or(started);
+            ("chat".to_string(), started, updated, None)
         }
     };
-    for turn in &cached_turns {
-        summary.created_at_ts = summary.created_at_ts.min(turn.started_at_ts);
-        summary.updated_at_ts = summary.updated_at_ts.max(turn.completed_at_ts.unwrap_or(turn.started_at_ts));
-        summary.status = conversation_status_label(turn.status).to_string();
-    }
-    let fill_title = summary.title == summary.session_id || summary.title.trim().is_empty();
-    apply_visible_turn_summary(&mut summary, &cached_turns, fill_title);
-    summary
-}
-
-fn apply_visible_turn_summary(
-    summary: &mut ChatSessionSummary,
-    turns: &[ConversationTurnRecord],
-    fill_title: bool,
-) {
     let visible: Vec<_> = turns
         .iter()
         .filter(|t| t.disposition == ConversationDisposition::Visible)
         .collect();
-    summary.turn_count = visible.len();
-    if fill_title {
-        if let Some(title) = visible.iter().find_map(|t| conversation_user_text(t)) {
-            summary.title = title.trim().to_string();
-        }
-    }
-    if let Some(preview) = visible.iter().rev().find_map(|t| conversation_preview(t)) {
-        summary.preview = preview.to_string();
+    let title = explicit_title
+        .or_else(|| visible.iter().find_map(|t| conversation_user_text(t)).map(|t| t.trim().to_string()))
+        .unwrap_or_else(|| session_id.to_string());
+    ChatSessionSummary {
+        session_id: session_id.to_string(),
+        title,
+        preview: visible
+            .iter()
+            .rev()
+            .find_map(|t| conversation_preview(t))
+            .unwrap_or_default()
+            .to_string(),
+        source,
+        status: turns
+            .last()
+            .map_or("idle", |t| conversation_status_label(t.status))
+            .to_string(),
+        turn_count: visible.len(),
+        created_at_ts,
+        updated_at_ts,
+        project_id,
     }
 }
 
@@ -1291,25 +1136,54 @@ fn normalize_project_workspace_root(root: Option<String>) -> anyhow::Result<Opti
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use crate::agent::types::AgentEvent;
+    use crate::llm::types::ChatContentPart;
+    use crate::runtime::context::{turn_outcome, ContextCoordinator};
     use crate::runtime::conversation::{
         ConversationDisposition, ConversationItemContent, ConversationItemRecord, ConversationStatus,
         ConversationTurnRecord,
     };
-    use crate::runtime::run::RunKind;
+    use crate::runtime::run::{RunContext, RunKind};
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
+    use miumiu_contracts::model::ModelMessage;
 
     use super::{tool_entry, RuntimeSourceKind, RuntimeStore, NS_TOOL_CALLS};
+
+    /// A runtime store with the history it reads conversations from.
+    fn open_with_history(dir: &Path) -> (Arc<RuntimeStore>, Arc<ContextCoordinator>) {
+        let store = Arc::new(RuntimeStore::open(dir.join("runtime")).unwrap());
+        let database = Arc::new(crate::runtime::context::open_database(dir.join("context")).unwrap());
+        let context = ContextCoordinator::new(database, store.clone()).unwrap();
+        (store, context)
+    }
+
+    /// Records a chat turn that asked `question`, optionally answered, and ended completed.
+    async fn completed_turn(context: &Arc<ContextCoordinator>, session: &str, question: &str, answer: Option<&str>) -> String {
+        let run = RunContext::chat(session, &crate::features::standard_snapshot());
+        let record = ConversationTurnRecord::new(session, &run.run_id, RunKind::Chat, question);
+        let turn = context.begin_turn(run.clone(), vec![ChatContentPart::text(question)], record, None).await.unwrap();
+        if let Some(answer) = answer {
+            turn.start_model_draft(1, format!("{}:draft", run.run_id)).await.unwrap();
+            turn.stream_draft(AgentEvent::TextDelta { delta: answer.into() }).await.unwrap();
+            turn.finish_model(&ModelMessage::assistant(answer)).await.unwrap();
+        }
+        let outcome = turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
+        context.close_turn(&run, outcome, None).await.unwrap();
+        run.run_id
+    }
 
     #[tokio::test]
     async fn runtime_records_receipts_and_sources_roundtrip() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("runtime");
         let contract = ToolEffectContract::idempotent_write().with_idempotency_key_support();
         let memory_exposure = MemoryExposureContract::json_pointers(
             vec!["/title".into()], vec!["/eventId".into()], vec!["/code".into()], 512,
         ).unwrap();
 
-        let store = RuntimeStore::open(&path).unwrap();
+        let (store, context) = open_with_history(temp.path());
         store.ensure_chat_session("session-1", "chat").await.unwrap();
         let mut turn = ConversationTurnRecord::new("session-1", "turn-1", RunKind::Chat, "Remember tea");
         turn.items.push(ConversationItemRecord {
@@ -1327,9 +1201,9 @@ mod tests {
         store.record_tool_call_end("call-1", r#"{"error":"connection reset"}"#, ToolOutcome::EffectUnknown, Some("connection reset")).await.unwrap();
         store.record_tool_call_start("session-1", "turn-1", "call-running", "calendar.create", &serde_json::json!({"title": "Dinner"}), contract, MemoryExposureContract::none(), true).await.unwrap();
         store.state().put(NS_TOOL_CALLS, b"unrelated-corrupt-record", serde_json::json!({"not": "a tool call"})).unwrap();
-        drop(store);
+        drop((store, context));
 
-        let reopened = RuntimeStore::open(&path).unwrap();
+        let (reopened, _context) = open_with_history(temp.path());
         let sessions = reopened.list_chat_sessions(10).await.unwrap();
         assert_eq!((sessions.len(), sessions[0].session_id.as_str(), sessions[0].source.as_str()), (1, "session-1", "chat"));
         let receipt = reopened.get_tool_call("call-1").await.unwrap().unwrap();
@@ -1347,7 +1221,7 @@ mod tests {
     #[tokio::test]
     async fn project_crud_and_session_metadata_preserve_title_and_unassign_on_delete() {
         let temp = tempfile::tempdir().unwrap();
-        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let (store, context) = open_with_history(temp.path());
         let ws = tempfile::tempdir().unwrap();
         assert!(store.create_project("   ", None, None).await.is_err());
         assert!(store.create_project("Bad Root", Some("/".into()), None).await.is_err());
@@ -1359,13 +1233,13 @@ mod tests {
 
         let summary = store.create_session_metadata("sess-proj-1", "chat", Some("Custom Title".into()), Some(created.id.clone())).await.unwrap();
         assert_eq!((summary.title.as_str(), summary.project_id.as_deref()), ("Custom Title", Some(created.id.as_str())));
-        store.upsert_conversation_turn(&ConversationTurnRecord::new("sess-proj-1", "run-1", RunKind::Chat, "Build a plan")).await.unwrap();
+        completed_turn(&context, "sess-proj-1", "Build a plan", None).await;
         let found = store.list_chat_sessions(10).await.unwrap().into_iter().find(|s| s.session_id == "sess-proj-1").unwrap();
-        assert_eq!((found.title.as_str(), found.project_id.as_deref()), ("Custom Title", Some(created.id.as_str())));
+        assert_eq!((found.title.as_str(), found.project_id.as_deref(), found.turn_count, found.status.as_str()), ("Custom Title", Some(created.id.as_str()), 1, "completed"));
 
         store.clear_chat_session_data_unchecked("sess-proj-1").await.unwrap();
         let cleared = store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap();
-        assert_eq!((cleared.title.as_str(), cleared.project_id.as_deref()), ("Custom Title", Some(created.id.as_str())));
+        assert_eq!((cleared.title.as_str(), cleared.project_id.as_deref(), cleared.turn_count, cleared.status.as_str()), ("Custom Title", Some(created.id.as_str()), 0, "idle"));
 
         assert!(store.delete_project(&created.id).await.unwrap() && store.list_projects().await.unwrap().is_empty());
         assert_eq!(store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap().project_id, None);
@@ -1376,27 +1250,21 @@ mod tests {
     #[tokio::test]
     async fn truncate_from_and_fork_session_isolate_histories() {
         let temp = tempfile::tempdir().unwrap();
-        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let (store, context) = open_with_history(temp.path());
         let proj = store.create_project("Notebook", None, None).await.unwrap();
         store.create_session_metadata("sess-src", "chat", Some("Original Thread".into()), Some(proj.id.clone())).await.unwrap();
-        for (idx, (rid, q, a)) in [("run-1", "First question", "First answer"), ("run-2", "Second question", "Second answer")].into_iter().enumerate() {
-            let mut t = ConversationTurnRecord::new("sess-src", rid, RunKind::Chat, q);
-            t.status = ConversationStatus::Completed;
-            t.completed_at_ts = Some((idx as u64 + 1) * 10);
-            t.items.push(ConversationItemRecord {
-                source: None, item_id: format!("{rid}:1"), sequence: 1, revision: 1,
-                status: ConversationStatus::Completed, started_at_ts: t.completed_at_ts.unwrap() - 1,
-                completed_at_ts: t.completed_at_ts, content: ConversationItemContent::AssistantMessage { text: a.into() },
-            });
-            store.upsert_conversation_turn(&t).await.unwrap();
-        }
-        let forked = store.fork_session("sess-src", Some("run-1"), None).await.unwrap();
+        let first = completed_turn(&context, "sess-src", "First question", Some("First answer")).await;
+        let second = completed_turn(&context, "sess-src", "Second question", Some("Second answer")).await;
+        let forked = store.fork_session("sess-src", Some(&first), None).await.unwrap();
         assert_eq!((forked.title.as_str(), forked.project_id.as_deref()), ("Original Thread (Fork)", Some(proj.id.as_str())));
         assert_eq!(store.load_conversation_turns(&forked.session_id).await.unwrap()[0].items.len(), 2);
 
-        assert_eq!(store.truncate_conversation_from("sess-src", "run-2").await.unwrap(), 1);
+        assert_eq!(store.truncate_conversation_from("sess-src", &second).await.unwrap(), 1);
         let src_visible: Vec<_> = store.load_conversation_turns("sess-src").await.unwrap().into_iter().filter(|t| t.disposition == ConversationDisposition::Visible).collect();
-        assert_eq!((src_visible.len(), src_visible[0].run_id.as_str()), (1, "run-1"));
+        assert_eq!((src_visible.len(), src_visible[0].run_id.as_str()), (1, first.as_str()));
         assert_eq!(store.load_conversation_turns(&forked.session_id).await.unwrap().len(), 1);
+        assert!(!store.commit_session_undo("sess-src", &second).await.unwrap());
+        assert!(store.commit_session_undo("sess-src", &first).await.unwrap());
+        assert_eq!(store.get_chat_session_summary("sess-src").await.unwrap().unwrap().turn_count, 0);
     }
 }

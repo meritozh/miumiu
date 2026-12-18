@@ -656,7 +656,7 @@ mod tests {
 
     use crate::memory::sources::evidence_source_pin;
     use crate::memory::sources::test_support::pin_conversation_item;
-    use crate::runtime::conversation::{ConversationItemContent, ConversationTurnRecord};
+    use crate::runtime::conversation::ConversationTurnRecord;
     use crate::runtime::run::RunKind;
 
     fn open_test_state(path: impl AsRef<std::path::Path>) -> StateStore {
@@ -713,8 +713,7 @@ mod tests {
         let reopened = AssistantMemory::new(memory, reopened_store.shared_state());
         assert!(matches!(op(&reopened, OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await,
             MemoryResponse::EvidenceSourceResolved { bytes, .. } if bytes == exact.as_bytes()));
-        let mut tampered = reopened_store.get_conversation_turn("session-1", "pinned-user").await.unwrap().unwrap();
-        tampered.items[0].content = ConversationItemContent::UserMessage { text: "tampered".to_string(), attachments: Vec::new() };
+        let tampered = ConversationTurnRecord::new("session-1", "pinned-user", RunKind::Chat, "tampered");
         reopened_store.upsert_conversation_turn(&tampered).await.unwrap();
         assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
     }
@@ -741,7 +740,7 @@ mod tests {
         assert!(reopened.execute_operator(ContextAccess::new("local-user", Actor::Operator), OperatorMemoryCommand::ResolveEvidenceSource { evidence_id }).await.is_err());
         assert!(evidence_source_pin(store.state(), evidence_id).unwrap().is_none());
         assert!(store.state().scan_prefix(NS_EVIDENCE_SOURCES_BY_SESSION, evidence_source_session_prefix("session-1"), 1).unwrap().is_empty());
-        assert!(store.get_conversation_turn("session-1", "purge-source").await.unwrap().is_some());
+        assert!(RuntimeStore::conversation_source(store.state(), "session-1", "purge-source", "purge-source:0").unwrap().is_some());
         assert!(memory.inspect_evidence(evidence_id).unwrap().unwrap().text.is_none());
         reopened.runtime_handle().clear_chat_session_data(&store, "session-1").await.unwrap();
     }

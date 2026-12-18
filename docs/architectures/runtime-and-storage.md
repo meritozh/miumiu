@@ -48,7 +48,8 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
   - 按当前焦点 `Topic` 组装非对称窗口（静态 `System` + 焦点与跨引用 `Topic` 切片 + 近期跨话题纯文本短尾 + `Ephemeral` 活跃话题状态板与记忆召回）；
   - 按 `CheckpointScope::Topic` 对单个超限 `Topic` 生成并推进 `TopicCheckpoint`；
   - 启动时恢复已提交窗口，将缺少终止结果的派发标记为效果未知；
-  - 是开、关轮次的唯一位置：`begin_turn`、`begin_execution`、`begin_work_child` 开轮次，`close_turn` 以 `{run}:close` 和开轮次时的来源写入最终状态（先关者为准；从未开轮次的 run 写一条 `Once`）。实时收尾、账本对账、Work 结算、子 agent 回合与启动恢复都调用它；启动恢复先补齐中断的消息与工具结果，再关闭已结束 run 的轮次。读取一侧暂时仍叠加 `runtime.conversation_turns` 缓存。
+  - 是开、关轮次的唯一位置：`begin_turn`、`begin_execution`、`begin_work_child` 开轮次，`close_turn` 以 `{run}:close` 和开轮次时的来源写入最终状态（先关者为准；从未开轮次的 run 写一条 `Once`）。实时收尾、账本对账、Work 结算、子 agent 回合与启动恢复都调用它；启动恢复先补齐中断的消息与工具结果，再关闭已结束 run 的轮次。
+  - 读取会话（`session_index.rs`）只投影 MMDB 原文：轮次的状态、错误、完成时间与耗时取自它的关闭记录（自成一轮的回执取自那条记录），没有关闭记录的轮次一律显示为运行中；缓存按 MMDB 历史位置与可用性代次失效。`ConversationTurnRecord` 不带用量，用量只在关闭记录与实时 `TurnCompleted` 事件里。会话列表按 `runtime.chat_sessions` 的活跃时间排序，标题、预览、可见轮次数与最近一轮状态取自该会话的历史。
 - **`WorkingContext`（`working.rs`）**：为每次 `Run` 保留最多 8 个修订，记录输入、授权目标、来源 pin、检查点与 token 差值遥测；`shadowPlannerEnabled`（默认关闭）只做 token 遥测对比。`planner.rs` 是五层非对称话题窗口规划器。
 
 ### 4. 证据记忆运维（`src/memory/`）

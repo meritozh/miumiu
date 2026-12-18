@@ -337,18 +337,13 @@ async fn start_services<B: Bundle>(
     let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
     ledger.recover()?;
-    ledger.replay_projections(&store, &runs, &context).await?;
+    ledger.replay_projections(&runs, &context).await?;
     let recovery = runs.recover_incomplete().await?;
     let native_recovery = context.recover_interrupted().await?;
-    if recovery.runs > 0
-        || recovery.steps > 0
-        || recovery.conversation_turns > 0
-        || native_recovery > 0
-    {
+    if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 {
         tracing::warn!(
             runs = recovery.runs,
             steps = recovery.steps,
-            conversation_turns = recovery.conversation_turns,
             native_operations = native_recovery,
             "recovered incomplete executions"
         );

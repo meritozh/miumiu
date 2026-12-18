@@ -208,15 +208,7 @@ impl RunEngine {
             runs += 1;
         }
 
-        let conversation_turns = self
-            .store
-            .interrupt_running_conversation_turns("turn interrupted by process restart")
-            .await?;
-        Ok(RecoveryReport {
-            runs,
-            steps,
-            conversation_turns,
-        })
+        Ok(RecoveryReport { runs, steps })
     }
 
     fn put_run(&self, record: &RunRecord) -> anyhow::Result<()> {

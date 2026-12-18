@@ -103,7 +103,6 @@ pub struct AgentProgressRecord {
 pub struct RecoveryReport {
     pub runs: usize,
     pub steps: usize,
-    pub conversation_turns: usize,
 }
 
 pub struct ToolReceiptFact {
