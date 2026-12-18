@@ -1,5 +1,4 @@
 use super::{
-    checkout::Checkout,
     process::{command, Connection, SETUP_TIMEOUT},
     *,
 };

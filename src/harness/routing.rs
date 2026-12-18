@@ -277,7 +277,7 @@ impl HarnessRouter {
             && (selection.read_only
                 || profiles.iter().any(|(id, p)| p.read_only && fixed.is_none_or(|f| f == id)));
         let pinned_checkout = match (probe_git, workspace.as_deref()) {
-            (true, Some(path)) => super::drivers::checkout::Checkout::open(path).await.ok().map(|t| t.commit),
+            (true, Some(path)) => crate::tools::pinned_checkout::Checkout::open(path).await.ok().map(|t| t.commit),
             _ => None,
         };
         let mut candidates = Vec::new();

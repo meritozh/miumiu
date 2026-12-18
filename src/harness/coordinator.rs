@@ -755,7 +755,7 @@ impl AttemptCoordinator {
         let work_proposal = {
             let prepared: Result<Option<crate::work::ReportDraft>> = async {
                 let Some((review, input)) = review.zip(work_input) else { return Ok(None) };
-                let checkout = checkout::Checkout::open(workspace).await?;
+                let checkout = crate::tools::pinned_checkout::Checkout::open(workspace).await?;
                 if let Some(expected) = expected_commit {
                     ensure!(expected == Some(checkout.commit.as_str()), "checkout changed since dispatch");
                 }

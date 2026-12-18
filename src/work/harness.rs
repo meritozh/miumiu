@@ -103,7 +103,7 @@ impl WorkReview {
             self.root.as_deref() == Some(path) && input.environment_id.is_none(),
             "fixed Git source is outside this Work"
         );
-        let checkout = crate::harness::drivers::checkout::Checkout::open(path).await?;
+        let checkout = crate::tools::pinned_checkout::Checkout::open(path).await?;
         anyhow::ensure!(
             checkout.commit == revision,
             "checkout changed since admission"
@@ -139,7 +139,7 @@ impl WorkReview {
         input: &ExecutionInput,
         attempt: &str,
         text: &str,
-        checkout: &crate::harness::drivers::checkout::Checkout,
+        checkout: &crate::tools::pinned_checkout::Checkout,
     ) -> anyhow::Result<ReportDraft> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

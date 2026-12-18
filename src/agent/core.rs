@@ -166,7 +166,7 @@ impl Agent {
         path: &std::path::Path,
         revision: &str,
     ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        crate::harness::drivers::checkout::snapshot(
+        crate::tools::pinned_checkout::snapshot(
             path,
             revision,
             self.config.feature_scope,

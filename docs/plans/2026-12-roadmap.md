@@ -80,6 +80,7 @@
 - M3 第 6 步，桌面端记忆视图：侧边栏的「记忆」打开主区面板，列出个人与知识记忆（文本、提炼或手写、修订时间），可以手写、就地编辑、遗忘、按需查看来源（摘录、「原文已过期」或「已清除」）与「清除全部提炼的记忆」（手写的保留）。主区改由一个 `mainPanel` 信号决定显示聊天、设置还是记忆。M3 完成：主人在升级后运行一次 `miumiu reset`（见第 5 步）。
 - M3 真实模型冒烟（2026-12-18，主人同意，codex provider、`gpt-5.6-luna`、独立数据根、合成文本）：一轮聊天正常作答；约 75 秒后提炼器写出 3 条个人记忆（过敏、城市、名字）；新会话里的回答用上了它们；daemon 日志无 ERROR/WARN。桌面端在 0.10.0、双语和新界面之后还没在真实窗口里打开过，只跑了无头测试。
 - H 线前的决定（2026-12-18）：主人在 H 线完成后一次重置数据、改用新版；H 线所有改格式的变更合并成一次执行态格式升级，FeatureInstance 层与 `orchestration/workflow` 改名也放进这一次。Claude 暂缓：以后研究如何在 Rust 生态里用 ACP 驱动 Claude，现有 Claude 驱动先保留，H4 先做 `agy acp`。
+- H1 第 1 步，git checkout broker 移到 `tools/pinned_checkout.rs`，带着它自己的有界 git 运行器；Work、内置的固定检出审阅、路由与两个外部驱动改从 `tools` 引用它，行为不变，并补了读固定修订的测试。驱动进程的 `command` 与 `Connection` 留在 `drivers/process.rs`（见 [H 线设计](2026-12-h-line.md) §2.5）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
@@ -288,7 +289,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | --- | --- | --- | --- |
 | ACP 客户端 | `agent-client-protocol` 5.9.0（每周都有新版本） | 新增代码，替代专用驱动 | 采用，锁死版本；H4 第一步用 `agy acp` 做探针验证 |
 | glob 与 grep 工具 | `ignore`、`globset`、`grep-searcher`、`grep-regex`（ripgrep 的 crate，2026-11-22，MSRV ≤ 1.96） | `file_tools.rs` 里的 `glob` 遍历和按子串匹配的 `grep_file`（`:333-353`，不支持正则，也不理会 `.gitignore`） | 采用 |
-| 子进程 | `process-wrap` 11.1.0 | `tools/process.rs`、`harness/drivers/process.rs` 里的进程组处理；skill 脚本超时后不杀进程的问题 | 采用 |
+| 子进程 | `process-wrap` 11.1.0 | `tools/process.rs`、`tools/pinned_checkout.rs`、`harness/drivers/process.rs` 里的进程组处理；skill 脚本超时后不杀进程的问题 | 采用 |
 | 网页正文 | `htmd` 0.8.0（HTML 转 Markdown） | `web_fetch` 现在把原始 HTML 交给模型 | 采用 |
 | 密钥 | `keyring` 4.2.0 | `config.json` 里的明文 API key | 不用：主人决定密钥留在本地文件（M4 取消） |
 | schema | `schemars` 1.2.3 | 手写的工具和配置 JSON schema 字面量（已经出现漂移，例如 RecordPin） | 采用 |

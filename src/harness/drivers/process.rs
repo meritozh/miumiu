@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     time::{timeout, timeout_at, Instant},
 };
@@ -24,29 +24,6 @@ pub(super) fn command(program: &Path, cwd: &Path) -> Command {
         .kill_on_drop(true)
         .process_group(0);
     cmd
-}
-
-pub(super) async fn output(mut command: Command, limit: usize) -> Result<Vec<u8>> {
-    let mut child = command.spawn().context("cannot start local executable")?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .context("missing process output")?
-        .take(limit as u64 + 1);
-    let mut result = Vec::new();
-    let read = timeout(SETUP_TIMEOUT, async {
-        stdout.read_to_end(&mut result).await?;
-        ensure!(result.len() <= limit, "local command exceeds output limit");
-        ensure!(child.wait().await?.success(), "local command failed");
-        Ok(())
-    })
-    .await;
-    if !matches!(read, Ok(Ok(()))) {
-        kill_group(&child);
-        let _ = child.kill().await;
-    }
-    read.context("local command timed out")??;
-    Ok(result)
 }
 
 fn kill_group(child: &Child) {

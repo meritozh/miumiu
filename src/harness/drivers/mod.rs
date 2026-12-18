@@ -1,12 +1,11 @@
 //! External drivers operate only on host-projected Git blobs and bounded input.
 //! Each native session has a private state directory under the owning daemon.
-pub(crate) mod checkout;
 mod claude;
 mod codex;
 mod process;
 
 use anyhow::{ensure, Context, Result};
-use checkout::Checkout;
+use crate::tools::pinned_checkout::Checkout;
 use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},

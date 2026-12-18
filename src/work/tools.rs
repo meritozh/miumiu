@@ -259,7 +259,7 @@ pub(super) fn tool(
 pub(super) fn pinned_read(
     runtime: Arc<WorkRuntime>,
     input: ExecutionInput,
-    checkout: crate::harness::drivers::checkout::Checkout,
+    checkout: crate::tools::pinned_checkout::Checkout,
 ) -> Tool {
     tool("read_file","Read a tracked UTF-8 file from the fixed Git revision. Use a relative or checkout-absolute path. Use path '.' to list files, optionally with a prefix and an after cursor. Use offset to continue a file. Cite the Work source.pin returned with each page.",WORKSPACE_READ,
         json!({"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"prefix":{"type":"string"},"after":{"type":"string"}},"required":["path"],"additionalProperties":false}),
@@ -268,7 +268,7 @@ pub(super) fn pinned_read(
 
 struct PinnedRead {
     owner: Arc<WorkTools>,
-    checkout: crate::harness::drivers::checkout::Checkout,
+    checkout: crate::tools::pinned_checkout::Checkout,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,23 +1,41 @@
 //! A backend can enumerate and read UTF-8 blobs from one pinned Git tree.
 //! The working copy, Git metadata, symlinks and submodule checkouts are never mounted.
-use super::process::{command, output};
+//! Git runs without the daemon environment and with bounded time and output; its
+//! whole process group is killed when it overruns either bound.
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    time::timeout,
 };
 
+const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const TREE_LIMIT: usize = 4 * 1024 * 1024;
 const BLOB_LIMIT: usize = 2 * 1024 * 1024;
 const TEXT_LIMIT: usize = 24 * 1024;
 
 async fn git(workspace: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
-    let mut cmd = command(Path::new("/usr/bin/git"), workspace);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+    let mut cmd = Command::new("/usr/bin/git");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "en_US.UTF-8")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0)
         .args([
             "--no-pager",
             "--no-optional-locks",
@@ -29,6 +47,38 @@ async fn git(workspace: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
         ])
         .args(args);
     output(cmd, limit).await
+}
+
+async fn output(mut command: Command, limit: usize) -> Result<Vec<u8>> {
+    let mut child = command.spawn().context("cannot start local executable")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("missing process output")?
+        .take(limit as u64 + 1);
+    let mut result = Vec::new();
+    let read = timeout(GIT_TIMEOUT, async {
+        stdout.read_to_end(&mut result).await?;
+        ensure!(result.len() <= limit, "local command exceeds output limit");
+        ensure!(child.wait().await?.success(), "local command failed");
+        Ok(())
+    })
+    .await;
+    if !matches!(read, Ok(Ok(()))) {
+        kill_group(&child);
+        let _ = child.kill().await;
+    }
+    read.context("local command timed out")??;
+    Ok(result)
+}
+
+fn kill_group(child: &Child) {
+    if let Some(id) = child.id() {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(id as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 pub(crate) struct Checkout {

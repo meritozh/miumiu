@@ -19,7 +19,7 @@ AttemptCoordinator (`coordinator.rs`)
 ```
 
 - **统一回执账本（`src/harness/ledger/`）**：所有 Harness 均向同一 MMDB 账本写入 Attempt、fence、控制修订、事件游标与冻结产物版本。`handoff.rs` 在切换驱动时关闭旧 Attempt、继承已验证效果与产物引用，并在同一 `Run` 下签发新 fence；`ledger/recovery.rs` 支持重启后通过 `harness observe` 对齐外部原生回执，未决效果保持租约直至核对完成。
-- **Git Checkout Broker（`src/harness/drivers/checkout.rs`）**：外部只读审阅驱动（`codex`、`claude-code`）不直接获得宿主文件写权限，而是通过宿主受控的 Git broker 读取授权修订的文件列表与 UTF-8 内容，审阅报告与 Git 摘录经 `evidence.rs` 冻结为可追溯产物，供后续轮次通过 `review_evidence` 工具核查。
+- **Git Checkout Broker（`src/tools/pinned_checkout.rs`）**：只读出一个固定 Git 修订里的普通文件 blob，不挂载工作副本、Git 元数据、符号链接与子模块；git 在清空的环境里运行，输出与时长有界，超限时整个进程组被杀掉。外部只读审阅驱动（`codex`、`claude-code`）不直接获得宿主文件写权限，而是经它读取授权修订的文件列表与 UTF-8 内容，每页先由宿主持久化再交给驱动；审阅报告与 Git 摘录经 `evidence.rs` 冻结为可追溯产物，供后续轮次通过 `review_evidence` 工具核查。内置驱动的固定检出审阅（只含 `list_files`、`read_file` 的工具快照）与 Work 的固定修订读取、报告证据也用它。
 - **队列与纠偏（`src/harness/inbox.rs`）**：管理排队 `Followup`、运行中 `Steer` 与注入输入，并在持久回执中记录消费每条输入的确切执行步。
 
 ## LLM 运行时与协议适配（`src/llm/`）
