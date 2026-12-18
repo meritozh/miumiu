@@ -5,7 +5,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 ## 本地 Daemon 与配置
 
 - **服务管理**：
-  - `miumiu service start|status|stop`、`miumiu config`、`miumiu reset`、`miumiu memory reset` 为引导或离线命令，在 daemon 外执行。
+  - `miumiu service start|status|stop`、`miumiu config`、`miumiu reset` 为引导或离线命令，在 daemon 外执行。
   - 升级后存储格式不再匹配时，daemon 拒绝启动，`miumiu service start` 与需要 daemon 的命令都会给出原因并提示运行 `miumiu reset`。`miumiu reset`（要求 daemon 已停止）把整个 `state-v2/`（会话、运行、Work 与 context 记录）移到 `retired/` 下，下次启动从空状态开始；配置、skills 与工作区保留，旧状态不删除，由你自行清理。文件工具同样拒绝读写 `retired/`。
   - 其余聊天、上下文、记忆、工作、Harness、工作流、MCP、Skills、模型清单与日志操作均经由运行中的 daemon 执行。
 - **首次引导与热重载**：
@@ -143,7 +143,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
 | `miumiu reset` | 把全部会话、运行与 context 状态移到 `retired/`，从空状态开始（存储格式升级后使用） |
 | `miumiu session` | `purge <id>`：预览并确认清除一个聊天会话（见[持久上下文与记忆](context-and-memory.md)） |
 | `miumiu context` | 查询会话原文历史、Topic 列表及按字节分页读取源码 |
-| `miumiu memory` | `list`、`show`、`add`、`edit`、`forget`、`clear` 管理记忆（见[持久上下文与记忆](context-and-memory.md)）；旧证据栈的检索、记录、修正、撤回、清除、召回反馈、导出原文与离线重置保留到 M3 第 5 步 |
+| `miumiu memory` | `list`、`show`、`add`、`edit`、`forget`、`clear` 管理记忆（见[持久上下文与记忆](context-and-memory.md)） |
 | `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
 | `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
 | `miumiu workflow` | 检查图运行状态，取消、挂起、恢复、审批与效果核对 |

@@ -8,7 +8,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 
 1. **配置与能力预检（Preflight）**：加载并校验 `config.json`、每个 agent profile 的 map key / 正整数 revision / 唯一实例 ID，验证所有引用的 feature 与 provider 均已编译，并校验非空 `llm.routing` 所需的全部路由与凭据。
 2. **存储兼容性校验**：在打开上下文恢复前检查 MMDB 运行时与内容库格式（含 Work 格式栅栏），防止不兼容数据被误写。
-3. **拓扑顺序装配共享运行时**：依次构建 `RuntimeStore`、`Metrics`、`LlmRegistry` / `LlmRouter`、沙箱 `Sandbox`、`ToolRegistry`、`PromptRuntime`、`AgentFactory`、`RunEngine`、`ContextCoordinator`、`WorkingContext`、`SessionRuntime`，以及按 feature 门控的可选 `AssistantMemory`、`GraphEngine`、`McpClientManager`、`Skills`、`WorkflowRunner`、`Work` 运行时与 `AttemptCoordinator`。
+3. **拓扑顺序装配共享运行时**：依次构建 `RuntimeStore`、`Metrics`、`LlmRegistry` / `LlmRouter`、沙箱 `Sandbox`、`ToolRegistry`、`PromptRuntime`、`AgentFactory`、`RunEngine`、`ContextCoordinator`、`WorkingContext`、`SessionRuntime`，以及按 feature 门控的可选 `context` 工具与 `MemoryUpkeep`（`knowledge/memory`）、`GraphEngine`、`McpClientManager`、`Skills`、`WorkflowRunner`、`Work` 运行时与 `AttemptCoordinator`。
 4. **逆序回滚与优雅停机（`CompositionCleanup`）**：任意启动阶段失败或 daemon 停机时，依次停止后台驱动、中止活跃轮次与 worker、释放原生工具的 `ToolRegistration` RAII 守卫，并关闭 `WorkingContext` 与存储句柄。
 
 ## 契约划分（`miumiu-contracts`）
@@ -36,6 +36,6 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 - **`ToolRegistry`（`src/tools/registry.rs`）**：
   - 按 `(FeatureScopeId, name)` 索引工具。同作用域重名直接失败关闭（fail-closed）；局部作用域覆盖全局注册；每条注册带代次编号，释放 `ToolRegistration` 守卫时仅卸载自身代次。
   - 每次轮次或图节点派发前，依据 `FeatureSnapshot` 冻结不可变 `ToolSetSnapshot`；实际派发时再次核对 `FeatureScopeId` 与 `feature_digest`，保证模型可见集合与可执行集合完全一致。
-  - 能力可见性与副作用分类分离：`ToolEffectContract`（`pure` / `read_only` / `idempotent_write` / `non_idempotent_write`）驱动重试与恢复语义；`MemoryExposureContract` 声明该工具的入参/结果中允许记忆处理读取的字段；记忆后台管线已删除，该契约目前只随工具调用原文（MMDB 中的 `ToolStart` 记录）持久化，M3 一并删除。
+  - 能力可见性与副作用分类分离：`ToolEffectContract`（`pure` / `read_only` / `idempotent_write` / `non_idempotent_write`）驱动重试与恢复语义；`distillable` 标记该工具的成功结果能否交给记忆提炼器（默认关闭，目前只有 `web_search` 与 `web_fetch` 打开）。
 - **`PromptRuntime`（`src/agent/prompt.rs`）**：按 ID、优先级、目标位置（静态 `System` 或动态 `Ephemeral`）与可选 `FeatureId` 条件管理提示词片段，在渲染轮次时按 `FeatureSnapshot` 过滤，核心人设不提前声明未启用的可选工具。
 - **`AgentFactory`（`src/agent/factory.rs`）**：为每个 Agent 分配独立的进程内 `FeatureScopeId`、不可变 `FeatureSnapshot`、按快照过滤的提示词快照及同作用域的 `ToolRegistry` 视图。

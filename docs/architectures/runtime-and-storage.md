@@ -10,8 +10,8 @@ MiuMiu 将所有本地状态组织在单一数据根目录（默认 `~/.miumiu/`
 |-- catalog/catalog.json              # 本地模型清单覆盖/刷新缓存
 |-- state-v2/
 |   |-- runtime-context-v1/           # 执行态存储 (格式 ID: `miumiu-runtime-v4`, MMDB StateStore)
-|   |-- content-v2/                   # 内容与记忆存储 (格式 ID: `mmdb-content-v4`, MMDB Database)
-|   `-- memory-operator.capability    # 特权记忆操作 0600 能力令牌
+|   |-- content-v2/                   # 内容与记忆存储 (格式 ID: `mmdb-content-v5`, MMDB Database)
+|   `-- memory-operator.capability    # daemon 本地能力令牌（0600），所有非 `/health` 路由的认证
 |-- run/                              # daemon PID / 端口与运行态文件
 `-- skills/                           # 用户本地 Skills
 ```
@@ -21,16 +21,16 @@ MiuMiu 将所有本地状态组织在单一数据根目录（默认 `~/.miumiu/`
 MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 - **`StateStore`（`crates/mmdb/src/state.rs`）**：承载 `runtime-context-v1`，提供命名空间隔离的 JSON KV 存储、乐观 CAS 修订检查与跨命名空间原子批量提交（用于 Run、Topic、Work、Harness Ledger、Graph Journal 等执行态记录）。
-  - 执行态命名空间（`miumiu-runtime-v4`）：会话登记 `runtime.chat_sessions`、`runtime.work_sessions`、`runtime.internal_sessions_v1` 与项目 `runtime.projects`；run 与步骤 `runtime.runs`、`runtime.run_steps`、`runtime.agent_progress`、`runtime.work_starts`；聊天请求与输入队列 `runtime.chat_requests_v1`、`runtime.harness_inbox_v1`；话题 `runtime.session_topics_v1`；Harness `runtime.harness_attempts_v1`、`runtime.harness_profiles_v1`、`runtime.harness_preferences_v1`；图 `runtime.graph_v1`；Work `runtime.work_v1`、`runtime.work_content_v1`、`runtime.work_front_intake_v1`、`runtime.work_dialogue_v2`；上下文辅助 `context.era`、`context.compact`、`context.dialogue_revision`、`miumiu.working-context.v1`；直接调用工具的请求摘要 `daemon.tool_operations`；记忆提炼的计划与水位 `memory.distill_v1`（`plan/{session}`、`watermark/{session}`）；M3 删除的证据 pin 与记忆 era `assistant_memory.*`。
-  - 会话轮次与工具调用只在 MMDB 历史里，执行态存储不再保存副本：`miumiu-runtime-v3` 删除了 `runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn` 与 `runtime.session_view_revision`，`miumiu-runtime-v2` 的存储需要 `miumiu reset`。`miumiu-runtime-v4`（M3）改了持久化的 `HarnessSelection`（输入队列与 Work 规格里都有）：`disclose_preferences` 改名为 `disclose_standing_orders`，`preference_sources` 删除，v3 的存储需要 `miumiu reset`。
-- **`Database`（`crates/mmdb/src/database.rs`, `context/`, `memory/`）**：承载 `content-v2`，数据库自身的 era 与摘要键存在 `context_meta_v1`，在同一数据库快照下提供：
+  - 执行态命名空间（`miumiu-runtime-v4`）：会话登记 `runtime.chat_sessions`、`runtime.work_sessions`、`runtime.internal_sessions_v1` 与项目 `runtime.projects`；run 与步骤 `runtime.runs`、`runtime.run_steps`、`runtime.agent_progress`、`runtime.work_starts`；聊天请求与输入队列 `runtime.chat_requests_v1`、`runtime.harness_inbox_v1`；话题 `runtime.session_topics_v1`；Harness `runtime.harness_attempts_v1`、`runtime.harness_profiles_v1`、`runtime.harness_preferences_v1`；图 `runtime.graph_v1`；Work `runtime.work_v1`、`runtime.work_content_v1`、`runtime.work_front_intake_v1`、`runtime.work_dialogue_v2`；上下文辅助 `context.era`、`context.compact`、`context.dialogue_revision`、`miumiu.working-context.v1`；直接调用工具的请求摘要 `daemon.tool_operations`；记忆提炼的计划与水位 `memory.distill_v1`（`plan/{session}`、`watermark/{session}`）。
+  - 会话轮次与工具调用只在 MMDB 历史里，执行态存储不再保存副本：`miumiu-runtime-v3` 删除了 `runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn` 与 `runtime.session_view_revision`，`miumiu-runtime-v2` 的存储需要 `miumiu reset`。`miumiu-runtime-v4`（M3）改了持久化的 `HarnessSelection`（输入队列与 Work 规格里都有）：`disclose_preferences` 改名为 `disclose_standing_orders`，`preference_sources` 删除，v3 的存储需要 `miumiu reset`。M3 删除旧记忆栈后，早先存储里的 `assistant_memory.*` 命名空间不再有读者，`miumiu reset` 之后随旧状态目录一起移走；执行态格式没有因此升级。
+- **`Database`（`crates/mmdb/src/database.rs`, `context/`）**：承载 `content-v2`，数据库自身的 era 与摘要键存在 `context_meta_v1`，在同一数据库快照下提供：
   - **Context 账本**：按 `(session, sequence)` 单调递增保存用户原文、助手输出、工具调用/结果与 `TopicCheckpoint`。工具结果以调用为可用性依赖，调用被清除后结果随之不可用；例外是正文为空、结果为 `EffectUnknown` 的结果：它只说明调用的效果未知，不复制调用的任何内容，只按调用标识配对，因此也能给已不可用或依赖链已到深度上限的调用记下结果；
   - **会话轮次**：每条历史记录带轮次标记 `TurnMark`：`Open { kind }` 开启写入 run 的轮次，`Continue` 写入该 run 或其直接父 run 的未结束轮次，`Close { outcome }` 由开启轮次的 run 关闭，`Once { kind, outcome }` 是自成一轮的单条记录（可以没有 run，不留轮次摘要）。一个 run 在一个会话里最多开一轮，同一会话可有多个未结束轮次。`context_meta_v1` 维护未结束轮次 `(会话, run)`、已关闭轮次摘要（类型、结果、开闭序号）与每轮工具调用索引；违反规则的写入返回 `ContextError::Turn`，已提交事件的精确重试在轮次关闭后仍返回原回执；
   - **会话状态**：会话头带状态 `Active`、`Expired { at }`、`Purged { at }`。`expire_session` / `purge_session` 要求会话没有未结束的轮次，写一个小墓碑批次：会话头换状态并多占一个没有记录的位置（`history_position` 加一，按位置失效的会话视图缓存因此失效），清除还推进可用性 epoch 与 checkpoint 的 redaction epoch。之后会话拒绝写入（`ContextError::SessionInactive`）；Expired 会话的正文读出 `ContextError::Expired`，记录头与来源边保留，依赖它的记录照常可用；Purged 会话的记录及依赖它们的记录在所有视图里不可用；`search_history` 跳过两者。正文由 `sweep_session` 分批删除（先历史，再按「会话 → checkpoint」索引删 checkpoint），游标随批次提交，重启后继续，`pending_sweeps` 列出还有游标的会话；清除的清扫另外抹掉记录头与轮次摘要里的轮次错误文本，所以清除总是从头再扫一遍；`history_sessions` 不列出已清除的会话，`history` 对已清除的会话返回 `SessionInactive`；
   - **记忆记录**（`RecordKind::Memory`，M3）：正文 `MemoryBody { class: Personal | Knowledge, text ≤ 1 KiB, origin: Distilled | Owner }`，来源只能是历史记录（每个修订至多 8 个，可以没有；提炼出的个人记忆只来自用户消息），任何记录都不以记忆为来源。可用性是浅的：只看记忆自身的记录头和来源记录及其会话是否被清除。修订、遗忘（`RecordState::Retired`）与清除都不推进可用性 epoch。`context_meta_v1` 维护「来源会话 → 记忆」（每个修订的每个来源都登记，清除其中任一会话就清除这条记忆）与按类别、最新修订在前的列表；知识记忆的最新修订登记在词项索引里。召回只有 `ContextCoordinator::memory_prefix` 一个入口（`src/runtime/context/memory_prefix.rs`），只读不写；
-  - **Memory 本体**（旧栈，M3 删除）：Evidence（无正文头部 + 独立可擦除 payload）、Claim、Entity、Semantic Relation、Proposal/Review 与 Artifact（Collection / Snapshot blob / Passage）；
-  - **统一索引（`lexical.rs` / `search_index.rs`）**：权限感知的词项索引与显式关系图展开。
-- **`store_format`（`crates/mmdb/src/store_format.rs`）**：管理存储格式标识校验、进程级独占租约（防止多进程并发打开同一目录）以及带 reset journal 的可恢复 era 隔离重置。
+  - **词项索引（`lexical.rs` / `search_index.rs`）**：知识记忆最新修订的词项（英文按词、中文按单字与双字切分），按 owner 与作用域分流，查询预算只花在可见的记录上；
+  - 记录类型只有历史（History）、checkpoint 与记忆（Memory）三种。`mmdb-content-v5`（M3 第 5 步）删除了旧的记忆栈（断言、实体、关系、提案、导入产物及其 `memory_metadata_v1`、`artifact_snapshot_blobs_v1` 分区）与通用本体记录 Type/Object/Relation/Action（及 `context_adjacency_v1`），v4 的存储需要 `miumiu reset`。
+- **`store_format`（`crates/mmdb/src/store_format.rs`）**：管理存储格式标识校验与进程级独占租约（租约文件在存储根目录旁边，防止多进程并发打开同一目录）。格式不符时唯一的出路是 `miumiu reset`（`src/runtime/state_reset.rs`）：持有两个存储的租约，把整个状态目录移到一旁。
 
 ## 核心领域运行时
 
@@ -63,12 +63,6 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 - **提炼与维护（`distill.rs`, `upkeep.rs`，`knowledge/memory`）**：
   - `MemoryDistiller` 是提炼器的接口：给它一个窗口（编号的记录与带编号的记忆），它提出变更。`LlmDistiller` 调一次模型（`distill_task`：有 `memory` 路由用它，否则 `general`，路由不可信时返回 `DistillError::Untrusted`）；测试用脚本化的替身。`validate` 是纯函数，按窗口把提议解析成 `DistilledChange`（来源 pin、目标记忆与期望修订号），不合规的丢弃。
   - `MemoryUpkeep` 是唯一的后台任务，由组合根在 `knowledge/memory` 编译进来且默认 profile 授权时启动（提炼关掉时也启动，负责过期）、停机时最先停下：启动后先写完遗留的计划，之后每 60 秒一个 tick（`run_once(now)`），按会话单飞。每个会话的状态机：会话不是 Active 就跳过；有遗留计划先写完；提炼开着、不在等待重试、水位之后有已稳定的记录，并且闲置满 `idleMinutes`、关闭轮次满 `turns` 或已到过期天数，就跑至多 4 轮赶上；闲置满 `decayAfterDays` 时交给 `SessionExpirer`，提炼开着时要求水位不低于会话位置（并把这个位置交给它复核）。一轮：`ContextCoordinator::distill_activity`（只读记录头：位置、稳定到哪、关闭的聊天轮次、最后一条的时间）与 `distill_window`（读正文、按格式取文本，格式只在 `src/runtime/context/distill.rs`）→ 提炼器 → 校验 → 计划写入 `memory.distill_v1` → `write_distilled` 逐条写（操作 id = 计划摘要与序号）→ 一次 CAS 批量提交删计划、推进水位。没有变更时只推进水位。每次写计划或水位之后都复查会话是否已被清除，是就删掉这两行，所以与清除竞争也不会留下行。
-- **证据记忆运维（旧栈，M3 第 5 步删除）**：
-
-- **`AssistantMemory`（`system.rs`, `recall.rs`, `sources.rs`, `reset.rs`）**：
-  - 执行运维命令：召回、记录与修正用户断言、查看、撤回、两阶段清除、召回反馈与原文解析；Dream/Lawyer 管线已删除，记忆提炼在 M3 重新设计；
-  - 读取 Evidence 到会话原文的 pin（`sources.rs`），用于召回引用与清除会话前的检查；清除 Evidence 时一并撤销 pin。当前没有写入 pin 的生产路径。pin 绑定的是运行时存储里会话条目或工具调用的修订号，这些原文现在只在 MMDB 历史中，所以原文解析一律以「no longer resolvable」拒绝，M3 一并删除；
-  - 离线 `reset.rs` 在校验 daemon 未持有租约后执行 era 切换；daemon 启动时依据持久 era 标记清理运行时旧投影。
 
 ### 5. 工作流图（`src/runtime/graph/`）
 

@@ -8,7 +8,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 | --- | --- |
 | [组合根与契约边界](composition-and-contracts.md) | `CoreComposition` 启停生命周期、`miumiu-core` / `miumiu-contracts` 契约、`FeatureSnapshot`、`ToolRegistry`、`PromptRuntime`、`AgentFactory` |
 | [Daemon 协议与客户端架构](daemon-and-clients.md) | 控制面 HTTP/SSE 路由、鉴权与能力令牌、引导与热重载、macOS NSH 桌面端与 `miumiu-native` 桥接 |
-| [运行时与存储架构](runtime-and-storage.md) | 磁盘目录与 MMDB 双存储、上下文与话题运行时、`SessionRuntime`、`RunEngine`、`GraphEngine`、`Work` 引擎与 `AssistantMemory` |
+| [运行时与存储架构](runtime-and-storage.md) | 磁盘目录与 MMDB 双存储、上下文与话题运行时、`SessionRuntime`、`RunEngine`、`GraphEngine`、`Work` 引擎与记忆的提炼和过期 |
 | [执行引擎与模型层](execution-and-llm.md) | `AttemptCoordinator` 与 Harness 驱动、Git Broker、`LlmRouter` 与原生 Provider 协议适配、`BuiltinLoop` 与沙箱隔离 |
 
 ## 分层总览
@@ -44,7 +44,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 +-------------------------------------------------------------------+
 | Embedded MMDB (`crates/mmdb`) & External Adapters                 |
 |   - `state-v2/runtime-context-v1` (`StateStore`, execution state) |
-|   - `state-v2/content-v2` (`Database`, context & evidence memory) |
+|   - `state-v2/content-v2` (`Database`, context & memories)        |
 |   - Native LLM HTTP/SSE, Codex / Claude SDK stdio, MCP transports |
 +-------------------------------------------------------------------+
 ```
@@ -53,7 +53,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 
 | 包 / 目录 | 职责 |
 | --- | --- |
-| `crates/mmdb/` | 内嵌存储引擎，提供 `StateStore`（命名空间 JSON KV + 乐观 CAS + 批量提交）、`Database`（上下文账本、会话状态与清扫、记忆记录、M3 第 5 步删除的证据记忆本体，以及统一词项/图索引）及 `store_format`（格式校验、独占租约、隔离式重置）。 |
+| `crates/mmdb/` | 内嵌存储引擎，提供 `StateStore`（命名空间 JSON KV + 乐观 CAS + 批量提交）、`Database`（上下文账本、会话状态与清扫、记忆记录与知识记忆的词项索引）及 `store_format`（格式校验与独占租约）。 |
 | `crates/miumiu-core/` | 核心领域身份与值类型：`RunContext`、`RunKind`、`RunPhase`、`TopicId`、`WorkId`、`AssignmentId`、`WorkBinding`、`EffectClass`、`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`、内置模板与工具基础类型。 |
 | `crates/miumiu-contracts/` | 能力模块与宿主之间共享的 Rust trait 接口与持久化数据契约。 |
 | `crates/plugin-config/` | 配置解析、校验、路径解析（`RuntimePaths`）、LLM 路由加载与 Codex 凭据读取。 |
