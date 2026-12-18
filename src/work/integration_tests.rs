@@ -527,6 +527,65 @@ async fn a_reopened_round_owner_is_the_one_its_attempt_ran_with() {
     assert_eq!(reopened.disclose().await.unwrap(), disclosed);
 }
 
+/// An external driver's answer for a read-only round on a Git checkout
+/// settles through the round's owner: the file it cites is read at the
+/// checkout's commit, not from the edited working copy, and the report reaches
+/// the round. After a restart, the owner `reopen` rebuilds for the attempt
+/// passes the check recovery makes before it settles a recovered answer (it
+/// authorizes the attempt's checkout and admits external drivers), settles
+/// that answer into the same report, and submitting it again is accepted.
+#[tokio::test]
+async fn an_external_answer_on_a_git_checkout_reaches_its_round_as_the_report() {
+    use crate::harness::{ledger::AttemptScope, round::{RoundOwner, Rounds}, RoutingDecision};
+    use crate::tools::pinned_checkout::Checkout;
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let (repo, commit, req) = git_checkout_request(&f);
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let start = super::execution_tests::claim(&f, &ToolRegistry::new(), input.clone(), vec![]);
+    let _context = super::execution_tests::deliver(&f, &start).await;
+    let live = &start.review;
+    assert_eq!((live.limits().root.as_ref(), live.limits().external_exclusion), (Some(&repo), None));
+    // The attempt an external driver runs the round as, on the admitted commit.
+    let decision = RoutingDecision {
+        policy_version: 1,
+        host: "local".into(),
+        advice: None,
+        selected: Some("codex".into()),
+        reason: "external review".into(),
+        candidates: vec![],
+        workspace: Some(repo.clone()),
+        profile_rev: None,
+    };
+    let scope = AttemptScope { external_driver: true, read_only: true, checkout_revision: Some(commit.clone()), workspace: Some(repo.clone()), ..Default::default() };
+    let attempt = super::execution_tests::ledger(&f).dispatch(&input.run, None, decision, scope).unwrap();
+
+    let [(requirement, _)] = input.requirements.iter().collect::<Vec<_>>()[..] else { panic!("{:?}", input.requirements) };
+    let processed: Vec<_> = input.inputs.iter().map(|i| i.input_id).collect();
+    assert!(!processed.is_empty());
+    let answer = json!({
+        "summary": "value.txt is the pinned text",
+        "processed_inputs": processed,
+        "artifacts": [{"requirement": requirement, "body": "The committed value is the pinned text.", "paths": ["value.txt"]}],
+    })
+    .to_string();
+    let checkout = Checkout::open(&repo).await.unwrap();
+    let draft = live.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap();
+    let [source] = &draft.new_sources[..] else { panic!("{draft:?}") };
+    assert_eq!(String::from_utf8(rt.read(id, source, 0, 65536).unwrap().bytes).unwrap(), "pinned text\n");
+    let ContentKind::Source { location, .. } = rt.content_record(id, source).unwrap().kind else { panic!("cited file is not a source") };
+    assert!(location.starts_with(&format!("git:{commit}:value.txt#")), "{location}");
+    live.submit(&attempt.key.attempt_id, &draft).await.unwrap();
+    let report: ReportProposal = rt.store.require(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
+    assert_eq!((report.run_id.as_str(), Some(report.binding), &report.draft), (input.run.run_id.as_str(), input.run.work, &draft));
+
+    let reopened = rt.clone().reopen(&attempt).unwrap();
+    assert_eq!((reopened.limits().root.as_ref(), reopened.limits().external_exclusion), (attempt.scope.workspace.as_ref(), None));
+    assert_eq!(reopened.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap(), draft);
+    reopened.submit(&attempt.key.attempt_id, &draft).await.unwrap();
+}
+
 #[cfg(feature = "feature-workspace-write")]
 mod b1 {
     use super::*;
