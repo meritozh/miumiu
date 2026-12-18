@@ -24,6 +24,39 @@ pub enum ConfigError {
 pub struct DesktopConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<DesktopLanguage>,
+}
+
+/// The language the desktop shows: the system's, or one the owner chose.
+/// Written as `"system"`, `"zh"` or `"en"` (`desktop.language`); `zh` and
+/// `en` are the desktop's locale tags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum DesktopLanguage {
+    #[default]
+    System,
+    Zh,
+    En,
+}
+
+impl DesktopLanguage {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "system" => Some(Self::System),
+            "zh" => Some(Self::Zh),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+impl TryFrom<String> for DesktopLanguage {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        Self::parse(&name).ok_or_else(|| format!("language must be 'system', 'zh', or 'en', got '{name}'"))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,6 +310,19 @@ pub fn read_configured_appearance(paths: &RuntimePaths) -> Option<String> {
         .as_str()
         .filter(|s| matches!(*s, "system" | "light" | "dark"))
         .map(str::to_owned)
+}
+
+/// `desktop.language` as the config file has it, without loading the rest
+/// (the desktop reads it before the daemon runs); `None` when unset or not
+/// a language the desktop has.
+pub fn read_configured_language(paths: &RuntimePaths) -> Option<DesktopLanguage> {
+    read_config_json(paths)
+        .ok()
+        .flatten()?
+        .get("desktop")?
+        .get("language")?
+        .as_str()
+        .and_then(DesktopLanguage::parse)
 }
 
 fn validate_memory_config(memory: &MemoryConfig) -> Result<(), ConfigError> {
@@ -822,5 +868,15 @@ mod tests {
         std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "desktop": { "appearance": "sepia" } }).to_string()).unwrap();
         assert_eq!(read_configured_appearance(&paths), None);
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
+
+        for (name, language) in [("system", DesktopLanguage::System), ("zh", DesktopLanguage::Zh), ("en", DesktopLanguage::En)] {
+            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "desktop": { "language": name } }).to_string()).unwrap();
+            assert_eq!(read_configured_language(&paths), Some(language));
+            assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(cfg) if cfg.desktop.language == Some(language)));
+            assert_eq!(serde_json::to_value(language).unwrap(), name);
+        }
+        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "desktop": { "language": "fr" } }).to_string()).unwrap();
+        assert_eq!(read_configured_language(&paths), None);
+        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { reason, .. } if reason.contains("language must be 'system', 'zh', or 'en', got 'fr'")));
     }
 }

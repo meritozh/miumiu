@@ -1,5 +1,6 @@
 import { Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import {
   activeProject,
   activeSessionExpired,
@@ -42,7 +43,7 @@ export function Composer() {
   const displayModelName = () =>
     selectedModelSummary()?.info.name ??
     chatRoute()?.model ??
-    (hasConfiguredProvider() ? "Select model" : "Configure model");
+    (hasConfiguredProvider() ? t("composer.selectModel") : t("composer.configureModel"));
   const hasPayload = () =>
     composerText().trim().length > 0 || pendingAttachments().length > 0;
 
@@ -64,7 +65,7 @@ export function Composer() {
         <View class="rounded-2xl border border-border bg-card px-4 py-3 gap-3 shadow-sm">
           <If when={activeSessionExpired()}>
             <Text testID="composer-blocked-reason" class="text-[12px] text-muted-foreground">
-              这个会话已过期，不能继续发消息。
+              {t("composer.expired")}
             </Text>
           </If>
 
@@ -75,11 +76,11 @@ export function Composer() {
                 class="flex-row items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1.5"
               >
                 <Text class="line-clamp-1 text-[12px] font-medium text-foreground flex-1">
-                  Replying to: {target().label}
+                  {t("composer.replyingTo", { label: target().label ?? t("composer.referencedMessage") })}
                 </Text>
                 <IconButton
                   testID="composer-reply-clear-btn"
-                  accessibilityLabel="Clear reply topic"
+                  accessibilityLabel={t("composer.clearReply")}
                   class="p-0.5 rounded hover:bg-background"
                   onPress={() => clearReplyTarget()}
                 >
@@ -100,7 +101,7 @@ export function Composer() {
                     <FileDocIcon size={12} />
                     <Text class="text-[12px] text-foreground">{att().name}</Text>
                     <IconButton
-                      accessibilityLabel={`Remove ${att().name}`}
+                      accessibilityLabel={t("composer.removeAttachment", { name: att().name })}
                       class="p-0.5 rounded hover:bg-background"
                       onPress={() => removePendingAttachment(att().path)}
                     >
@@ -114,7 +115,7 @@ export function Composer() {
 
           <Input
             testID="composer-input"
-            placeholder="Ask MiuMiu to do something"
+            placeholder={t("composer.placeholder")}
             disabled={activeSessionExpired()}
             multiline={true}
             submitBehavior="submit"
@@ -127,7 +128,7 @@ export function Composer() {
           <View class="flex-row items-center justify-between pt-0.5">
             <IconButton
               testID="attach-btn"
-              accessibilityLabel="Attach files"
+              accessibilityLabel={t("composer.attach")}
               class="w-7 h-7 rounded-full items-center justify-center hover:bg-secondary active:bg-secondary disabled:opacity-50"
               disabled={activeSessionExpired()}
               onPress={() => void pickAttachments()}
@@ -142,7 +143,7 @@ export function Composer() {
                 }}
                 testID="model-picker-btn"
                 role="button"
-                accessibilityLabel="Select model and reasoning effort"
+                accessibilityLabel={t("composer.modelPicker")}
                 class="flex-row items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 hover:bg-secondary active:bg-secondary"
                 onPress={() => pickerOpen.update((open) => !open)}
               >
@@ -160,7 +161,7 @@ export function Composer() {
                 else={
                   <IconButton
                     testID="send-btn"
-                    accessibilityLabel="Send message"
+                    accessibilityLabel={t("composer.send")}
                     class={`w-8 h-8 rounded-full items-center justify-center ${
                       hasPayload() && !activeSessionExpired() ? "bg-primary" : "bg-[#93B4FA] dark:bg-[#1E3A5F]"
                     }`}
@@ -173,7 +174,7 @@ export function Composer() {
               >
                 <IconButton
                   testID="stop-btn"
-                  accessibilityLabel="Stop response"
+                  accessibilityLabel={t("composer.stop")}
                   class="w-8 h-8 rounded-full bg-destructive items-center justify-center"
                   onPress={() => void cancelActiveRun()}
                 >
@@ -212,7 +213,7 @@ export function Composer() {
             <If when={selectedModelSupportsReasoning()}>
               <View class="gap-1.5 pb-2 border-b border-border">
                 <Text class="text-[11px] font-medium text-muted-foreground px-1">
-                  Reasoning Effort
+                  {t("composer.reasoningEffort")}
                 </Text>
                 <View class="flex-row items-center gap-1 rounded-lg bg-secondary p-1">
                   <Each of={EFFORT_VALUES} key={(opt) => opt}>
@@ -222,7 +223,7 @@ export function Composer() {
                         <PillOption
                           testID={`effort-${opt()}`}
                           label={label()}
-                          accessibilityLabel={`Reasoning effort ${label()}`}
+                          accessibilityLabel={t("composer.effortA11y", { effort: label() })}
                           active={chatRoute()?.reasoningEffort === opt()}
                           class="flex-1 items-center py-1 rounded-md"
                           idleClass="hover:bg-background/60"
@@ -236,17 +237,15 @@ export function Composer() {
             </If>
 
             <View class="gap-1">
-              <Text class="text-[11px] font-medium text-muted-foreground px-1">Models</Text>
+              <Text class="text-[11px] font-medium text-muted-foreground px-1">{t("composer.models")}</Text>
               <If
                 when={selectableModels().length > 0}
                 else={
                   <View class="gap-2.5 p-1">
-                    <Text class="text-[12px] text-muted-foreground">
-                      No model providers configured yet.
-                    </Text>
+                    <Text class="text-[12px] text-muted-foreground">{t("composer.noProviders")}</Text>
                     <Button
                       testID="model-picker-open-settings-btn"
-                      label="Configure in Settings"
+                      label={t("composer.configureInSettings")}
                       class="rounded-lg bg-primary px-3 py-1.5 items-center"
                       textClass="text-[12px] font-medium text-white"
                       onPress={() => {

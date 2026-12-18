@@ -10,7 +10,7 @@ use miumiu_contracts::daemon::{
     SetupProviderOption, SpawnedDaemonChild, DAEMON_API_VERSION, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, DAEMON_STOP_TIMEOUT,
 };
-use plugin_config::{load_daemon_config, read_configured_appearance, RuntimePaths};
+use plugin_config::{load_daemon_config, read_configured_appearance, read_configured_language, DesktopLanguage, RuntimePaths};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -30,6 +30,8 @@ struct ControlStatusPayload {
     needs_setup: Option<bool>,
     #[serde(default)]
     appearance: Option<String>,
+    #[serde(default)]
+    language: Option<DesktopLanguage>,
     #[serde(default)]
     setup_providers: Vec<SetupProviderOption>,
 }
@@ -216,6 +218,10 @@ impl DaemonHost for LocalDaemonHost {
             .appearance
             .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
             .unwrap_or_else(|| read_configured_appearance(&self.paths).unwrap_or_else(|| "system".to_string()));
+        let language = status
+            .language
+            .or_else(|| read_configured_language(&self.paths))
+            .unwrap_or_default();
         let setup_providers = if status.setup_providers.is_empty() {
             fallback_setup_providers()
         } else {
@@ -224,6 +230,7 @@ impl DaemonHost for LocalDaemonHost {
         Ok(LaunchState {
             needs_setup,
             appearance,
+            language,
             data_root: self.paths.root.clone(),
             setup_providers,
         })

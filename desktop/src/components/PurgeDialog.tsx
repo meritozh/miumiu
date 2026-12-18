@@ -1,5 +1,6 @@
 import { Overlay, Scroll, Text, View } from "nsh";
-import { MEMORY_CLASS_LABELS, purgeBlockerText } from "../memoryLabels";
+import { t } from "nsh/i18n";
+import { memoryClassLabel, purgeBlockerText } from "../memoryLabels";
 import { closePurgeConfirmation, confirmPurge, purgeConfirmation } from "../store";
 import type { PurgeConfirmation } from "../store";
 import { CloseIcon } from "./Icons";
@@ -14,15 +15,15 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
   return (
     <If
       when={preview()}
-      else={<Text class="text-[13px] text-muted-foreground">正在读取清除的影响…</Text>}
+      else={<Text class="text-[13px] text-muted-foreground">{t("purge.loading")}</Text>}
     >
       {(p) => (
         <View class="gap-3">
           <View class="gap-1.5">
-            <SectionTitle text={`将失效的记忆（${p().memories.length}）`} />
+            <SectionTitle text={t("purge.memories", { count: p().memories.length })} />
             <If
               when={p().memories.length > 0}
-              else={<Text class="text-[13px] text-foreground">没有从这个会话提炼的记忆。</Text>}
+              else={<Text class="text-[13px] text-foreground">{t("purge.noMemories")}</Text>}
             >
               <Scroll class="max-h-[180px]" scrollbar={true}>
                 <View class="gap-1">
@@ -33,7 +34,7 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
                         class="flex-row gap-2 rounded-lg bg-secondary px-2.5 py-1.5"
                       >
                         <Text class="text-[11px] text-muted-foreground">
-                          {MEMORY_CLASS_LABELS[m().class]}
+                          {memoryClassLabel(m().class)}
                         </Text>
                         <Text class="text-[13px] text-foreground flex-1">{m().text}</Text>
                       </View>
@@ -46,7 +47,7 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
 
           <If when={p().forks.length > 0}>
             <View class="gap-1.5">
-              <SectionTitle text="这些分叉有自己的副本，不受影响" />
+              <SectionTitle text={t("purge.forks")} />
               <Each of={p().forks} key={(f) => f.sessionId}>
                 {(f) => (
                   <Text testID={`purge-fork-${f().sessionId}`} class="text-[13px] text-foreground">
@@ -59,7 +60,7 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
 
           <If when={p().blockers.length > 0}>
             <View testID="purge-blockers" class="gap-1 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2">
-              <Text class="text-[12px] font-medium text-destructive">现在还不能清除：</Text>
+              <Text class="text-[12px] font-medium text-destructive">{t("purge.blocked")}</Text>
               <Each of={p().blockers} key={(b) => JSON.stringify(b)}>
                 {(b) => <Text class="text-[12px] text-destructive">{purgeBlockerText(b())}</Text>}
               </Each>
@@ -89,23 +90,19 @@ export function PurgeDialog() {
           <View testID="purge-dialog" class="w-[480px] rounded-2xl border border-border bg-card p-5 gap-4 shadow-xl">
             <View class="flex-row items-center justify-between">
               <Text class="text-[16px] font-semibold text-foreground line-clamp-1 flex-1 pr-2">
-                清除会话「{pending().title}」
+                {t("purge.title", { title: pending().title })}
               </Text>
-              <IconButton testID="purge-dialog-close" accessibilityLabel="关闭" onPress={closePurgeConfirmation}>
+              <IconButton testID="purge-dialog-close" accessibilityLabel={t("purge.closeA11y")} onPress={closePurgeConfirmation}>
                 <CloseIcon size={14} />
               </IconButton>
             </View>
 
-            <Text class="text-[13px] text-muted-foreground">
-              清除后，这个会话的原文永久删除，从它提炼的记忆一起失效；其它会话里已经给出的回答保持不变。
-            </Text>
+            <Text class="text-[13px] text-muted-foreground">{t("purge.body")}</Text>
 
-            <If when={pending().notice}>
-              {(notice) => (
-                <View testID="purge-notice" class="rounded-xl border border-primary/40 bg-primary/10 px-3 py-2">
-                  <Text class="text-[12px] text-foreground">{notice()}</Text>
-                </View>
-              )}
+            <If when={pending().changedSincePreview}>
+              <View testID="purge-notice" class="rounded-xl border border-primary/40 bg-primary/10 px-3 py-2">
+                <Text class="text-[12px] text-foreground">{t("purge.changed")}</Text>
+              </View>
             </If>
 
             <PurgePreviewBody pending={pending()} />
@@ -113,15 +110,15 @@ export function PurgeDialog() {
             <View class="flex-row items-center justify-end gap-2 pt-1">
               <Button
                 testID="purge-cancel-btn"
-                label="取消"
+                label={t("common.cancel")}
                 class="rounded-lg border border-border px-3.5 py-2 hover:bg-secondary"
                 textClass="text-[13px] text-foreground"
                 onPress={closePurgeConfirmation}
               />
               <Button
                 testID="purge-confirm-btn"
-                label={pending().busy && pending().preview ? "正在清除…" : "清除"}
-                accessibilityLabel="确认清除会话"
+                label={pending().busy && pending().preview ? t("purge.purging") : t("purge.confirm")}
+                accessibilityLabel={t("purge.confirmA11y")}
                 class={`rounded-lg px-4 py-2 ${canConfirm() ? "bg-destructive" : "bg-muted"}`}
                 textClass={`text-[13px] font-medium ${canConfirm() ? "text-white" : "text-muted-foreground"}`}
                 disabled={!canConfirm()}

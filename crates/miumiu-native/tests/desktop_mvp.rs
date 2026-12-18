@@ -14,7 +14,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream;
 use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
-use miumiu_native::{DaemonConnection, DaemonHost, LaunchState, SetupProviderOption};
+use miumiu_native::{DaemonConnection, DaemonHost, DesktopLanguage, LaunchState, SetupProviderOption};
 use nsh_core::geometry::{Edges, Points, size};
 use nsh_core::platform::{Environment, Idiom, Os};
 use nsh_engine::{Bundle, EngineConfig};
@@ -84,6 +84,7 @@ fn turn_item(run_id: &str, suffix: &str, seq: u64, start: u64, end: u64, content
 struct MockDaemonState {
     needs_setup: bool,
     appearance: String,
+    language: DesktopLanguage,
     workspace_root: String,
     data_root: String,
     projects: Vec<Value>,
@@ -118,6 +119,7 @@ impl MockDaemonState {
         Self {
             needs_setup,
             appearance: "system".into(),
+            language: DesktopLanguage::System,
             workspace_root,
             data_root,
             projects: vec![],
@@ -157,7 +159,7 @@ impl MockDaemonState {
     }
 
     fn settings_snapshot(&self) -> Value {
-        json!({ "appearance": self.appearance, "workspaceRoot": self.workspace_root, "chatRoute": self.chat_route, "providers": self.providers_settings, "dataRoot": self.data_root })
+        json!({ "appearance": self.appearance, "language": self.language, "workspaceRoot": self.workspace_root, "chatRoute": self.chat_route, "providers": self.providers_settings, "dataRoot": self.data_root })
     }
 }
 
@@ -183,6 +185,9 @@ async fn update_settings_handler(State(state): State<Arc<Mutex<MockDaemonState>>
     s.settings_updates.push(req.clone());
     if let Some(app) = req.get("appearance").and_then(Value::as_str) {
         s.appearance = app.into();
+    }
+    if let Some(language) = req.get("language") {
+        s.language = serde_json::from_value(language.clone()).expect("the desktop sends a language the daemon knows");
     }
     let mut first_authenticated: Option<(String, String)> = None;
     if let Some(patches) = req.get("providers").and_then(Value::as_object) {
@@ -466,7 +471,7 @@ impl DaemonHost for TestHost {
     fn launch_state(&self) -> anyhow::Result<LaunchState> {
         let s = self.state.lock().unwrap();
         Ok(LaunchState {
-            needs_setup: s.needs_setup, appearance: s.appearance.clone(), data_root: self.conn.data_root.clone(),
+            needs_setup: s.needs_setup, appearance: s.appearance.clone(), language: s.language, data_root: self.conn.data_root.clone(),
             setup_providers: vec![SetupProviderOption {
                 id: "openai".into(), label: "OpenAI".into(), uses_subscription: false,
                 default_base_url: "https://api.openai.com/v1".into(), default_model: "gpt-4o".into(),
@@ -489,6 +494,11 @@ fn compiled_desktop_bundle() -> &'static Bundle {
 }
 
 fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
+    spawn_configured_test_app(needs_setup, unconfigured, |_| {})
+}
+
+/// As [`spawn_test_app_with`], with the mock daemon's state adjusted before the app launches.
+fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: impl FnOnce(&mut MockDaemonState)) -> TestHarness {
     let temp = tempfile::tempdir().expect("tempdir");
     let (ws, outside) = (temp.path().join("workspace"), temp.path().join("outside"));
     std::fs::create_dir_all(&ws).unwrap();
@@ -498,9 +508,11 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
         (ws.join("notes.md"), b"# Paris notes\n".as_slice()), (outside.join("secret_leak.png"), TINY_PNG), (outside.join("secret_note.txt"), b"top secret\n".as_slice()),
     ] { std::fs::write(p, data).unwrap(); }
 
-    let state = Arc::new(Mutex::new(MockDaemonState::new_with_mode(
+    let mut daemon_state = MockDaemonState::new_with_mode(
         ws.to_string_lossy().into_owned(), temp.path().to_string_lossy().into_owned(), needs_setup, unconfigured,
-    )));
+    );
+    configure(&mut daemon_state);
+    let state = Arc::new(Mutex::new(daemon_state));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let router = Router::new()
         .route("/v1/bootstrap", get(bootstrap_handler))
@@ -867,7 +879,7 @@ fn the_memories_view_forgets_and_clears_through_the_native_client() {
     h.app.wait_for_gone("id:memory-m2", Duration::from_secs(3)).unwrap();
     h.app.press("id:memories-clear-btn").unwrap();
     h.app.wait_press("id:memories-clear-confirm-btn");
-    h.app.wait_for("已遗忘 1 条提炼的记忆。").unwrap();
+    h.app.wait_for("Distilled memories forgotten: 1.").unwrap();
     h.app.wait_for_gone("id:memory-m1", Duration::from_secs(3)).unwrap();
 
     let requests = h.state.lock().unwrap().memory_requests.clone();
@@ -878,4 +890,26 @@ fn the_memories_view_forgets_and_clears_through_the_native_client() {
         "POST /v1/memories/clear",
         "GET /v1/memories limit=100",
     ]);
+}
+
+#[test]
+fn the_saved_language_shows_at_launch_and_the_setting_switches_it_through_the_native_client() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_configured_test_app(false, false, |s| s.language = DesktopLanguage::Zh);
+
+    // The launch state's language, on an English system.
+    h.app.wait_for("新建项目").unwrap();
+    assert!(h.app.screen().shows("设置") && !h.app.screen().shows("New Project"));
+
+    h.app.press("id:settings-btn").unwrap();
+    h.app.wait_press("id:language-en");
+    h.app.wait_for("New Project").unwrap();
+    assert!(h.app.screen().shows("Language") && !h.app.screen().shows("新建项目"));
+    h.app.wait_until("language saved", Duration::from_secs(3), |_| h.state.lock().unwrap().language == DesktopLanguage::En).unwrap();
+
+    h.app.press("id:language-zh").unwrap();
+    h.app.wait_for("语言").unwrap();
+    h.app.wait_until("language saved", Duration::from_secs(3), |_| h.state.lock().unwrap().language == DesktopLanguage::Zh).unwrap();
+    let saved: Vec<Value> = h.state.lock().unwrap().settings_updates.iter().map(|u| u["language"].clone()).collect();
+    assert_eq!(saved, [json!("en"), json!("zh")]);
 }

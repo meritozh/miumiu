@@ -1,5 +1,6 @@
 import { Image, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
+import { t } from "nsh/i18n";
 import {
   activeSessionExpired,
   activeSessionId,
@@ -13,6 +14,7 @@ import {
   expandedWorkedRuns,
   forkFromTurn,
   formatElapsedSeconds,
+  formatSeconds,
   hasConfiguredProvider,
   imageDataUrls,
   isStreamingActive,
@@ -34,7 +36,13 @@ import {
   turns,
   visibleTurns,
 } from "../store";
-import type { ArtifactRef, AttachmentRef, ConversationItemRecord, EnrichedTurn } from "../types";
+import type {
+  ArtifactRef,
+  AttachmentRef,
+  ConversationItemRecord,
+  EnrichedTurn,
+  StreamingToolEntry,
+} from "../types";
 import {
   CheckIcon,
   ChevronDownIcon,
@@ -85,6 +93,14 @@ function matchArtifactForUrl(rawUrl: string, artifacts: ArtifactRef[]): Artifact
         a.name === decoded ||
         (!decoded.startsWith("/") && a.path.endsWith(`/${decoded}`))),
   );
+}
+
+/** A live "working" row: the model's step, or a tool call with what it touches. */
+function streamingRowText(row: StreamingToolEntry): string {
+  if (row.step !== undefined) return t("chat.streaming.progress", { step: row.step });
+  const name = row.name ?? t("chat.streaming.unnamedTool");
+  const text = row.summary ? t("chat.streaming.tool", { name, summary: row.summary }) : name;
+  return row.failed ? t("chat.streaming.failed", { row: text }) : text;
 }
 
 function UserPromptBubble(props: { text: string; attachments: AttachmentRef[]; testID?: string }) {
@@ -184,7 +200,7 @@ function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
     <View
       testID={props.testID}
       role="button"
-      accessibilityLabel={`Preview ${props.artifact.name}`}
+      accessibilityLabel={t("chat.turn.previewImage", { name: props.artifact.name })}
       class="rounded-2xl overflow-hidden border border-border bg-secondary/40 self-start max-w-[340px]"
       onPress={() => void openArtifact(props.artifact.path, false)}
     >
@@ -212,7 +228,7 @@ function TurnTopicBadge(props: { runId: string; topicId: string }) {
     <View
       testID={`turn-topic-badge-${props.runId}`}
       role="button"
-      accessibilityLabel={`Filter by topic ${label()}`}
+      accessibilityLabel={t("chat.turn.topicBadgeA11y", { title: label() })}
       class={`flex-row items-center gap-1 rounded-full border px-2 py-0.5 self-start ${
         active()
           ? "border-primary bg-primary/15"
@@ -248,9 +264,9 @@ function TurnRow(props: { turn: EnrichedTurn }) {
   const imageArtifacts = () => (props.turn.artifacts ?? []).filter((a) => a.isImage);
   const isEditing = () => editingRunId() === props.turn.runId;
   const workedLabel = () => {
-    const sec = formatElapsedSeconds(props.turn.elapsedMs);
-    if (sec) return `Worked for ${sec}`;
-    return processItems().length > 0 ? "Work details" : "";
+    const duration = formatElapsedSeconds(props.turn.elapsedMs);
+    if (duration) return t("chat.worked.for", { duration });
+    return processItems().length > 0 ? t("chat.worked.details") : "";
   };
 
   return (
@@ -274,8 +290,8 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                   <If when={props.turn.topicId || userItem()}>
                     <Button
                       testID={`reply-user-${props.turn.runId}`}
-                      label="Reply"
-                      accessibilityLabel="Reply to topic"
+                      label={t("chat.turn.reply")}
+                      accessibilityLabel={t("chat.turn.replyA11y")}
                       class="rounded-md px-1.5 py-0.5 hover:bg-secondary"
                       textClass="text-[11px] text-muted-foreground"
                       onPress={() =>
@@ -289,7 +305,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                   </If>
                   <IconButton
                     testID={`edit-turn-${props.turn.runId}`}
-                    accessibilityLabel="Edit message"
+                    accessibilityLabel={t("chat.turn.edit")}
                     onPress={() => startEditTurn(props.turn, user().text)}
                   >
                     <EditIcon size={13} />
@@ -298,7 +314,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                     testID={`copy-user-${props.turn.runId}`}
                     copyKey={`user:${props.turn.runId}`}
                     text={user().text}
-                    label="Copy message"
+                    label={t("chat.turn.copyMessage")}
                     size={13}
                   />
                 </View>
@@ -317,16 +333,16 @@ function TurnRow(props: { turn: EnrichedTurn }) {
               <View class="flex-row items-center justify-end gap-2">
                 <Button
                   testID="edit-cancel-btn"
-                  label="Cancel"
-                  accessibilityLabel="Cancel edit"
+                  label={t("common.cancel")}
+                  accessibilityLabel={t("chat.turn.cancelEditA11y")}
                   class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
                   textClass="text-[12px] text-foreground"
                   onPress={() => cancelEditTurn()}
                 />
                 <Button
                   testID="edit-resubmit-btn"
-                  label="Save & Resubmit"
-                  accessibilityLabel="Save and Resubmit"
+                  label={t("chat.turn.resubmit")}
+                  accessibilityLabel={t("chat.turn.resubmitA11y")}
                   class="rounded-lg bg-primary px-3 py-1.5"
                   textClass="text-[12px] font-medium text-white"
                   onPress={() => void submitEditTurn(props.turn)}
@@ -351,8 +367,8 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                 <View class="flex-row items-center justify-end">
                   <Button
                     testID={`reply-notice-${notice().itemId}`}
-                    label="Reply to topic"
-                    accessibilityLabel="Reply to work notice"
+                    label={t("chat.turn.replyToTopic")}
+                    accessibilityLabel={t("chat.turn.noticeReplyA11y")}
                     class="rounded-md border border-border bg-background px-2 py-0.5 hover:bg-secondary"
                     textClass="text-[11px] font-medium text-foreground"
                     onPress={() =>
@@ -389,7 +405,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             >
               <If when={processItems().length === 0}>
                 <Text class="text-[12px] text-muted-foreground">
-                  Completed in {formatElapsedSeconds(props.turn.elapsedMs) || "<1s"}
+                  {t("chat.worked.completedIn", { duration: formatElapsedSeconds(props.turn.elapsedMs ?? 0) })}
                 </Text>
               </If>
               <Each of={processItems()} key={(it) => it.itemId}>
@@ -428,7 +444,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                   <View
                     testID={`artifact-file-${props.turn.runId}-${idx()}`}
                     role="button"
-                    accessibilityLabel={`Open ${art().name}`}
+                    accessibilityLabel={t("common.open", { name: art().name })}
                     class="flex-row items-center gap-1.5 rounded-lg px-2 py-1 hover:bg-secondary active:bg-secondary self-start"
                     onPress={() => void openArtifact(art().path, false)}
                   >
@@ -458,12 +474,12 @@ function TurnRow(props: { turn: EnrichedTurn }) {
               testID={`copy-assistant-${props.turn.runId}`}
               copyKey={`assistant:${props.turn.runId}`}
               text={assistantText()}
-              label="Copy response"
+              label={t("chat.turn.copyResponse")}
               size={14}
             />
             <IconButton
               testID={`fork-turn-${props.turn.runId}`}
-              accessibilityLabel="Fork conversation"
+              accessibilityLabel={t("chat.turn.fork")}
               onPress={() => void forkFromTurn(props.turn)}
             >
               <ForkIcon size={14} />
@@ -471,8 +487,8 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             <If when={props.turn.topicId || assistantItem()}>
               <Button
                 testID={`reply-assistant-${props.turn.runId}`}
-                label="Reply to topic"
-                accessibilityLabel="Reply to assistant turn topic"
+                label={t("chat.turn.replyToTopic")}
+                accessibilityLabel={t("chat.turn.replyAssistantA11y")}
                 class="rounded-md px-2 py-0.5 hover:bg-secondary"
                 textClass="text-[11px] text-muted-foreground"
                 onPress={() =>
@@ -505,7 +521,7 @@ function LiveStreamingTurn() {
         <View class="items-start gap-2.5 w-full">
           <WorkedSection
             toggleTestID="worked-streaming-toggle"
-            label={`Working... ${streamingElapsedSec()}s`}
+            label={t("chat.streaming.working", { duration: formatSeconds(streamingElapsedSec()) })}
             expanded={detailsExpanded()}
             onToggle={() => detailsExpanded.update((v) => !v)}
           >
@@ -517,7 +533,7 @@ function LiveStreamingTurn() {
             <Each of={streamingTools()} key={(t, idx) => `${t.id}-${idx}`}>
               {(tool) => (
                 <Text class={tool().failed ? "text-[12px] text-destructive" : "text-[12px] text-foreground"}>
-                  {tool().name}{tool().summary ? `: ${tool().summary}` : ""}{tool().failed ? " (failed)" : ""}
+                  {streamingRowText(tool())}
                 </Text>
               )}
             </Each>
@@ -537,11 +553,9 @@ function LiveStreamingTurn() {
 export function MessageList() {
   const emptySubtitle = () => {
     if (chatRoute()) {
-      return activeSessionId() ? "Send a message below to begin." : "Create or select a chat.";
+      return activeSessionId() ? t("chat.empty.sendBelow") : t("chat.empty.createOrSelect");
     }
-    return hasConfiguredProvider()
-      ? "No chat model selected yet. Pick a model below or set a default in Settings."
-      : "No model provider configured yet. Set one up in Settings to start chatting.";
+    return hasConfiguredProvider() ? t("chat.empty.noModel") : t("chat.empty.noProvider");
   };
 
   return (
@@ -554,12 +568,11 @@ export function MessageList() {
               class="flex-row items-center justify-between rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2"
             >
               <Text class="text-[12px] font-medium text-foreground">
-                Viewing topic: {topicById()[filterId()]?.title ?? filterId()}
+                {t("chat.topicFilter.viewing", { title: topicById()[filterId()]?.title ?? filterId() })}
               </Text>
               <Button
                 testID="clear-topic-filter-btn"
-                label="Show all topics"
-                accessibilityLabel="Show all topics"
+                label={t("chat.topicFilter.showAll")}
                 class="rounded-md border border-border bg-background px-2 py-0.5 hover:bg-secondary"
                 textClass="text-[11px] text-foreground"
                 onPress={() => selectTopicFilter(null)}
@@ -570,21 +583,19 @@ export function MessageList() {
 
         <If when={activeSessionExpired()}>
           <View testID="expired-session-placeholder" class="py-20 items-center justify-center gap-2">
-            <Text class="text-[16px] font-semibold text-foreground">会话已过期</Text>
-            <Text class="text-[13px] text-muted-foreground">
-              这个会话已过期，原文已删除；从它提炼的记忆仍然保留。
-            </Text>
+            <Text class="text-[16px] font-semibold text-foreground">{t("chat.expired.title")}</Text>
+            <Text class="text-[13px] text-muted-foreground">{t("chat.expired.body")}</Text>
           </View>
         </If>
 
         <If when={!activeSessionExpired() && visibleTurns().length === 0 && !isStreamingActive()}>
           <View class="py-20 items-center justify-center gap-3">
-            <Text class="text-[18px] font-semibold text-foreground">How can MiuMiu help?</Text>
+            <Text class="text-[18px] font-semibold text-foreground">{t("chat.empty.title")}</Text>
             <Text class="text-[13px] text-muted-foreground">{emptySubtitle()}</Text>
             <If when={!chatRoute()}>
               <Button
                 testID="open-settings-cta"
-                label="Open Settings"
+                label={t("chat.empty.openSettings")}
                 class="rounded-xl bg-primary px-4 py-2 mt-1"
                 textClass="text-[13px] font-semibold text-white"
                 onPress={() => mainPanel.set("settings")}

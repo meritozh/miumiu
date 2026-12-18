@@ -3204,6 +3204,7 @@ dependencies = [
  "libc",
  "miumiu-contracts",
  "nsh-base",
+ "nsh-bundler",
  "nsh-core",
  "nsh-engine",
  "nsh-testing",

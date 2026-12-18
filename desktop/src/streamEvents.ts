@@ -1,7 +1,7 @@
 import type { StreamingToolEntry } from "./types";
 
 // Decoding of the daemon's chat stream events into the live "working" rows. Pure: the
-// store applies the result. Field names follow src/daemon/presentation.rs (tool_start,
+// store applies the result, and the message list words it. Field names follow src/daemon/presentation.rs (tool_start,
 // tool_end) and the chat SSE `progress` event in src/daemon/server.rs.
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -27,7 +27,7 @@ function argumentSummary(args: unknown): string {
 export function toolStarted(rows: StreamingToolEntry[], data: unknown): StreamingToolEntry[] {
   const obj = asRecord(data);
   const id = text(obj, "tool_call_id") ?? `tool-${rows.length}`;
-  const name = text(obj, "tool_name") ?? "Tool";
+  const name = text(obj, "tool_name");
   return [...rows, { id, name, summary: argumentSummary(obj?.arguments), done: false, failed: false }];
 }
 
@@ -51,8 +51,9 @@ export function progressed(rows: StreamingToolEntry[], data: unknown): Streaming
   if (typeof iterations !== "number") return rows;
   const entry: StreamingToolEntry = {
     id: "progress",
-    name: "Status",
-    summary: `step ${iterations}`,
+    name: null,
+    summary: "",
+    step: iterations,
     done: true,
     failed: false,
   };

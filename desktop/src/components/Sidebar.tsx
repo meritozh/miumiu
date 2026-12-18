@@ -1,5 +1,6 @@
 import { Scroll, Text, View } from "nsh";
 import { titleBar } from "nsh/desktop";
+import { t } from "nsh/i18n";
 import {
   activeSessionId,
   chatsExpanded,
@@ -36,7 +37,7 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
     <View
       testID={`session-row-${props.session.session_id}`}
       role="button"
-      accessibilityLabel={props.session.title || "Untitled Chat"}
+      accessibilityLabel={props.session.title || t("sidebar.untitledChatA11y")}
       class={`flex-row items-center rounded-lg px-2.5 py-1.5 ${
         props.indented ? "ml-4" : ""
       } ${
@@ -49,14 +50,14 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
           isSelected() ? "text-white font-medium" : "text-sidebar-foreground"
         }`}
       >
-        {props.session.title || "New Chat"}
+        {props.session.title || t("session.untitled")}
       </Text>
       <If when={Boolean(props.session.expired_at_ts)}>
         <Text
           testID={`session-expired-${props.session.session_id}`}
           class={`text-[11px] pl-2 ${isSelected() ? "text-white/80" : "text-muted-foreground"}`}
         >
-          已过期
+          {t("sidebar.expired")}
         </Text>
       </If>
     </View>
@@ -72,7 +73,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
         <View
           testID={`project-toggle-${props.project.id}`}
           role="button"
-          accessibilityLabel={`Toggle project ${props.project.name}`}
+          accessibilityLabel={t("sidebar.project.toggle", { name: props.project.name })}
           class="flex-1 flex-row items-center gap-2"
           onPress={() => toggleProjectExpanded(props.project.id)}
         >
@@ -83,7 +84,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
         </View>
         <IconButton
           testID={`project-new-chat-${props.project.id}`}
-          accessibilityLabel={`New chat in ${props.project.name}`}
+          accessibilityLabel={t("sidebar.project.newChat", { name: props.project.name })}
           class={btnCls}
           onPress={() => void createNewChat(props.project.id)}
         >
@@ -91,7 +92,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
         </IconButton>
         <IconButton
           testID={`project-edit-${props.project.id}`}
-          accessibilityLabel={`Edit project ${props.project.name}`}
+          accessibilityLabel={t("sidebar.project.edit", { name: props.project.name })}
           class={btnCls}
           onPress={() => projectModal.set({ mode: "edit", project: props.project })}
         >
@@ -122,7 +123,7 @@ export function Sidebar() {
       >
         <IconButton
           testID="sidebar-collapse-btn"
-          accessibilityLabel="Hide sidebar"
+          accessibilityLabel={t("sidebar.hide")}
           class={topBtnCls}
           onPress={() => sidebarOpen.set(false)}
         >
@@ -130,7 +131,7 @@ export function Sidebar() {
         </IconButton>
         <IconButton
           testID="sidebar-compose-btn"
-          accessibilityLabel="Quick new chat"
+          accessibilityLabel={t("sidebar.quickNewChat")}
           class={topBtnCls}
           onPress={() => void createNewChat(null)}
         >
@@ -139,16 +140,16 @@ export function Sidebar() {
       </View>
 
       <Scroll class="flex-1 px-2.5 py-2" scrollbar={true}>
-        <Text class="px-2 pb-1 text-[11px] font-medium text-muted-foreground">Projects</Text>
+        <Text class="px-2 pb-1 text-[11px] font-medium text-muted-foreground">{t("sidebar.projects")}</Text>
         <View
           testID="new-project-btn"
           role="button"
-          accessibilityLabel="New Project"
+          accessibilityLabel={t("sidebar.newProject")}
           class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 mb-1.5 hover:bg-sidebar-accent active:bg-sidebar-accent"
           onPress={() => projectModal.set({ mode: "create" })}
         >
           <PlusIcon size={14} />
-          <Text class="text-[13px] text-sidebar-foreground">New Project</Text>
+          <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newProject")}</Text>
         </View>
 
         <Each of={projects()} key={(p) => p.id}>
@@ -159,11 +160,11 @@ export function Sidebar() {
           <View
             testID="chats-section-toggle"
             role="button"
-            accessibilityLabel="Toggle Chats section"
+            accessibilityLabel={t("sidebar.toggleChats")}
             class="flex-row items-center gap-1 px-2 py-1 rounded-md hover:bg-sidebar-accent"
             onPress={() => chatsExpanded.update((v) => !v)}
           >
-            <Text class="text-[11px] font-medium text-muted-foreground">Chats</Text>
+            <Text class="text-[11px] font-medium text-muted-foreground">{t("sidebar.chats")}</Text>
             <If when={chatsExpanded()} else={<ChevronRightIcon size={12} />}>
               <ChevronDownIcon size={12} />
             </If>
@@ -174,12 +175,12 @@ export function Sidebar() {
               <View
                 testID="new-chat-btn"
                 role="button"
-                accessibilityLabel="New Chat"
+                accessibilityLabel={t("sidebar.newChat")}
                 class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-sidebar-accent active:bg-sidebar-accent"
                 onPress={() => void createNewChat(null)}
               >
                 <ComposeIcon size={14} />
-                <Text class="text-[13px] text-sidebar-foreground">New Chat</Text>
+                <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>
               </View>
               <Each of={ungroupedSessions()} key={(s) => s.session_id}>
                 {(sess) => <SessionRow session={sess()} />}
@@ -193,7 +194,7 @@ export function Sidebar() {
         <View
           testID="memories-btn"
           role="button"
-          accessibilityLabel="记忆"
+          accessibilityLabel={t("sidebar.memories")}
           class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
             mainPanel() === "memories"
               ? "bg-sidebar-accent"
@@ -202,12 +203,12 @@ export function Sidebar() {
           onPress={() => void toggleMemoriesPanel()}
         >
           <MemoryIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">记忆</Text>
+          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
         </View>
         <View
           testID="settings-btn"
           role="button"
-          accessibilityLabel="Settings"
+          accessibilityLabel={t("sidebar.settings")}
           class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
             mainPanel() === "settings"
               ? "bg-sidebar-accent"
@@ -216,7 +217,7 @@ export function Sidebar() {
           onPress={() => toggleMainPanel("settings")}
         >
           <SettingsIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">Settings</Text>
+          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.settings")}</Text>
         </View>
       </View>
     </View>

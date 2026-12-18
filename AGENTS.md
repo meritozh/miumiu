@@ -29,6 +29,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。各项能力通过�
 - `bundle-standard` 默认启用，且在多个 bundle 同时启用时优先。验证 Minimal 或 Research 时使用 `--no-default-features --features bundle-minimal` 或 `--no-default-features --features bundle-research`。
 - 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
 - shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10.0 的调试构建（`nsh test`、`nsh run`）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
+- 桌面端文案在根目录 `locales/`（NSH 要求与 `nsh.json` 同级）：新加或改动界面文字时，`en.yml` 与 `zh.yml` 同时改，TSX 用 `nsh/i18n` 的 `t`，不写字面量。`nsh check` 检查 `t` 的键与 `%{name}` 参数，但某种语言缺键只报警告，`cargo test -p miumiu-native --test desktop_locales` 才会失败；`nsh test` 默认按 `en-US` 打开应用（`open(..., { locale })` 改系统语言）。
 
 ## Principles
 

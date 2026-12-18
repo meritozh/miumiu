@@ -308,6 +308,7 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 两条线之间的依赖：
 - M2 的「每会话一个打开轮次」要等 H3 的子会话完成。
 - NSH 升到 0.10.0：mise 固定的 CLI、`nsh-*` crate 与 `Cargo.lock` 一起升级（传递依赖的 `nsh-*` 也锁在 0.10.0）。Rust 一侧的接口不用改；0.10.0 在调试构建里警告「在 effect 中写 signal」，桌面端引导页、设置页与项目对话框的草稿改用 `linkedSignal` 从来源派生。模块替身收到的回调仍是 `null`（`nsh-testing` 0.10.0 的 `FakeArgs` 未变），实时事件照旧只能按上文的方式测。
+- 桌面端界面双语（简体中文、英文），用 NSH 0.10.0 的 `nsh/i18n`：文案移到根目录 `locales/en.yml`、`locales/zh.yml`，键按界面分层（`sidebar.newChat`、`purge.confirm` 等），`%{name}` 传参，耗时与时间走 `Intl`。默认跟随系统，设置页可选「跟随系统 / 中文 / English」，保存为 `desktop.language`（plugin-config 的 `DesktopLanguage`），启动时经控制状态与 `LaunchState` 应用。`nsh check` 对缺键只给警告，`crates/miumiu-native/tests/desktop_locales.rs` 用 NSH 自己的读取与检查让缺键、参数不一致直接失败。M3 新加的界面也有了英文。
 - H4 的 ACP 输出写进该次调用所在的轮次，所以排在 M2 之后。
 
 ### Phase 0 护栏
@@ -355,7 +356,7 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 ### 之后
 
 - MMDB 线和 Harness 线（§4、§5）。
-- 桌面端候选：会话右键菜单（改名、清空、清除）、待处理汇总（含 ACP 权限请求）、设置页、快捷键、统一界面语言（M3 新加的界面是中文，其余是英文）。
+- 桌面端候选：会话右键菜单（改名、清空、清除）、待处理汇总（含 ACP 权限请求）、设置页、快捷键（统一界面语言已完成：中英双语，见进度）。
 - 明确不做：Linux/Windows 桌面端、Gemini、MCP 旧版 SSE、插件安装器、打包签名、运行时插件。
 
 ## 9. 待确认

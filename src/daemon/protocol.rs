@@ -5,6 +5,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::Context;
+use plugin_config::DesktopLanguage;
 use serde::{Deserialize, Serialize};
 
 use crate::features::FeatureSnapshot;
@@ -133,6 +134,7 @@ pub struct ProviderSettingsView {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsSnapshot {
     pub appearance: String,
+    pub language: DesktopLanguage,
     pub workspace_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_route: Option<RouteConfig>,
@@ -162,6 +164,8 @@ pub struct ProviderSettingsPatch {
 pub struct UpdateSettingsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub appearance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<DesktopLanguage>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -191,6 +195,8 @@ pub struct ControlStatus {
     pub needs_setup: bool,
     #[serde(default)]
     pub appearance: String,
+    #[serde(default)]
+    pub language: DesktopLanguage,
     #[serde(default)]
     pub setup_providers: Vec<SetupProviderOption>,
 }

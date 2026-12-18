@@ -1,15 +1,18 @@
 import { type JSX, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import { bridge } from "../bridge";
 import {
   activeProject,
   activeWorkspaceRoot,
   focusTopicId,
+  formatSeconds,
   inspectorOpen,
   isStreamingActive,
   openArtifact,
   refreshWorkspaceFiles,
   replyToTopic,
+  type RunActivityRow,
   selectedTopicFilterId,
   selectTopicFilter,
   sessionArtifacts,
@@ -20,21 +23,18 @@ import {
   workspaceFileQuery,
   workspaceFiles,
 } from "../store";
-import type { TopicRecord, TopicStatus } from "../types";
+import type { TopicRecord } from "../types";
 import { FileDocIcon } from "./Icons";
 import { accentBlue, Button } from "./ui";
-
-const TOPIC_STATUS_LABELS: Record<TopicStatus, string> = {
-  active: "Active",
-  waiting_user: "Needs reply",
-  suspended: "Suspended",
-  resolved: "Resolved",
-};
 
 function resolveWorkspacePath(file: string): string {
   if (file.startsWith("/")) return file;
   const root = activeWorkspaceRoot().replace(/\/+$/, "");
   return root && root !== "." ? `${root}/${file}` : file;
+}
+
+function activityRowText(row: RunActivityRow): string {
+  return row.summary ? t("inspector.activityRow", { tool: row.tool, summary: row.summary }) : row.tool;
 }
 
 function Section(props: { title: string; class?: string; children?: JSX.Element }) {
@@ -51,7 +51,7 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
   const wsDraft = signal(props.topic.workspaceRoot ?? "");
   const isFocus = () => focusTopicId() === props.topic.topicId;
   const isFiltered = () => selectedTopicFilterId() === props.topic.topicId;
-  const statusLabel = () => TOPIC_STATUS_LABELS[props.topic.status] ?? props.topic.status;
+  const statusLabel = () => t(`inspector.topic.status.${props.topic.status}`);
 
   const openWsEditor = () => {
     wsDraft.set(props.topic.workspaceRoot ?? "");
@@ -72,10 +72,7 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
     }
   };
 
-  const nextStatusAction = (): { label: string; status: TopicStatus } =>
-    props.topic.status === "suspended" || props.topic.status === "resolved"
-      ? { label: "Resume", status: "active" }
-      : { label: "Suspend", status: "suspended" };
+  const resumes = () => props.topic.status === "suspended" || props.topic.status === "resolved";
 
   return (
     <View
@@ -98,21 +95,21 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
           }
           class="text-[10px] text-muted-foreground"
         >
-          {isFocus() ? `${statusLabel()} • Focus` : statusLabel()}
+          {isFocus() ? t("inspector.topic.focused", { status: statusLabel() }) : statusLabel()}
         </Text>
       </View>
 
       <If when={props.topic.pendingAttention}>
         {(attn) => (
           <Text class="line-clamp-2 text-[11px] text-primary">
-            Attention: {attn().prompt}
+            {t("inspector.topic.attention", { prompt: attn().prompt })}
           </Text>
         )}
       </If>
 
       <If when={(props.topic.linkedWorks?.length ?? 0) > 0}>
         <Text class="text-[10px] text-muted-foreground">
-          Linked works: {props.topic.linkedWorks?.length ?? 0}
+          {t("inspector.topic.linkedWorks", { count: props.topic.linkedWorks?.length ?? 0 })}
         </Text>
       </If>
 
@@ -122,7 +119,7 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
             testID={`inspector-topic-ws-label-${props.topic.topicId}`}
             class="line-clamp-1 text-[10px] text-muted-foreground"
           >
-            Workspace: {ws()}
+            {t("inspector.topic.workspace", { path: ws() })}
           </Text>
         )}
       </If>
@@ -130,35 +127,39 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
       <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
         <Button
           testID={`inspector-topic-filter-${props.topic.topicId}`}
-          label={isFiltered() ? "All" : "Filter"}
-          accessibilityLabel={`Filter topic ${props.topic.title}`}
+          label={isFiltered() ? t("inspector.topic.showAll") : t("inspector.topic.filter")}
+          accessibilityLabel={t("inspector.topic.filterA11y", { title: props.topic.title })}
           class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
           textClass="text-[10px] text-foreground"
           onPress={() => selectTopicFilter(props.topic.topicId)}
         />
         <Button
           testID={`inspector-topic-reply-${props.topic.topicId}`}
-          label="Reply"
-          accessibilityLabel={`Reply to topic ${props.topic.title}`}
+          label={t("inspector.topic.reply")}
+          accessibilityLabel={t("inspector.topic.replyA11y", { title: props.topic.title })}
           class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
           textClass="text-[10px] text-foreground"
           onPress={() => replyToTopic(props.topic.topicId, null, props.topic.title)}
         />
         <Button
           testID={`inspector-topic-ws-toggle-${props.topic.topicId}`}
-          label="Workspace"
-          accessibilityLabel={`Set workspace for ${props.topic.title}`}
+          label={t("inspector.topic.workspaceButton")}
+          accessibilityLabel={t("inspector.topic.workspaceA11y", { title: props.topic.title })}
           class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
           textClass="text-[10px] text-foreground"
           onPress={() => (editingWs() ? editingWs.set(false) : openWsEditor())}
         />
         <Button
           testID={`inspector-topic-status-${props.topic.topicId}`}
-          label={nextStatusAction().label}
-          accessibilityLabel={`${nextStatusAction().label} topic ${props.topic.title}`}
+          label={resumes() ? t("inspector.topic.resume") : t("inspector.topic.suspend")}
+          accessibilityLabel={
+            resumes()
+              ? t("inspector.topic.resumeA11y", { title: props.topic.title })
+              : t("inspector.topic.suspendA11y", { title: props.topic.title })
+          }
           class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
           textClass="text-[10px] text-muted-foreground"
-          onPress={() => void updateTopic(props.topic.topicId, { status: nextStatusAction().status })}
+          onPress={() => void updateTopic(props.topic.topicId, { status: resumes() ? "active" : "suspended" })}
         />
       </View>
 
@@ -166,7 +167,7 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
         <View class="gap-1.5 pt-1 border-t border-border">
           <Input
             testID={`inspector-topic-ws-input-${props.topic.topicId}`}
-            placeholder="/path/to/workspace (empty clears)"
+            placeholder={t("inspector.topic.workspacePlaceholder")}
             value={wsDraft()}
             onChange={(e) => wsDraft.set(e.value)}
             onSubmit={() => void saveWorkspace(wsDraft())}
@@ -175,14 +176,14 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
           <View class="flex-row items-center gap-1">
             <Button
               testID={`inspector-topic-ws-save-${props.topic.topicId}`}
-              label="Save"
+              label={t("common.save")}
               class="rounded bg-primary px-2 py-0.5"
               textClass="text-[10px] font-medium text-white"
               onPress={() => void saveWorkspace(wsDraft())}
             />
             <Button
               testID={`inspector-topic-ws-pick-${props.topic.topicId}`}
-              label="Browse"
+              label={t("common.browse")}
               class="rounded border border-border bg-background px-2 py-0.5 hover:bg-secondary"
               textClass="text-[10px] text-foreground"
               onPress={() => void pickWorkspaceFolder()}
@@ -190,7 +191,7 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
             <If when={Boolean(props.topic.workspaceRoot)}>
               <Button
                 testID={`inspector-topic-ws-clear-${props.topic.topicId}`}
-                label="Clear"
+                label={t("common.clear")}
                 class="rounded border border-border bg-background px-2 py-0.5 hover:bg-secondary"
                 textClass="text-[10px] text-muted-foreground"
                 onPress={() => void saveWorkspace(null)}
@@ -211,19 +212,19 @@ export function InspectorDrawer() {
         class="w-[300px] h-full bg-sidebar border-l border-sidebar-border flex-col"
       >
         <View class="px-4 py-3 border-b border-sidebar-border">
-          <Text class="text-[13px] font-semibold text-sidebar-foreground">Inspector</Text>
+          <Text class="text-[13px] font-semibold text-sidebar-foreground">{t("inspector.title")}</Text>
           <Text class="line-clamp-1 text-[11px] text-muted-foreground mt-0.5">
-            {activeProject() ? `Project: ${activeProject()!.name}` : activeWorkspaceRoot()}
+            {activeProject() ? t("inspector.project", { name: activeProject()!.name }) : activeWorkspaceRoot()}
           </Text>
         </View>
 
         <Scroll class="flex-1 px-3.5 py-3" scrollbar={true}>
           <View class="gap-5">
-            <Section title="Topics">
+            <Section title={t("inspector.topics")}>
               <View testID="inspector-topics-section" class="gap-1.5">
                 <If
                   when={sessionTopics().length > 0}
-                  else={<Text class="text-[12px] text-muted-foreground">No topics yet.</Text>}
+                  else={<Text class="text-[12px] text-muted-foreground">{t("inspector.noTopics")}</Text>}
                 >
                   <Each of={sessionTopics()} key={(t) => t.topicId}>
                     {(topic) => <TopicInspectorCard topic={topic()} />}
@@ -232,10 +233,10 @@ export function InspectorDrawer() {
               </View>
             </Section>
 
-            <Section title="Session Artifacts">
+            <Section title={t("inspector.artifacts")}>
               <If
                 when={sessionArtifacts().length > 0}
-                else={<Text class="text-[12px] text-muted-foreground">No files generated yet.</Text>}
+                else={<Text class="text-[12px] text-muted-foreground">{t("inspector.noArtifacts")}</Text>}
               >
                 <View class="gap-1">
                   <Each of={sessionArtifacts()} key={(a) => a.path}>
@@ -244,7 +245,7 @@ export function InspectorDrawer() {
                         <View
                           testID={`inspector-artifact-${art().name}`}
                           role="button"
-                          accessibilityLabel={`Open ${art().name}`}
+                          accessibilityLabel={t("common.open", { name: art().name })}
                           class="flex-1 flex-row items-center gap-2"
                           onPress={() => void openArtifact(art().path, false)}
                         >
@@ -255,11 +256,11 @@ export function InspectorDrawer() {
                         </View>
                         <View
                           role="button"
-                          accessibilityLabel={`Reveal ${art().name}`}
+                          accessibilityLabel={t("inspector.revealA11y", { name: art().name })}
                           class="px-1.5 py-0.5 rounded bg-background/70 hover:bg-background"
                           onPress={() => void openArtifact(art().path, true)}
                         >
-                          <Text class="text-[10px] text-muted-foreground">Reveal</Text>
+                          <Text class="text-[10px] text-muted-foreground">{t("inspector.reveal")}</Text>
                         </View>
                       </View>
                     )}
@@ -268,17 +269,17 @@ export function InspectorDrawer() {
               </If>
             </Section>
 
-            <Section title="Workspace Files" class="gap-2">
+            <Section title={t("inspector.files")} class="gap-2">
               <Input
                 testID="inspector-file-search"
-                placeholder="Filter workspace files..."
+                placeholder={t("inspector.filterFiles")}
                 value={workspaceFileQuery()}
                 onChange={(e) => void refreshWorkspaceFiles(e.value)}
                 class="rounded-lg border border-input bg-background px-2.5 py-1.5 text-[12px] text-foreground"
               />
               <If
                 when={workspaceFiles().length > 0}
-                else={<Text class="text-[12px] text-muted-foreground">No matching files.</Text>}
+                else={<Text class="text-[12px] text-muted-foreground">{t("inspector.noFiles")}</Text>}
               >
                 <View class="gap-0.5">
                   <Each of={workspaceFiles()} key={(file) => file}>
@@ -300,11 +301,11 @@ export function InspectorDrawer() {
               </If>
             </Section>
 
-            <Section title="Run Activity">
+            <Section title={t("inspector.activity")}>
               <If when={isStreamingActive()}>
                 <View class="rounded-lg border border-primary/40 bg-primary/10 px-2.5 py-2">
                   <Text class="text-[12px] font-medium text-foreground">
-                    Running active turn ({streamingElapsedSec()}s)
+                    {t("inspector.runningTurn", { duration: formatSeconds(streamingElapsedSec()) })}
                   </Text>
                 </View>
               </If>
@@ -312,9 +313,7 @@ export function InspectorDrawer() {
                 when={sessionRunActivity().length > 0}
                 else={
                   <If when={!isStreamingActive()}>
-                    <Text class="text-[12px] text-muted-foreground">
-                      No recent tool or command runs.
-                    </Text>
+                    <Text class="text-[12px] text-muted-foreground">{t("inspector.noActivity")}</Text>
                   </If>
                 }
               >
@@ -322,7 +321,7 @@ export function InspectorDrawer() {
                   <Each of={sessionRunActivity()} key={(row, i) => `${row.runId}-${i}`}>
                     {(row) => (
                       <View class="rounded-lg border border-border bg-background/70 px-2.5 py-1.5">
-                        <Text class="line-clamp-2 text-[12px] text-foreground">{row().label}</Text>
+                        <Text class="line-clamp-2 text-[12px] text-foreground">{activityRowText(row())}</Text>
                       </View>
                     )}
                   </Each>

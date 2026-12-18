@@ -15,6 +15,10 @@ interface StubOptions {
   extraSessions?: Record<string, unknown>[];
   /** What keeps the default session from being purged. */
   purgeBlockers?: Record<string, unknown>[];
+  /** The `desktop.language` the daemon has saved (default "system"). */
+  language?: "system" | "zh" | "en";
+  /** The system's locale the app opens in (default `en-US`, as `nsh test` opens it). */
+  locale?: string;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -99,8 +103,10 @@ function createNativeStubs(opts: StubOptions) {
     chatRoute: opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route,
   };
 
+  const settingsUpdates: Record<string, unknown>[] = [];
   const settings = {
     appearance: "system",
+    language: opts.language ?? "system",
     workspaceRoot: "/tmp/miumiu-ws",
     chatRoute: opts.settingsChatRoute !== undefined ? opts.settingsChatRoute : route,
     providers: [
@@ -220,13 +226,16 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({ ok: true, route: nextRoute });
     }
     if (method === "POST" && path === "/v1/settings") {
+      settingsUpdates.push(body);
       const req = body as {
         appearance?: string;
+        language?: StubOptions["language"];
         workspaceRoot?: string;
         chatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
         providers?: Record<string, { apiKey?: string }>;
       };
       if (req.appearance) settings.appearance = req.appearance;
+      if (req.language) settings.language = req.language;
       if (req.providers?.openai?.apiKey) {
         Object.assign(settings.providers[0], { hasApiKey: true, authenticated: true, apiKeyMasked: "••••key", keySource: "Config" });
         Object.assign(bootstrap.providers[0], { authenticated: true, keySource: "Config" });
@@ -252,6 +261,7 @@ function createNativeStubs(opts: StubOptions) {
           JSON.stringify({
             needsSetup,
             appearance: "system",
+            language: settings.language,
             dataRoot: "/tmp/miumiu-test",
             setupProviders: [{ id: "openai", label: "OpenAI", usesSubscription: false, defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }],
           }),
@@ -300,6 +310,7 @@ function createNativeStubs(opts: StubOptions) {
     getPurgeDigests: () => purgeDigests,
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
+    getSettingsUpdates: () => settingsUpdates,
     /** Someone else rewrites a memory: the revision the app holds is stale. */
     reviseMemoryElsewhere: (id: string) => {
       const target = memories.find((m) => m.id === id);
@@ -314,6 +325,7 @@ async function openApp(opts: StubOptions) {
     width: 1280,
     height: 800,
     platform: "macos",
+    locale: opts.locale,
     modules: stubs.modules,
   });
   return { stubs, app };
@@ -576,8 +588,10 @@ test("an expired session is marked, shows why it is empty, and takes no message"
 
   await app.press("id:session-row-sess-old");
   await app.waitFor("id:expired-session-placeholder");
-  expect(app.texts()).toContain("这个会话已过期，原文已删除；从它提炼的记忆仍然保留。");
-  expect(app.texts()).toContain("这个会话已过期，不能继续发消息。");
+  expect(app.texts()).toContain(
+    "This session expired and its original messages were deleted; the memories distilled from it remain.",
+  );
+  expect(app.texts()).toContain("This session expired, so it can't take new messages.");
   expect(app.enabled("id:composer-input")).toBe(false);
   expect(app.enabled("id:send-btn")).toBe(false);
   expect(stubs.getSentMessages().length).toBe(0);
@@ -611,7 +625,7 @@ test("a session that cannot be purged yet says why and offers no confirmation", 
   });
   await app.press("id:purge-session-btn");
   await app.waitFor("id:purge-blockers");
-  expect(app.texts()).toContain("这个会话还有正在进行的回复，结束后再清除。");
+  expect(app.texts()).toContain("This session still has a reply in progress; purge it once that ends.");
   expect(app.enabled("id:purge-confirm-btn")).toBe(false);
 
   await app.press("id:purge-cancel-btn");
@@ -627,17 +641,17 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.waitFor("id:memory-m3");
   expect(app.texts()).toContain("Lives in Lyon");
   expect(app.texts()).toContain("Allergic to peanuts");
-  expect(app.texts()).toContain("提炼 · 2026-12-03 09:05");
-  expect(app.texts()).toContain("手写 · 2026-12-03 09:05");
-  expect(app.texts()).toContain("个人（2）");
-  expect(app.texts()).toContain("知识（1）");
+  expect(app.texts()).toContain("Distilled · Dec 3, 2026, 9:05 AM");
+  expect(app.texts()).toContain("Hand-written · Dec 3, 2026, 9:05 AM");
+  expect(app.texts()).toContain("Personal (2)");
+  expect(app.texts()).toContain("Knowledge (1)");
 
   // Add a knowledge memory.
   await app.press("id:memory-add-class-knowledge");
   await app.type("id:memory-add-input", "The Seine is 777 km long");
   await app.press("id:memory-add-btn");
   await app.waitFor("The Seine is 777 km long");
-  expect(app.texts()).toContain("知识（2）");
+  expect(app.texts()).toContain("Knowledge (2)");
   expect(stubs.getMemoryRequests().find((r) => r.method === "POST")?.body).toEqual({
     class: "knowledge",
     text: "The Seine is 777 km long",
@@ -658,13 +672,13 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.press("id:memory-sources-btn-m3");
   await app.waitFor("id:memory-sources-m3");
   expect(app.texts()).toContain("I moved to Lyon last year");
-  expect(app.texts()).toContain("原文已过期");
-  expect(app.texts()).toContain("已清除");
+  expect(app.texts()).toContain("Original expired");
+  expect(app.texts()).toContain("Purged");
 
   // Forgetting a memory rewritten meanwhile is refused; the fresh list lets it go next time.
   stubs.reviseMemoryElsewhere("m2");
   await app.press("id:memory-forget-btn-m2");
-  await app.waitFor("这条记忆刚刚被改过，已显示最新的内容，请再试一次。");
+  await app.waitFor("This memory was just changed. The latest version is shown; try again.");
   expect(app.shows("id:memory-m2")).toBe(true);
   await app.press("id:memory-forget-btn-m2");
   await app.waitFor("id:memory-m2", { state: "gone" });
@@ -680,12 +694,71 @@ test("clearing the distilled memories asks first and keeps the hand-written ones
   await app.press("id:memories-btn");
   await app.waitFor("id:memory-m3");
   await app.press("id:memories-clear-btn");
-  await app.waitFor("确定遗忘全部提炼的记忆吗？手写的记忆会保留。");
+  await app.waitFor("Forget all distilled memories? Hand-written ones stay.");
   expect(stubs.getMemoryRequests().some((r) => r.path === "/v1/memories/clear")).toBe(false);
 
   await app.press("id:memories-clear-confirm-btn");
-  await app.waitFor("已遗忘 2 条提炼的记忆。");
+  await app.waitFor("Distilled memories forgotten: 2.");
   expect(app.shows("id:memory-m1")).toBe(false);
   expect(app.shows("id:memory-m3")).toBe(false);
   expect(app.texts()).toContain("Allergic to peanuts");
+});
+
+test("on a Chinese system the desktop is in Chinese: sidebar, settings, memories and purge", async () => {
+  const { app } = await openApp({ needsSetup: false, locale: "zh-CN" });
+  await app.waitFor("id:new-chat-btn");
+  for (const text of ["项目", "新建项目", "对话", "新建对话", "记忆", "设置", "MiuMiu 能帮你做什么？"]) {
+    expect(app.texts()).toContain(text);
+  }
+  expect(app.texts()).not.toContain("New Project");
+
+  await app.press("id:settings-btn");
+  await app.waitFor("外观");
+  for (const text of ["语言", "跟随系统", "中文", "English", "保存设置", "返回聊天"]) {
+    expect(app.texts()).toContain(text);
+  }
+
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memory-m3");
+  expect(app.texts()).toContain("个人（2）");
+  expect(app.texts()).toContain("提炼 · 2026年12月3日 09:05");
+  expect(app.texts()).toContain("手写一条");
+
+  await app.press("id:memories-back-btn");
+  await app.press("id:purge-session-btn");
+  await app.waitFor("id:purge-dialog");
+  expect(app.texts()).toContain("清除会话「New Chat」");
+  expect(app.texts()).toContain("将失效的记忆（1）");
+});
+
+test("the language setting overrides the system's, switches in place and is saved", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false, language: "zh" });
+  await app.waitFor("新建对话");
+  expect(app.texts()).not.toContain("New Project");
+
+  await app.press("id:settings-btn");
+  await app.waitFor("id:language-en");
+  await app.press("id:language-en");
+  await app.waitFor("Language");
+  expect(app.texts()).toContain("New Project");
+  expect(app.texts()).not.toContain("新建项目");
+
+  await app.press("id:language-zh");
+  await app.waitFor("新建项目");
+  await app.press("id:language-system");
+  await app.waitFor("New Project");
+  expect(stubs.getSettingsUpdates().map((u) => u.language)).toEqual(["en", "zh", "system"]);
+
+  // Saving the settings page keeps the language it shows.
+  await app.press("id:save-settings-btn");
+  await app.waitFor("Settings saved.");
+  expect(stubs.getSettingsUpdates().at(-1)?.language).toBe("system");
+});
+
+test("a language chosen in English stays English on a Chinese system", async () => {
+  const { app } = await openApp({ needsSetup: false, language: "en", locale: "zh-CN" });
+  await app.waitFor("id:new-chat-btn");
+  expect(app.texts()).toContain("New Chat");
+  expect(app.texts()).toContain("Settings");
+  expect(app.texts()).not.toContain("设置");
 });

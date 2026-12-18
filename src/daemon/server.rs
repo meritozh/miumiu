@@ -1202,6 +1202,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let appearance = super::setup::read_configured_appearance(runtime.paths());
+    let language = plugin_config::read_configured_language(runtime.paths()).unwrap_or_default();
     let workspace_root = raw_disk
         .as_ref()
         .and_then(|v| v.get("workspaceRoot").and_then(Value::as_str))
@@ -1261,6 +1262,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
 
     SettingsSnapshot {
         appearance,
+        language,
         workspace_root,
         chat_route,
         providers,
@@ -1388,6 +1390,9 @@ async fn settings_update_handler(
     super::setup::update_config_json(runtime.paths(), true, |root, _| {
         if let Some(ref appearance) = request.appearance {
             super::setup::ensure_obj(root, "desktop", "desktop configuration")?.insert("appearance".into(), json!(appearance));
+        }
+        if let Some(language) = request.language {
+            super::setup::ensure_obj(root, "desktop", "desktop configuration")?.insert("language".into(), json!(language));
         }
         if let Some(ref target) = validated_workspace {
             match target {
@@ -2430,6 +2435,7 @@ mod tests {
         WorkingContextView, MAX_RUNTIME_EVENT_BYTES, MAX_SESSION_PAGE_BYTES,
     };
     use crate::daemon::testing::TestServer;
+    use plugin_config::DesktopLanguage;
     use crate::runtime::conversation::{
         AttachmentRef, ConversationDisposition, ConversationItemContent, ConversationItemRecord,
         ConversationStatus, ConversationTurnRecord, NoticeLevel,
@@ -3391,6 +3397,16 @@ mod tests {
         assert!(std::fs::read_to_string(&config_path).unwrap().contains("sk-secret-key-9876"));
         assert_eq!(std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(server.client.post_json::<UpdateSettingsResponse, _>("/v1/settings", &UpdateSettingsRequest { appearance: Some("neon".into()), ..Default::default() }).await.unwrap_err().to_string().contains("400"));
+
+        // The desktop language is saved beside the appearance, and only as one of its names.
+        assert_eq!(initial.language, DesktopLanguage::System);
+        let res: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { language: Some(DesktopLanguage::Zh), ..Default::default() }).await.unwrap();
+        assert!(res.saved && !res.restart_required && res.settings.language == DesktopLanguage::Zh && res.settings.appearance == "dark");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(saved["desktop"], json!({ "appearance": "dark", "language": "zh" }));
+        let refused = server.client.post_json::<UpdateSettingsResponse, _>("/v1/settings", &json!({ "language": "fr" })).await.unwrap_err().to_string();
+        assert!(refused.contains("422") && refused.contains("language must be"), "{refused}");
+        assert_eq!(server.client.get_json::<SettingsSnapshot>("/v1/settings", &[]).await.unwrap().language, DesktopLanguage::Zh);
 
         let providers = [("anthropic".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
         let res2: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();

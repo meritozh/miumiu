@@ -16,6 +16,7 @@ pub use host::LocalDaemonHost;
 use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard_text};
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
+pub use plugin_config::DesktopLanguage;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 pub struct LaunchState {
     pub needs_setup: bool,
     pub appearance: String,
+    pub language: DesktopLanguage,
     pub data_root: String,
     pub setup_providers: Vec<SetupProviderOption>,
 }
@@ -155,7 +157,7 @@ pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
-    /// Returns `{ needsSetup, appearance, dataRoot, setupProviders }` for startup routing.
+    /// Returns `{ needsSetup, appearance, language, dataRoot, setupProviders }` for startup routing.
     pub fn get_launch_state() -> Later<String> {
         spawn_blocking_json(|| current_host().launch_state())
     }
@@ -441,6 +443,7 @@ pub(crate) mod tests {
             Ok(LaunchState {
                 needs_setup: self.needs_setup.load(Ordering::SeqCst),
                 appearance: "system".into(),
+                language: DesktopLanguage::System,
                 data_root: self.conn.data_root.clone(),
                 setup_providers: vec![SetupProviderOption {
                     id: "openai".into(), label: "OpenAI".into(), uses_subscription: false,
@@ -603,7 +606,7 @@ pub(crate) mod tests {
                     ("GET", "/v1/setup/status") => {
                         assert_eq!((req.header(daemon::MEMORY_OPERATOR_CAPABILITY_HEADER), req.header(daemon::DAEMON_API_VERSION_HEADER)), (Some(cap_owned.as_str()), Some("2")));
                         json_http_response(&json!({
-                            "apiVersion": 2, "dataRoot": expected_root, "needsSetup": !configured_srv.load(Ordering::SeqCst), "appearance": "dark",
+                            "apiVersion": 2, "dataRoot": expected_root, "needsSetup": !configured_srv.load(Ordering::SeqCst), "appearance": "dark", "language": "zh",
                             "setupProviders": [{ "id": "openai", "label": "OpenAI", "usesSubscription": false, "defaultBaseUrl": "https://api.openai.com/v1", "defaultModel": "gpt-4o" }]
                         }), "")
                     }
@@ -631,7 +634,7 @@ pub(crate) mod tests {
         install_host(Arc::new(LocalDaemonHost::with_paths(paths1)));
         let setup_res = tokio_rt().block_on(tokio_rt().spawn(async move {
             let st = tokio::task::spawn_blocking(|| current_host().launch_state()).await.unwrap()?;
-            assert!(st.needs_setup && st.appearance == "dark" && st.setup_providers[0].id == "openai");
+            assert!(st.needs_setup && st.appearance == "dark" && st.language == DesktopLanguage::Zh && st.setup_providers[0].id == "openai");
             let resp = tokio::task::spawn_blocking(|| current_host().submit_setup(json!({ "provider": "openai", "apiKey": "sk-local-test", "baseUrl": "", "model": "" }))).await.unwrap()?;
             assert_eq!(resp, json!({ "saved": true, "restartRequired": false }));
             reset_cached_client();

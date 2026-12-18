@@ -59,6 +59,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 | `crates/plugin-config/` | 配置解析、校验、路径解析（`RuntimePaths`）、LLM 路由加载与 Codex 凭据读取。 |
 | `crates/miumiu-native/` | NSH 原生模块 `"miumiu/native"`，实现 `DaemonHost` trait、默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）、HTTP/SSE 桥接、附件读取与 macOS 桌面辅助能力。 |
 | `desktop/` | NSH (`0.10.0`) TSX 桌面端界面（`desktop/App.tsx`、`desktop/theme.json`、`desktop/src/`）。 |
+| `locales/` | 桌面端界面文案（`en.yml`、`zh.yml`，rust-i18n 格式），NSH 要求它与 `nsh.json` 同级；`crates/miumiu-native/tests/desktop_locales.rs` 检查两种语言的键与 `%{name}` 参数一致。 |
 | `src/`（root `miumiu`） | 二进制入口（`miumiu`、`miumiu-desktop`）、组合根、daemon HTTP/SSE 服务、CLI/Desktop 传输层以及全部领域运行时实现。 |
 
 ## 编译期静态组合（Bundles）

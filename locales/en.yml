@@ -1,0 +1,291 @@
+# MiuMiu Desktop's text in English. Keys name what the text is for, grouped by
+# screen; every key here is also in zh.yml (crates/miumiu-native/tests/desktop_locales.rs).
+
+language:
+  # This language's own name, as the language picker shows it.
+  name: "English"
+
+common:
+  backToChat: "Back to Chat"
+  browse: "Browse"
+  cancel: "Cancel"
+  clear: "Clear"
+  dismiss: "Dismiss"
+  dismissErrorA11y: "Dismiss error"
+  open: "Open %{name}"
+  save: "Save"
+  urlPlaceholder: "https://..."
+
+session:
+  untitled: "New Chat"
+
+time:
+  underOneSecond: "<%{duration}"
+
+effort:
+  auto: "Auto"
+  low: "Low"
+  medium: "Medium"
+  high: "High"
+  max: "Max"
+
+errors:
+  noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
+  noProvider: "No model provider configured yet. Open Settings to configure a provider."
+  streamFailed: "Stream failed"
+  memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."
+  memoryPageRepeated: "the daemon repeated a memory page"
+  memoryChanged: "This memory was just changed. The latest version is shown; try again."
+
+app:
+  starting: "Starting MiuMiu..."
+  crashed:
+    title: "MiuMiu Desktop encountered an error"
+    reload: "Reload"
+    retryA11y: "Retry"
+  startFailed:
+    title: "Failed to start MiuMiu"
+    unknown: "Unknown startup error"
+    retry: "Retry"
+    retryA11y: "Retry startup"
+
+onboarding:
+  title: "Welcome to MiuMiu"
+  intro: "Configure a model provider now, or skip and set it up later in Settings (%{dataRoot})."
+  provider: "Provider"
+  apiKey: "API Key"
+  apiKeyPlaceholder: "sk-..."
+  baseUrl: "Base URL (Optional)"
+  defaultModel: "Default Model"
+  skip: "Skip for now"
+  submit: "Save & Continue"
+  submitA11y: "Save and Continue"
+
+sidebar:
+  hide: "Hide sidebar"
+  quickNewChat: "Quick new chat"
+  projects: "Projects"
+  newProject: "New Project"
+  chats: "Chats"
+  toggleChats: "Toggle Chats section"
+  newChat: "New Chat"
+  memories: "Memories"
+  settings: "Settings"
+  untitledChatA11y: "Untitled Chat"
+  expired: "Expired"
+  project:
+    toggle: "Toggle project %{name}"
+    newChat: "New chat in %{name}"
+    edit: "Edit project %{name}"
+
+topBar:
+  showSidebar: "Show sidebar"
+  newChat: "New chat"
+  purgeSession: "Purge session"
+  toggleInspector: "Toggle inspector"
+
+chat:
+  empty:
+    title: "How can MiuMiu help?"
+    sendBelow: "Send a message below to begin."
+    createOrSelect: "Create or select a chat."
+    noModel: "No chat model selected yet. Pick a model below or set a default in Settings."
+    noProvider: "No model provider configured yet. Set one up in Settings to start chatting."
+    openSettings: "Open Settings"
+  topicFilter:
+    viewing: "Viewing topic: %{title}"
+    showAll: "Show all topics"
+  expired:
+    title: "Session expired"
+    body: "This session expired and its original messages were deleted; the memories distilled from it remain."
+  turn:
+    reply: "Reply"
+    replyA11y: "Reply to topic"
+    edit: "Edit message"
+    copyMessage: "Copy message"
+    cancelEditA11y: "Cancel edit"
+    resubmit: "Save & Resubmit"
+    resubmitA11y: "Save and Resubmit"
+    copyResponse: "Copy response"
+    fork: "Fork conversation"
+    replyToTopic: "Reply to topic"
+    replyAssistantA11y: "Reply to assistant turn topic"
+    noticeReplyA11y: "Reply to work notice"
+    previewImage: "Preview %{name}"
+    topicBadgeA11y: "Filter by topic %{title}"
+  worked:
+    for: "Worked for %{duration}"
+    details: "Work details"
+    completedIn: "Completed in %{duration}"
+  streaming:
+    working: "Working... %{duration}"
+    tool: "%{name}: %{summary}"
+    unnamedTool: "Tool"
+    failed: "%{row} (failed)"
+    progress: "Status: step %{step}"
+
+composer:
+  expired: "This session expired, so it can't take new messages."
+  replyingTo: "Replying to: %{label}"
+  referencedMessage: "Referenced message"
+  clearReply: "Clear reply topic"
+  removeAttachment: "Remove %{name}"
+  placeholder: "Ask MiuMiu to do something"
+  attach: "Attach files"
+  modelPicker: "Select model and reasoning effort"
+  selectModel: "Select model"
+  configureModel: "Configure model"
+  send: "Send message"
+  stop: "Stop response"
+  reasoningEffort: "Reasoning Effort"
+  effortA11y: "Reasoning effort %{effort}"
+  models: "Models"
+  noProviders: "No model providers configured yet."
+  configureInSettings: "Configure in Settings"
+
+inspector:
+  title: "Inspector"
+  project: "Project: %{name}"
+  topics: "Topics"
+  noTopics: "No topics yet."
+  artifacts: "Session Artifacts"
+  noArtifacts: "No files generated yet."
+  reveal: "Reveal"
+  revealA11y: "Reveal %{name}"
+  files: "Workspace Files"
+  filterFiles: "Filter workspace files..."
+  noFiles: "No matching files."
+  activity: "Run Activity"
+  runningTurn: "Running active turn (%{duration})"
+  noActivity: "No recent tool or command runs."
+  activityRow: "%{tool}: %{summary}"
+  topic:
+    status:
+      active: "Active"
+      waiting_user: "Needs reply"
+      suspended: "Suspended"
+      resolved: "Resolved"
+    focused: "%{status} • Focus"
+    attention: "Attention: %{prompt}"
+    linkedWorks: "Linked works: %{count}"
+    workspace: "Workspace: %{path}"
+    filter: "Filter"
+    showAll: "All"
+    filterA11y: "Filter topic %{title}"
+    reply: "Reply"
+    replyA11y: "Reply to topic %{title}"
+    workspaceButton: "Workspace"
+    workspaceA11y: "Set workspace for %{title}"
+    resume: "Resume"
+    resumeA11y: "Resume topic %{title}"
+    suspend: "Suspend"
+    suspendA11y: "Suspend topic %{title}"
+    workspacePlaceholder: "/path/to/workspace (empty clears)"
+
+settings:
+  title: "Settings"
+  subtitle: "Appearance, language, default workspace, and provider credentials"
+  saved: "Settings saved."
+  savedRestart: "Settings saved. Restart the daemon to apply workspace folder updates."
+  saving: "Saving..."
+  save: "Save Settings"
+  appearance:
+    title: "Appearance"
+    optionA11y: "Appearance %{mode}"
+    system: "System"
+    light: "Light"
+    dark: "Dark"
+  language:
+    title: "Language"
+    optionA11y: "Language %{language}"
+    system: "System"
+  workspace:
+    title: "Workspace & Model Default"
+    folder: "Default Workspace Folder"
+    browseA11y: "Browse default workspace"
+  route:
+    none: "No default model configured yet."
+    active: "Active route: %{provider} / %{model}"
+    activeWithEffort: "Active route: %{provider} / %{model} (%{effort})"
+    provider: "Default Provider"
+    providerA11y: "Default provider %{name}"
+    model: "Default Model"
+    modelPlaceholder: "Select a provider or enter model ID..."
+  providers:
+    title: "Providers"
+    authenticated: "Authenticated"
+    notConfigured: "Not configured"
+    apiKey: "API Key (leave blank to keep current)"
+    apiKeyPlaceholder: "Enter API key..."
+    baseUrl: "Base URL"
+    subscription: "Uses ChatGPT subscription (run `codex login` if not signed in)."
+
+project:
+  new: "New Project"
+  edit: "Edit Project"
+  closeA11y: "Close modal"
+  name: "Project Name"
+  namePlaceholder: "e.g. Paris trip"
+  workspace: "Workspace Folder (Optional)"
+  browseA11y: "Browse workspace folder"
+  workspacePlaceholder: "/path/to/workspace"
+  instructions: "Project Instructions (Optional)"
+  instructionsPlaceholder: "Shared system instructions for chats in this project..."
+  delete: "Delete"
+  deleteA11y: "Delete Project"
+  create: "Create Project"
+  saveA11y: "Save Project"
+
+memories:
+  title: "Memories"
+  subtitle: "Distilled from your chats or written by you. Personal memories come along in every conversation; knowledge memories when they are relevant."
+  forgotten: "Distilled memories forgotten: %{count}."
+  loading: "Loading memories…"
+  section: "%{label} (%{count})"
+  class:
+    personal: "Personal"
+    knowledge: "Knowledge"
+  origin:
+    distilled: "Distilled"
+    owner: "Hand-written"
+  empty:
+    personal: "No personal memories yet."
+    knowledge: "No knowledge memories yet."
+  add:
+    title: "Write a memory"
+    placeholder: "e.g. I'm allergic to peanuts"
+    button: "Add"
+  row:
+    meta: "%{origin} · %{time}"
+    sources: "Sources"
+    hideSources: "Hide sources"
+    edit: "Edit"
+    forget: "Forget"
+  sources:
+    none: "Hand-written memories have no sources."
+    noExcerpt: "(The original is too long to excerpt.)"
+    expired: "Original expired"
+    purged: "Purged"
+  clear:
+    title: "Clear all distilled memories"
+    body: "Forgets every memory distilled from your chats; the ones you wrote or edited stay."
+    button: "Clear all distilled memories"
+    confirm: "Forget all distilled memories? Hand-written ones stay."
+
+purge:
+  title: "Purge session “%{title}”"
+  closeA11y: "Close"
+  body: "Purging permanently deletes this session's original messages and invalidates the memories distilled from it; answers already given in other sessions stay as they are."
+  changed: "This session changed after the preview. Look it over again before confirming."
+  loading: "Loading what purging will do…"
+  memories: "Memories that will be invalidated (%{count})"
+  noMemories: "No memories were distilled from this session."
+  forks: "These forks have their own copies and are not affected"
+  blocked: "Can't purge yet:"
+  blocker:
+    openTurn: "This session still has a reply in progress; purge it once that ends."
+    work: "Work %{id}, authorized by this session, hasn't ended yet."
+    graphRun: "Workflow %{id} in this session hasn't ended yet."
+  confirm: "Purge"
+  confirmA11y: "Confirm purging the session"
+  purging: "Purging…"

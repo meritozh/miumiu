@@ -1,18 +1,23 @@
 import { linkedSignal, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import { bridge } from "../bridge";
 import {
   appearance,
   chatRoute,
   formatReasoningEffort,
+  LANGUAGE_SETTINGS,
+  language,
   saveSettingsPatch,
   mainPanel,
   settingsSnapshot,
   updateAppearance,
+  updateLanguage,
   workspaceRoot,
 } from "../store";
 import type {
   AppearanceMode,
+  LanguageSetting,
   ProviderSettingsPatch,
   ProviderSettingsView,
   SettingsSnapshot,
@@ -20,11 +25,12 @@ import type {
 } from "../types";
 import { Button, Field, FolderField, INPUT_CLASS, PillOption } from "./ui";
 
-const APPEARANCE_MODES: { value: AppearanceMode; label: string }[] = [
-  { value: "system", label: "System" },
-  { value: "light", label: "Light" },
-  { value: "dark", label: "Dark" },
-];
+const APPEARANCE_MODES: readonly AppearanceMode[] = ["system", "light", "dark"];
+
+/** A language by its own name ("中文", "English"), so it reads in any language the app shows. */
+function languageLabel(choice: LanguageSetting): string {
+  return choice === "system" ? t("settings.language.system") : t("language.name", { locale: choice });
+}
 
 /** A draft that starts from the saved settings and starts over when they change (after a save). */
 function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
@@ -43,7 +49,7 @@ export function SettingsView() {
   const defaultModelDraft = draftOf((snap) => snap?.chatRoute?.model ?? "");
   const routeDirty = draftOf(() => false);
   const saving = signal(false);
-  const statusBanner = signal<string | null>(null);
+  const savedBanner = signal<"saved" | "savedRestart" | null>(null);
 
   const handleBrowseWorkspace = async () => {
     const picked = await bridge.pickFolder();
@@ -63,7 +69,7 @@ export function SettingsView() {
   const handleSave = async () => {
     if (saving()) return;
     saving.set(true);
-    statusBanner.set(null);
+    savedBanner.set(null);
     try {
       const patchProviders: Record<string, ProviderSettingsPatch> = {};
       const keys = apiKeyDrafts();
@@ -85,6 +91,7 @@ export function SettingsView() {
       const chosenModel = defaultModelDraft().trim();
       const savePayload: UpdateSettingsRequest = {
         appearance: appearance(),
+        language: language(),
         providers: patchProviders,
         ...(nextWs && nextWs !== (snap?.workspaceRoot ?? workspaceRoot())
           ? { workspaceRoot: nextWs }
@@ -97,11 +104,7 @@ export function SettingsView() {
       const res = await saveSettingsPatch(savePayload);
       if (res) {
         apiKeyDrafts.set({});
-        statusBanner.set(
-          res.restartRequired
-            ? "Settings saved. Restart the daemon to apply workspace folder updates."
-            : "Settings saved.",
-        );
+        savedBanner.set(res.restartRequired ? "savedRestart" : "saved");
       }
     } finally {
       saving.set(false);
@@ -115,45 +118,65 @@ export function SettingsView() {
       <View class="w-full max-w-[720px] self-center gap-6">
         <View class="flex-row items-center justify-between">
           <View>
-            <Text class="text-[20px] font-semibold text-foreground">Settings</Text>
-            <Text class="text-[12px] text-muted-foreground mt-0.5">
-              Appearance, default workspace, and provider credentials
-            </Text>
+            <Text class="text-[20px] font-semibold text-foreground">{t("settings.title")}</Text>
+            <Text class="text-[12px] text-muted-foreground mt-0.5">{t("settings.subtitle")}</Text>
           </View>
           <Button
             testID="settings-back-btn"
-            label="Back to Chat"
+            label={t("common.backToChat")}
             class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
             textClass="text-[13px] font-medium text-foreground"
             onPress={() => mainPanel.set("chat")}
           />
         </View>
 
-        <If when={statusBanner()}>
+        <If when={savedBanner()}>
           {(banner) => (
             <View
               testID="settings-status-banner"
               class="rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5"
             >
-              <Text class="text-[13px] text-foreground">{banner()}</Text>
+              <Text class="text-[13px] text-foreground">{t(`settings.${banner()}`)}</Text>
             </View>
           )}
         </If>
 
         <View class="rounded-2xl border border-border bg-card p-4 gap-3">
-          <Text class="text-[14px] font-semibold text-foreground">Appearance</Text>
+          <Text class="text-[14px] font-semibold text-foreground">{t("settings.appearance.title")}</Text>
           <View class="flex-row items-center gap-1.5 rounded-xl bg-secondary p-1 self-start">
-            <Each of={APPEARANCE_MODES} key={(m) => m.value}>
+            <Each of={APPEARANCE_MODES} key={(m) => m}>
               {(mode) => (
                 <PillOption
-                  testID={`appearance-${mode().value}`}
-                  label={mode().label}
-                  accessibilityLabel={`Appearance ${mode().label}`}
-                  active={appearance() === mode().value}
+                  testID={`appearance-${mode()}`}
+                  label={t(`settings.appearance.${mode()}`)}
+                  accessibilityLabel={t("settings.appearance.optionA11y", {
+                    mode: t(`settings.appearance.${mode()}`),
+                  })}
+                  active={appearance() === mode()}
                   class="px-4 py-1.5 rounded-lg"
                   idleClass="hover:bg-background/60"
                   textSize="text-[13px]"
-                  onPress={() => void updateAppearance(mode().value)}
+                  onPress={() => void updateAppearance(mode())}
+                />
+              )}
+            </Each>
+          </View>
+        </View>
+
+        <View class="rounded-2xl border border-border bg-card p-4 gap-3">
+          <Text class="text-[14px] font-semibold text-foreground">{t("settings.language.title")}</Text>
+          <View class="flex-row items-center gap-1.5 rounded-xl bg-secondary p-1 self-start">
+            <Each of={LANGUAGE_SETTINGS} key={(choice) => choice}>
+              {(choice) => (
+                <PillOption
+                  testID={`language-${choice()}`}
+                  label={languageLabel(choice())}
+                  accessibilityLabel={t("settings.language.optionA11y", { language: languageLabel(choice()) })}
+                  active={language() === choice()}
+                  class="px-4 py-1.5 rounded-lg"
+                  idleClass="hover:bg-background/60"
+                  textSize="text-[13px]"
+                  onPress={() => void updateLanguage(choice())}
                 />
               )}
             </Each>
@@ -161,35 +184,40 @@ export function SettingsView() {
         </View>
 
         <View class="rounded-2xl border border-border bg-card p-4 gap-4">
-          <Text class="text-[14px] font-semibold text-foreground">Workspace & Model Default</Text>
+          <Text class="text-[14px] font-semibold text-foreground">{t("settings.workspace.title")}</Text>
           <FolderField
-            label="Default Workspace Folder"
+            label={t("settings.workspace.folder")}
             testID="settings-workspace-input"
             browseTestID="settings-browse-workspace-btn"
-            browseLabel="Browse default workspace"
+            browseLabel={t("settings.workspace.browseA11y")}
             value={wsDraft()}
             onChange={(v) => wsDraft.set(v)}
             onBrowse={() => void handleBrowseWorkspace()}
           />
           <If
             when={chatRoute()}
-            else={<Text class="text-[12px] text-muted-foreground">No default model configured yet.</Text>}
+            else={<Text class="text-[12px] text-muted-foreground">{t("settings.route.none")}</Text>}
           >
             {(route) => (
               <Text class="text-[12px] text-muted-foreground">
-                Active route: {route().provider} / {route().model}
-                {route().reasoningEffort ? ` (${formatReasoningEffort(route().reasoningEffort)})` : ""}
+                {route().reasoningEffort
+                  ? t("settings.route.activeWithEffort", {
+                      provider: route().provider,
+                      model: route().model,
+                      effort: formatReasoningEffort(route().reasoningEffort),
+                    })
+                  : t("settings.route.active", { provider: route().provider, model: route().model })}
               </Text>
             )}
           </If>
-          <Field label="Default Provider">
+          <Field label={t("settings.route.provider")}>
             <View class="flex-row flex-wrap gap-1.5">
               <Each of={settingsSnapshot()?.providers ?? []} key={(p) => p.id}>
                 {(p) => (
                   <PillOption
                     testID={`settings-route-provider-${p().id}`}
                     label={p().label || p().id}
-                    accessibilityLabel={`Default provider ${p().label || p().id}`}
+                    accessibilityLabel={t("settings.route.providerA11y", { name: p().label || p().id })}
                     active={defaultProviderDraft() === p().id}
                     onPress={() => handleSelectDefaultProvider(p())}
                   />
@@ -197,10 +225,10 @@ export function SettingsView() {
               </Each>
             </View>
           </Field>
-          <Field label="Default Model">
+          <Field label={t("settings.route.model")}>
             <Input
               testID="settings-default-model-input"
-              placeholder="Select a provider or enter model ID..."
+              placeholder={t("settings.route.modelPlaceholder")}
               value={defaultModelDraft()}
               onChange={(e) => {
                 defaultModelDraft.set(e.value);
@@ -212,7 +240,7 @@ export function SettingsView() {
         </View>
 
         <View class="rounded-2xl border border-border bg-card p-4 gap-3">
-          <Text class="text-[14px] font-semibold text-foreground">Providers</Text>
+          <Text class="text-[14px] font-semibold text-foreground">{t("settings.providers.title")}</Text>
           <Each of={settingsSnapshot()?.providers ?? []} key={(p) => p.id}>
             {(prov) => (
               <View class="rounded-xl border border-border bg-background p-3 gap-2">
@@ -221,7 +249,9 @@ export function SettingsView() {
                     {prov().label || prov().id}
                   </Text>
                   <Text class="text-[11px] text-muted-foreground">
-                    {prov().authenticated ? prov().apiKeyMasked || "Authenticated" : "Not configured"}
+                    {prov().authenticated
+                      ? prov().apiKeyMasked || t("settings.providers.authenticated")
+                      : t("settings.providers.notConfigured")}
                   </Text>
                 </View>
                 <If
@@ -229,13 +259,11 @@ export function SettingsView() {
                   else={
                     <View class="gap-2">
                       <View class="gap-1">
-                        <Text class="text-[11px] text-muted-foreground">
-                          API Key (leave blank to keep current)
-                        </Text>
+                        <Text class="text-[11px] text-muted-foreground">{t("settings.providers.apiKey")}</Text>
                         <Input
                           testID={`provider-key-${prov().id}`}
                           masked={true}
-                          placeholder={prov().apiKeyMasked || "Enter API key..."}
+                          placeholder={prov().apiKeyMasked || t("settings.providers.apiKeyPlaceholder")}
                           value={apiKeyDrafts()[prov().id] ?? ""}
                           onChange={(e) =>
                             apiKeyDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
@@ -244,10 +272,10 @@ export function SettingsView() {
                         />
                       </View>
                       <View class="gap-1">
-                        <Text class="text-[11px] text-muted-foreground">Base URL</Text>
+                        <Text class="text-[11px] text-muted-foreground">{t("settings.providers.baseUrl")}</Text>
                         <Input
                           testID={`provider-url-${prov().id}`}
-                          placeholder={prov().defaultBaseUrl || "https://..."}
+                          placeholder={prov().defaultBaseUrl || t("common.urlPlaceholder")}
                           value={baseUrlDrafts()[prov().id] ?? ""}
                           onChange={(e) =>
                             baseUrlDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
@@ -258,9 +286,7 @@ export function SettingsView() {
                     </View>
                   }
                 >
-                  <Text class="text-[12px] text-muted-foreground">
-                    Uses ChatGPT subscription (run `codex login` if not signed in).
-                  </Text>
+                  <Text class="text-[12px] text-muted-foreground">{t("settings.providers.subscription")}</Text>
                 </If>
               </View>
             )}
@@ -270,8 +296,8 @@ export function SettingsView() {
         <View class="flex-row items-center justify-end pb-4">
           <Button
             testID="save-settings-btn"
-            label={saving() ? "Saving..." : "Save Settings"}
-            accessibilityLabel="Save Settings"
+            label={saving() ? t("settings.saving") : t("settings.save")}
+            accessibilityLabel={t("settings.save")}
             class="rounded-xl bg-primary px-5 py-2.5"
             textClass="text-[13px] font-semibold text-white"
             onPress={() => void handleSave()}

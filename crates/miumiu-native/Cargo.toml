@@ -27,6 +27,8 @@ libc = "0.2"
 axum = "0.8"
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-base.workspace = true
+# tests/desktop_locales.rs reads locales/ with the build's own reader and checks.
+nsh-bundler = { workspace = true, features = ["bundle"] }
 nsh-engine.workspace = true
 nsh-testing = { version = "=0.10.0", features = ["bundle"] }
 tempfile = "3"

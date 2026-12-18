@@ -1,5 +1,6 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import { Composer } from "./src/components/Composer";
 import { InspectorDrawer } from "./src/components/InspectorDrawer";
 import { MemoriesView } from "./src/components/MemoriesView";
@@ -56,9 +57,9 @@ function OnboardingScreen() {
     <Scroll class="flex-1 bg-background" contentClass="flex-1 items-center justify-center p-8">
       <View class="w-full max-w-[480px] rounded-2xl border border-border bg-card p-6 gap-4 shadow-md">
         <View>
-          <Text class="text-[20px] font-semibold text-foreground">Welcome to MiuMiu</Text>
+          <Text class="text-[20px] font-semibold text-foreground">{t("onboarding.title")}</Text>
           <Text class="text-[13px] text-muted-foreground mt-1">
-            Configure a model provider now, or skip and set it up later in Settings ({dataRoot()}).
+            {t("onboarding.intro", { dataRoot: dataRoot() })}
           </Text>
         </View>
 
@@ -66,7 +67,7 @@ function OnboardingScreen() {
           {(err) => <ErrorBanner message={err()} onDismiss={dismissError} />}
         </If>
 
-        <Field label="Provider">
+        <Field label={t("onboarding.provider")}>
           <View class="flex-row flex-wrap gap-1.5">
             <Each of={setupProviders()} key={(p) => p.id}>
               {(p) => (
@@ -82,11 +83,11 @@ function OnboardingScreen() {
         </Field>
 
         <If when={!currentProvider()?.usesSubscription}>
-          <Field label="API Key">
+          <Field label={t("onboarding.apiKey")}>
             <Input
               testID="onboarding-apikey-input"
               masked={true}
-              placeholder="sk-..."
+              placeholder={t("onboarding.apiKeyPlaceholder")}
               value={apiKey()}
               onChange={(e) => apiKey.set(e.value)}
               class={INPUT_CLASS}
@@ -94,17 +95,17 @@ function OnboardingScreen() {
           </Field>
         </If>
 
-        <Field label="Base URL (Optional)">
+        <Field label={t("onboarding.baseUrl")}>
           <Input
             testID="onboarding-baseurl-input"
-            placeholder="https://..."
+            placeholder={t("common.urlPlaceholder")}
             value={baseUrl()}
             onChange={(e) => baseUrl.set(e.value)}
             class={INPUT_CLASS}
           />
         </Field>
 
-        <Field label="Default Model">
+        <Field label={t("onboarding.defaultModel")}>
           <Input
             testID="onboarding-model-input"
             value={model()}
@@ -117,15 +118,15 @@ function OnboardingScreen() {
         <View class="flex-row items-center gap-2.5 mt-2">
           <Button
             testID="onboarding-skip-btn"
-            label="Skip for now"
+            label={t("onboarding.skip")}
             class="flex-1 rounded-xl border border-border bg-background py-2.5 items-center hover:bg-secondary"
             textClass="text-[14px] font-medium text-foreground"
             onPress={() => void skipOnboarding()}
           />
           <Button
             testID="onboarding-submit-btn"
-            label="Save & Continue"
-            accessibilityLabel="Save and Continue"
+            label={t("onboarding.submit")}
+            accessibilityLabel={t("onboarding.submitA11y")}
             class="flex-1 rounded-xl bg-primary py-2.5 items-center"
             textClass="text-[14px] font-semibold text-white"
             onPress={handleSubmit}
@@ -181,10 +182,10 @@ export function App() {
     <ErrorBoundary
       fallback={(error, reset) => (
         <CenteredErrorView
-          title="MiuMiu Desktop encountered an error"
+          title={t("app.crashed.title")}
           message={error instanceof Error ? error.message : String(error)}
-          buttonLabel="Reload"
-          accessibilityLabel="Retry"
+          buttonLabel={t("app.crashed.reload")}
+          accessibilityLabel={t("app.crashed.retryA11y")}
           onRetry={() => reset()}
         />
       )}
@@ -192,16 +193,16 @@ export function App() {
       <View class="flex-1 bg-background">
         <If when={phase() === "loading"}>
           <View class="flex-1 items-center justify-center bg-background">
-            <Text class="text-[14px] text-muted-foreground">Starting MiuMiu...</Text>
+            <Text class="text-[14px] text-muted-foreground">{t("app.starting")}</Text>
           </View>
         </If>
 
         <If when={phase() === "error"}>
           <CenteredErrorView
-            title="Failed to start MiuMiu"
-            message={bootError() ?? "Unknown startup error"}
-            buttonLabel="Retry"
-            accessibilityLabel="Retry startup"
+            title={t("app.startFailed.title")}
+            message={bootError() ?? t("app.startFailed.unknown")}
+            buttonLabel={t("app.startFailed.retry")}
+            accessibilityLabel={t("app.startFailed.retryA11y")}
             testID="retry-boot-btn"
             onRetry={() => void initApp()}
           />

@@ -1,5 +1,6 @@
 import { Text, View } from "nsh";
 import { titleBar } from "nsh/desktop";
+import { t } from "nsh/i18n";
 import {
   activeSession,
   createNewChat,
@@ -15,9 +16,9 @@ export function TopBar() {
   const barHeight = () => Math.max(44, titleBar().height);
   const collapsedLeftInset = () => Math.max(76, titleBar().left + 10);
   const titleText = () => {
-    if (mainPanel() === "settings") return "Settings";
-    if (mainPanel() === "memories") return "记忆";
-    return activeSession()?.title || "New Chat";
+    if (mainPanel() === "settings") return t("settings.title");
+    if (mainPanel() === "memories") return t("memories.title");
+    return activeSession()?.title || t("session.untitled");
   };
 
   return (
@@ -33,7 +34,7 @@ export function TopBar() {
           <View
             testID="sidebar-expand-btn"
             role="button"
-            accessibilityLabel="Show sidebar"
+            accessibilityLabel={t("topBar.showSidebar")}
             class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
             onPress={() => sidebarOpen.set(true)}
           >
@@ -42,7 +43,7 @@ export function TopBar() {
           <View
             testID="topbar-compose-btn"
             role="button"
-            accessibilityLabel="New chat"
+            accessibilityLabel={t("topBar.newChat")}
             class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
             onPress={() => void createNewChat(null)}
           >
@@ -71,10 +72,10 @@ export function TopBar() {
             <View
               testID="purge-session-btn"
               role="button"
-              accessibilityLabel="清除会话"
-              tooltip="清除会话"
+              accessibilityLabel={t("topBar.purgeSession")}
+              tooltip={t("topBar.purgeSession")}
               class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-              onPress={() => void openPurgeConfirmation(session().session_id, session().title || "New Chat")}
+              onPress={() => void openPurgeConfirmation(session().session_id, session().title || t("session.untitled"))}
             >
               <TrashIcon size={16} />
             </View>
@@ -83,7 +84,7 @@ export function TopBar() {
         <View
           testID="inspector-toggle-btn"
           role="button"
-          accessibilityLabel="Toggle inspector"
+          accessibilityLabel={t("topBar.toggleInspector")}
           class={`p-1.5 rounded-md ${
             inspectorOpen()
               ? "bg-secondary"

@@ -10,7 +10,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   - 其余聊天、上下文、记忆、工作、Harness、工作流、MCP、Skills、模型清单与日志操作均经由运行中的 daemon 执行。
 - **首次引导与热重载**：
   - 未配置模型凭据或 agent profile 时，daemon 先提供 `/v1/setup/status`、`/v1/setup` 与 `/v1/setup/skip`（写入空 `llm.routing: {}` 以便先进入工作区）。校验通过后在同一已绑定监听套接字上直接切换至生产服务。
-  - 通过 `POST /v1/settings` 更新供应商凭据、端点、外观或模型路由时，配置校验落盘并即时热重载 live `LlmRegistry`，无需重启 daemon；修改全局 `workspaceRoot` 需重启 daemon（`miumiu service stop` 后 `miumiu service start`）。
+  - 通过 `POST /v1/settings` 更新供应商凭据、端点、外观、界面语言或模型路由时，配置校验落盘并即时热重载 live `LlmRegistry`，无需重启 daemon；修改全局 `workspaceRoot` 需重启 daemon（`miumiu service stop` 后 `miumiu service start`）。
 - **核心配置（`~/.miumiu/config.json`）**：
 
 ```json
@@ -51,7 +51,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
     }
   },
   "workspaceRoot": null,
-  "desktop": { "appearance": "system" },
+  "desktop": { "appearance": "system", "language": "system" },
   "work": { "maxActiveWork": 1 },
   "memory": {
     "distill": { "enabled": true, "idleMinutes": 10, "turns": 32 },
@@ -120,6 +120,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
   - NSH CLI：`nsh run` / `nsh dev` / `nsh check` / `nsh build` / `nsh test`（运行 `miumiu-native` Rust 单测与 `desktop/App.test.tsx`）。
   - Cargo / CLI 入口：`cargo run --locked --features desktop --bin miumiu-desktop` 或 `miumiu desktop`。
 - **窗口与主题**：隐藏式 macOS 标题栏与可拖拽顶部区域，支持 `System`（跟随系统）、`Light`、`Dark` 三种外观。
+- **界面语言**：界面有简体中文与英文两种，文案在根目录 `locales/`（`en.yml`、`zh.yml`，rust-i18n 格式，NSH 打包时带上），TSX 用 `nsh/i18n` 的 `t` 读取。默认跟随系统：取系统首选语言里第一个界面有的语言（`zh-Hans-CN` 等中文取 `zh`），都没有时用英文。设置页的「语言」可选 `跟随系统` / `中文` / `English`，选中立即切换并保存为 `desktop.language`（`system`、`zh` 或 `en`，其它值在加载配置与 `POST /v1/settings` 时被拒绝）；启动时 daemon 的控制状态带上这个值，桌面端在显示工作区之前应用它（`Starting MiuMiu...` 这一行仍按系统语言显示）。数字与时间（耗时、记忆的修订时间）经 `Intl` 按当前语言格式化。daemon 与原生桥接返回的错误原文不翻译。
 - **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻「记忆」与 `Settings` 入口，输入框下方显示当前激活项目提示。会话列表随 `sessions_changed` 实时更新；当前会话从列表里消失并且已不存在时（例如在 CLI 里被清除），切到 daemon 的默认会话。
 - **过期的会话**：侧边栏里带「已过期」标记；打开后不显示消息，只显示「这个会话已过期，原文已删除；从它提炼的记忆仍然保留。」，输入框、附件与发送按钮禁用，并注明「这个会话已过期，不能继续发消息。」。会话在打开时过期也一样（会话列表事件或快照的 `expiredAtTs` 告诉桌面端）。
 - **清除会话**：顶栏的垃圾桶按钮（「清除会话」）先取清除预览，对话框列出将失效的记忆（显示原文）、不受影响的分叉，以及还不能清除的原因（这时确认按钮禁用）。确认时带上预览的摘要；daemon 以 409 拒绝时重新取预览，并提示会话在预览之后有了变化，请重新核对。清除之后会话从列表消失，桌面端打开 daemon 当前的默认会话（清除的若正是默认会话，就是 daemon 新建的那个）。
@@ -134,7 +135,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
   - **Artifacts**：当前会话产物列表。
   - **Workspace Files**：可搜索的工作区文件浏览器（按当前焦点或选中 `Topic` 的工作区解析）。
   - **Activity**：近期工具调用与运行活动摘要。
-- **引导与设置页**：首次启动可立即配置供应商或选择 **Skip for now** 直接进入工作区（未配置时显示内联设置提示）；设置页支持外观、默认 `workspaceRoot`、默认模型路由与脱敏显示的供应商凭据/端点实时更新。
+- **引导与设置页**：首次启动可立即配置供应商或选择 **Skip for now** 直接进入工作区（未配置时显示内联设置提示）；设置页支持外观、界面语言、默认 `workspaceRoot`、默认模型路由与脱敏显示的供应商凭据/端点实时更新。
 
 ## CLI 命令总览
 

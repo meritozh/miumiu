@@ -1,5 +1,6 @@
 import { linkedSignal, Overlay, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import { bridge } from "../bridge";
 import { createProject, deleteProject, projectModal, updateProject } from "../store";
 import { CloseIcon, TrashIcon } from "./Icons";
@@ -67,17 +68,17 @@ export function ProjectModal() {
           <View class="w-[460px] rounded-2xl border border-border bg-card p-5 gap-4 shadow-xl">
             <View class="flex-row items-center justify-between">
               <Text class="text-[16px] font-semibold text-foreground">
-                {state().mode === "create" ? "New Project" : "Edit Project"}
+                {state().mode === "create" ? t("project.new") : t("project.edit")}
               </Text>
-              <IconButton testID="project-modal-close" accessibilityLabel="Close modal" onPress={close}>
+              <IconButton testID="project-modal-close" accessibilityLabel={t("project.closeA11y")} onPress={close}>
                 <CloseIcon size={14} />
               </IconButton>
             </View>
 
-            <Field label="Project Name">
+            <Field label={t("project.name")}>
               <Input
                 testID="project-name-input"
-                placeholder="e.g. Paris trip"
+                placeholder={t("project.namePlaceholder")}
                 value={name()}
                 onChange={(e) => name.set(e.value)}
                 onSubmit={() => void handleSubmit()}
@@ -86,21 +87,21 @@ export function ProjectModal() {
             </Field>
 
             <FolderField
-              label="Workspace Folder (Optional)"
+              label={t("project.workspace")}
               testID="project-workspace-input"
               browseTestID="project-browse-folder-btn"
-              browseLabel="Browse workspace folder"
-              placeholder="/path/to/workspace"
+              browseLabel={t("project.browseA11y")}
+              placeholder={t("project.workspacePlaceholder")}
               value={workspace()}
               onChange={(v) => workspace.set(v)}
               onBrowse={() => void handleBrowse()}
             />
 
-            <Field label="Project Instructions (Optional)">
+            <Field label={t("project.instructions")}>
               <Input
                 testID="project-instructions-input"
                 multiline={true}
-                placeholder="Shared system instructions for chats in this project..."
+                placeholder={t("project.instructionsPlaceholder")}
                 value={instructions()}
                 onChange={(e) => instructions.set(e.value)}
                 class={`min-h-[84px] max-h-[160px] ${INPUT_CLASS}`}
@@ -112,27 +113,27 @@ export function ProjectModal() {
                 <View
                   testID="project-delete-btn"
                   role="button"
-                  accessibilityLabel="Delete Project"
+                  accessibilityLabel={t("project.deleteA11y")}
                   class="flex-row items-center gap-1.5 rounded-lg border border-destructive/40 px-3 py-2 hover:bg-destructive/10"
                   onPress={() => void handleDelete()}
                 >
                   <TrashIcon size={13} color="#dc2626" />
-                  <Text class="text-[12px] font-medium text-destructive">Delete</Text>
+                  <Text class="text-[12px] font-medium text-destructive">{t("project.delete")}</Text>
                 </View>
               </If>
 
               <View class="flex-row items-center gap-2">
                 <Button
                   testID="project-cancel-btn"
-                  label="Cancel"
+                  label={t("common.cancel")}
                   class="rounded-lg border border-border px-3.5 py-2 hover:bg-secondary"
                   textClass="text-[13px] text-foreground"
                   onPress={close}
                 />
                 <Button
                   testID="project-save-btn"
-                  label={state().mode === "create" ? "Create Project" : "Save"}
-                  accessibilityLabel="Save Project"
+                  label={state().mode === "create" ? t("project.create") : t("common.save")}
+                  accessibilityLabel={t("project.saveA11y")}
                   class={`rounded-lg px-4 py-2 ${name().trim() ? "bg-primary" : "bg-muted"}`}
                   textClass={`text-[13px] font-medium ${
                     name().trim() ? "text-white" : "text-muted-foreground"

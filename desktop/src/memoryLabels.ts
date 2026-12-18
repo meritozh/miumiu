@@ -1,25 +1,23 @@
-// What the memory and purge screens say about the daemon's records.
+// What the memory and purge screens say about the daemon's records, in the
+// language the app shows (call these where the text is shown).
+import { locale } from "nsh";
+import { t } from "nsh/i18n";
 import type { MemoryClass, MemoryOrigin, MemorySourceView, PurgeBlocker } from "./types";
 
-export const MEMORY_CLASS_LABELS: Record<MemoryClass, string> = {
-  personal: "个人",
-  knowledge: "知识",
-};
+export const memoryClassLabel = (memoryClass: MemoryClass): string =>
+  t(`memories.class.${memoryClass}`);
 
-export const MEMORY_ORIGIN_LABELS: Record<MemoryOrigin, string> = {
-  distilled: "提炼",
-  owner: "手写",
-};
+export const memoryOriginLabel = (origin: MemoryOrigin): string => t(`memories.origin.${origin}`);
 
 /** Why a session cannot be purged yet. */
 export function purgeBlockerText(blocker: PurgeBlocker): string {
   switch (blocker.kind) {
     case "open_turn":
-      return "这个会话还有正在进行的回复，结束后再清除。";
+      return t("purge.blocker.openTurn");
     case "work":
-      return `由这个会话授权的工作 ${blocker.work_id} 还没结束。`;
+      return t("purge.blocker.work", { id: blocker.work_id });
     case "graph_run":
-      return `这个会话里的工作流 ${blocker.run_id} 还没结束。`;
+      return t("purge.blocker.graphRun", { id: blocker.run_id });
   }
 }
 
@@ -27,20 +25,15 @@ export function purgeBlockerText(blocker: PurgeBlocker): string {
 export function memorySourceText(source: MemorySourceView): string {
   switch (source.state) {
     case "available":
-      return source.excerpt || "（原文太长，没有摘录）";
+      return source.excerpt || t("memories.sources.noExcerpt");
     case "expired":
-      return "原文已过期";
+      return t("memories.sources.expired");
     case "purged":
-      return "已清除";
+      return t("memories.sources.purged");
   }
-}
-
-function pad(n: number): string {
-  return n < 10 ? `0${n}` : String(n);
 }
 
 /** A memory's revision time, in local time to the minute. */
 export function formatMemoryTime(ms: number): string {
-  const d = new Date(ms);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return new Intl.DateTimeFormat(locale(), { dateStyle: "medium", timeStyle: "short" }).format(ms);
 }

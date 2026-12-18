@@ -1,5 +1,8 @@
 export type AppearanceMode = "system" | "light" | "dark";
 
+/** The language the desktop shows (`desktop.language`): the system's, or a locale of `locales/`. */
+export type LanguageSetting = "system" | "zh" | "en";
+
 export type ReasoningEffort = "low" | "medium" | "high" | "max";
 
 export interface SetupProviderOption {
@@ -13,6 +16,7 @@ export interface SetupProviderOption {
 export interface LaunchState {
   needsSetup: boolean;
   appearance: AppearanceMode;
+  language: LanguageSetting;
   dataRoot: string;
   setupProviders: SetupProviderOption[];
 }
@@ -109,6 +113,7 @@ export interface ProviderSettingsView {
 
 export interface SettingsSnapshot {
   appearance: AppearanceMode;
+  language: LanguageSetting;
   workspaceRoot: string;
   chatRoute?: RouteConfig | null;
   providers: ProviderSettingsView[];
@@ -122,6 +127,7 @@ export interface ProviderSettingsPatch {
 
 export interface UpdateSettingsRequest {
   appearance?: AppearanceMode;
+  language?: LanguageSetting;
   workspaceRoot?: string | null;
   chatRoute?: {
     provider: string;
@@ -244,7 +250,8 @@ export interface TopicUpdatedEvent {
 export interface ComposerReplyTarget {
   topicId?: string;
   replyToItemId?: string;
-  label: string;
+  /** What the reply pill names; `null` when the target has no title or text to show. */
+  label: string | null;
 }
 
 // Memories and purge, as `miumiu-contracts` (`memory.rs`, `session.rs`) serializes them.
@@ -356,8 +363,11 @@ export type RuntimeBridgeEvent =
 
 export interface StreamingToolEntry {
   id: string;
-  name: string;
+  /** The tool's name; `null` when the daemon gave none. */
+  name: string | null;
   summary: string;
+  /** The model step a progress row reports; absent on a tool call's row. */
+  step?: number;
   done: boolean;
   failed: boolean;
 }

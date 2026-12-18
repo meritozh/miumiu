@@ -1,4 +1,5 @@
-import { batch, computed, setColorScheme, signal } from "nsh";
+import { batch, computed, locale, setColorScheme, signal } from "nsh";
+import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
 import { httpStatus } from "./daemonError";
 import { progressed, toolEnded, toolStarted } from "./streamEvents";
@@ -12,6 +13,7 @@ import type {
   ConversationEvent,
   DaemonBootstrap,
   EnrichedTurn,
+  LanguageSetting,
   MemoryClass,
   MemoryDetail,
   MemoryView,
@@ -36,30 +38,35 @@ export type AppPhase = "loading" | "onboarding" | "ready" | "error";
 export type MainPanel = "chat" | "settings" | "memories";
 
 /**
- * A purge the owner is confirming: the session's preview once fetched, and a
- * notice when the daemon refused the last confirmation and the preview was
- * fetched again.
+ * A purge the owner is confirming: the session's preview once fetched, and
+ * whether the daemon refused the last confirmation because the session changed
+ * (the preview shown was then fetched again).
  */
 export interface PurgeConfirmation {
   sessionId: string;
   title: string;
   preview: SessionPurgePreview | null;
-  notice: string | null;
+  changedSincePreview: boolean;
   busy: boolean;
 }
+
+/** Why the memories cannot be shown: this daemon has no `knowledge/memory`, or the fetch failed. */
+export type MemoryListError = { kind: "disabled" } | { kind: "failed"; message: string };
+
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; project: ProjectRecord } | null;
 
 const VALID_APPEARANCES: readonly AppearanceMode[] = ["system", "light", "dark"];
-const EFFORT_LABELS: Record<ReasoningEffort, string> = {
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  max: "Max",
-};
+export const LANGUAGE_SETTINGS: readonly LanguageSetting[] = ["system", "zh", "en"];
 
 function normalizeAppearance(raw?: string | null): AppearanceMode {
   return raw && (VALID_APPEARANCES as readonly string[]).includes(raw)
     ? (raw as AppearanceMode)
+    : "system";
+}
+
+function normalizeLanguage(raw?: string | null): LanguageSetting {
+  return raw && (LANGUAGE_SETTINGS as readonly string[]).includes(raw)
+    ? (raw as LanguageSetting)
     : "system";
 }
 
@@ -77,12 +84,21 @@ function extractString(obj: Record<string, unknown> | null, ...keys: string[]): 
 }
 
 export function formatReasoningEffort(effort?: ReasoningEffort | null): string {
-  return (effort && EFFORT_LABELS[effort]) || "Auto";
+  return t(`effort.${effort ?? "auto"}`);
+}
+
+/** Whole seconds, as the language writes them briefly ("9s", "9秒"). */
+export function formatSeconds(seconds: number): string {
+  return new Intl.NumberFormat(locale(), { style: "unit", unit: "second", unitDisplay: "narrow" }).format(
+    seconds,
+  );
 }
 
 export function formatElapsedSeconds(ms?: number | null): string {
   if (ms == null || ms < 0) return "";
-  return ms < 500 ? "<1s" : `${Math.max(1, Math.round(ms / 1000))}s`;
+  return ms < 500
+    ? t("time.underOneSecond", { duration: formatSeconds(1) })
+    : formatSeconds(Math.max(1, Math.round(ms / 1000)));
 }
 
 // ── Reactive application state ────────────────────────────────────────
@@ -94,6 +110,7 @@ export const toastError = signal<string | null>(null);
 export const dataRoot = signal("");
 export const workspaceRoot = signal("");
 export const appearance = signal<AppearanceMode>("system");
+export const language = signal<LanguageSetting>("system");
 export const setupProviders = signal<SetupProviderOption[]>([]);
 
 export const projects = signal<ProjectRecord[]>([]);
@@ -141,8 +158,7 @@ export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 
 // The memories view: every memory not forgotten, as last fetched.
 export const memoryList = signal<MemoryView[]>([]);
-/** Why the memories cannot be shown (this daemon has no `knowledge/memory`, or the fetch failed). */
-export const memoryListError = signal<string | null>(null);
+export const memoryListError = signal<MemoryListError | null>(null);
 export const memoryListLoading = signal(false);
 export const expandedProjects = signal<Record<string, boolean>>({});
 export const chatsExpanded = signal(true);
@@ -207,9 +223,7 @@ export const selectedModelSummary = computed<ModelSummary | null>(() => {
 
 export function missingChatRouteError(): string | null {
   if (chatRoute()) return null;
-  return hasConfiguredProvider()
-    ? "No chat model selected yet. Choose a model below or set a default in Settings."
-    : "No model provider configured yet. Open Settings to configure a provider.";
+  return hasConfiguredProvider() ? t("errors.noChatModel") : t("errors.noProvider");
 }
 
 export const selectedModelSupportsReasoning = computed(() =>
@@ -234,17 +248,24 @@ export const sessionArtifacts = computed<ArtifactRef[]>(() => {
   return out;
 });
 
-export const sessionRunActivity = computed<
-  { runId: string; status: string; label: string; elapsedMs?: number | null }[]
->(() => {
-  const rows: { runId: string; status: string; label: string; elapsedMs?: number | null }[] = [];
+export interface RunActivityRow {
+  runId: string;
+  status: string;
+  tool: string;
+  summary: string;
+  elapsedMs?: number | null;
+}
+
+export const sessionRunActivity = computed<RunActivityRow[]>(() => {
+  const rows: RunActivityRow[] = [];
   for (const turn of turns()) {
     for (const call of turn.items) {
       if (call.content.type === "tool_call") {
         rows.push({
           runId: turn.runId,
           status: call.status,
-          label: `${call.content.tool_name}: ${call.content.summary}`.trim(),
+          tool: call.content.tool_name,
+          summary: call.content.summary.trim(),
           elapsedMs: turn.elapsedMs,
         });
       }
@@ -290,8 +311,17 @@ function applyAppearance(raw?: string | null): AppearanceMode {
   return mode;
 }
 
+/** Shows the desktop in `raw`'s language: `null` for "system" follows the system's. */
+function applyLanguage(raw?: string | null): LanguageSetting {
+  const choice = normalizeLanguage(raw);
+  language.set(choice);
+  setLocale(choice === "system" ? null : choice);
+  return choice;
+}
+
 function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnapshot | null): void {
   const mode = applyAppearance(settings?.appearance);
+  if (settings) applyLanguage(settings.language);
   batch(() => {
     appearance.set(mode);
     if (settings?.workspaceRoot || bootstrap.workspaceRoot) {
@@ -475,6 +505,7 @@ export async function initApp(): Promise<void> {
     bootError.set(null);
     const launch = await bridge.getLaunchState();
     applyAppearance(launch.appearance);
+    applyLanguage(launch.language);
     batch(() => {
       dataRoot.set(launch.dataRoot);
       setupProviders.set(launch.setupProviders ?? []);
@@ -623,7 +654,7 @@ function updatePurgeConfirmation(sessionId: string, patch: Partial<PurgeConfirma
 
 /** Opens the purge confirmation for a session and fetches what purging it would do. */
 export async function openPurgeConfirmation(sessionId: string, title: string): Promise<void> {
-  purgeConfirmation.set({ sessionId, title, preview: null, notice: null, busy: true });
+  purgeConfirmation.set({ sessionId, title, preview: null, changedSincePreview: false, busy: true });
   try {
     updatePurgeConfirmation(sessionId, { preview: await bridge.purgePreview(sessionId), busy: false });
   } catch (err) {
@@ -657,11 +688,7 @@ export async function confirmPurge(): Promise<void> {
     }
     try {
       const fresh = await bridge.purgePreview(sessionId);
-      updatePurgeConfirmation(sessionId, {
-        preview: fresh,
-        notice: "这个会话在预览之后有了变化，请重新核对再确认。",
-        busy: false,
-      });
+      updatePurgeConfirmation(sessionId, { preview: fresh, changedSincePreview: true, busy: false });
     } catch (refetchErr) {
       closePurgeConfirmation();
       showError(refetchErr);
@@ -690,7 +717,7 @@ export async function loadMemories(): Promise<void> {
       const page = await bridge.listMemories(cursor);
       all.push(...page.memories);
       cursor = page.next ?? null;
-      if (cursor !== null && seen.has(cursor)) throw new Error("the daemon repeated a memory page");
+      if (cursor !== null && seen.has(cursor)) throw new Error(t("errors.memoryPageRepeated"));
       if (cursor !== null) seen.add(cursor);
     } while (cursor !== null);
     batch(() => {
@@ -700,10 +727,8 @@ export async function loadMemories(): Promise<void> {
   } catch (err) {
     memoryListError.set(
       httpStatus(err) === 503
-        ? "这个 daemon 没有启用记忆（knowledge/memory）。"
-        : err instanceof Error
-          ? err.message
-          : String(err),
+        ? { kind: "disabled" }
+        : { kind: "failed", message: err instanceof Error ? err.message : String(err) },
     );
   } finally {
     memoryListLoading.set(false);
@@ -717,7 +742,7 @@ async function changeMemory(change: () => Promise<unknown>): Promise<boolean> {
   } catch (err) {
     if (httpStatus(err) === 409) {
       await loadMemories();
-      showError("这条记忆刚刚被改过，已显示最新的内容，请再试一次。");
+      showError(t("errors.memoryChanged"));
     } else {
       showError(err);
     }
@@ -785,7 +810,7 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
       break;
     case "error":
       showError(
-        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? "Stream failed",
+        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? t("errors.streamFailed"),
       );
       break;
   }
@@ -849,7 +874,7 @@ export function replyToTopic(
   fallbackLabel?: string,
 ): void {
   const topic = topicId ? topicById()[topicId] : undefined;
-  const label = topic?.title || fallbackLabel || topicId || "Referenced message";
+  const label = topic?.title || fallbackLabel || topicId || null;
   replyTarget.set({
     topicId: topicId ?? undefined,
     replyToItemId: replyToItemId ?? undefined,
@@ -1055,6 +1080,19 @@ export async function refreshWorkspaceFiles(queryOverride?: string): Promise<voi
   });
 }
 
+export async function updateLanguage(choice: LanguageSetting): Promise<void> {
+  const prev = language();
+  applyLanguage(choice);
+  try {
+    const res = await bridge.updateSettings({ language: choice });
+    settingsSnapshot.set(res.settings);
+    applyLanguage(res.settings.language);
+  } catch (err) {
+    applyLanguage(prev);
+    showError(err);
+  }
+}
+
 export async function updateAppearance(mode: AppearanceMode): Promise<void> {
   const prev = appearance();
   applyAppearance(mode);
@@ -1082,6 +1120,7 @@ export function saveSettingsPatch(
     } else {
       settingsSnapshot.set(res.settings);
       if (res.settings.appearance) applyAppearance(res.settings.appearance);
+      if (res.settings.language) applyLanguage(res.settings.language);
       if (res.settings.workspaceRoot) workspaceRoot.set(res.settings.workspaceRoot);
     }
     return { restartRequired: res.restartRequired };

@@ -51,6 +51,7 @@ pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> C
         data_root: paths.root.clone(),
         needs_setup,
         appearance: read_configured_appearance(paths),
+        language: plugin_config::read_configured_language(paths).unwrap_or_default(),
         setup_providers: setup_provider_options(),
     }
 }

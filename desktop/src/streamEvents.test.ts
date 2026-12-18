@@ -36,6 +36,6 @@ test("tool rows follow the daemon's tool_start and tool_end payloads", () => {
 test("progress shows the model step and replaces its own previous row", () => {
   let rows = progressed([], { epoch: 0, modelIterations: 1, compactedMessages: 0, usage: {} });
   rows = progressed(rows, { epoch: 0, modelIterations: 2, compactedMessages: 0, usage: {} });
-  expect(rows.map((r) => r.summary)).toEqual(["step 2"]);
+  expect(rows.map((r) => [r.id, r.step])).toEqual([["progress", 2]]);
   expect(progressed(rows, "not an object")).toEqual(rows);
 });

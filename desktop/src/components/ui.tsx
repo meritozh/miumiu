@@ -1,5 +1,6 @@
 import { colorScheme, type JSX, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 
 export const INPUT_CLASS =
   "rounded-lg border border-input bg-background px-3 py-2 text-[13px] text-foreground";
@@ -18,8 +19,8 @@ export function ErrorBanner(props: {
       class={`flex-row items-center justify-between rounded-xl border border-destructive/40 bg-destructive/10 py-2 ${props.class ?? "px-3"}`}
     >
       <Text class="text-[12px] text-destructive flex-1 pr-3">{props.message}</Text>
-      <View role="button" accessibilityLabel="Dismiss error" onPress={props.onDismiss}>
-        <Text class="text-[12px] font-medium text-destructive">Dismiss</Text>
+      <View role="button" accessibilityLabel={t("common.dismissErrorA11y")} onPress={props.onDismiss}>
+        <Text class="text-[12px] font-medium text-destructive">{t("common.dismiss")}</Text>
       </View>
     </View>
   );
@@ -126,7 +127,7 @@ export function FolderField(props: {
         />
         <Button
           testID={props.browseTestID}
-          label="Browse"
+          label={t("common.browse")}
           accessibilityLabel={props.browseLabel}
           class="rounded-lg border border-border bg-secondary px-3 py-2 hover:bg-accent"
           textClass="text-[12px] font-medium text-foreground"
