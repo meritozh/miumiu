@@ -56,10 +56,12 @@ pub(crate) struct TurnRequest<'a> {
     pub canonical: &'a [ChatContentPart],
     pub model_parts: Vec<ChatContentPart>,
     /// What a builtin attempt's model sees ahead of the user's words and
-    /// history never keeps, rendered by the caller.
+    /// history never keeps, rendered by the caller. A chat turn's only:
+    /// `execute` refuses a Work round that carries any.
     pub prefixes: Vec<ChatContentPart>,
     /// Whether a builtin attempt adds recalled memories after `prefixes`;
     /// whether personal ones go depends on the model of the profile chosen.
+    /// A chat turn's only, like `prefixes`.
     pub recall_memory: bool,
     #[cfg(feature = "feature-work")]
     pub review: Option<&'a WorkReview>,
@@ -232,6 +234,10 @@ impl AttemptCoordinator {
     /// The result is an optional canonical external projection. Builtin
     /// execution writes through ContextTurn as events arrive.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
+        ensure!(
+            req.work.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
+            "a Work round takes no chat prefixes or recalled memories"
+        );
         if req.work.is_none() && req.selection.preference.is_none() {
             req.selection.preference = self.preference(&req.run.session_id)?;
         }
