@@ -4,7 +4,7 @@ use super::ledger::{
     AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict,
 };
-use super::round::{RoundGuards, Rounds};
+use super::round::{RoundGuards, RoundOwner, Rounds};
 use super::{HarnessSelection, RoutingDecision};
 use crate::daemon::HumanMessageOrigin;
 use crate::llm::types::ChatContentPart;
@@ -353,6 +353,10 @@ impl Rounds for FakeRounds {
         Ok(Default::default())
     }
 
+    fn reopen(self: Arc<Self>, _: &super::ledger::AttemptRecord) -> anyhow::Result<Arc<dyn RoundOwner>> {
+        anyhow::bail!("this owner runs no live round")
+    }
+
     async fn reconcile(&self, ledger: &AttemptLedger, attempt: &super::ledger::AttemptRecord) -> anyhow::Result<()> {
         self.reconciled.lock().unwrap().push(attempt.key.clone());
         ledger.ack_projection(&attempt.key)
@@ -696,7 +700,7 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
     let harness = super::AttemptCoordinator::new(store.clone(), AttemptLedger::new(store.shared_state(), None), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
-    harness.restore(&context, &runs, #[cfg(feature = "feature-work")] None).await.unwrap();
+    harness.restore(&context, &runs, None).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(

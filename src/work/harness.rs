@@ -1,26 +1,34 @@
-//! A read-only external reviewer receives a bounded projection of its claimed
-//! round. The host resolves cited files and submits the normal Work proposal.
+//! A Work round is the owner of the harness attempts that run it. A
+//! read-only external reviewer receives a bounded projection of its claimed
+//! round; the host resolves cited files and submits the normal Work proposal.
 use super::{
     context::{operation, SaveContent},
     *,
 };
-use crate::{harness::HarnessSelection, runtime::execution::ExecutionInput};
+use crate::{
+    harness::{
+        round::{RoundLimits, RoundOwner},
+        HarnessSelection,
+    },
+    runtime::execution::ExecutionInput,
+    tools::{pinned_checkout::Checkout, registry::ToolSetSnapshot},
+};
 use mmdb::context::RecordPin;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::Path,
     sync::Arc,
 };
 
+/// The owner of one claimed round's attempts.
 #[derive(Clone)]
 pub(crate) struct WorkReview {
-    pub runtime: Arc<WorkRuntime>,
+    runtime: Arc<WorkRuntime>,
     pub selection: HarnessSelection,
-    pub root: Option<PathBuf>,
-    pub budget: WorkBudget,
-    pub external_exclusion: Option<&'static str>,
+    input: ExecutionInput,
+    limits: RoundLimits,
 }
 
 impl WorkReview {
@@ -28,6 +36,7 @@ impl WorkReview {
         runtime: Arc<WorkRuntime>,
         spec: &SpecDraft,
         environment: Option<&EnvironmentRecord>,
+        input: ExecutionInput,
     ) -> Self {
         let mut selection = spec.harness.clone();
         let directories: Vec<_> = spec
@@ -83,41 +92,52 @@ impl WorkReview {
         } else {
             None
         };
+        let limits = RoundLimits {
+            budget: spec.mandate.budget.clone(),
+            root,
+            external_exclusion,
+            mutation: input.environment_id.is_some(),
+        };
         Self {
             runtime,
             selection,
-            root,
-            budget: spec.mandate.budget.clone(),
-            external_exclusion,
+            input,
+            limits,
         }
     }
+}
 
-    pub async fn pinned_tools(
+#[async_trait::async_trait]
+impl RoundOwner for WorkReview {
+    fn limits(&self) -> &RoundLimits {
+        &self.limits
+    }
+
+    async fn pinned_tools(
         &self,
-        snapshot: crate::tools::registry::ToolSetSnapshot,
-        input: &ExecutionInput,
-        path: &std::path::Path,
+        snapshot: ToolSetSnapshot,
+        path: &Path,
         revision: &str,
-    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+    ) -> anyhow::Result<ToolSetSnapshot> {
         anyhow::ensure!(
-            self.root.as_deref() == Some(path) && input.environment_id.is_none(),
+            self.limits.root.as_deref() == Some(path) && self.input.environment_id.is_none(),
             "fixed Git source is outside this Work"
         );
-        let checkout = crate::tools::pinned_checkout::Checkout::open(path).await?;
+        let checkout = Checkout::open(path).await?;
         anyhow::ensure!(
             checkout.commit == revision,
             "checkout changed since admission"
         );
         snapshot.pin_work_read(super::tools::pinned_read(
             self.runtime.clone(),
-            input.clone(),
+            self.input.clone(),
             checkout,
         ))
     }
 
-    pub async fn prompt(&self, input: &ExecutionInput) -> anyhow::Result<String> {
+    async fn disclose(&self) -> anyhow::Result<String> {
         let runtime = self.runtime.clone();
-        let frame = input.clone();
+        let frame = self.input.clone();
         self.runtime.blocking(move || {
             let work = frame.run.work.expect("claimed Work binding").work_id;
             let mut sources = Vec::new();
@@ -134,13 +154,13 @@ impl WorkReview {
         }).await
     }
 
-    pub async fn prepare_report(
+    async fn settle_answer(
         &self,
-        input: &ExecutionInput,
         attempt: &str,
         text: &str,
-        checkout: &crate::tools::pinned_checkout::Checkout,
+        checkout: &Checkout,
     ) -> anyhow::Result<ReportDraft> {
+        let input = &self.input;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Response {
@@ -261,15 +281,11 @@ impl WorkReview {
             .await
     }
 
-    pub async fn submit(
-        &self,
-        frame: &ExecutionInput,
-        attempt: &str,
-        proposal: ReportDraft,
-    ) -> anyhow::Result<()> {
-        let frame = frame.clone();
+    async fn submit(&self, attempt: &str, proposal: &ReportDraft) -> anyhow::Result<()> {
+        let frame = self.input.clone();
         let runtime = self.runtime.clone();
         let attempt = attempt.to_string();
+        let proposal = proposal.clone();
         self.runtime
             .blocking(move || runtime.submit_review(&frame, &attempt, proposal))
             .await

@@ -26,7 +26,7 @@ pub(super) fn reserve(f: &Fixture, id: WorkId) -> ExecutionInput {
     f.work.reserve_execution(&RunEngine::new(f.runtime.clone()), id, rev, op, action).unwrap()
 }
 pub(super) fn claim(f: &Fixture, registry: &ToolRegistry, input: ExecutionInput, tools: Vec<ExecutionTool>) -> crate::work::execution::WorkExecutionStart {
-    f.work.claim_execution(&RunEngine::new(f.runtime.clone()), registry, input, tools).unwrap().unwrap()
+    f.work.claim_execution(&RunEngine::new(f.runtime.clone()), registry, input, tools, None).unwrap().unwrap()
 }
 pub(super) async fn deliver(f: &Fixture, start: &crate::work::execution::WorkExecutionStart) -> Arc<ContextCoordinator> {
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
@@ -88,7 +88,7 @@ where
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, Default::default(), Default::default(), &crate::features::standard_snapshot(), false, String::new(), &[]);
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
-    harness.restore(&context, &runs, Some(work)).await.unwrap();
+    harness.restore(&context, &runs, Some(work.clone())).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     crate::runtime::chat_runtime::SessionRuntime::new(
@@ -112,7 +112,7 @@ fn reservation_claim_races_and_foreign_store_rejection() {
     let threads: Vec<_> = (0..2)
         .map(|_| {
             let (work, rt, inp, b) = (f.work.clone(), f.runtime.clone(), input.clone(), barrier.clone());
-            std::thread::spawn(move || { b.wait(); work.claim_execution(&RunEngine::new(rt), &ToolRegistry::new(), inp, vec![]).unwrap() })
+            std::thread::spawn(move || { b.wait(); work.claim_execution(&RunEngine::new(rt), &ToolRegistry::new(), inp, vec![], None).unwrap() })
         })
         .collect();
     barrier.wait();
@@ -165,14 +165,14 @@ async fn input_notice_recovers_lost_ack_and_uncertain_grants_cannot_start_model(
     f.work.store.fail_commit_ack.store(true, Ordering::SeqCst);
     assert!(matches!(f.work.reserve_execution(&runs, cid, crev, cop, caction.clone()), Err(WorkError::CommitUnknown { .. })));
     let visible = runs.reserved_input(&run_id).unwrap();
-    assert!(f.work.claim_execution(&runs, &registry, visible, vec![]).is_err());
+    assert!(f.work.claim_execution(&runs, &registry, visible, vec![], None).is_err());
     let input = f.work.reserve_execution(&runs, cid, crev, cop, caction).unwrap();
     let mut changed = input.clone();
     changed.control_revision += 1;
-    assert!(f.work.claim_execution(&runs, &registry, changed, vec![]).is_err());
+    assert!(f.work.claim_execution(&runs, &registry, changed, vec![], None).is_err());
     let mut unsafe_tool = read_tool("read", Arc::new(Count(Arc::new(AtomicUsize::new(0)))));
     unsafe_tool.effect = ToolEffectContract::default();
-    assert!(f.work.claim_execution(&runs, &registry, input, vec![ExecutionTool { operation: None, tool: unsafe_tool, commands: None }]).is_err());
+    assert!(f.work.claim_execution(&runs, &registry, input, vec![ExecutionTool { operation: None, tool: unsafe_tool, commands: None }], None).is_err());
     let start = claim(&f, &registry, reserve(&f, create(&f, WorkBudget::default())), vec![]);
     let handle = start.scope.handle();
     assert!(handle.model_call(1, ModelCallKind::Task, 10, 100).await.is_err());

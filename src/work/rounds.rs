@@ -12,12 +12,13 @@ use super::{
 use crate::{
     harness::{
         ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
-        round::{RoundGuards, Rounds},
+        round::{RoundGuards, RoundOwner, Rounds},
     },
     runtime::run::{RunEngine, RunStatus},
 };
 use miumiu_core::{WorkBinding, WorkId};
 use mmdb::{NamespacedStateMutation, StateStore};
+use std::sync::Arc;
 
 /// Work's guards for its rounds' attempts. Each reads the round's fence before
 /// it examines the Work's authority, so any Work change between those reads
@@ -54,6 +55,20 @@ impl RoundGuards for WorkGuards {
 impl Rounds for WorkRuntime {
     fn meter(&self, round: WorkBinding) -> anyhow::Result<WorkUsage> {
         Ok(self.store.usage(round.work_id)?)
+    }
+
+    fn reopen(self: Arc<Self>, attempt: &AttemptRecord) -> anyhow::Result<Arc<dyn RoundOwner>> {
+        let binding = attempt
+            .work
+            .ok_or_else(|| anyhow::anyhow!("not a Work attempt"))?;
+        let input = RunEngine::new(self.runtime.clone()).reserved_input(&attempt.key.run_id)?;
+        let spec = self.store.spec(binding.work_id, input.spec_revision)?;
+        Ok(Arc::new(super::harness::WorkReview::new(
+            self.clone(),
+            &spec.definition,
+            None,
+            input,
+        )))
     }
 
     async fn reconcile(&self, ledger: &AttemptLedger, attempt: &AttemptRecord) -> anyhow::Result<()> {

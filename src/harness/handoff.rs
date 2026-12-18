@@ -7,8 +7,6 @@ use super::{
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
 };
 use crate::{agent::types::AgentRunBudget, work::WorkUsage};
-#[cfg(not(feature = "feature-work"))]
-use crate::work::WorkBudget;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{num::{NonZeroU64, NonZeroUsize}, time::Duration};
@@ -28,6 +26,7 @@ impl AttemptScope {
         exclusion: Option<&str>,
     ) -> Self {
         let budget = req.agent.run_budget();
+        let limits = req.round.as_ref().map(|r| r.owner.limits());
         let now = chrono::Utc::now().timestamp_millis();
         let mut prior = Spend::zero();
         if let Some(usage) = decision
@@ -49,13 +48,9 @@ impl AttemptScope {
                 .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))),
             prior,
             explicit_workspace: req.selection.workspace.is_some(),
-            #[cfg(feature = "feature-work")]
-            work_root: req.review.and_then(|w| w.root.clone()),
-            #[cfg(feature = "feature-work")]
-            work_budget: req.review.map(|w| w.budget.clone()).unwrap_or_default(),
-            #[cfg(not(feature = "feature-work"))]
-            work_budget: WorkBudget::default(),
-            work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
+            work_root: limits.and_then(|l| l.root.clone()),
+            work_budget: limits.map(|l| l.budget.clone()).unwrap_or_default(),
+            work_mutation: limits.is_some_and(|l| l.mutation),
             work_usage_at_dispatch,
             external_exclusion: exclusion.map(str::to_owned),
             ..Default::default()
@@ -82,8 +77,8 @@ impl AttemptScope {
         self.standing_orders_digest = standing_orders_digest;
         self.workspace = decision.workspace.clone();
         self.work = req.run.work;
-        self.spec_revision = req.work.map(|w| w.spec_revision);
-        self.control_revision = req.work.map(|w| w.control_revision);
+        self.spec_revision = req.round.as_ref().map(|r| r.input.spec_revision);
+        self.control_revision = req.round.as_ref().map(|r| r.input.control_revision);
         self.input_digest = Some(blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string());
         self.context_digest = Some(blake3::hash(package.prompt.as_bytes()).to_hex().to_string());
         Ok(())

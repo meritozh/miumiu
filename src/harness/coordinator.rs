@@ -5,12 +5,10 @@ use super::{
     drivers::*,
     ledger::*,
     native::NativeAttempt,
-    round::Rounds,
+    round::{Round, RoundOwner, Rounds},
     routing::{HarnessRouter, Requirements, BUILTIN},
     Candidate, HarnessSelection, RoutingDecision,
 };
-#[cfg(feature = "feature-work")]
-use crate::work::harness::WorkReview;
 use crate::{
     agent::{
         core::{Agent, AgentTurn},
@@ -21,7 +19,6 @@ use crate::{
     runtime::{
         context::{ContextCoordinator, ContextTurn},
         conversation::{ConversationItemContent, ConversationStatus, ConversationTurnRecord},
-        execution::{ExecutionHandle, ExecutionInput},
         run::{RunContext, RunEngine},
         store::RuntimeStore,
     },
@@ -41,8 +38,7 @@ pub struct AttemptCoordinator {
     pub(super) drafts: super::draft::LiveDrafts,
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: std::sync::OnceLock<std::sync::Weak<ContextCoordinator>>,
-    #[cfg(feature = "feature-work")]
-    pub(super) work_runtime: std::sync::OnceLock<std::sync::Weak<crate::work::WorkRuntime>>,
+    rounds: std::sync::OnceLock<std::sync::Weak<dyn Rounds>>,
     standing_orders: String,
 }
 
@@ -63,10 +59,8 @@ pub(crate) struct TurnRequest<'a> {
     /// whether personal ones go depends on the model of the profile chosen.
     /// A chat turn's only, like `prefixes`.
     pub recall_memory: bool,
-    #[cfg(feature = "feature-work")]
-    pub review: Option<&'a WorkReview>,
-    pub work: Option<&'a ExecutionInput>,
-    pub lease: Option<ExecutionHandle>,
+    /// The round this turn runs for its owning task; none for a chat turn.
+    pub round: Option<Round<'a>>,
 }
 
 async fn watch_tick(ledger: &AttemptLedger, clock: &mut tokio::time::Interval) {
@@ -117,8 +111,7 @@ impl AttemptCoordinator {
             ledger,
             store,
             context: Default::default(),
-            #[cfg(feature = "feature-work")]
-            work_runtime: Default::default(),
+            rounds: Default::default(),
             standing_orders: orders,
         })
     }
@@ -235,10 +228,10 @@ impl AttemptCoordinator {
     /// execution writes through ContextTurn as events arrive.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
         ensure!(
-            req.work.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
+            req.round.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
             "a Work round takes no chat prefixes or recalled memories"
         );
-        if req.work.is_none() && req.selection.preference.is_none() {
+        if req.round.is_none() && req.selection.preference.is_none() {
             req.selection.preference = self.preference(&req.run.session_id)?;
         }
         let recent = self.ledger.recent_success(&req.run.session_id)?;
@@ -247,26 +240,18 @@ impl AttemptCoordinator {
         let mut refreshes = 0;
         loop {
             ensure!(!req.turn.is_aborted(), "turn cancelled before dispatch");
-            if let Some(lease) = &req.lease {
-                lease.validate_run(&req.run)?;
+            if let Some(round) = &req.round {
+                round.lease.validate_run(&req.run)?;
             }
-            #[cfg(feature = "feature-work")]
-            let (limits, review_exclusion, work_root) = (
-                req.review.map(|w| &w.budget),
-                req.review.and_then(|w| w.external_exclusion),
-                req.review.and_then(|w| w.root.as_deref()),
-            );
-            #[cfg(not(feature = "feature-work"))]
-            let (limits, review_exclusion, work_root): (Option<&crate::work::WorkBudget>, Option<&'static str>, Option<&Path>) =
-                (None, None, None);
-            let exclusion = review_exclusion.or_else(|| {
+            let limits = req.round.as_ref().map(|r| r.owner.limits());
+            let exclusion = limits.and_then(|l| l.external_exclusion).or_else(|| {
                 req.canonical
                     .iter()
                     .any(|p| !matches!(p, ChatContentPart::Text { .. }))
                     .then_some("unsupported input kind")
             });
-            let hard_budget = limits.map_or(req.work.is_none() && self.registry.hard_chat_budget, |b| {
-                b.max_tokens.is_some() || b.max_model_calls.is_some() || b.max_active_ms.is_some()
+            let hard_budget = limits.map_or(self.registry.hard_chat_budget, |l| {
+                l.budget.max_tokens.is_some() || l.budget.max_model_calls.is_some() || l.budget.max_active_ms.is_some()
             });
             let inherited = prior.as_ref().map(|a| AttemptScope::after(self, a)).transpose()?;
             if let Some(grant) = &inherited {
@@ -284,37 +269,30 @@ impl AttemptCoordinator {
                 .evaluate(
                     &req.selection,
                     Requirements {
-                        work_root,
+                        work_root: limits.and_then(|l| l.root.as_deref()),
                         chat_workspace_root: req.chat_workspace_root.as_deref(),
-                        is_work: req.work.is_some(),
-                        needs_work_mutation: req.work.is_some_and(|w| w.environment_id.is_some()),
+                        is_work: req.round.is_some(),
+                        needs_work_mutation: limits.is_some_and(|l| l.mutation),
                         hard_model_budget: hard_budget,
                         external_exclusion: exclusion,
                         recent_success: recent_id,
                     },
                 )
                 .await;
-            self.registry.advise(&req.run.run_id, &mut decision, req.lease.as_ref(), hard_budget).await?;
+            self.registry.advise(&req.run.run_id, &mut decision, req.round.as_ref().map(|r| &r.lease), hard_budget).await?;
             let Some(id) = decision.selected.as_deref() else {
                 self.ledger.blocked(&req.run, decision.clone())?;
                 anyhow::bail!("harness admission blocked: {}", decision.reason);
             };
             let driver = self.registry.driver(id);
             let mut package = if driver.is_some() {
-                if let Some(_frame) = req.work {
-                    #[cfg(feature = "feature-work")]
-                    {
-                        let review = req.review.context("missing Work disclosure scope")?;
-                        Package {
-                            epoch: req.context.coordinator.availability_epoch().await?,
-                            sources: _frame.guard_sources(),
-                            prompt: review.prompt(_frame).await?,
-                        }
-                    }
-                    #[cfg(not(feature = "feature-work"))]
-                    anyhow::bail!("missing Work disclosure scope")
-                } else {
-                    Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical).await?
+                match &req.round {
+                    Some(round) => Package {
+                        epoch: req.context.coordinator.availability_epoch().await?,
+                        sources: round.input.guard_sources(),
+                        prompt: round.owner.disclose().await?,
+                    },
+                    None => Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical).await?,
                 }
             } else {
                 Package {
@@ -333,7 +311,7 @@ impl AttemptCoordinator {
                 }
             }
             let mut resume = None;
-            if driver.is_some() && prior.is_none() && req.selection.disclose_history && req.work.is_none() {
+            if driver.is_some() && prior.is_none() && req.selection.disclose_history && req.round.is_none() {
                 if let Some(last) = &recent {
                     if last.decision.selected.as_deref() == Some(id)
                         && last.decision.profile_rev == decision.profile_rev
@@ -355,7 +333,7 @@ impl AttemptCoordinator {
                 prior.as_ref(),
                 &mut scope,
                 None,
-                prior.is_some() && req.work.is_some(),
+                prior.is_some() && req.round.is_some(),
                 true,
             )?;
             scope.bind_attempt(&req, selected, &decision, &package, driver.is_some(), self.orders_digest(&req.selection))?;
@@ -426,10 +404,9 @@ impl AttemptCoordinator {
                 anyhow::bail!("harness {:?}: {}", record.phase, detail)
             }
             if driver.is_some() {
-                #[cfg(feature = "feature-work")]
-                if let (Some(review), Some(work)) = (req.review, req.work) {
-                    let proposal = record.report.as_ref().and_then(|r| r.work_proposal.clone()).context("missing Work proposal")?;
-                    review.submit(work, &key.attempt_id, proposal).await?;
+                if let Some(round) = &req.round {
+                    let proposal = record.report.as_ref().and_then(|r| r.work_proposal.as_ref()).context("missing Work proposal")?;
+                    round.owner.submit(&key.attempt_id, proposal).await?;
                 }
                 let turn = self.ledger.project_external(&req.context.coordinator, &req.run, &record).await?;
                 if let Some(artifact) = record.artifacts.iter().find(|a| a.id == "answer") {
@@ -452,22 +429,16 @@ impl AttemptCoordinator {
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
         let (read_only, approve_writes) = (grant.read_only, grant.approve_writes);
         let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
-            #[cfg(feature = "feature-work")]
-            if let Some(input) = req.work {
-                let review = req.review.context("missing scoped Work reviewer")?;
-                let snapshot = req.agent.bounded_tools(Some(path), true)?;
-                Some(review.pinned_tools(snapshot, input, path, revision).await?)
-            } else {
-                Some(req.agent.pinned_review_tools(path, revision).await?)
-            }
-            #[cfg(not(feature = "feature-work"))]
-            {
-                let _ = req.work;
-                Some(req.agent.pinned_review_tools(path, revision).await?)
+            match &req.round {
+                Some(round) => {
+                    let snapshot = req.agent.bounded_tools(Some(path), true)?;
+                    Some(round.owner.pinned_tools(snapshot, path, revision).await?)
+                }
+                None => Some(req.agent.pinned_review_tools(path, revision).await?),
             }
         } else if read_only || approve_writes {
             Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
-        } else if req.work.is_none() {
+        } else if req.round.is_none() {
             match req.chat_workspace_root.as_deref() {
                 Some(workspace) => Some(
                     req.agent
@@ -489,7 +460,7 @@ impl AttemptCoordinator {
         let local = req.turn.attempt_turn();
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = req.prefixes.clone();
-        if req.work.is_none() {
+        if req.round.is_none() {
             // The answer depends on the message it answers; recalled memories are no source.
             req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
         }
@@ -688,14 +659,8 @@ impl AttemptCoordinator {
                         &text,
                         usage.clone(),
                         false,
-                        #[cfg(feature = "feature-work")]
-                        req.review,
-                        #[cfg(feature = "feature-work")]
-                        req.work,
-                        #[cfg(feature = "feature-work")]
+                        req.round.as_ref().map(|r| r.owner),
                         Some(expected_commit),
-                        #[cfg(not(feature = "feature-work"))]
-                        req.work.is_some(),
                     )
                     .await?;
                 if phase != AttemptPhase::Settled {
@@ -722,46 +687,29 @@ impl AttemptCoordinator {
         text: &str,
         usage: Option<TokenUsage>,
         observed: bool,
-        #[cfg(feature = "feature-work")] review: Option<&WorkReview>,
-        #[cfg(feature = "feature-work")] work_input: Option<&ExecutionInput>,
-        #[cfg(feature = "feature-work")] expected_commit: Option<Option<&str>>,
-        #[cfg(not(feature = "feature-work"))] has_work: bool,
+        owner: Option<&dyn RoundOwner>,
+        expected_commit: Option<Option<&str>>,
     ) -> Result<(AttemptPhase, AttemptReport)> {
         let artifact = self.ledger.artifact(key, "answer", text)?;
-        #[cfg(feature = "feature-work")]
-        let work_proposal = {
-            let prepared: Result<Option<crate::work::ReportDraft>> = async {
-                let Some((review, input)) = review.zip(work_input) else { return Ok(None) };
-                let checkout = crate::tools::pinned_checkout::Checkout::open(workspace).await?;
-                if let Some(expected) = expected_commit {
-                    ensure!(expected == Some(checkout.commit.as_str()), "checkout changed since dispatch");
-                }
-                Ok(Some(review.prepare_report(input, &key.attempt_id, text, &checkout).await?))
+        let prepared: Result<Option<crate::work::ReportDraft>> = async {
+            let Some(owner) = owner else { return Ok(None) };
+            let checkout = crate::tools::pinned_checkout::Checkout::open(workspace).await?;
+            if let Some(expected) = expected_commit {
+                ensure!(expected == Some(checkout.commit.as_str()), "checkout changed since dispatch");
             }
-            .await;
-            if observed {
-                prepared?
-            } else {
-                match prepared {
-                    Ok(draft) => draft,
-                    Err(err) => return Ok((
-                        AttemptPhase::Failed,
-                        AttemptReport { artifact: Some(artifact), ..AttemptReport::external_error(format!("invalid work report: {err}"), false, usage) },
-                    )),
-                }
-            }
-        };
-        #[cfg(not(feature = "feature-work"))]
-        let work_proposal: Option<crate::work::ReportDraft> = if has_work {
-            if observed {
-                anyhow::bail!("Work scope unavailable");
-            }
-            return Ok((
-                AttemptPhase::Failed,
-                AttemptReport { artifact: Some(artifact), ..AttemptReport::external_error("invalid work report: work feature unavailable", false, usage) },
-            ));
+            Ok(Some(owner.settle_answer(&key.attempt_id, text, &checkout).await?))
+        }
+        .await;
+        let work_proposal = if observed {
+            prepared?
         } else {
-            None
+            match prepared {
+                Ok(draft) => draft,
+                Err(err) => return Ok((
+                    AttemptPhase::Failed,
+                    AttemptReport { artifact: Some(artifact), ..AttemptReport::external_error(format!("invalid work report: {err}"), false, usage) },
+                )),
+            }
         };
         Ok((
             AttemptPhase::Settled,
@@ -773,26 +721,18 @@ impl AttemptCoordinator {
         &self,
         context: &Arc<ContextCoordinator>,
         runs: &RunEngine,
-        #[cfg(feature = "feature-work")] work: Option<&Arc<crate::work::WorkRuntime>>,
+        rounds: Option<Arc<dyn Rounds>>,
     ) -> Result<()> {
         self.context.get_or_init(|| Arc::downgrade(context));
-        #[cfg(feature = "feature-work")]
-        if let Some(work) = work {
-            self.work_runtime.get_or_init(|| Arc::downgrade(work));
+        if let Some(rounds) = &rounds {
+            self.rounds.get_or_init(|| Arc::downgrade(rounds));
         }
-        #[cfg(feature = "feature-work")]
-        let work_present = work.is_some();
-        #[cfg(not(feature = "feature-work"))]
-        let work_present = false;
         for record in self.ledger().unresolved()? {
-            if record.work.is_some() != work_present {
+            // A round's attempts wait for the restore that binds their owner.
+            if record.work.is_some() != rounds.is_some() {
                 continue;
             }
-            #[cfg(feature = "feature-work")]
-            let res = self.observe(&record, work, runs).await;
-            #[cfg(not(feature = "feature-work"))]
-            let res = self.observe(&record, runs).await;
-            if let Err(error) = res {
+            if let Err(error) = self.observe(&record).await {
                 tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
             }
         }
@@ -804,17 +744,8 @@ impl AttemptCoordinator {
     pub async fn refresh_observation(&self, key: &AttemptKey) -> Result<AttemptPhase> {
         let record = self.ledger().current(&key.run_id)?.filter(|a| a.key == *key).context("stale_fence")?;
         if record.phase == AttemptPhase::NeedsReconciliation {
-            #[cfg(feature = "feature-work")]
-            {
-                let runtime = self.work_runtime.get().and_then(std::sync::Weak::upgrade);
-                ensure!(record.work.is_none() || runtime.is_some(), "Work scope unavailable");
-                self.observe(&record, runtime.as_ref(), &RunEngine::new(self.store.clone())).await?;
-            }
-            #[cfg(not(feature = "feature-work"))]
-            {
-                ensure!(record.work.is_none(), "Work scope unavailable");
-                self.observe(&record, &RunEngine::new(self.store.clone())).await?;
-            }
+            ensure!(record.work.is_none() || self.rounds().is_some(), "Work scope unavailable");
+            self.observe(&record).await?;
         }
         let current = self.ledger().current(&key.run_id)?.filter(|a| a.key == *key).context("stale_fence")?;
         if current.phase.is_terminal() && current.handoff.is_none() {
@@ -823,12 +754,7 @@ impl AttemptCoordinator {
         Ok(current.phase)
     }
 
-    async fn observe(
-        &self,
-        record: &AttemptRecord,
-        #[cfg(feature = "feature-work")] work: Option<&Arc<crate::work::WorkRuntime>>,
-        #[cfg_attr(not(feature = "feature-work"), allow(unused_variables))] runs: &RunEngine,
-    ) -> Result<()> {
+    async fn observe(&self, record: &AttemptRecord) -> Result<()> {
         let Some(driver) = record.decision.selected.as_deref().and_then(|id| self.registry.driver(id)) else { return Ok(()) };
         let Some(binding) = record.native.clone() else { return Ok(()) };
         let workspace = record.scope.workspace.clone().context("missing workspace scope")?;
@@ -842,32 +768,19 @@ impl AttemptCoordinator {
             }
             Some(ExternalOutcome::Completed { text, binding: recovered }) => {
                 ensure!(recovered == binding, "recovered result changed native binding");
-                #[cfg(feature = "feature-work")]
-                let (frame, review) = if let (Some(runtime), Some(owner)) = (work, record.work) {
-                    let frame = runs.reserved_input(&record.key.run_id)?;
-                    let spec = runtime.store.spec(owner.work_id, frame.spec_revision)?;
-                    let review = WorkReview::new(runtime.clone(), &spec.definition, None);
-                    ensure!(review.root.as_ref() == Some(&workspace) && review.external_exclusion.is_none(), "Work grant no longer covers original checkout");
-                    (Some(frame), Some(review))
-                } else {
-                    (None, None)
+                let owner = match record.work {
+                    Some(_) => {
+                        let owner = self.rounds().context("Work scope unavailable")?.reopen(record)?;
+                        let limits = owner.limits();
+                        ensure!(
+                            limits.root.as_deref() == Some(workspace.as_path()) && limits.external_exclusion.is_none(),
+                            "Work grant no longer covers original checkout"
+                        );
+                        Some(owner)
+                    }
+                    None => None,
                 };
-                self.settle_external_completion(
-                    &record.key,
-                    &workspace,
-                    &text,
-                    None,
-                    true,
-                    #[cfg(feature = "feature-work")]
-                    review.as_ref(),
-                    #[cfg(feature = "feature-work")]
-                    frame.as_ref(),
-                    #[cfg(feature = "feature-work")]
-                    None,
-                    #[cfg(not(feature = "feature-work"))]
-                    record.work.is_some(),
-                )
-                .await?
+                self.settle_external_completion(&record.key, &workspace, &text, None, true, owner.as_deref(), None).await?
             }
             Some(ExternalOutcome::Failed { reason } | ExternalOutcome::NotStarted { reason }) => {
                 (AttemptPhase::Failed, AttemptReport::external_error(reason, true, None))
@@ -899,13 +812,8 @@ impl AttemptCoordinator {
     }
 
     /// The owner of the rounds attempts run for, once `restore` bound it.
-    /// Until `RoundOwner` replaces the Work-specific rebuild in `observe`,
-    /// the binding is Work's runtime itself.
     pub(super) fn rounds(&self) -> Option<Arc<dyn Rounds>> {
-        #[cfg(feature = "feature-work")]
-        return self.work_runtime.get().and_then(std::sync::Weak::upgrade).map(|work| work as Arc<dyn Rounds>);
-        #[cfg(not(feature = "feature-work"))]
-        None
+        self.rounds.get().and_then(std::sync::Weak::upgrade)
     }
 
     fn orders_digest(&self, select: &HarnessSelection) -> Option<String> {
@@ -928,6 +836,6 @@ impl AttemptCoordinator {
         Ok(stopped
             || current.key != *key
             || !matches!(current.phase, AttemptPhase::Dispatching | AttemptPhase::Running)
-            || req.lease.as_ref().and_then(|l| l.stopped()).is_some())
+            || req.round.as_ref().and_then(|r| r.lease.stopped()).is_some())
     }
 }

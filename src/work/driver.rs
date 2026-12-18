@@ -296,8 +296,13 @@ impl WorkDriver {
         )?;
         let mut start = super::tools::assemble(&self.runtime, &input, &spec.definition)
             .and_then(|tools| {
-                self.runtime
-                    .claim_execution(&self.runs, &self.tools, input.clone(), tools)
+                self.runtime.claim_execution(
+                    &self.runs,
+                    &self.tools,
+                    input.clone(),
+                    tools,
+                    environment.as_ref(),
+                )
             })
             .map_err(|e| {
                 if let Err(close) = self.runs.interrupt_unclaimed(&input) {
@@ -308,11 +313,6 @@ impl WorkDriver {
                 WorkError::Rejected(e.to_string())
             })?;
         if let Some(start) = &mut start {
-            start.review = Some(super::harness::WorkReview::new(
-                self.runtime.clone(),
-                &spec.definition,
-                environment.as_ref(),
-            ));
             start.scope.set_prompt(format!(
                 concat!(
                     "You are carrying out one explicitly assigned work. ",

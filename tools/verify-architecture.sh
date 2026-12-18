@@ -5,6 +5,14 @@ export RUSTUP_AUTO_INSTALL=0
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# The harness builds the same with or without Work: the task that owns a
+# round reaches it only through the ports in src/harness/round.rs.
+echo "=== harness boundary ==="
+if grep -rn -- 'feature-work' src/harness; then
+  echo "src/harness must not name feature-work; route Work through src/harness/round.rs" >&2
+  exit 1
+fi
+
 suites=("$@")
 if (( ${#suites[@]} == 0 )); then
   suites=(mmdb workspace minimal research)

@@ -263,7 +263,7 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     let runs2 = Arc::new(RunEngine::new(f2.runtime.clone()));
     let grants = crate::work::tools::assemble(&rt2, &input, &f2.view(wid).spec.definition).unwrap();
     let report_tool = grants.iter().find(|t| t.tool.name == "work_request_input").unwrap().tool.handler.clone();
-    let mut start = f2.work.claim_execution(&runs2, &reg, input.clone(), grants).unwrap().unwrap();
+    let mut start = f2.work.claim_execution(&runs2, &reg, input.clone(), grants, None).unwrap().unwrap();
     let ctx2 = ContextCoordinator::new(f2.db.clone(), f2.runtime.clone()).unwrap();
     let round_turn = ctx2.begin_execution(&input, &start.scope.handle(), crate::runtime::conversation::ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
     // A call the round recorded but never saw end: its effect is unknown to the settlement.
@@ -485,6 +485,37 @@ async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
     let rounds = rt.store.page::<ExecutionRound>(&format!("work/{id}/round/"), None, 50).unwrap().items;
     let attempt = super::execution_tests::ledger(&f).current(&rounds[0].run_id).unwrap().unwrap();
     assert_eq!((attempt.decision.selected.as_deref(), attempt.scope.checkout_revision.as_deref()), (Some("builtin"), Some(commit.as_str())));
+}
+
+/// A round's attempt runs under its owner's limits, and the owner `reopen`
+/// rebuilds for that attempt after a restart is the one the round ran with:
+/// the same limits and the same disclosure.
+#[tokio::test]
+async fn a_reopened_round_owner_is_the_one_its_attempt_ran_with() {
+    use crate::harness::round::{RoundOwner, Rounds};
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let mut req = create_request(&f);
+    req.spec.budget.max_tokens = Some(9_000);
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let tools = Arc::new(ToolRegistry::new());
+    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+    let live = start.review.clone();
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("round answer"), MockStreamEvent::final_response_with_total_tokens(10)]]);
+    let ledger = super::execution_tests::ledger(&f);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let sessions = super::execution_tests::sessions(&f, &rt, context, tools, ledger.clone(), model).await;
+    let _ = sessions.run_work(start).await;
+    let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
+    assert_eq!(live.limits().budget, WorkBudget { max_model_calls: Some(12), max_tokens: Some(9_000), max_active_ms: None });
+    assert_eq!((attempt.work, &attempt.scope.work_budget, &attempt.scope.work_root), (input.run.work, &live.limits().budget, &live.limits().root));
+
+    let reopened = rt.clone().reopen(&attempt).unwrap();
+    assert_eq!(reopened.limits(), live.limits());
+    let disclosed = live.disclose().await.unwrap();
+    assert!(disclosed.contains("Compare the supplied source"), "{disclosed}");
+    assert_eq!(reopened.disclose().await.unwrap(), disclosed);
 }
 
 #[cfg(feature = "feature-workspace-write")]

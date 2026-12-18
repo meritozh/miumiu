@@ -88,6 +88,7 @@
 - H1 第 3 步补正：Work 回合不带聊天前缀、不召回记忆改由 coordinator 守，`execute` 拒绝带 `prefixes` 或 `recall_memory` 的 Work 回合请求。第 3 步把前缀拆成平铺字段后，这条规则只靠会话这唯一的调用方算对条件；第 4、5 步分组时改用类型表达。
 - H1 第 3 步补测：内置转内置的交接经会话入口测试，第二个尝试的模型请求只带一块话题板、一份记忆，话题板是路由之前渲染的那份（第一个尝试期间新开的话题不在上面）。以前没有测试把交接送进内置路径。§2.4 补上：内置转内置也沿用这份渲染，第一个尝试自己的工具调用改了的状态也看不到。
 - H1 第 4 步前补测：只读的研究 Work 指定一个 Git 检出时，回合经 `WorkDriver` 跑在内置 harness 上，尝试记下准入时的修订，模型读到的是那个修订的文件，不是改过的工作副本。以前没有测试走到内置路径给 Work 换上固定修订读取的那一支，第 4 步要改它。
+- H1 第 4 步，回合主人：`TurnRequest` 的 `review`、`work`、`lease` 合成 `round`（回合主人、`ExecutionInput`、租约）；coordinator 里 Work 的披露、固定修订读取、外部回答的报告与提交改问 harness 定义的 `RoundOwner`（`WorkReview` 实现，`claim_execution` 认领时建好），重启后观察到的外部回答由 `Rounds::reopen` 重建主人。`src/harness` 不再有 `feature-work`，`tools/verify-architecture.sh` 每次运行先检查这一点。行为不变；新测试经 Work 的公开入口确认回合主人的限额进了尝试，`reopen` 重建的主人与回合跑时的那个限额、披露相同。`disclose` 只返回文本、`settle_answer` 收打开的检出等出入见 [H 线设计](2026-12-h-line.md) §2.6。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

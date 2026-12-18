@@ -497,14 +497,7 @@ async fn start_services<B: Bundle>(
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 
-    harness
-        .restore(
-            &context,
-            &runs,
-            #[cfg(feature = "feature-work")]
-            None,
-        )
-        .await?;
+    harness.restore(&context, &runs, None).await?;
     let sessions = Arc::new(SessionRuntime::new(
         agents,
         SessionRuntimeDependencies {
@@ -957,7 +950,7 @@ async fn start_work(
         Some(FeatureId::new(ORCHESTRATION_WORK).expect("static feature")),
         |_| crate::work::front_tools::GUIDANCE.into(),
     )?;
-    harness.restore(context, runs.as_ref(), Some(&runtime)).await?;
+    harness.restore(context, runs.as_ref(), Some(runtime.clone())).await?;
     let driver = crate::work::driver::WorkDriver::start_with_limits(
         config.work.max_active_work,
         graph_recovery,

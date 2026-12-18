@@ -240,14 +240,13 @@ pub(crate) async fn run_work(
             .execute_and_finalize(
                 run,
                 TurnExecutionInput {
-                    selection: review.as_ref().map(|r| r.selection.clone()).unwrap_or_default(),
-                    review,
+                    selection: review.selection.clone(),
                     human_input: None,
                     model_parts: parts.clone(),
                     canonical_user_parts: parts,
                     initial_turn,
                     route_decision: None,
-                    work: Some(input),
+                    round: Some(RoundTurn { input, owner: Box::new(review) }),
                 },
                 &turn,
             )
@@ -360,14 +359,20 @@ struct TurnExecutionState {
 
 struct TurnExecutionInput {
     selection: crate::harness::HarnessSelection,
-    #[cfg(feature = "feature-work")]
-    review: Option<crate::work::harness::WorkReview>,
     human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
-    work: Option<crate::runtime::execution::ExecutionInput>,
+    /// The Work round this turn runs; none for a chat turn.
+    round: Option<RoundTurn>,
     model_parts: Vec<ChatContentPart>,
     canonical_user_parts: Vec<ChatContentPart>,
     initial_turn: ConversationTurnRecord,
     route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+}
+
+/// A Work round's turn: the round's admitted input and the owner the harness
+/// asks about the round's attempts.
+struct RoundTurn {
+    input: crate::runtime::execution::ExecutionInput,
+    owner: Box<dyn crate::harness::round::RoundOwner>,
 }
 
 impl PreparedChatTurn {
@@ -886,10 +891,8 @@ impl SessionAgent {
             run,
             TurnExecutionInput {
                 selection,
-                #[cfg(feature = "feature-work")]
-                review: None,
                 human_input,
-                work: None,
+                round: None,
                 model_parts: parts,
                 canonical_user_parts,
                 initial_turn,
@@ -953,14 +956,14 @@ impl SessionAgent {
         agent_turn: &AgentTurn,
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
-        let chat_workspace_root = if input.work.is_none() {
+        let chat_workspace_root = if input.round.is_none() {
             self.resolve_effective_workspace(run.context().topic_id)?
         } else {
             None
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
-        let (history, epoch) = if input.work.is_some() {
+        let (history, epoch) = if input.round.is_some() {
             self.context.restore_before_execution(run.context()).await?
         } else if run.context().topic_id.is_some() {
             self.context
@@ -970,14 +973,21 @@ impl SessionAgent {
             self.context.restore_window_at_epoch(&self.session_id).await?
         };
         self.agent.restore_model_window(history).await;
-        let context = if let Some(frame) = &input.work {
-            let execution_handle = self
-                .execution
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
-                .handle();
+        let round = match &input.round {
+            Some(round) => Some(crate::harness::round::Round {
+                owner: round.owner.as_ref(),
+                input: &round.input,
+                lease: self
+                    .execution
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
+                    .handle(),
+            }),
+            None => None,
+        };
+        let context = if let Some(round) = &round {
             self.context
-                .begin_execution(frame, &execution_handle, input.initial_turn, Some(self.conversation_tx.clone()))
+                .begin_execution(round.input, &round.lease, input.initial_turn, Some(self.conversation_tx.clone()))
                 .await?
         } else {
             let ctx = self
@@ -1009,7 +1019,7 @@ impl SessionAgent {
         run.complete_step()?;
 
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
-        let chat = input.work.is_none();
+        let chat = round.is_none();
         let prefixes = if chat { self.chat_prefixes(&model_context) } else { Vec::new() };
         let result = self
             .harness
@@ -1024,10 +1034,7 @@ impl SessionAgent {
                 model_parts: input.model_parts,
                 prefixes,
                 recall_memory: chat && self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
-                #[cfg(feature = "feature-work")]
-                review: input.review.as_ref(),
-                work: input.work.as_ref(),
-                lease: self.execution.as_ref().map(|s| s.handle()),
+                round,
             })
             .await;
         let (turn, terminal) = context.projected_turn().await;

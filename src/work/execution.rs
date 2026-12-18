@@ -30,7 +30,8 @@ pub(super) struct WorkControl {
 /// A dispatch reservation can be queried/replayed freely. It grants no right to
 /// execute. Only claim_execution can return a non-copyable start.
 pub(crate) struct WorkExecutionStart {
-    pub review: Option<super::harness::WorkReview>,
+    /// The owner the harness asks about the round's attempts.
+    pub review: super::harness::WorkReview,
     pub run: RunGuard,
     pub input: ExecutionInput,
     pub scope: Arc<ExecutionScope>,
@@ -215,6 +216,7 @@ impl WorkRuntime {
         registry: &ToolRegistry,
         input: ExecutionInput,
         tools: Vec<ExecutionTool>,
+        environment: Option<&super::EnvironmentRecord>,
     ) -> anyhow::Result<Option<WorkExecutionStart>> {
         anyhow::ensure!(
             runs.shares_state(&self.store.state),
@@ -289,8 +291,9 @@ impl WorkRuntime {
             }
         };
         control.state = Some(state);
+        let review = super::harness::WorkReview::new(self.clone(), &spec.definition, environment, input.clone());
         Ok(Some(WorkExecutionStart {
-            review: None,
+            review,
             run,
             input,
             scope,
