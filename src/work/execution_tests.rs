@@ -4,7 +4,7 @@ use crate::runtime::{context::ContextCoordinator, execution::*, run::{RunEngine,
 use crate::tools::{registry::ToolRegistry, types::*};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-fn create(f: &Fixture, budget: WorkBudget) -> WorkId {
+pub(super) fn create(f: &Fixture, budget: WorkBudget) -> WorkId {
     let mut user = f.user("research the supplied originals");
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);

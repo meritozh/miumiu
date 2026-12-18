@@ -550,3 +550,64 @@ async fn busy_to_idle_handoff_never_strands_deferred_work_return_notices() {
         "foreground session must contain the delivered work return notice with none left stranded"
     );
 }
+
+/// A chat turn's model request opens with the session's prefixes: the board of
+/// the session's other topics, each linked Work tagged with the version this
+/// session was shown, then the ephemeral prompt contributions, then the
+/// recalled memories, all ahead of the user's words and none kept in history.
+/// A Work round's request carries none of them.
+#[tokio::test]
+async fn chat_prefixes_reach_the_chat_request_but_not_history_or_a_work_round() {
+    use crate::daemon::testing::human_turn_with_topic;
+    use crate::llm::{providers::mock::{MockModel, MockStreamEvent}, types::ChatContentPart};
+    use miumiu_contracts::topic::TopicRouteSource;
+    use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
+    const EPHEMERAL: &str = "ephemeral contribution q3v";
+    const PERSONAL: &str = "the owner keeps bees z8w";
+    const ASKED: &str = "what should I pick up next k2m";
+    const BOARD: &str = "[Active Topics Board";
+
+    let f = Fixture::new();
+    let (work, context, intake) = setup(&f);
+    let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+    context.attach_topics(topics.clone());
+    let focus = topics.create_topic("front", "Research A".into(), None, None, TopicRouteSource::ColdStart).unwrap();
+    let other = topics.create_topic("front", "Research B".into(), None, None, TopicRouteSource::ModelRouter).unwrap();
+    let dir = f.dir.path().canonicalize().unwrap();
+    let shown = human_turn_with_topic(&context, "front", Some(other.topic_id), &format!("Research topic B in `{}`", dir.display()), &integration_tests::features(), FeatureScopeId::GLOBAL).await;
+    let linked = success(&intake.submit(shown.turn.user_turn().unwrap(), IntakeProposal { items: vec![creation(&f, "beta-in-b")] }).await.unwrap()[0]).work_id;
+    drop(shown);
+    let body = MemoryBody { class: MemoryClass::Personal, text: PERSONAL.into(), origin: MemoryOrigin::Owner };
+    context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
+        .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
+
+    let answer = |text: &str| vec![MockStreamEvent::text(text), MockStreamEvent::final_response_with_total_tokens(10)];
+    let model = MockModel::from_stream_turns([answer("noted"), answer("research result for review")]);
+    let tools = Arc::new(ToolRegistry::new());
+    let sessions = super::execution_tests::sessions(&f, &work, context.clone(), tools.clone(), super::execution_tests::ledger(&f), model.clone()).await;
+    sessions.prompts().add("test/ephemeral", 0, crate::agent::prompt::PromptTarget::Ephemeral, None, |_| EPHEMERAL.into()).unwrap();
+    sessions.attach_work_intake(intake.clone());
+    let _ = sessions.harness().work_intake.get_or_init(|| Arc::downgrade(&intake));
+
+    let chat = sessions.try_create_session("front").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = chat.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_topic_id(Some(focus.topic_id), None);
+    chat.run_test_prepared(prepared, parts).await.unwrap();
+    let sent = serde_json::to_string(&model.requests()[0]).unwrap();
+    let at = |needle: &str| sent.find(needle).unwrap_or_else(|| panic!("{needle:?} is missing from {sent}"));
+    assert!(sent[at(BOARD)..].contains(&format!("title=\\\"Research B\\\" status=active works=[{linked}(cycle=")), "{sent}");
+    assert!(!sent[at(BOARD)..at(EPHEMERAL)].contains("Research A"), "the focus topic is not on its own board");
+    assert!(at(BOARD) < at(EPHEMERAL) && at(EPHEMERAL) < at(PERSONAL) && at(PERSONAL) < at(ASKED), "{sent}");
+    let kept = serde_json::to_string(&context.restore_window("front").await.unwrap()).unwrap();
+    assert!(kept.contains(ASKED) && [BOARD, EPHEMERAL, PERSONAL].iter().all(|p| !kept.contains(p)), "{kept}");
+
+    let id = super::execution_tests::create(&f, WorkBudget::default());
+    let input = super::execution_tests::reserve(&f, id);
+    let _ = sessions.run_work(super::execution_tests::claim(&f, &tools, input, vec![])).await;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    let round = serde_json::to_string(&requests[1]).unwrap();
+    assert!(round.contains("Continue the authorized work"), "{round}");
+    assert!([BOARD, EPHEMERAL, PERSONAL].iter().all(|p| !round.contains(p)), "{round}");
+}
