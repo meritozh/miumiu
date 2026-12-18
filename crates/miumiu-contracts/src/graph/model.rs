@@ -262,9 +262,6 @@ pub enum ReplanCause {
         execution_id: String,
         sources: Vec<mmdb::context::RecordPin>,
     },
-    UserConstraints {
-        revision: u64,
-    },
 }
 
 /// Run-owned constraints and recovery pointers, independent of a template.
@@ -484,7 +481,6 @@ pub enum RunEventKind {
     EffectCommitted,
     EffectUnknown,
     EffectResolved,
-    ConstraintsChanged,
     EvidenceConsidered,
     ReplanDiscarded,
     ReplanStarted,

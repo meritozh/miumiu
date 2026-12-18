@@ -174,14 +174,14 @@ mod tests {
         let runtime =
             StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
         for (ns, key, value) in [
-            ("assistant_memory.outbox.v1", &b"old-run"[..], serde_json::json!({"era": "old"})),
+            ("assistant_memory.purge_previews.v1", &b"old-preview"[..], serde_json::json!({"era": "old"})),
             (
                 "assistant_memory.evidence_sources.v1",
                 b"old-evidence",
                 serde_json::json!({"sessionId": "session-1"}),
             ),
             ("runtime.chat_sessions", b"session-1", serde_json::json!({"sessionId": "session-1"})),
-            ("runtime.workflow_runs", b"workflow-1", serde_json::json!({"status": "completed"})),
+            ("runtime.runs", b"run-1", serde_json::json!({"status": "completed"})),
         ] {
             runtime.put(ns, key, value).unwrap();
         }
@@ -208,7 +208,7 @@ mod tests {
 
         let runtime =
             StateStore::open_path(&paths.runtime_store_dir, 0, &runtime_store_format()).unwrap();
-        assert!(runtime.get("assistant_memory.outbox.v1", b"old-run").unwrap().is_none());
+        assert!(runtime.get("assistant_memory.purge_previews.v1", b"old-preview").unwrap().is_none());
         assert!(runtime
             .get("assistant_memory.evidence_sources.v1", b"old-evidence")
             .unwrap()
@@ -217,7 +217,7 @@ mod tests {
             .get("runtime.chat_sessions", b"session-1")
             .unwrap()
             .is_some());
-        assert!(runtime.get("runtime.workflow_runs", b"workflow-1").unwrap().is_some());
+        assert!(runtime.get("runtime.runs", b"run-1").unwrap().is_some());
         let marker = runtime
             .get("assistant_memory.era.v1", b"active")
             .unwrap()

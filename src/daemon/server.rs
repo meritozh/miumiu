@@ -2929,24 +2929,6 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn session_pages_skip_items_of_retired_kinds() {
-        let (_temp, runtime) = transport_test_runtime().await;
-        let server = TestServer::start(runtime.clone()).await;
-        let mut turn = ConversationTurnRecord::new("default", "old-turn", RunKind::Work, "hi");
-        turn.status = ConversationStatus::Completed;
-        let mut retired = notice_item("old-turn:1".into(), 1, turn.started_at_ts, "gone".into());
-        retired.content = ConversationItemContent::Retired;
-        turn.items.push(retired);
-        present_ended(&runtime, &turn).await;
-
-        let page: SessionSnapshot = server.client.get_json("/v1/sessions/default", &[]).await.unwrap();
-        let items = &page.conversations.iter().find(|t| t.run_id == "old-turn").unwrap().items;
-        assert!(matches!(items[..], [ConversationItemRecord { content: ConversationItemContent::UserMessage { .. }, .. }]));
-        drop(server);
-        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
-    }
-
     #[tokio::test]
     async fn runtime_sse_bounds_cumulative_items_and_requests_paged_resync() {
         use crate::runtime::conversation::ConversationEvent;

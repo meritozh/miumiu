@@ -58,7 +58,7 @@
 - M2.2 读取一侧改用 MMDB：会话视图的轮次状态、错误、完成时间与耗时取自关闭记录，未关闭的轮次显示为运行中，取消与启动中断的轮次重开后仍分别显示 Cancelled 与 Interrupted；删除 `runtime.conversation_turns` 叠加层与 `runtime.session_view_revision` 读取；会话列表改为 `runtime.chat_sessions` 加各会话历史，不再全量扫描；撤销、截断、账本重放与 `commit_terminal_turn` 不再读缓存。证据 pin 的会话条目解析（`RuntimeStore::resolve_source`）仍读该命名空间：pin 绑定的是 StateStore 修订号，MMDB 表达不了，生产路径也不再写 pin，随 M3 删除。写入该命名空间的代码留给删除命名空间的那一步。
 - M2.3 启动恢复只遍历未结束的轮次：唯一的在世主人是结果未决定的 harness 尝试（等待核对或交接），其余未结束的轮次由恢复补齐 assistant 消息后关闭，状态取尝试已决定的结果、run 记录的终止状态或 Interrupted；c5a8bf0 留下的缺口（重放失败后 Work 对账直接确认投影，轮次要到下次重启才关）随之消失，之后的重放见轮次已关闭只投影 run 记录。`close_turn` 关闭前给没有结果的调用写 `EffectUnknown` 结果；MMDB 允许空正文的 `EffectUnknown` 结果不依赖调用，所以不可用或依赖链过深的调用也在 MMDB 里有结果。清空与撤销先推进对话修订号再写记录，启动不再扫描历史。
 - M2.4 工具调用状态改从 MMDB 读：Work 结算回合、判断子图能否解释未知效果时，按回合所在会话读该 run 轮次的调用索引（`context::turn_receipts`），`RunEngine::tool_receipts` 与 `ToolReceiptFact` 删除。直接调用工具的 API 只按 MMDB 历史处理重试：没有调用记录就执行；轮次已结束就原样回放结果，被重启或重试截断的操作返回 `effect_unknown`（200）；`daemon.tool_operations` 只保留请求摘要。由此修掉两个崩溃窗口：调用写入前崩溃后重试永久 500，调用写入后崩溃后重试永久 409。`/v1/tools/calls/{id}`、`/v1/logs` 的工具列表与 `miumiu log tools` 删除，不改成全量扫描。证据 pin 的原文解析一律以「no longer resolvable」拒绝，`RuntimeStore::resolve_source` 等删除。
-- M2.5 删除运行时缓存（`miumiu-runtime-v3`，需 `miumiu reset`）：`runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn`、只写不读的 `runtime.session_view_revision` 及其全部写入者删除（`upsert_conversation_turn`、`cache_conversation_turn`、`record_tool_call_start/end`、启动恢复的工具调用重建、era 切换时的清洗、分叉与清空里的缓存维护），`ToolCallEntry` 随之删除；实时事件照常广播。生产中从未用到的运行中非聊天轮次快照（`record_presentation`）一并删除。
+- M2.5 删除运行时缓存（`miumiu-runtime-v3`，需 `miumiu reset`）：`runtime.conversation_turns`、`runtime.tool_calls`、`runtime.tool_calls_by_turn`、只写不读的 `runtime.session_view_revision` 及其全部写入者删除（`upsert_conversation_turn`、`cache_conversation_turn`、`record_tool_call_start/end`、启动恢复的工具调用重建、era 切换时的清洗、分叉与清空里的缓存维护），`ToolCallEntry` 随之删除；实时事件照常广播。生产中从未用到的运行中非聊天轮次快照（`record_presentation`）一并删除。随后清掉只为 v2 执行态数据存在的兼容代码（见 §4「格式」）。M2 完成，「每会话一个打开轮次」按 §8 等 H3 的子会话。
 - M 线开始（2026-12-18 确认先做 M 线，可直接重置数据）：`miumiu reset` 把整个 `state-v2/` 移到 `retired/`，格式不符时启动报错会指名这个命令；修正准入的两个问题：认领后在开始运行前失败的请求不再堵住会话队列，排队等锁时被撤回的请求立即结束。
 - 已知问题（未修）：
   - daemon 重启后，inbox 里恢复的旧请求按先进先出先于新请求执行，即使用户已经离开。这是取舍问题，不是缺陷，留待确认。
@@ -195,10 +195,10 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - **清除会话**（`purge_session`）：从该会话提炼的记忆跟着失效。清除前的预览要列出受影响的记忆，以及其它会话中因为召回过这些记忆而会一并隐藏的 assistant 事件数量。
   - 「重置记忆」以后只清提炼出的记忆，不再连历史一起清。
 - **M4 密钥**：API key 从 `config.json` 明文移到 macOS Keychain，用 `keyring` crate。
-- **格式**：M2 和 M3 一起提升格式号（Phase 2 不改磁盘格式），`DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，`RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`，只重置一次数据，现有会话历史会丢。可以借这次重置把 fjall 从 2.x 升到 3.x（3.1.13，【文档】）。
-  - 现在的重置（`src/memory/reset.rs`）只覆盖记忆库，打开执行态存储时用的还是当前格式号；格式号一变，旧的执行态存储就打不开，也没有受支持的清理方式。升级前要先补上：一次重置同时覆盖两个存储。
-  - Phase 2 删掉的条目类型（`command`、`workflow`）在旧执行态存储里还可能存在，目前靠 `ConversationItemContent::Retired` 读出来并在分页时跳过。升级格式号时删掉这个变体。
-  - 同一次升级里删掉 FeatureInstance 层（`FeatureSnapshot.grants` 改为以 feature 为键），并把 `orchestration/workflow` 与 `feature-workflow` 改成说明其用途的名字（它现在只管 Work 的图编排模式与图运行恢复）。
+- **格式**：M2 分两步提升了两个格式号，各需一次 `miumiu reset`，现有会话历史会丢：M2.1 把 `DATABASE_FORMAT_ID` 升到 `mmdb-content-v3`，M2.5 把 `RUNTIME_STORE_FORMAT_ID` 升到 `miumiu-runtime-v3`。M3 改变记忆记录的含义时再升一次，fjall 从 2.x 升到 3.x（3.1.13，【文档】）可以借那次重置做。
+  - 一次重置同时覆盖两个存储：`miumiu reset` 把整个 `state-v2/` 移走（M 线开始时完成）。
+  - 随 `miumiu-runtime-v3` 删掉了只为 v2 执行态数据存在的兼容代码：`ConversationItemContent::Retired`（Phase 2 删掉的 `command`、`workflow` 条目）、没有写入者的 `ReplanCause::UserConstraints` 与 `RunEventKind::ConstraintsChanged`、Work 授权分类里退役的 `find_action`/`actions_for`、era 对账仍在清理的 `assistant_memory.outbox.v1`。
+  - FeatureInstance 层（`FeatureSnapshot.grants` 改为以 feature 为键）与 `orchestration/workflow`、`feature-workflow` 改名没有随 v3 做，留给下一次格式升级。
 
 ## 5. Harness 线
 
@@ -236,7 +236,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 审批转进 harness 账本；cwd 是会话或话题的工作区，或者 Work 的 worktree；恢复用 `thread/read`。
   - 测试用 tokio duplex 上的假 app-server。
 - **H5 有类型的图节点**：用 `Agent { prompt, selection }` 替换按字符串分派的 `OpaqueLegacy`，在校验器里检查。
-  - 同一步清理图模型里已无入口的用户约束（`GraphContextState.constraints/constraint_revision`、`ReplanCause::UserConstraints`、`RunEventKind::ConstraintsChanged`、规划提示词中的 constraints）：1a 删掉了唯一的入口 `POST /graph/runs/{id}/constraints`。
+  - 同一步清理图模型里已无入口的用户约束（`GraphContextState.constraints/constraint_revision` 与规划提示词中的 constraints；`ReplanCause::UserConstraints`、`RunEventKind::ConstraintsChanged` 已随 `miumiu-runtime-v3` 删除）：1a 删掉了唯一的入口 `POST /graph/runs/{id}/constraints`。
 - **推迟到真正有工作流时**：持久化脚本执行、触发器（cron 用 `croner`，文件监听用 `notify`）、并行 agent、审批原语。到时工作流用 Rust 写在 `run_agent_call` 和 GraphEngine 上。
 
 ## 6. 删除清单

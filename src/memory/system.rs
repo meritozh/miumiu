@@ -28,15 +28,11 @@ use crate::runtime::store::RuntimeStore;
 
 pub const DEFAULT_RECALL_CANDIDATES: usize = 25;
 
-/// Retired with the Dream/Lawyer pipeline. Nothing reads it; era
-/// reconciliation still clears records an older build left behind.
-const NS_RETIRED_OUTBOX: &str = "assistant_memory.outbox.v1";
 const NS_PURGE_PREVIEWS: &str = "assistant_memory.purge_previews.v1";
 const NS_RUNTIME_ERA: &str = "assistant_memory.era.v1";
 const RUNTIME_ERA_KEY: &[u8] = b"active";
 
 const MEMORY_RUNTIME_NAMESPACES: &[&str] = &[
-    NS_RETIRED_OUTBOX,
     NS_PURGE_PREVIEWS,
     NS_EVIDENCE_SOURCES,
     NS_EVIDENCE_SOURCES_BY_SESSION,
@@ -50,8 +46,8 @@ struct RuntimeMemoryEra {
 }
 
 /// Retire every runtime projection owned by semantic memory when its physical
-/// store advances to a new era. Conversation, run, tool, and workflow
-/// namespaces are deliberately absent from `MEMORY_RUNTIME_NAMESPACES`.
+/// store advances to a new era. Session, run and Work namespaces are
+/// deliberately absent from `MEMORY_RUNTIME_NAMESPACES`.
 pub(crate) fn reconcile_runtime_memory_era(
     state: &StateStore,
     current_memory_era_id: &str,
@@ -752,14 +748,14 @@ mod tests {
         state.put(NS_RUNTIME_ERA, RUNTIME_ERA_KEY, serde_json::to_value(RuntimeMemoryEra {
             schema_version: 1, memory_era_id: "old-memory-era".to_string(),
         }).unwrap()).unwrap();
-        state.put(NS_RETIRED_OUTBOX, b"job/old-run", json!({"oldEra": true})).unwrap();
+        state.put(NS_PURGE_PREVIEWS, b"old-preview", json!({"oldEra": true})).unwrap();
         state.put(NS_EVIDENCE_SOURCES, b"old-evidence", json!({"sessionId": "session-1"})).unwrap();
-        state.put("runtime.workflow_runs", b"workflow-1", json!({"status": "completed"})).unwrap();
+        state.put("runtime.runs", b"run-1", json!({"status": "completed"})).unwrap();
 
         AssistantMemory::new(Arc::clone(&memory), Arc::clone(&state)).ensure_runtime_era().await.unwrap();
-        assert!(state.get(NS_RETIRED_OUTBOX, b"job/old-run").unwrap().is_none());
+        assert!(state.get(NS_PURGE_PREVIEWS, b"old-preview").unwrap().is_none());
         assert!(state.get(NS_EVIDENCE_SOURCES, b"old-evidence").unwrap().is_none());
-        assert!(state.get("runtime.workflow_runs", b"workflow-1").unwrap().is_some());
+        assert!(state.get("runtime.runs", b"run-1").unwrap().is_some());
         let marker: RuntimeMemoryEra = serde_json::from_value(state.get(NS_RUNTIME_ERA, RUNTIME_ERA_KEY).unwrap().unwrap().value).unwrap();
         assert_eq!(marker.memory_era_id, memory.era_id().to_string());
     }
