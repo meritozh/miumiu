@@ -78,11 +78,6 @@ impl ContextStore<'_> {
         state: RecordState,
     ) -> ContextResult<WriteReceipt> {
         let _guard = self.db.write_lock.lock();
-        if expected.record.kind == RecordKind::Type {
-            return Err(ContextError::InvalidInput(
-                "type versions cannot be retracted or purged".into(),
-            ));
-        }
         if expected.record.kind == RecordKind::Memory {
             return Err(ContextError::InvalidInput(
                 "retire or purge a memory with retire_memory or purge_memory".into(),
@@ -119,8 +114,6 @@ impl ContextStore<'_> {
             self.invalidate_message(&mut batch, history)?;
         }
         self.put_header(&mut batch, &header)?;
-        self.replace_postings(&mut batch, &header, None)?;
-        self.replace_adjacency(&mut batch, Some(&previous), &header)?;
         if state == RecordState::Purged {
             let prefix = table_key(&pin.record).into_bytes();
             for entry in self.db.records.payloads.prefix(prefix) {

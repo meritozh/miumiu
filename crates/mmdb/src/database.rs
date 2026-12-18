@@ -1,6 +1,5 @@
 use crate::context::storage::TAG_DATABASE_METADATA;
 use crate::context::ContextPartitions;
-use crate::memory::MemoryStore;
 use crate::record_table::RecordTable;
 use crate::search_index::SearchIndex;
 use crate::store_format::{
@@ -10,13 +9,12 @@ use crate::EraId;
 use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::Path, sync::Arc};
+use std::{fs, io, path::Path};
 use ulid::Ulid;
 
-/// The on-disk format shared by Context and Memory.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v4";
+/// The on-disk format of the context database.
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v5";
 
-pub(crate) const MEMORY_INDEX_PARTITION: &str = "memory_metadata_v1";
 /// The database era and digest key, kept in `context_meta_v1`.
 pub(crate) const DATABASE_METADATA_KEY: [u8; 1] = [TAG_DATABASE_METADATA];
 
@@ -44,10 +42,9 @@ pub(crate) struct DatabaseMetadata {
     pub(crate) digest_key: [u8; 32],
 }
 
-/// Owns the shared database for conversation context and evidence memory.
+/// Owns the database for conversation context and memories.
 pub struct Database {
-    pub(crate) storage: Arc<Storage>,
-    memory: Arc<MemoryStore>,
+    pub(crate) storage: Storage,
 }
 
 impl Database {
@@ -109,7 +106,7 @@ impl Database {
         }
         let records = RecordTable::open(&keyspace)?;
         let search = SearchIndex::open(&keyspace, metadata.digest_key)?;
-        let storage = Arc::new(Storage {
+        let storage = Storage {
             keyspace,
             context,
             records,
@@ -118,21 +115,12 @@ impl Database {
             digest_key: metadata.digest_key,
             write_lock: Mutex::new(()),
             _lease: lease,
-        });
-        let indexes = open_partition(&storage.keyspace, MEMORY_INDEX_PARTITION)?;
-        let memory = Arc::new(MemoryStore::open(storage.clone(), indexes)?);
-        Ok(Self {
-            storage,
-            memory,
-        })
+        };
+        Ok(Self { storage })
     }
 
     pub fn era_id(&self) -> EraId {
         self.storage.era_id
-    }
-
-    pub fn memory(&self) -> &Arc<MemoryStore> {
-        &self.memory
     }
 }
 

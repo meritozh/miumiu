@@ -1,15 +1,14 @@
-//! # mmdb — embedded context, evidence memory, and state store
+//! # mmdb — embedded context, memory, and state store
 //!
 //! `mmdb` provides:
 //! - [`StateStore`]: namespaced JSON key-value store with optimistic CAS and multi-namespace batches.
-//! - [`memory`] & [`context`]: evidence-backed semantic memory and durable conversation context.
+//! - [`context`]: durable conversation history, checkpoints, session state, and memories.
 //! - [`store_format`]: managed-store format verification and exclusive leases.
 
 pub mod core;
 pub mod context;
 mod database;
 mod lexical;
-pub mod memory;
 mod record;
 mod record_table;
 mod search_index;

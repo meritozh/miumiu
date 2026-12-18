@@ -8,7 +8,7 @@
 
 use super::storage::*;
 use super::*;
-use crate::search_index::{Audience, IndexedText, SearchRecord};
+use crate::search_index::IndexedText;
 use crate::{Actor, OperationId, RecordState, Scope, TemporalFacts};
 use std::collections::BTreeSet;
 
@@ -186,17 +186,12 @@ impl ContextStore<'_> {
         let _guard = self.db.write_lock.lock();
         let matches = self.db.search.find(
             text,
-            &[Audience::Owner(self.access.owner.clone())],
+            &self.access.owner,
             &[Scope::Personal],
             MATCH_POSTINGS,
         )?;
         let mut ranked = Vec::new();
-        for (record, matched) in matches.records {
-            // Old knowledge objects share the owner's lexical stream.
-            let SearchRecord::Scoped(pin) = record else { continue };
-            if pin.record.kind != RecordKind::Memory {
-                continue;
-            }
+        for (pin, matched) in matches.records {
             let head = self.head_locked(&pin.record)?;
             if head.pin != pin || head.state != RecordState::Active {
                 continue;
@@ -289,13 +284,11 @@ impl ContextStore<'_> {
         let header = self.build_header(
             pin.clone(),
             Scope::Personal,
-            None,
             input.sources,
             information,
             TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
             self.content_digest(&bytes),
-            None,
             None,
             None,
         );
@@ -313,7 +306,7 @@ impl ContextStore<'_> {
                 &mut batch,
                 table_key(&pin.record),
                 Some(IndexedText {
-                    record: SearchRecord::Scoped(pin.clone()),
+                    pin: pin.clone(),
                     scope: &Scope::Personal,
                     text: &input.body.text,
                 }),

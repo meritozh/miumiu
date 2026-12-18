@@ -43,7 +43,6 @@ macro_rules! id_type {
 
 id_type!(EraId);
 id_type!(OperationId);
-pub(crate) use id_type;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Actor {
@@ -57,7 +56,6 @@ pub enum Actor {
 pub enum Scope {
     Personal,
     Session(Ulid),
-    Artifact(Ulid),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,10 +76,6 @@ impl TemporalFacts {
         }
     }
 
-    pub(crate) fn has_valid_interval(self) -> bool {
-        !matches!((self.valid_from_ms, self.valid_to_ms), (Some(from), Some(to)) if from >= to)
-    }
-
     pub(crate) fn contains_valid_time(self, at_ms: i64) -> bool {
         self.valid_from_ms.is_none_or(|from| at_ms >= from)
             && self.valid_to_ms.is_none_or(|to| at_ms < to)
@@ -93,8 +87,6 @@ impl TemporalFacts {
 pub enum RecordState {
     Active,
     Retracted,
-    Superseded,
-    Unsupported,
     Purged,
     /// A forgotten memory: no longer listed or recalled. Only memories retire.
     Retired,

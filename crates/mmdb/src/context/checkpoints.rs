@@ -122,20 +122,18 @@ impl ContextStore<'_> {
         if !sources.contains(&anchor.pin) {
             sources.push(anchor.pin);
         }
-        self.validate_sources(&anchor.scope, &sources, InformationKind::Inference, None)?;
+        self.validate_current_sources(&anchor.scope, &sources)?;
         let pin = self.fresh_pin(RecordKind::Checkpoint);
         let session_index =
             super::sessions::session_checkpoint_key(&self.access.owner, &input.session, &pin.record);
         let header = self.build_header(
             pin.clone(),
             anchor.scope,
-            None,
             sources,
             InformationKind::Inference,
             TemporalFacts::observed_at(crate::now_ms()),
             bytes.len() as u64,
             self.content_digest(&bytes),
-            None,
             None,
             Some(CheckpointMetadata {
                 scope: input.scope,

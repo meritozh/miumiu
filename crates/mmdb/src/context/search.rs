@@ -1,14 +1,6 @@
-use crate::search_index::{IndexedText, SearchRecord};
-use crate::RecordState;
 use super::storage::*;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-
-fn adjacency_key(endpoint: &ContextRef, relation: &ContextRef) -> Vec<u8> {
-    let mut key = record_key(endpoint);
-    key.extend_from_slice(&relation.id.0.to_be_bytes());
-    key
-}
 
 fn prefix_table(needle: &[u8]) -> Vec<usize> {
     let mut table = vec![0; needle.len()];
@@ -72,48 +64,6 @@ pub(crate) fn validate_cursor(
 }
 
 impl ContextStore<'_> {
-    pub(crate) fn replace_postings(
-        &self,
-        batch: &mut fjall::Batch,
-        header: &RecordHeader,
-        properties: Option<&Properties>,
-    ) -> ContextResult<()> {
-        let text = properties.map(serde_json::to_string).transpose()?;
-        let input = text.as_deref().map(|text| IndexedText {
-            record: SearchRecord::Scoped(header.pin.clone()),
-            scope: &header.scope,
-            text,
-        });
-        self.db.search.replace(batch, table_key(&header.pin.record), input)?;
-        Ok(())
-    }
-
-    pub(crate) fn replace_adjacency(
-        &self,
-        batch: &mut fjall::Batch,
-        previous: Option<&RecordHeader>,
-        header: &RecordHeader,
-    ) -> ContextResult<()> {
-        if let Some(endpoints) = previous.and_then(|p| p.endpoints.as_ref()) {
-            let rel = &previous.expect("checked").pin.record;
-            for endpoint in [&endpoints.from, &endpoints.to] {
-                batch.remove(&self.parts.adjacency, adjacency_key(endpoint, rel));
-            }
-        }
-        if header.state == RecordState::Active {
-            if let Some(endpoints) = &header.endpoints {
-                for endpoint in [&endpoints.from, &endpoints.to] {
-                    batch.insert(
-                        &self.parts.adjacency,
-                        adjacency_key(endpoint, &header.pin.record),
-                        encode(&header.pin)?,
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Exact substring search over raw bytes, ASCII case-insensitive. A cursor
     /// resumes bounded chunk scans, including matches across chunk boundaries.
     pub fn search_history(&self, query: HistoryQuery) -> ContextResult<HistorySearch> {
@@ -271,7 +221,7 @@ impl ContextStore<'_> {
         let mut available = |p: &RecordPin| {
             self.available_walk(
                 p,
-                EvidenceView::Current { revising: None },
+                EvidenceView::Current,
                 0,
                 &mut 0,
                 &mut BTreeSet::new(),
@@ -285,20 +235,6 @@ impl ContextStore<'_> {
         };
         if at.is_some_and(|at| !header.temporal.contains_valid_time(at)) || !available(pin)? {
             return Ok(None);
-        }
-        if let Some(endpoints) = &header.endpoints {
-            for endpoint in [&endpoints.from, &endpoints.to] {
-                let endpoint = match self.head_locked(endpoint) {
-                    Ok(header) => header,
-                    Err(ContextError::AccessDenied | ContextError::NotFound(_)) => return Ok(None),
-                    Err(error) => return Err(error),
-                };
-                if at.is_some_and(|at| !endpoint.temporal.contains_valid_time(at))
-                    || !available(&endpoint.pin)?
-                {
-                    return Ok(None);
-                }
-            }
         }
         Ok(Some(header))
     }

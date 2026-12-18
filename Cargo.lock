@@ -3245,7 +3245,6 @@ dependencies = [
 name = "mmdb"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "blake3",
  "fjall",
  "parking_lot",

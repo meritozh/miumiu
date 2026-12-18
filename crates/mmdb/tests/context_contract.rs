@@ -1,8 +1,7 @@
-use mmdb::memory::{MemoryQuery, RecallBudget};
 use mmdb::context::*;
-use mmdb::{Actor, Database, OperationId, RecordState, Scope, TemporalFacts};
+use mmdb::{Actor, Database, OperationId, RecordState, Scope};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
@@ -12,116 +11,6 @@ fn access(owner: &str) -> ContextAccess {
 
 fn open_fresh(dir: &tempfile::TempDir, name: &str) -> Database {
     Database::create(dir.path().join(name)).unwrap()
-}
-
-#[test]
-fn history_evidence_follows_source_visibility_after_reopen() {
-    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, MemoryError, NewEvidence, OperatorMemoryHit};
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("history-evidence");
-    let db = Database::create(&root).unwrap();
-    let owner = ContextAccess::new("owner", Actor::User);
-    let context = db.context(owner.clone()).unwrap();
-    let raw = source(&context, "original", "polished amber");
-    let evidence = NewEvidence {
-        class: EvidenceClass::UserAssertion,
-        scope: Scope::Personal,
-        temporal: TemporalFacts::observed_at(1),
-        lifecycle: EvidenceLifecycle::Direct,
-        text: "polished amber".into(),
-    };
-    assert!(matches!(
-        db.memory()
-            .scoped(ContextAccess::new("another-owner", Actor::User))
-            .unwrap()
-            .capture_history_evidence(OperationId::new(), raw.clone(), evidence.clone()),
-        Err(MemoryError::Source(ContextError::AccessDenied))
-    ));
-    let operation = OperationId::new();
-    let receipt = db.memory().scoped(owner).unwrap()
-        .capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap();
-    let recall = |db: &Database| {
-        db.memory().scoped(ContextAccess::new("owner", Actor::Operator)).unwrap()
-            .recall_for_operator(query("polished amber")).unwrap()
-    };
-    let recalled = recall(&db);
-    assert!(matches!(recalled.hits.as_slice(), [OperatorMemoryHit::Evidence(citation)]
-        if citation.evidence[0].original.as_ref() == Some(&raw)));
-    let retracted = context.retract(OperationId::new(), raw.clone()).unwrap();
-    assert!(recall(&db).hits.is_empty());
-    assert!(db.memory().inspect_evidence(receipt.id).unwrap().unwrap().text.is_some());
-    context.purge(OperationId::new(), retracted.pin).unwrap();
-    drop(db);
-
-    let reopened = Database::open(&root).unwrap();
-    let record = reopened.memory().inspect_evidence(receipt.id).unwrap().unwrap();
-    assert_eq!(record.header.original.as_ref(), Some(&raw));
-    assert!(record.text.is_none());
-    assert!(recall(&reopened).hits.is_empty());
-    let memory = reopened.memory().scoped(ContextAccess::new("owner", Actor::User)).unwrap();
-    assert_eq!(memory.capture_history_evidence(operation, raw.clone(), evidence.clone()).unwrap(), receipt);
-    assert!(matches!(
-        memory.capture_history_evidence(OperationId::new(), raw, evidence),
-        Err(MemoryError::Source(ContextError::Unavailable(_)))
-    ));
-}
-
-#[test]
-fn one_recall_budget_covers_both_record_families_with_scope_isolation() {
-    use mmdb::memory::{EvidenceClass, EvidenceLifecycle, NewEvidence, OperatorMemoryHit};
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fresh(&dir, "operator-recall");
-    let access = ContextAccess::new("owner", Actor::Operator);
-    let stores = Stores::new(&db, access);
-    let original = source(&stores, "seed", "amber reference");
-    let ty = def_type(&stores, "note");
-    let knowledge = stores.memory.save_object(
-        OperationId::new(), object(&ty, &original, "amber explanation"),
-    ).unwrap().pin;
-    let author = db.memory().scoped(ContextAccess::new("owner", Actor::User)).unwrap();
-    let evidence = author.capture_history_evidence(
-        OperationId::new(), original.clone(),
-        NewEvidence {
-            class: EvidenceClass::UserAssertion,
-            scope: Scope::Personal,
-            temporal: TemporalFacts::observed_at(1),
-            lifecycle: EvidenceLifecycle::Direct,
-            text: "amber".into(),
-        },
-    ).unwrap();
-
-    let result = stores.memory.recall_for_operator(query("amber")).unwrap();
-    assert!(matches!(result.hits.as_slice(), [
-        OperatorMemoryHit::Evidence(citation), OperatorMemoryHit::Knowledge(preview)
-    ] if citation.evidence_ids == [evidence.id] && preview.pin == knowledge));
-    let case = db.memory().inspect_recall_case(result.case_id).unwrap().unwrap();
-    assert_eq!(case.candidates.len(), 1);
-
-    let mut bounded = query("amber");
-    bounded.budget.max_results = 1;
-    assert_eq!(stores.memory.recall_for_operator(bounded).unwrap().hits.len(), 1);
-    let mut one_candidate = query("amber");
-    one_candidate.budget.max_candidates = 1;
-    assert!(matches!(
-        stores.memory.recall_for_operator(one_candidate.clone()).unwrap().hits.as_slice(),
-        [OperatorMemoryHit::Evidence(citation)] if citation.evidence_ids == [evidence.id]
-    ));
-    let assistant = db.memory().scoped(ContextAccess::new("owner", Actor::Assistant)).unwrap();
-    let recalled = assistant.recall(one_candidate).unwrap();
-    assert_eq!(recalled.candidates_examined, 1);
-    assert_eq!(recalled.hits[0].record.header.pin, knowledge);
-    let other = db.memory().scoped(ContextAccess::new("different-owner", Actor::Operator)).unwrap();
-    assert!(matches!(other.recall_for_operator(query("amber")).unwrap().hits.as_slice(),
-        [OperatorMemoryHit::Evidence(_)]));
-
-    drop(db);
-    let reopened = Database::open(dir.path().join("operator-recall")).unwrap();
-    let stores = Stores::new(&reopened, ContextAccess::new("owner", Actor::Operator));
-    assert_eq!(stores.memory.recall_for_operator(query("amber")).unwrap().hits.len(), 2);
-    stores.purge(OperationId::new(), original).unwrap();
-    assert!(stores.memory.recall_for_operator(query("amber")).unwrap().hits.is_empty());
 }
 
 fn history_input(session: &str, event: &str) -> HistoryInput {
@@ -139,101 +28,9 @@ fn history_input(session: &str, event: &str) -> HistoryInput {
     }
 }
 
-struct Stores<'a> {
-    context: ContextStore<'a>,
-    memory: mmdb::memory::ScopedMemory<'a>,
-}
-
-impl<'a> Stores<'a> {
-    fn new(db: &'a Database, access: ContextAccess) -> Self {
-        Self {
-            context: db.context(access.clone()).unwrap(),
-            memory: db.memory().scoped(access).unwrap(),
-        }
-    }
-}
-
-impl<'a> std::ops::Deref for Stores<'a> {
-    type Target = ContextStore<'a>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.context
-    }
-}
-
 fn source(context: &ContextStore<'_>, event: &str, text: &str) -> RecordPin {
     context
         .append_history(OperationId::new(), history_input("session-a", event), text.as_bytes())
-        .unwrap()
-        .pin
-}
-
-fn definition(name: &str) -> TypeDefinition {
-    TypeDefinition {
-        name: name.into(),
-        scope: Scope::Personal,
-        kind: TypeKind::Object,
-        properties: BTreeMap::from([(
-            "text".into(),
-            PropertyDefinition {
-                value_type: PropertyType::Text,
-                required: true,
-            },
-        )]),
-    }
-}
-
-fn def_type(context: &Stores<'_>, name: &str) -> RecordPin {
-    context.memory.define_type(OperationId::new(), definition(name)).unwrap().pin
-}
-
-fn object(type_pin: &RecordPin, source: &RecordPin, text: &str) -> ObjectInput {
-    ObjectInput {
-        type_pin: type_pin.clone(),
-        scope: Scope::Personal,
-        properties: BTreeMap::from([("text".into(), json!(text))]),
-        sources: vec![source.clone()],
-        information: InformationKind::Inference,
-        temporal: TemporalFacts::observed_at(10),
-    }
-}
-
-fn query(text: &str) -> MemoryQuery {
-    MemoryQuery {
-        text: text.into(),
-        seeds: Vec::new(),
-        valid_at_ms: None,
-        budget: RecallBudget::default(),
-    }
-}
-
-fn relation(type_pin: &RecordPin, from: &RecordPin, to: &RecordPin, evidence: &RecordPin) -> RelationInput {
-    RelationInput {
-        type_pin: type_pin.clone(),
-        scope: Scope::Personal,
-        from: from.record.clone(),
-        to: to.record.clone(),
-        properties: BTreeMap::new(),
-        sources: vec![evidence.clone()],
-        information: InformationKind::Inference,
-        temporal: TemporalFacts::observed_at(10),
-    }
-}
-
-fn relation_type(context: &Stores<'_>, name: &str, object_type: &RecordPin) -> RecordPin {
-    context.memory
-        .define_type(
-            OperationId::new(),
-            TypeDefinition {
-                name: name.into(),
-                scope: Scope::Personal,
-                kind: TypeKind::Relation {
-                    from_types: vec![object_type.record.clone()],
-                    to_types: vec![object_type.record.clone()],
-                },
-                properties: BTreeMap::new(),
-            },
-        )
         .unwrap()
         .pin
 }
@@ -258,125 +55,38 @@ fn checkpoint_input(
 }
 
 #[test]
-fn independent_harnesses_share_types_history_relations_and_temporal_fields_after_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("context");
-    let (paper, decision, link, type_pin, raw) = {
-        let db = Database::create(&root).unwrap();
-        let research = Stores::new(&db, access("owner"));
-        let raw = source(
-            &research,
-            "original",
-            "Research found a capacity constraint that affects the decision.",
-        );
-        let type_pin = def_type(&research, "research.observation");
-        let mut paper_input = object(&type_pin, &raw, "capacity observation");
-        paper_input.temporal = TemporalFacts {
-            observed_at_ms: 1000,
-            source_at_ms: Some(500),
-            valid_from_ms: Some(2000),
-            valid_to_ms: Some(9_000_000_000_000),
-        };
-        let paper = research.memory.save_object(OperationId::new(), paper_input).unwrap().pin;
-        let header = research.head(&paper.record).unwrap();
-        assert_ne!(header.recorded_at_ms, header.temporal.observed_at_ms);
-        assert_eq!(header.temporal.observed_at_ms, 1000);
-        assert_eq!(header.temporal.valid_from_ms, Some(2000));
-        assert_eq!(header.temporal.valid_to_ms, Some(9_000_000_000_000));
-
-        let decision = research.memory
-            .save_object(OperationId::new(), object(&type_pin, &raw, "reconsider the target allocation"))
-            .unwrap()
-            .pin;
-        let edge_type = relation_type(&research, "research.supports", &type_pin);
-        let link = research.memory
-            .save_relation(OperationId::new(), relation(&edge_type, &paper, &decision, &raw))
-            .unwrap()
-            .pin;
-        (paper, decision, link, type_pin, raw)
-    };
-    let db = Database::open(&root).unwrap();
-    let mut trader_access = access("owner");
-    trader_access.actor = Actor::Assistant;
-    trader_access.agent = Some("trading".into());
-    trader_access.session = Some("session-b".into());
-    let trading = Stores::new(&db, trader_access);
-    assert_eq!(trading.memory.find_type(&Scope::Personal, "research.observation").unwrap().unwrap().0, type_pin);
-    let recalled = trading.memory.recall(query("capacity")).unwrap();
-    assert!(recalled.hits.iter().any(|h| h.record.header.pin == paper && h.matched_terms > 0));
-    let indirect = recalled.hits.iter().find(|h| h.record.header.pin == decision).unwrap();
-    assert_eq!(indirect.path, vec![link]);
-    assert_eq!(indirect.record.header.information, InformationKind::Inference);
-    assert_eq!(indirect.record.header.sources, vec![raw.clone()]);
-    assert_eq!(
-        String::from_utf8(trading.read_payload(&raw, 0, 256).unwrap().bytes).unwrap(),
-        "Research found a capacity constraint that affects the decision."
-    );
-    assert_eq!(trading.history_position("session-a").unwrap(), 1);
-    assert_eq!(trading.history_position("session-b").unwrap(), 0);
-}
-
-#[test]
-fn source_scope_property_and_instruction_retraction_guards_enforced() {
+fn history_sources_stay_within_their_owner_and_scope() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_fresh(&dir, "context");
-    let alice = Stores::new(&db, ContextAccess::new("alice", Actor::User));
-    let bob = Stores::new(&db, access("bob"));
+    let alice = db.context(ContextAccess::new("alice", Actor::User)).unwrap();
+    let bob = db.context(access("bob")).unwrap();
     let raw = source(&alice, "a", "Alice's evidence");
-    let alice_type = def_type(&alice, "note");
-    let bob_type = def_type(&bob, "note");
 
     assert!(matches!(bob.read(&raw), Err(ContextError::AccessDenied)));
+    let copied = HistoryInput { sources: vec![raw.clone()], ..history_input("bob-session", "copied") };
     assert!(matches!(
-        bob.memory.save_object(OperationId::new(), object(&bob_type, &raw, "copied")),
+        bob.append_history(OperationId::new(), copied, b"copied".as_slice()),
         Err(ContextError::AccessDenied)
     ));
-    assert!(bob.memory.recall(query("Alice")).unwrap().hits.is_empty());
-
-    let mut wrong_type = object(&alice_type, &raw, "test");
-    wrong_type.properties.insert("text".into(), json!(42));
-    assert!(matches!(alice.memory.save_object(OperationId::new(), wrong_type), Err(ContextError::InvalidInput(_))));
-
-    let mut empty_sources = object(&alice_type, &raw, "test");
-    empty_sources.sources.clear();
-    assert!(matches!(alice.memory.save_object(OperationId::new(), empty_sources), Err(ContextError::InvalidInput(_))));
-
-    let mut unknown_prop = object(&alice_type, &raw, "test");
-    unknown_prop.properties.insert("undeclared".into(), json!("surprise"));
-    assert!(matches!(alice.memory.save_object(OperationId::new(), unknown_prop), Err(ContextError::InvalidInput(_))));
 
     // Private sources cannot leak into Personal records.
     let private = Scope::Session(ulid::Ulid::new());
     let mut permitted = access("alice");
     permitted.scopes.push(private.clone());
-    let all = Stores::new(&db, permitted);
+    let all = db.context(permitted).unwrap();
     let mut priv_raw_in = history_input("private", "raw");
     priv_raw_in.scope = private.clone();
     let priv_raw = all.append_history(OperationId::new(), priv_raw_in, b"private fact".as_slice()).unwrap().pin;
+    let leaked = HistoryInput { sources: vec![priv_raw.clone()], ..history_input("public", "leaked") };
     assert!(matches!(
-        all.memory.save_object(OperationId::new(), object(&alice_type, &priv_raw, "leaked")),
+        all.append_history(OperationId::new(), leaked, b"leaked".as_slice()),
         Err(ContextError::AccessDenied)
     ));
-    let mut priv_obj = object(&alice_type, &priv_raw, "private fact");
-    priv_obj.scope = private;
-    let priv_pin = all.memory.save_object(OperationId::new(), priv_obj).unwrap().pin;
-    let public = Stores::new(&db, access("alice"));
-    assert!(matches!(public.read(&priv_pin), Err(ContextError::AccessDenied)));
-    assert!(public.memory.recall(query("private")).unwrap().hits.is_empty());
-
-    // Assistant cannot retract User Instructions, but may retract its own Inferences.
-    let mut instr = object(&alice_type, &raw, "do the thing");
-    instr.information = InformationKind::Instruction;
-    let instruction = alice.memory.save_object(OperationId::new(), instr).unwrap().pin;
-    let assistant = Stores::new(&db, ContextAccess::new("alice", Actor::Assistant));
-    assert!(matches!(assistant.retract(OperationId::new(), instruction.clone()), Err(ContextError::AccessDenied)));
-    assert_eq!(alice.head(&instruction.record).unwrap().state, RecordState::Active);
-    alice.retract(OperationId::new(), instruction.clone()).unwrap();
-    assert_eq!(alice.head(&instruction.record).unwrap().state, RecordState::Retracted);
-
-    let inference = assistant.memory.save_object(OperationId::new(), object(&alice_type, &raw, "inf")).unwrap().pin;
-    assistant.retract(OperationId::new(), inference.clone()).unwrap();
-    assert_eq!(assistant.head(&inference.record).unwrap().state, RecordState::Retracted);
+    let mut kept = HistoryInput { sources: vec![priv_raw], ..history_input("private", "kept") };
+    kept.scope = private;
+    let kept = all.append_history(OperationId::new(), kept, b"private copy".as_slice()).unwrap().pin;
+    let public = db.context(access("alice")).unwrap();
+    assert!(matches!(public.read(&kept), Err(ContextError::AccessDenied)));
 }
 
 #[test]
@@ -399,7 +109,7 @@ fn complete_large_history_is_searchable_across_chunks_and_query_pages() {
             .pin
     };
     let db = Database::open(&root).unwrap();
-    let context = Stores::new(&db, access("owner"));
+    let context = db.context(access("owner")).unwrap();
     let mut restored = Vec::new();
     let mut offset = 0;
     loop {
@@ -444,7 +154,7 @@ fn complete_large_history_is_searchable_across_chunks_and_query_pages() {
 fn append_retries_and_concurrent_appends_preserve_identity_and_session_order() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(open_fresh(&dir, "context"));
-    let context = Stores::new(&db, access("owner"));
+    let context = db.context(access("owner")).unwrap();
     let operation = OperationId::new();
     let mut input = history_input("session", "first");
     input.expected_sequence = Some(0);
@@ -494,13 +204,11 @@ fn append_retries_and_concurrent_appends_preserve_identity_and_session_order() {
 }
 
 #[test]
-fn tool_call_and_result_pairing_follows_revisions_and_purge() {
+fn tool_call_and_result_pairing_follows_retraction_and_purge() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_fresh(&dir, "context");
-    let store = Stores::new(&db, ContextAccess::new("owner", Actor::User));
-    let raw = source(&store, "source", "old observation");
-    let kind = def_type(&store, "test.revision-result");
-    let old = store.memory.save_object(OperationId::new(), object(&kind, &raw, "old value")).unwrap().pin;
+    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    let old = source(&store, "source", "old observation");
 
     let mut result_in = history_input("session-a", "result");
     result_in.kind = HistoryKind::ToolResult {
@@ -520,9 +228,11 @@ fn tool_call_and_result_pairing_follows_revisions_and_purge() {
     };
     call_in.sources = vec![old.clone()];
     let call = store.append_history(OperationId::new(), call_in, b"args".as_slice()).unwrap();
-    let current = store.memory.revise_object(OperationId::new(), old, object(&kind, &raw, "new value")).unwrap().pin;
+    // A historical copy survives the retraction of what it copied.
+    store.retract(OperationId::new(), old).unwrap();
     assert!(store.read(&call.pin).is_ok());
 
+    let current = source(&store, "newer", "new observation");
     result_in.sources = vec![current.clone()];
     let result = store.append_history(OperationId::new(), result_in, b"done".as_slice()).unwrap();
     let res_header = store.read(&result.pin).unwrap().header;
@@ -600,65 +310,16 @@ fn an_empty_unknown_result_settles_a_call_it_cannot_depend_on() {
 }
 
 #[test]
-fn revision_updates_postings_blocks_cycles_and_preserves_history() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("context");
-    let db = Database::create(&root).unwrap();
-    let store = Stores::new(&db, access("owner"));
-    let raw = source(&store, "raw", "A correction source");
-    let kind = store.memory.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-
-    let a = store.memory.save_object(OperationId::new(), object(&kind, &raw, "obsolete claim")).unwrap().pin;
-    let b = store.memory.save_object(OperationId::new(), object(&kind, &a, "dependent claim")).unwrap().pin;
-    assert!(store.validate_current(std::slice::from_ref(&b), None).is_ok());
-
-    for dep in [&a, &b] {
-        let op = OperationId::new();
-        assert!(matches!(
-            store.memory.revise_object(op, a.clone(), object(&kind, dep, "circular revision")),
-            Err(ContextError::InvalidInput(_))
-        ));
-        assert!(store.operation_receipt(op).unwrap().is_none());
-        assert_eq!(store.head(&a.record).unwrap().pin, a);
-    }
-
-    let corrected = store.memory
-        .revise_object(OperationId::new(), a.clone(), object(&kind, &raw, "corrected claim"))
-        .unwrap()
-        .pin;
-    assert!(store.memory.recall(query("obsolete")).unwrap().hits.is_empty());
-    assert_eq!(store.memory.recall(query("corrected")).unwrap().hits[0].record.header.pin, corrected);
-    assert!(matches!(store.read(&a).unwrap().body, RecordBody::Object(ref p) if p["text"] == "obsolete claim"));
-    assert!(matches!(
-        store.memory.revise_object(OperationId::new(), a.clone(), object(&kind, &raw, "race")),
-        Err(ContextError::RevisionConflict { .. })
-    ));
-
-    drop(store);
-    drop(db);
-    let reopened = Database::open(&root).unwrap();
-    let store = Stores::new(&reopened, access("owner"));
-    assert!(store.read(&b).is_ok());
-    assert!(!store.memory.recall(query("dependent")).unwrap().hits.iter().any(|h| h.record.header.pin == b));
-    assert!(matches!(store.validate_current(&[b], None), Err(ContextError::Unavailable(_))));
-
-    store.retract(OperationId::new(), corrected.clone()).unwrap();
-    assert!(store.memory.recall(query("corrected")).unwrap().hits.is_empty());
-    assert_eq!(store.read(&corrected).unwrap().current_state, RecordState::Retracted);
-}
-
-#[test]
 fn purge_and_copy_availability_plus_session_catalog_survive_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("context");
     let op = OperationId::new();
-    let (raw, note, input, copy_pin) = {
+    let note_input = |raw: &RecordPin| HistoryInput { sources: vec![raw.clone()], ..history_input("session-a", "note") };
+    let (raw, note, copy_pin) = {
         let db = Database::create(&root).unwrap();
-        let store = Stores::new(&db, access("owner"));
+        let store = db.context(access("owner")).unwrap();
         let raw = source(&store, "raw", "sensitive observation");
-        let type_pin = def_type(&store, "note");
-        let input = object(&type_pin, &raw, "sensitive inference");
-        let note = store.memory.save_object(op, input.clone()).unwrap().pin;
+        let note = store.append_history(op, note_input(&raw), b"sensitive inference".as_slice()).unwrap().pin;
 
         let mut copied = history_input("model-session", "model-request");
         copied.kind = HistoryKind::Notice;
@@ -672,12 +333,12 @@ fn purge_and_copy_availability_plus_session_catalog_survive_reopen() {
             .unwrap();
         assert!(matches!(store.read(&note), Err(ContextError::Unavailable(_))));
         assert!(matches!(store.read_payload(&copy.pin, 0, 100), Err(ContextError::Unavailable(_))));
-        (raw, note, input, copy.pin)
+        (raw, note, copy.pin)
     };
     let db = Database::open(&root).unwrap();
-    let store = Stores::new(&db, access("owner"));
-    assert_eq!(store.memory.save_object(op, input).unwrap().pin, note);
-    assert!(store.memory.recall(query("sensitive")).unwrap().hits.is_empty());
+    let store = db.context(access("owner")).unwrap();
+    // The committed write replays after reopen even though its source is gone.
+    assert_eq!(store.append_history(op, note_input(&raw), b"sensitive inference".as_slice()).unwrap().pin, note);
     for pin in [&raw, &note, &copy_pin] {
         assert!(matches!(store.read(pin), Err(ContextError::Unavailable(_))));
     }
@@ -708,101 +369,6 @@ fn purge_and_copy_availability_plus_session_catalog_survive_reopen() {
 }
 
 #[test]
-fn relationship_cycles_are_bounded_and_inactive_endpoints_are_excluded() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fresh(&dir, "context");
-    let context = Stores::new(&db, access("owner"));
-    let raw = source(&context, "raw", "source");
-    let type_pin = def_type(&context, "note");
-    let a = context.memory.save_object(OperationId::new(), object(&type_pin, &raw, "alpha")).unwrap().pin;
-    let b = context.memory.save_object(OperationId::new(), object(&type_pin, &raw, "beta")).unwrap().pin;
-    let rt = relation_type(&context, "research.supports", &type_pin);
-    context.memory.save_relation(OperationId::new(), relation(&rt, &a, &b, &raw)).unwrap();
-    context.memory.save_relation(OperationId::new(), relation(&rt, &b, &a, &raw)).unwrap();
-
-    let result = context.memory.recall(query("alpha")).unwrap();
-    assert_eq!(result.hits.iter().filter(|h| h.record.header.pin == b).count(), 1);
-    assert!(result.edges_examined <= 512);
-    let mut bounded = query("alpha");
-    bounded.budget.max_candidates = 1;
-    let result = context.memory.recall(bounded).unwrap();
-    assert!(result.truncated);
-    assert_eq!(result.hits.len(), 1);
-    context.retract(OperationId::new(), b).unwrap();
-    assert_eq!(context.memory.recall(query("alpha")).unwrap().hits.len(), 1);
-}
-
-#[test]
-fn relation_pages_apply_direction_scope_time_and_type_filters_without_stalling() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = open_fresh(&dir, "context");
-    let private = Scope::Session(ulid::Ulid::new());
-    let mut permitted = access("owner");
-    permitted.scopes.push(private.clone());
-    let all = Stores::new(&db, permitted);
-    let raw = source(&all, "raw", "evidence");
-    let type_pin = all.memory.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-    assert_eq!(all.memory.list_types(1, None).unwrap().definitions[0].0, type_pin);
-    assert_eq!(all.memory.find_type(&Scope::Personal, "mmdb.note").unwrap().unwrap().0, type_pin);
-
-    let a = all.memory.save_object(OperationId::new(), object(&type_pin, &raw, "alpha")).unwrap().pin;
-    let b = all.memory.save_object(OperationId::new(), object(&type_pin, &raw, "beta")).unwrap().pin;
-    let mut timed_in = object(&type_pin, &raw, "expired endpoint");
-    timed_in.temporal.valid_to_ms = Some(20);
-    let timed = all.memory.save_object(OperationId::new(), timed_in).unwrap().pin;
-    let supports = relation_type(&all, "research.supports", &type_pin);
-    let opposes = relation_type(&all, "research.opposes", &type_pin);
-    let out = all.memory.save_relation(OperationId::new(), relation(&supports, &a, &b, &raw)).unwrap().pin;
-    let incoming = all.memory.save_relation(OperationId::new(), relation(&supports, &b, &a, &raw)).unwrap().pin;
-    all.memory.save_relation(OperationId::new(), relation(&opposes, &a, &b, &raw)).unwrap();
-    all.memory.save_relation(OperationId::new(), relation(&supports, &a, &timed, &raw)).unwrap();
-    let mut priv_link = relation(&supports, &a, &b, &raw);
-    priv_link.scope = private;
-    all.memory.save_relation(OperationId::new(), priv_link).unwrap();
-
-    let public = Stores::new(&db, access("owner"));
-    let mut req = RelationQuery {
-        endpoint: a.record.clone(),
-        direction: RelationDirection::Both,
-        type_filter: Some(supports.record),
-        valid_at_ms: Some(20),
-        cursor: None,
-        max_edges: 1,
-        limit: 1,
-    };
-    let mut found = BTreeSet::new();
-    let mut first_cursor = None;
-    for pages in 1..=5 {
-        let page = public.memory.relations(req.clone()).unwrap();
-        assert!(page.edges_examined <= 1);
-        found.extend(page.relations.into_iter().map(|r| r.header.pin));
-        if pages == 1 {
-            first_cursor = page.cursor.clone();
-        }
-        match page.cursor {
-            Some(c) => req.cursor = Some(serde_json::from_value(serde_json::to_value(c).unwrap()).unwrap()),
-            None => break,
-        }
-    }
-    assert_eq!(found, BTreeSet::from([out.clone(), incoming.clone()]));
-    req.cursor = None;
-    req.max_edges = 10;
-    req.direction = RelationDirection::Outgoing;
-    assert_eq!(public.memory.relations(req.clone()).unwrap().relations[0].header.pin, out);
-    req.cursor = first_cursor;
-    req.direction = RelationDirection::Incoming;
-    assert!(matches!(public.memory.relations(req.clone()), Err(ContextError::InvalidInput(_))));
-    req.cursor = None;
-    assert_eq!(public.memory.relations(req.clone()).unwrap().relations[0].header.pin, incoming);
-
-    all.retract(OperationId::new(), b).unwrap();
-    assert!(public.memory.relations(req).unwrap().relations.is_empty());
-    let mut timed_q = query("alpha");
-    timed_q.valid_at_ms = Some(20);
-    assert_eq!(public.memory.recall(timed_q).unwrap().hits.len(), 1);
-}
-
-#[test]
 fn store_identity_isolates_context_eras() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("context");
@@ -828,109 +394,25 @@ fn store_identity_isolates_context_eras() {
 fn source_validation_reserves_the_new_root_depth_and_aggregate_budget() {
     let tmp = tempfile::tempdir().unwrap();
     let db = open_fresh(&tmp, "context");
-    let store = Stores::new(&db, access("owner"));
+    let store = db.context(access("owner")).unwrap();
+    let copy = |event: String, sources: Vec<RecordPin>| HistoryInput { sources, ..history_input("depth", &event) };
     let root = source(&store, "source", "evidence");
-    let kind = def_type(&store, "test.depth");
     let mut previous = root.clone();
-    for _ in 0..32 {
-        previous = store.memory.save_object(OperationId::new(), object(&kind, &previous, "depth")).unwrap().pin;
+    for i in 0..32 {
+        previous = store.append_history(OperationId::new(), copy(format!("depth-{i}"), vec![previous]), b"depth".as_slice()).unwrap().pin;
     }
     assert!(store.read(&previous).is_ok());
     let failed = OperationId::new();
-    assert!(matches!(store.memory.save_object(failed, object(&kind, &previous, "too deep")), Err(ContextError::BudgetExceeded)));
+    assert!(matches!(
+        store.append_history(failed, copy("too-deep".into(), vec![previous]), b"too deep".as_slice()),
+        Err(ContextError::BudgetExceeded)
+    ));
     assert!(store.operation_receipt(failed).unwrap().is_none());
-    let mut wide = object(&kind, &root, "wide");
-    wide.sources = vec![root; 64];
-    let wide = store.memory.save_object(OperationId::new(), wide).unwrap().pin;
-    let mut too_wide = object(&kind, &wide, "too wide");
-    too_wide.sources = vec![wide; 64];
-    assert!(matches!(store.memory.save_object(OperationId::new(), too_wide), Err(ContextError::BudgetExceeded)));
-    assert!(!store.memory.recall(query("depth")).unwrap().hits.is_empty());
-}
-
-#[test]
-fn action_discovery_enforces_scope_authority_versions_and_conditions() {
-    let d = tempfile::tempdir().unwrap();
-    let db = open_fresh(&d, "db");
-    let a = Scope::Session(ulid::Ulid::new());
-    let b = Scope::Session(ulid::Ulid::new());
-    let mut permitted = access("owner");
-    permitted.scopes.extend([a.clone(), b.clone()]);
-    let host = Stores::new(&db, permitted.clone());
-    let other = Stores::new(&db, permitted);
-    let raw = source(&host, "scope-evidence", "bounded");
-    let t = def_type(&host, "example.task");
-    let mut scoped = object(&t, &raw, "target");
-    scoped.scope = b.clone();
-    let scoped_target = host.memory.save_object(OperationId::new(), scoped).unwrap().pin;
-    for scope in [a, b.clone(), Scope::Personal] {
-        let allowed = scope == b || scope == Scope::Personal;
-        let pin = host.memory
-            .define_action(
-                OperationId::new(),
-                ActionDefinition {
-                    name: "example.apply".into(),
-                    description: "Apply the change".into(),
-                    scope,
-                    target_type: t.clone(),
-                    inputs: BTreeMap::new(),
-                    preconditions: vec![],
-                    sources: vec![raw.clone()],
-                },
-            )
-            .unwrap()
-            .pin;
-        assert_eq!(
-            other.memory.actions_for(&scoped_target, 100, None).unwrap().actions.iter().any(|v| v.pin == pin),
-            allowed
-        );
-    }
-
-    let kind = def_type(&host, "pmo.milestone");
-    let target = host.memory.save_object(OperationId::new(), object(&kind, &raw, "pending")).unwrap().pin;
-    let action = ActionDefinition {
-        name: "pmo.complete".into(),
-        description: "Complete a pending milestone".into(),
-        scope: Scope::Personal,
-        target_type: kind.clone(),
-        inputs: BTreeMap::from([(
-            "text".into(),
-            PropertyDefinition {
-                value_type: PropertyType::Text,
-                required: true,
-            },
-        )]),
-        preconditions: vec![ActionCondition::Equals {
-            property: "text".into(),
-            value: json!("pending"),
-        }],
-        sources: vec![raw.clone()],
-    };
-    let assistant = Stores::new(&db, ContextAccess::new("owner", Actor::Assistant));
-    let mut invalid = action.clone();
-    invalid.preconditions = vec![ActionCondition::Equals {
-        property: "text".into(),
-        value: json!(false),
-    }];
-    assert!(matches!(assistant.memory.define_action(OperationId::new(), invalid), Err(ContextError::InvalidInput(_))));
-    let action_pin = assistant.memory.define_action(OperationId::new(), action.clone()).unwrap().pin;
-    let offers = assistant.memory.actions_for(&target, 10, None).unwrap();
-    assert_eq!(offers.actions.len(), 1);
-    assert!(offers.actions[0].preconditions_met);
-    host.memory.revise_object(OperationId::new(), target.clone(), object(&kind, &raw, "done")).unwrap();
-    assert!(host.memory.actions_for(&target, 10, None).is_err());
-    let revised = assistant.memory
-        .revise_action(
-            OperationId::new(),
-            action_pin.clone(),
-            ActionDefinition {
-                description: "A revised action".into(),
-                ..action
-            },
-        )
-        .unwrap();
-    assert_eq!(revised.pin.revision, 2);
-    assert!(host.read(&action_pin).is_ok());
+    let wide = store.append_history(OperationId::new(), copy("wide".into(), vec![root; 64]), b"wide".as_slice()).unwrap().pin;
+    assert!(matches!(
+        store.append_history(OperationId::new(), copy("too-wide".into(), vec![wide; 64]), b"too wide".as_slice()),
+        Err(ContextError::BudgetExceeded)
+    ));
 }
 
 #[test]
@@ -946,7 +428,7 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
 
     let (base, s1, c1, omitted, first) = {
         let db = Database::create(&path).unwrap();
-        let store = Stores::new(&db, access("owner"));
+        let store = db.context(access("owner")).unwrap();
         let omitted = source(&store, "earlier", "summarized but unlisted");
         let anchor = source(&store, "anchor", "committed parent history");
         let base = checkpoint_input("session-a", "parent-run", 2, store.availability_epoch().unwrap(), vec![anchor.clone()]);
@@ -970,9 +452,9 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
 
     let s2 = {
         let db = Database::open(&path).unwrap();
-        let store = Stores::new(&db, access("owner"));
-        let p_store = Stores::new(&db, parent.clone());
-        let c_store = Stores::new(&db, child.clone());
+        let store = db.context(access("owner")).unwrap();
+        let p_store = db.context(parent.clone()).unwrap();
+        let c_store = db.context(child.clone()).unwrap();
         assert_eq!(p_store.latest_checkpoint("session-a").unwrap().unwrap().pin, s1);
         let child_header = c_store.latest_run_checkpoint("session-a", "child-run").unwrap().unwrap();
         assert_eq!(child_header.pin, c1);
@@ -1031,32 +513,35 @@ fn checkpoint_cas_epochs_redaction_and_child_runs_survive_reopen() {
 }
 
 #[test]
-fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
+fn retraction_keeps_historical_copies_until_purge_and_withdraws_checkpoints() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("context");
     let db = Database::create(&path).unwrap();
-    let store = Stores::new(&db, access("owner"));
+    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
     let raw = source(&store, "original", "SQLite source text");
-    let kind = def_type(&store, "test.history-snapshot");
-    let note = store.memory.save_object(OperationId::new(), object(&kind, &raw, "initial conclusion")).unwrap().pin;
+    let note = record_in(&store, "session-a", "note", "initial conclusion", vec![raw.clone()]);
+    let other = source(&store, "other", "an unrelated observation");
     let checkpoint = store
         .save_checkpoint(
             OperationId::new(),
-            checkpoint_input("session-a", "run", 1, store.availability_epoch().unwrap(), vec![raw.clone(), note.clone()]),
+            checkpoint_input("session-a", "run", 3, store.availability_epoch().unwrap(), vec![raw.clone(), note.clone()]),
         )
         .unwrap()
         .pin;
-    let derived = store.memory.save_object(OperationId::new(), object(&kind, &checkpoint, "checkpoint-derived detail")).unwrap().pin;
-    let changed = store.memory.revise_object(OperationId::new(), note.clone(), object(&kind, &raw, "revised conclusion")).unwrap().pin;
+    let derived = record_in(&store, "session-a", "derived", "note-derived detail", vec![note.clone()]);
+    let rooted = record_in(&store, "session-a", "rooted", "raw-derived detail", vec![raw.clone()]);
+    store.retract(OperationId::new(), note.clone()).unwrap();
 
-    assert!(store.validate_current(std::slice::from_ref(&checkpoint), None).is_err());
+    // A copy of a retracted record stays readable but is no longer current.
     assert!(store.validate_current(std::slice::from_ref(&derived), None).is_err());
-    assert!(store.read(&checkpoint).is_ok());
     assert!(store.read(&derived).is_ok());
+    // A summary may carry the retracted text, so every older checkpoint is withdrawn.
+    assert!(store.validate_current(std::slice::from_ref(&checkpoint), None).is_err());
+    assert!(matches!(store.read(&checkpoint), Err(ContextError::Unavailable(_))));
 
-    // Copying historical object & type pins succeeds; purging object blocks its copy, while type copy remains readable.
+    // Copying a retracted record still succeeds; purging it blocks its copy, while another copy remains readable.
     let mut copies = Vec::new();
-    for (i, original) in [&note, &kind].into_iter().enumerate() {
+    for (i, original) in [&note, &other].into_iter().enumerate() {
         let payload = store.read_payload(original, 0, MAX_RECORD_BYTES).unwrap().bytes;
         let mut input = history_input("snapshot-session", &format!("copy-{i}"));
         input.kind = HistoryKind::Notice;
@@ -1069,18 +554,20 @@ fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
     drop(store);
     drop(db);
     let db = Database::open(&path).unwrap();
-    let store = Stores::new(&db, access("owner"));
-    for pin in [&checkpoint, &derived, &copies[0].0, &copies[1].0] {
+    let store = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
+    for pin in [&derived, &rooted, &copies[0].0, &copies[1].0] {
         assert!(store.read(pin).is_ok());
     }
-    db.context(ContextAccess::new("owner", Actor::User)).unwrap().purge(OperationId::new(), changed).unwrap();
-    assert!(matches!(store.read(&note), Err(ContextError::Unavailable(_))));
-    assert!(matches!(store.read(&copies[0].0), Err(ContextError::Unavailable(_))));
+    let retracted = store.head(&note.record).unwrap().pin;
+    store.purge(OperationId::new(), retracted).unwrap();
+    for pin in [&note, &derived, &copies[0].0] {
+        assert!(matches!(store.read(pin), Err(ContextError::Unavailable(_))));
+    }
     assert_eq!(store.read_payload(&copies[1].0, 0, MAX_RECORD_BYTES).unwrap().bytes, copies[1].1);
 
     let mut blocked = history_input("snapshot-session", "copy-after-purge");
     blocked.kind = HistoryKind::Notice;
-    blocked.sources = vec![note.clone(), kind];
+    blocked.sources = vec![note.clone(), other];
     blocked.expected_sequence = Some(2);
     let op = OperationId::new();
     assert!(matches!(
@@ -1089,11 +576,10 @@ fn live_revision_keeps_historical_snapshots_and_old_copies_until_purge() {
     ));
     assert!(store.operation_receipt(op).unwrap().is_none());
 
-    // Purging root source hides checkpoint + derived record too.
-    db.context(ContextAccess::new("owner", Actor::User)).unwrap().purge(OperationId::new(), raw).unwrap();
-    for pin in [&checkpoint, &derived] {
-        assert!(matches!(store.read(pin), Err(ContextError::Unavailable(_))));
-    }
+    // Purging the root source hides what was copied from it.
+    assert!(store.read(&rooted).is_ok());
+    store.purge(OperationId::new(), raw).unwrap();
+    assert!(matches!(store.read(&rooted), Err(ContextError::Unavailable(_))));
 }
 
 #[test]
@@ -1101,7 +587,7 @@ fn current_sources_guard_blocks_retraction_and_enforces_epoch_and_bounds() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::create(dir.path().join("context")).unwrap());
     let user = ContextAccess::new("owner", Actor::User);
-    let context = Stores::new(&db, user.clone());
+    let context = db.context(user.clone()).unwrap();
     let pin = source(&context, "request", "source");
     let guard = context.validate_current_guard(std::slice::from_ref(&pin), None, Some(0)).unwrap();
     assert_eq!(guard.availability_epoch(), 0);
@@ -1111,7 +597,7 @@ fn current_sources_guard_blocks_retraction_and_enforces_epoch_and_bounds() {
     let other_db = db.clone();
     let other_pin = pin.clone();
     let thread = std::thread::spawn(move || {
-        let context = Stores::new(&other_db, user);
+        let context = other_db.context(user).unwrap();
         started_tx.send(()).unwrap();
         done_tx.send(context.retract(OperationId::new(), other_pin)).unwrap();
     });
@@ -1130,7 +616,7 @@ fn current_sources_guard_blocks_retraction_and_enforces_epoch_and_bounds() {
     thread.join().unwrap();
     assert!(state.get("approval", "accepted").unwrap().is_some());
 
-    let other = Stores::new(&db, access("another-owner"));
+    let other = db.context(access("another-owner")).unwrap();
     assert!(matches!(other.validate_current_guard(std::slice::from_ref(&pin), None, None), Err(ContextError::AccessDenied)));
     assert!(matches!(context.validate_current_guard(std::slice::from_ref(&pin), None, None), Err(ContextError::Unavailable(_))));
     assert!(matches!(
@@ -1141,39 +627,6 @@ fn current_sources_guard_blocks_retraction_and_enforces_epoch_and_bounds() {
         context.validate_current_guard(&vec![pin; MAX_CONTEXT_SOURCES + 1], None, None),
         Err(ContextError::BudgetExceeded)
     ));
-}
-
-#[test]
-fn tight_budget_keeps_rare_evidence_in_english_and_chinese() {
-    let temp = tempfile::tempdir().unwrap();
-    let db = open_fresh(&temp, "context");
-    let store = Stores::new(&db, access("owner"));
-    let src = source(&store, "original", "项目需要考虑交易日窗口。");
-    let kind = def_type(&store, "决策");
-    for _ in 0..5 {
-        store.memory.save_object(OperationId::new(), object(&kind, &src, "alpha 项目")).unwrap();
-    }
-    let text = format!("alpha zircon 默认使用交易日窗口 锆石 {}", "data ".repeat(5000));
-    let target = store.memory.save_object(OperationId::new(), object(&kind, &src, &text)).unwrap().pin;
-    for text in ["alpha zircon", "交易日 锆石"] {
-        let broad = query(text);
-        assert_eq!(store.memory.recall(broad.clone()).unwrap().hits[0].record.header.pin, target);
-        let mut tight = broad;
-        tight.budget.max_candidates = 2;
-        let result = store.memory.recall(tight.clone()).unwrap();
-        assert!(result.truncated);
-        assert_eq!(result.candidates_examined, 2);
-        assert!(result.hits.iter().any(|h| h.record.header.pin == target));
-        let previews = store.memory.recall_previews(tight, 1024).unwrap();
-        assert!(serde_json::to_vec(&previews).unwrap().len() <= 1024);
-        let hit = previews.iter().find(|h| h.pin == target).unwrap();
-        assert!(hit.truncated);
-        assert_eq!(hit.sources, vec![src.clone()]);
-        assert_eq!(
-            store.read(&hit.pin).unwrap().header.payload.bytes,
-            store.read(&target).unwrap().header.payload.bytes
-        );
-    }
 }
 
 fn run_store<'a>(db: &'a Database, run: Option<&str>, parent: Option<&str>) -> ContextStore<'a> {
@@ -1547,7 +1000,7 @@ fn tick() {
 fn memories_take_only_history_sources_and_never_serve_as_one() {
     let temp = tempfile::tempdir().unwrap();
     let db = open_fresh(&temp, "memory-sources");
-    let stores = Stores::new(&db, access("owner"));
+    let stores = db.context(access("owner")).unwrap();
     let said = record_in(&stores, "chat", "said", "I live in Lisbon", Vec::new());
     let fetched = tool_result(&stores, "chat", "fetch", "Lisbon is the capital of Portugal");
 
@@ -1575,10 +1028,14 @@ fn memories_take_only_history_sources_and_never_serve_as_one() {
     ] {
         assert!(matches!(stores.save_memory(OperationId::new(), bad), Err(ContextError::InvalidInput(_))));
     }
-    let ty = def_type(&stores, "note");
-    let note = stores.memory.save_object(OperationId::new(), object(&ty, &said, "a note")).unwrap().pin;
+    let position = stores.history_position("chat").unwrap();
+    let epoch = stores.availability_epoch().unwrap();
+    let summary = stores
+        .save_checkpoint(OperationId::new(), checkpoint_input("chat", "run", position, epoch, vec![said.clone()]))
+        .unwrap()
+        .pin;
     assert!(matches!(
-        stores.save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "from an object", vec![note])),
+        stores.save_memory(OperationId::new(), distilled(MemoryClass::Knowledge, "from a checkpoint", vec![summary])),
         Err(ContextError::InvalidInput(_))
     ));
 
@@ -1589,10 +1046,6 @@ fn memories_take_only_history_sources_and_never_serve_as_one() {
     let position = stores.history_position("chat").unwrap();
     assert!(matches!(
         stores.save_checkpoint(OperationId::new(), checkpoint_input("chat", "run", position, epoch, vec![personal.clone()])),
-        Err(ContextError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        stores.memory.save_object(OperationId::new(), object(&ty, &personal, "from a memory")),
         Err(ContextError::InvalidInput(_))
     ));
     // The generic record lifecycle does not apply to memories.
@@ -1755,7 +1208,7 @@ fn a_memory_outlives_its_expired_source_and_dies_with_any_purged_one() {
 fn knowledge_matches_rank_by_terms_and_fit_the_byte_budget() {
     let temp = tempfile::tempdir().unwrap();
     let db = open_fresh(&temp, "memory-match");
-    let stores = Stores::new(&db, access("owner"));
+    let stores = db.context(access("owner")).unwrap();
     let page = tool_result(&stores, "chat", "fetch", "rust notes");
     let save = |class, text: &str| stores.save_memory(OperationId::new(), distilled(class, text, vec![page.clone()]));
     let both = save(MemoryClass::Knowledge, "Rust ownership moves values").unwrap().pin;
@@ -1783,13 +1236,11 @@ fn knowledge_matches_rank_by_terms_and_fit_the_byte_budget() {
     stores.retire_memory(OperationId::new(), &one.record, None).unwrap();
     assert_eq!(found("lifetimes", 1024), Vec::<RecordPin>::new());
 
-    // The old recall shares the lexical stream and leaves memories out.
-    let ty = def_type(&stores, "note");
-    let note = stores.memory.save_object(OperationId::new(), object(&ty, &page, "rust ownership note")).unwrap().pin;
-    let mut seeded = query("rust ownership");
-    seeded.seeds = vec![both.record.clone()];
-    let recalled = stores.memory.recall(seeded).unwrap();
-    assert_eq!(recalled.hits.iter().map(|h| h.record.header.pin.clone()).collect::<Vec<_>>(), vec![note]);
+    // Chinese text matches by single characters and pairs, with no spaces between words.
+    let window = save(MemoryClass::Knowledge, "项目默认使用交易日窗口").unwrap().pin;
+    assert_eq!(found("交易日", 1024), vec![window.clone()]);
+    assert_eq!(found("什么是交易日窗口", 1024), vec![window]);
+    assert!(found("锆石", 1024).is_empty());
 }
 
 #[test]

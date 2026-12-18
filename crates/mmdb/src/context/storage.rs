@@ -1,12 +1,10 @@
-use crate::{Actor, EraId, OperationId, RecordState, Scope, TemporalFacts};
+use crate::{OperationId, RecordState, Scope, TemporalFacts};
 use super::*;
 use crate::record_table::{Head, RecordKey};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use ulid::Ulid;
 
-pub(crate) const TAG_TYPE_NAME: u8 = 1;
-pub(crate) const TAG_ACTION_NAME: u8 = 2;
 pub(crate) const TAG_OPERATION: u8 = 3;
 pub(crate) const TAG_HISTORY_ORDER: u8 = 4;
 pub(crate) const TAG_HISTORY_HEAD: u8 = 5;
@@ -28,9 +26,9 @@ pub(crate) const TAG_MEMORY_SOURCE_SESSION: u8 = 19;
 pub(crate) const TAG_MEMORY_ORDER: u8 = 20;
 
 #[derive(Clone, Copy)]
-pub(crate) enum EvidenceView<'a> {
+pub(crate) enum EvidenceView {
     Historical,
-    Current { revising: Option<&'a ContextRef> },
+    Current,
 }
 
 pub(crate) fn validate_name(value: &str, label: &str) -> ContextResult<()> {
@@ -63,13 +61,6 @@ pub(crate) fn meta_key(tag: u8, rest: &[u8]) -> Vec<u8> {
     key
 }
 
-pub(crate) fn name_key(tag: u8, owner: &str, scope: &Scope, name: &str) -> ContextResult<Vec<u8>> {
-    let mut key = meta_key(tag, &owner_key(owner));
-    segment(&mut key, &encode(scope)?);
-    segment(&mut key, name.as_bytes());
-    Ok(key)
-}
-
 pub(crate) fn session_key(owner: &str, session: &str) -> Vec<u8> {
     let mut key = owner_key(owner);
     segment(&mut key, session.as_bytes());
@@ -90,21 +81,10 @@ pub(crate) fn operation_key(owner: &str, operation: OperationId) -> Vec<u8> {
 
 pub(crate) fn kind_byte(kind: RecordKind) -> u8 {
     match kind {
-        RecordKind::Type => 0,
-        RecordKind::Object => 1,
-        RecordKind::Relation => 2,
         RecordKind::History => 3,
         RecordKind::Checkpoint => 4,
-        RecordKind::Action => 5,
         RecordKind::Memory => 6,
     }
-}
-
-pub(crate) fn record_key(record: &ContextRef) -> Vec<u8> {
-    let mut key = owner_key(&record.owner);
-    key.push(kind_byte(record.kind));
-    key.extend_from_slice(&record.id.0.to_be_bytes());
-    key
 }
 
 pub(crate) fn table_key(record: &ContextRef) -> RecordKey {
@@ -124,30 +104,6 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> ContextResult<T> {
 
 pub(crate) fn encode<T: Serialize>(value: &T) -> ContextResult<Vec<u8>> {
     Ok(serde_json::to_vec(value)?)
-}
-
-pub(crate) fn parse_kind_cursor(
-    era: EraId,
-    owner: &str,
-    kind: RecordKind,
-    prefix_len: usize,
-    key: &[u8],
-    label: &str,
-) -> ContextResult<ContextRef> {
-    if key.len() != prefix_len + 16 {
-        return Err(ContextError::Corrupt(format!("invalid {label} index")));
-    }
-    let id = u128::from_be_bytes(
-        key[prefix_len..]
-            .try_into()
-            .map_err(|_| ContextError::Corrupt(format!("invalid {label} identity")))?,
-    );
-    Ok(ContextRef {
-        era,
-        owner: owner.to_string(),
-        kind,
-        id: ulid::Ulid(id),
-    })
 }
 
 pub(crate) fn paginate_prefix<K, T>(
@@ -231,13 +187,11 @@ impl ContextStore<'_> {
         &self,
         pin: RecordPin,
         scope: Scope,
-        type_pin: Option<RecordPin>,
         sources: Vec<RecordPin>,
         information: InformationKind,
         temporal: TemporalFacts,
         bytes: u64,
         digest: [u8; 32],
-        endpoints: Option<Endpoints>,
         history: Option<HistoryEntry>,
         checkpoint: Option<CheckpointMetadata>,
     ) -> RecordHeader {
@@ -245,7 +199,6 @@ impl ContextStore<'_> {
             pin: pin.clone(),
             scope,
             state: RecordState::Active,
-            type_pin,
             sources,
             provenance: self.provenance(),
             information,
@@ -256,55 +209,9 @@ impl ContextStore<'_> {
                 bytes,
                 digest,
             },
-            endpoints,
             history,
             checkpoint,
         }
-    }
-
-    pub(crate) fn paginate_kind<T>(
-        &self,
-        kind: RecordKind,
-        limit: usize,
-        after: Option<&ContextRef>,
-        label: &str,
-        mut visit: impl FnMut(RecordHeader) -> ContextResult<Option<T>>,
-    ) -> ContextResult<(Vec<T>, Option<ContextRef>)> {
-        let prefix = RecordKey::scoped_prefix(&self.access.owner, kind_byte(kind));
-        let start = if let Some(after) = after {
-            self.check_ref(after)?;
-            if after.kind != kind {
-                return Err(ContextError::InvalidInput(format!(
-                    "{label} cursor has the wrong family"
-                )));
-            }
-            table_key(after).into_bytes()
-        } else {
-            prefix.clone()
-        };
-        paginate_prefix(
-            &self.db.records.heads,
-            &prefix,
-            start,
-            after.is_some(),
-            limit,
-            &format!("{label} page limit must be 1..=100"),
-            |key, _| {
-                parse_kind_cursor(
-                    self.db.era_id,
-                    &self.access.owner,
-                    kind,
-                    prefix.len(),
-                    key,
-                    label,
-                )
-            },
-            |reference, _| match self.head_locked(reference) {
-                Ok(header) => visit(header),
-                Err(ContextError::AccessDenied) => Ok(None),
-                Err(e) => Err(e),
-            },
-        )
     }
 
     pub(crate) fn head_locked(&self, record: &ContextRef) -> ContextResult<RecordHeader> {
@@ -350,7 +257,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn available_locked(&self, pin: &RecordPin, active: bool) -> ContextResult<bool> {
         let view = if active {
-            EvidenceView::Current { revising: None }
+            EvidenceView::Current
         } else {
             EvidenceView::Historical
         };
@@ -367,7 +274,7 @@ impl ContextStore<'_> {
     pub(crate) fn available_walk(
         &self,
         pin: &RecordPin,
-        view: EvidenceView<'_>,
+        view: EvidenceView,
         depth: usize,
         count: &mut usize,
         path: &mut BTreeSet<RecordPin>,
@@ -378,9 +285,7 @@ impl ContextStore<'_> {
         if depth > 32 || *count > 4096 {
             return Err(ContextError::BudgetExceeded);
         }
-        if matches!(view, EvidenceView::Current { revising: Some(r) } if *r == pin.record)
-            || !path.insert(pin.clone())
-        {
+        if !path.insert(pin.clone()) {
             return Ok(false);
         }
         // Only cache successful, acyclic walks at the same remaining depth.
@@ -405,14 +310,12 @@ impl ContextStore<'_> {
         let head = self.head_locked(&pin.record)?;
         if pin.record.kind == RecordKind::Memory {
             path.remove(pin);
-            let current = matches!(view, EvidenceView::Current { .. });
+            let current = matches!(view, EvidenceView::Current);
             return self.memory_available_locked(&header, &head, current);
         }
         if let Some(checkpoint) = &header.checkpoint {
             let stale = match view {
-                // This transaction advances the epoch that made the checkpoint current.
-                EvidenceView::Current { revising: Some(_) } => true,
-                EvidenceView::Current { revising: None } => {
+                EvidenceView::Current => {
                     self.availability_epoch_locked()? != checkpoint.availability_epoch
                 }
                 EvidenceView::Historical => {
@@ -438,7 +341,7 @@ impl ContextStore<'_> {
         }
         if head.state == RecordState::Purged
             || header.state == RecordState::Purged
-            || (matches!(view, EvidenceView::Current { .. })
+            || (matches!(view, EvidenceView::Current)
                 && (head.state != RecordState::Active
                     || head.pin.revision != pin.revision
                     || header.state != RecordState::Active))
@@ -459,23 +362,17 @@ impl ContextStore<'_> {
         Ok(true)
     }
 
-    pub(crate) fn validate_sources(
+    /// A checkpoint summarizes what its sources say now, so each must be current.
+    pub(crate) fn validate_current_sources(
         &self,
         scope: &Scope,
         sources: &[RecordPin],
-        information: InformationKind,
-        revising: Option<&ContextRef>,
     ) -> ContextResult<()> {
-        if information == InformationKind::Instruction
-            && !matches!(self.access.actor, Actor::User | Actor::Operator)
-        {
-            return Err(ContextError::AccessDenied);
-        }
-        self.check_sources_walk(scope, sources, EvidenceView::Current { revising })
+        self.check_sources_walk(scope, sources, EvidenceView::Current)
     }
 
-    /// Original snapshots may copy a historical version or a type descriptor.
-    /// They retain its exact pin; purge still invalidates every copied payload.
+    /// Original snapshots may copy a historical version. They retain its exact
+    /// pin; purge still invalidates every copied payload.
     pub(crate) fn validate_history_sources(
         &self,
         scope: &Scope,
@@ -488,7 +385,7 @@ impl ContextStore<'_> {
         &self,
         scope: &Scope,
         sources: &[RecordPin],
-        view: EvidenceView<'_>,
+        view: EvidenceView,
     ) -> ContextResult<()> {
         self.check_scope(scope)?;
         let is_history = matches!(view, EvidenceView::Historical);
@@ -511,22 +408,11 @@ impl ContextStore<'_> {
             if source.record.kind == RecordKind::Memory {
                 return Err(ContextError::InvalidInput("a memory is never a source".into()));
             }
-            if !is_history && source.record.kind == RecordKind::Type {
-                return Err(ContextError::InvalidInput(
-                    "type definitions are not observation sources".into(),
-                ));
-            }
             let header = self.header_locked(source)?;
             if header.scope != *scope && header.scope != Scope::Personal {
                 return Err(ContextError::AccessDenied);
             }
             if !self.available_walk(source, view, 1, &mut count, &mut path, &mut memo)? {
-                if matches!(view, EvidenceView::Current { revising: Some(_) }) {
-                    return Err(ContextError::InvalidInput(
-                        "revision sources must be available and cannot depend on the revised record"
-                            .into(),
-                    ));
-                }
                 return Err(ContextError::Unavailable(source.record.clone()));
             }
         }
@@ -736,10 +622,6 @@ impl ContextStore<'_> {
         } else {
             let bytes = self.small_payload_locked(&header)?;
             match pin.record.kind {
-                RecordKind::Type => RecordBody::Type(decode(&bytes)?),
-                RecordKind::Object => RecordBody::Object(decode(&bytes)?),
-                RecordKind::Relation => RecordBody::Relation(decode(&bytes)?),
-                RecordKind::Action => RecordBody::Action(decode(&bytes)?),
                 RecordKind::Checkpoint => RecordBody::Checkpoint(decode(&bytes)?),
                 RecordKind::Memory => RecordBody::Memory(decode(&bytes)?),
                 RecordKind::History => unreachable!(),

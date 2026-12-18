@@ -62,8 +62,6 @@ pub enum ContextError {
     AvailabilityConflict { expected: u64, actual: u64 },
     #[error("history position conflict: expected {expected}, actual {actual}")]
     HistoryConflict { expected: u64, actual: u64 },
-    #[error("context type already has a different definition: {0}")]
-    TypeConflict(String),
     #[error("operation or event identity was reused with different content")]
     IdempotencyConflict,
     #[error("conversation turn rule: {0}")]
@@ -94,7 +92,6 @@ impl From<fjall::Error> for ContextError {
 pub type ContextResult<T> = Result<T, ContextError>;
 
 pub(crate) struct ContextPartitions {
-    pub(crate) adjacency: PartitionHandle,
     pub(crate) meta: PartitionHandle,
     #[cfg(test)]
     pub(crate) fail_commit_ack: std::sync::atomic::AtomicBool,
@@ -102,10 +99,8 @@ pub(crate) struct ContextPartitions {
 
 impl ContextPartitions {
     pub(crate) fn open(keyspace: &Keyspace) -> database::Result<Self> {
-        let p = |name| open_partition(keyspace, name);
         Ok(Self {
-            adjacency: p("context_adjacency_v1")?,
-            meta: p("context_meta_v1")?,
+            meta: open_partition(keyspace, "context_meta_v1")?,
             #[cfg(test)]
             fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
         })

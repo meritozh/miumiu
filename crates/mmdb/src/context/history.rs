@@ -245,13 +245,11 @@ impl ContextStore<'_> {
         let mut header = self.build_header(
             pin.clone(),
             input.scope.clone(),
-            None,
             call_sources,
             InformationKind::Observation,
             TemporalFacts::observed_at(input.occurred_at_ms),
             length,
             payload_digest,
-            None,
             Some(history),
             None,
         );

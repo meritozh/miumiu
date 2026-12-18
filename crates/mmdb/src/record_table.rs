@@ -4,9 +4,6 @@ use fjall::{Batch, Keyspace, PartitionHandle};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use ulid::Ulid;
 
-const CONTEXT: u8 = 0;
-const EVIDENCE_MEMORY: u8 = 1;
-
 /// A record identity in the database's common revision, head and payload tables.
 pub(crate) struct RecordKey(Vec<u8>);
 
@@ -18,21 +15,11 @@ impl RecordKey {
     }
 
     pub(crate) fn scoped_prefix(owner: &str, family: u8) -> Vec<u8> {
-        let mut key = vec![CONTEXT];
+        let mut key = Vec::new();
         key.extend_from_slice(&(owner.len() as u32).to_be_bytes());
         key.extend_from_slice(owner.as_bytes());
         key.push(family);
         key
-    }
-
-    pub(crate) fn operator(family: u8, id: Ulid) -> Self {
-        let mut key = Self::operator_prefix(family).to_vec();
-        key.extend_from_slice(&id.0.to_be_bytes());
-        Self(key)
-    }
-
-    pub(crate) fn operator_prefix(family: u8) -> [u8; 2] {
-        [EVIDENCE_MEMORY, family]
     }
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {

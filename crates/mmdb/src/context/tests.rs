@@ -1,8 +1,6 @@
-use crate::memory::{MemoryQuery, RecallBudget};
-use crate::{Actor, OperationId, RecordState, Scope, TemporalFacts};
+use crate::{Actor, OperationId, RecordState, Scope};
 use super::*;
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput {
@@ -18,27 +16,6 @@ fn history_input(session: &str, event: &str, kind: HistoryKind) -> HistoryInput 
         occurred_at_ms: 1,
         expected_sequence: None,
     }
-}
-
-fn def(store: &crate::memory::ScopedMemory<'_>, name: &str, kind: TypeKind) -> RecordPin {
-    store
-        .define_type(
-            OperationId::new(),
-            TypeDefinition {
-                name: name.into(),
-                scope: Scope::Personal,
-                kind,
-                properties: BTreeMap::from([(
-                    "text".into(),
-                    PropertyDefinition {
-                        value_type: PropertyType::Text,
-                        required: false,
-                    },
-                )]),
-            },
-        )
-        .unwrap()
-        .pin
 }
 
 #[test]
@@ -91,97 +68,6 @@ fn checksum_failure_is_reported_instead_of_returning_modified_source_bytes() {
         store.read_payload(&receipt.pin, 0, 32),
         Err(ContextError::Corrupt(_))
     ));
-}
-
-#[test]
-fn rebuilding_postings_and_adjacency_from_heads_keeps_ranked_pins_and_paths() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::create(dir.path().join("context")).unwrap();
-    let access = ContextAccess::new("owner", Actor::User);
-    let store = db.context(access.clone()).unwrap();
-    let memory = db.memory().scoped(access).unwrap();
-    let ty = def(&memory, "fact", TypeKind::Object);
-    let rel_ty = def(
-        &memory,
-        "near",
-        TypeKind::Relation {
-            from_types: Vec::new(),
-            to_types: Vec::new(),
-        },
-    );
-    let root = store
-        .append_history(
-            OperationId::new(),
-            history_input("chat", "original", HistoryKind::UserMessage),
-            b"source".as_slice(),
-        )
-        .unwrap()
-        .pin;
-    let obj = |text| ObjectInput {
-        type_pin: ty.clone(),
-        scope: Scope::Personal,
-        properties: BTreeMap::from([("text".into(), json!(text))]),
-        sources: vec![root.clone()],
-        information: InformationKind::Inference,
-        temporal: TemporalFacts::observed_at(10),
-    };
-    let a = memory.save_object(OperationId::new(), obj("old token")).unwrap().pin;
-    let a = memory.revise_object(OperationId::new(), a, obj("zircon")).unwrap().pin;
-    let b = memory.save_object(OperationId::new(), obj("neighbor")).unwrap().pin;
-    let edge = memory
-        .save_relation(
-            OperationId::new(),
-            RelationInput {
-                type_pin: rel_ty,
-                scope: Scope::Personal,
-                from: a.record.clone(),
-                to: b.record.clone(),
-                properties: BTreeMap::new(),
-                sources: vec![root],
-                information: InformationKind::Inference,
-                temporal: TemporalFacts::observed_at(10),
-            },
-        )
-        .unwrap()
-        .pin;
-    let query = MemoryQuery {
-        text: "zircon".into(),
-        seeds: vec![],
-        valid_at_ms: None,
-        budget: RecallBudget::default(),
-    };
-    let result = || {
-        memory
-            .recall(query.clone())
-            .unwrap()
-            .hits
-            .into_iter()
-            .map(|h| (h.record.header.pin, h.path))
-            .collect::<Vec<_>>()
-    };
-    let before = result();
-    assert!(before.contains(&(b.clone(), vec![edge.clone()])));
-
-    let mut clear = store.db.durable_batch();
-    store.db.search.clear(&mut clear).unwrap();
-    for entry in store.parts.adjacency.iter() {
-        clear.remove(&store.parts.adjacency, entry.unwrap().0);
-    }
-    clear.commit().unwrap();
-    assert!(result().is_empty());
-
-    let mut rebuild = store.db.durable_batch();
-    for pin in [a, b, edge] {
-        let record = store.read(&pin).unwrap();
-        let properties = match record.body {
-            RecordBody::Object(p) | RecordBody::Relation(p) => p,
-            _ => unreachable!(),
-        };
-        store.replace_postings(&mut rebuild, &record.header, Some(&properties)).unwrap();
-        store.replace_adjacency(&mut rebuild, None, &record.header).unwrap();
-    }
-    rebuild.commit().unwrap();
-    assert_eq!(before, result());
 }
 
 #[test]
@@ -368,12 +254,10 @@ fn database_era_and_digest_key_live_in_context_meta_and_survive_reopen() {
     // Chunk checksums are keyed by the digest key, so the read proves it survived.
     assert_eq!(store.read_payload(&pin, 0, 64).unwrap().bytes, b"kept bytes");
     assert!(store.parts.meta.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_some());
-    let old = crate::database::open_partition(
-        &store.db.keyspace,
-        crate::database::MEMORY_INDEX_PARTITION,
-    )
-    .unwrap();
-    assert!(old.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_none());
+    // The evidence-memory and ontology partitions are gone from the format.
+    for retired in ["memory_metadata_v1", "context_adjacency_v1", "artifact_snapshot_blobs_v1"] {
+        assert!(!store.db.keyspace.partition_exists(retired), "{retired}");
+    }
 }
 
 fn payload_chunks(store: &ContextStore<'_>, record: &ContextRef) -> usize {

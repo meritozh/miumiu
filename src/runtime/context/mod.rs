@@ -1,4 +1,4 @@
-//! Durable context coordination. mmdb owns history and ontology; the runtime
+//! Durable context coordination. mmdb owns history, checkpoints and memories; the runtime
 //! holds ephemeral execution state and caches, never a second history.
 mod direct_tool;
 pub(crate) use direct_tool::DirectToolRecord;
