@@ -343,3 +343,35 @@ fn topic_history_search_and_checkpoints_isolate_sibling_topics_and_survive_reope
     ));
     assert!(store.read(&b_pin).is_ok());
 }
+
+#[test]
+fn database_era_and_digest_key_live_in_context_meta_and_survive_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("content");
+    let (era, pin, digest_key) = {
+        let db = Database::create(&root).unwrap();
+        let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
+        let pin = store
+            .append_history(
+                OperationId::new(),
+                history_input("session", "kept", HistoryKind::UserMessage),
+                b"kept bytes".as_slice(),
+            )
+            .unwrap()
+            .pin;
+        (db.era_id(), pin, store.db.digest_key)
+    };
+    let db = Database::open(&root).unwrap();
+    assert_eq!(db.era_id(), era);
+    let store = db.context(ContextAccess::new("owner", Actor::System)).unwrap();
+    assert_eq!(store.db.digest_key, digest_key);
+    // Chunk checksums are keyed by the digest key, so the read proves it survived.
+    assert_eq!(store.read_payload(&pin, 0, 64).unwrap().bytes, b"kept bytes");
+    assert!(store.parts.meta.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_some());
+    let old = crate::database::open_partition(
+        &store.db.keyspace,
+        crate::database::MEMORY_INDEX_PARTITION,
+    )
+    .unwrap();
+    assert!(old.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_none());
+}

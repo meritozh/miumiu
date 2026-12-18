@@ -13,6 +13,8 @@ pub(crate) const TAG_HISTORY_HEAD: u8 = 5;
 pub(crate) const TAG_EVENT: u8 = 6;
 pub(crate) const TAG_CALL: u8 = 7;
 pub(crate) const TAG_RESULT: u8 = 8;
+/// The database's own era and digest key; `database.rs` owns its value.
+pub(crate) const TAG_DATABASE_METADATA: u8 = 9;
 pub(crate) const TAG_MESSAGE: u8 = 10;
 pub(crate) const TAG_CHECKPOINT: u8 = 11;
 pub(crate) const TAG_AVAILABILITY_EPOCH: u8 = 12;

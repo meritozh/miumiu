@@ -4530,7 +4530,7 @@ fn audit_key(event: &AuditEvent) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::{DatabaseMetadata, DATABASE_METADATA_KEY, MEMORY_INDEX_PARTITION};
+    use crate::database::{DatabaseMetadata, DATABASE_METADATA_KEY};
     use crate::store_format::{
         ResetPlan, ResetSafety, StoreEraId, StoreFormatError, StoreManifest, STORE_MANIFEST_FILE,
     };
@@ -4808,17 +4808,17 @@ mod tests {
         t.user_ev(10, "metadata");
         t.db.take();
         let ks = Config::new(&t.root).open().unwrap();
-        let indexes = open_partition(&ks, MEMORY_INDEX_PARTITION).unwrap();
-        indexes.insert([DATABASE_METADATA_KEY], encode(&DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
+        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        meta.insert(DATABASE_METADATA_KEY, encode(&DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] }).unwrap()).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
-        drop((indexes, ks));
+        drop((meta, ks));
         assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
 
         let ks = Config::new(&t.root).open().unwrap();
-        let indexes = open_partition(&ks, MEMORY_INDEX_PARTITION).unwrap();
-        indexes.remove([DATABASE_METADATA_KEY]).unwrap();
+        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        meta.remove(DATABASE_METADATA_KEY).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
-        drop((indexes, ks));
+        drop((meta, ks));
         assert!(matches!(Database::open(&t.root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata")));
     }
 

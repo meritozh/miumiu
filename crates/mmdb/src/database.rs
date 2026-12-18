@@ -1,3 +1,4 @@
+use crate::context::storage::TAG_DATABASE_METADATA;
 use crate::context::ContextPartitions;
 use crate::memory::MemoryStore;
 use crate::record_table::RecordTable;
@@ -13,10 +14,11 @@ use std::{fs, io, path::Path, sync::Arc};
 use ulid::Ulid;
 
 /// The on-disk format shared by Context and Memory.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v3";
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v4";
 
 pub(crate) const MEMORY_INDEX_PARTITION: &str = "memory_metadata_v1";
-pub(crate) const DATABASE_METADATA_KEY: u8 = 0x09;
+/// The database era and digest key, kept in `context_meta_v1`.
+pub(crate) const DATABASE_METADATA_KEY: [u8; 1] = [TAG_DATABASE_METADATA];
 
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
@@ -92,10 +94,10 @@ impl Database {
         let keyspace = Config::new(managed.canonical_root())
             .open()
             .map_err(|error| DatabaseError::Storage(error.to_string()))?;
-        let indexes = open_partition(&keyspace, MEMORY_INDEX_PARTITION)?;
+        let context = ContextPartitions::open(&keyspace)?;
         let metadata = load_or_create_metadata(
             &keyspace,
-            &indexes,
+            &context.meta,
             &outer_store_era_id,
             allow_metadata_initialization,
         )?;
@@ -105,7 +107,6 @@ impl Database {
                 metadata.store_era_id
             )));
         }
-        let context = ContextPartitions::open(&keyspace)?;
         let records = RecordTable::open(&keyspace)?;
         let search = SearchIndex::open(&keyspace, metadata.digest_key)?;
         let storage = Arc::new(Storage {
@@ -118,6 +119,7 @@ impl Database {
             write_lock: Mutex::new(()),
             _lease: lease,
         });
+        let indexes = open_partition(&storage.keyspace, MEMORY_INDEX_PARTITION)?;
         let memory = Arc::new(MemoryStore::open(storage.clone(), indexes)?);
         Ok(Self {
             storage,
@@ -157,12 +159,12 @@ fn storage_error(error: fjall::Error) -> DatabaseError {
 
 fn load_or_create_metadata(
     keyspace: &Keyspace,
-    indexes: &PartitionHandle,
+    meta: &PartitionHandle,
     outer_store_era_id: &str,
     allow_initialization: bool,
 ) -> Result<DatabaseMetadata> {
-    if let Some(metadata) = indexes
-        .get([DATABASE_METADATA_KEY])
+    if let Some(metadata) = meta
+        .get(DATABASE_METADATA_KEY)
         .map_err(storage_error)?
     {
         return Ok(serde_json::from_slice(&metadata)?);
@@ -182,11 +184,7 @@ fn load_or_create_metadata(
         digest_key,
     };
     let mut batch = keyspace.batch().durability(Some(PersistMode::SyncAll));
-    batch.insert(
-        indexes,
-        [DATABASE_METADATA_KEY],
-        serde_json::to_vec(&metadata)?,
-    );
+    batch.insert(meta, DATABASE_METADATA_KEY, serde_json::to_vec(&metadata)?);
     batch.commit().map_err(storage_error)?;
     Ok(metadata)
 }
