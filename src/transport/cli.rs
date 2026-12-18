@@ -50,8 +50,7 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: ServiceCommands,
     },
-    /// List, show, write, rewrite and forget memories; the evidence commands
-    /// (search..reset) stay until M3 removes the old store.
+    /// List, show, write, rewrite and forget memories.
     Memory {
         #[command(subcommand)]
         subcommand: MemoryCommands,
@@ -192,88 +191,6 @@ pub enum MemoryCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Recall native evidence and claims.
-    Search {
-        query: String,
-        #[arg(long, default_value = "10")]
-        limit: usize,
-        /// Emit the complete structured recall batch instead of a bounded terminal excerpt.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Preserve the user's exact assertion and an explicit personal claim.
-    Remember {
-        /// Stable ULID for safe retry after an unknown result.
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long, value_enum)]
-        domain: MemoryClaimDomainArg,
-        /// The user's original assertion, stored as immutable evidence.
-        evidence: String,
-        /// The claim proposition; defaults to the exact assertion.
-        #[arg(long)]
-        proposition: Option<String>,
-    },
-    /// Inspect one typed native record at its head or an exact revision.
-    Inspect {
-        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
-        record: String,
-        #[arg(long)]
-        revision: Option<u64>,
-    },
-    /// Supersede one active user claim with correction evidence.
-    Correct {
-        /// Stable ULID for safe retry after an unknown result.
-        #[arg(long)]
-        operation_id: String,
-        /// `claim:<ulid>`.
-        claim: String,
-        #[arg(long)]
-        expected_revision: u64,
-        /// The user's original correction text.
-        evidence: String,
-        #[arg(long)]
-        proposition: String,
-    },
-    /// CAS-retract one active typed record and invalidate dependants.
-    Retract {
-        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
-        record: String,
-        #[arg(long)]
-        expected_revision: u64,
-    },
-    /// Privacy purge with a durable preview/confirm token.
-    Purge {
-        #[command(subcommand)]
-        subcommand: MemoryPurgeCommands,
-    },
-    /// Attach structured feedback to one pinned recall case.
-    Feedback {
-        /// Stable ULID for safe retry after an unknown result.
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long)]
-        case_id: String,
-        #[arg(long)]
-        case_revision: u64,
-        #[arg(long, value_enum)]
-        kind: MemoryFeedbackKindArg,
-        /// Typed candidate record. Omit only for `missing-expected-record`.
-        #[arg(long, requires = "candidate_revision")]
-        candidate: Option<String>,
-        #[arg(long, requires = "candidate")]
-        candidate_revision: Option<u64>,
-    },
-    /// Resolve one evidence citation back to its exact local runtime source.
-    SourceExport {
-        /// `evidence:<ulid>`.
-        evidence: String,
-        /// New file path; existing files are never overwritten.
-        #[arg(long)]
-        output: String,
-    },
-    /// Reset the closed context store, including original history, after exact confirmation.
-    Reset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -291,33 +208,6 @@ impl From<MemoryClassArg> for miumiu_contracts::memory::MemoryClass {
             MemoryClassArg::Knowledge => Self::Knowledge,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MemoryClaimDomainArg {
-    Profile,
-    Preference,
-    Note,
-}
-
-#[derive(Subcommand)]
-pub enum MemoryPurgeCommands {
-    /// Preview exact-record payload removal and dependent invalidation.
-    Preview {
-        /// Typed id: evidence, claim, entity, relation, proposal, review, or artifact family.
-        record: String,
-    },
-    /// Commit a previously previewed exact-record purge.
-    Confirm { preview_token: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum MemoryFeedbackKindArg {
-    Relevant,
-    Irrelevant,
-    Outdated,
-    Unsafe,
-    MissingExpectedRecord,
 }
 
 #[derive(Subcommand)]
@@ -504,38 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn memory_commands_parse() {
-        assert!(matches!(
-            parse(&["miumiu", "memory", "search", "乌龙茶", "--limit", "3"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Search { query, limit: 3, json: false } } if query == "乌龙茶"
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "remember", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--domain", "preference", "I prefer tea", "--proposition", "The owner prefers tea"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Remember { domain: MemoryClaimDomainArg::Preference, evidence, proposition: Some(proposition), .. } } if evidence == "I prefer tea" && proposition == "The owner prefers tea"
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "correct", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Correct { expected_revision: 2, .. } }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "purge", "preview", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Purge { subcommand: MemoryPurgeCommands::Preview { .. } } }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "reset"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Reset }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--candidate-revision", "2"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Feedback { kind: MemoryFeedbackKindArg::Relevant, candidate_revision: Some(2), .. } }
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "memory", "source-export", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "canonical.txt"]).command,
-            Commands::Memory { subcommand: MemoryCommands::SourceExport { output, .. } } if output == "canonical.txt"
-        ));
-    }
-
-    #[test]
     fn session_purge_parses() {
         assert!(matches!(
             parse(&["miumiu", "session", "purge", "chat-1"]).command,
@@ -576,9 +434,15 @@ mod tests {
             &["miumiu", "memory", "artifacts", "snapshot-export", "artifact-snapshot:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "book.txt"],
             &["miumiu", "memory", "proposals", "list", "--queue", "awaiting-adjudication"],
             &["miumiu", "memory", "jobs", "retry", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "run-1", "--expected-revision", "4"],
-            &["miumiu", "memory", "remember", "--domain", "preference", "I prefer tea"],
-            &["miumiu", "memory", "correct", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"],
-            &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant", "--candidate", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            &["miumiu", "memory", "search", "乌龙茶"],
+            &["miumiu", "memory", "remember", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--domain", "preference", "I prefer tea"],
+            &["miumiu", "memory", "inspect", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            &["miumiu", "memory", "correct", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "2", "Correction text", "--proposition", "Replacement proposition"],
+            &["miumiu", "memory", "retract", "claim:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--expected-revision", "1"],
+            &["miumiu", "memory", "purge", "preview", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV"],
+            &["miumiu", "memory", "feedback", "--operation-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--case-revision", "1", "--kind", "relevant"],
+            &["miumiu", "memory", "source-export", "evidence:01ARZ3NDEKTSV4RRFFQ69G5FAV", "--output", "canonical.txt"],
+            &["miumiu", "memory", "reset"],
             &["miumiu", "evolution", "history"],
             &["miumiu", "evolution", "dream"],
             &["miumiu", "setup"],

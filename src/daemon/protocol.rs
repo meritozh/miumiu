@@ -24,11 +24,6 @@ pub use miumiu_contracts::daemon::{
 };
 pub use miumiu_contracts::log::RecentLogs;
 
-pub const MEMORY_CONTENT_DIGEST_HEADER: &str = "x-miumiu-content-digest";
-pub const MEMORY_SOURCE_SESSION_HEADER: &str = "x-miumiu-source-session";
-pub const MEMORY_SOURCE_RUN_HEADER: &str = "x-miumiu-source-run";
-pub const MEMORY_SOURCE_STATE_REVISION_HEADER: &str = "x-miumiu-source-state-revision";
-
 /// Transport budgets are independent of the size of durable originals.
 pub(crate) const MAX_SESSION_PAGE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_TRANSPORT_FIELD_BYTES: usize = 16 * 1024;

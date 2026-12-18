@@ -7,17 +7,11 @@ use anyhow::{Context, Result};
 use miumiu::agent::types::AgentEvent;
 use miumiu::daemon::{client as daemon_client, service};
 use miumiu::memory::paths::RuntimePaths;
-use miumiu::memory::reset::{commit_memory_reset, preview_memory_reset};
-use miumiu::memory::system::{
-    MemoryResponse, OperatorMemoryCommand, PurgeSelector, UserClaimDomain,
-};
 #[cfg(test)]
 use miumiu::runtime::config::load_daemon_config;
-use miumiu::runtime::memory_record::{parse_record_ref, record_ref_label};
 use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
-    McpCommands, MemoryClaimDomainArg, MemoryCommands, MemoryFeedbackKindArg, MemoryPurgeCommands,
-    ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
+    McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
 };
 use miumiu_contracts::memory::{
     EditMemoryRequest, ForgetMemoryQuery, MemoryClass, MemoryListQuery, MemoryOrigin, MemoryState,
@@ -26,7 +20,6 @@ use miumiu_contracts::memory::{
 #[cfg(test)]
 use mmdb::Database;
 use mmdb::OperationId;
-use mmdb::memory::{RecallCaseId, RecallFeedbackKind, RecordRef, RecordRevisionPin};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -342,62 +335,10 @@ fn run_config() -> Result<()> {
     Ok(())
 }
 
-fn print_recall_batch(batch: &miumiu::memory::system::MemoryRecallBatch, json: bool) -> Result<()> {
-    if json {
-        return print_json(batch);
-    }
-    if batch.hits.is_empty() {
-        println!("No matching memories found.");
-        return Ok(());
-    }
-    println!("recall-case:{}@{}", batch.case_id, batch.case_revision);
-    for hit in &batch.hits {
-        use miumiu::memory::system::MemoryRecallHit;
-        match hit {
-            MemoryRecallHit::Knowledge { preview } => println!(
-                "knowledge:{}@{} {}",
-                preview.pin.record.id,
-                preview.pin.revision,
-                terminal_safe_bounded(&preview.excerpt, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
-            ),
-            MemoryRecallHit::Evidence { citation: c } => {
-                println!(
-                    "{}@{} [{} term(s){}] {}",
-                    record_ref_label(c.record),
-                    c.revision,
-                    c.matched_term_count,
-                    if c.exact_match { ", exact" } else { "" },
-                    terminal_safe_bounded(&c.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
     let paths = resolve_paths();
     paths.bootstrap_directories()?;
-    if let MemoryCommands::Reset = &subcommand {
-        return run_memory_reset(&paths);
-    }
     let operator = daemon_client::DaemonClient::connect_or_start(&paths).await?;
-
-    macro_rules! expect_ref {
-        ($raw:expr, $var:ident, $err:literal) => {
-            match parse_record_ref(&$raw)? {
-                RecordRef::$var(id) => id,
-                _ => anyhow::bail!($err),
-            }
-        };
-    }
-    macro_rules! exec_op {
-        ($cmd:expr, $pat:pat => $body:expr, $msg:literal) => {{
-            let response = operator.execute_memory(&$cmd).await?;
-            let $pat = response else { anyhow::bail!($msg) };
-            $body
-        }};
-    }
 
     match subcommand {
         MemoryCommands::List { class, json } => list_memories(&operator, class.map(Into::into), json).await?,
@@ -426,132 +367,6 @@ async fn run_memory(subcommand: MemoryCommands) -> Result<()> {
             let cleared = operator.clear_memories().await?;
             println!("{} distilled memories forgotten", cleared.forgotten);
         }
-        MemoryCommands::Search { query, limit, json } => {
-            exec_op!(
-                OperatorMemoryCommand::Recall { query, limit },
-                MemoryResponse::Recall { batch } => print_recall_batch(&batch, json)?,
-                "native memory returned an unexpected recall response"
-            );
-        }
-        MemoryCommands::Remember { operation_id, domain, evidence, proposition } => {
-            let operation_id = parse_operation_id(&operation_id)?;
-            let observed_at_ms = operation_observed_at_ms(operation_id)?;
-            exec_op!(
-                OperatorMemoryCommand::RememberUserClaim {
-                    operation_id,
-                    domain: match domain {
-                        MemoryClaimDomainArg::Profile => UserClaimDomain::Profile,
-                        MemoryClaimDomainArg::Preference => UserClaimDomain::Preference,
-                        MemoryClaimDomainArg::Note => UserClaimDomain::Note,
-                    },
-                    proposition: proposition.unwrap_or_else(|| evidence.clone()),
-                    evidence_text: evidence,
-                    observed_at_ms,
-                },
-                MemoryResponse::Remembered { evidence_id, evidence_revision, claim_id, claim_revision } => {
-                    println!("operation:{operation_id}\nevidence:{evidence_id}@{evidence_revision}\nclaim:{claim_id}@{claim_revision}");
-                },
-                "native memory returned an unexpected remember response"
-            );
-        }
-        MemoryCommands::Inspect { record, revision } => {
-            let record = parse_record_ref(&record)?;
-            exec_op!(
-                OperatorMemoryCommand::Inspect { record, revision },
-                MemoryResponse::Inspected { record } => print_json(&record)?,
-                "native memory returned an unexpected inspect response"
-            );
-        }
-        MemoryCommands::Correct { operation_id, claim, expected_revision, evidence, proposition } => {
-            let operation_id = parse_operation_id(&operation_id)?;
-            let observed_at_ms = operation_observed_at_ms(operation_id)?;
-            let claim_id = expect_ref!(claim, Claim, "correction target must use claim:<ulid>");
-            exec_op!(
-                OperatorMemoryCommand::CorrectUserClaim {
-                    operation_id, claim_id, expected_revision, evidence_text: evidence, replacement_proposition: proposition, observed_at_ms,
-                },
-                MemoryResponse::Corrected {
-                    correction_evidence_id, superseded_claim_id, superseded_claim_revision,
-                    replacement_claim_id, replacement_claim_revision, supersedes_relation_id,
-                    supersedes_relation_revision, invalidation_count,
-                } => {
-                    println!("operation:{operation_id}");
-                    println!("evidence:{correction_evidence_id}@1");
-                    println!("claim:{superseded_claim_id}@{superseded_claim_revision} superseded");
-                    println!("claim:{replacement_claim_id}@{replacement_claim_revision} active");
-                    println!("relation:{supersedes_relation_id}@{supersedes_relation_revision} supersedes");
-                    println!("invalidated dependants: {invalidation_count}");
-                },
-                "native memory returned an unexpected correction response"
-            );
-        }
-        MemoryCommands::Retract { record, expected_revision } => {
-            let record = parse_record_ref(&record)?;
-            exec_op!(
-                OperatorMemoryCommand::Retract { record, expected_revision },
-                MemoryResponse::Retraction { record, revision } => println!("{}@{revision} retracted", record_ref_label(record)),
-                "native memory returned an unexpected retraction response"
-            );
-        }
-        MemoryCommands::Purge { subcommand } => match subcommand {
-            MemoryPurgeCommands::Preview { record } => {
-                let record = parse_record_ref(&record)?;
-                exec_op!(
-                    OperatorMemoryCommand::PreviewPurge { selector: PurgeSelector::Record { record } },
-                    MemoryResponse::PurgePreview { preview_token, target, payloads_to_make_unavailable, invalidation_count, expires_at_ms } => {
-                        println!("target: {}", record_ref_label(target));
-                        println!("payloads made unavailable: {payloads_to_make_unavailable}");
-                        println!("dependants invalidated: {invalidation_count}");
-                        println!("expires at (unix ms): {expires_at_ms}");
-                        println!("confirm with: miumiu memory purge confirm {preview_token}");
-                    },
-                    "native memory returned an unexpected purge preview response"
-                );
-            }
-            MemoryPurgeCommands::Confirm { preview_token } => {
-                exec_op!(
-                    OperatorMemoryCommand::ConfirmPurge { preview_token },
-                    MemoryResponse::PurgeCommitted { target, invalidated_count, payloads_made_unavailable } => {
-                        println!("{} payload unavailable", record_ref_label(target));
-                        println!("payloads made unavailable: {payloads_made_unavailable}");
-                        println!("dependants invalidated: {invalidated_count}");
-                    },
-                    "native memory returned an unexpected purge response"
-                );
-            }
-        },
-        MemoryCommands::Feedback { operation_id, case_id, case_revision, kind, candidate, candidate_revision } => {
-            let operation_id = parse_operation_id(&operation_id)?;
-            let recall_case_id = RecallCaseId(parse_ulid(&case_id, "recall case")?);
-            let candidate = match (candidate, candidate_revision) {
-                (Some(record), Some(revision)) => Some(RecordRevisionPin { record: parse_record_ref(&record)?, revision }),
-                (None, None) => None,
-                _ => anyhow::bail!("candidate and candidate-revision must be supplied together"),
-            };
-            let kind = match kind {
-                MemoryFeedbackKindArg::Relevant => RecallFeedbackKind::Relevant,
-                MemoryFeedbackKindArg::Irrelevant => RecallFeedbackKind::Irrelevant,
-                MemoryFeedbackKindArg::Outdated => RecallFeedbackKind::Outdated,
-                MemoryFeedbackKindArg::Unsafe => RecallFeedbackKind::Unsafe,
-                MemoryFeedbackKindArg::MissingExpectedRecord => RecallFeedbackKind::MissingExpectedRecord,
-            };
-            exec_op!(
-                OperatorMemoryCommand::RecordRecallFeedback { operation_id, recall_case_id, recall_case_revision: case_revision, candidate, kind },
-                MemoryResponse::RecallFeedbackRecorded { feedback } => print_json(&feedback)?,
-                "native memory returned an unexpected feedback response"
-            );
-        }
-        MemoryCommands::SourceExport { evidence, output } => {
-            let evidence_id = expect_ref!(evidence, Evidence, "source export requires evidence:<ulid>");
-            let receipt = operator.download_evidence_source(evidence_id, Path::new(&output)).await?;
-            println!(
-                "wrote {} verified canonical bytes from {} / {} to {output}",
-                receipt.byte_len,
-                receipt.source_session_id.as_deref().unwrap_or("unknown-session"),
-                receipt.source_run_id.as_deref().unwrap_or("unknown-run")
-            );
-        }
-        MemoryCommands::Reset => unreachable!(),
     }
     Ok(())
 }
@@ -663,45 +478,6 @@ async fn purge_session(client: &daemon_client::DaemonClient, session: &str, yes:
     Ok(())
 }
 
-fn run_memory_reset(paths: &RuntimePaths) -> Result<()> {
-    ensure_memory_cli_database_available(paths)?;
-    let workspace_roots = vec![std::env::current_dir()?];
-    let preview = preview_memory_reset(paths, &workspace_roots)?;
-    println!(
-        "This resets the full context store, including original conversation and tool history. Execution identities and effect states remain in runtime state.\ntarget: {}\nold era: {}\nnew era: {}\nentries: {}\nfile bytes: {}\nexpires at (unix ms): {}\nThe old era will be quarantined beside the new store and will not be deleted automatically.\nconfirmation digest: {}",
-        preview.canonical_root().display(), preview.old_store_era_id(), preview.new_store_era_id(),
-        preview.entry_count(), preview.total_file_bytes(), preview.expires_at_unix_ms(), preview.confirmation_digest()
-    );
-    print!("Type the full confirmation digest to continue: ");
-    io::stdout().flush()?;
-    let mut confirmation = String::new();
-    io::stdin().read_line(&mut confirmation)?;
-    anyhow::ensure!(
-        confirmation.trim() == preview.confirmation_digest(),
-        "confirmation digest did not match; memory was not reset"
-    );
-    let receipt = commit_memory_reset(&preview, confirmation.trim(), &workspace_roots)?;
-    println!(
-        "memory reset committed\nactive era: {}\nquarantine: {}",
-        receipt.new_store_era_id(),
-        receipt.quarantine_path().display()
-    );
-    Ok(())
-}
-
-fn parse_operation_id(value: &str) -> Result<OperationId> {
-    parse_ulid(value, "operation").map(OperationId)
-}
-
-fn operation_observed_at_ms(operation_id: OperationId) -> Result<i64> {
-    i64::try_from(operation_id.0.timestamp_ms())
-        .context("operation ULID timestamp exceeds the supported observation range")
-}
-
-fn parse_ulid(value: &str, kind: &str) -> Result<ulid::Ulid> {
-    value.parse::<ulid::Ulid>().with_context(|| format!("invalid {kind} ULID `{value}`"))
-}
-
 fn run_reset() -> Result<()> {
     let paths = resolve_paths();
     let status = service::service_status(&paths);
@@ -720,17 +496,6 @@ fn run_reset() -> Result<()> {
     anyhow::ensure!(confirmation.trim() == "reset", "nothing was reset");
     let retired = miumiu::runtime::state_reset::retire_state(&paths)?;
     println!("Old state moved to {}. Delete it when you no longer need it.", retired.display());
-    Ok(())
-}
-
-fn ensure_memory_cli_database_available(paths: &RuntimePaths) -> Result<()> {
-    let status = service::service_status(paths);
-    if status.running {
-        let owner = status.pid.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
-        anyhow::bail!(
-            "the running miumiu service{owner} owns the memory database; ordinary memory commands are forwarded to its authenticated local operator endpoint, while reset requires stopping the service"
-        );
-    }
     Ok(())
 }
 
@@ -976,7 +741,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workflow_json_terminal_safety_and_retry_timestamp_invariants() {
+    fn workflow_json_and_terminal_safety_invariants() {
         assert!(parse_json_argument("payload", &" ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1))
             .unwrap_err()
             .to_string()
@@ -992,24 +757,14 @@ mod tests {
         );
         assert!(truncated.contains("[truncated;") && truncated.len() < MAX_MEMORY_TERMINAL_EXCERPT_CHARS + 128);
         assert!(!truncated.chars().any(char::is_control) && !truncated.contains("secret"));
-
-        let op_id = OperationId::new();
-        let t1 = operation_observed_at_ms(op_id).unwrap();
-        std::thread::sleep(Duration::from_millis(2));
-        assert_eq!(t1, operation_observed_at_ms(op_id).unwrap());
-        assert_eq!(t1 as u64, op_id.0.timestamp_ms());
     }
 
     #[test]
-    fn memory_cli_refuses_service_db_and_reads_capability_with_private_mode() {
+    fn capability_is_private_and_daemon_config_is_read() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
-        std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
-        let err = ensure_memory_cli_database_available(&paths).unwrap_err().to_string();
-        assert!(err.contains("owns the memory database") && err.contains("reset requires stopping"));
-
         std::fs::write(&paths.config, serde_json::to_vec(&json!({"daemon":{"port":43141,"authToken":"local-secret"}})).unwrap()).unwrap();
         let installed = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
         assert_eq!(miumiu::daemon::protocol::read_capability(&paths.memory_operator_capability()).unwrap(), installed);

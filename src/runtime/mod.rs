@@ -6,7 +6,6 @@ pub mod context;
 pub mod conversation;
 pub(crate) mod execution;
 pub mod graph;
-pub mod memory_record;
 pub mod metrics;
 pub mod run;
 pub mod session_pool;

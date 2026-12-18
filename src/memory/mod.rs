@@ -1,9 +1,5 @@
 #[cfg(feature = "feature-memory")]
 pub(crate) mod distill;
 pub mod paths;
-pub mod recall;
-pub mod reset;
-pub mod sources;
-pub mod system;
 #[cfg(feature = "feature-memory")]
 pub(crate) mod upkeep;

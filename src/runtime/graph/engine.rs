@@ -2303,7 +2303,7 @@ fn validate_schema_instance(label: &str, schema: &Value, instance: &Value) -> an
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, VecDeque};
+    use std::collections::VecDeque;
     use std::path::Path;
 
     use async_trait::async_trait;
@@ -2854,24 +2854,24 @@ mod tests {
 
     #[tokio::test]
     async fn stale_context_references_fail_new_and_running_runs() {
-        use mmdb::context::{InformationKind, ObjectInput, TypeDefinition};
-        use mmdb::{Actor, Database, OperationId, Scope, TemporalFacts};
+        use mmdb::context::{HistoryKind, TurnKind, TurnMark};
+        use mmdb::{Actor, Database, OperationId};
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::create(temp.path().join("ctx")).unwrap());
         let rt = Arc::new(crate::runtime::store::RuntimeStore::open(temp.path().join("rt")).unwrap());
         let ctx = crate::runtime::context::ContextCoordinator::new(db.clone(), rt.clone()).unwrap();
         let arun = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());
-        let orig = ctx.append_once(&arun, "init".into(), mmdb::context::HistoryKind::UserMessage, json!("orig")).await.unwrap();
-        let native = db.memory().scoped(ctx.access(Some(&arun), Actor::System)).unwrap();
-        let kind = native.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-        let up = native.save_object(OperationId::new(), ObjectInput { type_pin: kind.clone(), scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("up"))]), sources: vec![orig.pin.clone()], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap().pin;
-        let dep = native.save_object(OperationId::new(), ObjectInput { type_pin: kind.clone(), scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("dep"))]), sources: vec![up.clone()], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap().pin;
+        let orig = ctx.append_once(&arun, "init".into(), HistoryKind::UserMessage, json!("orig")).await.unwrap();
+        let notice = TurnMark::once(TurnKind::Notice);
+        let up = ctx.append_marked(&arun, notice.clone(), "up".into(), HistoryKind::Notice, json!("up"), vec![orig.pin.clone()]).await.unwrap().pin;
+        let dep = ctx.append_marked(&arun, notice, "dep".into(), HistoryKind::Notice, json!("dep"), vec![up.clone()]).await.unwrap().pin;
         let rec_exec = Arc::new(MockExecutor::new([]));
-        let e3 = GraphEngine::new(GraphStore::new(rt), rec_exec.clone()).with_context(ctx);
+        let e3 = GraphEngine::new(GraphStore::new(rt), rec_exec.clone()).with_context(ctx.clone());
         let mut sreq = GraphRunRequest::new("p", graph(vec![restricted_node("work")], vec![]), json!({}));
         sreq.context.references = vec![dep];
         let srun = e3.create_run(sreq.clone()).await.unwrap();
-        native.revise_object(OperationId::new(), up, ObjectInput { type_pin: kind, scope: Scope::Personal, properties: BTreeMap::from([("text".into(), json!("changed"))]), sources: vec![orig.pin], information: InformationKind::Observation, temporal: TemporalFacts::observed_at(1) }).unwrap();
+        // Retracting the record `dep` copied from makes `dep` stale too.
+        db.context(ctx.access(None, Actor::User)).unwrap().retract(OperationId::new(), up).unwrap();
         assert!(e3.create_run(sreq).await.is_err());
         assert_eq!((e3.step(&srun.run_id).await.unwrap().status, rec_exec.executed.lock().unwrap().is_empty()), (GraphRunStatus::Failed, true));
     }

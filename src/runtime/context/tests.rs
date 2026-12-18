@@ -83,17 +83,6 @@ async fn history(coordinator: &Arc<ContextCoordinator>, session: &str) -> Vec<Re
     }
 }
 
-fn note_input(type_pin: RecordPin, text: &str, sources: Vec<RecordPin>, info: InformationKind) -> ObjectInput {
-    ObjectInput {
-        type_pin,
-        scope: Scope::Personal,
-        properties: std::collections::BTreeMap::from([("text".into(), json!(text))]),
-        sources,
-        information: info,
-        temporal: mmdb::TemporalFacts::observed_at(1),
-    }
-}
-
 fn assert_protocol<'a>(messages: impl Iterator<Item = &'a ModelMessage>) {
     let mut pending = std::collections::HashSet::new();
     for message in messages {
@@ -773,21 +762,19 @@ async fn window_switches_output_cap_checkpoint_budget_and_invalid_checkpoint() {
 #[tokio::test]
 async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
     let (_tmp, coordinator) = coordinator();
-    let mut orig_src = None;
     for _ in 0..4 {
         let a = turn(&coordinator, "long-recovery").await;
-        orig_src = Some(a.user.pin.clone());
         emit_assistant(&a, &"evidence ".repeat(1800)).await;
         finish(&a).await;
         a.save_checkpoint(super::window::CheckpointSummary {
             goal: "research".into(), constraints: vec![], progress: vec!["p".into()], next_step: "c".into(),
         }, a.checkpoint_anchor().await.unwrap()).await.unwrap();
     }
-    let sys = coordinator.database.memory().scoped(coordinator.access(None, Actor::System)).unwrap();
-    let kind = sys.define_type(OperationId::new(), TypeDefinition::note(Scope::Personal)).unwrap().pin;
-    let input = note_input(kind, "correction", vec![orig_src.unwrap()], InformationKind::Observation);
-    let saved = sys.save_object(OperationId::new(), input.clone()).unwrap();
-    sys.revise_object(OperationId::new(), saved.pin, input).unwrap();
+    // Withdrawing a record anywhere advances the availability epoch, so every
+    // checkpoint goes stale and the window falls back to the originals.
+    let elsewhere = RunContext::chat("elsewhere", &standard_snapshot());
+    let withdrawn = coordinator.append_once(&elsewhere, "withdrawn".into(), HistoryKind::Notice, json!({"text":"x"})).await.unwrap().pin;
+    coordinator.database.context(coordinator.access(None, Actor::User)).unwrap().retract(OperationId::new(), withdrawn).unwrap();
     let restored = coordinator.restore_window("long-recovery").await.unwrap();
     assert!(serde_json::to_vec(&restored).unwrap().len() > 30_000);
     let active = turn(&coordinator, "long-recovery").await;
@@ -844,7 +831,7 @@ async fn clear_and_undo_preserve_originals_and_advance_dialogue_revision() {
         .pin;
     assert!(!reopened.read_payload(first_user_pin, 0, 8192).await.unwrap().bytes.is_empty());
     assert!(!orig.is_empty());
-    reopened.runtime.clear_chat_session_data_unchecked("undo-clear").await.unwrap();
+    reopened.runtime.clear_chat_session_data("undo-clear").await.unwrap();
     assert!(reopened.dialogue_revision("undo-clear").unwrap() > after_undo_rev);
     assert!(reopened.conversation("undo-clear").await.unwrap().is_empty());
 }

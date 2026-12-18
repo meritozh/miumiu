@@ -668,7 +668,7 @@ impl RuntimeStore {
         self.history()?.clear_session_view(session_id).await
     }
 
-    pub(crate) async fn clear_chat_session_data_unchecked(&self, session_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
         self.clear_session_entries_only(session_id).await?;
         self.ensure_chat_session(session_id, "chat").await
     }
@@ -907,7 +907,7 @@ mod tests {
         let found = store.list_chat_sessions(10).await.unwrap().into_iter().find(|s| s.session_id == "sess-proj-1").unwrap();
         assert_eq!((found.title.as_str(), found.project_id.as_deref(), found.turn_count, found.status.as_str()), ("Custom Title", Some(created.id.as_str()), 1, "completed"));
 
-        store.clear_chat_session_data_unchecked("sess-proj-1").await.unwrap();
+        store.clear_chat_session_data("sess-proj-1").await.unwrap();
         let cleared = store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap();
         assert_eq!((cleared.title.as_str(), cleared.project_id.as_deref(), cleared.turn_count, cleared.status.as_str()), ("Custom Title", Some(created.id.as_str()), 0, "idle"));
 

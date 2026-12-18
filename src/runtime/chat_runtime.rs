@@ -15,7 +15,6 @@ use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
-use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
     AttachmentRef, ConversationEvent, ConversationItemContent, ConversationStatus,
@@ -1273,8 +1272,6 @@ pub struct Runtime {
     bundle_name: &'static str,
     compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
-    pub(crate) memory: Option<Arc<AssistantMemory>>,
-    pub(crate) runtime_memory: Option<RuntimeMemoryHandle>,
     pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
@@ -1382,24 +1379,9 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("extension/mcp is not available in this bundle"))
     }
 
-    pub async fn execute_operator_memory(
-        &self,
-        command: crate::memory::system::OperatorMemoryCommand,
-    ) -> anyhow::Result<crate::memory::system::MemoryResponse> {
-        let memory = self
-            .memory
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("knowledge/memory is not available in this bundle"))?;
-        let access = self.context.access(None, mmdb::Actor::Operator);
-        memory.execute_operator(access, command).await
-    }
-
     pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
         self.topics.clear_session(session_id)?;
-        match &self.runtime_memory {
-            Some(memory) => memory.clear_chat_session_data(&self.store, session_id).await,
-            None => self.store.clear_chat_session_data_unchecked(session_id).await,
-        }
+        self.store.clear_chat_session_data(session_id).await
     }
 
     pub async fn start<B: crate::composition::Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
@@ -1423,7 +1405,6 @@ impl Runtime {
             metrics,
             sessions,
             session_sweeper,
-            memory: memory_services,
             graph,
             skills,
             mcp,
@@ -1431,8 +1412,6 @@ impl Runtime {
             work: work_services,
             cleanup,
         } = composition;
-        let memory = memory_services.as_ref().map(|s| s.memory.clone());
-        let runtime_memory = memory_services.as_ref().map(|s| s.runtime.clone());
         let workspace_root = sandbox.root().to_path_buf();
         let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
         let mcp_tool_bridge = mcp.as_ref().map(|m| m.bridge.clone());
@@ -1449,8 +1428,6 @@ impl Runtime {
             topics,
             topic_router,
             router: llm_router,
-            memory,
-            runtime_memory,
             graph_engine,
             mcp_manager,
             skills,
@@ -1817,8 +1794,6 @@ mod tests {
     use crate::llm::providers::agent_loop::{AgentRunOutput, AgentRunParams};
     use crate::llm::router::LlmRouterTrait;
     use crate::llm::types::{AssistantMessage, ChatMessage, ChatRequest, StopReason};
-    #[cfg(feature = "feature-memory")]
-    use crate::memory::system::{MemoryResponse, OperatorMemoryCommand, UserClaimDomain};
     use crate::runtime::run::RunStatus;
     use crate::tools::types::{MemoryExposureContract, ToolEffectContract, ToolOutcome};
     use async_trait::async_trait;
@@ -2384,42 +2359,30 @@ mod tests {
 
     #[cfg(feature = "feature-memory")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn provider_augmentation_never_becomes_user_memory_evidence_or_recall_query() {
+    async fn provider_augmentation_never_becomes_history_or_recall_query() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&tmp).await;
         const SKILL_ONLY: &str = "skill-only-preference-x9q";
-        runtime.execute_operator_memory(OperatorMemoryCommand::RememberUserClaim {
-            operation_id: mmdb::OperationId::new(), domain: UserClaimDomain::Preference,
-            evidence_text: SKILL_ONLY.into(), proposition: SKILL_ONLY.into(), observed_at_ms: mmdb::now_ms(),
-        }).await.unwrap();
+        const NOTE: &str = "a saved note about skill-only-preference-x9q";
+        let body = mmdb::context::MemoryBody { class: mmdb::context::MemoryClass::Knowledge, text: NOTE.into(), origin: mmdb::context::MemoryOrigin::Owner };
+        runtime.context.database.context(runtime.context.access(None, mmdb::Actor::User)).unwrap()
+            .save_memory(mmdb::OperationId::new(), mmdb::context::MemoryInput { body, sources: Vec::new() }).unwrap();
         let observed = Arc::new(StdMutex::new(None));
         let session = test_session(&runtime, "raw-user-memory", MockMode::Ok { emit_tools: false, capture_prompt: Some(observed.clone()), answer: Some("canonical answer") });
+        let model_text = |observed: &StdMutex<Option<ModelMessage>>| ModelMessage::to_chat_messages(&[observed.lock().unwrap().clone().unwrap()])[0].text_for_storage();
+        // The augmented text reaches the model but neither history nor the
+        // knowledge match, which takes the user's own words.
         let prep = session.prepare_turn_with_attachments("What time is it?", vec![ChatContentPart::text("What time is it?")], vec![]);
         session.run_test_prepared(prep, vec![ChatContentPart::text(format!("Active skill 'test':\n{SKILL_ONLY}\n\nWhat time is it?"))]).await.unwrap();
-        let model_txt = ModelMessage::to_chat_messages(&[observed.lock().unwrap().clone().unwrap()])[0].text_for_storage();
-        assert!(model_txt.contains(SKILL_ONLY) && !model_txt.contains("Reference-only memories"));
+        let model_txt = model_text(&observed);
+        assert!(model_txt.contains(SKILL_ONLY) && !model_txt.contains(NOTE), "{model_txt}");
         let canonical = session.agent.messages().await.iter().map(ChatMessage::text_for_storage).collect::<Vec<_>>().join("\n");
         assert!(canonical.contains("What time is it?") && !canonical.contains(SKILL_ONLY));
-        let run = RunContext::chat("operator-knowledge", runtime.feature_snapshot());
-        let original = runtime.context.append_once(&run, "seed".into(), mmdb::context::HistoryKind::Notice, serde_json::json!("verified source")).await.unwrap().pin;
-        let knowledge = runtime.context.database.memory().scoped(runtime.context.access(Some(&run), mmdb::Actor::System)).unwrap();
-        let type_pin = knowledge.define_type(mmdb::OperationId::new(), mmdb::context::TypeDefinition::note(mmdb::Scope::Personal)).unwrap().pin;
-        let saved = knowledge.save_object(mmdb::OperationId::new(), mmdb::context::ObjectInput {
-            type_pin,
-            scope: mmdb::Scope::Personal,
-            properties: std::collections::BTreeMap::from([("text".into(), serde_json::json!(format!("a saved note about {SKILL_ONLY}")))]),
-            sources: vec![original],
-            information: mmdb::context::InformationKind::Observation,
-            temporal: mmdb::TemporalFacts::observed_at(1),
-        }).unwrap().pin;
-        let MemoryResponse::Recall { batch } = runtime.execute_operator_memory(OperatorMemoryCommand::Recall { query: SKILL_ONLY.into(), limit: 25 }).await.unwrap() else { panic!() };
-        assert!(batch.hits.iter().any(|hit| matches!(hit,
-            crate::memory::system::MemoryRecallHit::Knowledge { preview } if preview.pin == saved)));
-        let citations: Vec<_> = batch.hits.iter().filter_map(|hit| match hit {
-            crate::memory::system::MemoryRecallHit::Evidence { citation } => Some(citation),
-            _ => None,
-        }).collect();
-        assert!(citations.iter().any(|c| c.text == SKILL_ONLY) && citations.iter().all(|c| !c.text.contains("Active skill")));
+        // The same note is recalled once the user names it.
+        let asked = format!("What do you know about {SKILL_ONLY}?");
+        let prep = session.prepare_turn_with_attachments(&asked, vec![ChatContentPart::text(&asked)], vec![]);
+        session.run_test_prepared(prep, vec![ChatContentPart::text(&asked)]).await.unwrap();
+        assert!(model_text(&observed).contains(NOTE));
         runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
     }
 

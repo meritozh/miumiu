@@ -2,11 +2,9 @@ use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
     path_segment, read_capability, DaemonBootstrap, DaemonEvent, SessionSnapshot,
     SessionTopicsResponse, UpdateTopicRequest, DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER,
-    DAEMON_REQUEST_ID_HEADER, MEMORY_CONTENT_DIGEST_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
-    MEMORY_SOURCE_RUN_HEADER, MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
+    DAEMON_REQUEST_ID_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use crate::memory::paths::RuntimePaths;
-use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::conversation::AttachmentRef;
 #[cfg(test)]
 use crate::tools::types::ToolEffectContract;
@@ -23,14 +21,9 @@ use miumiu_contracts::memory::{
     MemoryPage, MemoryView, NewMemoryRequest,
 };
 use mmdb::OperationId;
-use mmdb::memory::{EvidenceId, MAX_EVIDENCE_TEXT_BYTES};
 use std::collections::HashMap;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
 
-const MAX_OPERATOR_RESPONSE_BYTES: usize = 12 * 1024 * 1024;
 const MAX_DAEMON_ERROR_BYTES: usize = 64 * 1024;
 const MAX_CONTROL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -113,16 +106,6 @@ impl<T> Drop for OwnedEvents<T> {
 
 pub type OwnedAgentEvents = OwnedEvents<AgentEvent>;
 pub type OwnedRuntimeEvents = OwnedEvents<DaemonEvent>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryDownloadReceipt {
-    pub byte_len: u64,
-    pub content_digest: String,
-    pub media_type: String,
-    pub source_session_id: Option<String>,
-    pub source_run_id: Option<String>,
-    pub source_state_revision: Option<u64>,
-}
 
 enum SseAction<T> {
     Skip,
@@ -579,16 +562,6 @@ impl DaemonClient {
         }
     }
 
-    pub async fn execute_memory(&self, command: &OperatorMemoryCommand) -> anyhow::Result<MemoryResponse> {
-        self.send_json(self.client.post(format!("{}/memory/operator", self.base_url)).json(command), MAX_OPERATOR_RESPONSE_BYTES).await
-    }
-
-    pub async fn download_evidence_source(&self, evidence_id: EvidenceId, output: &Path) -> anyhow::Result<MemoryDownloadReceipt> {
-        let url = format!("{}/memory/evidence/{evidence_id}/source", self.base_url);
-        let response = self.request(self.client.get(url)).send().await?;
-        stream_verified_download(response, output, MAX_EVIDENCE_TEXT_BYTES).await
-    }
-
     fn parse_runtime_event(data: &str) -> anyhow::Result<DaemonEvent> {
         serde_json::from_str(data).context("daemon returned an invalid runtime event")
     }
@@ -800,98 +773,6 @@ async fn collect_response_bytes(response: reqwest::Response, max_bytes: usize) -
     Ok(bytes)
 }
 
-async fn stream_verified_download(
-    response: reqwest::Response,
-    output: &Path,
-    max_bytes: usize,
-) -> anyhow::Result<MemoryDownloadReceipt> {
-    let status = response.status();
-    if !status.is_success() {
-        let error = String::from_utf8_lossy(&collect_response_bytes(response, MAX_DAEMON_ERROR_BYTES).await?).into_owned();
-        anyhow::bail!("memory download failed with HTTP {status}: {error}");
-    }
-    let headers = response.headers();
-    let byte_len = header_value(headers, reqwest::header::CONTENT_LENGTH.as_str())?
-        .parse::<u64>()
-        .context("invalid memory download content length")?;
-    anyhow::ensure!(byte_len > 0 && byte_len <= max_bytes as u64, "memory download length exceeds its route limit");
-    let expected_digest = header_value(headers, MEMORY_CONTENT_DIGEST_HEADER)?.to_string();
-    anyhow::ensure!(
-        expected_digest.len() == 64 && expected_digest.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid memory download digest"
-    );
-    let media_type = header_value(headers, reqwest::header::CONTENT_TYPE.as_str())?.to_string();
-    let source_session_id = optional_header(headers, MEMORY_SOURCE_SESSION_HEADER)?;
-    let source_run_id = optional_header(headers, MEMORY_SOURCE_RUN_HEADER)?;
-    let source_state_revision = optional_header(headers, MEMORY_SOURCE_STATE_REVISION_HEADER)?
-        .map(|value| value.parse::<u64>())
-        .transpose()
-        .context("invalid canonical source state revision")?;
-
-    let (staging, file) = create_secure_staging_file(output)?;
-    let mut file = tokio::fs::File::from_std(file);
-    let mut hasher = blake3::Hasher::new();
-    let mut observed = 0_u64;
-    let mut stream = response.bytes_stream();
-    let transfer = async {
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            observed = observed.checked_add(chunk.len() as u64).ok_or_else(|| anyhow::anyhow!("memory download length overflow"))?;
-            anyhow::ensure!(observed <= byte_len && observed <= max_bytes as u64, "memory download exceeded its declared length");
-            hasher.update(&chunk);
-            file.write_all(&chunk).await?;
-        }
-        anyhow::ensure!(observed == byte_len, "memory download was truncated");
-        anyhow::ensure!(hasher.finalize().to_hex().as_str() == expected_digest.to_ascii_lowercase(), "memory download digest mismatch");
-        file.sync_all().await?;
-        anyhow::Ok(())
-    }
-    .await;
-    drop(file);
-    if let Err(error) = transfer {
-        let _ = std::fs::remove_file(&staging);
-        return Err(error);
-    }
-    install_staging_file(&staging, output)?;
-    Ok(MemoryDownloadReceipt { byte_len, content_digest: expected_digest, media_type, source_session_id, source_run_id, source_state_revision })
-}
-
-fn create_secure_staging_file(output: &Path) -> anyhow::Result<(std::path::PathBuf, std::fs::File)> {
-    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let file_name = output.file_name().ok_or_else(|| anyhow::anyhow!("export path must name a file"))?;
-    let staging = parent.join(format!(".{}.miumiu-{}.tmp", file_name.to_string_lossy(), ulid::Ulid::new()));
-    let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&staging)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    Ok((staging, file))
-}
-
-fn install_staging_file(staging: &Path, output: &Path) -> anyhow::Result<()> {
-    if let Err(error) = std::fs::hard_link(staging, output) {
-        let _ = std::fs::remove_file(staging);
-        return Err(error).with_context(|| format!("refusing to overwrite export path `{}`", output.display()));
-    }
-    std::fs::remove_file(staging)?;
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn header_value<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> anyhow::Result<&'a str> {
-    headers
-        .get(name)
-        .ok_or_else(|| anyhow::anyhow!("memory download is missing header `{name}`"))?
-        .to_str()
-        .with_context(|| format!("memory download header `{name}` is invalid"))
-}
-
-fn optional_header(headers: &reqwest::header::HeaderMap, name: &str) -> anyhow::Result<Option<String>> {
-    headers
-        .get(name)
-        .map(|v| v.to_str().map(str::to_owned).with_context(|| format!("memory download header `{name}` is invalid")))
-        .transpose()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,6 +819,7 @@ mod tests {
 
     #[tokio::test]
     async fn connect_rejects_impostor_without_sending_secrets() {
+        use std::os::unix::fs::PermissionsExt;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());

@@ -144,7 +144,7 @@ async fn input_notice_recovers_lost_ack_and_uncertain_grants_cannot_start_model(
     assert_eq!(context.restore_window(&input.run.session_id).await.unwrap().len(), 1);
     assert!(matches!(context.conversation(&input.run.session_id).await.unwrap()[0].items[0].content, crate::runtime::conversation::ConversationItemContent::Notice { .. }));
     assert!(f.runtime.ensure_chat_session(&input.run.session_id, "chat").await.is_err());
-    assert!(f.runtime.clear_chat_session_data_unchecked(&input.run.session_id).await.is_err());
+    assert!(f.runtime.clear_chat_session_data(&input.run.session_id).await.is_err());
     assert!(f.runtime.commit_session_undo(&input.run.session_id, &input.run.run_id).await.is_err());
     start.scope.handle().finish_active(12).await.unwrap();
     drop((start, context));

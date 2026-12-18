@@ -28,7 +28,6 @@ use crate::llm::types::{ProviderId, RouteConfig};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
-use crate::memory::system::{AssistantMemory, RuntimeMemoryHandle};
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
 use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
@@ -154,11 +153,6 @@ pub type DefaultBundle = ResearchBundle;
 #[cfg(feature = "bundle-standard")]
 pub type DefaultBundle = StandardBundle;
 
-pub(crate) struct MemoryRuntimeServices {
-    pub memory: Arc<AssistantMemory>,
-    pub runtime: RuntimeMemoryHandle,
-}
-
 pub(crate) struct GraphRuntimeServices {
     pub engine: Arc<GraphEngine>,
     #[cfg(feature = "feature-workflow")]
@@ -264,7 +258,6 @@ pub struct CoreComposition {
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     pub(crate) sessions: Arc<SessionRuntime>,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
-    pub(crate) memory: Option<Arc<MemoryRuntimeServices>>,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
@@ -393,18 +386,7 @@ async fn start_services<B: Bundle>(
         sandbox.clone(),
     ));
 
-    register_native_feature_tools(compiled, &sandbox, &tools, cleanup)?;
-
-    #[cfg(feature = "feature-memory")]
-    let memory = if compiled.contains(&crate::features::KNOWLEDGE_MEMORY) {
-        Some(start_memory(&store, &context, &tools, cleanup).await?)
-    } else {
-        None
-    };
-    #[cfg(not(feature = "feature-memory"))]
-    let memory: Option<Arc<MemoryRuntimeServices>> = None;
-    #[cfg(not(feature = "feature-memory"))]
-    let _ = &paths;
+    register_native_feature_tools(compiled, &sandbox, &context, &tools, cleanup)?;
 
     #[cfg(any(
         feature = "feature-workflow",
@@ -585,7 +567,6 @@ async fn start_services<B: Bundle>(
         metrics,
         sessions,
         session_sweeper,
-        memory,
         graph,
         skills,
         mcp,
@@ -691,9 +672,16 @@ fn register_core_prompts(
 fn register_native_feature_tools(
     compiled: &[&str],
     sandbox: &Arc<crate::tools::sandbox::Sandbox>,
+    context: &Arc<ContextCoordinator>,
     tools: &ToolRegistry,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
+    #[cfg(feature = "feature-memory")]
+    if compiled.contains(&crate::features::KNOWLEDGE_MEMORY) {
+        cleanup
+            .tool_registrations
+            .push(tools.register_scoped(FeatureScopeId::GLOBAL, context.tool())?);
+    }
     #[cfg(any(feature = "feature-workspace-read", feature = "feature-workspace-write"))]
     for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
         if compiled.contains(&tool.feature.as_str()) {
@@ -717,35 +705,23 @@ fn register_native_feature_tools(
                 .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
         }
     }
+    #[cfg(not(feature = "feature-memory"))]
+    let _ = context;
     #[cfg(not(any(
+        feature = "feature-memory",
         feature = "feature-workspace-read",
         feature = "feature-workspace-write",
         feature = "feature-shell",
         feature = "feature-web"
     )))]
-    let _ = (compiled, sandbox, tools, cleanup);
+    let _ = (compiled, tools, cleanup);
+    #[cfg(not(any(
+        feature = "feature-workspace-read",
+        feature = "feature-workspace-write",
+        feature = "feature-shell",
+    )))]
+    let _ = sandbox;
     Ok(())
-}
-
-#[cfg(feature = "feature-memory")]
-async fn start_memory(
-    store: &Arc<RuntimeStore>,
-    coordinator: &Arc<ContextCoordinator>,
-    tools: &ToolRegistry,
-    cleanup: &mut CompositionCleanup,
-) -> anyhow::Result<Arc<MemoryRuntimeServices>> {
-    cleanup
-        .tool_registrations
-        .push(tools.register_scoped(FeatureScopeId::GLOBAL, coordinator.tool())?);
-    let memory = Arc::new(AssistantMemory::new(
-        coordinator.database.memory().clone(),
-        store.shared_state(),
-    ));
-    memory.ensure_runtime_era().await?;
-    Ok(Arc::new(MemoryRuntimeServices {
-        runtime: memory.runtime_handle(),
-        memory,
-    }))
 }
 
 /// The one background task that distills chat sessions into memories and
@@ -1245,22 +1221,19 @@ mod tests {
                 .unwrap()
                 .contains_feature_id(crate::features::ORCHESTRATION_WORK)
         );
+        let features = DefaultBundle::default_profile().snapshot().unwrap();
+        let memory = DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY);
+        let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools();
+        // The context tool comes with knowledge/memory.
         assert_eq!(
-            composition.memory.is_some(),
-            DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
+            tools.iter().any(|tool| tool.name == "context"),
+            memory && features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
         );
         // The memory upkeep task runs where knowledge/memory is compiled and granted.
         #[cfg(feature = "feature-memory")]
-        assert_eq!(
-            composition.cleanup.memory_upkeep.is_some(),
-            DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY)
-        );
+        assert_eq!(composition.cleanup.memory_upkeep.is_some(), memory);
         // Only reading the public web feeds the memory distiller.
-        let features = DefaultBundle::default_profile().snapshot().unwrap();
-        let distillable: Vec<String> = composition
-            .tools
-            .snapshot(FeatureScopeId::GLOBAL, &features)
-            .list_tools()
+        let distillable: Vec<String> = tools
             .into_iter()
             .filter(|tool| tool.distillable)
             .map(|tool| tool.name)

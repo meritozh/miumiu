@@ -8,21 +8,17 @@ use crate::daemon::protocol::{
     UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse, UpdateTopicRequest,
     WorkspaceFiles, WorkspaceFilesQuery,
     DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MEMORY_CONTENT_DIGEST_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER, MEMORY_SOURCE_RUN_HEADER,
-    MEMORY_SOURCE_SESSION_HEADER, MEMORY_SOURCE_STATE_REVISION_HEADER,
+    MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
-use crate::memory::system::{MemoryResponse, OperatorMemoryCommand};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::context::DirectToolRecord;
 use crate::runtime::graph::journal::Stored;
 use crate::runtime::graph::model::GraphRun;
 use crate::runtime::graph::redaction::redact_public_json;
 use crate::runtime::graph::EffectResolution;
-use crate::runtime::memory_record::parse_record_ref;
 use crate::tools::types::{ToolInvocationContext, ToolResult};
 use anyhow::Context;
-use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -35,7 +31,6 @@ use miumiu_contracts::daemon::{
     daemon_identity_proof, is_valid_health_nonce, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER,
 };
-use mmdb::memory::RecordRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -53,9 +48,6 @@ type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Se
 const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// The largest operator command carries one evidence text plus a bounded proposition.
-const MAX_MEMORY_OPERATOR_JSON_BYTES: usize =
-    mmdb::memory::MAX_EVIDENCE_TEXT_BYTES + 2 * 1024 * 1024;
 const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
 const MAX_GRAPH_LIST_LIMIT: usize = 100;
 const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
@@ -1699,92 +1691,6 @@ async fn chat_new_handler(
     Ok(Json(json!({ "ok": true, "sessionId": id, "session": summary })))
 }
 
-fn ensure_json_memory_command(command: &OperatorMemoryCommand) -> Result<(), ApiError> {
-    if matches!(command, OperatorMemoryCommand::ResolveEvidenceSource { .. }) {
-        return Err(ApiError::bad_request(
-            "exact memory bytes require the dedicated streaming API",
-        ));
-    }
-    Ok(())
-}
-
-async fn memory_operator_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Json(command): Json<OperatorMemoryCommand>,
-) -> Result<impl IntoResponse, ApiError> {
-    ensure_json_memory_command(&command)?;
-    runtime
-        .execute_operator_memory(command)
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::conflict(sanitize_error(&e)))
-}
-
-fn binary_memory_response(
-    bytes: Vec<u8>,
-    media_type: &str,
-    extra: &[(&str, &str)],
-) -> Result<Response, ApiError> {
-    let len = bytes.len().to_string();
-    let api_ver = DAEMON_API_VERSION.to_string();
-    let mut response = Response::new(Body::from(bytes));
-    *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
-    let fail = || {
-        ApiError::status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "memory response metadata is not HTTP-safe",
-        )
-    };
-    insert_header(headers, header::CONTENT_TYPE.as_str(), media_type).map_err(|_| fail())?;
-    insert_header(headers, header::CONTENT_LENGTH.as_str(), &len).map_err(|_| fail())?;
-    insert_header(headers, DAEMON_API_VERSION_HEADER, &api_ver).map_err(|_| fail())?;
-    for &(k, v) in extra {
-        insert_header(headers, k, v).map_err(|_| fail())?;
-    }
-    Ok(response)
-}
-
-async fn evidence_source_download_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(evidence_id): Path<String>,
-) -> Result<Response, ApiError> {
-    let evidence_id = match parse_record_ref(&format!("evidence:{evidence_id}")) {
-        Ok(RecordRef::Evidence(id)) => id,
-        _ => return Err(ApiError::bad_request("invalid evidence id")),
-    };
-    match runtime
-        .execute_operator_memory(OperatorMemoryCommand::ResolveEvidenceSource { evidence_id })
-        .await
-        .map_err(|e| ApiError::conflict(sanitize_error(&e)))?
-    {
-        MemoryResponse::EvidenceSourceResolved { pin, bytes } => {
-            if bytes.len() as u64 != pin.byte_len {
-                return Err(ApiError::status(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "resolved source length does not match its canonical pin",
-                ));
-            }
-            let digest = blake3::Hash::from(pin.content_digest).to_hex();
-            let rev = pin.observed_state_revision.to_string();
-            binary_memory_response(
-                bytes,
-                "application/octet-stream",
-                &[
-                    (MEMORY_CONTENT_DIGEST_HEADER, digest.as_str()),
-                    (MEMORY_SOURCE_SESSION_HEADER, pin.session_id.as_str()),
-                    (MEMORY_SOURCE_RUN_HEADER, pin.run_id.as_str()),
-                    (MEMORY_SOURCE_STATE_REVISION_HEADER, rev.as_str()),
-                ],
-            )
-        }
-        _ => Err(ApiError::status(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "unexpected native memory response",
-        )),
-    }
-}
-
 fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> anyhow::Result<()> {
     headers.insert(
         HeaderName::from_bytes(name.as_bytes())?,
@@ -2500,8 +2406,6 @@ impl ChatServer {
             .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
-            .route("/memory/operator", post(memory_operator_handler).layer(DefaultBodyLimit::max(MAX_MEMORY_OPERATOR_JSON_BYTES)))
-            .route("/memory/evidence/{evidence_id}/source", get(evidence_source_download_handler))
             .route("/graph/runs", get(graph_runs_handler))
             .route("/graph/runs/{run_id}", get(graph_run_detail_handler))
             .route("/graph/runs/{run_id}/cancel", post(graph_cancel_handler))
@@ -3279,9 +3183,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn privileged_memory_http_requires_capability_before_limits_and_ignores_forwarded_ip() {
+    async fn privileged_http_requires_capability_before_limits_and_ignores_forwarded_ip() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (temp, _paths, runtime) = default_bundle_runtime().await;
+        let (_temp, _paths, runtime) = default_bundle_runtime().await;
         let (_shutdown_tx, server, capability, client, test_client) = cap_server(&runtime, "a").await;
         let bootstrap_url = format!("http://127.0.0.1:{}/v1/bootstrap", server.port);
         assert_eq!(client.get(&bootstrap_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
@@ -3313,41 +3217,28 @@ mod tests {
 
         let mut unauth = tokio::net::TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
         unauth.write_all(format!(
-            "POST /memory/operator HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            MAX_MEMORY_OPERATOR_JSON_BYTES + 1
+            "POST /v1/memories HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_DEFAULT_JSON_BODY_BYTES + 1
         ).as_bytes()).await.unwrap();
         let mut buf = [0_u8; 512];
         let n = tokio::time::timeout(Duration::from_secs(2), unauth.read(&mut buf)).await.expect("auth waited for body").unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 401"));
 
-        let list_cmd = OperatorMemoryCommand::Recall { query: "capability probe".into(), limit: 1 };
-        let op_url = format!("http://127.0.0.1:{}/memory/operator", server.port);
-        assert_eq!(client.post(&op_url).header(MEMORY_OPERATOR_CAPABILITY_HEADER, "wrong-capability").json(&list_cmd).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(client.post(&op_url).header("x-forwarded-for", "127.0.0.1").json(&list_cmd).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        let memories_url = format!("http://127.0.0.1:{}/v1/memories", server.port);
+        assert_eq!(client.get(&memories_url).header(MEMORY_OPERATOR_CAPABILITY_HEADER, "wrong-capability").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.get(&memories_url).header("x-forwarded-for", "127.0.0.1").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
-        let accepted = req_with_cap(&client, server.port, &capability, reqwest::Method::POST, "/memory/operator", Some(serde_json::to_value(&list_cmd).unwrap())).await;
-        if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
-            assert_eq!(accepted.status(), StatusCode::OK);
-            let exact = "streamed exact canonical source";
-            let pinned = runtime.context.database.memory().capture_evidence(mmdb::memory::OperationContext::new(mmdb::Actor::User), mmdb::memory::NewEvidence {
-                class: mmdb::memory::EvidenceClass::UserAssertion, scope: mmdb::Scope::Personal, temporal: mmdb::TemporalFacts::observed_at(1),
-                lifecycle: mmdb::memory::EvidenceLifecycle::Direct, text: exact.into(),
-            }).unwrap();
-            crate::memory::sources::test_support::pin_conversation_item(runtime.store.state(), pinned.id, "source-session", "source-run", exact).unwrap();
-            // A pinned conversation item no longer resolves: nothing is written.
-            let out = temp.path().join("source.out");
-            let err = test_client.download_evidence_source(pinned.id, &out).await.unwrap_err().to_string();
-            assert!(err.contains("409") && err.contains("no longer resolvable"), "{err}");
-            assert!(!out.exists());
-
-            let MemoryResponse::Remembered { evidence_id, .. } = test_client.execute_memory(&OperatorMemoryCommand::RememberUserClaim {
-                operation_id: mmdb::OperationId::new(), domain: crate::memory::system::UserClaimDomain::Note,
-                evidence_text: "unpinned note".into(), proposition: "unpinned note".into(), observed_at_ms: 1,
-            }).await.unwrap() else { panic!("expected remembered evidence") };
-            let err = test_client.download_evidence_source(evidence_id, &temp.path().join("ev.out")).await.unwrap_err().to_string();
-            assert!(err.contains("409") && err.contains("no canonical runtime source"));
+        let accepted = req_with_cap(&client, server.port, &capability, reqwest::Method::GET, "/v1/memories", None).await;
+        let expected = if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
+            StatusCode::OK
         } else {
-            assert_eq!(accepted.status(), StatusCode::CONFLICT);
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(accepted.status(), expected);
+        // The evidence-memory operator routes are gone.
+        for (method, route) in [(reqwest::Method::POST, "/memory/operator"), (reqwest::Method::GET, "/memory/evidence/01ARZ3NDEKTSV4RRFFQ69G5FAV/source")] {
+            let gone = req_with_cap(&client, server.port, &capability, method, route, Some(json!({}))).await;
+            assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{route}");
         }
         server.abort_for_test();
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
