@@ -364,6 +364,38 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     for (session, run) in [("purged-orphan", &purged.run.run_id), ("deep-orphan", &deep_run.run_id)] {
         assert!(matches!(coordinator.turn_state(session, run).await.unwrap(), Some(TurnState::Closed(s)) if s.outcome.status == TurnStatus::Interrupted));
     }
+    // A fork copies neither an unavailable call nor a content-free result; a
+    // copied call left without one is settled again when its copied turn closes.
+    let forked = coordinator.fork_session_history("purged-orphan", "purged-fork", None).await.unwrap();
+    assert_eq!(forked[0].status, ConversationStatus::Interrupted);
+    let deep_fork = RunContext::chat("deep-fork-source", &standard_snapshot());
+    let deep_turn = coordinator
+        .begin_turn(deep_fork.clone(), vec![ChatContentPart::text("fork me")],
+            ConversationTurnRecord::new("deep-fork-source", &deep_fork.run_id, RunKind::Chat, "fork me"), None)
+        .await
+        .unwrap();
+    deep_turn.emit(AgentEvent::ToolStart {
+        tool_name: "echo".into(), tool_call_id: "copied".into(), arguments: json!({}),
+        effect_contract: ToolEffectContract::default(), memory_exposure: MemoryExposureContract::none(),
+    }).await.unwrap();
+    // A content-free result, as a close writes for a call it cannot depend on.
+    coordinator.database.context(coordinator.access(Some(&deep_fork), Actor::System)).unwrap().append_history(
+        OperationId::new(),
+        HistoryInput {
+            sources: Vec::new(), session: "deep-fork-source".into(), topic_id: None, event_id: "copied:unknown".into(),
+            scope: Scope::Personal, kind: HistoryKind::ToolResult { call_id: "copied".into(), outcome: ToolOutcome::EffectUnknown },
+            turn: TurnMark::Continue, media_type: "application/json".into(), occurred_at_ms: 1, expected_sequence: None,
+        },
+        std::io::empty(),
+    ).unwrap();
+    close_completed(&deep_turn).await;
+    let copy = coordinator.fork_session_history("deep-fork-source", "deep-fork", None).await.unwrap();
+    let copied_run = copy[0].run_id.clone();
+    let calls = coordinator
+        .call(coordinator.access(None, Actor::System), move |store| store.turn_calls("deep-fork", &copied_run, None, 10))
+        .await
+        .unwrap();
+    assert!(matches!(calls.calls.as_slice(), [call] if call.result.as_ref().is_some_and(|r| r.payload.bytes > 0)));
 }
 
 #[tokio::test]

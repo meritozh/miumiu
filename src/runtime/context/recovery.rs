@@ -820,7 +820,11 @@ impl ContextCoordinator {
             let page = self.history(source_session, cursor, 100).await?;
             for header in page.entries {
                 let Some(history) = &header.history else { continue };
-                if matches!(history.kind, HistoryKind::AssistantFragment { .. }) {
+                // A content-free result copies nothing: the copied turn's close
+                // settles its call again, or the call was not copied at all.
+                if matches!(history.kind, HistoryKind::AssistantFragment { .. })
+                    || (matches!(history.kind, HistoryKind::ToolResult { .. }) && header.payload.bytes == 0)
+                {
                     continue;
                 }
                 let Some(old_run) = header.provenance.run.as_deref() else { continue };
