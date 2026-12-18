@@ -12,6 +12,7 @@ import {
   sessions,
   sidebarOpen,
   toggleMainPanel,
+  toggleMemoriesPanel,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -21,6 +22,7 @@ import {
   ChevronRightIcon,
   ComposeIcon,
   FolderIcon,
+  MemoryIcon,
   MoreIcon,
   PlusIcon,
   SettingsIcon,
@@ -187,7 +189,21 @@ export function Sidebar() {
         </View>
       </Scroll>
 
-      <View class="px-2.5 py-3 border-t border-sidebar-border/60">
+      <View class="px-2.5 py-3 border-t border-sidebar-border/60 gap-0.5">
+        <View
+          testID="memories-btn"
+          role="button"
+          accessibilityLabel="记忆"
+          class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
+            mainPanel() === "memories"
+              ? "bg-sidebar-accent"
+              : "hover:bg-sidebar-accent active:bg-sidebar-accent"
+          }`}
+          onPress={() => void toggleMemoriesPanel()}
+        >
+          <MemoryIcon size={15} />
+          <Text class="text-[13px] font-medium text-sidebar-foreground">记忆</Text>
+        </View>
         <View
           testID="settings-btn"
           role="button"

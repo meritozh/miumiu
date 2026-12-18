@@ -16,6 +16,7 @@ export function TopBar() {
   const collapsedLeftInset = () => Math.max(76, titleBar().left + 10);
   const titleText = () => {
     if (mainPanel() === "settings") return "Settings";
+    if (mainPanel() === "memories") return "记忆";
     return activeSession()?.title || "New Chat";
   };
 

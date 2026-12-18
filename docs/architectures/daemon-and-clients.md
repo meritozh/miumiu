@@ -45,4 +45,4 @@ miumiu daemon (`src/daemon/server.rs`)
 ```
 
 - **解耦设计**：`crates/miumiu-native` 不依赖根包 `miumiu`，通过 `DaemonHost` trait 解耦宿主发现/拉起逻辑。使用 `nsh run` / `nsh dev` 启动时，默认 `LocalDaemonHost` 按 `MIUMIU_BIN`、当前可执行路径或 `target/{debug,release}/miumiu` 查找并按需拉起本地 daemon；通过 `cargo run --features desktop --bin miumiu-desktop` 或 `miumiu desktop` 启动时，由 `src/transport/desktop/mod.rs` 注入宿主桥接。
-- **状态与视图**：所有持久化会话、项目、话题、模型路由与设置均以 daemon 为单一事实源；`desktop/src/store.ts` 持有前端响应式信号，通过 `/v1/bootstrap`、分页会话快照与 `/v1/events` SSE 保持同步。
+- **状态与视图**：所有持久化会话、项目、话题、记忆、模型路由与设置均以 daemon 为单一事实源；`desktop/src/store.ts` 持有前端响应式信号，通过 `/v1/bootstrap`、分页会话快照与 `/v1/events` SSE 保持同步。主区显示什么由 `mainPanel`（聊天、设置、记忆）决定；记忆视图（`components/MemoriesView.tsx`）打开时读 `/v1/memories`，清除会话的确认框（`components/PurgeDialog.tsx`）读清除预览。显示用的文字规则（清除阻碍、记忆来源、出处）在 `memoryLabels.ts`，daemon 拒绝的状态码由 `daemonError.ts` 从原生客户端的错误文本里取出。

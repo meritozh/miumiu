@@ -2,6 +2,7 @@ import { cleanup, effect, ErrorBoundary, mount, Scroll, signal, Text, View } fro
 import { Input } from "nsh/base";
 import { Composer } from "./src/components/Composer";
 import { InspectorDrawer } from "./src/components/InspectorDrawer";
+import { MemoriesView } from "./src/components/MemoriesView";
 import { MessageList } from "./src/components/MessageList";
 import { ProjectModal } from "./src/components/ProjectModal";
 import { PurgeDialog } from "./src/components/PurgeDialog";
@@ -171,16 +172,17 @@ function MainWorkspace() {
           )}
         </If>
 
-        <If
-          when={mainPanel() === "settings"}
-          else={
-            <View class="flex-1 flex-col">
-              <MessageList />
-              <Composer />
-            </View>
-          }
-        >
+        <If when={mainPanel() === "chat"}>
+          <View class="flex-1 flex-col">
+            <MessageList />
+            <Composer />
+          </View>
+        </If>
+        <If when={mainPanel() === "settings"}>
           <SettingsView />
+        </If>
+        <If when={mainPanel() === "memories"}>
+          <MemoriesView />
         </If>
       </View>
 

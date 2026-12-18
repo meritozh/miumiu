@@ -265,6 +265,28 @@ export interface MemoryView {
   sourceCount: number;
 }
 
+export interface MemoryPage {
+  memories: MemoryView[];
+  /** The cursor of the next page, when there is one. */
+  next?: string | null;
+}
+
+/** What became of a history record a memory came from. */
+export type MemorySourceState = "available" | "expired" | "purged";
+
+export interface MemorySourceView {
+  sessionId: string;
+  sequence: number;
+  state: MemorySourceState;
+  /** The start of the original's text while it is available and small enough. */
+  excerpt?: string | null;
+}
+
+export interface MemoryDetail {
+  memory: MemoryView;
+  sources: MemorySourceView[];
+}
+
 export interface SessionFork {
   sessionId: string;
   title?: string | null;

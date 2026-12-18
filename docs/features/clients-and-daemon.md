@@ -120,9 +120,10 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.9.0`)** 项目布局（�
   - NSH CLI：`nsh run` / `nsh dev` / `nsh check` / `nsh build` / `nsh test`（运行 `miumiu-native` Rust 单测与 `desktop/App.test.tsx`）。
   - Cargo / CLI 入口：`cargo run --locked --features desktop --bin miumiu-desktop` 或 `miumiu desktop`。
 - **窗口与主题**：隐藏式 macOS 标题栏与可拖拽顶部区域，支持 `System`（跟随系统）、`Light`、`Dark` 三种外观。
-- **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻 `Settings` 入口，输入框下方显示当前激活项目提示。会话列表随 `sessions_changed` 实时更新；当前会话从列表里消失并且已不存在时（例如在 CLI 里被清除），切到 daemon 的默认会话。
+- **侧边栏（Projects & Chats）**：可折叠侧边栏展示 `Projects`（支持 `+ New Project`、折叠分组、项目级 `workspaceRoot` 与共享 `instructions`）和未分组 `Chats`（`New Chat`），底部常驻「记忆」与 `Settings` 入口，输入框下方显示当前激活项目提示。会话列表随 `sessions_changed` 实时更新；当前会话从列表里消失并且已不存在时（例如在 CLI 里被清除），切到 daemon 的默认会话。
 - **过期的会话**：侧边栏里带「已过期」标记；打开后不显示消息，只显示「这个会话已过期，原文已删除；从它提炼的记忆仍然保留。」，输入框、附件与发送按钮禁用，并注明「这个会话已过期，不能继续发消息。」。会话在打开时过期也一样（会话列表事件或快照的 `expiredAtTs` 告诉桌面端）。
 - **清除会话**：顶栏的垃圾桶按钮（「清除会话」）先取清除预览，对话框列出将失效的记忆（显示原文）、不受影响的分叉，以及还不能清除的原因（这时确认按钮禁用）。确认时带上预览的摘要；daemon 以 409 拒绝时重新取预览，并提示会话在预览之后有了变化，请重新核对。清除之后会话从列表消失，桌面端打开 daemon 当前的默认会话（清除的若正是默认会话，就是 daemon 新建的那个）。
+- **记忆**：侧边栏底部的「记忆」在主区打开记忆视图（与设置页同一种切换），打开时从 `/v1/memories` 读取全部未遗忘的记忆（按 `next` 翻页），分「个人」「知识」两组列出文本、出处（「提炼」或「手写」）与修订时间。可以手写一条（选类别后输入）、就地编辑（保存为你的新修订）、遗忘，以及按需查看来源：来源会话与摘录，或「原文已过期」「已清除」。「清除全部提炼的记忆」先确认，说明手写的会保留。编辑与遗忘带期望修订号，记忆在此期间被改过时（409）重新读取并提示再试。daemon 没有启用 `knowledge/memory` 时视图显示原因。记忆变化没有推送事件，重新打开视图时刷新。
 - **消息流与操作**：
   - 用户气泡右对齐，支持图片与本地文件附件，提供 `Reply`、`Edit`（`TruncateFrom` 并重提）与 `Copy`。
   - 助手回复左对齐，提供可折叠的 `Worked for Xs >` 思考/工具摘要、流式 Markdown 渲染、可点击的文件产物标签（调用系统打开）、圆角图片预览卡、`Copy`、`Fork` 与 `Reply to topic`。

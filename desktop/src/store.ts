@@ -12,6 +12,9 @@ import type {
   ConversationEvent,
   DaemonBootstrap,
   EnrichedTurn,
+  MemoryClass,
+  MemoryDetail,
+  MemoryView,
   ModelSummary,
   ProjectRecord,
   ProviderSummary,
@@ -30,7 +33,7 @@ import type {
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
 /** What the main area shows beside the sidebar. */
-export type MainPanel = "chat" | "settings";
+export type MainPanel = "chat" | "settings" | "memories";
 
 /**
  * A purge the owner is confirming: the session's preview once fetched, and a
@@ -135,6 +138,12 @@ export function toggleMainPanel(panel: Exclude<MainPanel, "chat">): void {
 }
 export const projectModal = signal<ProjectModalState>(null);
 export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
+
+// The memories view: every memory not forgotten, as last fetched.
+export const memoryList = signal<MemoryView[]>([]);
+/** Why the memories cannot be shown (this daemon has no `knowledge/memory`, or the fetch failed). */
+export const memoryListError = signal<string | null>(null);
+export const memoryListLoading = signal(false);
 export const expandedProjects = signal<Record<string, boolean>>({});
 export const chatsExpanded = signal(true);
 export const expandedWorkedRuns = signal<Record<string, boolean>>({});
@@ -663,6 +672,82 @@ export async function confirmPurge(): Promise<void> {
   sessions.update((prev) => prev.filter((s) => s.session_id !== sessionId));
   if (activeSessionId() === sessionId) await withErrorToast(openDefaultSession);
 }
+
+/** Opens the memories view with the memories as they are now, or closes it. */
+export async function toggleMemoriesPanel(): Promise<void> {
+  toggleMainPanel("memories");
+  if (mainPanel() === "memories") await loadMemories();
+}
+
+/** Fetches every memory not forgotten, page by page. */
+export async function loadMemories(): Promise<void> {
+  memoryListLoading.set(true);
+  try {
+    const all: MemoryView[] = [];
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const page = await bridge.listMemories(cursor);
+      all.push(...page.memories);
+      cursor = page.next ?? null;
+      if (cursor !== null && seen.has(cursor)) throw new Error("the daemon repeated a memory page");
+      if (cursor !== null) seen.add(cursor);
+    } while (cursor !== null);
+    batch(() => {
+      memoryList.set(all);
+      memoryListError.set(null);
+    });
+  } catch (err) {
+    memoryListError.set(
+      httpStatus(err) === 503
+        ? "这个 daemon 没有启用记忆（knowledge/memory）。"
+        : err instanceof Error
+          ? err.message
+          : String(err),
+    );
+  } finally {
+    memoryListLoading.set(false);
+  }
+}
+
+/** Runs a change to one memory; a 409 means it changed meanwhile, so the list is fetched again. */
+async function changeMemory(change: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await change();
+  } catch (err) {
+    if (httpStatus(err) === 409) {
+      await loadMemories();
+      showError("这条记忆刚刚被改过，已显示最新的内容，请再试一次。");
+    } else {
+      showError(err);
+    }
+    return false;
+  }
+  await loadMemories();
+  return true;
+}
+
+export const addMemory = (memoryClass: MemoryClass, text: string) =>
+  changeMemory(() => bridge.addMemory(memoryClass, text.trim()));
+
+export const editMemory = (memory: MemoryView, text: string) =>
+  changeMemory(() => bridge.editMemory(memory.id, text.trim(), memory.revision));
+
+export const forgetMemory = (memory: MemoryView) =>
+  changeMemory(() => bridge.forgetMemory(memory.id, memory.revision));
+
+/** Forgets every distilled memory and returns how many; the owner's own stay. */
+export function clearDistilledMemories(): Promise<number | null> {
+  return withErrorToast(async () => {
+    const { forgotten } = await bridge.clearDistilledMemories();
+    await loadMemories();
+    return forgotten;
+  });
+}
+
+/** A memory with where it came from; `null` (and an error shown) when it cannot be read. */
+export const memoryDetail = (id: string): Promise<MemoryDetail | null> =>
+  withErrorToast(() => bridge.memory(id));
 
 export const toggleProjectExpanded = (projectId: string) =>
   expandedProjects.update((prev) => ({ ...prev, [projectId]: prev[projectId] === false }));

@@ -73,6 +73,10 @@ fn session_json(id: &str, title: &str, preview: &str, ts: u64, turn_count: usize
     })
 }
 
+fn memory_json(id: &str, class: &str, origin: &str, text: &str) -> Value {
+    json!({ "id": id, "revision": 1, "class": class, "origin": origin, "state": "active", "text": text, "revisedAtMs": 1000, "sourceCount": 1 })
+}
+
 fn turn_item(run_id: &str, suffix: &str, seq: u64, start: u64, end: u64, content: Value) -> Value {
     json!({ "itemId": format!("{run_id}-{suffix}"), "sequence": seq, "revision": 1, "status": "completed", "startedAtTs": start, "completedAtTs": end, "content": content })
 }
@@ -105,6 +109,8 @@ struct MockDaemonState {
     /// Moves with each record written to the default session: names its purge digest.
     purge_round: u64,
     purge_posts: Vec<String>,
+    memories: Vec<Value>,
+    memory_requests: Vec<String>,
 }
 
 impl MockDaemonState {
@@ -137,6 +143,11 @@ impl MockDaemonState {
             default_session: "sess-default".into(),
             purge_round: 0,
             purge_posts: vec![],
+            memories: vec![
+                memory_json("m1", "personal", "distilled", "The owner lives in Lyon"),
+                memory_json("m2", "knowledge", "owner", "The Louvre is closed on Tuesdays"),
+            ],
+            memory_requests: vec![],
         }
     }
 
@@ -314,6 +325,34 @@ async fn purge_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPat
     Json(json!({ "sessionId": session_id, "memoriesErased": 1 })).into_response()
 }
 
+async fn list_memories_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Query(query): Query<HashMap<String, String>>) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    s.memory_requests.push(format!("GET /v1/memories limit={}", query.get("limit").map(String::as_str).unwrap_or("")));
+    let active: Vec<Value> = s.memories.iter().filter(|m| m["state"] == "active").cloned().collect();
+    Json(json!({ "memories": active }))
+}
+
+async fn forget_memory_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(id): AxumPath<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let mut s = state.lock().unwrap();
+    s.memory_requests.push(format!("DELETE /v1/memories/{id} expectedRevision={}", query.get("expectedRevision").map(String::as_str).unwrap_or("")));
+    let Some(memory) = s.memories.iter_mut().find(|m| m["id"] == id.as_str()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": "unknown memory" }))).into_response();
+    };
+    memory["state"] = json!("forgotten");
+    Json(memory.clone()).into_response()
+}
+
+async fn clear_memories_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    s.memory_requests.push("POST /v1/memories/clear".into());
+    let mut forgotten = 0;
+    for memory in s.memories.iter_mut().filter(|m| m["state"] == "active" && m["origin"] == "distilled") {
+        memory["state"] = json!("forgotten");
+        forgotten += 1;
+    }
+    Json(json!({ "forgotten": forgotten }))
+}
+
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
@@ -475,6 +514,9 @@ fn spawn_test_app_with(needs_setup: bool, unconfigured: bool) -> TestHarness {
         .route("/v1/sessions/{session_id}/history", post(session_history_handler))
         .route("/v1/sessions/{session_id}/fork", post(fork_session_handler))
         .route("/v1/sessions/{session_id}/purge", get(purge_preview_handler).post(purge_handler))
+        .route("/v1/memories", get(list_memories_handler))
+        .route("/v1/memories/clear", post(clear_memories_handler))
+        .route("/v1/memories/{id}", axum::routing::delete(forget_memory_handler))
         .route("/v1/models/chat-route", post(set_chat_route_handler))
         .route("/v1/workspace/files", get(workspace_files_handler))
         .route("/v1/events", get(events_handler))
@@ -810,4 +852,30 @@ fn purging_a_session_rechecks_a_changed_preview_and_opens_the_new_default() {
     h.app.press("id:send-btn").unwrap();
     h.app.wait_until("chat sent to the fresh default", Duration::from_secs(3), |_| !h.state.lock().unwrap().chat_requests.is_empty()).unwrap();
     assert_eq!(h.state.lock().unwrap().chat_requests[0]["sessionId"], "sess-rotated");
+}
+
+#[test]
+fn the_memories_view_forgets_and_clears_through_the_native_client() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+
+    h.app.wait_press("id:memories-btn");
+    h.app.wait_for("The owner lives in Lyon").unwrap();
+    assert!(h.app.screen().shows("The Louvre is closed on Tuesdays"));
+
+    h.app.press("id:memory-forget-btn-m2").unwrap();
+    h.app.wait_for_gone("id:memory-m2", Duration::from_secs(3)).unwrap();
+    h.app.press("id:memories-clear-btn").unwrap();
+    h.app.wait_press("id:memories-clear-confirm-btn");
+    h.app.wait_for("已遗忘 1 条提炼的记忆。").unwrap();
+    h.app.wait_for_gone("id:memory-m1", Duration::from_secs(3)).unwrap();
+
+    let requests = h.state.lock().unwrap().memory_requests.clone();
+    assert_eq!(requests, [
+        "GET /v1/memories limit=100",
+        "DELETE /v1/memories/m2 expectedRevision=1",
+        "GET /v1/memories limit=100",
+        "POST /v1/memories/clear",
+        "GET /v1/memories limit=100",
+    ]);
 }

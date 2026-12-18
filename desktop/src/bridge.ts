@@ -7,6 +7,10 @@ import type {
   DaemonBootstrap,
   LaunchState,
   LoadSessionResponse,
+  MemoryClass,
+  MemoryDetail,
+  MemoryPage,
+  MemoryView,
   ProjectRecord,
   ReasoningEffort,
   RouteConfig,
@@ -105,6 +109,36 @@ export const bridge = {
     payload: { upToRunId?: string | null; title?: string | null },
   ): Promise<ChatSessionSummary> {
     return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/fork`, payload);
+  },
+
+  /** One page of the memories not forgotten, personal first, latest revision first. */
+  listMemories(cursor?: string | null): Promise<MemoryPage> {
+    const after = cursor ? `&cursor=${encodeURIComponent(cursor)}` : "";
+    return api("GET", `/v1/memories?limit=100${after}`);
+  },
+
+  /** A memory with the session and excerpt of each record it came from. */
+  memory(id: string): Promise<MemoryDetail> {
+    return api("GET", `/v1/memories/${encodeURIComponent(id)}`);
+  },
+
+  addMemory(memoryClass: MemoryClass, text: string): Promise<MemoryView> {
+    return api("POST", "/v1/memories", { class: memoryClass, text });
+  },
+
+  /** Rewrites a memory as the owner's; refused with HTTP 409 unless `revision` is still its latest. */
+  editMemory(id: string, text: string, revision: number): Promise<MemoryView> {
+    return api("PATCH", `/v1/memories/${encodeURIComponent(id)}`, { text, expectedRevision: revision });
+  },
+
+  /** Forgets a memory; refused with HTTP 409 unless `revision` is still its latest. */
+  forgetMemory(id: string, revision: number): Promise<MemoryView> {
+    return api("DELETE", `/v1/memories/${encodeURIComponent(id)}?expectedRevision=${revision}`);
+  },
+
+  /** Forgets every distilled memory; the owner's own stay. */
+  clearDistilledMemories(): Promise<{ forgotten: number }> {
+    return api("POST", "/v1/memories/clear");
   },
 
   /** What purging the session would do, with the digest that confirms it. */

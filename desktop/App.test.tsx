@@ -49,6 +49,27 @@ function createNativeStubs(opts: StubOptions) {
   const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
   const purgeDigests: string[] = [];
   const loadedSessions: string[] = [];
+  const memoryRequests: { method: string; path: string; body: Record<string, unknown> }[] = [];
+  const memory = (id: string, memoryClass: string, origin: string, text: string, revision: number) => ({
+    id,
+    revision,
+    class: memoryClass,
+    origin,
+    state: "active",
+    text,
+    revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
+    sourceCount: origin === "owner" ? 0 : 1,
+  });
+  let memories = [
+    memory("m1", "personal", "distilled", "Lives in Lyon", 1),
+    memory("m2", "personal", "owner", "Allergic to peanuts", 3),
+    memory("m3", "knowledge", "distilled", "Rust 2024 edition shipped in 1.85", 1),
+  ];
+  // As the daemon pages `/v1/memories`: personal first, two to a page here.
+  const listedMemories = () =>
+    memories
+      .filter((m) => m.state === "active")
+      .sort((a, b) => (a.class === b.class ? 0 : a.class === "personal" ? -1 : 1));
   let topics = [...(opts.initialTopics ?? [])];
   let focusTopicId = opts.initialFocusTopicId ?? (topics[0]?.topicId as string | undefined) ?? null;
   const authenticated = !opts.unconfigured;
@@ -104,6 +125,50 @@ function createNativeStubs(opts: StubOptions) {
     const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
     if (method === "GET" && path === "/v1/bootstrap") {
       return JSON.stringify(bootstrap);
+    }
+    if (path.startsWith("/v1/memories")) {
+      memoryRequests.push({ method, path, body });
+    }
+    if (method === "GET" && path.startsWith("/v1/memories?")) {
+      const second = path.includes("cursor=page-2");
+      const listed = listedMemories();
+      return JSON.stringify({
+        memories: second ? listed.slice(2) : listed.slice(0, 2),
+        next: !second && listed.length > 2 ? "page-2" : null,
+      });
+    }
+    if (method === "POST" && path === "/v1/memories") {
+      const added = memory(`m${memories.length + 1}`, body.class as string, "owner", body.text as string, 1);
+      memories = [added, ...memories];
+      return JSON.stringify(added);
+    }
+    if (method === "POST" && path === "/v1/memories/clear") {
+      const distilled = memories.filter((m) => m.state === "active" && m.origin === "distilled");
+      for (const m of distilled) m.state = "forgotten";
+      return JSON.stringify({ forgotten: distilled.length });
+    }
+    const memoryPath = path.match(/^\/v1\/memories\/([^/?]+)(?:\?expectedRevision=(\d+))?$/);
+    if (memoryPath) {
+      const target = memories.find((m) => m.id === memoryPath[1]);
+      if (!target) throw new Error("HTTP 404: unknown memory");
+      if (method === "GET") {
+        return JSON.stringify({
+          memory: target,
+          sources: [
+            { sessionId: "sess-1", sequence: 2, state: "available", excerpt: "I moved to Lyon last year" },
+            { sessionId: "sess-gone", sequence: 5, state: "expired" },
+            { sessionId: "sess-purged", sequence: 1, state: "purged" },
+          ],
+        });
+      }
+      const expected = method === "PATCH" ? body.expectedRevision : Number(memoryPath[2]);
+      if (expected !== target.revision) throw new Error("HTTP 409: the memory has a newer revision");
+      if (method === "PATCH") {
+        Object.assign(target, { text: body.text, origin: "owner", revision: target.revision + 1 });
+      } else if (method === "DELETE") {
+        target.state = "forgotten";
+      }
+      return JSON.stringify(target);
     }
     if (method === "GET" && path === "/v1/sessions/sess-1/purge") {
       return JSON.stringify({
@@ -234,6 +299,12 @@ function createNativeStubs(opts: StubOptions) {
     getTopicPatches: () => topicPatches,
     getPurgeDigests: () => purgeDigests,
     getLoadedSessions: () => loadedSessions,
+    getMemoryRequests: () => memoryRequests,
+    /** Someone else rewrites a memory: the revision the app holds is stale. */
+    reviseMemoryElsewhere: (id: string) => {
+      const target = memories.find((m) => m.id === id);
+      if (target) target.revision += 1;
+    },
   };
 }
 
@@ -547,4 +618,74 @@ test("a session that cannot be purged yet says why and offers no confirmation", 
   await app.waitFor("id:purge-dialog", { state: "gone" });
   expect(stubs.getPurgeDigests()).toEqual([]);
   expect(app.shows("id:session-row-sess-1")).toBe(true);
+});
+
+test("the memories view lists every page, and adds, edits, forgets and traces memories", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false });
+  expect(stubs.getMemoryRequests().length).toBe(0);
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memory-m3");
+  expect(app.texts()).toContain("Lives in Lyon");
+  expect(app.texts()).toContain("Allergic to peanuts");
+  expect(app.texts()).toContain("提炼 · 2026-12-03 09:05");
+  expect(app.texts()).toContain("手写 · 2026-12-03 09:05");
+  expect(app.texts()).toContain("个人（2）");
+  expect(app.texts()).toContain("知识（1）");
+
+  // Add a knowledge memory.
+  await app.press("id:memory-add-class-knowledge");
+  await app.type("id:memory-add-input", "The Seine is 777 km long");
+  await app.press("id:memory-add-btn");
+  await app.waitFor("The Seine is 777 km long");
+  expect(app.texts()).toContain("知识（2）");
+  expect(stubs.getMemoryRequests().find((r) => r.method === "POST")?.body).toEqual({
+    class: "knowledge",
+    text: "The Seine is 777 km long",
+  });
+
+  // Edit one inline: a new revision, now the owner's.
+  await app.press("id:memory-edit-btn-m1");
+  await app.clear("id:memory-edit-input-m1");
+  await app.type("id:memory-edit-input-m1", "Lives in Paris");
+  await app.press("id:memory-save-btn-m1");
+  await app.waitFor("Lives in Paris");
+  expect(stubs.getMemoryRequests().find((r) => r.method === "PATCH")?.body).toEqual({
+    text: "Lives in Paris",
+    expectedRevision: 1,
+  });
+
+  // Sources on demand: an excerpt, or what became of the original.
+  await app.press("id:memory-sources-btn-m3");
+  await app.waitFor("id:memory-sources-m3");
+  expect(app.texts()).toContain("I moved to Lyon last year");
+  expect(app.texts()).toContain("原文已过期");
+  expect(app.texts()).toContain("已清除");
+
+  // Forgetting a memory rewritten meanwhile is refused; the fresh list lets it go next time.
+  stubs.reviseMemoryElsewhere("m2");
+  await app.press("id:memory-forget-btn-m2");
+  await app.waitFor("这条记忆刚刚被改过，已显示最新的内容，请再试一次。");
+  expect(app.shows("id:memory-m2")).toBe(true);
+  await app.press("id:memory-forget-btn-m2");
+  await app.waitFor("id:memory-m2", { state: "gone" });
+  const forgets = stubs.getMemoryRequests().filter((r) => r.method === "DELETE").map((r) => r.path);
+  expect(forgets).toEqual(["/v1/memories/m2?expectedRevision=3", "/v1/memories/m2?expectedRevision=4"]);
+
+  await app.press("id:memories-back-btn");
+  await app.waitFor("id:composer-input");
+});
+
+test("clearing the distilled memories asks first and keeps the hand-written ones", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false });
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memory-m3");
+  await app.press("id:memories-clear-btn");
+  await app.waitFor("确定遗忘全部提炼的记忆吗？手写的记忆会保留。");
+  expect(stubs.getMemoryRequests().some((r) => r.path === "/v1/memories/clear")).toBe(false);
+
+  await app.press("id:memories-clear-confirm-btn");
+  await app.waitFor("已遗忘 2 条提炼的记忆。");
+  expect(app.shows("id:memory-m1")).toBe(false);
+  expect(app.shows("id:memory-m3")).toBe(false);
+  expect(app.texts()).toContain("Allergic to peanuts");
 });
