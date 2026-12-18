@@ -95,6 +95,7 @@
 - H1 第 5a 步补正：不在进程内的驱动只在只读授权下准入，交接收窄也要求只读，规则在 `DriverTraits::needs_read_only`。5a 把这条只挂在 `PinnedCheckout` 上，不在进程内、又不要固定检出的驱动在可写的聊天轮次也会准入，交接给它也不要求只读，而以前的 `candidate_exclusion` 对每个外部驱动都要只读授权。两个审阅驱动与内置驱动的准入不变，上一条的测试没动；这样的驱动今天没有，外部驱动能不能写留给第 8 步的模式（[H 线设计](2026-12-h-line.md) §2.3）。
 - H1 第 5a 步补正：`Drivers::new` 拒绝性质互相矛盾的驱动，内置驱动与关掉的驱动也查：在进程内与读会话窗口必须同真同假，在进程内的不续用原生线程，不在进程内的不计量模型调用。coordinator 按 `input` 打包、按 `in_process` 派发，矛盾的性质会让进程外的驱动收到空提示词，或让进程内的驱动丢掉交接说明，没有任何报错。今天的三个驱动都满足这几条；第 5b 步只剩一条路径之后再看能否合成一个类型（[H 线设计](2026-12-h-line.md) §2.3）。
 - H1 第 5b 步前补测：脚本化的 `FakeDriver`（`harness/fake.rs`，只在测试里编译）是 `HarnessDriver` 的第四个适配器，经会话入口固定外部路径今天的行为：回答连同用量投影进轮次；`NotStarted` 记 `Failed` 并标 `not_started`；`NeedsReconciliation` 保留会话租约；停止会取消驱动的 `stop`；披露 epoch 变了，回答结算为 `Cancelled`；重启后观察到的回答，来源已撤回时判 `Cancelled`；从它交接给内置驱动，内置尝试的模型看到交接记录。Work 的集成测试里，回合的检出在派发后有了新提交时，外部回答判 `Failed`、回合没有报告；重启后 `reopen` 重建的主人不以尝试所在目录为根时，观察到的回答不结算，以它为根时结算成回合的报告。以前这些路径只有真实的 Codex、Claude 进程走得到（[H 线设计](2026-12-h-line.md) §2.8）。
+- H1 第 5b 步，先改两个类型，行为不变：尝试报告的 `projection` 从字符串改为枚举 `OutcomeProjection { Live, Answer }`，持久化的值仍是 `"builtin"`、`"external"`（新测试固定）；驱动运行时报告的事件改名为 `DriverEvent`，从 contracts 移进 `harness::driver`，`Progress` 改叫 `Draft`，contracts 不再依赖 tokio。`Evidence` 保留名字、不加 `Activity` 的理由见 [H 线设计](2026-12-h-line.md) §2.2。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

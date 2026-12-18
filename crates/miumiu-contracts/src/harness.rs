@@ -112,24 +112,3 @@ pub struct NativeBinding {
     pub profile_rev: String,
     pub storage_id: String,
 }
-
-pub enum ExternalEvent {
-    Evidence {
-        path: String,
-        commit: String,
-        blob: String,
-        offset: u64,
-        text: String,
-        ack: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
-    },
-    Accepted {
-        binding: NativeBinding,
-    },
-    Progress {
-        text: String,
-    },
-    Usage {
-        input_tokens: u64,
-        output_tokens: u64,
-    },
-}

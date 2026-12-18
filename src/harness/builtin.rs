@@ -4,7 +4,7 @@
 use super::{
     coordinator::watch_tick,
     driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
-    ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
+    ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, OutcomeProjection},
     native::NativeAttempt,
     routing::BUILTIN,
     ModelBinding,
@@ -228,7 +228,7 @@ impl HarnessDriver for BuiltinDriver {
             Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),
             Err(e) => (AttemptPhase::Failed, Some(e.to_string())),
         };
-        let mut report = AttemptReport { projection: Some("builtin".into()), error, ..Default::default() };
+        let mut report = AttemptReport { projection: Some(OutcomeProjection::Live), error, ..Default::default() };
         if phase == AttemptPhase::Settled {
             let (turn, _) = req.context.projected_turn().await;
             if let Some(text) = turn

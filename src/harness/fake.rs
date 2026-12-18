@@ -1,8 +1,8 @@
 //! A scripted harness driver, the fourth adapter of `HarnessDriver`: tests run
 //! attempts through the coordinator on it, with no process behind it.
 use super::{
-    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
-    drivers::{ExternalEvent, NativeBinding},
+    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    drivers::NativeBinding,
     ledger::{AttemptKey, AttemptRecord},
     RoutingDecision,
 };
@@ -129,11 +129,11 @@ impl HarnessDriver for FakeDriver {
         for step in script.steps {
             match step {
                 Step::Accept => events
-                    .send(ExternalEvent::Accepted { binding: binding.clone() })
+                    .send(DriverEvent::Accepted { binding: binding.clone() })
                     .await
                     .map_err(|_| anyhow!("the host stopped listening"))?,
                 Step::Usage { input_tokens, output_tokens } => events
-                    .send(ExternalEvent::Usage { input_tokens, output_tokens })
+                    .send(DriverEvent::Usage { input_tokens, output_tokens })
                     .await
                     .map_err(|_| anyhow!("the host stopped listening"))?,
                 Step::Pause => {

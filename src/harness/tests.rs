@@ -2,7 +2,7 @@ use super::drivers::NativeBinding;
 use super::inbox::{self, Claim, Delivery, InputKind, StepBatch};
 use super::ledger::{
     AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
-    ControlStatus, LeaseConflict,
+    ControlStatus, LeaseConflict, OutcomeProjection,
 };
 use super::round::{RoundGuards, RoundOwner, Rounds};
 use super::{HarnessSelection, RoutingDecision};
@@ -135,7 +135,7 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     ledger.release_approval(&a1.key, "ap-1", "dig-1").unwrap();
     assert!(ledger.release_approval(&a1.key, "ap-1", "dig-1").is_err());
 
-    let ext = AttemptReport { projection: Some("external".into()), ..Default::default() };
+    let ext = AttemptReport { projection: Some(OutcomeProjection::Answer), ..Default::default() };
     let recon = ledger.finish(&a1.key, AttemptPhase::Settled, ext).unwrap();
     assert_eq!(recon.phase, AttemptPhase::NeedsReconciliation);
     assert_eq!(
@@ -167,7 +167,7 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
         .finish(
             &a3.key,
             AttemptPhase::Settled,
-            AttemptReport { projection: Some("external".into()), artifact: Some(pin), ..Default::default() },
+            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(pin), ..Default::default() },
         )
         .unwrap();
     assert_eq!(a3.phase, AttemptPhase::NeedsReconciliation);
@@ -202,6 +202,19 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert!(recovered.iter().any(|r| r.key == a6.key && r.phase == AttemptPhase::NeedsReconciliation));
     assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == a4.key));
     assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
+}
+
+/// A report's projection keeps the names it was persisted under when it was
+/// a string.
+#[test]
+fn an_outcome_projection_keeps_its_persisted_names() {
+    for (projection, name) in [(OutcomeProjection::Live, "builtin"), (OutcomeProjection::Answer, "external")] {
+        let report = AttemptReport { projection: Some(projection), ..Default::default() };
+        assert_eq!(serde_json::to_value(&report).unwrap()["projection"], name);
+        let read: AttemptReport = serde_json::from_value(serde_json::json!({ "projection": name })).unwrap();
+        assert_eq!(read.projection, Some(projection));
+    }
+    assert!(serde_json::to_value(AttemptReport::default()).unwrap()["projection"].is_null());
 }
 
 const ROUND_NS: &str = "test.round_v1";

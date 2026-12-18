@@ -2,8 +2,8 @@
 //! drivers run outside MMDB transactions.
 use super::{
     disclosure::Package,
-    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
-    drivers::{ExternalEvent, NativeBinding},
+    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
+    drivers::NativeBinding,
     ledger::*,
     round::{Round, RoundOwner, Rounds},
     routing::{HarnessRouter, Requirements},
@@ -457,10 +457,10 @@ impl AttemptCoordinator {
         while outcome.is_none() || events_open {
             tokio::select! {
                 event = rx.recv(), if events_open => match event {
-                    Some(ExternalEvent::Accepted { binding }) => {
+                    Some(DriverEvent::Accepted { binding }) => {
                         if let Err(error) = self.ledger.accepted(key, Some(binding)) { cancel.cancel(); ingress_error = Some(error); }
                     }
-                    Some(ExternalEvent::Evidence { path, commit, blob, offset, text, ack }) => {
+                    Some(DriverEvent::Evidence { path, commit, blob, offset, text, ack }) => {
                         let saved = (|| -> Result<()> {
                             ensure!(
                                 decision.candidates.iter().find(|c| Some(&c.profile_id) == decision.selected.as_ref()).and_then(|c| c.checkout_revision.as_ref()) == Some(&commit),
@@ -476,9 +476,9 @@ impl AttemptCoordinator {
                         let _ = ack.send(saved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
                         if let Err(error) = saved { cancel.cancel(); ingress_error = Some(error); }
                     }
-                    Some(ExternalEvent::Progress { text }) if !cancel.is_cancelled() => draft.append(&text),
-                    Some(ExternalEvent::Progress { .. }) => {}
-                    Some(ExternalEvent::Usage { input_tokens, output_tokens }) => {
+                    Some(DriverEvent::Draft { text }) if !cancel.is_cancelled() => draft.append(&text),
+                    Some(DriverEvent::Draft { .. }) => {}
+                    Some(DriverEvent::Usage { input_tokens, output_tokens }) => {
                         usage = Some(TokenUsage { input_tokens, output_tokens, total_tokens: input_tokens.saturating_add(output_tokens), ..Default::default() });
                     }
                     None => events_open = false,
@@ -588,7 +588,7 @@ impl AttemptCoordinator {
         };
         Ok((
             AttemptPhase::Settled,
-            AttemptReport { projection: Some("external".into()), artifact: Some(artifact), work_proposal, usage, observed, ..Default::default() },
+            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(artifact), work_proposal, usage, observed, ..Default::default() },
         ))
     }
 

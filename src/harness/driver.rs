@@ -8,7 +8,7 @@ use super::{
     HarnessProfile, ModelBinding, RoutingDecision,
 };
 use anyhow::{ensure, Result};
-use miumiu_contracts::harness::{ExternalEvent, NativeBinding};
+use miumiu_contracts::harness::NativeBinding;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -134,7 +134,29 @@ pub(crate) enum DriverInput<'a> {
         package: &'a Package,
         resume: Option<NativeBinding>,
         stop: CancellationToken,
-        events: mpsc::Sender<ExternalEvent>,
+        events: mpsc::Sender<DriverEvent>,
+    },
+}
+
+/// What a driver reports while its attempt runs, for the host to take in
+/// before the attempt ends.
+pub(crate) enum DriverEvent {
+    /// The native turn the attempt runs as.
+    Accepted { binding: NativeBinding },
+    /// The answer's text so far, for the turn's live preview.
+    Draft { text: String },
+    /// The tokens the attempt used so far.
+    Usage { input_tokens: u64, output_tokens: u64 },
+    /// A page of the pinned checkout the driver is about to read. The host
+    /// commits it as the attempt's evidence and only then answers `ack`, so
+    /// the driver never reads a page the host did not keep.
+    Evidence {
+        path: String,
+        commit: String,
+        blob: String,
+        offset: u64,
+        text: String,
+        ack: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
     },
 }
 

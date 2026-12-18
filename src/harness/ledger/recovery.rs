@@ -300,16 +300,16 @@ impl AttemptLedger {
         let record = runs.get_run(&key.run_id)?.context("harness run record missing")?;
         let run = record.context();
         let report = a.report.as_ref().context("missing outcome")?;
-        let projection = report.projection.as_deref();
+        let projection = report.projection;
         let open = matches!(ctx.turn_state(&run.session_id, &run.run_id).await?, Some(mmdb::context::TurnState::Open(_)));
         if !open {
             tracing::info!(run_id = %run.run_id, "turn already ended; projecting the harness outcome into the run record only");
-        } else if projection == Some("builtin") {
+        } else if projection == Some(OutcomeProjection::Live) {
             if let Some(event) = &report.terminal {
                 ensure!(matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }), "invalid native terminal event");
                 ctx.append(&run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
             }
-        } else if projection == Some("external") {
+        } else if projection == Some(OutcomeProjection::Answer) {
             self.project_external(ctx, &run, a).await?;
         }
         runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;

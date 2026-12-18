@@ -97,7 +97,7 @@ pub(super) async fn run(
     checkout: &Checkout,
     req: &ExternalStart,
     stop: CancellationToken,
-    events: mpsc::Sender<ExternalEvent>,
+    events: mpsc::Sender<DriverEvent>,
 ) -> DriverOutcome {
     let mut peer = match Session::open(state, req.resume.as_ref()).await {
         Ok(p) => p,
@@ -146,7 +146,7 @@ async fn drive(
     prompt: &str,
     checkout: &Checkout,
     stop: &CancellationToken,
-    events: mpsc::Sender<ExternalEvent>,
+    events: mpsc::Sender<DriverEvent>,
 ) -> Result<DriverOutcome> {
     wire.send(
         &json!({"kind":"start","session":binding.native_thread_id,"turn":binding.turn_id,"prompt":prompt}),
@@ -179,7 +179,7 @@ async fn drive(
                 receipt_deadline = None;
                 emit(
                     &events,
-                    ExternalEvent::Accepted {
+                    DriverEvent::Accepted {
                         binding: binding.clone(),
                     },
                 )
@@ -203,7 +203,7 @@ async fn drive(
             }
             Some("progress") if accepted => {
                 if let Some(s) = msg["text"].as_str() {
-                    emit(&events, ExternalEvent::Progress { text: s.into() }).await?;
+                    emit(&events, DriverEvent::Draft { text: s.into() }).await?;
                 }
             }
             Some("result") if accepted => {
@@ -212,7 +212,7 @@ async fn drive(
                 {
                     emit(
                         &events,
-                        ExternalEvent::Usage {
+                        DriverEvent::Usage {
                             input_tokens,
                             output_tokens,
                         },
@@ -297,7 +297,7 @@ impl Reviewer for ClaudeSdkDriver {
         checkout: &Checkout,
         start: &ExternalStart,
         stop: CancellationToken,
-        events: mpsc::Sender<ExternalEvent>,
+        events: mpsc::Sender<DriverEvent>,
     ) -> DriverOutcome {
         run(state, checkout, start, stop, events).await
     }

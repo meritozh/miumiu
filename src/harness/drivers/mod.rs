@@ -9,7 +9,7 @@ pub(crate) use claude::ClaudeSdkDriver;
 pub(crate) use codex::CodexDriver;
 
 use super::{
-    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::AttemptRecord,
 };
 use anyhow::{ensure, Context, Result};
@@ -22,7 +22,7 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use miumiu_contracts::harness::{ExternalEvent, NativeBinding};
+pub use miumiu_contracts::harness::NativeBinding;
 
 /// Both reviewers: out of the daemon, unmetered, given the disclosed text,
 /// reading only the pinned commit, observable and resumable through their
@@ -37,8 +37,8 @@ pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
 };
 
 pub(super) async fn emit(
-    events: &mpsc::Sender<ExternalEvent>,
-    event: ExternalEvent,
+    events: &mpsc::Sender<DriverEvent>,
+    event: DriverEvent,
 ) -> Result<()> {
     events
         .send(event)
@@ -77,7 +77,7 @@ impl<'a> ReviewReads<'a> {
         &mut self,
         name: &str,
         args: &serde_json::Value,
-        events: &mpsc::Sender<ExternalEvent>,
+        events: &mpsc::Sender<DriverEvent>,
     ) -> Result<serde_json::Value> {
         if name != "read_file" {
             return self.checkout.tool(name, args).await;
@@ -93,7 +93,7 @@ impl<'a> ReviewReads<'a> {
             "review read budget exhausted"
         );
         let (ack, committed) = tokio::sync::oneshot::channel();
-        let evidence = ExternalEvent::Evidence {
+        let evidence = DriverEvent::Evidence {
             path: page["path"]
                 .as_str()
                 .context("missing review path")?
@@ -132,7 +132,7 @@ impl<'a> ReviewReads<'a> {
         name: &str,
         args: &serde_json::Value,
         stop: &CancellationToken,
-        events: &mpsc::Sender<ExternalEvent>,
+        events: &mpsc::Sender<DriverEvent>,
     ) -> Result<(bool, String)> {
         let answer = if stop.is_cancelled() {
             Err(anyhow::anyhow!("attempt cannot read"))
@@ -225,7 +225,7 @@ trait Reviewer: Send + Sync {
         checkout: &Checkout,
         start: &ExternalStart,
         stop: CancellationToken,
-        events: mpsc::Sender<ExternalEvent>,
+        events: mpsc::Sender<DriverEvent>,
     ) -> DriverOutcome;
     async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>>;
 }

@@ -185,7 +185,7 @@ impl NativeAttempt {
                 &self.key,
                 AttemptPhase::NeedsReconciliation,
                 super::ledger::AttemptReport {
-                    projection: Some("builtin".into()),
+                    projection: Some(super::ledger::OutcomeProjection::Live),
                     error: Some("tool effect could not be verified".into()),
                     action_id: Some(id.into()),
                     source,

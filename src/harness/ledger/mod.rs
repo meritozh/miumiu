@@ -100,10 +100,21 @@ pub struct AttemptScope {
     pub context_digest: Option<String>,
 }
 
+/// How a terminal attempt's outcome reaches its run's turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OutcomeProjection {
+    /// Its driver wrote the turn while it ran; only the terminal event is left.
+    #[serde(rename = "builtin")]
+    Live,
+    /// The host writes the attempt's answer into the turn, then its terminal notice.
+    #[serde(rename = "external")]
+    Answer,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttemptReport {
-    pub projection: Option<String>,
+    pub projection: Option<OutcomeProjection>,
     pub error: Option<String>,
     pub artifact: Option<ArtifactRef>,
     pub answer: Option<String>,
@@ -132,7 +143,7 @@ impl AttemptReport {
         usage: Option<crate::agent::types::TokenUsage>,
     ) -> Self {
         Self {
-            projection: Some("external".into()),
+            projection: Some(OutcomeProjection::Answer),
             error: Some(msg.into()),
             observed,
             usage,
@@ -1069,7 +1080,7 @@ impl AttemptLedger {
                         return Ok(ControlStatus::Blocked);
                     }
                     report.artifact = Some(pin);
-                    report.projection = Some("external".into());
+                    report.projection = Some(OutcomeProjection::Answer);
                 }
                 let action_ids = std::mem::take(&mut a.pending_actions);
                 for id in &action_ids {
@@ -1209,7 +1220,7 @@ impl AttemptLedger {
                         error: Some(error.into()),
                         usage: report.usage.clone(),
                         model_calls: report.model_calls,
-                        projection: report.projection.clone(),
+                        projection: report.projection,
                         terminal: Some(crate::agent::types::AgentEvent::Error { message: error.into() }),
                         observed_result: Some(Box::new(report.clone())),
                         ..Default::default()

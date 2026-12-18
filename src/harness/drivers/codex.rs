@@ -242,7 +242,7 @@ pub(super) async fn run(
     checkout: &Checkout,
     req: &ExternalStart,
     stop: CancellationToken,
-    events: mpsc::Sender<ExternalEvent>,
+    events: mpsc::Sender<DriverEvent>,
 ) -> DriverOutcome {
     let setup = async {
         let (cred, auth) = credentials()?;
@@ -282,7 +282,7 @@ async fn drive(
     checkout: &Checkout,
     req: &ExternalStart,
     stop: CancellationToken,
-    events: mpsc::Sender<ExternalEvent>,
+    events: mpsc::Sender<DriverEvent>,
 ) -> Result<DriverOutcome> {
     let start_id=peer.send("turn/start",json!({"threadId":thread,"clientUserMessageId":req.attempt_id,
         "input":[{"type":"text","text":req.prompt,"text_elements":[]}],"environments":[],"runtimeWorkspaceRoots":[],
@@ -326,7 +326,7 @@ async fn drive(
     };
     emit(
         &events,
-        ExternalEvent::Accepted {
+        DriverEvent::Accepted {
             binding: binding.clone(),
         },
     )
@@ -382,7 +382,7 @@ async fn drive(
         match method {
             Some("item/agentMessage/delta") => {
                 if let Some(s) = p["delta"].as_str() {
-                    emit(&events, ExternalEvent::Progress { text: s.to_owned() }).await?;
+                    emit(&events, DriverEvent::Draft { text: s.to_owned() }).await?;
                 }
             }
             Some("item/completed") => {
@@ -402,7 +402,7 @@ async fn drive(
                 if let Some((input_tokens, output_tokens)) = fresh_thread_usage {
                     emit(
                         &events,
-                        ExternalEvent::Usage {
+                        DriverEvent::Usage {
                             input_tokens,
                             output_tokens,
                         },
@@ -516,7 +516,7 @@ impl Reviewer for CodexDriver {
         checkout: &Checkout,
         start: &ExternalStart,
         stop: CancellationToken,
-        events: mpsc::Sender<ExternalEvent>,
+        events: mpsc::Sender<DriverEvent>,
     ) -> DriverOutcome {
         run(state, checkout, start, stop, events).await
     }
