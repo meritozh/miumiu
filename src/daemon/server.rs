@@ -3483,6 +3483,9 @@ mod tests {
         let config_path = std::path::PathBuf::from(&runtime.paths().config);
         let mut disk: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
         disk["llm"]["providers"]["anthropic"]["apiKey"] = json!("sk-secret-key-9876");
+        // An optional `memory` route and section survive settings writes and reloads.
+        disk["llm"]["routing"]["memory"] = disk["llm"]["routing"]["chat"].clone();
+        disk["memory"] = json!({ "distill": { "turns": 8 } });
         std::fs::write(&config_path, serde_json::to_string_pretty(&disk).unwrap()).unwrap();
 
         let initial: SettingsSnapshot = server.client.get_json("/v1/settings", &[]).await.unwrap();
@@ -3499,6 +3502,9 @@ mod tests {
         let providers = [("anthropic".to_string(), ProviderSettingsPatch { base_url: Some(Some("https://example.invalid/v1".to_string())), ..Default::default() })].into_iter().collect();
         let res2: UpdateSettingsResponse = server.client.post_json("/v1/settings", &UpdateSettingsRequest { providers, ..Default::default() }).await.unwrap();
         assert!(res2.saved && !res2.restart_required && !serde_json::to_string(&res2).unwrap().contains("sk-secret-key-9876"));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!((&saved["llm"]["routing"]["memory"], &saved["memory"]["distill"]["turns"]), (&disk["llm"]["routing"]["chat"], &json!(8)));
+        assert_eq!(runtime.llm_registry.route_for(TaskType::Memory).unwrap().model, disk["llm"]["routing"]["chat"]["model"].as_str().unwrap());
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

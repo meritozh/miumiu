@@ -10,6 +10,9 @@ pub enum TaskType {
     Chat,
     General,
     TopicRouter,
+    /// The memory distiller's one call per round. Optional: without a
+    /// `memory` route it runs on `general`.
+    Memory,
 }
 
 pub const REQUIRED_TASK_TYPES: [TaskType; 2] = [TaskType::Chat, TaskType::General];
@@ -112,7 +115,7 @@ pub struct LlmConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<ProviderId>,
     /// Provider boundary for background requests that carry conversation
-    /// content (today only topic routing).
+    /// content: topic routing and memory distillation.
     ///
     /// The chat route's primary provider is trusted implicitly because it
     /// already receives the conversation. Any other provider a background

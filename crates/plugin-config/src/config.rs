@@ -51,9 +51,43 @@ pub struct AppConfig {
     #[serde(default)]
     pub work: WorkConfig,
     #[serde(default)]
+    pub memory: MemoryConfig,
+    #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
     #[serde(default)]
     pub daemon: DaemonConfig,
+}
+
+/// Memory upkeep: distilling chat sessions into memories and expiring the
+/// ones left idle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct MemoryConfig {
+    pub distill: DistillConfig,
+    /// Days a chat session stays idle before its history expires; 0 never.
+    pub decay_after_days: u32,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self { distill: DistillConfig::default(), decay_after_days: 90 }
+    }
+}
+
+/// When a chat session is distilled: once idle this long, or once this many
+/// chat turns closed since it last was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DistillConfig {
+    pub enabled: bool,
+    pub idle_minutes: u32,
+    pub turns: u32,
+}
+
+impl Default for DistillConfig {
+    fn default() -> Self {
+        Self { enabled: true, idle_minutes: 10, turns: 32 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +279,29 @@ pub fn read_configured_appearance(paths: &RuntimePaths) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn validate_memory_config(memory: &MemoryConfig) -> Result<(), ConfigError> {
+    let distill = &memory.distill;
+    if !(1..=10_080).contains(&distill.idle_minutes) {
+        return Err(ConfigError::Validation(format!(
+            "memory.distill.idleMinutes must be between 1 and 10080, got {}",
+            distill.idle_minutes
+        )));
+    }
+    if !(1..=1_000).contains(&distill.turns) {
+        return Err(ConfigError::Validation(format!(
+            "memory.distill.turns must be between 1 and 1000, got {}",
+            distill.turns
+        )));
+    }
+    if memory.decay_after_days > 3_650 {
+        return Err(ConfigError::Validation(format!(
+            "memory.decayAfterDays must be between 0 and 3650, got {}",
+            memory.decay_after_days
+        )));
+    }
+    Ok(())
+}
+
 fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
     if !(1..=4).contains(&work.max_active_work) {
         return Err(ConfigError::Validation(
@@ -381,6 +438,7 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         mcp: McpConfig::default(),
         skills: SkillsConfig::default(),
         work: WorkConfig::default(),
+        memory: MemoryConfig::default(),
         standing_orders: Vec::new(),
         daemon: DaemonConfig::default(),
     };
@@ -435,6 +493,7 @@ struct RawAppConfig {
     mcp: McpConfig,
     skills: SkillsConfig,
     work: WorkConfig,
+    memory: MemoryConfig,
     standing_orders: Vec<serde_json::Value>,
     daemon: DaemonConfig,
 }
@@ -462,6 +521,7 @@ pub fn load_config_for_profile(
         .unwrap_or_else(|| AgentProfilesConfig::from_profile(default_profile.clone()));
     agents.validate()?;
     validate_work_config(&raw_cfg.work)?;
+    validate_memory_config(&raw_cfg.memory)?;
     validate_daemon_config(&raw_cfg.daemon, true)?;
     validate_mcp_config(&raw_cfg.mcp)?;
     if let Some(ref root) = raw_cfg.workspace_root {
@@ -523,6 +583,7 @@ pub fn load_config_for_profile(
         mcp: raw_cfg.mcp,
         skills: raw_cfg.skills,
         work: raw_cfg.work,
+        memory: raw_cfg.memory,
         standing_orders: raw_cfg.standing_orders,
         daemon: raw_cfg.daemon,
     })))
@@ -697,6 +758,43 @@ mod tests {
         llm["routing"]["memory_judge"] = serde_json::json!({ "provider": "testprov", "model": "judge" });
         std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::LlmConfig(msg) if msg.contains("memory_judge")));
+    }
+
+    #[test]
+    fn load_config_reads_the_memory_section_and_an_optional_memory_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let load = |config: serde_json::Value| {
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            load_config(&paths)
+        };
+        // Without a section the defaults apply, and no `memory` route is required.
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.memory, MemoryConfig { distill: DistillConfig { enabled: true, idle_minutes: 10, turns: 32 }, decay_after_days: 90 });
+        assert!(!cfg.llm.routing.contains_key(&TaskType::Memory));
+
+        let mut llm = base_llm_json("testprov", "sk-test");
+        llm["routing"]["memory"] = serde_json::json!({ "provider": "testprov", "model": "m3" });
+        let memory = serde_json::json!({ "distill": { "enabled": false, "idleMinutes": 30, "turns": 8 }, "decayAfterDays": 0 });
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": llm, "memory": memory })).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.memory, MemoryConfig { distill: DistillConfig { enabled: false, idle_minutes: 30, turns: 8 }, decay_after_days: 0 });
+        assert_eq!(cfg.llm.routing[&TaskType::Memory].model, "m3");
+        // A partial section keeps the other defaults.
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "memory": { "distill": { "turns": 4 } } })).unwrap() else { panic!("expected Ok") };
+        assert_eq!((cfg.memory.distill.turns, cfg.memory.distill.idle_minutes, cfg.memory.decay_after_days), (4, 10, 90));
+
+        for (memory, expected) in [
+            (serde_json::json!({ "distill": { "idleMinutes": 0 } }), "memory.distill.idleMinutes"),
+            (serde_json::json!({ "distill": { "turns": 0 } }), "memory.distill.turns"),
+            (serde_json::json!({ "decayAfterDays": 4000 }), "memory.decayAfterDays"),
+        ] {
+            let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "memory": memory })).unwrap_err();
+            assert!(matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)), "{error}");
+        }
+        for memory in [serde_json::json!({ "decay": 3 }), serde_json::json!({ "distill": { "idle": 3 } })] {
+            let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "memory": memory })).unwrap_err();
+            assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("unknown field")), "{error}");
+        }
     }
 
     #[test]

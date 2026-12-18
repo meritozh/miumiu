@@ -53,6 +53,10 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   "workspaceRoot": null,
   "desktop": { "appearance": "system" },
   "work": { "maxActiveWork": 1 },
+  "memory": {
+    "distill": { "enabled": true, "idleMinutes": 10, "turns": 32 },
+    "decayAfterDays": 90
+  },
   "harnessAdvisor": false,
   "disabledHarnesses": [],
   "shadowPlannerEnabled": false,
@@ -68,6 +72,12 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 }
 ```
 
+- `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
+- `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
+  - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
+  - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
+  - `distill.turns`（默认 `32`，`1..=1000`）：上次提炼之后关闭的聊天轮次满这么多个就提炼，不等闲置；
+  - `decayAfterDays`（默认 `90`，`0..=3650`，`0` 表示不过期）：会话闲置这么多天后过期，历史原文删除。
 - `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录中的 `workspace/`（默认 `~/.miumiu/workspace`），不再使用 daemon 进程的当前目录。
 - `mcp.servers` 按名称声明 MCP 服务器，字段决定传输方式：带 `command` 的条目以 stdio 子进程启动（可选 `args`、`env`、`cwd`），带 `url` 的条目经 Streamable HTTP 连接（可选 `headers`，每个请求都会带上）。一个条目不能同时带两类字段，也不接受其它键；可以像 `.mcp.json` 那样带 `"type": "stdio"` 或 `"type": "http"`，但要与字段一致。`url` 须是 `http://` 或 `https://` 绝对地址，加载配置时校验。stdio 子进程不继承 daemon 的环境变量，只拿到 `env` 中声明的变量（需要 `PATH` 时也写在这里）。
 
