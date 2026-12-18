@@ -557,27 +557,6 @@ impl RuntimeStore {
         self.get_chat_session_summary(session_id).await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        self.assert_chat_session(session_id)?;
-        if self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())?.is_none()
-            && self.get_chat_session_summary(session_id).await?.is_none()
-        {
-            return Ok(false);
-        }
-        // An expired session has no view left to clear, and takes no record.
-        if self.history()?.session_state(session_id).await? == SessionState::Active {
-            self.clear_session_entries_only(session_id).await?;
-        }
-        self.state.apply(
-            NS_CHAT_SESSIONS,
-            vec![StateMutation::Delete {
-                key: session_id.as_bytes().to_vec(),
-                expected_revision: None,
-            }],
-        )?;
-        Ok(true)
-    }
-
     /// Drops a purged chat session's record (its title among it). The session
     /// keeps its ownership row, so nothing else can claim the id.
     pub(crate) fn forget_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
@@ -663,13 +642,9 @@ impl RuntimeStore {
     }
 
     /// Hides the session's history from its view; the originals stay in history.
-    async fn clear_session_entries_only(&self, session_id: &str) -> anyhow::Result<()> {
-        self.claim_chat_session(session_id)?;
-        self.history()?.clear_session_view(session_id).await
-    }
-
     pub(crate) async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
-        self.clear_session_entries_only(session_id).await?;
+        self.claim_chat_session(session_id)?;
+        self.history()?.clear_session_view(session_id).await?;
         self.ensure_chat_session(session_id, "chat").await
     }
 
@@ -913,8 +888,6 @@ mod tests {
 
         assert!(store.delete_project(&created.id).await.unwrap() && store.list_projects().await.unwrap().is_empty());
         assert_eq!(store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap().project_id, None);
-        assert!(store.delete_session("sess-proj-1").await.unwrap() && !store.delete_session("sess-proj-1").await.unwrap());
-        assert!(store.get_chat_session_summary("sess-proj-1").await.unwrap().is_none());
     }
 
     #[tokio::test]

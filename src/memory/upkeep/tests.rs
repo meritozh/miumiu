@@ -475,11 +475,9 @@ async fn with_distillation_off_a_decayed_session_expires_and_is_shown_expired() 
     assert!(refused.contains("409"), "{refused}");
     let fork = client.post_json::<serde_json::Value, _>("/v1/sessions/old/fork", &serde_json::json!({})).await.unwrap_err().to_string();
     assert!(fork.contains("409"), "{fork}");
-    // Renaming and removing it from the list still work.
+    // Renaming it still works.
     let renamed = f.store.update_session_metadata("old", Some(Some("Tofu".into())), None).await.unwrap().unwrap();
     assert_eq!((renamed.title.as_str(), renamed.expired_at_ts), ("Tofu", Some(at_ms as u64)));
-    assert!(f.store.delete_session("old").await.unwrap());
-    assert!(client.bootstrap().await.unwrap().sessions.iter().all(|s| s.session_id != "old"));
     drop(server);
     f.finish().await;
 }

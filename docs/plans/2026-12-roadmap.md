@@ -73,6 +73,7 @@
 - M3 第 4 步，过期：同一个后台任务让闲置满 `memory.decayAfterDays`（默认 90 天）的聊天会话过期：提炼开着时先提炼到最后一条记录（失败或没有可信路由就不过期），关着时直接过期；阻碍与清除相同（`SessionEndGuard`，默认会话暂不过期）。过期前把列表显示的标题、预览与轮次数固定到会话记录；之后会话照常列出并带 `expired_at_ts`，快照为空并带 `expiredAtTs`，发消息与分叉返回 409，记忆照常可用。与设计的出入记在 [M3 设计](2026-12-m3-memory.md) §5。
 - M3 第 5 步，删除旧栈（`mmdb-content-v5`，需 `miumiu reset`）：`src/` 一侧删去 `/memory/operator`、原文下载路由及其响应头、`miumiu memory search|remember|inspect|correct|retract|purge|feedback|source-export|reset`、`AssistantMemory` 与 `assistant_memory.era.v1` 栅栏，以及清空会话前的旧 pin 检查；`MemoryExposureContract` 删除，工具只用 `distillable` 声明能否提炼。MMDB 一侧删去 `memory.rs` 与 `memory/`（断言、实体、关系、提案、导入产物、本体 Type/Object/Relation/Action 及 operator 召回）、`memory_metadata_v1`、`artifact_snapshot_blobs_v1`、`context_adjacency_v1` 分区、记录表的旧家族与 operator 检索受众，以及 `store_format` 的重置计划与日志（`StoreLease` 保留，`miumiu reset` 用它）。执行态格式仍是 `miumiu-runtime-v4`：没有哪一行改了含义，遗留的 `assistant_memory.*` 命名空间随 `miumiu reset` 移走。由此「直接调用工具在 `miumiu memory reset` 之后重试会再执行」的问题随命令一起消失：唯一的重置同时移走历史与请求摘要。与设计的出入记在 [M3 设计](2026-12-m3-memory.md) §7。
 - M3 第 6 步，默认会话轮换：默认会话不再是固定在会话池外的 `default`，它的 id 存在 `runtime.default_session_v1`，由 `SessionRuntime` 持有；它过期或被清除后，下一次取默认会话时新建 `chat-<ulid>` 会话代替它，结束的会话不再被当作默认会话。清除与过期不再因默认会话而被阻止（`PurgeBlocker::DefaultSession` 删除）。与设计的出入记在 [M3 设计](2026-12-m3-memory.md) §6。
+- M3 第 6 步，删除 `DELETE /v1/sessions/{id}` 与 `RuntimeStore::delete_session`：它只删会话记录、留下历史与记忆，没有客户端调用它；去掉一个会话只能清除。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

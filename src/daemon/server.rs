@@ -982,32 +982,6 @@ async fn update_session_handler(
     Ok(Json(summary))
 }
 
-async fn delete_session_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Path(session_id): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let session = runtime.get_session(&session_id).await;
-    let _guard = session.as_ref().map(|s| lock_session_history(s)).transpose()?;
-    if !runtime
-        .store
-        .delete_session(&session_id)
-        .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("persistent work") {
-                ApiError::conflict(msg)
-            } else {
-                ApiError::internal("deleteSession", &e)
-            }
-        })?
-    {
-        return Err(ApiError::not_found("unknown session"));
-    }
-    runtime.drop_session(&session_id).await;
-    broadcast_sessions(&runtime).await;
-    Ok(Json(json!({ "ok": true, "deleted": true })))
-}
-
 async fn list_session_topics_handler(
     State(runtime): State<Arc<Runtime>>,
     Path(session_id): Path<String>,
@@ -2388,7 +2362,7 @@ impl ChatServer {
             .route("/v1/events", get(event_stream_handler))
             .route("/v1/projects", post(create_project_handler))
             .route("/v1/projects/{project_id}", patch(update_project_handler).delete(delete_project_handler))
-            .route("/v1/sessions/{session_id}", get(session_snapshot_handler).patch(update_session_handler).delete(delete_session_handler))
+            .route("/v1/sessions/{session_id}", get(session_snapshot_handler).patch(update_session_handler))
             .route("/v1/sessions/{session_id}/topics", get(list_session_topics_handler))
             .route("/v1/sessions/{session_id}/topics/{topic_id}", patch(update_session_topic_handler))
             .route("/v1/sessions/{session_id}/runs/{run_id}/working-context", get(working_context_handler))
@@ -3301,6 +3275,10 @@ mod tests {
         )).await;
         assert_eq!(renamed.status(), StatusCode::OK);
         assert_eq!(renamed.json::<crate::runtime::store::ChatSessionSummary>().await.unwrap().title, "Renamed");
+        // A session is never deleted, only purged (`/v1/sessions/{id}/purge`).
+        let deleted = req_with_cap(&http, server.port, &cap, reqwest::Method::DELETE, &format!("/v1/sessions/{sid}"), None).await;
+        assert_eq!(deleted.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(runtime.store.get_chat_session_summary(&sid).await.unwrap().is_some());
 
         assert_eq!(req_with_cap(&http, server.port, &cap, reqwest::Method::DELETE, &format!("/v1/projects/{}", project.id), None).await.status(), StatusCode::OK);
         let _ = req_with_cap(&http, server.port, &cap, reqwest::Method::PATCH, "/v1/projects/missing", Some(

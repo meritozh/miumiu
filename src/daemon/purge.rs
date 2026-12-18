@@ -209,29 +209,25 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
-    /// A session removed from the list keeps its history and can still be
-    /// purged; an expired session takes no message (409).
+    /// An expired session takes no message (409) and can still be purged.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_listed_out_session_can_be_purged_and_an_expired_one_takes_no_message() {
+    async fn an_expired_session_takes_no_message_and_can_still_be_purged() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = standard_runtime(&dir).await;
         let server = TestServer::start(runtime.clone()).await;
         let client = &server.client;
-        for session in ["listed-out", "expired"] {
-            runtime.store.record_chat_activity(session).await.unwrap();
-            let run = RunContext::chat(session, runtime.feature_snapshot());
-            runtime.context.append_once(&run, format!("{session}-said"), mmdb::context::HistoryKind::Notice, serde_json::json!({"said": session})).await.unwrap();
-        }
-        assert!(runtime.store.delete_session("listed-out").await.unwrap());
-        assert!(client.session("listed-out").await.is_err());
-        let preview = client.purge_preview("listed-out").await.unwrap();
-        client.purge_session("listed-out", &preview.digest).await.unwrap();
-        assert!(runtime.context.is_purged("listed-out").await.unwrap());
-
+        runtime.store.record_chat_activity("expired").await.unwrap();
+        let run = RunContext::chat("expired", runtime.feature_snapshot());
+        runtime.context.append_once(&run, "expired-said".into(), mmdb::context::HistoryKind::Notice, serde_json::json!({"said": "expired"})).await.unwrap();
         runtime.context.call(runtime.context.access(None, mmdb::Actor::System), |store| store.expire_session("expired")).await.unwrap();
+
         let message = crate::daemon::client::ChatSubmission::new("hello?".into(), "hello?".into());
         let refused = client.submit_chat("expired", &message).await.err().expect("refused").to_string();
         assert!(refused.contains("409") && refused.contains("expired"), "{refused}");
+        let preview = client.purge_preview("expired").await.unwrap();
+        client.purge_session("expired", &preview.digest).await.unwrap();
+        assert!(runtime.context.is_purged("expired").await.unwrap());
+        assert!(client.session("expired").await.unwrap_err().to_string().contains("404"));
         runtime.shutdown(Duration::from_millis(100)).await.unwrap();
     }
 }

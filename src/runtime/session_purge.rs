@@ -251,8 +251,6 @@ impl Runtime {
     }
 
     /// What purging a chat session would do, and the digest that confirms it.
-    /// A session removed from the list (`DELETE`) keeps its history, so it can
-    /// still be purged.
     pub async fn purge_preview(&self, session: &str) -> anyhow::Result<SessionPurgePreview> {
         if !self.store.is_chat_session(session)? || self.context.is_purged(session).await? {
             return Err(PurgeRefusal::Unknown.into());

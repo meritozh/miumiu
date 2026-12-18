@@ -2067,7 +2067,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn restart_keeps_session_order_and_does_not_revive_deleted_sessions() {
+    async fn restart_keeps_session_order_and_does_not_revive_purged_sessions() {
         use crate::runtime::store::ChatSessionSummary;
         use mmdb::context::HistoryKind;
         use std::time::Duration;
@@ -2089,7 +2089,8 @@ mod tests {
 
         let runtime = build_runtime(&temp).await;
         assert_eq!(listed(runtime.store.list_chat_sessions(10).await.unwrap()), before);
-        assert!(runtime.store.delete_session("older").await.unwrap());
+        let preview = runtime.purge_preview("older").await.unwrap();
+        runtime.purge_session("older", &preview.digest).await.unwrap();
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
         drop(runtime);
 
