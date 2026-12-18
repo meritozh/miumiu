@@ -121,9 +121,10 @@ impl HarnessDriver for FakeDriver {
     }
 
     async fn run(&self, turn: DriverTurn<'_>) -> Result<DriverOutcome> {
-        let DriverInput::Disclosed { package, stop, events, .. } = turn.input else {
+        let DriverInput::Disclosed { package, .. } = turn.input else {
             bail!("the fake takes only disclosed text")
         };
+        let (stop, events) = (turn.stop, turn.events);
         let script = self.scripts.lock().unwrap().pop_front().context("the fake has no script left")?;
         let binding = Self::binding(turn.key, turn.decision);
         for step in script.steps {

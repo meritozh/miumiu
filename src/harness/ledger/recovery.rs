@@ -1,10 +1,17 @@
 use super::*;
-use crate::agent::types::AgentEvent;
+use crate::agent::{core::AgentTurn, types::AgentEvent};
 use crate::harness::round::Rounds;
-use crate::runtime::context::ContextCoordinator;
+use crate::runtime::context::{ContextCoordinator, ContextTurn};
 use crate::runtime::conversation::{ConversationDisposition, ConversationTurnRecord};
 use crate::runtime::run::{RunEngine, RunStatus};
 use mmdb::context::{HistoryKind, MessageStatus, RecordPin};
+
+/// The turn a live attempt runs in: its projection is written through the
+/// turn's own record of it, and published to whoever watches the turn.
+pub(crate) struct LiveTurn<'a> {
+    pub context: &'a ContextTurn,
+    pub turn: &'a AgentTurn,
+}
 
 /// What the attempt ledger has decided about a run's harness outcome.
 pub(crate) enum RunAttempt {
@@ -167,11 +174,45 @@ impl AttemptLedger {
         }
     }
 
-    pub(crate) async fn project_external(
+    /// Projects a decided attempt's outcome into its run's open turn, by the
+    /// projection its report names: a builtin's terminal event, or the answer
+    /// and its terminal notice. The same for a live attempt and a replay; a
+    /// live attempt's projection also reaches its turn's watchers. The turn
+    /// stays open, and the answer's turn record is returned.
+    pub(crate) async fn project(
         &self,
         ctx: &ContextCoordinator,
         run: &RunContext,
         a: &AttemptRecord,
+        live: Option<LiveTurn<'_>>,
+    ) -> Result<Option<ConversationTurnRecord>> {
+        let report = a.report.as_ref().context("missing outcome")?;
+        match report.projection {
+            Some(OutcomeProjection::Live) => {
+                let Some(event) = &report.terminal else { return Ok(None) };
+                ensure!(matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }), "invalid native terminal event");
+                match live {
+                    Some(live) => {
+                        live.context.emit(event.clone()).await?;
+                        live.turn.publish(event.clone());
+                    }
+                    None => {
+                        ctx.append(run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
+                    }
+                }
+                Ok(None)
+            }
+            Some(OutcomeProjection::Answer) => self.project_answer(ctx, run, a, live.map(|l| l.turn)).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn project_answer(
+        &self,
+        ctx: &ContextCoordinator,
+        run: &RunContext,
+        a: &AttemptRecord,
+        watchers: Option<&AgentTurn>,
     ) -> Result<ConversationTurnRecord> {
         let key = &a.key;
         ensure!(
@@ -199,7 +240,7 @@ impl AttemptLedger {
         } else {
             report.answer.clone()
         };
-        if let Some(answer) = reply {
+        if let Some(answer) = &reply {
             let msg_id = format!("{prefix}:assistant");
             ctx.append_with_sources(
                 run,
@@ -230,7 +271,7 @@ impl AttemptLedger {
                 run,
                 format!("{msg_id}:terminal"),
                 HistoryKind::AssistantTerminal { message_id: msg_id, status: MessageStatus::Completed },
-                json!({ "message": miumiu_contracts::model::ModelMessage::assistant(answer) }),
+                json!({ "message": miumiu_contracts::model::ModelMessage::assistant(answer.clone()) }),
                 sources.clone(),
             )
             .await?;
@@ -240,8 +281,14 @@ impl AttemptLedger {
         } else {
             AgentEvent::Error { message: report.error.clone().unwrap_or_else(|| "execution stopped".into()) }
         };
-        ctx.append_with_sources(run, format!("{prefix}:terminal"), HistoryKind::Notice, serde_json::to_value(event)?, sources)
+        ctx.append_with_sources(run, format!("{prefix}:terminal"), HistoryKind::Notice, serde_json::to_value(&event)?, sources)
             .await?;
+        if let Some(turn) = watchers {
+            if let Some(answer) = reply {
+                turn.publish(AgentEvent::TextDelta { delta: answer });
+            }
+            turn.publish(event);
+        }
         // The turn is still open; whoever closes it gives it its final status.
         ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")
     }
@@ -300,17 +347,11 @@ impl AttemptLedger {
         let record = runs.get_run(&key.run_id)?.context("harness run record missing")?;
         let run = record.context();
         let report = a.report.as_ref().context("missing outcome")?;
-        let projection = report.projection;
         let open = matches!(ctx.turn_state(&run.session_id, &run.run_id).await?, Some(mmdb::context::TurnState::Open(_)));
-        if !open {
+        if open {
+            self.project(ctx, &run, a, None).await?;
+        } else {
             tracing::info!(run_id = %run.run_id, "turn already ended; projecting the harness outcome into the run record only");
-        } else if projection == Some(OutcomeProjection::Live) {
-            if let Some(event) = &report.terminal {
-                ensure!(matches!(event, AgentEvent::Done { .. } | AgentEvent::Error { .. }), "invalid native terminal event");
-                ctx.append(&run, format!("{}:terminal", run.run_id), HistoryKind::Notice, serde_json::to_value(event)?).await?;
-            }
-        } else if projection == Some(OutcomeProjection::Answer) {
-            self.project_external(ctx, &run, a).await?;
         }
         runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;
         if run.work.is_none() {

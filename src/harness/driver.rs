@@ -46,12 +46,14 @@ impl DriverTraits {
     }
 
     /// Refuses traits that disagree on where the driver runs. An in-process
-    /// driver is given the session window, which has no native thread to
-    /// continue; any other is given the disclosed text, and no daemon meter
-    /// sees its model calls. Until one pump runs every driver (step 5b), the
-    /// coordinator packages by `input` but dispatches by `in_process`, so
-    /// traits that disagree would lose the package, a handoff note or the
-    /// thread to resume without a word.
+    /// driver writes the turn's history as it goes, which only the session
+    /// window lets it do, and no driver outside the daemon can be handed the
+    /// session's agent; only the disclosed text carries a native thread to
+    /// continue; and no daemon meter sees the model calls of a process
+    /// outside it. The coordinator hands a driver its input by `input` but
+    /// tells by `in_process` whether a failed dispatch had an effect and
+    /// whether a restart left the attempt running, so traits that disagree
+    /// would misjudge either without a word.
     fn check(&self, id: &str) -> Result<()> {
         ensure!(
             self.in_process == (self.input == DriverInputKind::SessionWindow),
@@ -111,30 +113,35 @@ pub(crate) struct Probe {
     pub model: Option<ModelBinding>,
 }
 
-/// One committed attempt, as its driver is asked to run it.
+/// One committed attempt, as its driver is asked to run it. The host keeps
+/// no other sender of `events`: once the driver returns and drops it, the
+/// host has taken in everything the driver reported.
 pub(crate) struct DriverTurn<'a> {
     pub key: &'a AttemptKey,
     pub decision: &'a RoutingDecision,
     pub input: DriverInput<'a>,
+    /// Cancelled once the host wants the attempt stopped, or once the
+    /// disclosure a driver was given lost its authority. The host checks on
+    /// every ledger notification and every 100 ms.
+    pub stop: CancellationToken,
+    /// Where the driver reports what it does while it runs.
+    pub events: mpsc::Sender<DriverEvent>,
 }
 
 /// What a driver is given of the turn, by its `input` trait.
 pub(crate) enum DriverInput<'a> {
-    /// The caller's session. The driver asks `stop_requested` whether the
-    /// host wants the attempt stopped (it may record the stop); the host's
-    /// answer can change on every ledger notification.
+    /// The caller's session. `stop_requested` asks the host now whether it
+    /// wants the attempt stopped (it may record the stop): `stop` is only
+    /// cancelled at the host's next check, so an in-daemon driver asks once
+    /// more right before its model may act.
     Local {
         request: &'a TurnRequest<'a>,
         stop_requested: &'a (dyn Fn() -> Result<bool> + Send + Sync),
     },
-    /// The disclosed package, the native thread to continue, the token the
-    /// host cancels to stop the attempt, and where the driver reports what
-    /// it does while it runs.
+    /// The disclosed package and the native thread to continue.
     Disclosed {
         package: &'a Package,
         resume: Option<NativeBinding>,
-        stop: CancellationToken,
-        events: mpsc::Sender<DriverEvent>,
     },
 }
 

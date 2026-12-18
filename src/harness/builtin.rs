@@ -2,7 +2,6 @@
 //! session's window, through the host's tool gates (`NativeAttempt`). Every
 //! custom profile configures it.
 use super::{
-    coordinator::watch_tick,
     driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, OutcomeProjection},
     native::NativeAttempt,
@@ -20,7 +19,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 pub(super) const TRAITS: DriverTraits = DriverTraits {
     in_process: true,
@@ -202,23 +201,18 @@ impl HarnessDriver for BuiltinDriver {
             context: Some(req.context.clone()),
             turn: Some(&local),
         }));
-        let mut watch_error = None;
-        let mut clock = tokio::time::interval(Duration::from_millis(100));
-        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
-            tokio::select! {
-                out = &mut task => break out,
-                _ = watch_tick(&self.ledger, &mut clock) => match stop_requested() {
-                    Ok(true) => local.abort(),
-                    Err(error) => { local.abort(); watch_error = Some(error); }
-                    Ok(false) => {}
-                }
+        // Once the host cancels `stop`, the loop is aborted and ends as it
+        // reports. Should the host's check itself fail, the host ends the
+        // attempt on that error, whatever this run reports.
+        let result = tokio::select! {
+            biased;
+            out = &mut task => out,
+            _ = turn.stop.cancelled() => {
+                local.abort();
+                task.await
             }
         };
         *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(error) = watch_error {
-            return Err(error);
-        }
         // A builtin attempt always ends in its real phase. Usage that could not be
         // confirmed stays unknown in the attempt's meter; a successor under a hard budget
         // refuses to dispatch on unknown prior spend (`remaining_budget`), and Work keeps

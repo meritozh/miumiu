@@ -2,6 +2,7 @@
 //! drivers run outside MMDB transactions.
 use super::{
     disclosure::Package,
+    draft::DraftWriter,
     driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
     drivers::NativeBinding,
     ledger::*,
@@ -23,7 +24,7 @@ use crate::{
         store::RuntimeStore,
     },
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use mmdb::Actor;
 use serde_json::json;
 use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -63,8 +64,31 @@ pub(crate) struct TurnRequest<'a> {
     pub round: Option<Round<'a>>,
 }
 
+/// One committed attempt, as the host runs and settles it: the turn it runs
+/// for, the routing decision it was admitted on, and the package that
+/// authorizes what it was given.
+struct Committed<'a> {
+    req: &'a TurnRequest<'a>,
+    decision: &'a RoutingDecision,
+    key: &'a AttemptKey,
+    package: &'a Package,
+}
+
+impl Committed<'_> {
+    /// The candidate the attempt was admitted as.
+    fn candidate(&self) -> Option<&Candidate> {
+        self.decision.candidates.iter().find(|c| Some(&c.profile_id) == self.decision.selected.as_ref())
+    }
+}
+
+/// What a driver said when it returned, and the usage it reported before.
+struct Ended {
+    outcome: DriverOutcome,
+    usage: Option<TokenUsage>,
+}
+
 /// Waits for the next change to the ledger, or for `clock`'s next tick.
-pub(super) async fn watch_tick(ledger: &AttemptLedger, clock: &mut tokio::time::Interval) {
+async fn watch_tick(ledger: &AttemptLedger, clock: &mut tokio::time::Interval) {
     tokio::select! {
         _ = ledger.notified() => {}
         _ = clock.tick() => {}
@@ -217,8 +241,10 @@ impl AttemptCoordinator {
         Ok(selected)
     }
 
-    /// The result is an optional canonical external projection. Builtin
-    /// execution writes through ContextTurn as events arrive.
+    /// Runs the turn's attempts, handing off from one to the next, and
+    /// projects the last into the turn. The turn record comes back when the
+    /// host wrote an answer into it; a builtin attempt writes its turn
+    /// through ContextTurn as it runs.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
         ensure!(
             req.round.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
@@ -358,10 +384,9 @@ impl AttemptCoordinator {
                     AttemptPhase::Cancelled,
                     AttemptReport { not_started: true, ..AttemptReport::error("cancelled before dispatch") },
                 )
-            } else if traits.in_process {
-                Box::pin(self.in_process(&req, driver, &decision, key)).await
             } else {
-                Box::pin(self.external(&req, driver, &decision, key, package, resume)).await
+                let at = Committed { req: &req, decision: &decision, key, package: &package };
+                Box::pin(self.run_attempt(&at, driver, resume)).await
             };
             let record = match execution {
                 Ok(record) => record,
@@ -387,171 +412,186 @@ impl AttemptCoordinator {
                     continue;
                 }
             }
-            if traits.in_process && record.phase.is_terminal() {
-                if let Some(event) = record.report.as_ref().and_then(|r| r.terminal.clone()) {
-                    req.context.emit(event.clone()).await?;
-                    req.turn.publish(event);
-                }
-            }
-            if record.phase != AttemptPhase::Settled {
-                let detail = record.report.as_ref().and_then(|r| r.error.as_deref()).unwrap_or("driver stopped");
-                anyhow::bail!("harness {:?}: {}", record.phase, detail)
-            }
-            if !traits.in_process {
-                if let Some(round) = &req.round {
-                    let proposal = record.report.as_ref().and_then(|r| r.work_proposal.as_ref()).context("missing Work proposal")?;
-                    round.owner.submit(&key.attempt_id, proposal).await?;
-                }
-                let turn = self.ledger.project_external(&req.context.coordinator, &req.run, &record).await?;
-                if let Some(artifact) = record.artifacts.iter().find(|a| a.id == "answer") {
-                    req.turn.publish(AgentEvent::TextDelta { delta: self.ledger.read_artifact(artifact)? });
-                }
-                let usage = record.report.as_ref().and_then(|r| r.usage.clone());
-                req.turn.publish(AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage });
-                return Ok(Some(turn));
-            }
-            return Ok(None);
+            return self.conclude(&req, &record).await;
         }
     }
 
-    /// Runs an attempt whose driver writes the turn's history itself, and ends
-    /// it as the driver reports.
-    async fn in_process(
-        &self,
-        req: &TurnRequest<'_>,
-        driver: &dyn HarnessDriver,
-        decision: &RoutingDecision,
-        key: &AttemptKey,
-    ) -> Result<AttemptRecord> {
-        let stop_requested = || self.should_stop(req, key);
-        let input = DriverInput::Local { request: req, stop_requested: &stop_requested };
-        match driver.run(DriverTurn { key, decision, input }).await? {
-            DriverOutcome::Finished { phase, report } => self.ledger.finish(key, phase, report),
-            _ => bail!("an in-process driver reports its finished attempt"),
+    /// Ends the turn with its last attempt. Its outcome goes into the turn as
+    /// a replay would project it, and a settled round's answer reaches the
+    /// round's owner first. The turn shows a builtin's terminal event however
+    /// its attempt ended, but an answer only once it settled: the run's error
+    /// ends the turn of an attempt that did not.
+    async fn conclude(&self, req: &TurnRequest<'_>, record: &AttemptRecord) -> Result<Option<ConversationTurnRecord>> {
+        let projection = record.report.as_ref().and_then(|r| r.projection);
+        let live = || LiveTurn { context: &req.context, turn: req.turn };
+        if record.phase != AttemptPhase::Settled {
+            if record.phase.is_terminal() && projection == Some(OutcomeProjection::Live) {
+                self.ledger.project(&req.context.coordinator, &req.run, record, Some(live())).await?;
+            }
+            let detail = record.report.as_ref().and_then(|r| r.error.as_deref()).unwrap_or("driver stopped");
+            anyhow::bail!("harness {:?}: {}", record.phase, detail)
         }
+        if let (Some(round), Some(OutcomeProjection::Answer)) = (&req.round, projection) {
+            let proposal = record.report.as_ref().and_then(|r| r.work_proposal.as_ref()).context("missing Work proposal")?;
+            round.owner.submit(&record.key.attempt_id, proposal).await?;
+        }
+        self.ledger.project(&req.context.coordinator, &req.run, record, Some(live())).await
     }
 
-    /// Runs an attempt whose driver is given only the disclosed package: takes
-    /// in what it reports while it runs, stops it when the attempt must stop,
-    /// and settles the answer it gives.
-    async fn external(
-        &self,
-        req: &TurnRequest<'_>,
-        driver: &dyn HarnessDriver,
-        decision: &RoutingDecision,
-        key: &AttemptKey,
-        pkg: Package,
-        resume: Option<NativeBinding>,
-    ) -> Result<AttemptRecord> {
-        let root = decision.workspace.as_ref().context("checkout missing")?;
-        decision.profile_rev.as_ref().context("profile revision missing")?;
-        let cancel = CancellationToken::new();
-        let (tx, mut rx) = mpsc::channel(32);
-        let input = DriverInput::Disclosed { package: &pkg, resume, stop: cancel.clone(), events: tx };
-        let task = driver.run(DriverTurn { key, decision, input });
+    /// Runs the committed attempt on `driver`, given the turn as its `input`
+    /// trait asks, and ends the attempt as its outcome settles.
+    async fn run_attempt(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, resume: Option<NativeBinding>) -> Result<AttemptRecord> {
+        let stop_requested = || self.should_stop(at.req, at.key);
+        let input = match driver.traits().input {
+            DriverInputKind::SessionWindow => DriverInput::Local { request: at.req, stop_requested: &stop_requested },
+            DriverInputKind::DisclosedText => DriverInput::Disclosed { package: at.package, resume },
+        };
+        let ended = self.pump(at, driver, input).await?;
+        let (phase, report) = self.settle(at, ended).await?;
+        self.ledger.finish(at.key, phase, report)
+    }
+
+    /// Runs `driver` on the attempt and takes in what it reports until it
+    /// returns, checking on every ledger notification and every 100 ms
+    /// whether to stop it. A report the host could not take in, or a check
+    /// that failed, stops the driver and fails the attempt whatever the
+    /// driver then says.
+    async fn pump(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, input: DriverInput<'_>) -> Result<Ended> {
+        let disclosed = matches!(input, DriverInput::Disclosed { .. });
+        let stop = CancellationToken::new();
+        let (events, mut rx) = mpsc::channel(32);
+        let task = driver.run(DriverTurn { key: at.key, decision: at.decision, input, stop: stop.clone(), events });
         tokio::pin!(task);
-        let mut draft = self.drafts.open(key);
+        let mut draft = self.drafts.open(at.key);
         let (mut usage, mut outcome, mut events_open, mut ingress_error) = (None, None, true, None);
-        let mut check_interval = tokio::time::interval(Duration::from_millis(100));
-        check_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut clock = tokio::time::interval(Duration::from_millis(100));
+        clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while outcome.is_none() || events_open {
-            tokio::select! {
+            let taken = tokio::select! {
                 event = rx.recv(), if events_open => match event {
-                    Some(DriverEvent::Accepted { binding }) => {
-                        if let Err(error) = self.ledger.accepted(key, Some(binding)) { cancel.cancel(); ingress_error = Some(error); }
+                    Some(event) => self.take_in(at, event, &stop, &mut draft, &mut usage),
+                    None => {
+                        events_open = false;
+                        Ok(())
                     }
-                    Some(DriverEvent::Evidence { path, commit, blob, offset, text, ack }) => {
-                        let saved = (|| -> Result<()> {
-                            ensure!(
-                                decision.candidates.iter().find(|c| Some(&c.profile_id) == decision.selected.as_ref()).and_then(|c| c.checkout_revision.as_ref()) == Some(&commit),
-                                "evidence outside frozen checkout"
-                            );
-                            ensure!(!self.should_stop(req, key)?, "evidence release stopped");
-                            validate_guard(&req.context.coordinator, Some(&req.run), &pkg.sources, Some(pkg.epoch))?;
-                            let name = format!("git-{}", blake3::hash(&serde_json::to_vec(&(&path, &blob, offset))?).to_hex());
-                            let content = serde_json::to_string(&json!({"path": path, "commit": commit, "blob": blob, "offset": offset, "text": text}))?;
-                            self.ledger.artifact(key, &name, &content)?;
-                            Ok(())
-                        })();
-                        let _ = ack.send(saved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-                        if let Err(error) = saved { cancel.cancel(); ingress_error = Some(error); }
-                    }
-                    Some(DriverEvent::Draft { text }) if !cancel.is_cancelled() => draft.append(&text),
-                    Some(DriverEvent::Draft { .. }) => {}
-                    Some(DriverEvent::Usage { input_tokens, output_tokens }) => {
-                        usage = Some(TokenUsage { input_tokens, output_tokens, total_tokens: input_tokens.saturating_add(output_tokens), ..Default::default() });
-                    }
-                    None => events_open = false,
                 },
-                result = &mut task, if outcome.is_none() => outcome = Some(result),
-                _ = watch_tick(&self.ledger, &mut check_interval), if outcome.is_none() => {
-                    let stop = (|| -> Result<bool> {
-                        Ok(self.should_stop(req, key)?)
-                    })();
-                    let changed = match stop {
-                        Ok(true) => Ok(true),
-                        Ok(false) => req.context.coordinator.availability_epoch().await.map(|e| e != pkg.epoch),
-                        Err(e) => Err(e),
-                    };
-                    match changed {
-                        Ok(false) if !cancel.is_cancelled() && draft.changed() => match self.ledger.snapshot(&key.run_id) {
-                            Ok(Some(snapshot)) => if let Some(preview) = draft.publish(&snapshot, pkg.epoch) {
-                                req.turn.publish(AgentEvent::HarnessDraft { draft: preview });
-                            },
-                            Ok(None) => cancel.cancel(),
-                            Err(e) => { cancel.cancel(); ingress_error = Some(e); }
-                        },
-                        Ok(false) => {}
-                        Ok(true) => cancel.cancel(),
-                        Err(e) => { cancel.cancel(); ingress_error = Some(e); }
-                    }
+                result = &mut task, if outcome.is_none() => {
+                    outcome = Some(result);
+                    Ok(())
                 }
+                _ = watch_tick(&self.ledger, &mut clock), if outcome.is_none() => self.check(at, disclosed, &stop, &mut draft).await,
+            };
+            if let Err(error) = taken {
+                stop.cancel();
+                ingress_error = Some(error);
             }
         }
         if let Some(error) = ingress_error {
             return Err(error);
         }
-        let (phase, report) = match outcome.context("driver outcome missing")?? {
-            DriverOutcome::Finished { phase, report } => (phase, report),
-            DriverOutcome::Answered { text, binding } => {
-                self.ledger.accepted(key, Some(binding))?;
-                if req.context.coordinator.availability_epoch().await? != pkg.epoch {
-                    return self.ledger.finish(
-                        key,
-                        AttemptPhase::Cancelled,
-                        AttemptReport { usage, ..AttemptReport::error("disclosure changed before settlement") },
-                    );
-                }
-                let expected_commit = decision
-                    .candidates
-                    .iter()
-                    .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
-                    .and_then(|c| c.checkout_revision.as_deref());
-                let (phase, report) = self
-                    .settle_external_completion(
-                        key,
-                        root,
-                        &text,
-                        usage.clone(),
-                        false,
-                        req.round.as_ref().map(|r| r.owner),
-                        Some(expected_commit),
-                    )
-                    .await?;
-                if phase != AttemptPhase::Settled {
-                    return self.ledger.finish(key, phase, report);
-                }
-                (phase, report)
+        Ok(Ended { outcome: outcome.context("driver outcome missing")??, usage })
+    }
+
+    /// Takes in one report of the running driver: records its acceptance,
+    /// keeps a page of evidence before the driver may read it, adds to the
+    /// draft while the attempt is not stopping, and keeps the latest usage.
+    fn take_in(
+        &self,
+        at: &Committed<'_>,
+        event: DriverEvent,
+        stop: &CancellationToken,
+        draft: &mut DraftWriter<'_>,
+        usage: &mut Option<TokenUsage>,
+    ) -> Result<()> {
+        match event {
+            DriverEvent::Accepted { binding } => self.ledger.accepted(at.key, Some(binding)).map(drop),
+            DriverEvent::Evidence { path, commit, blob, offset, text, ack } => {
+                let saved = (|| -> Result<()> {
+                    ensure!(at.candidate().and_then(|c| c.checkout_revision.as_ref()) == Some(&commit), "evidence outside frozen checkout");
+                    ensure!(!self.should_stop(at.req, at.key)?, "evidence release stopped");
+                    validate_guard(&at.req.context.coordinator, Some(&at.req.run), &at.package.sources, Some(at.package.epoch))?;
+                    let name = format!("git-{}", blake3::hash(&serde_json::to_vec(&(&path, &blob, offset))?).to_hex());
+                    let content = serde_json::to_string(&json!({"path": path, "commit": commit, "blob": blob, "offset": offset, "text": text}))?;
+                    self.ledger.artifact(at.key, &name, &content)?;
+                    Ok(())
+                })();
+                let _ = ack.send(saved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+                saved
             }
-            DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
-            DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
-            DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage: usage.clone(), ..AttemptReport::error("cancelled by driver") }),
-            DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
-        };
-        if phase == AttemptPhase::Settled && validate_guard(&req.context.coordinator, Some(&req.run), &pkg.sources, Some(pkg.epoch)).is_err() {
-            return self.ledger.finish(key, AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("authorization changed before settlement") });
+            DriverEvent::Draft { text } => {
+                if !stop.is_cancelled() {
+                    draft.append(&text);
+                }
+                Ok(())
+            }
+            DriverEvent::Usage { input_tokens, output_tokens } => {
+                *usage = Some(TokenUsage { input_tokens, output_tokens, total_tokens: input_tokens.saturating_add(output_tokens), ..Default::default() });
+                Ok(())
+            }
         }
-        self.ledger.finish(key, phase, report)
+    }
+
+    /// Cancels `stop` once the host wants the attempt stopped, or once the
+    /// disclosure a driver was given lost its authority (a driver in the
+    /// session window reads history through guards of its own); otherwise
+    /// previews the draft that changed.
+    async fn check(&self, at: &Committed<'_>, disclosed: bool, stop: &CancellationToken, draft: &mut DraftWriter<'_>) -> Result<()> {
+        let stopped = self.should_stop(at.req, at.key)?
+            || disclosed && at.req.context.coordinator.availability_epoch().await? != at.package.epoch;
+        if stopped {
+            stop.cancel();
+        } else if !stop.is_cancelled() && draft.changed() {
+            match self.ledger.snapshot(&at.key.run_id)? {
+                Some(snapshot) => {
+                    if let Some(preview) = draft.publish(&snapshot, at.package.epoch) {
+                        at.req.turn.publish(AgentEvent::HarnessDraft { draft: preview });
+                    }
+                }
+                None => stop.cancel(),
+            }
+        }
+        Ok(())
+    }
+
+    /// The phase and report an attempt ends with, from how its driver says
+    /// it ended. A driver that wrote its turn ends as it reports; any other
+    /// ending keeps the usage the driver reported.
+    async fn settle(&self, at: &Committed<'_>, ended: Ended) -> Result<(AttemptPhase, AttemptReport)> {
+        let Ended { outcome, usage } = ended;
+        Ok(match outcome {
+            DriverOutcome::Finished { phase, report } => (phase, report),
+            DriverOutcome::Answered { text, binding } => return self.settle_live_answer(at, &text, binding, usage).await,
+            DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
+            DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage, ..AttemptReport::error(reason) }),
+            DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("cancelled by driver") }),
+            DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage, ..AttemptReport::error(reason) }),
+        })
+    }
+
+    /// Settles an answer the driver just gave, bound to its native turn. It
+    /// settles only while the disclosure it was made from is unchanged and,
+    /// once its report is ready, while the sources that authorized it are
+    /// still available; otherwise the attempt is cancelled.
+    async fn settle_live_answer(
+        &self,
+        at: &Committed<'_>,
+        text: &str,
+        binding: NativeBinding,
+        usage: Option<TokenUsage>,
+    ) -> Result<(AttemptPhase, AttemptReport)> {
+        let (req, package) = (at.req, at.package);
+        self.ledger.accepted(at.key, Some(binding))?;
+        if req.context.coordinator.availability_epoch().await? != package.epoch {
+            return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("disclosure changed before settlement") }));
+        }
+        let root = at.decision.workspace.as_ref().context("checkout missing")?;
+        let expected_commit = at.candidate().and_then(|c| c.checkout_revision.as_deref());
+        let owner = req.round.as_ref().map(|r| r.owner);
+        let (phase, report) = self.settle_external_completion(at.key, root, text, usage.clone(), false, owner, Some(expected_commit)).await?;
+        if phase == AttemptPhase::Settled && validate_guard(&req.context.coordinator, Some(&req.run), &package.sources, Some(package.epoch)).is_err() {
+            return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("authorization changed before settlement") }));
+        }
+        Ok((phase, report))
     }
 
     #[allow(clippy::too_many_arguments)]

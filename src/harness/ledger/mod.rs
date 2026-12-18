@@ -1,7 +1,7 @@
 //! The dispatch commit is the last durable boundary before driver I/O. The run head
 //! serializes all facts for that run, while attempt state is persisted once under `attempt/{id}`.
 mod recovery;
-pub(crate) use recovery::RunAttempt;
+pub(crate) use recovery::{LiveTurn, RunAttempt};
 
 use super::{drivers::NativeBinding, round::RoundGuards, routing, RoutingDecision};
 use anyhow::{bail, ensure, Context, Result};
