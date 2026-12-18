@@ -420,14 +420,7 @@ fn validate_route(
 }
 
 pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError> {
-    load_config_impl(paths, &crate::compiled_default_profile(), false)
-}
-
-pub fn load_config_for_profile(
-    paths: &RuntimePaths,
-    default_profile: &miumiu_core::profiles::FeatureProfile,
-) -> Result<LoadConfigResult, ConfigError> {
-    load_config_impl(paths, default_profile, true)
+    load_config_for_profile(paths, &crate::compiled_default_profile())
 }
 
 #[derive(Default, Deserialize)]
@@ -446,10 +439,11 @@ struct RawAppConfig {
     daemon: DaemonConfig,
 }
 
-fn load_config_impl(
+/// Loads config.json, writing a stub when it is missing. A config without an `agents`
+/// section runs `default_profile`, the bundle's.
+pub fn load_config_for_profile(
     paths: &RuntimePaths,
     default_profile: &miumiu_core::profiles::FeatureProfile,
-    require_agents: bool,
 ) -> Result<LoadConfigResult, ConfigError> {
     let Some(parsed) = read_config_json(paths)? else {
         let json = serde_json::to_string_pretty(&stub_config_json(default_profile))
@@ -463,15 +457,9 @@ fn load_config_impl(
         path: paths.config.clone(),
         reason: e.to_string(),
     })?;
-    if require_agents && raw_cfg.agents.is_none() {
-        return Err(ConfigError::Validation(
-            "config v2 requires an `agents` section; regenerate config.json for the selected bundle".into(),
-        ));
-    }
-    let agents = match raw_cfg.agents {
-        Some(agents) => agents,
-        None => AgentProfilesConfig::from_profile(default_profile.clone()),
-    };
+    let agents = raw_cfg
+        .agents
+        .unwrap_or_else(|| AgentProfilesConfig::from_profile(default_profile.clone()));
     agents.validate()?;
     validate_work_config(&raw_cfg.work)?;
     validate_daemon_config(&raw_cfg.daemon, true)?;
