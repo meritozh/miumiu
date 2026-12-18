@@ -4,13 +4,14 @@ use super::ledger::{
     AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict,
 };
+use super::round::RoundGuards;
 use super::{HarnessSelection, RoutingDecision};
 use crate::daemon::HumanMessageOrigin;
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_requests::{self, ChatRequestReceipt};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::runtime::store::RuntimeStore;
-use miumiu_core::FeatureSnapshot;
+use miumiu_core::{FeatureSnapshot, WorkBinding};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -89,7 +90,7 @@ fn receipt(run_id: &str, session: &str, msg: &str, req: &str, text: &str) -> Cha
 #[test]
 fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone());
+    let ledger = AttemptLedger::new(env.state.clone(), None);
     let ws1 = env.ws("ws1");
     let ws2 = env.ws("ws2");
 
@@ -201,6 +202,142 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert!(recovered.iter().any(|r| r.key == a6.key && r.phase == AttemptPhase::NeedsReconciliation));
     assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == a4.key));
     assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
+}
+
+const ROUND_NS: &str = "test.round_v1";
+
+/// A round owner's guards, scripted: the round authorizes its runs until the
+/// test revokes it, and every write lands in one namespace the test reads.
+#[derive(Default)]
+struct FakeGuards {
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl FakeGuards {
+    fn revoke(&self, revoked: bool) {
+        self.revoked.store(revoked, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn authorizes(&self) -> bool {
+        !self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn write(state: &mmdb::StateStore, key: &str, value: serde_json::Value) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+        let revision = state.get(ROUND_NS, key)?.map_or(0, |row| row.revision);
+        Ok(mmdb::NamespacedStateMutation::new(
+            ROUND_NS,
+            mmdb::StateMutation::Put { key: key.as_bytes().to_vec(), value, expected_revision: Some(revision) },
+        ))
+    }
+}
+
+impl RoundGuards for FakeGuards {
+    fn dispatch_guard(&self, state: &mmdb::StateStore, _: WorkBinding, run: &str) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+        anyhow::ensure!(self.authorizes(), "round no longer authorizes {run}");
+        Self::write(state, "fence", serde_json::json!(run))
+    }
+
+    fn reserve_unmetered(&self, state: &mmdb::StateStore, round: WorkBinding) -> anyhow::Result<mmdb::NamespacedStateMutation> {
+        Self::write(state, "reserved", serde_json::json!(round.work_id))
+    }
+
+    fn settle(
+        &self,
+        state: &mmdb::StateStore,
+        _: WorkBinding,
+        run: &str,
+        report: &AttemptReport,
+        unmetered: bool,
+    ) -> anyhow::Result<(Vec<mmdb::NamespacedStateMutation>, bool)> {
+        let mut writes = vec![Self::write(state, "fence", serde_json::json!(run))?];
+        if unmetered {
+            writes.push(Self::write(state, "usage", serde_json::to_value(&report.usage)?)?);
+        }
+        Ok((writes, self.authorizes()))
+    }
+}
+
+fn round_binding() -> WorkBinding {
+    WorkBinding {
+        work_id: miumiu_core::WorkId::new(),
+        cycle_no: 1,
+        assignment_id: miumiu_core::AssignmentId::new(),
+        assignment_generation: 1,
+    }
+}
+
+fn round_run(run_id: &str, binding: WorkBinding) -> RunContext {
+    let mut run = run_ctx(run_id, &format!("worker-{run_id}"));
+    run.work = Some(binding);
+    run
+}
+
+fn round_row(env: &HarnessEnv, key: &str) -> Option<(serde_json::Value, u64)> {
+    env.state.get(ROUND_NS, key).unwrap().map(|row| (row.value, row.revision))
+}
+
+/// The ledger commits a round's guard with every write that lets an attempt
+/// act, so a round that no longer authorizes its run refuses the dispatch, the
+/// model call and the tool effect; a terminal attempt records its unmetered
+/// usage and whether the round takes its report in the same commit.
+#[test]
+fn round_guards_refuse_a_revoked_round_and_settle_usage_with_the_outcome() {
+    let env = HarnessEnv::new();
+    let guards = Arc::new(FakeGuards::default());
+    let ledger = AttemptLedger::new(env.state.clone(), Some(guards.clone()));
+    let binding = round_binding();
+    // An attempt nobody meters in process: its dispatch reserves the round's meter.
+    let unmetered = AttemptScope { external_driver: true, ..scope_ws(None, true) };
+    let a = ledger.dispatch(&round_run("round-1", binding), None, decision_builtin(), unmetered).unwrap();
+    assert_eq!(round_row(&env, "fence").unwrap().0, "round-1");
+    assert!(round_row(&env, "reserved").is_some());
+    let a = ledger.accepted(&a.key, Some(native_binding("t1"))).unwrap();
+
+    guards.revoke(true);
+    for refused in [
+        ledger.model_intent(&a.key, "model-1", serde_json::json!({}), vec![]),
+        ledger.action_started(&a.key, "act-1", "digest-1"),
+        ledger.dispatch(&round_run("round-2", binding), None, decision_builtin(), scope_ws(None, true)).map(drop),
+    ] {
+        assert!(refused.unwrap_err().to_string().contains("no longer authorizes"));
+    }
+    let current = ledger.attempt(&a.key).unwrap().unwrap();
+    assert!(current.pending_actions.is_empty() && current.model_calls == 0);
+    assert!(ledger.snapshot("round-2").unwrap().is_none(), "a refused dispatch leaves no attempt");
+    let open: Vec<_> = ledger.unresolved().unwrap().into_iter().map(|a| a.key).collect();
+    assert_eq!(open, [a.key.clone()], "nor a lease");
+
+    guards.revoke(false);
+    let usage = crate::agent::types::TokenUsage { input_tokens: 30, output_tokens: 12, total_tokens: 42, ..Default::default() };
+    let settled = ledger
+        .finish(&a.key, AttemptPhase::Settled, AttemptReport { usage: Some(usage.clone()), ..Default::default() })
+        .unwrap();
+    assert_eq!((settled.phase, settled.work_report_applicable), (AttemptPhase::Settled, Some(true)));
+    assert_eq!(round_row(&env, "usage").unwrap().0, serde_json::to_value(&usage).unwrap());
+
+    // A metered attempt reserves nothing and leaves its usage to its meter;
+    // after a revocation the round no longer takes its report.
+    let reserved = round_row(&env, "reserved").unwrap().1;
+    let metered = ledger.dispatch(&round_run("round-3", binding), None, decision_builtin(), scope_ws(None, true)).unwrap();
+    ledger.accepted(&metered.key, None).unwrap();
+    guards.revoke(true);
+    let failed = ledger.finish(&metered.key, AttemptPhase::Failed, AttemptReport::error("stopped")).unwrap();
+    assert_eq!(failed.work_report_applicable, Some(false));
+    assert_eq!(round_row(&env, "fence").unwrap().0, "round-3");
+    assert_eq!(round_row(&env, "reserved").unwrap().1, reserved);
+    assert_eq!(round_row(&env, "usage").unwrap().0, serde_json::to_value(&usage).unwrap());
+}
+
+/// Without a round owner (a bundle that compiles no Work), a write bound to a
+/// round fails instead of skipping the owner's guard.
+#[test]
+fn a_ledger_without_round_guards_refuses_round_attempts() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let error = ledger.dispatch(&round_run("round-1", round_binding()), None, decision_builtin(), scope_ws(None, true)).unwrap_err();
+    assert!(error.to_string().contains("Work owner unavailable"));
+    assert!(ledger.snapshot("round-1").unwrap().is_none());
+    assert!(ledger.dispatch(&run_ctx("chat-1", "chat"), None, decision_builtin(), scope_ws(None, true)).is_ok());
 }
 
 #[test]
@@ -351,7 +488,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     let env = HarnessEnv::new();
     let coord = crate::harness::AttemptCoordinator::new(
         env._store.clone(),
-        AttemptLedger::new(env.state.clone()),
+        AttemptLedger::new(env.state.clone(), None),
         dir.path().join("state"),
         default_ws.clone(),
         &crate::features::standard_snapshot(),
@@ -412,7 +549,7 @@ async fn external_package_discloses_standing_orders_only_when_granted_and_never_
 #[test]
 fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone());
+    let ledger = AttemptLedger::new(env.state.clone(), None);
     let settle = |run: &str, session: &str, answers: &[&str]| {
         let attempt = ledger.dispatch(&run_ctx(run, session), None, decision_builtin(), scope_ws(None, false)).unwrap();
         ledger.accepted(&attempt.key, None).unwrap();
@@ -478,7 +615,7 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
-    let harness = super::AttemptCoordinator::new(store.clone(), AttemptLedger::new(store.shared_state()), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), AttemptLedger::new(store.shared_state(), None), dir.path().join("state"), workspace, &features, false, String::new(), &[]);
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router, tools, features, false);
     harness.restore(&context, &runs, #[cfg(feature = "feature-work")] None).await.unwrap();

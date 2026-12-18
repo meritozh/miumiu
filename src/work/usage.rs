@@ -298,7 +298,7 @@ fn harness_usage(
     put(key, &usage, revision)
 }
 
-pub(crate) fn reserve_harness_usage(
+pub(super) fn reserve_harness_usage(
     state: &mmdb::StateStore,
     id: WorkId,
 ) -> WorkResult<NamespacedStateMutation> {
@@ -309,7 +309,7 @@ pub(crate) fn reserve_harness_usage(
     })
 }
 
-pub(crate) fn settle_harness_usage(
+pub(super) fn settle_harness_usage(
     state: &mmdb::StateStore,
     id: WorkId,
     report: &crate::harness::ledger::AttemptReport,

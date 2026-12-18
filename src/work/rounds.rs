@@ -1,17 +1,54 @@
-//! A Work round runs as a harness attempt. This module settles the round from
-//! its attempt's outcome, for a slot that just ended, at startup and when a
-//! reconciliation decides the attempt.
+//! A Work round runs as a harness attempt. This module is Work's side of the
+//! harness round ports: the guards the ledger commits with a round's attempt,
+//! and the round's settlement from its attempt's outcome, for a slot that just
+//! ended, at startup and when a reconciliation decides the attempt.
 use super::{
     context::operation,
     model::{ExecutionRound, ReportProposal, RoundStatus},
-    store::{report_key, round_key},
+    store::{harness_dispatch_guard, harness_result_guard, report_key, round_key},
+    usage::{reserve_harness_usage, settle_harness_usage},
     *,
 };
 use crate::{
-    harness::ledger::{AttemptLedger, AttemptPhase, AttemptRecord},
+    harness::{
+        ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
+        round::RoundGuards,
+    },
     runtime::run::{RunEngine, RunStatus},
 };
-use miumiu_core::WorkId;
+use miumiu_core::{WorkBinding, WorkId};
+use mmdb::{NamespacedStateMutation, StateStore};
+
+/// Work's guards for its rounds' attempts. Each reads the round's fence before
+/// it examines the Work's authority, so any Work change between those reads
+/// and the ledger's commit fails that commit's compare-and-swap.
+pub(crate) struct WorkGuards;
+
+impl RoundGuards for WorkGuards {
+    fn dispatch_guard(&self, state: &StateStore, round: WorkBinding, run: &str) -> anyhow::Result<NamespacedStateMutation> {
+        harness_dispatch_guard(state, round, run)
+    }
+
+    fn reserve_unmetered(&self, state: &StateStore, round: WorkBinding) -> anyhow::Result<NamespacedStateMutation> {
+        Ok(reserve_harness_usage(state, round.work_id)?)
+    }
+
+    fn settle(
+        &self,
+        state: &StateStore,
+        round: WorkBinding,
+        run: &str,
+        report: &AttemptReport,
+        unmetered: bool,
+    ) -> anyhow::Result<(Vec<NamespacedStateMutation>, bool)> {
+        let (guard, applicable) = harness_result_guard(state, round, run)?;
+        let mut writes = vec![guard];
+        if unmetered {
+            writes.push(settle_harness_usage(state, round.work_id, report)?);
+        }
+        Ok((writes, applicable))
+    }
+}
 
 impl WorkRuntime {
     /// Records that `id` needs recovery for `reason`, unless it already does or

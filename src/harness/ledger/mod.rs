@@ -3,7 +3,7 @@
 mod recovery;
 pub(crate) use recovery::RunAttempt;
 
-use super::{drivers::NativeBinding, routing, RoutingDecision};
+use super::{drivers::NativeBinding, round::RoundGuards, routing, RoutingDecision};
 use anyhow::{bail, ensure, Context, Result};
 use miumiu_core::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
@@ -329,6 +329,8 @@ struct RecordedCommand {
 pub struct AttemptLedger {
     state: Arc<StateStore>,
     notify: Arc<tokio::sync::Notify>,
+    /// Absent when no round owner is compiled in; a write bound to a round then fails.
+    guards: Option<Arc<dyn RoundGuards>>,
 }
 
 impl AttemptRecord {
@@ -554,8 +556,12 @@ impl Transaction<'_> {
 }
 
 impl AttemptLedger {
-    pub fn new(state: Arc<StateStore>) -> Self {
-        Self { state, notify: Arc::new(tokio::sync::Notify::new()) }
+    pub(crate) fn new(state: Arc<StateStore>, guards: Option<Arc<dyn RoundGuards>>) -> Self {
+        Self { state, notify: Arc::new(tokio::sync::Notify::new()), guards }
+    }
+
+    fn guards(&self) -> Result<&dyn RoundGuards> {
+        self.guards.as_deref().context("Work owner unavailable")
     }
 
     pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
@@ -699,17 +705,11 @@ impl AttemptLedger {
                 }
             }
             if let Some(binding) = run.work {
-                #[cfg(feature = "feature-work")]
-                tx.writes.push(crate::work::harness_dispatch_guard(&self.state, binding, &run.run_id)?);
-                #[cfg(not(feature = "feature-work"))]
-                {
-                    let _ = binding;
-                    bail!("work feature unavailable");
+                let guards = self.guards()?;
+                tx.writes.push(guards.dispatch_guard(&self.state, binding, &run.run_id)?);
+                if external_work_meter(&scope, &decision) {
+                    tx.writes.push(guards.reserve_unmetered(&self.state, binding)?);
                 }
-            }
-            #[cfg(feature = "feature-work")]
-            if let Some(work) = run.work.filter(|_| external_work_meter(&scope, &decision)) {
-                tx.writes.push(crate::work::reserve_harness_usage(&self.state, work.work_id)?);
             }
             let key = AttemptKey {
                 run_id: run.run_id.clone(),
@@ -797,14 +797,8 @@ impl AttemptLedger {
             let cur = tx.current(key)?;
             ensure!(cur.phase == AttemptPhase::Running && cur.pending_actions.is_empty(), "model admission closed");
             ensure!(self.state.get(NS, &name)?.is_none(), "model request already dispatched");
-            if let Some(work_binding) = cur.work {
-                #[cfg(feature = "feature-work")]
-                tx.writes.push(crate::work::harness_dispatch_guard(&self.state, work_binding, &key.run_id)?);
-                #[cfg(not(feature = "feature-work"))]
-                {
-                    let _ = work_binding;
-                    bail!("work feature unavailable");
-                }
+            if let Some(binding) = cur.work {
+                tx.writes.push(self.guards()?.dispatch_guard(&self.state, binding, &key.run_id)?);
             }
             let a = tx.current_mut(key)?;
             a.model_calls = a.model_calls.saturating_add(1);
@@ -1108,14 +1102,8 @@ impl AttemptLedger {
     fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
         let name = action_key(key, id);
         ensure!(tx.ledger.state.get(NS, &name)?.is_none(), "action already dispatched");
-        if let Some(work) = tx.current(key)?.work {
-            #[cfg(feature = "feature-work")]
-            tx.writes.push(crate::work::harness_dispatch_guard(&tx.ledger.state, work, &key.run_id)?);
-            #[cfg(not(feature = "feature-work"))]
-            {
-                let _ = work;
-                bail!("work feature unavailable");
-            }
+        if let Some(binding) = tx.current(key)?.work {
+            tx.writes.push(tx.ledger.guards()?.dispatch_guard(&tx.ledger.state, binding, &key.run_id)?);
         }
         let a = tx.current_mut(key)?;
         ensure!(a.phase == AttemptPhase::Running, "action admission closed");
@@ -1244,28 +1232,17 @@ impl AttemptLedger {
         phase: AttemptPhase,
         report: AttemptReport,
     ) -> Result<()> {
-        #[cfg_attr(not(feature = "feature-work"), allow(unused_mut))]
         let mut applicable = None;
         if phase.is_terminal() {
-            let (work, meter_external) = {
+            let (work, unmetered) = {
                 let cur = tx.current(key)?;
                 (cur.work, external_work_meter(&cur.scope, &cur.decision))
             };
             if let Some(binding) = work {
-                #[cfg(feature = "feature-work")]
-                {
-                    let (guard, current) = crate::work::harness_result_guard(&tx.ledger.state, binding, &key.run_id)?;
-                    tx.writes.push(guard);
-                    applicable = Some(current);
-                    if meter_external {
-                        tx.writes.push(crate::work::settle_harness_usage(&tx.ledger.state, binding.work_id, &report)?);
-                    }
-                }
-                #[cfg(not(feature = "feature-work"))]
-                {
-                    let _ = (binding, meter_external);
-                    bail!("work feature unavailable");
-                }
+                let (writes, current) =
+                    tx.ledger.guards()?.settle(&tx.ledger.state, binding, &key.run_id, &report, unmetered)?;
+                tx.writes.extend(writes);
+                applicable = Some(current);
             }
         }
         let handoff_none = tx.current(key)?.handoff.is_none();

@@ -30,6 +30,8 @@ mod runtime;
 #[cfg(feature = "feature-work")]
 mod rounds;
 #[cfg(feature = "feature-work")]
+pub(crate) use rounds::WorkGuards;
+#[cfg(feature = "feature-work")]
 mod tools;
 #[cfg(feature = "feature-work")]
 pub(crate) mod execution;
@@ -37,13 +39,9 @@ mod model;
 mod store;
 pub(crate) use store::validate_existing_storage;
 #[cfg(feature = "feature-work")]
-pub(crate) use store::{harness_dispatch_guard, harness_result_guard};
-#[cfg(feature = "feature-work")]
 mod transition;
 #[cfg(feature = "feature-work")]
 mod usage;
-#[cfg(feature = "feature-work")]
-pub(crate) use usage::{reserve_harness_usage, settle_harness_usage};
 
 pub use model::*;
 

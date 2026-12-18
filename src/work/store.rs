@@ -606,7 +606,7 @@ fn harness_guard(
 /// Read the fence before examining authority. Any Work change between these
 /// reads and the caller's commit invalidates its compare-and-swap.
 #[cfg(feature = "feature-work")]
-pub(crate) fn harness_dispatch_guard(
+pub(super) fn harness_dispatch_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
     run_id: &str,
@@ -617,7 +617,7 @@ pub(crate) fn harness_dispatch_guard(
 }
 
 #[cfg(feature = "feature-work")]
-pub(crate) fn harness_result_guard(
+pub(super) fn harness_result_guard(
     state: &StateStore,
     binding: miumiu_core::WorkBinding,
     run_id: &str,

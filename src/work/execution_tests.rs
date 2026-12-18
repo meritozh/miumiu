@@ -63,10 +63,10 @@ where
         Ok(Arc::new(model.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>)
     })
 }
-/// The attempt ledger a test shares between the harness and Work, as the
-/// composition root does.
+/// The attempt ledger a test shares between the harness and Work, with Work's
+/// round guards, as the composition root builds it.
 pub(super) fn ledger(f: &Fixture) -> crate::harness::ledger::AttemptLedger {
-    crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state())
+    crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state(), Some(Arc::new(crate::work::WorkGuards)))
 }
 pub(super) async fn sessions<M>(
     f: &Fixture,

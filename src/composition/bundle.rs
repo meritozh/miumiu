@@ -353,8 +353,14 @@ async fn start_services<B: Bundle>(
     // become interrupted, and then the open-turn walk ends every turn without a
     // live owner. Graph recovery (start_graph) and Work recovery run later and
     // read the turns this leaves. This is the only attempt ledger: every module
-    // that reads or writes attempts receives it from here.
-    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
+    // that reads or writes attempts receives it from here. Work's round guards
+    // go in with it whenever Work is compiled: recovery closes Work-bound
+    // attempts before (and whether or not) the Work runtime starts.
+    #[cfg(feature = "feature-work")]
+    let round_guards: Option<Arc<dyn crate::harness::round::RoundGuards>> = Some(Arc::new(crate::work::WorkGuards));
+    #[cfg(not(feature = "feature-work"))]
+    let round_guards = None;
+    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state(), round_guards);
     let runs = Arc::new(RunEngine::new(store.clone()));
     // A purge the last process confirmed but did not finish first loses the
     // session's copies, so nothing below replays into the purged session.

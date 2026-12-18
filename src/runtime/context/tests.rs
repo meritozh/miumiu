@@ -328,7 +328,7 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     let frag_header = history(&coordinator, "historical-clock").await.into_iter().find(|h| h.pin == first_frag).unwrap();
     assert_eq!(recovered[0].items[1].started_at_ts, frag_header.temporal.observed_at_ms as u64);
 
-    let ledger = crate::harness::ledger::AttemptLedger::new(coordinator.state.clone());
+    let ledger = crate::harness::ledger::AttemptLedger::new(coordinator.state.clone(), None);
     assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 1);
     assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 0);
     assert_eq!(recorded_outcome(&coordinator, "native-only", "finished-call").await, Some(ToolOutcome::Succeeded));
@@ -442,7 +442,7 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     let closed_history = history(&coordinator, "closed-elsewhere").await.len();
     // Two harness runs: one attempt awaits reconciliation of an effect in doubt
     // (a live owner), the other settled but its outcome was never projected.
-    let ledger = AttemptLedger::new(coordinator.state.clone());
+    let ledger = AttemptLedger::new(coordinator.state.clone(), None);
     let decision = crate::harness::RoutingDecision {
         policy_version: 1, host: "local".into(), advice: None, selected: Some("builtin".into()),
         reason: "builtin_default".into(), candidates: vec![], workspace: None, profile_rev: None,
