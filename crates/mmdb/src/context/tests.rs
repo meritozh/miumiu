@@ -449,9 +449,13 @@ fn sweeping_an_ended_session_deletes_its_payloads_in_batches_across_reopen() {
     }
     assert_eq!(payload_chunks(&store, &kept.record), 1);
     assert_eq!(store.sweep_session("idle", 2).unwrap(), SweepProgress::Done);
-    // Purging after the sweep finished leaves nothing more to sweep.
+    // Purging after the sweep finished sweeps once more (to scrub headers);
+    // the payloads are gone already.
     store.purge_session("idle").unwrap();
-    assert_eq!(store.sweep_session("idle", 1).unwrap(), SweepProgress::Done);
+    while store.sweep_session("idle", 1024).unwrap() == SweepProgress::More {}
+    for pin in records.iter().chain(&checkpoints) {
+        assert_eq!(payload_chunks(&store, &pin.record), 0);
+    }
     assert_eq!(store.read_payload(&kept, 0, 16).unwrap().bytes, b"kept");
 }
 

@@ -48,7 +48,7 @@ fn open_turn_key(owner: &str, session: &str, run: &str) -> Vec<u8> {
     identity_key(TAG_OPEN_TURN, owner, session, run)
 }
 
-fn turn_key(owner: &str, session: &str, run: &str) -> Vec<u8> {
+pub(super) fn turn_key(owner: &str, session: &str, run: &str) -> Vec<u8> {
     identity_key(TAG_TURN, owner, session, run)
 }
 
@@ -86,8 +86,9 @@ fn validate_outcome(outcome: &TurnOutcome) -> ContextResult<()> {
 }
 
 impl ContextStore<'_> {
-    /// Enumerate native history without relying on an application projection.
-    /// This recovery catalog requires trusted harness authority.
+    /// Enumerate native history without relying on an application projection;
+    /// purged sessions are left out. This recovery catalog requires trusted
+    /// harness authority.
     pub fn history_sessions(
         &self,
         limit: usize,
@@ -130,7 +131,9 @@ impl ContextStore<'_> {
             },
             |session, value| {
                 let head: SessionHead = decode(value)?;
-                Ok(self.check_scope(&head.scope).is_ok().then(|| session.clone()))
+                let listed = self.check_scope(&head.scope).is_ok()
+                    && !matches!(head.state, SessionState::Purged { .. });
+                Ok(listed.then(|| session.clone()))
             },
         )?;
         Ok(HistorySessionPage { sessions, next })

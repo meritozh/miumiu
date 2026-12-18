@@ -5,8 +5,10 @@
 //! keyed on the position notice the change. Purging also advances the owner's
 //! availability epoch, because records elsewhere may depend on this session,
 //! and purges every memory that took a source from it. History and checkpoint
-//! payloads are deleted afterwards, in bounded sweeps.
+//! payloads are deleted afterwards, in bounded sweeps; a purged session's
+//! sweep also erases the text its record headers carry (turn errors).
 
+use super::history::turn_key;
 use super::storage::*;
 use super::*;
 use crate::{Actor, Scope};
@@ -193,8 +195,9 @@ impl ContextStore<'_> {
                 state,
             })?,
         );
-        // An expired session already has a sweep under way or finished.
-        if from_active {
+        // An expired session already has a sweep under way or finished; a
+        // purge sweeps from the start again, since it also scrubs headers.
+        if from_active || matches!(end, SessionEnd::Purge) {
             batch.insert(
                 &self.parts.meta,
                 sweep_key(owner, session),
@@ -212,7 +215,9 @@ impl ContextStore<'_> {
 
     /// Deletes the payloads of up to `max_records` records of an expired or
     /// purged session (its history first, then its checkpoints), holding the
-    /// write lock only for that batch. Call until it returns `Done`.
+    /// write lock only for that batch; for a purged session it also erases the
+    /// turn errors its history headers and turn summaries carry. Call until it
+    /// returns `Done`.
     pub fn sweep_session(&self, session: &str, max_records: usize) -> ContextResult<SweepProgress> {
         self.check_session_authority(session)?;
         if max_records == 0 || max_records > MAX_SWEEP_RECORDS {
@@ -222,14 +227,15 @@ impl ContextStore<'_> {
         }
         let _guard = self.db.write_lock.lock();
         let owner = &self.access.owner;
-        let ended = self
+        let state = self
             .session_head_locked(session)?
-            .is_some_and(|head| head.state != SessionState::Active);
-        if !ended {
+            .map_or(SessionState::Active, |head| head.state);
+        if state == SessionState::Active {
             return Err(ContextError::InvalidInput(
                 "only an expired or purged session is swept".into(),
             ));
         }
+        let purged = matches!(state, SessionState::Purged { .. });
         let key = sweep_key(owner, session);
         let Some(mut cursor) = self.get_meta::<SweepCursor>(&key)? else {
             return Ok(SweepProgress::Done);
@@ -253,7 +259,11 @@ impl ContextStore<'_> {
                     cursor.history_done = false;
                     break;
                 }
-                self.delete_payloads(&mut batch, &decode(&reference)?)?;
+                let record: ContextRef = decode(&reference)?;
+                self.delete_payloads(&mut batch, &record)?;
+                if purged {
+                    self.scrub_headers(&mut batch, session, &record)?;
+                }
                 cursor.history_after = u64::from_be_bytes(
                     order[prefix.len()..]
                         .try_into()
@@ -286,6 +296,58 @@ impl ContextStore<'_> {
         }
         batch.commit()?;
         Ok(if done { SweepProgress::Done } else { SweepProgress::More })
+    }
+
+    /// Sessions whose end has not been swept yet, expired or purged.
+    pub fn pending_sweeps(&self) -> ContextResult<Vec<String>> {
+        if self.access.actor == Actor::Assistant || self.access.session.is_some() {
+            return Err(ContextError::AccessDenied);
+        }
+        let _guard = self.db.write_lock.lock();
+        let prefix = meta_key(TAG_SESSION_SWEEP, &owner_key(&self.access.owner));
+        let mut sessions = Vec::new();
+        for entry in self.parts.meta.prefix(prefix.clone()) {
+            let (key, _) = entry?;
+            let corrupt = || ContextError::Corrupt("invalid sweep cursor key".into());
+            let tail = key.get(prefix.len()..).ok_or_else(corrupt)?;
+            let length = tail.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes).ok_or_else(corrupt)?;
+            if length as usize != tail.len() - 4 {
+                return Err(corrupt());
+            }
+            sessions.push(String::from_utf8(tail[4..].to_vec()).map_err(|_| corrupt())?);
+        }
+        Ok(sessions)
+    }
+
+    /// Erases the text a purged session's history record carries outside its
+    /// payload: the error a turn closed with, in every revision of the record
+    /// and in the turn's summary.
+    fn scrub_headers(&self, batch: &mut fjall::Batch, session: &str, record: &ContextRef) -> ContextResult<()> {
+        let Some(head) = self.db.records.head(table_key(record))? else {
+            return Ok(());
+        };
+        for revision in 1..=head.revision {
+            let mut header = self.header_locked(&RecordPin { record: record.clone(), revision })?;
+            let Some(history) = header.history.as_mut() else {
+                continue;
+            };
+            let closes = matches!(history.turn, TurnMark::Close { .. });
+            let (TurnMark::Close { outcome } | TurnMark::Once { outcome, .. }) = &mut history.turn else {
+                continue;
+            };
+            if outcome.error.take().is_none() {
+                continue;
+            }
+            if let (true, Some(run)) = (closes, history.turn_run.as_deref()) {
+                let key = turn_key(&self.access.owner, session, run);
+                if let Some(mut summary) = self.get_meta::<TurnSummary>(&key)? {
+                    summary.outcome.error = None;
+                    batch.insert(&self.parts.meta, key, encode(&summary)?);
+                }
+            }
+            self.db.records.write(batch, table_key(record), revision, &header, None)?;
+        }
+        Ok(())
     }
 
     /// Deletes every payload revision of one record.

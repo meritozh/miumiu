@@ -1795,3 +1795,51 @@ fn knowledge_matches_rank_by_terms_and_fit_the_byte_budget() {
     let recalled = stores.memory.recall(seeded).unwrap();
     assert_eq!(recalled.hits.iter().map(|h| h.record.header.pin.clone()).collect::<Vec<_>>(), vec![note]);
 }
+
+#[test]
+fn a_purged_sessions_sweep_erases_the_turn_errors_its_headers_keep() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = open_fresh(&temp, "scrub");
+    let mut failed = TurnOutcome::new(TurnStatus::Failed);
+    failed.error = Some("provider echoed: my bank pin is 4417".into());
+    let chat = run_store(&db, Some("chat"), None);
+    let mut closes = Vec::new();
+    for session in ["expired-turns", "purged-turns"] {
+        let opened = turn_record(&format!("{session}:open"), HistoryKind::UserMessage, open(TurnKind::Chat));
+        write(&chat, HistoryInput { session: session.into(), ..opened }).unwrap();
+        let closed = turn_record(&format!("{session}:close"), HistoryKind::Notice, TurnMark::Close { outcome: failed.clone() });
+        closes.push(write(&chat, HistoryInput { session: session.into(), ..closed }).unwrap().pin);
+    }
+    let store = db.context(access("owner")).unwrap();
+    let sweep = |session: &str| while store.sweep_session(session, 1).unwrap() == SweepProgress::More {};
+    let error_in_header = |pin: &RecordPin| match store.inspect_header(pin).unwrap().history.unwrap().turn {
+        TurnMark::Close { outcome } => outcome.error,
+        other => panic!("expected a close, got {other:?}"),
+    };
+    let error_in_summary = |session: &str| match store.turn(session, "chat").unwrap() {
+        Some(TurnState::Closed(summary)) => summary.outcome.error,
+        other => panic!("expected a closed turn, got {other:?}"),
+    };
+
+    store.expire_session("expired-turns").unwrap();
+    store.purge_session("purged-turns").unwrap();
+    let mut pending = store.pending_sweeps().unwrap();
+    pending.sort();
+    assert_eq!(pending, ["expired-turns", "purged-turns"]);
+    assert!(matches!(db.context(ContextAccess::new("owner", Actor::Assistant)).unwrap().pending_sweeps(), Err(ContextError::AccessDenied)));
+    sweep("expired-turns");
+    sweep("purged-turns");
+    assert!(store.pending_sweeps().unwrap().is_empty());
+    // Expiry keeps record headers as they were; a purge leaves no text behind.
+    assert_eq!(error_in_header(&closes[0]), failed.error);
+    assert_eq!(error_in_summary("expired-turns"), failed.error);
+    assert_eq!((error_in_header(&closes[1]), error_in_summary("purged-turns")), (None, None));
+
+    // Purging a session whose expiry was swept already sweeps it once more.
+    store.purge_session("expired-turns").unwrap();
+    assert_eq!(store.pending_sweeps().unwrap(), ["expired-turns"]);
+    sweep("expired-turns");
+    assert_eq!((error_in_header(&closes[0]), error_in_summary("expired-turns")), (None, None));
+    // Purged sessions are no longer listed.
+    assert!(store.history_sessions(100, None).unwrap().sessions.is_empty());
+}
