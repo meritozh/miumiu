@@ -53,7 +53,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 
 | 包 / 目录 | 职责 |
 | --- | --- |
-| `crates/mmdb/` | 内嵌存储引擎，提供 `StateStore`（命名空间 JSON KV + 乐观 CAS + 批量提交）、`Database`（上下文账本、证据记忆本体与统一词项/图索引）及 `store_format`（格式校验、独占租约、隔离式重置）。 |
+| `crates/mmdb/` | 内嵌存储引擎，提供 `StateStore`（命名空间 JSON KV + 乐观 CAS + 批量提交）、`Database`（上下文账本、会话状态与清扫、记忆记录、M3 第 5 步删除的证据记忆本体，以及统一词项/图索引）及 `store_format`（格式校验、独占租约、隔离式重置）。 |
 | `crates/miumiu-core/` | 核心领域身份与值类型：`RunContext`、`RunKind`、`RunPhase`、`TopicId`、`WorkId`、`AssignmentId`、`WorkBinding`、`EffectClass`、`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`、内置模板与工具基础类型。 |
 | `crates/miumiu-contracts/` | 能力模块与宿主之间共享的 Rust trait 接口与持久化数据契约。 |
 | `crates/plugin-config/` | 配置解析、校验、路径解析（`RuntimePaths`）、LLM 路由加载与 Codex 凭据读取。 |
