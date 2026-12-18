@@ -209,3 +209,99 @@ pub(crate) async fn snapshot(
     );
     Ok(snapshot)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    fn git(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=local", "-c", "user.email=test@invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    /// A repository whose working copy has moved on from its pinned commit.
+    fn repository() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join("README.md"), "pinned\n").unwrap();
+        fs::write(root.join("src/lib.rs"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink("README.md", root.join("alias")).unwrap();
+        git(&root, &["add", "README.md", "src/lib.rs", "alias"]);
+        git(&root, &["commit", "-qm", "base"]);
+        let commit = git(&root, &["rev-parse", "HEAD"]);
+        fs::write(root.join("README.md"), "edited\n").unwrap();
+        fs::write(root.join("untracked.txt"), "local\n").unwrap();
+        (dir, root, commit)
+    }
+
+    #[tokio::test]
+    async fn reads_regular_blobs_of_the_pinned_commit_only() {
+        let (_dir, root, commit) = repository();
+        let checkout = Checkout::open(&root).await.unwrap();
+        assert_eq!(checkout.commit, commit);
+
+        let listed = checkout.tool("list_files", &json!({})).await.unwrap();
+        let paths: Vec<_> = listed["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["README.md", "src/lib.rs"]);
+        let scoped = checkout
+            .tool("list_files", &json!({"prefix": "src/"}))
+            .await
+            .unwrap();
+        assert_eq!(scoped["files"][0]["path"], "src/lib.rs");
+        assert_eq!(scoped["files"].as_array().unwrap().len(), 1);
+
+        let page = checkout
+            .tool("read_file", &json!({"path": "README.md"}))
+            .await
+            .unwrap();
+        assert_eq!(page["text"], "pinned\n");
+        assert_eq!(page["commit"], commit.as_str());
+        assert!(checkout
+            .tool("read_file", &json!({"path": "alias"}))
+            .await
+            .is_err());
+        assert!(checkout
+            .tool("read_file", &json!({"path": "untracked.txt"}))
+            .await
+            .is_err());
+        assert!(checkout
+            .tool("write_file", &json!({"path": "README.md"}))
+            .await
+            .is_err());
+
+        let (pinned, blob, text) = checkout.evidence("README.md").await.unwrap();
+        assert_eq!((pinned.as_str(), text.as_str()), (commit.as_str(), "pinned\n"));
+        assert_eq!(page["blob"], blob.as_str());
+    }
+
+    #[tokio::test]
+    async fn opens_only_a_checkout_root_at_the_admitted_revision() {
+        let (_dir, root, commit) = repository();
+        assert!(Checkout::open(&root.join("src")).await.is_err());
+
+        let scope = crate::features::FeatureScopeId::GLOBAL;
+        let features = crate::features::standard_snapshot();
+        let tools = snapshot(&root, &commit, scope, &features).await.unwrap();
+        let mut names: Vec<_> = tools.list_tools().into_iter().map(|t| t.name).collect();
+        names.sort();
+        assert_eq!(names, ["list_files", "read_file"]);
+
+        git(&root, &["commit", "-qam", "moved"]);
+        assert!(snapshot(&root, &commit, scope, &features).await.is_err());
+    }
+}
