@@ -776,7 +776,7 @@ async fn print_turn_until_done(
     events: daemon_client::OwnedAgentEvents,
     terminal: Option<&mut StdinLines>,
 ) -> Result<TurnEnd> {
-    let prompt = ApprovalPrompt { client, terminal, waiting: VecDeque::new(), cancelled: false };
+    let prompt = ApprovalPrompt { client, terminal, flush_terminal: flush_stdin, waiting: VecDeque::new(), cancelled: false };
     let output = print_daemon_agent_output(events, prompt);
     tokio::pin!(output);
     tokio::select! {
@@ -845,11 +845,21 @@ async fn print_daemon_agent_output(
 
 type StdinLines = tokio::io::Lines<BufReader<tokio::io::Stdin>>;
 
+/// Drops what was typed on standard input that nothing has read yet. Input
+/// that is no terminal has nothing to drop (`ENOTTY`, ignored).
+fn flush_stdin() {
+    // SAFETY: tcflush takes a descriptor and a queue selector and touches no
+    // memory of ours.
+    unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+}
+
 /// The approvals a streaming turn waits on, asked on the terminal one at a
 /// time. Without a terminal to ask on, it says how to answer them instead.
 struct ApprovalPrompt<'a, R> {
     client: &'a daemon_client::DaemonClient,
     terminal: Option<&'a mut tokio::io::Lines<R>>,
+    /// Drops what the terminal holds that nothing has read yet.
+    flush_terminal: fn(),
     /// The front one is being asked.
     waiting: VecDeque<ApprovalView>,
     /// The owner answered `cancel`, which stops the turn.
@@ -914,15 +924,29 @@ impl<R: tokio::io::AsyncBufRead + Unpin> ApprovalPrompt<'_, R> {
         self.ask();
     }
 
-    /// Asks about the front request, if any.
-    fn ask(&self) {
+    /// Asks about the front request, if any. Only a line typed after the
+    /// question shows answers it: what was typed before, such as a reply to
+    /// the model while the turn streamed or a second `y`, is dropped.
+    fn ask(&mut self) {
         let Some(approval) = self.waiting.front() else { return };
         let choices = match approval.source {
             ApprovalSource::Attempt { .. } => "[y]es / [s]ession / [n]o / [c]ancel",
             ApprovalSource::Graph { .. } => "[y]es / [n]o",
         };
-        print!("\n[approval] {}\n{choices}: ", terminal_safe_bounded(&approval.description, 512));
+        let question = format!("\n[approval] {}\n{choices}: ", terminal_safe_bounded(&approval.description, 512));
+        self.discard_typed_ahead();
+        print!("{question}");
         let _ = io::stdout().flush();
+    }
+
+    /// Drops the lines typed so far: those the terminal holds, then those a
+    /// read already took in, from a read an earlier question left running or
+    /// from the reader's buffer. Waits for nothing.
+    fn discard_typed_ahead(&mut self) {
+        use futures::FutureExt as _;
+        let Some(lines) = self.terminal.as_deref_mut() else { return };
+        (self.flush_terminal)();
+        while let Some(Ok(Some(_))) = tokio::task::unconstrained(lines.next_line()).now_or_never() {}
     }
 }
 
@@ -989,12 +1013,13 @@ mod tests {
 
     /// The chat asks about a waiting approval, asks again after an answer the
     /// request does not take, and decides the one it takes; a cancel is
-    /// remembered, so the turn it stops ends as the owner's own cancel. A
-    /// terminal that closes leaves what waits to another client.
+    /// remembered, so the turn it stops ends as the owner's own cancel. Lines
+    /// typed before the question shows answer nothing. A terminal that closes
+    /// leaves what waits to another client.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_chat_prompt_decides_what_it_is_told_and_remembers_a_cancel() {
         use miumiu::harness::ledger::{ApprovalPhase, ApprovalRequest, AttemptPhase, AttemptScope};
-        use tokio::io::AsyncBufReadExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -1032,12 +1057,16 @@ mod tests {
         };
         let key = ask("prompted", "call-1");
         let client = daemon_client::DaemonClient::connect_or_start(&paths).await.unwrap();
-        let mut typed = (&b"maybe\nc\n"[..]).lines();
-        let mut prompt = ApprovalPrompt { client: &client, terminal: Some(&mut typed), waiting: VecDeque::new(), cancelled: false };
+        let (mut keys, screen) = tokio::io::duplex(1024);
+        let mut typed = tokio::io::BufReader::new(screen).lines();
+        let mut prompt = ApprovalPrompt { client: &client, terminal: Some(&mut typed), flush_terminal: || {}, waiting: VecDeque::new(), cancelled: false };
+        // Typed while the turn streamed, before anything was asked.
+        keys.write_all(b"yes\ns\n").await.unwrap();
         prompt.requested(client.approvals().await.unwrap().remove(0));
-        for _ in 0..2 {
-            let line = prompt.read_answer().await.unwrap();
-            prompt.answer(line).await;
+        for answer in ["maybe\n", "c\n"] {
+            keys.write_all(answer.as_bytes()).await.unwrap();
+            let line = tokio::time::timeout(Duration::from_secs(10), prompt.read_answer()).await;
+            prompt.answer(line.expect("the request is still asked").unwrap()).await;
         }
         assert!(prompt.cancelled && prompt.waiting.is_empty());
         let attempt = ledger.attempt(&key).unwrap().unwrap();
@@ -1045,6 +1074,7 @@ mod tests {
         assert_eq!((attempt.approvals[0].phase, attempt.approvals[0].decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Cancel)));
 
         ask("unanswered", "call-2");
+        drop(keys);
         prompt.requested(client.approvals().await.unwrap().remove(0));
         let line = prompt.read_answer().await.unwrap();
         assert_eq!(line, None, "the terminal closed");

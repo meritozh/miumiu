@@ -147,7 +147,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
 
 | 命令组 | 用途 |
 | --- | --- |
-| `miumiu chat` / 交互会话 | 通过 daemon 进行交互或纯文本对话，支持 `--topic`、`--reply-to` 与终端斜杠命令；轮次等你审批时就地提示 `[y]es / [s]ession / [n]o / [c]ancel`（图的审批步骤不在聊天里问，用 `miumiu approvals` 与 `miumiu approve`），在别处回答了或过期了就不再问，`[c]ancel` 停下这一轮、回到输入；输入不是终端或用 `--message` 时只提示用 `miumiu approve <id>` 回答 |
+| `miumiu chat` / 交互会话 | 通过 daemon 进行交互或纯文本对话，支持 `--topic`、`--reply-to` 与终端斜杠命令；轮次等你审批时就地提示 `[y]es / [s]ession / [n]o / [c]ancel`（图的审批步骤不在聊天里问，用 `miumiu approvals` 与 `miumiu approve`），提示出现之前打的字不算回答、一律丢掉（包括提前打好的下一条消息），在别处回答了或过期了就不再问，`[c]ancel` 停下这一轮、回到输入；输入不是终端或用 `--message` 时只提示用 `miumiu approve <id>` 回答 |
 | `miumiu desktop` | 启动 macOS 原生桌面端（需编译 `--features desktop`） |
 | `miumiu service` | 启动、查询状态或停止本地 daemon |
 | `miumiu config` | 查看或初始化本地配置 |
