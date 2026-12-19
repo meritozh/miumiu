@@ -530,7 +530,9 @@ async fn control(
 /// with the owner as its actor. When another control moves the revision on
 /// first, it is sent again while the attempt still waits. A refusal says
 /// why: the attempt no longer waits, or (for `settled`) it has no answer to
-/// keep.
+/// keep. The control commits before its outcome is projected into the turn,
+/// so a projection that fails afterwards leaves the reconciliation recorded:
+/// the reply says so, and the projection stays pending for the next start.
 async fn reconcile(
     State(runtime): State<Arc<Runtime>>,
     Json(ReconcileRequest { key, outcome, evidence }): Json<ReconcileRequest>,
@@ -552,7 +554,20 @@ async fn reconcile(
             control_revision,
             action: ControlAction::Reconcile { outcome: phase, evidence: evidence.clone(), actor: "owner".into() },
         };
-        let receipt = harness.control(&key, &command).await.map_err(|error| fail(StatusCode::CONFLICT, &error.to_string()))?;
+        let receipt = match harness.control(&key, &command).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let recorded = harness.ledger().attempt(&key).map_err(internal)?.filter(|a| {
+                    a.phase == phase
+                        && a.report.as_ref().and_then(|r| r.reconciliation.as_ref()).is_some_and(|note| note.actor == "owner" && note.evidence == evidence)
+                });
+                let Some(attempt) = recorded else {
+                    return Err(fail(StatusCode::CONFLICT, &error.to_string()));
+                };
+                tracing::warn!(attempt_id = %key.attempt_id, %error, "reconciliation recorded; its projection remains pending");
+                return Ok(Json(json!({ "key": key, "phase": attempt.phase })));
+            }
+        };
         match receipt.status {
             ControlStatus::Accepted => return Ok(Json(json!({ "key": key, "phase": receipt.phase }))),
             ControlStatus::ScopeChanged => continue,
@@ -1183,6 +1198,20 @@ mod tests {
 
         let again = reconcile("cancelled", "twice").await.unwrap_err();
         assert!(again.to_string().contains("no longer waits"), "{again:#}");
+
+        // An attempt whose run has no record to project the outcome into: the
+        // reconciliation is recorded all the same, and the reply says so.
+        let mut orphan = RunContext::root(&session, RunKind::Chat, &Default::default());
+        orphan.run_id = "run-unrecorded".into();
+        let attempt = ledger.dispatch(&orphan, None, builtin_decision(), AttemptScope::default()).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        let unrecorded = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap().key;
+        let request: ReconcileRequest =
+            serde_json::from_value(json!({ "key": unrecorded, "outcome": "failed", "evidence": "nothing was written" })).unwrap();
+        let reply: Value = server.client.post_json("/v1/harness/attempts/reconcile", &request).await.unwrap();
+        assert_eq!(reply["phase"], "failed");
+        assert_eq!(ledger.attempt(&unrecorded).unwrap().unwrap().phase, AttemptPhase::Failed);
 
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
