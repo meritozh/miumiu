@@ -15,9 +15,7 @@ use miumiu_contracts::daemon::{
     sse_fields, verify_daemon_identity_proof, SseDecoder, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES,
 };
-use crate::daemon::harness::BoundCommand;
-use crate::harness::ledger::{ControlAction, ControlCommand, ControlReceipt, ControlStatus};
-use miumiu_contracts::approval::{ApprovalList, ApprovalSource, ApprovalView};
+use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution, ApprovalView};
 use miumiu_contracts::permission::ApprovalDecision;
 use miumiu_contracts::session::{SessionPurgePreview, SessionPurgeReceipt, SessionPurgeRequest};
 use miumiu_contracts::memory::{
@@ -664,59 +662,10 @@ impl DaemonClient {
         Ok(self.get_json::<ApprovalList>("/v1/approvals", &[]).await?.approvals)
     }
 
-    /// Answers `approval` with `decision` where it waits. An attempt's
-    /// approval is decided on its attempt at the attempt's control revision;
-    /// when another control moved that on first, the decision is sent again
-    /// while the request still waits. A graph's approval node takes only
-    /// accept or decline.
-    pub async fn decide(&self, approval: &ApprovalView, decision: ApprovalDecision) -> anyhow::Result<()> {
-        let mut current = approval.clone();
-        for _ in 0..3 {
-            let (key, control_revision, approval_id, action_digest) = match &current.source {
-                ApprovalSource::Graph { run_id, .. } => return self.decide_graph(run_id, decision).await,
-                ApprovalSource::Attempt { key, control_revision, approval_id, action_digest, .. } => {
-                    (key, control_revision, approval_id, action_digest)
-                }
-            };
-            let command = BoundCommand {
-                key: key.clone(),
-                command: ControlCommand {
-                    command_id: uuid::Uuid::new_v4().to_string(),
-                    control_revision: *control_revision,
-                    action: ControlAction::Decide {
-                        approval_id: approval_id.clone(),
-                        action_digest: action_digest.clone(),
-                        decision,
-                    },
-                },
-            };
-            let receipt: ControlReceipt = self.post_json("/v1/harness/attempts/control", &command).await?;
-            match receipt.status {
-                ControlStatus::Accepted => return Ok(()),
-                ControlStatus::ScopeChanged => {}
-                status => anyhow::bail!("approval {} was not decided: {}", approval.id, serde_json::to_value(status)?),
-            }
-            current = self
-                .approvals()
-                .await?
-                .into_iter()
-                .find(|waiting| waiting.id == approval.id)
-                .with_context(|| format!("approval {} no longer waits", approval.id))?;
-        }
-        anyhow::bail!("approval {} kept changing while it was decided; try again", approval.id)
-    }
-
-    async fn decide_graph(&self, run_id: &str, decision: ApprovalDecision) -> anyhow::Result<()> {
-        let approved = match decision {
-            ApprovalDecision::Accept => true,
-            ApprovalDecision::Decline => false,
-            ApprovalDecision::AcceptForSession | ApprovalDecision::Cancel => {
-                anyhow::bail!("a graph run's approval node takes only accept or decline")
-            }
-        };
-        let path = format!("/graph/runs/{}/approval", path_segment(run_id)?);
-        let _: serde_json::Value = self.post_json(&path, &serde_json::json!({ "approved": approved })).await?;
-        Ok(())
+    /// Answers the waiting request `id` with `decision`; the daemon decides it
+    /// where it waits.
+    pub async fn decide(&self, id: &str, decision: ApprovalDecision) -> anyhow::Result<ApprovalResolution> {
+        self.post_json(&format!("/v1/approvals/{}", path_segment(id)?), &ApprovalAnswer { decision }).await
     }
 
     pub async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> anyhow::Result<T> {

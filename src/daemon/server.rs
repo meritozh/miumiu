@@ -1841,9 +1841,17 @@ async fn graph_approval_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(body): Json<ApprovalResolutionRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let payload = body.payload;
-    let approved = body.approved;
-    run_graph_op_response(&runtime, run_id, "resolveApproval", move |e, id| async move {
+    resolve_graph_approval(&runtime, run_id, body.approved, body.payload).await
+}
+
+/// Answers the approval node graph run `run_id` stopped at.
+pub(super) async fn resolve_graph_approval(
+    runtime: &Runtime,
+    run_id: String,
+    approved: bool,
+    payload: Value,
+) -> Result<Json<Value>, ApiError> {
+    run_graph_op_response(runtime, run_id, "resolveApproval", move |e, id| async move {
         e.resolve_approval(&id, approved, payload).await
     })
     .await

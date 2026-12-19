@@ -152,6 +152,7 @@
 - H2 第 11 步之三，审批事件与 `miumiu chat` 的就地提示：账本在提交之后广播开始与停止等待主人的审批，会话的 `/v1/events` 流与 `/chat` 流按根会话收到 `approval_requested`、`approval_resolved`，所有流都收到 `approvals_changed`（图的审批步骤经 daemon 的图操作改变时也推）；`miumiu chat` 的轮次等审批时提示 `[y]es / [s]ession / [n]o / [c]ancel` 并按回答决定，在别处回答了就不再问，输入不是终端或用 `--message` 时提示用 `miumiu approve`。以前轮次等审批时终端上什么都不显示，只能另开 `miumiu harness` 查。第 11 步至此完成（[H 线设计](2026-12-h-line.md) §3.9）。
 - H2 第 11 步评审后的修正之一：会话设置的补丁只检查它给出的 profile。以前合并之后再查，偏好的驱动被 `disabledHarnesses` 停用后，`miumiu session mode` 以「不认识的 profile」失败，要先清掉偏好才能收紧模式（[H 线设计](2026-12-h-line.md) §3.9）。
 - H2 第 11 步评审后的修正之二：会话设置只写给已有的聊天会话，不认识的 id 返回 404。以前打错 id 的 `miumiu session mode` 也回报成功，设置存在一个没有会话的 id 下，真正的会话照旧按原来的模式跑；清除过的会话也会重新有一行设置（[H 线设计](2026-12-h-line.md) §3.9）。
+- H2 第 11 步评审后的修正之三：审批按 id 在 daemon 里回答，`POST /v1/approvals/{id}` 带 `{decision}`，回应它的结果。以前找来源、带控制修订号发 `decide`、遇到 `scope_changed` 重读重发、图的审批换成 `{approved}`，这些都写在 `DaemonClient::decide` 里，线上类型又不在 contracts，第 12 步的桌面端得再写一份；列表的视图因此不再带控制修订号与动作摘要（[H 线设计](2026-12-h-line.md) §3.9）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
   - Work 图的写叶子在等审批时 daemon 重启，节点判为效果不明、请主人核对，尽管回合尝试上没有它的意图；第 19 步按第 18 步记下的回合尝试自动判定（[H 线设计](2026-12-h-line.md) §3.3）。

@@ -1,5 +1,6 @@
-//! What waits for the owner's answer: `GET /v1/approvals`, and the approval
-//! events a session's streams carry.
+//! What waits for the owner's answer: `GET /v1/approvals`, the answer to one
+//! (`POST /v1/approvals/{id}`), and the approval events a session's streams
+//! carry.
 use crate::{
     harness::AttemptKey,
     permission::{ApprovalDecision, RequestKind},
@@ -24,32 +25,36 @@ pub struct ApprovalView {
     pub source: ApprovalSource,
 }
 
-/// Where a request waits, which says how it is answered.
+/// Where a request waits. Either is answered by its id
+/// (`POST /v1/approvals/{id}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ApprovalSource {
-    /// An effect of a running attempt, answered with the `decide` control on
-    /// that attempt (`POST /v1/harness/attempts/control`).
+    /// An effect of a running attempt.
     Attempt {
         key: AttemptKey,
-        /// The attempt's control revision when it was read: a control bound
-        /// to an older one is refused as `scope_changed`.
-        control_revision: u64,
         approval_id: String,
-        action_digest: String,
         kind: RequestKind,
         /// The Work whose round the attempt runs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         work_id: Option<WorkId>,
         expires_at_ms: i64,
     },
-    /// A graph run stopped at an approval node, answered with
-    /// `POST /graph/runs/{run_id}/approval`: it takes only accept or decline.
+    /// A graph run stopped at an approval node: it takes only accept or
+    /// decline.
     Graph { run_id: String, node_id: String },
 }
 
+/// The owner's answer to a request that waits (`POST /v1/approvals/{id}`).
+/// The daemon decides it where it waits; the reply is its resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAnswer {
+    pub decision: ApprovalDecision,
+}
+
 /// A request that no longer waits, as the streams of its root session
-/// announce it.
+/// announce it and as answering it replies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalResolution {
     /// The id its view had.
@@ -85,9 +90,7 @@ mod tests {
             description: "shell · run a command".into(),
             source: ApprovalSource::Attempt {
                 key,
-                control_revision: 2,
                 approval_id: "call-1".into(),
-                action_digest: "dig".into(),
                 kind: RequestKind::Command,
                 work_id: None,
                 expires_at_ms: 9,
@@ -95,8 +98,8 @@ mod tests {
         };
         let wire = json!({
             "id": "1a2b", "root_session_id": "chat-1", "session_id": "chat-1", "description": "shell · run a command",
-            "source": "attempt", "key": {"run_id": "run-1", "attempt_id": "a-1", "fence": 1}, "control_revision": 2,
-            "approval_id": "call-1", "action_digest": "dig", "kind": "command", "expires_at_ms": 9
+            "source": "attempt", "key": {"run_id": "run-1", "attempt_id": "a-1", "fence": 1},
+            "approval_id": "call-1", "kind": "command", "expires_at_ms": 9
         });
         assert_eq!(serde_json::to_value(&attempt).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ApprovalView>(wire).unwrap(), attempt);
@@ -105,5 +108,13 @@ mod tests {
         let view: ApprovalView = serde_json::from_value(graph.clone()).unwrap();
         assert_eq!(view.source, ApprovalSource::Graph { run_id: "g-1".into(), node_id: "ask".into() });
         assert_eq!(serde_json::to_value(&view).unwrap(), graph);
+    }
+
+    /// An answer names only its decision.
+    #[test]
+    fn an_answer_names_only_its_decision() {
+        let answer = ApprovalAnswer { decision: ApprovalDecision::AcceptForSession };
+        assert_eq!(serde_json::to_value(answer).unwrap(), json!({"decision": "acceptForSession"}));
+        assert!(serde_json::from_value::<ApprovalAnswer>(json!({"decision": "accept", "control_revision": 2})).is_err());
     }
 }

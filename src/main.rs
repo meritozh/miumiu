@@ -501,13 +501,10 @@ fn approval_line(approval: &ApprovalView) -> String {
 
 async fn approve(id: &str, decision: ApprovalDecision) -> Result<()> {
     let (_, client) = connect_daemon().await?;
-    let approval = client
-        .approvals()
-        .await?
-        .into_iter()
-        .find(|waiting| waiting.id == id)
-        .with_context(|| format!("no approval {id} waits for an answer; see `miumiu approvals`"))?;
-    client.decide(&approval, decision).await?;
+    client
+        .decide(id, decision)
+        .await
+        .with_context(|| format!("approval {id} was not answered; see `miumiu approvals`"))?;
     println!("{id}: {}", wire_name(decision));
     Ok(())
 }
@@ -906,8 +903,8 @@ impl<R: tokio::io::AsyncBufRead + Unpin> ApprovalPrompt<'_, R> {
             self.ask();
             return;
         };
-        match self.client.decide(&approval, decision).await {
-            Ok(()) => {
+        match self.client.decide(&approval.id, decision).await {
+            Ok(_) => {
                 self.cancelled |= decision == ApprovalDecision::Cancel;
                 println!("[{}]", wire_name(decision));
             }
@@ -963,9 +960,7 @@ mod tests {
         let key = miumiu_contracts::harness::AttemptKey { run_id: "r".into(), attempt_id: "a".into(), fence: 1 };
         let attempt = ApprovalSource::Attempt {
             key,
-            control_revision: 0,
             approval_id: "call".into(),
-            action_digest: "d".into(),
             kind: miumiu_contracts::permission::RequestKind::Command,
             work_id: None,
             expires_at_ms: 0,
