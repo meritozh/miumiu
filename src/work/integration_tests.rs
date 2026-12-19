@@ -912,7 +912,7 @@ mod b1 {
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("config.json"), "api-key").unwrap();
             let protected = [ProtectedPath::new(&data, Protection::DaemonOwned)];
-            let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &protected, processes).unwrap();
+            let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &protected, &[], processes).unwrap();
             f.work = WorkRuntime::with_options(
                 f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
                 sandbox, data.join("work-environments"), Some(crate::features::standard_snapshot()),

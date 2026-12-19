@@ -9,8 +9,10 @@ pub use miumiu_contracts::workspace::SandboxLimits;
 /// Workspace jail and process confinement. All file-tool paths must canonicalize to a
 /// descendant of `root`. Symlinks that escape the root are rejected, and so is any path
 /// under a protected directory (MiuMiu's data root and credential stores), even when it
-/// lies inside the workspace. The same protected list, each entry with its
-/// `Protection`, makes the `sandbox-exec` profiles child processes run under.
+/// lies inside the workspace, unless it lies in an exempt directory (the default
+/// workspace in the data root): the deepest of these entries that holds a path decides.
+/// The same entries, each protected one with its `Protection`, make the `sandbox-exec`
+/// profiles child processes run under.
 pub struct Sandbox {
     root: PathBuf,
     directory: std::fs::File,
@@ -22,8 +24,8 @@ pub struct Sandbox {
 /// File tools refuse every protected path alike.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protection {
-    /// The daemon's own data (`RuntimePaths::daemon_owned`): no confined process
-    /// reads or writes it, an external agent's neither.
+    /// The daemon's own data, its whole data root: no confined process reads or
+    /// writes it, an external agent's neither.
     DaemonOwned,
     /// The owner's credentials: a shell neither reads nor writes them. An external
     /// agent is not kept out of them: it reads its own login (`~/.codex`, `~/.gemini`).
@@ -60,12 +62,26 @@ impl ProtectedPath {
     }
 }
 
-/// What every rebinding of one sandbox shares: its protected paths, canonical, and
-/// whether confined processes can run.
+/// What every rebinding of one sandbox shares: its protected paths and the exempt
+/// directories in them, canonical, and whether confined processes can run.
 #[derive(Debug)]
 struct Policy {
     protected: Vec<ProtectedPath>,
+    exempt: Vec<PathBuf>,
     processes: ProcessPolicy,
+}
+
+impl Policy {
+    /// Whether the canonical `path` is protected: the deepest entry that holds it
+    /// decides, so an exempt directory in a protected one is open and a protected
+    /// path in that exempt directory is protected again. An exempt directory that
+    /// is itself protected stays protected.
+    fn protects(&self, path: &Path) -> bool {
+        let depth = |entry: &Path| path.starts_with(entry).then(|| entry.components().count());
+        let protected = self.protected.iter().filter_map(|entry| depth(&entry.path)).max();
+        let exempt = self.exempt.iter().filter_map(|entry| depth(entry)).max();
+        protected.is_some() && protected >= exempt
+    }
 }
 
 impl std::fmt::Debug for Sandbox {
@@ -78,22 +94,25 @@ impl Sandbox {
     /// A sandbox that protects nothing and takes the system `sandbox-exec` to work,
     /// for tests and workspace-free agents.
     pub fn new(root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
-        Self::protecting(root, limits, &[], ProcessPolicy::default())
+        Self::protecting(root, limits, &[], &[], ProcessPolicy::default())
     }
 
-    /// A sandbox that also refuses every path under `protected`, including paths that
-    /// do not exist yet, and confines processes as `processes` allows.
+    /// A sandbox that also refuses every path under `protected` but in `exempt`,
+    /// including paths that do not exist yet, and confines processes as `processes`
+    /// allows.
     pub fn protecting(
         root: PathBuf,
         limits: SandboxLimits,
         protected: &[ProtectedPath],
+        exempt: &[PathBuf],
         processes: ProcessPolicy,
     ) -> anyhow::Result<Arc<Self>> {
         let protected = protected
             .iter()
             .map(|entry| ProtectedPath::new(canonical_projection(&entry.path), entry.protection))
             .collect();
-        Self::with_policy(root, limits, Arc::new(Policy { protected, processes }))
+        let exempt = exempt.iter().map(|path| opening(path)).collect();
+        Self::with_policy(root, limits, Arc::new(Policy { protected, exempt, processes }))
     }
 
     /// The same policy (limits, protected paths, process confinement) over another root.
@@ -175,7 +194,7 @@ impl Sandbox {
                 self.root.display()
             );
         }
-        if self.policy.protected.iter().any(|p| resolved.starts_with(&p.path)) {
+        if self.policy.protects(&resolved) {
             anyhow::bail!("path {} is in a protected directory", resolved.display());
         }
         Ok(resolved)
@@ -190,9 +209,10 @@ impl Sandbox {
     }
 
     /// The confinement for a shell command: every protected path denied as its
-    /// `Protection` says for a shell. `opened` is a directory the shell reads and
-    /// writes even though it lies in a protected one (a coding Work's worktree in the
-    /// data root); a workspace outside every protected path needs no opening.
+    /// `Protection` says for a shell, and every exempt directory open, as to the file
+    /// tools. `opened` is a directory the shell reads and writes even though it lies
+    /// in a protected one (a coding Work's worktree in the data root); a workspace
+    /// outside every protected path, or exempt, needs no opening.
     /// The shell starts with the daemon's allowlisted environment.
     pub fn shell_confinement(&self, opened: Option<&Path>) -> anyhow::Result<Confinement> {
         let processes = &self.policy.processes;
@@ -213,17 +233,19 @@ impl Sandbox {
     /// The confinement for an external agent process (agy, Codex): only the daemon's
     /// own data is denied, so it reads neither the API keys in `config.json` nor the
     /// capabilities for the daemon's control API, while it reads its own login.
-    /// Nothing is opened, and the environment is empty: the driver sets what its
-    /// agent needs.
+    /// Nothing but the exempt directories is opened, and the environment is empty:
+    /// the driver sets what its agent needs.
     pub fn agent_confinement(&self) -> anyhow::Result<Confinement> {
         let launcher = self.policy.processes.launcher()?;
         let profile = self.profile(Protection::agent_denies, None)?;
         Ok(profile.confine(launcher, &[]))
     }
 
-    // In order: deny each protected path, then open the directory if it lies in one,
-    // which re-denies the protected paths inside it; last, keep every ancestor of a
-    // protected path in place.
+    // In order: deny each protected path, then open each exempt directory and the
+    // `opened` one where it lies in a denied path, shallowest first, each re-denying
+    // the protected paths inside it, so that, as in `jail`, the deepest entry holding
+    // a path decides; last, keep every ancestor of a protected path and every exempt
+    // directory in place.
     fn profile(&self, denies: fn(Protection) -> Option<Access>, opened: Option<(&Path, Access)>) -> anyhow::Result<Profile> {
         let denied: Vec<(&Path, Access)> = self
             .policy
@@ -235,28 +257,33 @@ impl Sandbox {
         for (path, access) in &denied {
             profile.deny(*access, path)?;
         }
-        if let Some((directory, access)) = opened {
-            let directory = directory.canonicalize().map_err(|e| {
-                anyhow::anyhow!("directory {} cannot be canonicalized: {e}", directory.display())
-            })?;
-            open(&mut profile, &denied, &directory, access)?;
+        let opened = opened.map(|(directory, access)| (opening(directory), access));
+        let mut openings: Vec<(&Path, Access)> = self.policy.exempt.iter().map(|path| (path.as_path(), Access::ReadWrite)).collect();
+        openings.extend(opened.as_ref().map(|(directory, access)| (directory.as_path(), *access)));
+        openings.sort_by_key(|(directory, _)| directory.components().count());
+        for (directory, access) in openings {
+            open(&mut profile, &denied, directory, access)?;
         }
         // Rules match paths, so renaming an ancestor would carry a protected path out
         // from under its rule (`mv ~/.miumiu x`, then read `x/config.json`). No
         // ancestor may be renamed or removed; written last, no opening reopens one.
+        // Nor may an exempt directory in a denied path: the tools' workspace would
+        // be gone until a restart, and a symlink put in its place exempts nothing.
         let ancestors: BTreeSet<&Path> = denied.iter().flat_map(|(path, _)| path.ancestors().skip(1)).collect();
-        for ancestor in ancestors {
-            profile.deny_removal(ancestor)?;
+        let exempt = self.policy.exempt.iter().filter(|path| denied.iter().any(|(denied, _)| path.starts_with(denied)));
+        for pinned in ancestors.into_iter().chain(exempt.map(PathBuf::as_path)) {
+            profile.deny_removal(pinned)?;
         }
         Ok(profile)
     }
 }
 
-/// Opens the canonical `directory` when it lies in a denied path. Its ancestors in
-/// a denied path get their own metadata only, which `cd`, `realpath`, Git and Cargo
-/// need, so their other contents can still be neither listed nor stat'ed. A later
-/// rule wins, so each denied path inside the opened directory is denied again;
-/// otherwise opening a large directory would reopen it.
+/// Opens `directory` (see [`opening`]) when it lies in a denied path. Its ancestors
+/// in a denied path get their own metadata only, which `cd`, `realpath`, Git and
+/// Cargo need, so their other contents can still be neither listed nor stat'ed. A
+/// later rule wins, so each denied path inside the opened directory, or the
+/// directory itself, is denied again; otherwise opening a large directory would
+/// reopen it.
 fn open(profile: &mut Profile, denied: &[(&Path, Access)], directory: &Path, access: Access) -> anyhow::Result<()> {
     if !denied.iter().any(|(path, _)| directory.starts_with(path)) {
         return Ok(());
@@ -266,10 +293,22 @@ fn open(profile: &mut Profile, denied: &[(&Path, Access)], directory: &Path, acc
     for ancestor in directory.ancestors().skip(1).filter(|ancestor| hidden(ancestor)) {
         profile.allow_metadata(ancestor)?;
     }
-    for (path, access) in denied.iter().filter(|(path, _)| path.starts_with(directory) && *path != directory) {
+    for (path, access) in denied.iter().filter(|(path, _)| path.starts_with(directory)) {
         profile.deny(*access, path)?;
     }
     Ok(())
+}
+
+/// The path a directory opened in a protected one is named by: its parent
+/// canonical, its own name as given, whether or not it exists. Resolving the name
+/// too would let a symlink put in the directory's place (`workspace -> ..`) open
+/// what it points to; a rule on the symlink's own path opens nothing, since the
+/// kernel resolves it first, and `jail` never produces a path through it.
+fn opening(directory: &Path) -> PathBuf {
+    match (directory.parent(), directory.file_name()) {
+        (Some(parent), Some(name)) => canonical_projection(parent).join(name),
+        _ => canonical_projection(directory),
+    }
 }
 
 /// Where `path` resolves once created: its nearest existing ancestor canonicalized
@@ -302,7 +341,7 @@ mod tests {
         let data = tmp.path().join(".miumiu");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("config.json"), b"{\"apiKey\":\"sk\"}").unwrap();
-        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], ProcessPolicy::default()).unwrap();
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], ProcessPolicy::default()).unwrap();
         assert!(sb.jail("notes.txt").is_ok());
         assert!(sb.jail(".miumiu/config.json").unwrap_err().to_string().contains("protected"));
         assert!(sb.jail(".miumiu/new.txt").is_err());
@@ -319,7 +358,7 @@ mod tests {
         // missing protected path kept as given would never match the canonical jail path.
         let tmp = tempfile::tempdir().unwrap();
         let later = tmp.path().join("data/plugins");
-        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&later, Protection::Credential)], ProcessPolicy::default()).unwrap();
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&later, Protection::Credential)], &[], ProcessPolicy::default()).unwrap();
         std::fs::create_dir_all(&later).unwrap();
         std::fs::write(later.join("token"), b"secret").unwrap();
         assert!(sb.jail("data/plugins/token").unwrap_err().to_string().contains("protected"));
@@ -378,7 +417,7 @@ mod tests {
     }
 
     fn sandbox(root: &Path, protected: &[ProtectedPath]) -> Arc<Sandbox> {
-        Sandbox::protecting(root.to_path_buf(), SandboxLimits::default(), protected, ProcessPolicy::default()).unwrap()
+        Sandbox::protecting(root.to_path_buf(), SandboxLimits::default(), protected, &[], ProcessPolicy::default()).unwrap()
     }
 
     /// A home with credentials, beside a data root, both under a tempdir.
@@ -467,6 +506,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_exempt_directory_in_a_protected_one_is_open_but_what_is_protected_in_it_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let workspace = data.join("workspace");
+        write(&data.join("config.json"), "api-key");
+        write(&workspace.join("notes.txt"), "notes");
+        write(&workspace.join(".secrets/token"), "token-secret");
+        let protected = [
+            ProtectedPath::new(&data, Protection::DaemonOwned),
+            ProtectedPath::new(workspace.join(".secrets"), Protection::Credential),
+        ];
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &protected, &[workspace.clone()], ProcessPolicy::default()).unwrap();
+        assert!(sb.jail("data/workspace/notes.txt").is_ok());
+        for refused in ["data/config.json", "data/other", "data/workspace/.secrets/token"] {
+            assert!(sb.jail(refused).unwrap_err().to_string().contains("protected"), "{refused}");
+        }
+        let shell = sb.shell_confinement(None).unwrap();
+        assert_eq!(sh(&shell, &workspace, "cd . && cat notes.txt && echo more >> notes.txt").await, (true, "notes".into()));
+        for denied in ["cat ../config.json", "ls ..", "cat .secrets/token"] {
+            let (ok, output) = sh(&shell, &workspace, denied).await;
+            assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
+        }
+        // An exempt directory that is itself protected stays protected.
+        let same = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &protected, &[data.clone()], ProcessPolicy::default()).unwrap();
+        assert!(same.jail("data/config.json").unwrap_err().to_string().contains("protected"));
+        let (ok, output) = sh(&same.shell_confinement(None).unwrap(), tmp.path(), "cat data/config.json").await;
+        assert!(!ok && output.contains("Operation not permitted"), "{output}");
+    }
+
+    #[tokio::test]
     async fn a_protected_path_inside_an_opened_directory_is_denied_again() {
         // The opening comes after the denials, and a later rule wins: without the
         // second denial the opened worktree would expose the credential inside it.
@@ -532,7 +601,7 @@ mod tests {
     async fn nothing_is_confined_without_a_working_launcher_or_with_an_unwritable_path() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec"), Vec::new()).await;
-        let unconfined = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], missing).unwrap();
+        let unconfined = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], &[], missing).unwrap();
         assert!(!unconfined.confines_processes());
         let rebound = unconfined.rebind(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap();
         for refused in [rebound.shell_confinement(None), rebound.script_confinement(tmp.path()), rebound.agent_confinement()] {

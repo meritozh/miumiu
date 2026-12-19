@@ -104,8 +104,8 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   }
   ```
 
-- 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude` 与文件 `~/.claude.json`、`~/.netrc`。
-- shell、编码 Work 的 shell 与 skill 脚本在 macOS 的 `sandbox-exec` 下运行，它们与它们拉起的子进程同样读写不了这些路径，经符号链接、硬链接也一样，也不能改名或删除包含它们的目录（例如 `~/.miumiu`、`~/.config`，里面的其它内容照常读写）；只有 `~/.ssh` 可读不可写，SSH 的 Git 要用它（私钥因此可读）。编码 Work 的 shell 可以读写它自己在数据目录里的 worktree，skill 脚本可以读、不能写它自己的技能包目录。skill 脚本不继承任何环境变量。daemon 启动时试跑一次 `sandbox-exec`；它不能用时不提供 `shell` 工具，skill 脚本与编码 Work 的 shell 以 `process confinement unavailable` 拒绝执行，不退回不受约束的执行。`gh`、`docker`、`kubectl` 等工具自己的令牌目录不在列表里，shell 照常能用它们。
+- 无论工作区设在哪里，文件工具都拒绝读写整个数据目录，只有其中的 `workspace/` 例外（`config.json` 中的 API key、存储与 daemon 能力令牌、日志、daemon 会执行的 agents、skills、hooks 与 catalog 定义，也包括谁都没列出的文件，例如保存设置时改名前暂存的配置、旧版本留下的配置备份、桌面端的日志与数据），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude` 与文件 `~/.claude.json`、`~/.netrc`。
+- shell、编码 Work 的 shell 与 skill 脚本在 macOS 的 `sandbox-exec` 下运行，它们与它们拉起的子进程同样读写不了这些路径，经符号链接、硬链接也一样，也不能改名或删除包含它们的目录（例如 `~`、`~/.config`，里面的其它内容照常读写）；只有 `~/.ssh` 可读不可写，SSH 的 Git 要用它（私钥因此可读）。编码 Work 的 shell 可以读写它自己在数据目录里的 worktree，skill 脚本可以读、不能写它自己的技能包目录。skill 脚本不继承任何环境变量。daemon 启动时试跑一次 `sandbox-exec`；它不能用时不提供 `shell` 工具，skill 脚本与编码 Work 的 shell 以 `process confinement unavailable` 拒绝执行，不退回不受约束的执行。`gh`、`docker`、`kubectl` 等工具自己的令牌目录不在列表里，shell 照常能用它们。
 
 ## 直接调用工具
 

@@ -164,7 +164,7 @@ mod tests {
             ProtectedPath::new(&data, Protection::DaemonOwned),
             ProtectedPath::new(workspace.join(".aws"), Protection::Credential),
         ];
-        let sandbox = Sandbox::protecting(workspace.clone(), SandboxLimits::default(), &protected, processes).unwrap();
+        let sandbox = Sandbox::protecting(workspace.clone(), SandboxLimits::default(), &protected, &[], processes).unwrap();
         let scope = FeatureScopeId::new(9);
         let (registry, _registration) = confined_registry(sandbox, scope);
 
@@ -189,7 +189,7 @@ mod tests {
     async fn the_shell_refuses_to_run_unconfined() {
         let tmp = tempfile::tempdir().unwrap();
         let processes = crate::tools::confinement::ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await;
-        let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], processes).unwrap();
+        let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], &[], processes).unwrap();
         let scope = FeatureScopeId::new(10);
         let (registry, _registration) = confined_registry(sandbox, scope);
         let result = run(&registry, scope, "touch ran").await;

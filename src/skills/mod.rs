@@ -282,7 +282,7 @@ mod tests {
         let features = crate::features::standard_snapshot();
         let context = ToolInvocationContext::new(scope, &features);
         let run = |policy: ProcessPolicy| {
-            let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &protected, policy).unwrap();
+            let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &protected, &[], policy).unwrap();
             let registry = ToolRegistry::new();
             let registrations = register_skill_tools(&report.packages, &registry, scope, &sandbox).unwrap();
             let snapshot = registry.snapshot(scope, &features);

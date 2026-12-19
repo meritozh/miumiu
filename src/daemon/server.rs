@@ -2995,7 +2995,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bootstrap_and_session_snapshots_expose_daemon_owned_runtime() {
-        let (temp, paths, runtime) = default_bundle_runtime().await;
+        let (_temp, paths, runtime) = default_bundle_runtime().await;
         let boot_resp = bootstrap_handler(State(runtime.clone())).await.unwrap();
         assert_eq!(boot_resp.status(), StatusCode::OK);
         assert_eq!(boot_resp.headers()[DAEMON_API_VERSION_HEADER].to_str().unwrap(), DAEMON_API_VERSION.to_string());
@@ -3062,7 +3062,8 @@ mod tests {
         assert!(matches!(res_ev, AgentEvent::ToolEnd { success: true, .. }));
 
         if runtime.feature_snapshot().contains_feature_id(crate::features::PROCESS_SHELL) {
-            let effect_file = temp.path().join("command-effects.txt");
+            // In the default workspace: the rest of the data root is out of a shell's reach.
+            let effect_file = runtime.workspace_root().join("command-effects.txt");
             let command = format!("printf x >> '{}'", effect_file.display());
             let direct = ToolExecuteRequest {
                 operation_id: "direct-effect-once".into(), session_id: "main".into(),

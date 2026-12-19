@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
@@ -57,26 +57,6 @@ impl RuntimePaths {
             default_workspace: s(&root_path.join("workspace")),
             retired_dir: s(&root_path.join("retired")),
         }
-    }
-
-    /// Everything in the data root the daemon owns, which is all of it but the default
-    /// workspace: config with API keys, stores and capabilities (current and retired),
-    /// pid and logs, runtime data, and the agent, skill, hook, and catalog definitions
-    /// the daemon executes.
-    pub fn daemon_owned(&self) -> Vec<PathBuf> {
-        [
-            &self.config,
-            &self.state_dir,
-            &self.data_dir,
-            &self.run_dir,
-            &self.agents_dir,
-            &self.skills_dir,
-            &self.hooks_dir,
-            &self.catalog_dir,
-            &self.retired_dir,
-        ]
-        .map(PathBuf::from)
-        .into()
     }
 
     pub fn default_root() -> String {
@@ -138,20 +118,6 @@ mod tests {
             Path::new("/tmp/miumiu/state-v2/memory-operator.capability")
         );
         assert_eq!((paths.default_workspace.as_str(), paths.retired_dir.as_str()), ("/tmp/miumiu/workspace", "/tmp/miumiu/retired"));
-    }
-
-    #[test]
-    fn the_daemon_owns_every_bootstrapped_entry_but_not_the_default_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        std::fs::write(&paths.config, b"{}").unwrap();
-        let owned = paths.daemon_owned();
-        for entry in std::fs::read_dir(tmp.path()).unwrap() {
-            let entry = entry.unwrap().path();
-            assert!(owned.contains(&entry), "{} is not protected", entry.display());
-        }
-        assert!(!owned.iter().any(|p| Path::new(&paths.default_workspace).starts_with(p)));
     }
 
     #[test]
