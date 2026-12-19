@@ -676,43 +676,60 @@ async fn child_lease_shares_limits_and_revocation() {
     assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
 }
 
-/// A Work graph's agent node runs the delegated step as a turn in the Work
-/// session under the child lease: the model gets the task under Work's
-/// delegation instructions, and the node answers with the turn's text.
+/// A round that calls Work's `delegate` tool runs the task as a child graph:
+/// the child's step is a turn in the Work session under the child lease, the
+/// model gets the task under Work's delegation instructions, and the round
+/// gets the turn's text back once the child completes.
+#[cfg(feature = "feature-delegate")]
 #[tokio::test]
-async fn a_work_graph_agent_node_runs_the_delegated_step() {
+async fn a_round_delegates_a_task_through_a_child_graph() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
-    use crate::runtime::graph::{executor::*, runtime_executor::WorkNodeExecutor};
-    let f = Fixture::new();
-    let id = create(&f, WorkBudget::default());
-    let input = reserve(&f, id);
+    use crate::runtime::graph::{model::GraphRunStatus, GraphStore};
+    let mut f = Fixture::new();
+    // Work offers its orchestration tools only on a host that grants them.
+    let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+    f.work = WorkRuntime::with_options(
+        f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
+        sandbox, f.dir.path().join(".test-work-environments"), Some(crate::features::standard_snapshot()),
+    ).unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "summarize the supplied sources", "tools": []}})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("delegated answer"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("the child summarized the sources"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let registry = Arc::new(ToolRegistry::new());
-    let start = claim(&f, &registry, input.clone(), vec![]);
-    let context = deliver(&f, &start).await;
-    let child = start.scope.handle().child("delegate-child", &BTreeSet::new()).unwrap();
-    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("delegated answer"), MockStreamEvent::final_response_with_default_usage()]]);
-    let executor = WorkNodeExecutor {
-        context,
-        sources: input.guard_sources(),
-        registry: registry.clone(),
-        router: router(model.clone()),
-        tools: registry.execution_snapshot(&child),
-        lease: child.clone(),
-    };
-    let node = serde_json::from_value(json!({"nodeId": "step-1", "kind": "agent", "prompt": "summarize the supplied sources", "effectClass": "nonIdempotentWrite"})).unwrap();
-    let output = executor
-        .execute(NodeExecutionRequest {
-            execution_id: "delegate-child:step-1".into(), run_id: child.run().run_id.clone(), invoking_run_id: None,
-            session_id: input.run.session_id.clone(), topic_id: None, plan_revision: 1, tool_snapshot_digest: String::new(),
-            node, input: json!({}), attempt: 1, idempotency_key: None,
-        })
+    let work = f.work_runtime();
+    work.install_graph_services(context.clone(), registry.clone(), router(model.clone()));
+    let mut user = f.user("delegate one task");
+    user.features = crate::features::standard_snapshot();
+    let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
+    spec.mandate.orchestration.insert(WorkOrchestration::Delegate);
+    let id = create_work(&f.work, &user, OperationId::new(), spec, None).unwrap().work_id;
+    let input = reserve(&f, id);
+    let grants = crate::work::tools::assemble(&work, &input, &f.view(id).spec.definition).unwrap();
+    assert!(grants.iter().any(|g| g.tool.name == "delegate"));
+    let start = claim(&f, &registry, input.clone(), grants);
+    let sessions = sessions(&f, &work, context, registry, ledger(&f), model.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), sessions.run_work(start))
         .await
+        .expect("the delegated child completes without a decision")
         .unwrap();
-    assert_eq!(output.output, json!({"text": "delegated answer"}));
+
     let requests = model.requests();
-    assert_eq!(requests.len(), 1);
-    assert!(requests[0].system.as_deref().unwrap_or_default().contains("Complete this single delegated step with only the granted tools."));
-    assert!(serde_json::to_string(&requests[0].messages).unwrap().contains("summarize the supplied sources"));
+    let delegated = requests
+        .iter()
+        .find(|r| r.system.as_deref().unwrap_or_default().contains("Complete this single delegated step with only the granted tools."))
+        .expect("the child's model request carries Work's delegation instructions");
+    assert!(serde_json::to_string(&delegated.messages).unwrap().contains("summarize the supplied sources"));
+    let store = GraphStore::new(f.runtime.clone());
+    let children = store.work_children(id, input.run.work.unwrap().cycle_no).unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].status, GraphRunStatus::Completed);
+    assert_eq!(children[0].work_owner.as_ref().map(|o| o.mode), Some(WorkOrchestration::Delegate));
+    let answered = Some(json!({"text": "delegated answer"}));
+    assert!(store.list_node_executions(&children[0].run_id).unwrap().iter().any(|e| e.value.output == answered));
+    assert!(serde_json::to_string(&requests.last().unwrap().messages).unwrap().contains("delegated answer"));
 }
 
 #[cfg(feature = "feature-work-graph")]
