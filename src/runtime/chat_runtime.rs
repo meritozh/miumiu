@@ -36,25 +36,19 @@ struct ActiveTurn {
 
 /// One isolated chat session with serialized prompt execution.
 pub struct SessionAgent {
-    /// The runtime this session's turns run their agent calls through; weak,
-    /// because the runtime's pool holds the session.
-    calls: Weak<SessionRuntime>,
+    /// The runtime that built this session. Its turns run their agent calls
+    /// through it, and it owns the store, context, topics, topic router, run
+    /// engine, metrics and Work intake the session uses; the session holds
+    /// none of them. Weak, because the runtime's pool holds the session.
+    runtime: Weak<SessionRuntime>,
     pub(super) execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
     pub(super) session_id: String,
     pub agent: Arc<Agent>,
-    store: Arc<RuntimeStore>,
-    context: Arc<ContextCoordinator>,
-    topics: Arc<crate::runtime::topic::TopicRegistry>,
-    topic_router: Arc<crate::runtime::topic::TopicRouter>,
-    run_engine: Arc<RunEngine>,
-    metrics: Arc<Metrics>,
     pub(super) conversation_tx: broadcast::Sender<ConversationEvent>,
     pub(super) feature_snapshot: Arc<FeatureSnapshot>,
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
-    #[cfg(feature = "feature-work")]
-    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     last_active: std::sync::atomic::AtomicU64,
 }
 
@@ -176,19 +170,10 @@ impl SessionRuntime {
         self.store.assert_chat_session(id)?;
         self.sessions
             .open(id, || async {
-                let session = Arc::new(build_session_agent(
-                    self.me.clone(),
+                let session = Arc::new(self.session_agent(
                     None,
                     id,
                     Arc::new(self.builder.build(id)),
-                    &self.store,
-                    &self.context,
-                    &self.topics,
-                    &self.topic_router,
-                    &self.run_engine,
-                    &self.metrics,
-                    #[cfg(feature = "feature-work")]
-                    self.work_intake.clone(),
                     self.builder.default_features().clone(),
                 ));
                 session.restore_messages().await?;
@@ -221,19 +206,10 @@ pub(crate) async fn run_work(
         } = start;
         let session_id = input.run.session_id.clone();
         let run_id = input.run.run_id.clone();
-        let session = build_session_agent(
-            self.me.clone(),
+        let session = self.session_agent(
             Some(scope.clone()),
             &session_id,
             Arc::new(self.builder.build_for_execution(&session_id, &scope)),
-            &self.store,
-            &self.context,
-            &self.topics,
-            &self.topic_router,
-            &self.run_engine,
-            &self.metrics,
-            #[cfg(feature = "feature-work")]
-            self.work_intake.clone(),
             scope.handle().features().clone(),
         );
         let initial_turn = ConversationTurnRecord::for_execution(&input)?;
@@ -303,43 +279,77 @@ pub(crate) async fn run_work(
     pub async fn abort_all(&self) {
         self.sessions.cancel_all().await;
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn build_session_agent(
-    calls: Weak<SessionRuntime>,
-    execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
-    session_id: &str,
-    agent: Arc<Agent>,
-    store: &Arc<RuntimeStore>,
-    context: &Arc<ContextCoordinator>,
-    topics: &Arc<crate::runtime::topic::TopicRegistry>,
-    topic_router: &Arc<crate::runtime::topic::TopicRouter>,
-    run_engine: &Arc<RunEngine>,
-    metrics: &Arc<Metrics>,
-    #[cfg(feature = "feature-work")]
-    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
-    feature_snapshot: Arc<FeatureSnapshot>,
-) -> SessionAgent {
-    SessionAgent {
-        calls,
-        execution,
-        session_id: session_id.to_string(),
-        agent,
-        store: store.clone(),
-        context: context.clone(),
-        topics: topics.clone(),
-        topic_router: topic_router.clone(),
-        run_engine: run_engine.clone(),
-        metrics: metrics.clone(),
-        conversation_tx: broadcast::channel(1_024).0,
-        feature_snapshot,
-        prompt_lock: Mutex::new(()),
-        inbox_change: tokio::sync::watch::channel(0).0,
-        active_turn: std::sync::Mutex::new(None),
-        #[cfg(feature = "feature-work")]
-        work_intake,
-        last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
+    /// A session of this runtime: `execution` scopes a Work session, none is a
+    /// chat session. It reads everything it shares with other sessions through
+    /// this runtime.
+    fn session_agent(
+        &self,
+        execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
+        session_id: &str,
+        agent: Arc<Agent>,
+        feature_snapshot: Arc<FeatureSnapshot>,
+    ) -> SessionAgent {
+        SessionAgent {
+            runtime: self.me.clone(),
+            execution,
+            session_id: session_id.to_string(),
+            agent,
+            conversation_tx: broadcast::channel(1_024).0,
+            feature_snapshot,
+            prompt_lock: Mutex::new(()),
+            inbox_change: tokio::sync::watch::channel(0).0,
+            active_turn: std::sync::Mutex::new(None),
+            last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
+        }
+    }
+
+    /// Routes a session's inbound message to the topic it continues, switches
+    /// to or opens.
+    async fn route_topic(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        explicit_topic_id: Option<miumiu_core::TopicId>,
+        reply_to_item_id: Option<String>,
+    ) -> anyhow::Result<miumiu_contracts::topic::TopicRouteDecision> {
+        let projects = self
+            .store
+            .list_projects_sync()?
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let recent_turns = self
+            .context
+            .recent_turn_excerpts(session_id, crate::runtime::topic::MAX_RECENT_TURNS)
+            .await
+            .unwrap_or_default();
+        self.topic_router
+            .route(crate::runtime::topic::TopicRouteRequest {
+                session_id: session_id.to_string(),
+                user_text: user_text.to_string(),
+                explicit_topic_id,
+                reply_to_item_id,
+                projects,
+                recent_turns,
+            })
+            .await
+    }
+
+    /// The workspace a session's turn on `topic_id` runs in, by the cascade
+    /// `TopicRecord -> Session Project -> Daemon Default (None)`.
+    pub(super) fn effective_workspace(
+        &self,
+        session_id: &str,
+        topic_id: Option<miumiu_core::TopicId>,
+    ) -> anyhow::Result<Option<PathBuf>> {
+        crate::runtime::topic::resolve_effective_workspace_and_project(
+            &self.topics,
+            &self.store,
+            session_id,
+            topic_id,
+        )
+        .map(|(workspace, _)| workspace)
     }
 }
 
@@ -424,48 +434,23 @@ impl SessionAgent {
         self.last_active.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The runtime that owns what this session shares; gone only once the
+    /// daemon has dropped it.
+    fn runtime(&self) -> anyhow::Result<Arc<SessionRuntime>> {
+        self.runtime
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the session runtime has stopped"))
+    }
+
     pub(crate) async fn route_inbound_topic(
         &self,
         user_text: &str,
         explicit_topic_id: Option<miumiu_core::TopicId>,
         reply_to_item_id: Option<String>,
     ) -> anyhow::Result<miumiu_contracts::topic::TopicRouteDecision> {
-        let projects = self
-            .store
-            .list_projects_sync()?
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        let recent_turns = self
-            .context
-            .recent_turn_excerpts(&self.session_id, crate::runtime::topic::MAX_RECENT_TURNS)
+        self.runtime()?
+            .route_topic(&self.session_id, user_text, explicit_topic_id, reply_to_item_id)
             .await
-            .unwrap_or_default();
-        self.topic_router
-            .route(crate::runtime::topic::TopicRouteRequest {
-                session_id: self.session_id.clone(),
-                user_text: user_text.to_string(),
-                explicit_topic_id,
-                reply_to_item_id,
-                projects,
-                recent_turns,
-            })
-            .await
-    }
-
-    /// Resolves the effective workspace override for a turn via the cascade:
-    /// `TopicRecord -> Session Project -> Daemon Default (None)`.
-    pub(crate) fn resolve_effective_workspace(
-        &self,
-        topic_id: Option<miumiu_core::TopicId>,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        crate::runtime::topic::resolve_effective_workspace_and_project(
-            &self.topics,
-            &self.store,
-            &self.session_id,
-            topic_id,
-        )
-        .map(|(workspace, _)| workspace)
     }
 
     /// Freezes a per-call tool snapshot bound to the effective workspace for
@@ -474,7 +459,7 @@ impl SessionAgent {
         &self,
         topic_id: Option<miumiu_core::TopicId>,
     ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        if let Some(workspace) = self.resolve_effective_workspace(topic_id)? {
+        if let Some(workspace) = self.runtime()?.effective_workspace(&self.session_id, topic_id)? {
             return self.agent.workspace_tools_snapshot(&workspace, None);
         }
         Ok(self
@@ -484,9 +469,8 @@ impl SessionAgent {
     }
 
     pub async fn restore_messages(&self) -> anyhow::Result<()> {
-        self.agent
-            .restore_model_window(self.context.restore_window(&self.session_id).await?)
-            .await;
+        let window = self.runtime()?.context.restore_window(&self.session_id).await?;
+        self.agent.restore_model_window(window).await;
         Ok(())
     }
 
@@ -602,8 +586,9 @@ impl SessionAgent {
     }
 
     pub(crate) fn cancel_input_request(&self, request_id: &str) -> anyhow::Result<&'static str> {
+        let runtime = self.runtime()?;
         let active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-        if crate::harness::inbox::withdraw(self.store.state(), &self.session_id, request_id)? {
+        if crate::harness::inbox::withdraw(runtime.store.state(), &self.session_id, request_id)? {
             self.wake_input_waiters();
             return Ok("withdrawn");
         }
@@ -645,10 +630,11 @@ impl SessionAgent {
         model_parts: Vec<ChatContentPart>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(self.execution.is_none(), "ordinary chat cannot start work execution");
+        let runtime = self.runtime()?;
         let mut idle_flush = IdleNoticeFlushGuard::new(self);
         let outcome = {
             let guard = self.prompt_lock.lock().await;
-            self.run_prepared_locked(prepared, model_parts, guard).await
+            self.run_prepared_locked(&runtime, prepared, model_parts, guard).await
         };
         idle_flush.disarm();
         self.flush_deferred_work_notices_if_idle().await;
@@ -688,6 +674,8 @@ impl SessionAgent {
         mut change: tokio::sync::watch::Receiver<u64>,
     ) -> anyhow::Result<()> {
         use crate::harness::inbox::{self, Claim, Delivery};
+        // Held from the wait to the release, so a claimed input is always cleared or released.
+        let runtime = self.runtime()?;
         let (session, message) = (input.receipt.session_id.clone(), input.receipt.message_id.clone());
         loop {
             let guard = tokio::select! {
@@ -697,14 +685,14 @@ impl SessionAgent {
                 // A withdrawal must not wait for whoever holds the session lock.
                 status = change.changed() => {
                     status?;
-                    let receipt = inbox::receipt(&self.store.shared_state(), &session, &message)?;
+                    let receipt = inbox::receipt(&runtime.store.shared_state(), &session, &message)?;
                     if receipt.is_some_and(|r| r.delivery == Delivery::Withdrawn) {
                         anyhow::bail!("cancelled before queued input started");
                     }
                     continue;
                 }
             };
-            let state = self.store.shared_state();
+            let state = runtime.store.shared_state();
             let claim = {
                 let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
                 let claim = inbox::claim_turn(state, &input)?;
@@ -720,11 +708,11 @@ impl SessionAgent {
                 Claim::Start(human) => {
                     prepared.bind_human_input(human);
                     self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
-                    let result = self.run_prepared_locked(prepared, input.model, guard).await;
+                    let result = self.run_prepared_locked(&runtime, prepared, input.model, guard).await;
                     match &result {
-                        Ok(()) => inbox::clear_payload(&self.store.shared_state(), &input.receipt)?,
+                        Ok(()) => inbox::clear_payload(&runtime.store.shared_state(), &input.receipt)?,
                         Err(error) => {
-                            if let Err(release) = inbox::abandon_start(&self.store.shared_state(), &session, &message) {
+                            if let Err(release) = inbox::abandon_start(&runtime.store.shared_state(), &session, &message) {
                                 return Err(release.context(format!("releasing the session queue after: {error:#}")));
                             }
                         }
@@ -747,20 +735,28 @@ impl SessionAgent {
 
     async fn flush_deferred_work_notices_if_idle(&self) {
         #[cfg(feature = "feature-work")]
-        if self.execution.is_none() {
-            if let Some(intake) = self.work_intake.get() {
-                if let Err(error) = intake
-                    .flush_pending_notices_if_idle(&self.session_id, || self.is_busy())
-                    .await
-                {
-                    tracing::warn!(
-                        session = %self.session_id,
-                        %error,
-                        "failed to flush deferred work return notices"
-                    );
-                }
+        if let Some(intake) = self.deferred_notice_intake() {
+            if let Err(error) = intake
+                .flush_pending_notices_if_idle(&self.session_id, || self.is_busy())
+                .await
+            {
+                tracing::warn!(
+                    session = %self.session_id,
+                    %error,
+                    "failed to flush deferred work return notices"
+                );
             }
         }
+    }
+
+    /// Where a chat session's deferred Work return notices are flushed: none
+    /// for a Work session, before Work is attached, or once the runtime is gone.
+    #[cfg(feature = "feature-work")]
+    fn deferred_notice_intake(&self) -> Option<Arc<crate::work::intake::WorkIntake>> {
+        if self.execution.is_some() {
+            return None;
+        }
+        self.runtime.upgrade()?.work_intake.get().cloned()
     }
 
     pub(crate) fn wake_input_waiters(&self) {
@@ -773,6 +769,7 @@ impl SessionAgent {
 
     async fn run_prepared_locked(
         &self,
+        runtime: &SessionRuntime,
         prepared: PreparedChatTurn,
         parts: Vec<ChatContentPart>,
         _guard: tokio::sync::MutexGuard<'_, ()>,
@@ -782,10 +779,6 @@ impl SessionAgent {
             &prepared.agent_turn,
             prepared.request_id.clone(),
         );
-        let calls = self
-            .calls
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("the session runtime has stopped"))?;
         self.last_active.store(
             chrono::Utc::now().timestamp() as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -803,8 +796,8 @@ impl SessionAgent {
         } = prepared;
         let resolved_decision = if context.topic_id.is_none() {
             let user_text = content_parts_text(&canonical_user_parts);
-            let decision = self
-                .route_inbound_topic(&user_text, None, initial_turn.reply_to_item_id.clone())
+            let decision = runtime
+                .route_topic(&self.session_id, &user_text, None, initial_turn.reply_to_item_id.clone())
                 .await?;
             context.topic_id = Some(decision.focus_topic_id);
             initial_turn.topic_id = Some(decision.focus_topic_id);
@@ -816,13 +809,13 @@ impl SessionAgent {
             route_decision
         };
         if let (Some(topic_id), Some(first_item)) = (initial_turn.topic_id, initial_turn.items.first()) {
-            let _ = self
+            let _ = runtime
                 .topics
                 .bind_item(&self.session_id, &first_item.item_id, topic_id);
         }
         let turn_id = context.run_id.clone();
-        self.metrics.turn_started();
-        let _turn_guard = TurnGuard::new(&self.metrics, &turn_id, &self.session_id);
+        runtime.metrics.turn_started();
+        let _turn_guard = TurnGuard::new(&runtime.metrics, &turn_id, &self.session_id);
         tracing::info!(turn_id = %turn_id, session_id = %self.session_id, "starting turn");
 
         let start_event = ConversationEvent::TurnStarted {
@@ -833,7 +826,7 @@ impl SessionAgent {
         let _ = self.conversation_tx.send(start_event);
 
         let run_context = context.clone();
-        let run = match self.run_engine.begin(context).await {
+        let run = match runtime.run_engine.begin(context).await {
             Ok(run) => run,
             Err(error) => {
                 let completed_at_ts = now_u64();
@@ -849,7 +842,7 @@ impl SessionAgent {
                     None,
                     initial_turn.elapsed_ms,
                 )?;
-                if let Err(close) = self.context.close_turn(&run_context, outcome, None).await {
+                if let Err(close) = runtime.context.close_turn(&run_context, outcome, None).await {
                     tracing::warn!(run_id = %turn_id, error = %close, "could not record the failed turn start");
                 }
                 let _ = self.conversation_tx.send(ConversationEvent::TurnCompleted {
@@ -865,12 +858,12 @@ impl SessionAgent {
         };
         if let Some(human) = &human_input {
             crate::harness::inbox::entered_run(
-                &self.store.shared_state(),
+                &runtime.store.shared_state(),
                 &self.session_id,
                 human.message_id(),
             )?;
         }
-        calls
+        runtime
             .run_agent_call(AgentCall {
                 session: CallSession::Owned(OwnedTurn {
                     session: self,
@@ -952,9 +945,9 @@ impl Drop for IdleNoticeFlushGuard<'_> {
             return;
         }
         #[cfg(feature = "feature-work")]
-        if self.session.execution.is_none() && !self.session.is_busy() {
+        if !self.session.is_busy() {
             if let (Some(intake), Ok(handle)) = (
-                self.session.work_intake.get().cloned(),
+                self.session.deferred_notice_intake(),
                 tokio::runtime::Handle::try_current(),
             ) {
                 let sid = self.session.session_id.clone();
@@ -1688,21 +1681,7 @@ mod tests {
 
     fn test_session(runtime: &Runtime, id: &str, mode: MockMode) -> SessionAgent {
         let agent = Arc::new(Agent::new(Arc::new(MockRouter(mode)), runtime.tool_registry.clone(), AgentConfig::default()));
-        build_session_agent(
-            Arc::downgrade(&runtime.session_runtime),
-            None,
-            id,
-            agent,
-            &runtime.store,
-            &runtime.context,
-            &runtime.topics,
-            &crate::runtime::topic::TopicRouter::new(runtime.topics.clone(), None),
-            &Arc::new(RunEngine::new(runtime.store.clone())),
-            &runtime.metrics,
-            #[cfg(feature = "feature-work")]
-            Arc::new(std::sync::OnceLock::new()),
-            Arc::new(crate::features::standard_snapshot()),
-        )
+        runtime.session_runtime.session_agent(None, id, agent, Arc::new(crate::features::standard_snapshot()))
     }
 
     fn queued_input(

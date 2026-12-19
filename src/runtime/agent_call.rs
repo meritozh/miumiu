@@ -141,7 +141,7 @@ impl SessionRuntime {
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
         let chat_workspace_root = if input.round.is_none() {
-            session.resolve_effective_workspace(run.context().topic_id)?
+            self.effective_workspace(&session.session_id, run.context().topic_id)?
         } else {
             None
         };
