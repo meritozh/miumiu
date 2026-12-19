@@ -63,6 +63,16 @@ where
         Ok(Arc::new(model.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>)
     })
 }
+/// A router whose `general` and `chat` routes both reach `model`.
+fn router<M>(model: M) -> Arc<crate::llm::router::LlmRouter>
+where
+    M: miumiu_contracts::model::ModelClient + Clone + 'static,
+{
+    let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
+    let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
+    let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
+    Arc::new(crate::llm::router::LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, test_provider(model))]))
+}
 /// The attempt ledger a test shares between the harness and Work, with Work's
 /// round guards, as the composition root builds it.
 pub(super) fn ledger(f: &Fixture) -> crate::harness::ledger::AttemptLedger {
@@ -113,10 +123,7 @@ async fn sessions_bound<M>(
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
-    let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
-    let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
-    let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
-    let router = Arc::new(crate::llm::router::LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, test_provider(model))]));
+    let router = router(model);
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
     let builtin = crate::harness::BuiltinDriver::new(ledger.clone(), router.clone(), &crate::features::standard_snapshot());
@@ -667,6 +674,45 @@ async fn child_lease_shares_limits_and_revocation() {
     assert_eq!((f.view(id).usage.model_calls, f.view(id).usage.unsettled_calls), (1, 1));
     f.command(id, WorkUserAction::Pause).unwrap();
     assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
+}
+
+/// A Work graph's agent node runs the delegated step as a turn in the Work
+/// session under the child lease: the model gets the task under Work's
+/// delegation instructions, and the node answers with the turn's text.
+#[tokio::test]
+async fn a_work_graph_agent_node_runs_the_delegated_step() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::{executor::*, runtime_executor::WorkNodeExecutor};
+    let f = Fixture::new();
+    let id = create(&f, WorkBudget::default());
+    let input = reserve(&f, id);
+    let registry = Arc::new(ToolRegistry::new());
+    let start = claim(&f, &registry, input.clone(), vec![]);
+    let context = deliver(&f, &start).await;
+    let child = start.scope.handle().child("delegate-child", &BTreeSet::new()).unwrap();
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("delegated answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let executor = WorkNodeExecutor {
+        context,
+        sources: input.guard_sources(),
+        registry: registry.clone(),
+        router: router(model.clone()),
+        tools: registry.execution_snapshot(&child),
+        lease: child.clone(),
+    };
+    let node = serde_json::from_value(json!({"nodeId": "step-1", "kind": "opaqueLegacy", "adapter": "work_delegate", "config": {"task": "summarize the supplied sources"}, "effectClass": "nonIdempotentWrite"})).unwrap();
+    let output = executor
+        .execute(NodeExecutionRequest {
+            execution_id: "delegate-child:step-1".into(), run_id: child.run().run_id.clone(), invoking_run_id: None,
+            session_id: input.run.session_id.clone(), topic_id: None, plan_revision: 1, tool_snapshot_digest: String::new(),
+            node, input: json!({}), attempt: 1, idempotency_key: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(output.output, json!({"text": "delegated answer"}));
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].system.as_deref().unwrap_or_default().contains("Complete this single delegated step with only the granted tools."));
+    assert!(serde_json::to_string(&requests[0].messages).unwrap().contains("summarize the supplied sources"));
 }
 
 #[cfg(feature = "feature-work-graph")]

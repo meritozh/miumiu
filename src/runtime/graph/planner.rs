@@ -578,6 +578,11 @@ mod tests {
         assert!(matches!(parse_initial_response(&missing_effect.to_string(), &[contract("read")]), Err(GraphPlannerError::InvalidJson(_))));
         assert!(matches!(parse_initial_response(&serde_json::to_string(&graph("hidden")).unwrap(), &[contract("read")]), Err(GraphPlannerError::IncompatibleGraph(_))));
 
+        // A planned graph may not run an agent: it would spawn calls no plan bounds.
+        let mut agent = serde_json::to_value(&g).unwrap();
+        agent["nodes"][0] = json!({"nodeId": "read", "kind": "opaqueLegacy", "adapter": "agent", "config": {"prompt": "read it"}, "effectClass": "nonIdempotentWrite", "inputBindings": [], "retryPolicy": {"maxAttempts": 1, "initialBackoffMs": 0}});
+        assert!(matches!(parse_initial_response(&agent.to_string(), &[contract("read")]), Err(GraphPlannerError::IncompatibleGraph(e)) if e.contains("'read'")));
+
         let mut over = graph("read");
         over.limits.max_nodes = 129;
         assert!(matches!(parse_initial_response(&serde_json::to_string(&over).unwrap(), &[contract("read")]), Err(GraphPlannerError::LimitExceeded(_))));

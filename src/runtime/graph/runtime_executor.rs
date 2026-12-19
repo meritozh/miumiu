@@ -1172,6 +1172,10 @@ mod tests {
         let invocation = ToolInvocationContext::new(FeatureScopeId::GLOBAL, &f.features).with_run(run.clone());
         let output = handler.execute(&arguments, &invocation).await.unwrap();
         assert_eq!(output["output"], ANSWER);
+        // The sub-agent runs under the delegate's system prompt and its own addendum.
+        let systems: Vec<_> = f.model.requests.lock().unwrap().iter().map(|r| r["system"].as_str().unwrap_or_default().to_owned()).collect();
+        assert_eq!(systems.len(), 1);
+        assert!(systems[0].contains("test\n\nYou are a focused sub-agent working on one task."), "{}", systems[0]);
         turn.emit(AgentEvent::ToolEnd {
             tool_name: "delegate".into(),
             tool_call_id: "delegate-call".into(),
