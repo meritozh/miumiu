@@ -6,7 +6,7 @@ use super::{
     driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
     drivers::NativeBinding,
     ledger::*,
-    round::{Round, RoundOwner, Rounds},
+    round::{OwnerReport, Round, RoundOwner, Rounds},
     routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
 };
@@ -356,7 +356,11 @@ impl AttemptCoordinator {
             }
             let mut scope = match inherited {
                 Some(scope) => scope,
-                None => AttemptScope::initial_grant(&req, &decision, self.work_usage(req.run.work)?, exclusion),
+                None => {
+                    let budget = limits.map(|l| l.budget.clone()).unwrap_or_default();
+                    let baseline = self.round_meter(req.run.work, &budget)?.map(|m| m.settled);
+                    AttemptScope::initial_grant(&req, &decision, baseline, exclusion)
+                }
             };
             let selected = self.admit_candidate(
                 &decision,
@@ -442,8 +446,8 @@ impl AttemptCoordinator {
             anyhow::bail!("harness {:?}: {}", record.phase, detail)
         }
         if let (Some(round), Some(OutcomeProjection::Answer)) = (&req.round, projection) {
-            let proposal = record.report.as_ref().and_then(|r| r.work_proposal.as_ref()).context("missing Work proposal")?;
-            round.owner.submit(&record.key.attempt_id, proposal).await?;
+            let report = record.report.as_ref().and_then(|r| r.owner_report.as_ref()).context("missing Work proposal")?;
+            round.owner.submit(&record.key.attempt_id, report).await?;
         }
         self.ledger.project(&req.context.coordinator, &req.run, record, Some(live())).await
     }
@@ -617,7 +621,7 @@ impl AttemptCoordinator {
         expected_commit: Option<Option<&str>>,
     ) -> Result<(AttemptPhase, AttemptReport)> {
         let artifact = self.ledger.artifact(key, "answer", text)?;
-        let prepared: Result<Option<crate::work::ReportDraft>> = async {
+        let prepared: Result<Option<OwnerReport>> = async {
             let Some(owner) = owner else { return Ok(None) };
             let checkout = crate::tools::pinned_checkout::Checkout::open(workspace).await?;
             if let Some(expected) = expected_commit {
@@ -626,7 +630,7 @@ impl AttemptCoordinator {
             Ok(Some(owner.settle_answer(&key.attempt_id, text, &checkout).await?))
         }
         .await;
-        let work_proposal = if observed {
+        let owner_report = if observed {
             prepared?
         } else {
             match prepared {
@@ -639,7 +643,7 @@ impl AttemptCoordinator {
         };
         Ok((
             AttemptPhase::Settled,
-            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(artifact), work_proposal, usage, observed, ..Default::default() },
+            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(artifact), owner_report, usage, observed, ..Default::default() },
         ))
     }
 

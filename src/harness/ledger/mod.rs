@@ -3,7 +3,11 @@
 mod recovery;
 pub(crate) use recovery::{LiveTurn, RunAttempt};
 
-use super::{drivers::NativeBinding, round::RoundGuards, routing, RoutingDecision};
+use super::{
+    drivers::NativeBinding,
+    round::{OwnerReport, RoundGuards},
+    routing, RoutingDecision,
+};
 use anyhow::{bail, ensure, Context, Result};
 use miumiu_core::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
@@ -84,8 +88,11 @@ pub struct AttemptScope {
     pub explicit_workspace: bool,
     pub work_root: Option<PathBuf>,
     pub work_mutation: bool,
-    pub(crate) work_budget: crate::work::WorkBudget,
-    pub(crate) work_usage_at_dispatch: Option<crate::work::WorkUsage>,
+    /// The spend limits of the round the attempt runs for.
+    pub owner_budget: miumiu_contracts::work::WorkBudget,
+    /// What the attempt's round had spent when the attempt was dispatched,
+    /// as its owner metered it.
+    pub owner_meter_at_dispatch: Option<Spend>,
     pub external_exclusion: Option<String>,
     pub disclose_history: bool,
     pub disclose_standing_orders: bool,
@@ -122,7 +129,8 @@ pub struct AttemptReport {
     pub model_calls: Option<u64>,
     pub terminal: Option<crate::agent::types::AgentEvent>,
     pub sources: Option<Vec<mmdb::context::RecordPin>>,
-    pub(crate) work_proposal: Option<crate::work::ReportDraft>,
+    /// The report the round's owner made of the attempt's answer.
+    pub(crate) owner_report: Option<OwnerReport>,
     pub not_started: bool,
     pub observed: bool,
     pub observed_result: Option<Box<AttemptReport>>,
@@ -1075,7 +1083,7 @@ impl AttemptLedger {
                     };
                     if pin.key != *key
                         || self.read_artifact(&pin)?.trim().is_empty()
-                        || (a.work.is_some() && report.work_proposal.is_none())
+                        || (a.work.is_some() && report.owner_report.is_none())
                     {
                         return Ok(ControlStatus::Blocked);
                     }

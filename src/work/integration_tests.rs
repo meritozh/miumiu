@@ -307,6 +307,17 @@ async fn shutdown_timeout_reconcile_and_writer_draining() {
     let ledger = super::execution_tests::ledger(&f);
     let run = f.view(id).core.active_run.unwrap();
     let original = ledger.current(&run).unwrap().unwrap();
+    // What a handoff reads of the round: the call in flight leaves its tokens
+    // out, which leaves the token budget unresolved; without that budget the
+    // round's own open segment does not exhaust it.
+    {
+        use crate::harness::round::Rounds;
+        let round = original.work.unwrap();
+        let budgeted = rt.meter(round, &WorkBudget { max_tokens: Some(1_000_000), ..Default::default() }).unwrap();
+        let usage = f.view(id).usage;
+        assert_eq!((budgeted.settled.calls, budgeted.settled.tokens, budgeted.in_flight, budgeted.exhausted), (Some(usage.model_calls), Some(usage.total_tokens), true, true));
+        assert!(!rt.meter(round, &WorkBudget::default()).unwrap().exhausted);
+    }
     ledger.recover().unwrap();
     runs.recover_incomplete().await.unwrap();
     let quiet = MockModel::default();
@@ -518,7 +529,7 @@ async fn a_reopened_round_owner_is_the_one_its_attempt_ran_with() {
     let _ = sessions.run_work(start).await;
     let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
     assert_eq!(live.limits().budget, WorkBudget { max_model_calls: Some(12), max_tokens: Some(9_000), max_active_ms: None });
-    assert_eq!((attempt.work, &attempt.scope.work_budget, &attempt.scope.work_root), (input.run.work, &live.limits().budget, &live.limits().root));
+    assert_eq!((attempt.work, &attempt.scope.owner_budget, &attempt.scope.work_root), (input.run.work, &live.limits().budget, &live.limits().root));
 
     let reopened = rt.clone().reopen(&attempt).unwrap();
     assert_eq!(reopened.limits(), live.limits());
@@ -571,19 +582,20 @@ async fn an_external_answer_on_a_git_checkout_reaches_its_round_as_the_report() 
     })
     .to_string();
     let checkout = Checkout::open(&repo).await.unwrap();
-    let draft = live.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap();
+    let owned = live.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap();
+    let draft = crate::work::ReportDraft::from_owner_report(&owned).unwrap();
     let [source] = &draft.new_sources[..] else { panic!("{draft:?}") };
     assert_eq!(String::from_utf8(rt.read(id, source, 0, 65536).unwrap().bytes).unwrap(), "pinned text\n");
     let ContentKind::Source { location, .. } = rt.content_record(id, source).unwrap().kind else { panic!("cited file is not a source") };
     assert!(location.starts_with(&format!("git:{commit}:value.txt#")), "{location}");
-    live.submit(&attempt.key.attempt_id, &draft).await.unwrap();
+    live.submit(&attempt.key.attempt_id, &owned).await.unwrap();
     let report: ReportProposal = rt.store.require(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
     assert_eq!((report.run_id.as_str(), Some(report.binding), &report.draft), (input.run.run_id.as_str(), input.run.work, &draft));
 
     let reopened = rt.clone().reopen(&attempt).unwrap();
     assert_eq!((reopened.limits().root.as_ref(), reopened.limits().external_exclusion), (attempt.scope.workspace.as_ref(), None));
-    assert_eq!(reopened.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap(), draft);
-    reopened.submit(&attempt.key.attempt_id, &draft).await.unwrap();
+    assert_eq!(reopened.settle_answer(&attempt.key.attempt_id, &answer, &checkout).await.unwrap(), owned);
+    reopened.submit(&attempt.key.attempt_id, &owned).await.unwrap();
 }
 
 /// A valid report of `input`'s round on `git_checkout_request`'s checkout,
@@ -632,7 +644,7 @@ async fn an_external_answer_after_its_checkout_moved_fails_without_a_report() {
     let report = attempt.report.unwrap();
     assert_eq!(attempt.phase, AttemptPhase::Failed);
     assert!(report.error.as_deref().is_some_and(|e| e.contains("checkout changed since dispatch")), "{:?}", report.error);
-    assert!(report.work_proposal.is_none());
+    assert!(report.owner_report.is_none());
     let proposal: Option<ReportProposal> = rt.store.get(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
     assert!(proposal.is_none());
 }
@@ -680,7 +692,7 @@ async fn a_recovered_answer_settles_only_on_the_checkout_its_reopened_owner_cove
         let now = ledger.current(&input.run.run_id).unwrap().unwrap();
         if covered {
             assert_eq!(now.phase, AttemptPhase::Settled);
-            assert!(now.report.unwrap().work_proposal.is_some());
+            assert!(now.report.unwrap().owner_report.is_some());
         } else {
             assert_eq!(now.phase, AttemptPhase::NeedsReconciliation);
             let refused = sessions.harness().refresh_observation(&attempt.key).await.unwrap_err();

@@ -215,8 +215,8 @@ impl HarnessDriver for BuiltinDriver {
         *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = None;
         // A builtin attempt always ends in its real phase. Usage that could not be
         // confirmed stays unknown in the attempt's meter; a successor under a hard budget
-        // refuses to dispatch on unknown prior spend (`remaining_budget`), and Work keeps
-        // its own uncertainty in WorkUsage.
+        // refuses to dispatch on unknown prior spend (`remaining_budget`), and a round's
+        // owner keeps its own uncertainty in its meter.
         let (phase, error) = match result {
             Ok(()) => (AttemptPhase::Settled, None),
             Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),

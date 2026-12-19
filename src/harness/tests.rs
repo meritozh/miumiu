@@ -362,8 +362,8 @@ struct FakeRounds {
 
 #[async_trait::async_trait]
 impl Rounds for FakeRounds {
-    fn meter(&self, _: WorkBinding) -> anyhow::Result<crate::work::WorkUsage> {
-        Ok(Default::default())
+    fn meter(&self, _: WorkBinding, _: &miumiu_contracts::work::WorkBudget) -> anyhow::Result<super::round::RoundMeter> {
+        Ok(super::round::RoundMeter { settled: super::ledger::Spend::zero(), in_flight: false, exhausted: false })
     }
 
     fn reopen(self: Arc<Self>, _: &super::ledger::AttemptRecord) -> anyhow::Result<Arc<dyn RoundOwner>> {

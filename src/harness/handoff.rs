@@ -4,10 +4,12 @@ use super::{
     disclosure::Package,
     driver::{DriverInputKind, DriverTraits, WorkspaceNeed},
     ledger::{usage_tokens, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, Spend},
+    round::RoundMeter,
     routing::Requirements,
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
 };
-use crate::{agent::types::AgentRunBudget, work::WorkUsage};
+use crate::agent::types::AgentRunBudget;
+use miumiu_contracts::work::WorkBudget;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{num::{NonZeroU64, NonZeroUsize}, time::Duration};
@@ -23,7 +25,7 @@ impl AttemptScope {
     pub(super) fn initial_grant(
         req: &TurnRequest<'_>,
         decision: &RoutingDecision,
-        work_usage_at_dispatch: Option<WorkUsage>,
+        owner_meter_at_dispatch: Option<Spend>,
         exclusion: Option<&str>,
     ) -> Self {
         let budget = req.agent.run_budget();
@@ -50,9 +52,9 @@ impl AttemptScope {
             prior,
             explicit_workspace: req.selection.workspace.is_some(),
             work_root: limits.and_then(|l| l.root.clone()),
-            work_budget: limits.map(|l| l.budget.clone()).unwrap_or_default(),
+            owner_budget: limits.map(|l| l.budget.clone()).unwrap_or_default(),
             work_mutation: limits.is_some_and(|l| l.mutation),
-            work_usage_at_dispatch,
+            owner_meter_at_dispatch,
             external_exclusion: exclusion.map(str::to_owned),
             ..Default::default()
         }
@@ -86,9 +88,9 @@ impl AttemptScope {
     }
 
     pub(super) fn hard(&self) -> bool {
-        self.work_budget.max_tokens.is_some()
-            || self.work_budget.max_model_calls.is_some()
-            || self.work_budget.max_active_ms.is_some()
+        self.owner_budget.max_tokens.is_some()
+            || self.owner_budget.max_model_calls.is_some()
+            || self.owner_budget.max_active_ms.is_some()
             || self.calls.is_some()
             || self.tokens.is_some()
             || self.deadline_ms.is_some()
@@ -155,40 +157,31 @@ impl AttemptScope {
         Ok(())
     }
 
-    // Work's meter also includes graph nodes, checkpoints and Work children.
-    // It is read here for attribution; the Work authority owns its charges.
-    fn measured(&self, host: &AttemptCoordinator, a: &AttemptRecord) -> Result<(Spend, Option<WorkUsage>)> {
+    // The round's meter also counts its graph nodes, checkpoints and
+    // children. It is read here for attribution; the round's owner keeps its
+    // charges. Only an attempt the daemon does not meter leaves the round a
+    // count it cannot settle, and the ledger already counts that attempt's
+    // calls, and its tokens until it reports them, as unknown.
+    fn measured(&self, host: &AttemptCoordinator, a: &AttemptRecord) -> Result<(Spend, Option<RoundMeter>)> {
         let mut spend = host.ledger().handoff_spend(a);
-        let observed = host.work_usage(a.work)?;
-        if let Some(current) = &observed {
-            let before = self.work_usage_at_dispatch.as_ref().context("missing Work meter baseline")?;
-            let calls = current.model_calls.checked_sub(before.model_calls);
-            let tokens = current.total_tokens.checked_sub(before.total_tokens);
-            spend.calls = spend
-                .calls
-                .zip(calls)
-                .filter(|_| current.unknown_harness_call_counts == before.unknown_harness_call_counts)
-                .map(|(a, b)| a.max(b));
-            spend.tokens = spend
-                .tokens
-                .zip(tokens)
-                .filter(|_| current.unsettled_calls == 0 && current.unknown_harness_token_totals == before.unknown_harness_token_totals)
-                .map(|(a, b)| a.max(b));
+        let meter = host.round_meter(a.work, &self.owner_budget)?;
+        if let Some(current) = &meter {
+            let before = self.owner_meter_at_dispatch.context("missing round meter baseline")?;
+            let since = |now: Option<u64>, then: Option<u64>| now.zip(then).and_then(|(now, then)| now.checked_sub(then));
+            let calls = since(current.settled.calls, before.calls);
+            let tokens = since(current.settled.tokens, before.tokens).filter(|_| !current.in_flight);
+            spend.calls = spend.calls.zip(calls).map(|(a, b)| a.max(b));
+            spend.tokens = spend.tokens.zip(tokens).map(|(a, b)| a.max(b));
         }
-        Ok((spend, observed))
+        Ok((spend, meter))
     }
 
     pub(super) fn after(host: &AttemptCoordinator, a: &AttemptRecord) -> Result<Self> {
         let mut scope = a.scope.clone();
-        let (spent, usage) = scope.measured(host, a)?;
-        if let Some(current) = &usage {
-            let mut settled = current.clone();
-            // The active segment for this Run is expected until its final fence.
-            settled.open_segments = settled.open_segments.saturating_sub(1);
-            ensure!(settled.blocked(&scope.work_budget).is_none(), "Work budget exhausted or unresolved");
-        }
+        let (spent, meter) = scope.measured(host, a)?;
+        ensure!(meter.is_none_or(|m| !m.exhausted), "Work budget exhausted or unresolved");
         scope.prior.add(spent.calls, spent.tokens);
-        scope.work_usage_at_dispatch = usage;
+        scope.owner_meter_at_dispatch = meter.map(|m| m.settled);
         Ok(scope)
     }
 
@@ -254,9 +247,11 @@ impl Package {
 }
 
 impl AttemptCoordinator {
-    pub(super) fn work_usage(&self, binding: Option<miumiu_core::WorkBinding>) -> Result<Option<WorkUsage>> {
+    /// What the round `binding` names has spent, and whether it is exhausted
+    /// under `budget`; nothing for a turn that runs for no round.
+    pub(super) fn round_meter(&self, binding: Option<miumiu_core::WorkBinding>, budget: &WorkBudget) -> Result<Option<RoundMeter>> {
         binding
-            .map(|round| self.rounds().context("Work budget authority unavailable")?.meter(round))
+            .map(|round| self.rounds().context("Work budget authority unavailable")?.meter(round, budget))
             .transpose()
     }
 

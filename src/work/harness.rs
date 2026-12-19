@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     harness::{
-        round::{RoundLimits, RoundOwner},
+        round::{OwnerReport, RoundLimits, RoundOwner},
         HarnessSelection,
     },
     runtime::execution::ExecutionInput,
@@ -159,7 +159,7 @@ impl RoundOwner for WorkReview {
         attempt: &str,
         text: &str,
         checkout: &Checkout,
-    ) -> anyhow::Result<ReportDraft> {
+    ) -> anyhow::Result<OwnerReport> {
         let input = &self.input;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -270,22 +270,23 @@ impl RoundOwner for WorkReview {
                     response.summary,
                     new_sources.clone(),
                 )?;
-                Ok(ReportDraft {
+                ReportDraft {
                     report,
                     processed_inputs: response.processed_inputs,
                     artifacts,
                     new_sources,
                     next: ReportNext::Deliver,
-                })
+                }
+                .owner_report()
             })
             .await
     }
 
-    async fn submit(&self, attempt: &str, proposal: &ReportDraft) -> anyhow::Result<()> {
+    async fn submit(&self, attempt: &str, report: &OwnerReport) -> anyhow::Result<()> {
         let frame = self.input.clone();
         let runtime = self.runtime.clone();
         let attempt = attempt.to_string();
-        let proposal = proposal.clone();
+        let proposal = ReportDraft::from_owner_report(report)?;
         self.runtime
             .blocking(move || runtime.submit_review(&frame, &attempt, proposal))
             .await
@@ -359,7 +360,8 @@ impl WorkRuntime {
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        if let Some(draft) = attempt.report.as_ref().and_then(|r| r.work_proposal.clone()) {
+        if let Some(report) = attempt.report.as_ref().and_then(|r| r.owner_report.as_ref()) {
+            let draft = ReportDraft::from_owner_report(report)?;
             let runs = crate::runtime::run::RunEngine::new(self.runtime.clone());
             let frame = runs.reserved_input(&attempt.key.run_id)?;
             anyhow::ensure!(

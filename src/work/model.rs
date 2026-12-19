@@ -1,5 +1,6 @@
 #[cfg(feature = "feature-work")]
 use crate::agent::types::TokenUsage;
+use crate::harness::round::OwnerReport;
 #[cfg(feature = "feature-work")]
 use crate::runtime::execution::ModelCall;
 #[cfg(feature = "feature-work")]
@@ -113,6 +114,19 @@ pub(crate) struct ReportDraft {
     pub artifacts: Vec<ArtifactEvidence>,
     pub new_sources: Vec<RecordPin>,
     pub next: ReportNext,
+}
+
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+impl ReportDraft {
+    /// The draft as the harness keeps it with the attempt it reports on.
+    pub(crate) fn owner_report(&self) -> anyhow::Result<OwnerReport> {
+        Ok(OwnerReport(serde_json::to_value(self)?))
+    }
+
+    /// The draft the harness kept with an attempt as `report`.
+    pub(crate) fn from_owner_report(report: &OwnerReport) -> anyhow::Result<Self> {
+        Ok(serde_json::from_value(report.0.clone())?)
+    }
 }
 
 #[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
@@ -255,6 +269,7 @@ pub struct WorkUsage {
 }
 
 impl WorkUsage {
+    #[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
     pub(crate) fn blocked(&self, budget: &WorkBudget) -> Option<RecoveryReason> {
         if (budget.max_tokens.is_some()
             && (self.unsettled_calls > 0 || self.unknown_harness_token_totals > 0))

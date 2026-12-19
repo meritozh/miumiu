@@ -1,15 +1,16 @@
 //! Ports to the task that owns a round of attempts (today: a Work round). The
 //! harness owns these interfaces; the owning task implements them, and the
 //! composition root hands the implementations in.
-use super::ledger::{AttemptLedger, AttemptRecord, AttemptReport};
+use super::ledger::{AttemptLedger, AttemptRecord, AttemptReport, Spend};
 use crate::{
     runtime::execution::{ExecutionHandle, ExecutionInput},
     tools::{pinned_checkout::Checkout, registry::ToolSetSnapshot},
-    work::{ReportDraft, WorkBudget, WorkUsage},
 };
 use anyhow::Result;
+use miumiu_contracts::work::WorkBudget;
 use miumiu_core::WorkBinding;
 use mmdb::{NamespacedStateMutation, StateStore};
+use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -39,6 +40,28 @@ pub(crate) struct RoundLimits {
     pub mutation: bool,
 }
 
+/// The report a round's owner made of an attempt's answer. Its shape is the
+/// owner's, which encodes and reads the value: the ledger keeps it with the
+/// attempt as it was given and hands it back as it was kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct OwnerReport(pub(crate) serde_json::Value);
+
+/// What a round has spent so far, as its owner meters it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RoundMeter {
+    /// What the round's settled model calls used, its graph nodes,
+    /// checkpoints and children included.
+    pub settled: Spend,
+    /// Whether one of the round's model calls is still in flight, so
+    /// `settled` lacks its tokens.
+    pub in_flight: bool,
+    /// Whether the round can spend no more under the budget asked about: it
+    /// spent that budget, or what it spent is unresolved. The open segment of
+    /// the run that asks does not count.
+    pub exhausted: bool,
+}
+
 /// The task that owns a round, asked while one of the round's attempts runs
 /// or settles.
 #[async_trait::async_trait]
@@ -52,9 +75,9 @@ pub(crate) trait RoundOwner: Send + Sync {
     async fn pinned_tools(&self, base: ToolSetSnapshot, root: &Path, revision: &str) -> Result<ToolSetSnapshot>;
     /// The round's report from the answer an external attempt gave over
     /// `checkout`, the checkout the attempt ran on.
-    async fn settle_answer(&self, attempt: &str, answer: &str, checkout: &Checkout) -> Result<ReportDraft>;
+    async fn settle_answer(&self, attempt: &str, answer: &str, checkout: &Checkout) -> Result<OwnerReport>;
     /// Hands the round the report of an attempt that settled.
-    async fn submit(&self, attempt: &str, report: &ReportDraft) -> Result<()>;
+    async fn submit(&self, attempt: &str, report: &OwnerReport) -> Result<()>;
 }
 
 /// Checked and recorded in the same commit as an attempt bound to a round.
@@ -88,9 +111,9 @@ pub(crate) trait RoundGuards: Send + Sync {
 /// `restore`, before its rounds start.
 #[async_trait::async_trait]
 pub(crate) trait Rounds: Send + Sync {
-    /// Everything the round has used so far, its graph nodes, checkpoints and
-    /// children included.
-    fn meter(&self, round: WorkBinding) -> Result<WorkUsage>;
+    /// What the round has spent so far, and whether it is `exhausted` under
+    /// `budget`.
+    fn meter(&self, round: WorkBinding, budget: &WorkBudget) -> Result<RoundMeter>;
     /// The owner of the round `attempt` ran for, rebuilt from the round's
     /// durable input, so an answer recovered after a restart settles the way
     /// a live one does.

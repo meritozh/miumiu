@@ -12,6 +12,13 @@ if grep -rn -- 'feature-work' src/harness; then
   echo "src/harness must not name feature-work; route Work through src/harness/round.rs" >&2
   exit 1
 fi
+# Nor does it name Work's types: what it keeps of a round has the owner's
+# shape (OwnerReport) or its own (Spend, RoundMeter). The second and third
+# patterns catch `work::` inside a grouped `use crate::{...}`.
+if grep -rnE -- 'crate::work|crate::\{.*[^[:alnum:]_:]work::|^[[:space:]]*work::' src/harness; then
+  echo "src/harness must not name crate::work; route Work through src/harness/round.rs" >&2
+  exit 1
+fi
 
 suites=("$@")
 if (( ${#suites[@]} == 0 )); then

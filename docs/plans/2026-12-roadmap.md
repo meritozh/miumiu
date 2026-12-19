@@ -109,6 +109,7 @@
 - H1 第 6 步，删除 `AgentLoop`、`LoopTurn`：contracts 的 `agent_loop` 模块（连同 `TurnPhase`）删掉，`BuiltinLoop` 的循环并进内置执行循环 `BoundTurn`，`LlmRouter` 不再带可替换的循环。行为不变：两个测试替身测的边界先改由直接驱动 `BoundTurn` 的测试固定（没有冻结的批次不执行工具、批次待执行时不开新的模型步、没走到终态就没有输出、失败的模型步不再派发），删除时断言没动；OpenAI 的线上测试改跑生产的循环（[H 线设计](2026-12-h-line.md) §2.7）。
 - H1 第 6 步评审后的补测：内置执行循环的步骤边界改经公开入口 `run_agent_with_model` 测（工具批次落在两次模型步之间，第二次模型请求才带着工具结果；失败的模型步结束轮次，模型只被请求一次），不再乱序调 `BoundTurn` 的私有方法、断言私有状态；「没走到终态就没有输出」从公开入口触发不了，删掉（[H 线设计](2026-12-h-line.md) §2.7）。
 - H1 第 6 步评审后的整理，行为不变：`BoundTurn::run` 改成按值推进的状态机，状态从 `BoundTurn` 的字段变成 `run` 的局部变量，每一步拿走它推进的状态、交回下一个；`request_model`、`execute_tools` 的守卫与 `into_output` 删掉，连同 `run` 与这几个方法里在生产中走不到的四个报错分支，`execute_tools` 改名 `tool_step`。失败的一步不会再派发由所有权担保，上一条的测试没动（[H 线设计](2026-12-h-line.md) §2.7）。
+- H2 第 7a 步之一，执行态格式升到 `miumiu-runtime-v5`（需 `miumiu reset`；v5 到 H 线结束前仍会改形状、不再升号）：harness 不再引用 `crate::work` 的类型。尝试授权里的回合预算改叫 `owner_budget`（contracts 的 `WorkBudget`），派发时的回合读数改为 `owner_meter_at_dispatch: Option<Spend>`；`Rounds::meter` 交回 `RoundMeter`（已结算的调用与 token、有没有调用在途、按尝试记下的预算是否已用完或说不清），交接的归属与「预算已用完」的检查照旧。尝试报告里的 Work 提案改为回合主人的不透明值 `owner_report`，由 Work 自己编码、读回。`tools/verify-architecture.sh` 加上 `src/harness` 不得出现 `crate::work` 的闸门（[H 线设计](2026-12-h-line.md) §7.5）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

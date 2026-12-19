@@ -11,8 +11,8 @@ use super::{
 };
 use crate::{
     harness::{
-        ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport},
-        round::{RoundGuards, RoundOwner, Rounds},
+        ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, Spend},
+        round::{RoundGuards, RoundMeter, RoundOwner, Rounds},
     },
     runtime::run::{RunEngine, RunStatus},
 };
@@ -53,8 +53,12 @@ impl RoundGuards for WorkGuards {
 
 #[async_trait::async_trait]
 impl Rounds for WorkRuntime {
-    fn meter(&self, round: WorkBinding) -> anyhow::Result<WorkUsage> {
-        Ok(self.store.usage(round.work_id)?)
+    fn meter(&self, round: WorkBinding, budget: &WorkBudget) -> anyhow::Result<RoundMeter> {
+        let mut usage = self.store.usage(round.work_id)?;
+        let settled = Spend { calls: Some(usage.model_calls), tokens: Some(usage.total_tokens) };
+        // The asking run's active segment stays open until its final fence.
+        usage.open_segments = usage.open_segments.saturating_sub(1);
+        Ok(RoundMeter { settled, in_flight: usage.unsettled_calls > 0, exhausted: usage.blocked(budget).is_some() })
     }
 
     fn reopen(self: Arc<Self>, attempt: &AttemptRecord) -> anyhow::Result<Arc<dyn RoundOwner>> {
@@ -183,7 +187,9 @@ impl WorkRuntime {
                         && a.work_report_applicable == Some(true)
                 })
                 .and_then(|a| a.report.as_ref())
-                .and_then(|r| r.work_proposal.as_ref());
+                .and_then(|r| r.owner_report.as_ref())
+                .map(ReportDraft::from_owner_report)
+                .transpose()?;
             if let (Some(outcome), Some(_)) = (&attempt, &proposal) {
                 if work.spec_revision == round.spec_revision
                     && work.control_revision == round.control_revision
@@ -220,7 +226,7 @@ impl WorkRuntime {
                     .as_ref()
                     .zip(report.as_ref())
                     .is_some_and(|(proposal, row)| {
-                        row.binding == round.binding && row.draft == **proposal
+                        row.binding == round.binding && row.draft == *proposal
                     });
             let mut unknown = false;
             for call in self.round_receipts(&round)? {
