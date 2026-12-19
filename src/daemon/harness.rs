@@ -3,7 +3,7 @@
 use super::server::ApiError;
 use crate::{
     harness::{ledger::*, HarnessSelection, RoutingDecision},
-    runtime::{chat_requests, chat_runtime::Runtime},
+    runtime::{chat_requests, chat_runtime::Runtime, graph::GraphRun},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -12,6 +12,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use miumiu_contracts::approval::{ApprovalList, ApprovalSource, ApprovalView};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -28,6 +29,77 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/harness/attempts/observe", post(observe))
         .route("/v1/harness/attempts/show", post(attempt_view))
         .route("/v1/harness/artifacts/read", post(artifact))
+        .route("/v1/approvals", get(approvals))
+}
+
+/// Names a request among everything that waits for the owner, from where it
+/// waits: short enough to type, and the same wherever the request is shown.
+fn approval_id(parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(part.as_bytes()).update(&[0]);
+    }
+    hasher.finalize().to_hex()[..12].to_owned()
+}
+
+/// An attempt's approval as the owner sees it.
+fn attempt_approval(runtime: &Runtime, pending: PendingApproval) -> ApprovalView {
+    let PendingApproval { key, session_id, control_revision, work, approval } = pending;
+    ApprovalView {
+        id: approval_id(&["attempt", &key.run_id, &key.attempt_id, &approval.approval_id]),
+        root_session_id: runtime.store.root_session(&session_id),
+        session_id,
+        description: approval.description,
+        source: ApprovalSource::Attempt {
+            key,
+            control_revision,
+            approval_id: approval.approval_id,
+            action_digest: approval.action_digest,
+            kind: approval.kind,
+            work_id: work.map(|binding| binding.work_id),
+            expires_at_ms: approval.expires_at_ms,
+        },
+    }
+}
+
+/// A graph run's approval node as the owner sees it, when the daemon answers
+/// it: a run that a Work owns asks its Work's owner through the Work instead.
+fn graph_approval(runtime: &Runtime, run: GraphRun) -> Option<ApprovalView> {
+    if run.work_owner.is_some() {
+        return None;
+    }
+    let suspension = run.suspension?;
+    let execution = suspension.execution_id.as_deref().unwrap_or(&suspension.node_id);
+    Some(ApprovalView {
+        id: approval_id(&["graph", &run.run_id, execution]),
+        root_session_id: runtime.store.root_session(&run.session_id),
+        session_id: run.session_id,
+        description: suspension
+            .payload
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("Approve this step?")
+            .to_owned(),
+        source: ApprovalSource::Graph { run_id: run.run_id, node_id: suspension.node_id },
+    })
+}
+
+/// Everything that waits for the owner: the attempts' approvals, soonest to
+/// expire first, then the graph runs stopped at an approval node.
+fn pending_approvals(runtime: &Runtime) -> anyhow::Result<Vec<ApprovalView>> {
+    let mut attempts = runtime.harness().ledger().pending_approvals()?;
+    attempts.sort_by_key(|pending| pending.approval.expires_at_ms);
+    let mut approvals: Vec<_> = attempts.into_iter().map(|pending| attempt_approval(runtime, pending)).collect();
+    if let Ok(graph) = runtime.graph_engine() {
+        let mut runs = graph.store().awaiting_approval()?;
+        runs.sort_by_key(|run| run.updated_at_ts);
+        approvals.extend(runs.into_iter().filter_map(|run| graph_approval(runtime, run)));
+    }
+    Ok(approvals)
+}
+
+async fn approvals(State(runtime): State<Arc<Runtime>>) -> Result<impl IntoResponse, ApiError> {
+    map_err(pending_approvals(&runtime).map(|approvals| ApprovalList { approvals }), None)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -419,4 +491,130 @@ async fn events(
         .events(&run, q.after.unwrap_or(0), q.limit.unwrap_or(64).clamp(1, 256))
         .map_err(internal)?;
     Ok(Json(rows.into_iter().map(public_event).collect::<Vec<_>>()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::testing::{standard_runtime, TestServer};
+    use crate::runtime::graph::{GraphRunRequest, GraphRunStatus};
+    use crate::runtime::run::{RunContext, RunKind};
+    use miumiu_contracts::permission::{ApprovalDecision, RequestKind};
+    use std::time::Duration;
+
+    fn builtin_decision() -> RoutingDecision {
+        RoutingDecision {
+            policy_version: 1,
+            host: "local".into(),
+            advice: None,
+            selected: Some("builtin".into()),
+            reason: "builtin_default".into(),
+            candidates: vec![],
+            workspace: None,
+            profile_rev: None,
+        }
+    }
+
+    /// A running attempt of `session` that asks the owner about each of
+    /// `asks`: an approval id and how long it waits.
+    fn asking_attempt(runtime: &Runtime, session: &str, run_id: &str, asks: &[(&str, i64)]) -> AttemptKey {
+        let ledger = runtime.harness().ledger();
+        let mut run = RunContext::root(session, RunKind::Chat, &Default::default());
+        run.run_id = run_id.into();
+        let attempt = ledger.dispatch(&run, None, builtin_decision(), AttemptScope::default()).unwrap();
+        let attempt = ledger.accepted(&attempt.key, None).unwrap();
+        for (id, wait_ms) in asks {
+            let request = ApprovalRequest {
+                id,
+                digest: "digest",
+                kind: RequestKind::Command,
+                subject: "shell:abc",
+                description: "shell · printf x",
+                expires_at_ms: chrono::Utc::now().timestamp_millis() + wait_ms,
+            };
+            ledger.request_approval(&attempt.key, &request).unwrap();
+        }
+        attempt.key
+    }
+
+    /// A graph run of `session` stopped at an approval node.
+    async fn graph_at_approval(runtime: &Runtime, session: &str) -> String {
+        let graph = serde_json::from_value(json!({
+            "graphId": "ship", "entryNodeId": "ask", "terminalNodeIds": ["ask"],
+            "nodes": [{"nodeId": "ask", "kind": "approval", "prompt": "Ship it?"}]
+        }))
+        .unwrap();
+        let engine = runtime.graph_engine().unwrap();
+        let run = engine.run(GraphRunRequest::new(session, graph, json!({}))).await.unwrap();
+        assert_eq!(run.status, GraphRunStatus::Suspended);
+        run.run_id
+    }
+
+    /// `GET /v1/approvals` lists what waits for the owner: a running
+    /// attempt's pending approvals that have not expired, soonest first, then
+    /// the graph runs stopped at an approval node, each under an id of its own
+    /// and the session it is answered in. The client decides each where it
+    /// waits: an attempt's on its attempt, sent again when another decision
+    /// moved the attempt's control revision on; a graph's at its run, which
+    /// takes only accept or decline.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_approvals_are_listed_and_decided_where_they_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let key = asking_attempt(&runtime, &session, "run-asking", &[("call-later", 120_000), ("call-soon", 60_000), ("call-gone", 300)]);
+        let graph_run = graph_at_approval(&runtime, &session).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let listed = server.client.approvals().await.unwrap();
+        let ids: Vec<_> = listed
+            .iter()
+            .map(|view| match &view.source {
+                ApprovalSource::Attempt { approval_id, key: listed_key, .. } => {
+                    assert_eq!(listed_key, &key);
+                    approval_id.as_str()
+                }
+                ApprovalSource::Graph { run_id, node_id } => {
+                    assert_eq!((run_id.as_str(), node_id.as_str(), view.description.as_str()), (graph_run.as_str(), "ask", "Ship it?"));
+                    "graph"
+                }
+            })
+            .collect();
+        assert_eq!(ids, ["call-soon", "call-later", "graph"], "an expired approval no longer waits");
+        assert!(listed.iter().all(|view| view.root_session_id == session && view.session_id == session));
+        let unique: std::collections::BTreeSet<_> = listed.iter().map(|view| view.id.as_str()).collect();
+        assert_eq!(unique.len(), listed.len());
+        assert!(listed.iter().all(|view| view.id.len() == 12));
+
+        server.client.decide(&listed[0], ApprovalDecision::Accept).await.unwrap();
+        // The listed view of the other approval still names the control
+        // revision before that decision.
+        server.client.decide(&listed[1], ApprovalDecision::Decline).await.unwrap();
+        let attempt = runtime.harness().ledger().attempt(&key).unwrap().unwrap();
+        let decided: Vec<_> = attempt.approvals.iter().map(|a| (a.approval_id.as_str(), a.phase, a.decision)).collect();
+        assert_eq!(
+            decided,
+            [
+                ("call-later", ApprovalPhase::Denied, Some(ApprovalDecision::Decline)),
+                ("call-soon", ApprovalPhase::Approved, Some(ApprovalDecision::Accept)),
+                ("call-gone", ApprovalPhase::Pending, None),
+            ]
+        );
+        let again = server.client.decide(&listed[0], ApprovalDecision::Accept).await.unwrap_err();
+        assert!(again.to_string().contains("no longer waits"), "{again:#}");
+
+        let graph = &listed[2];
+        for wider in [ApprovalDecision::AcceptForSession, ApprovalDecision::Cancel] {
+            let error = server.client.decide(graph, wider).await.unwrap_err();
+            assert!(error.to_string().contains("only accept or decline"), "{error:#}");
+        }
+        server.client.decide(graph, ApprovalDecision::Accept).await.unwrap();
+        let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
+        assert_eq!(resolved.status, GraphRunStatus::Completed);
+        assert!(server.client.approvals().await.unwrap().is_empty());
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
 }

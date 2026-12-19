@@ -13,6 +13,8 @@ use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
     McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
 };
+use miumiu_contracts::approval::{ApprovalSource, ApprovalView};
+use miumiu_contracts::permission::ApprovalDecision;
 use miumiu_contracts::memory::{
     EditMemoryRequest, ForgetMemoryQuery, MemoryClass, MemoryListQuery, MemoryOrigin, MemoryState,
     MemoryView, NewMemoryRequest,
@@ -114,6 +116,16 @@ async fn run(cli: Cli) -> Result<()> {
             miumiu::transport::work::run(&resolve_data_root(data_root)?, subcommand).await
         }
         Commands::Memory { subcommand } => run_memory(subcommand).await,
+        Commands::Approvals { json } => list_approvals(json).await,
+        Commands::Approve { id, for_session, decline, cancel } => {
+            let decision = match (for_session, decline, cancel) {
+                (true, _, _) => ApprovalDecision::AcceptForSession,
+                (_, true, _) => ApprovalDecision::Decline,
+                (_, _, true) => ApprovalDecision::Cancel,
+                _ => ApprovalDecision::Accept,
+            };
+            approve(&id, decision).await
+        }
         Commands::Session { subcommand } => run_session(subcommand).await,
         Commands::Context { subcommand } => {
             run_context_at(&resolve_paths(), subcommand).await
@@ -444,6 +456,55 @@ fn print_memory(memory: &MemoryView) {
         memory.revision,
         terminal_safe_bounded(&memory.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
     );
+}
+
+async fn list_approvals(json: bool) -> Result<()> {
+    let (_, client) = connect_daemon().await?;
+    let approvals = client.approvals().await?;
+    if json {
+        return print_json(&approvals);
+    }
+    if approvals.is_empty() {
+        println!("Nothing waits for your answer.");
+    }
+    for approval in &approvals {
+        println!("{}", approval_line(approval));
+    }
+    Ok(())
+}
+
+/// The name a value has on the wire, such as a request's kind.
+fn wire_name(value: impl Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// One line about a waiting request: its id, the session it is answered in
+/// and what it asks.
+fn approval_line(approval: &ApprovalView) -> String {
+    let what = match &approval.source {
+        ApprovalSource::Attempt { kind, work_id: Some(work), .. } => format!("{} for Work {work}", wire_name(kind)),
+        ApprovalSource::Attempt { kind, .. } => wire_name(kind),
+        ApprovalSource::Graph { run_id, .. } => format!("graph step of {}", terminal_safe_bounded(run_id, 128)),
+    };
+    format!(
+        "{}  session {}  {what}: {}",
+        approval.id,
+        terminal_safe_bounded(&approval.root_session_id, 128),
+        terminal_safe_bounded(&approval.description, 512)
+    )
+}
+
+async fn approve(id: &str, decision: ApprovalDecision) -> Result<()> {
+    let (_, client) = connect_daemon().await?;
+    let approval = client
+        .approvals()
+        .await?
+        .into_iter()
+        .find(|waiting| waiting.id == id)
+        .with_context(|| format!("no approval {id} waits for an answer; see `miumiu approvals`"))?;
+    client.decide(&approval, decision).await?;
+    println!("{id}: {}", wire_name(decision));
+    Ok(())
 }
 
 async fn run_session(subcommand: SessionCommands) -> Result<()> {

@@ -130,6 +130,13 @@ impl RuntimeStore {
             }))
     }
 
+    /// The session the owner answers `session_id`'s requests in: the top of
+    /// its chain of child sessions. Until child sessions exist (H-line step
+    /// 15) every session is its own root.
+    pub(crate) fn root_session(&self, session_id: &str) -> String {
+        session_id.to_owned()
+    }
+
     pub(crate) fn is_chat_session(&self, session_id: &str) -> anyhow::Result<bool> {
         Ok(self.state.get(NS_WORK_SESSIONS, session_id)?.is_none_or(|e| e.value.is_null()))
     }

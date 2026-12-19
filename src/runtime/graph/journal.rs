@@ -249,6 +249,16 @@ impl GraphStore {
         Ok(runs)
     }
 
+    /// Graph runs stopped at an approval node, waiting for an answer.
+    pub(crate) fn awaiting_approval(&self) -> Result<Vec<GraphRun>> {
+        Ok(self
+            .scan::<GraphRun>(b"run/", usize::MAX, "list graph runs")?
+            .into_iter()
+            .map(|run| run.value)
+            .filter(|run| run.awaits_approval())
+            .collect())
+    }
+
     /// Graph runs of a session that have not ended.
     pub(crate) fn unfinished_runs(&self, session: &str) -> Result<Vec<GraphRun>> {
         Ok(self

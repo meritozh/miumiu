@@ -55,6 +55,27 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: MemoryCommands,
     },
+    /// List what waits for your answer: approvals of running turns and Work
+    /// rounds, and graph runs stopped at an approval step.
+    Approvals {
+        /// Emit the approvals as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a waiting approval by the id `miumiu approvals` shows. Accepts
+    /// by default.
+    Approve {
+        id: String,
+        /// Accept, and accept the same request for the rest of the session.
+        #[arg(long, conflicts_with_all = ["decline", "cancel"])]
+        for_session: bool,
+        /// Decline: the effect does not run and the turn goes on.
+        #[arg(long, conflicts_with = "cancel")]
+        decline: bool,
+        /// Decline and stop the turn that asked.
+        #[arg(long)]
+        cancel: bool,
+    },
     /// Manage chat sessions.
     Session {
         #[command(subcommand)]
@@ -389,6 +410,26 @@ mod tests {
             parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,
             Commands::Context { subcommand: ContextCommands::Source { session, sequence: 7, offset: 8191, limit: 8192 } } if session == "research-session"
         ));
+    }
+
+    #[test]
+    fn approval_commands_parse_one_answer() {
+        assert!(matches!(parse(&["miumiu", "approvals"]).command, Commands::Approvals { json: false }));
+        assert!(matches!(parse(&["miumiu", "approvals", "--json"]).command, Commands::Approvals { json: true }));
+        assert!(matches!(
+            parse(&["miumiu", "approve", "1a2b3c4d5e6f"]).command,
+            Commands::Approve { id, for_session: false, decline: false, cancel: false } if id == "1a2b3c4d5e6f"
+        ));
+        for (flag, expected) in [("--for-session", (true, false, false)), ("--decline", (false, true, false)), ("--cancel", (false, false, true))] {
+            let Commands::Approve { for_session, decline, cancel, .. } = parse(&["miumiu", "approve", "a", flag]).command else {
+                panic!("{flag}");
+            };
+            assert_eq!((for_session, decline, cancel), expected, "{flag}");
+        }
+        for both in [["--for-session", "--decline"], ["--decline", "--cancel"], ["--for-session", "--cancel"]] {
+            assert!(Cli::try_parse_from(["miumiu", "approve", "a", both[0], both[1]]).is_err(), "{both:?}");
+        }
+        assert!(Cli::try_parse_from(["miumiu", "approve"]).is_err());
     }
 
     #[test]

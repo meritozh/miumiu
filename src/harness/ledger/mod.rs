@@ -312,6 +312,17 @@ pub struct Approval {
     pub decision: Option<ApprovalDecision>,
 }
 
+/// An approval that waits for the owner, with the attempt that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub key: AttemptKey,
+    pub session_id: String,
+    /// The attempt's control revision when it was read.
+    pub control_revision: u64,
+    pub work: Option<miumiu_core::WorkBinding>,
+    pub approval: Approval,
+}
+
 /// What an attempt asks the owner to decide before one of its effects.
 pub struct ApprovalRequest<'a> {
     pub id: &'a str,
@@ -1002,6 +1013,41 @@ impl AttemptLedger {
             tx.event(Some(key), "approval_requested", None, serde_json::to_value(approval)?)?;
             Ok(())
         })
+    }
+
+    /// Every approval that waits for the owner: the pending, unexpired
+    /// approvals of the running attempts. Only a running attempt asks, and it
+    /// holds its lease until it ends, so the open leases name them all.
+    pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
+        let now = now();
+        let mut pending = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self.state.scan_page_after(NS, "open/", after.as_deref(), 64, 256)?;
+            for item in page.entries {
+                let lease: Lease = serde_json::from_value(item.value)?;
+                let Some(attempt) = self.attempt(&lease.key)?.filter(|a| a.phase == AttemptPhase::Running) else {
+                    continue;
+                };
+                pending.extend(
+                    attempt
+                        .approvals
+                        .iter()
+                        .filter(|g| g.phase == ApprovalPhase::Pending && now < g.expires_at_ms)
+                        .map(|approval| PendingApproval {
+                            key: attempt.key.clone(),
+                            session_id: attempt.session_id.clone(),
+                            control_revision: attempt.control_revision,
+                            work: attempt.work,
+                            approval: approval.clone(),
+                        }),
+                );
+            }
+            after = page.next_after;
+            if after.is_none() {
+                return Ok(pending);
+            }
+        }
     }
 
     pub(crate) fn invalidate_approval(&self, key: &AttemptKey, id: &str, digest: &str, reason: &str) -> Result<()> {

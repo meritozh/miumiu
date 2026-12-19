@@ -152,6 +152,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
 | `miumiu service` | 启动、查询状态或停止本地 daemon |
 | `miumiu config` | 查看或初始化本地配置 |
 | `miumiu reset` | 把全部会话、运行与 context 状态移到 `retired/`，从空状态开始（存储格式升级后使用） |
+| `miumiu approvals` / `approve` | 列出等你回答的审批（运行中的轮次与 Work 回合的，以及停在审批步骤上的图运行，`--json` 输出原样）；`approve <id>` 同意，`--for-session` 本会话内同意，`--decline` 拒绝，`--cancel` 拒绝并停下提问的那一轮（图的审批只取同意或拒绝） |
 | `miumiu session` | `purge <id>`：预览并确认清除一个聊天会话（见[持久上下文与记忆](context-and-memory.md)） |
 | `miumiu context` | 查询会话原文历史、Topic 列表及按字节分页读取源码 |
 | `miumiu memory` | `list`、`show`、`add`、`edit`、`forget`、`clear` 管理记忆（见[持久上下文与记忆](context-and-memory.md)） |

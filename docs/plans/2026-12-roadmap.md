@@ -147,6 +147,7 @@
 - H2 第 10 步评审后的修正：受约束的进程不能再改名或删除受保护路径的祖先目录。规则按路径匹配，`mv ~/.miumiu ~/.mm` 之后 `~/.mm/config.json` 不受任何规则拦截，`~/.config` 里的 gcloud 凭据同理；profile 最后对每个祖先目录拒绝 `file-write-unlink`（只管目录本身），外部 agent 的 profile 也一样。补上编码 Work 的 shell 在 `sandbox-exec` 不可用时的测试：它在标记外部写之前就拒绝（[H 线设计](2026-12-h-line.md) §3.8）。
 - H2 第 10 步第二轮评审的修正之一：数据根目录整体受保护，默认工作区是唯一的例外。原来按九个已知条目保护，列表外的文件 shell 读得到：保存设置时改名前暂存的配置（含 API key）、旧版本留下的配置备份、桌面端的日志与数据。牢笼与 `sandbox-exec` 的 profile 都按「最深的一项说了算」处理例外目录；放行的目录按名字写，换成符号链接也打不开数据目录，默认工作区本身不能改名或删除（[H 线设计](2026-12-h-line.md) §3.8）。
 - H2 第 10 步第二轮评审的修正之二：MiuMiu 自己在编码 Work 的仓库与 worktree 上跑的 Git 也在 `sandbox-exec` 下运行，与 shell 同样的 profile 放行 worktree，环境只有 `PATH` 与 `HOME`。原来它不受约束，shell 在 worktree 里建一个带 clean filter 的嵌套仓库，效果之后的扫描就以 daemon 的身份执行它，读得到 `config.json` 与环境里的密钥。没有能用的 `sandbox-exec` 时编码 Work 建不起来（[H 线设计](2026-12-h-line.md) §3.8）。
+- H2 第 11 步之一，待处理的审批有了入口：`GET /v1/approvals` 列出运行中尝试未答、未过期的审批与停在审批节点上、不归 Work 的图运行，每项带唯一的 `id`、回答它的根会话与来源；`miumiu approvals` 列出，`miumiu approve <id> [--for-session|--decline|--cancel]` 按来源回答（尝试的审批用 `decide` 控制，图的用 `/graph/runs/{id}/approval`，只取同意或拒绝）。以前回答一条审批要先查到尝试的键、控制修订号与动作摘要，再用 `miumiu harness control` 发（[H 线设计](2026-12-h-line.md) §3.9）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
   - Work 图的写叶子在等审批时 daemon 重启，节点判为效果不明、请主人核对，尽管回合尝试上没有它的意图；第 19 步按第 18 步记下的回合尝试自动判定（[H 线设计](2026-12-h-line.md) §3.3）。

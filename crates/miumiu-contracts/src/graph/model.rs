@@ -575,6 +575,14 @@ mod tests {
     }
 }
 
+impl GraphRun {
+    /// Whether the run stopped at an approval node and waits for an answer.
+    pub fn awaits_approval(&self) -> bool {
+        self.status == GraphRunStatus::Suspended
+            && self.suspension.as_ref().is_some_and(|s| s.reason == GraphSuspensionReason::Approval)
+    }
+}
+
 impl GraphRunStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
