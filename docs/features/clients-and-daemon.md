@@ -140,7 +140,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
 - **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。模型选择器左边是会话的两项 harness 设置，写进 `POST /v1/sessions/{id}/harness`，对会话里没指定的轮次生效：
   - **模式**：「默认」（交给各 harness 自己的默认：内置 `full-access`、外部 agent `auto-accept-edits`，清除会话的设置，不等于「完全访问」）与四档运行模式「需要审批 / 自动接受编辑 / 自动 / 完全访问」，每档注明它在什么之前询问；另有「计划」开关，开着时轮次只读。
   - **Harness**：「自动选择」（清除偏好，由路由每轮选择）与 `/v1/harness/candidates` 按会话当前设置列出的每个 harness：可用、改按哪一档运行或只读，不可用的写明原因、不能选。
-  - 路由按会话的设置选中的 harness 跑不了要的模式时，输入框下方说明原因（例如「builtin 跑不了「自动」，这里的轮次按「需要审批」运行。」、只读的审阅驱动「只读，这里的轮次在计划模式下运行」）；会话指定了设置而没有 harness 能跑时（例如模式高于 `maxRuntimeMode`），写明原因。打开选择器不改任何设置；每次改动之后、打开 harness 选择器时重读候选。会话的设置在别处（`miumiu session mode`、`miumiu harness prefer`）改了，按会话流的 `harness_changed` 跟着变。
+  - 路由按会话的设置选中的 harness 跑不了要的模式时，输入框下方说明原因（例如「builtin 跑不了「自动」，这里的轮次按「需要审批」运行。」、只读的审阅驱动「只读，这里的轮次在计划模式下运行」）；会话偏好的 harness 跑不了、路由改选了别的时，说明原因与改选的 harness 按哪一档运行（例如「codex 无法运行（…），这里的轮次改由 builtin 按「完全访问」运行。」：内置 harness 的默认是完全访问，比外部 agent 的默认少问；停用了的写「已停用或不存在」）；会话指定了设置而没有 harness 能跑时（例如模式高于 `maxRuntimeMode`），写明原因。打开选择器不改任何设置；每次改动之后、打开 harness 选择器时重读候选。会话的设置在别处（`miumiu session mode`、`miumiu harness prefer`）改了，按会话流的 `harness_changed` 跟着变。
 - **右侧 Inspector 抽屉**：默认收起，可从右上角切换展开，包含：
   - **Topics**：通过 SSE `topic_updated` 实时更新，显示状态（`Active` / `Needs reply` / `Suspended` / `Resolved`）、待决关注与关联 `Work`，支持过滤、定向回复、挂起/恢复及单话题工作区覆盖。
   - **Artifacts**：当前会话产物列表。

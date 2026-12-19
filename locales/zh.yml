@@ -122,10 +122,12 @@ harness:
   runsInstead: "改按「%{mode}」运行"
   runsPlan: "只读：在计划模式下运行"
   unavailable: "不可用：%{reason}"
+  unlisted: "已停用或不存在"
   notice:
     fallback: "%{harness} 跑不了「%{requested}」，这里的轮次按「%{runtime}」运行。"
     planOnly: "%{harness} 只读，这里的轮次在计划模式下运行。"
     blocked: "没有 harness 能按这些设置运行：%{reason}"
+    notPreferred: "%{preferred} 无法运行（%{reason}），这里的轮次改由 %{harness} 按「%{mode}」运行。"
 
 reconcile:
   title: "这一轮最后怎样了？"

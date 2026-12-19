@@ -111,6 +111,29 @@ test("the notice says why the chosen harness will not run what the session asks"
   expect(modeNotice(decide(null, refused), unset)).toBe(null);
 });
 
+test("the notice says why routing passed over the harness the session prefers, and how turns run instead", () => {
+  const codex = { ...unset, preference: "codex" };
+  const builtin = candidate("builtin", {});
+  const lapsed = { ...candidate("codex", { runtime: "auto-accept-edits" }, false), detail: "not signed in" };
+  expect(modeNotice(decide("builtin", builtin, lapsed), codex)).toBe(
+    "codex can't run (not signed in), so turns here run on builtin at Full access.",
+  );
+  // A disabled driver is no candidate at all.
+  expect(modeNotice(decide("builtin", builtin), codex)).toBe(
+    "codex can't run (disabled or no longer exists), so turns here run on builtin at Full access.",
+  );
+  const reviewer = candidate("claude-code", { interaction: "plan", fallback: true });
+  expect(modeNotice(decide("claude-code", reviewer, lapsed), codex)).toBe(
+    "codex can't run (not signed in), so turns here run on claude-code at Plan · Full access.",
+  );
+  const runs = candidate("codex", { runtime: "auto-accept-edits" });
+  expect(modeNotice(decide("codex", builtin, runs), codex)).toBe(null);
+  // A decision read before the preference was saved does not say the preferred one can't run.
+  expect(modeNotice(decide("builtin", builtin, runs), codex)).toBe(null);
+  // Without a preference, the harness routing chooses is no fallback.
+  expect(modeNotice(decide("builtin", builtin, lapsed), unset)).toBe(null);
+});
+
 test("a turn waiting for reconciliation ended as completed, failed or cancelled", () => {
   expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["Completed", "Failed", "Cancelled"]);
 });
@@ -125,6 +148,9 @@ test("in Chinese a request's labels follow the language", () => {
     expect(modeChipLabel({ ...unset, runtime_mode: "full-access", interaction_mode: "plan" })).toBe("计划 · 完全访问");
     expect(candidateStatus(candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true }))).toBe(
       "改按「需要审批」运行",
+    );
+    expect(modeNotice(decide("builtin", candidate("builtin", {})), { ...unset, preference: "codex" })).toBe(
+      "codex 无法运行（已停用或不存在），这里的轮次改由 builtin 按「完全访问」运行。",
     );
     expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["已完成", "已失败", "已取消"]);
   } finally {

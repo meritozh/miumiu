@@ -87,9 +87,16 @@ export function candidateStatus(candidate: HarnessCandidate): string {
     : t("harness.runsInstead", { mode: modeLabel(candidate.mode.runtime) });
 }
 
+/** The modes a candidate runs the session's turns at, as the mode picker's button says them. */
+function runsAt(candidate: HarnessCandidate): string {
+  const mode = modeLabel(candidate.mode.runtime);
+  return candidate.mode.interaction === "plan" ? t("harness.planChip", { mode }) : mode;
+}
+
 /**
- * Why the session's turns will not run as its settings ask: the harness routing chooses runs
- * a stricter mode instead, or none can run them. `null` when they run as asked.
+ * Why the session's turns will not run as its settings ask: the harness it prefers cannot run
+ * and routing chose another, the harness routing chooses runs a stricter mode instead, or none
+ * can run them. `null` when they run as asked.
  */
 export function modeNotice(decision: RoutingDecision | null, settings: SessionHarness | null): string | null {
   if (!decision) return null;
@@ -100,6 +107,20 @@ export function modeNotice(decision: RoutingDecision | null, settings: SessionHa
     // Why the harness it would have run on cannot: the preferred one, else MiuMiu's own.
     const wanted = decision.candidates.find((c) => c.profile_id === (settings.preference ?? "builtin"));
     return t("harness.notice.blocked", { reason: wanted?.detail || wanted?.reason || decision.reason });
+  }
+  // Routing takes a preferred harness that can run. One that can is not chosen only in a
+  // decision read before the preference was saved, which says nothing about it.
+  const preferred = settings?.preference;
+  const wanted = decision.candidates.find((c) => c.profile_id === preferred);
+  if (preferred && chosen.profile_id !== preferred && !wanted?.available) {
+    // The one routing took instead runs at its own modes, which may ask less than the
+    // preferred one's (MiuMiu's own default is full access). A disabled driver is no candidate.
+    return t("harness.notice.notPreferred", {
+      preferred,
+      reason: wanted?.detail || wanted?.reason || t("harness.unlisted"),
+      harness: chosen.profile_id,
+      mode: runsAt(chosen),
+    });
   }
   if (!chosen.mode.fallback) return null;
   if (chosen.mode.interaction === "plan" && settings?.interaction_mode !== "plan") {

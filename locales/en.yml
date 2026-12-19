@@ -122,10 +122,12 @@ harness:
   runsInstead: "Runs at %{mode} instead"
   runsPlan: "Only reads: runs in Plan"
   unavailable: "Unavailable: %{reason}"
+  unlisted: "disabled or no longer exists"
   notice:
     fallback: "%{harness} can't run %{requested}, so turns here run at %{runtime}."
     planOnly: "%{harness} only reads, so turns here run in Plan."
     blocked: "No harness can run these settings: %{reason}"
+    notPreferred: "%{preferred} can't run (%{reason}), so turns here run on %{harness} at %{mode}."
 
 reconcile:
   title: "How did this turn end?"
