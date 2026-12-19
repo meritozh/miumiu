@@ -180,14 +180,16 @@ impl AttemptCoordinator {
     }
 
     /// Changes the chat session's harness settings, its preferred profile
-    /// (which must be known) and the modes its turns ask for when they name
-    /// none, as `update` says; the settings it leaves out stay. Returns the
-    /// settings saved.
+    /// and the modes its turns ask for when they name none, as `update` says;
+    /// the settings it leaves out stay. A profile the update names must be
+    /// known; the one it keeps need not be, so the modes still change after
+    /// the preferred driver was disabled. Returns the settings saved.
     pub fn update_session_harness(&self, session: &str, update: SessionHarnessUpdate) -> Result<SessionHarness> {
-        let settings = update.apply(self.session_harness(session)?);
-        if let Some(id) = settings.preference.as_deref() {
+        let current = self.session_harness(session)?;
+        if let Some(Some(id)) = &update.preference {
             ensure!(self.known(id)?, "unknown harness profile");
         }
+        let settings = update.apply(current);
         self.store.state().put(SESSIONS, session, serde_json::to_value(&settings)?)?;
         Ok(settings)
     }

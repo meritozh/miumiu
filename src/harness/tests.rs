@@ -1448,6 +1448,26 @@ async fn a_disabled_driver_keeps_its_id_from_custom_profiles() {
     assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin", "reviewer"]);
 }
 
+/// A session update checks only the profile it names: once the driver the
+/// session prefers is disabled, the session's modes still change and the
+/// preference stays, while naming that driver again is refused and changes
+/// nothing.
+#[tokio::test]
+async fn a_session_update_checks_only_the_profile_it_names() {
+    use miumiu_contracts::harness::{SessionHarness, SessionHarnessUpdate};
+    let dir = tempfile::tempdir().unwrap();
+    let prefer = SessionHarnessUpdate { preference: Some(Some("codex".into())), ..Default::default() };
+    routed(dir.path(), false, &[]).update_session_harness("preferring", prefer.clone()).unwrap();
+
+    let harness = routed(dir.path(), false, &["codex".into()]);
+    let modes = SessionHarnessUpdate { runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)), ..Default::default() };
+    let saved = harness.update_session_harness("preferring", modes).unwrap();
+    assert_eq!(saved, SessionHarness { preference: Some("codex".into()), runtime_mode: Some(RuntimeMode::ApprovalRequired), interaction_mode: None });
+    let refused = harness.update_session_harness("preferring", prefer).unwrap_err();
+    assert_eq!(refused.to_string(), "unknown harness profile");
+    assert_eq!(harness.session_harness("preferring").unwrap(), saved, "a refused update changes nothing");
+}
+
 /// A Work round is admitted by the same rules, read in order. Coding Work
 /// goes to the builtin: a reviewer only plans, and no plan can make the code
 /// change. A read-only round needs no explicit
