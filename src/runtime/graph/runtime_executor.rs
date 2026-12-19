@@ -16,8 +16,8 @@ use crate::runtime::execution::ExecutionHandle;
 use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
-    GraphToolInvocationContext, ToolEffectContract, ToolInvocationContext,
-    ToolOutcome,
+    GraphToolInvocationContext, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
+    ToolOutcome, ToolResult,
 };
 use mmdb::context::{HistoryKind, RecordPin, ToolOutcome as SavedToolOutcome};
 
@@ -76,90 +76,6 @@ impl RuntimeGraphExecutor {
     pub fn with_context(mut self, context: Arc<ContextCoordinator>) -> Self {
         self.context = Some(context);
         self
-    }
-
-    async fn execute_tool(
-        feature_scope: FeatureScopeId,
-        features: &FeatureSnapshot,
-        request: &NodeExecutionRequest,
-        tools: &ToolSetSnapshot,
-        tool_name: &str,
-        expected_schema_hash: Option<&str>,
-    ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let tool = tools.get(tool_name).ok_or_else(|| {
-            NodeExecutionFailure::permanent("incompatible_tool", format!("unknown tool: {tool_name}"))
-        })?;
-        if !tool.effect.accepts_graph_declaration(request.node.effect_class) {
-            return Err(NodeExecutionFailure::permanent(
-                "effect_contract_mismatch",
-                format!(
-                    "graph declares {:?} for tool '{tool_name}', but contract is {:?}",
-                    request.node.effect_class, tool.effect.effect_class
-                ),
-            ));
-        }
-        if request.node.effect_class == EffectClass::IdempotentWrite
-            && !tool.effect.supports_idempotency_key
-        {
-            return Err(NodeExecutionFailure::permanent(
-                "incompatible_tool",
-                format!("tool '{tool_name}' does not support idempotency keys"),
-            ));
-        }
-        if let Some(expected_hash) = expected_schema_hash {
-            ensure_tool_schema_hash(
-                tool_name,
-                &tool.input_schema,
-                &tool.output_schema,
-                tool.effect,
-                expected_hash,
-            )?;
-        }
-        validate_tool_input_schema(tool_name, &tool.input_schema, &tool.output_schema, &request.input)?;
-        let idempotency_key = request
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(|| request.execution_id.clone());
-        let tools = tools
-            .for_graph_tool(tool_name)
-            .map_err(|e| NodeExecutionFailure::permanent("node_grant", e.to_string()))?;
-        let execution = tools.execution().cloned();
-        let run = execution
-            .as_ref()
-            .map(|e| e.run().clone())
-            .unwrap_or_else(|| graph_history_run(request, features));
-        let context = ToolInvocationContext::new(feature_scope, features)
-            .with_run(run)
-            .with_execution(execution)
-            .with_invocation_id(request.execution_id.clone())
-            .with_graph(GraphToolInvocationContext::new(
-                request.execution_id.clone(),
-                idempotency_key,
-                request.attempt,
-            ));
-        let result = tools.execute(tool_name, &request.input, &context).await;
-        if !result.success {
-            let message = result.error.unwrap_or_else(|| "tool failed".to_string());
-            return Err(match result.outcome {
-                ToolOutcome::RejectedBeforeDispatch => NodeExecutionFailure::permanent(
-                    if message.contains("feature scope") {
-                        "feature_unavailable"
-                    } else {
-                        "incompatible_tool"
-                    },
-                    message,
-                ),
-                ToolOutcome::FailedNoEffect => {
-                    NodeExecutionFailure::post_dispatch_permanent("tool_failed", message)
-                }
-                _ => NodeExecutionFailure::effect_unknown("tool_effect_unknown", message),
-            });
-        }
-        Ok(NodeExecutionOutput {
-            context_sources: result.context_sources,
-            output: result.output,
-            external_receipt_id: None,
-        })
     }
 
     async fn execute_restricted_agent(
@@ -308,15 +224,15 @@ impl RuntimeGraphExecutor {
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         match &request.node.kind {
             NodeKind::Tool { tool_name, tool_schema_hash } => {
-                Self::execute_tool(
+                let leaf = ToolLeaf::check(
                     self.feature_scope,
                     &self.feature_snapshot,
                     &request,
                     tools,
                     tool_name,
                     tool_schema_hash.as_deref(),
-                )
-                .await
+                )?;
+                leaf_output(leaf.run(&request.input, None).await)
             }
             NodeKind::RestrictedAgent { prompt, allowed_tools, output_schema }
                 if allowed_tools.is_empty() =>
@@ -335,6 +251,116 @@ impl RuntimeGraphExecutor {
             )),
         }
     }
+}
+
+/// A tool node checked against its tool's contract and the graph's
+/// declaration, bound to the one tool it may run.
+pub(crate) struct ToolLeaf {
+    pub tool: Tool,
+    tools: ToolSetSnapshot,
+    context: ToolInvocationContext,
+}
+
+impl ToolLeaf {
+    pub(crate) fn check(
+        feature_scope: FeatureScopeId,
+        features: &FeatureSnapshot,
+        request: &NodeExecutionRequest,
+        tools: &ToolSetSnapshot,
+        tool_name: &str,
+        expected_schema_hash: Option<&str>,
+    ) -> Result<Self, NodeExecutionFailure> {
+        let tool = tools.get(tool_name).ok_or_else(|| {
+            NodeExecutionFailure::permanent("incompatible_tool", format!("unknown tool: {tool_name}"))
+        })?;
+        if !tool.effect.accepts_graph_declaration(request.node.effect_class) {
+            return Err(NodeExecutionFailure::permanent(
+                "effect_contract_mismatch",
+                format!(
+                    "graph declares {:?} for tool '{tool_name}', but contract is {:?}",
+                    request.node.effect_class, tool.effect.effect_class
+                ),
+            ));
+        }
+        if request.node.effect_class == EffectClass::IdempotentWrite
+            && !tool.effect.supports_idempotency_key
+        {
+            return Err(NodeExecutionFailure::permanent(
+                "incompatible_tool",
+                format!("tool '{tool_name}' does not support idempotency keys"),
+            ));
+        }
+        if let Some(expected_hash) = expected_schema_hash {
+            ensure_tool_schema_hash(
+                tool_name,
+                &tool.input_schema,
+                &tool.output_schema,
+                tool.effect,
+                expected_hash,
+            )?;
+        }
+        validate_tool_input_schema(tool_name, &tool.input_schema, &tool.output_schema, &request.input)?;
+        let idempotency_key = request
+            .idempotency_key
+            .clone()
+            .unwrap_or_else(|| request.execution_id.clone());
+        let tools = tools
+            .for_graph_tool(tool_name)
+            .map_err(|e| NodeExecutionFailure::permanent("node_grant", e.to_string()))?;
+        let execution = tools.execution().cloned();
+        let run = execution
+            .as_ref()
+            .map(|e| e.run().clone())
+            .unwrap_or_else(|| graph_history_run(request, features));
+        let context = ToolInvocationContext::new(feature_scope, features)
+            .with_run(run)
+            .with_execution(execution)
+            .with_invocation_id(request.execution_id.clone())
+            .with_graph(GraphToolInvocationContext::new(
+                request.execution_id.clone(),
+                idempotency_key,
+                request.attempt,
+            ));
+        Ok(Self { tool, tools, context })
+    }
+
+    /// Runs the tool on `input`, with `prepared` in place of its handler
+    /// when a gate pinned the target it approved.
+    pub(crate) async fn run(
+        &self,
+        input: &Value,
+        prepared: Option<&Arc<dyn ToolHandler>>,
+    ) -> ToolResult {
+        self.tools
+            .execute_prepared(&self.tool.name, input, &self.context, prepared)
+            .await
+    }
+}
+
+/// What a tool leaf's result makes of its node.
+pub(crate) fn leaf_output(result: ToolResult) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+    if !result.success {
+        let message = result.error.unwrap_or_else(|| "tool failed".to_string());
+        return Err(match result.outcome {
+            ToolOutcome::RejectedBeforeDispatch => NodeExecutionFailure::permanent(
+                if message.contains("feature scope") {
+                    "feature_unavailable"
+                } else {
+                    "incompatible_tool"
+                },
+                message,
+            ),
+            ToolOutcome::FailedNoEffect => {
+                NodeExecutionFailure::post_dispatch_permanent("tool_failed", message)
+            }
+            _ => NodeExecutionFailure::effect_unknown("tool_effect_unknown", message),
+        });
+    }
+    Ok(NodeExecutionOutput {
+        context_sources: result.context_sources,
+        output: result.output,
+        external_receipt_id: None,
+    })
 }
 
 /// The identity under which a graph run's own history is written: the graph run,

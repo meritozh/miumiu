@@ -44,15 +44,15 @@ impl GraphNodeExecutor for WorkNodeExecutor {
         }
         match &req.node.kind {
             NodeKind::Tool { tool_name, tool_schema_hash } => {
-                let output = RuntimeGraphExecutor::execute_tool(
+                let leaf = ToolLeaf::check(
                     self.lease.scope(),
                     self.lease.features(),
                     &req,
                     &self.tools,
                     tool_name,
                     tool_schema_hash.as_deref(),
-                )
-                .await?;
+                )?;
+                let output = leaf_output(leaf.run(&req.input, None).await)?;
                 finalize_tool_output(&self.tools, tool_name, output, req.node.effect_class)
             }
             NodeKind::RestrictedAgent { prompt, allowed_tools, output_schema }
