@@ -122,9 +122,9 @@ struct MockDaemonState {
     approvals: Vec<ApprovalView>,
     /// The answers `POST /v1/approvals/{id}` took, decoded as `ApprovalAnswer`.
     approval_answers: Vec<(String, ApprovalDecision)>,
-    /// The default session's own harness settings, and the latest attempt its view shows.
+    /// The default session's own harness settings, and the attempt it waits on to be reconciled.
     session_harness: SessionHarness,
-    latest_attempt: Value,
+    awaiting_reconciliation: Option<AttemptKey>,
     /// The updates `POST /v1/sessions/{id}/harness` took, decoded as `SessionHarnessUpdate`.
     harness_updates: Vec<SessionHarnessUpdate>,
     /// The selections `POST /v1/harness/candidates` took, decoded as `HarnessSelection`.
@@ -174,7 +174,7 @@ impl MockDaemonState {
             approvals: vec![],
             approval_answers: vec![],
             session_harness: SessionHarness::default(),
-            latest_attempt: Value::Null,
+            awaiting_reconciliation: None,
             harness_updates: vec![],
             candidate_selections: vec![],
             events_harness: vec![],
@@ -184,7 +184,9 @@ impl MockDaemonState {
 
     /// The session harness view, as `GET /v1/sessions/{id}/harness` and `harness_changed` carry it.
     fn harness_view(&self) -> Value {
-        json!({ "settings": self.session_harness, "latest": self.latest_attempt, "queued_request": null })
+        // While an attempt waits, the latest turn is a later message the session refused.
+        let latest = self.awaiting_reconciliation.as_ref().map(|_| json!({ "run_id": "run-later", "phase": "blocked" }));
+        json!({ "settings": self.session_harness, "latest": latest, "queued_request": null, "awaiting_reconciliation": self.awaiting_reconciliation })
     }
 
     /// Pushes a daemon event to every `/v1/events` subscriber.
@@ -471,10 +473,10 @@ async fn harness_candidates_handler(State(state): State<Arc<Mutex<MockDaemonStat
 }
 
 /// As the daemon records the owner's reconciliation: the body must be a `ReconcileRequest`
-/// (which names no actor), and the attempt's phase becomes the outcome.
+/// (which names no actor), and the session no longer waits on the attempt.
 async fn reconcile_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(request): Json<ReconcileRequest>) -> Json<Value> {
     let mut s = state.lock().unwrap();
-    s.latest_attempt["phase"] = json!(request.outcome);
+    s.awaiting_reconciliation = None;
     let reply = json!({ "key": request.key, "phase": request.outcome });
     s.reconciliations.push(request);
     Json(reply)
@@ -1143,11 +1145,12 @@ fn a_turn_waiting_for_reconciliation_is_reconciled_through_the_native_client() {
     h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
     assert!(!h.app.screen().matches("id:reconcile-card").unwrap());
 
-    // A restart left the latest turn's write in doubt: the stream pushes the session's view.
+    // A restart left a turn's write in doubt, and the owner's next message was refused for it:
+    // the stream pushes the session's view.
     let key = AttemptKey { run_id: "run-doubt".into(), attempt_id: "a-1".into(), fence: 3 };
     {
         let mut s = h.state.lock().unwrap();
-        s.latest_attempt = json!({ "run_id": "run-doubt", "phase": "needs_reconciliation", "key": key, "cursor": 4, "control_revision": 2 });
+        s.awaiting_reconciliation = Some(key.clone());
         let view = s.harness_view();
         s.push_event(1, json!({ "event": "harness_changed", "value": view }));
     }

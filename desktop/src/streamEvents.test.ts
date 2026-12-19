@@ -9,7 +9,7 @@ import {
   toolStarted,
   waitingForReconciliation,
 } from "./streamEvents";
-import type { ApprovalView } from "./types";
+import type { ApprovalView, SessionHarnessView } from "./types";
 
 // Payload shapes as the daemon sends them (src/daemon/presentation.rs, chat SSE).
 const start = (id: string, name: string, args: Record<string, unknown>) => ({
@@ -111,17 +111,15 @@ test("two readings of a session's settings agree when every setting does, unset 
   expect(sameSettings({ ...unset, preference: "codex" }, { ...unset, preference: "builtin" })).toBe(false);
 });
 
-test("a session waits for reconciliation while its latest attempt's phase says so", () => {
+test("a session waits for reconciliation on the attempt its view names, whichever turn is latest", () => {
   const settings = { preference: null, runtime_mode: null, interaction_mode: null };
   const key = { run_id: "run-1", attempt_id: "a-1", fence: 2 };
-  const view = (phase: string, withKey = true) => ({
-    settings,
-    latest: { run_id: "run-1", phase, ...(withKey ? { key } : {}) },
-  });
-  expect(waitingForReconciliation(view("needs_reconciliation"))).toEqual(key);
-  expect(waitingForReconciliation(view("failed"))).toBe(null);
-  // Accepted but not yet dispatched: no attempt to reconcile.
-  expect(waitingForReconciliation(view("needs_reconciliation", false))).toBe(null);
-  expect(waitingForReconciliation({ settings, latest: null })).toBe(null);
+  // The owner's next message became the latest turn, refused while the session waits.
+  const waiting = { settings, latest: { run_id: "run-2", phase: "blocked" }, awaiting_reconciliation: key };
+  expect(waitingForReconciliation(waiting)).toEqual(key);
+  expect(waitingForReconciliation({ ...waiting, awaiting_reconciliation: null })).toBe(null);
+  const malformed = { settings, awaiting_reconciliation: { run_id: "run-1" } };
+  expect(waitingForReconciliation(malformed as unknown as SessionHarnessView)).toBe(null);
+  expect(waitingForReconciliation({ settings })).toBe(null);
   expect(waitingForReconciliation(null)).toBe(null);
 });

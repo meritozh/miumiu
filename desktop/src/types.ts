@@ -423,14 +423,6 @@ export interface RoutingDecision {
   candidates: HarnessCandidate[];
 }
 
-/** The latest attempt of a session's turn, as the daemon's harness view shows it. */
-export interface HarnessRunView {
-  run_id: string;
-  /** The attempt's phase (`needs_reconciliation`, `settled`, ...), or `accepted` / `blocked`. */
-  phase: string;
-  key?: AttemptKey | null;
-}
-
 /** What the owner attests became of an attempt that waits for reconciliation. */
 export type ReconcileOutcome = "settled" | "failed" | "cancelled";
 
@@ -444,7 +436,11 @@ export interface ReconcileRequest {
 /** A session's harness view (`GET /v1/sessions/{id}/harness`, `harness_changed`). */
 export interface SessionHarnessView {
   settings: SessionHarness;
-  latest?: HarnessRunView | null;
+  /**
+   * The session's attempt that waits for the owner to say how it ended: it holds the session,
+   * so later turns are refused until then, and it stays named after them.
+   */
+  awaiting_reconciliation?: AttemptKey | null;
 }
 
 export interface ChatStreamEvent {

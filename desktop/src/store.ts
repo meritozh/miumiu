@@ -271,7 +271,7 @@ export const activeApprovals = computed(() =>
   approvals().filter((waiting) => waiting.root_session_id === activeSessionId()),
 );
 
-/** The open session's latest attempt, while it waits for the owner to say how it ended. */
+/** The open session's attempt that waits for the owner to say how it ended. */
 export const awaitingReconciliation = computed(() => waitingForReconciliation(sessionHarness()));
 
 /** How many requests wait for the owner, in every session. */
@@ -593,7 +593,7 @@ export async function changeSessionHarness(update: SessionHarnessUpdate): Promis
   await withErrorToast(async () => {
     const settings = await bridge.updateSessionHarness(sid, update);
     if (activeSessionId() !== sid) return;
-    sessionHarness.update((prev) => ({ latest: prev?.latest ?? null, settings }));
+    sessionHarness.update((prev) => ({ ...prev, settings }));
     await loadHarnessDecision(sid, settings);
   });
 }

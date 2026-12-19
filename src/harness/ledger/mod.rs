@@ -1112,6 +1112,29 @@ impl AttemptLedger {
     /// Every approval that waits for the owner: the pending, unexpired
     /// approvals of the running attempts. Only a running attempt asks, and it
     /// holds its lease until it ends, so the open leases name them all.
+    /// The attempt of `session` that waits for the owner to reconcile it, if
+    /// any. It keeps the session's lease, so every later turn of the session
+    /// is refused (`session_busy`) until it is reconciled: the attempt a
+    /// session waits on need not be its latest turn's.
+    pub fn awaiting_reconciliation(&self, session: &str) -> Result<Option<AttemptKey>> {
+        let mut after = None;
+        loop {
+            let page = self.state.scan_page_after(NS, "open/", after.as_deref(), 64, 256)?;
+            for item in page.entries {
+                let lease: Lease = serde_json::from_value(item.value)?;
+                if lease.session_id == session
+                    && self.attempt(&lease.key)?.is_some_and(|a| a.phase == AttemptPhase::NeedsReconciliation)
+                {
+                    return Ok(Some(lease.key));
+                }
+            }
+            after = page.next_after;
+            if after.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
     pub fn pending_approvals(&self) -> Result<Vec<PendingApproval>> {
         let now = now();
         let mut pending = Vec::new();

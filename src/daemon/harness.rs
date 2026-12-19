@@ -332,6 +332,11 @@ pub struct SessionHarnessView {
     pub latest: Option<HarnessRunView>,
     #[serde(default)]
     pub queued_request: Option<crate::harness::inbox::InputReceipt>,
+    /// The session's attempt that waits for the owner to reconcile it. It
+    /// holds the session, so later turns are blocked until it is reconciled;
+    /// it stays named here after those turns, which `latest` then shows.
+    #[serde(default)]
+    pub awaiting_reconciliation: Option<AttemptKey>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -458,11 +463,13 @@ pub(super) fn current_session(
             )
         })
         .transpose()?;
+    let awaiting_reconciliation = runtime.harness().ledger().awaiting_reconciliation(session)?;
     Ok(SessionHarnessView {
         draft,
         settings,
         latest,
         queued_request,
+        awaiting_reconciliation,
     })
 }
 
@@ -1143,6 +1150,50 @@ mod tests {
         let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
         assert_eq!(resolved.status, GraphRunStatus::Completed);
         assert!(server.client.approvals().await.unwrap().is_empty());
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A session's harness view names the attempt the session waits on until
+    /// it is reconciled, also once the owner's next message became the
+    /// latest turn and was refused for it (the session stays busy).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_view_names_the_attempt_it_waits_on_after_later_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let view = || async {
+            let path = format!("/v1/sessions/{}/harness", crate::daemon::protocol::path_segment(&session).unwrap());
+            server.client.get_json::<Value>(&path, &[]).await.unwrap()
+        };
+        assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
+
+        let mut doubt = RunContext::root(&session, RunKind::Chat, &Default::default());
+        doubt.run_id = "run-in-doubt".into();
+        let attempt = ledger.dispatch(&doubt, None, builtin_decision(), AttemptScope::default()).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        let key = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap().key;
+
+        // The owner's next message is the latest turn now, refused while the session waits.
+        let later = crate::daemon::testing::human_turn(
+            &runtime.context, &session, "and now?", runtime.feature_snapshot(), crate::features::FeatureScopeId::GLOBAL,
+        )
+        .await;
+        let next = later.turn.run.clone();
+        let busy = ledger.dispatch(&next, None, builtin_decision(), AttemptScope::default()).unwrap_err();
+        assert_eq!(busy.downcast_ref::<LeaseConflict>().unwrap().reason, "session_busy");
+        ledger.blocked(&next, RoutingDecision { reason: "session_busy".into(), selected: None, ..builtin_decision() }).unwrap();
+        let shown = view().await;
+        assert_eq!((shown["latest"]["run_id"].as_str(), shown["latest"]["phase"].as_str()), (Some(next.run_id.as_str()), Some("blocked")));
+        assert_eq!(serde_json::from_value::<AttemptKey>(shown["awaiting_reconciliation"].clone()).unwrap(), key);
+
+        let request: ReconcileRequest = serde_json::from_value(json!({ "key": key, "outcome": "failed", "evidence": "nothing was written" })).unwrap();
+        server.client.post_json::<Value, _>("/v1/harness/attempts/reconcile", &request).await.unwrap();
+        assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
 
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();

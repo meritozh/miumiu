@@ -25,8 +25,8 @@ interface StubOptions {
   approvals?: Record<string, unknown>[];
   /** The session's own harness settings (`SessionHarness`); unset by default. */
   harnessSettings?: Record<string, unknown>;
-  /** The latest attempt the session's harness view shows (`HarnessRunView`); none by default. */
-  latestAttempt?: Record<string, unknown>;
+  /** The attempt the session waits on to be reconciled (`AttemptKey`); none by default. */
+  awaitingReconciliation?: Record<string, unknown>;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -69,7 +69,7 @@ function createNativeStubs(opts: StubOptions) {
     ...(opts.harnessSettings ?? {}),
   };
   const harnessUpdates: Record<string, unknown>[] = [];
-  let latestAttempt: Record<string, unknown> | null = opts.latestAttempt ?? null;
+  let awaitingReconciliation: Record<string, unknown> | null = opts.awaitingReconciliation ?? null;
   const reconciliations: Record<string, unknown>[] = [];
   const candidateSelections: Record<string, unknown>[] = [];
   // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
@@ -250,7 +250,14 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({ sessionId: "sess-1", memoriesErased: 1 });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/harness$/.test(path)) {
-      return JSON.stringify({ settings: harnessSettings, latest: latestAttempt, queued_request: null });
+      // The latest turn is a later message, refused while an attempt waits to be reconciled.
+      const latest = awaitingReconciliation ? { run_id: "run-later", phase: "blocked" } : null;
+      return JSON.stringify({
+        settings: harnessSettings,
+        latest,
+        queued_request: null,
+        awaiting_reconciliation: awaitingReconciliation,
+      });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
       return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
@@ -359,7 +366,7 @@ function createNativeStubs(opts: StubOptions) {
           if (request.outcome === "settled") {
             throw new Error("HTTP 409: the attempt has no answer to keep, so it cannot be reconciled as settled");
           }
-          latestAttempt = { ...latestAttempt, phase: request.outcome };
+          awaitingReconciliation = null;
           return JSON.stringify({ key: request.key, phase: request.outcome });
         },
         "MiuMiuNative.harnessCandidates": (selectionJson: string) => {
@@ -1033,7 +1040,7 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
   const key = { run_id: "run-doubt", attempt_id: "a-1", fence: 1 };
   const { stubs, app } = await openApp({
     needsSetup: false,
-    latestAttempt: { run_id: "run-doubt", phase: "needs_reconciliation", key },
+    awaitingReconciliation: key,
   });
   await app.waitFor("id:reconcile-card");
   expect(app.texts()).toContain("How did this turn end?");
@@ -1053,11 +1060,8 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
   ]);
 });
 
-test("a session whose latest turn ended as it should shows no reconciliation card", async () => {
-  const { app } = await openApp({
-    needsSetup: false,
-    latestAttempt: { run_id: "run-done", phase: "settled", key: { run_id: "run-done", attempt_id: "a-1", fence: 1 } },
-  });
+test("a session that waits on no attempt shows no reconciliation card", async () => {
+  const { app } = await openApp({ needsSetup: false });
   await app.waitFor("id:mode-picker-btn");
   expect(app.shows("id:reconcile-card")).toBe(false);
 });
@@ -1066,7 +1070,7 @@ test("on a Chinese system the reconciliation card is in Chinese", async () => {
   const { app } = await openApp({
     needsSetup: false,
     locale: "zh-CN",
-    latestAttempt: { run_id: "run-doubt", phase: "needs_reconciliation", key: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 } },
+    awaitingReconciliation: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 },
   });
   await app.waitFor("id:reconcile-card");
   for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {

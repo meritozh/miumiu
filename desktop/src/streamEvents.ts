@@ -110,8 +110,8 @@ export function sameSettings(a: SessionHarness | null | undefined, b: SessionHar
   );
 }
 
-/** The session's latest attempt, while it waits for the owner to say how it ended. */
+/** The session's attempt that waits for the owner to say how it ended, whichever turn is latest. */
 export function waitingForReconciliation(view: SessionHarnessView | null): AttemptKey | null {
-  const latest = view?.latest;
-  return latest?.phase === "needs_reconciliation" && asRecord(latest.key) ? (latest.key ?? null) : null;
+  const key = view?.awaiting_reconciliation;
+  return key && text(asRecord(key), "attempt_id") !== null ? key : null;
 }
