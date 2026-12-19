@@ -1341,11 +1341,23 @@ async fn sessions_with_fake(fake: &Arc<super::fake::FakeDriver>, model: crate::l
 
 /// Asks `asked` in a new session `session`, as a read-only turn fixed on the fake.
 async fn ask_the_fake(f: &ChatSessions, session: &str, asked: &str) -> anyhow::Result<()> {
+    let (session, prepared) = fake_turn(f, session, asked, None).await;
+    Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text(asked)])).await
+}
+
+/// A read-only turn fixed on the fake that asks `asked` in a new session
+/// `session`, on the checkout at `workspace` if one is given.
+async fn fake_turn(
+    f: &ChatSessions,
+    session: &str,
+    asked: &str,
+    workspace: Option<&Path>,
+) -> (Arc<crate::runtime::chat_runtime::SessionAgent>, crate::runtime::chat_runtime::PreparedChatTurn) {
     let session = f.sessions.try_create_session(session).await.unwrap();
-    let parts = vec![ChatContentPart::text(asked)];
-    let mut prepared = session.prepare_turn_with_attachments(asked, parts.clone(), Vec::new());
-    prepared.bind_harness(HarnessSelection { fixed: Some("fake".into()), read_only: true, ..Default::default() });
-    Box::pin(session.run_test_prepared(prepared, parts)).await
+    let mut prepared = session.prepare_turn_with_attachments(asked, vec![ChatContentPart::text(asked)], Vec::new());
+    let selection = HarnessSelection { fixed: Some("fake".into()), read_only: true, workspace: workspace.map(Path::to_owned), ..Default::default() };
+    prepared.bind_harness(selection);
+    (session, prepared)
 }
 
 /// The current attempt of the one run in `session`.
@@ -1596,6 +1608,130 @@ async fn a_disclosure_that_changed_stops_the_driver_it_was_given_to() {
     let attempt = attempt_in(&f, "watched");
     assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("cancelled by driver")));
     assert!(fake.runs.lock().unwrap()[0].stopped);
+}
+
+/// A Git checkout in the workspace of `f` whose one commit holds the fake's
+/// page file, and that commit.
+fn committed_checkout(f: &ChatSessions) -> (std::path::PathBuf, String) {
+    use crate::tools::pinned_checkout::tests::git;
+    let repo = f._dir.path().canonicalize().unwrap().join("workspace/checkout");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join(super::fake::PAGE_PATH), "pinned text\n").unwrap();
+    git(&repo, &["add", super::fake::PAGE_PATH]);
+    git(&repo, &["commit", "-qm", "base"]);
+    let commit = git(&repo, &["rev-parse", "HEAD"]);
+    (repo, commit)
+}
+
+/// A driver outside the daemon hears that a page of evidence is its to read
+/// only once the host kept the page as the attempt's. A page the host cannot
+/// keep is refused, and the attempt waits for reconciliation without it: one
+/// of a commit other than the checkout the attempt was admitted on, one
+/// handed over once the disclosure lost its authority, and one too large to
+/// keep.
+#[tokio::test]
+async fn a_page_of_evidence_reaches_its_driver_only_once_the_host_kept_it() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let fake = Arc::new(FakeDriver::new("fake", []));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let (checkout, commit) = committed_checkout(&f);
+    let unrelated = unrelated_turn(&f).await;
+    let page = |commit: &str, text: String| Step::Evidence { commit: commit.into(), text };
+    let cases = [
+        ("kept", vec![page(&commit, "pinned text\n".into())], None),
+        ("elsewhere", vec![page(&"0".repeat(40), "other text\n".into())], Some("evidence outside frozen checkout")),
+        ("withdrawn", vec![Step::Act(Box::new(withdraw(&f.context, &unrelated))), page(&commit, "pinned text\n".into())], Some("context availability conflict")),
+        ("oversized", vec![page(&commit, "x".repeat(2 * 1024 * 1024 + 1))], Some("artifact exceeds size limit")),
+    ];
+    for (nth, (session, steps, refusal)) in cases.into_iter().enumerate() {
+        fake.push(Script { steps: std::iter::once(Step::Accept).chain(steps).collect(), ending: Ending::Answer("the fake's review".into()) });
+        let (agent, prepared) = fake_turn(&f, session, "review this change", Some(&checkout)).await;
+        let turn = Box::pin(agent.run_test_prepared(prepared, vec![ChatContentPart::text("review this change")])).await;
+
+        let attempt = attempt_in(&f, session);
+        let ack = fake.runs.lock().unwrap()[nth].evidence.clone();
+        let kept: Vec<_> = attempt.artifacts.iter().filter(|a| a.id.starts_with("git-")).collect();
+        match refusal {
+            None => {
+                turn.unwrap();
+                assert_eq!((attempt.phase, ack), (AttemptPhase::Settled, vec![Ok(())]));
+                let [pin] = kept[..] else { panic!("{session}: {:?}", attempt.artifacts) };
+                let page: serde_json::Value = serde_json::from_str(&f.harness.ledger().read_artifact(pin).unwrap()).unwrap();
+                assert_eq!((page["path"].as_str(), page["commit"].as_str(), page["text"].as_str()), (Some(super::fake::PAGE_PATH), Some(commit.as_str()), Some("pinned text\n")));
+            }
+            Some(refusal) => {
+                turn.unwrap_err();
+                let [Err(heard)] = &ack[..] else { panic!("{session}: {ack:?}") };
+                assert!(heard.contains(refusal), "{session}: {heard}");
+                let error = attempt.report.as_ref().and_then(|r| r.error.as_deref()).unwrap_or_default();
+                assert_eq!(attempt.phase, AttemptPhase::NeedsReconciliation, "{session}");
+                assert!(error.contains(refusal), "{session}: {error}");
+                assert!(kept.is_empty(), "{session}: {kept:?}");
+            }
+        }
+    }
+}
+
+/// A page handed over after the owner stopped the attempt is refused: the
+/// driver hears so, and the host keeps nothing of it.
+#[tokio::test]
+async fn a_page_of_evidence_after_a_stop_is_refused() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let fake = Arc::new(FakeDriver::new("fake", []));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let (checkout, commit) = committed_checkout(&f);
+    let steps = vec![Step::Accept, Step::Pause, Step::Evidence { commit, text: "pinned text\n".into() }];
+    fake.push(Script { steps, ending: Ending::Outcome(DriverOutcome::Cancelled) });
+    let (agent, prepared) = fake_turn(&f, "stopped", "review this change", Some(&checkout)).await;
+    let cancel = async {
+        let attempt = attempt_in(&f, "stopped");
+        let receipt = f.harness.control(&attempt.key, &control(&attempt, "stop-the-fake", ControlAction::Cancel)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    while_paused(&fake, agent.run_test_prepared(prepared, vec![ChatContentPart::text("review this change")]), cancel).await.unwrap_err();
+
+    let ack = fake.runs.lock().unwrap()[0].evidence.clone();
+    let [Err(heard)] = &ack[..] else { panic!("{ack:?}") };
+    assert!(heard.contains("evidence release stopped"), "{heard}");
+    let attempt = attempt_in(&f, "stopped");
+    assert_eq!((attempt.phase, attempt.report.as_ref().and_then(|r| r.error.as_deref())), (AttemptPhase::NeedsReconciliation, Some("evidence release stopped")));
+    assert!(!attempt.artifacts.iter().any(|a| a.id.starts_with("git-")), "{:?}", attempt.artifacts);
+}
+
+/// What a driver outside the daemon reports of its answer while it runs
+/// reaches the turn as a live preview, which the host also gives whoever
+/// reads the running attempt; the preview goes once the attempt settles.
+#[tokio::test]
+async fn a_draft_reaches_the_turn_while_its_attempt_runs() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::agent::types::AgentEvent;
+    let script = Script { steps: vec![Step::Accept, Step::Draft("half a review".into()), Step::Pause], ending: Ending::Answer("the whole review".into()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let (agent, prepared) = fake_turn(&f, "drafted", "review this change", None).await;
+    let (run_id, mut events) = (prepared.run_context().run_id.clone(), prepared.subscribe());
+    let previewed = async {
+        let draft = async {
+            loop {
+                if let AgentEvent::HarnessDraft { draft } = events.recv().await.unwrap() {
+                    break draft;
+                }
+            }
+        };
+        let draft = tokio::time::timeout(std::time::Duration::from_secs(10), draft).await.expect("the host previews the draft");
+        let snapshot = f.harness.ledger().snapshot(&run_id).unwrap().unwrap();
+        let attempt = snapshot.current.as_ref().unwrap();
+        assert_eq!((&draft.key, draft.text.as_str(), attempt.phase), (&attempt.key, "half a review", AttemptPhase::Running));
+        let read = f.harness.current_draft(&snapshot).expect("a reader of the running attempt sees its draft");
+        assert_eq!((read.key, read.text), (draft.key, draft.text));
+    };
+    while_paused(&fake, agent.run_test_prepared(prepared, vec![ChatContentPart::text("review this change")]), previewed).await.unwrap();
+
+    assert_eq!(answered_in(&f, "drafted").await.0, ["the whole review"]);
+    let snapshot = f.harness.ledger().snapshot(&run_id).unwrap().unwrap();
+    assert!(f.harness.current_draft(&snapshot).is_none());
 }
 
 /// Answers from `script` once the test lets the first request go on.

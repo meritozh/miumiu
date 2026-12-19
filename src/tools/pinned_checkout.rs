@@ -261,13 +261,14 @@ pub(crate) async fn snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{fs, process::Command};
 
     /// Isolated like the runner, so a hook's GIT_DIR or GIT_INDEX_FILE and
-    /// the user's Git config never reach the fixture.
-    fn git(cwd: &Path, args: &[&str]) -> String {
+    /// the user's Git config never reach the fixture. Other tests build their
+    /// checkouts with it too.
+    pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
         let out = Command::new("/usr/bin/git")
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
