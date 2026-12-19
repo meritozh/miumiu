@@ -5,10 +5,11 @@ use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, A
 use super::permission::{approval_expiry, builtin_gate, exposes, Asker, Consent, Gate};
 use crate::runtime::{context::ContextTurn, execution::ExecutionHandle};
 use crate::tools::registry::ToolSetSnapshot;
-use crate::tools::types::ApprovalClass;
+use crate::tools::types::{ApprovalClass, Tool, ToolHandler, ToolOutcome};
 use anyhow::{bail, ensure, Context, Result};
 use miumiu_contracts::permission::RequestKind;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct NativeAttempt {
@@ -83,9 +84,9 @@ impl NativeAttempt {
         &self,
         ctx: &ContextTurn,
         id: &str,
-        tool: &crate::tools::types::Tool,
+        tool: &Tool,
         input: &Value,
-    ) -> Result<Option<std::sync::Arc<dyn crate::tools::types::ToolHandler>>> {
+    ) -> Result<Option<Arc<dyn ToolHandler>>> {
         let record = self
             .ledger
             .current(&self.key.run_id)?
@@ -213,10 +214,10 @@ impl NativeAttempt {
     pub fn receipt(
         &self,
         id: &str,
-        outcome: crate::tools::types::ToolOutcome,
+        outcome: ToolOutcome,
         source: Option<mmdb::context::RecordPin>,
     ) -> Result<()> {
-        if outcome == crate::tools::types::ToolOutcome::EffectUnknown {
+        if outcome == ToolOutcome::EffectUnknown {
             self.ledger.record_event(
                 &self.key,
                 &format!("effect-unknown-{id}"),
@@ -235,12 +236,39 @@ impl NativeAttempt {
                 },
             )?;
         } else {
-            self.ledger.action_finished(
-                &self.key,
-                id,
-                json!({ "outcome": outcome, "source": source }),
-            )?;
+            self.record_receipt(id, outcome, source)?;
         }
         Ok(())
+    }
+
+    /// Records how the effect `id` ended on the attempt, and nothing more:
+    /// an unknown effect stays with whoever reconciles it.
+    pub fn record_receipt(
+        &self,
+        id: &str,
+        outcome: ToolOutcome,
+        source: Option<mmdb::context::RecordPin>,
+    ) -> Result<()> {
+        self.ledger.action_finished(&self.key, id, json!({ "outcome": outcome, "source": source }))
+    }
+}
+
+/// The harness attempt that dispatched a tool call, and the turn it runs in.
+/// A call that starts effects of its own, a Work graph's tool leaves, puts
+/// each through this attempt's gate as the turn's own calls go
+/// (`before_effect`), so their approvals, intents and receipts are this
+/// attempt's.
+#[derive(Clone)]
+pub(crate) struct DispatchAttempt {
+    pub(crate) attempt: NativeAttempt,
+    pub(crate) turn: Arc<ContextTurn>,
+}
+
+impl std::fmt::Debug for DispatchAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DispatchAttempt")
+            .field("attempt", &self.attempt.key)
+            .field("run", &self.turn.run.run_id)
+            .finish_non_exhaustive()
     }
 }

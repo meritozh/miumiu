@@ -158,7 +158,10 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
     }
 
     let native = context.and_then(|c| c.native_attempt());
-    ctx.attempt_mode = native.as_ref().map(|attempt| attempt.grant.mode);
+    ctx.attempt = native
+        .clone()
+        .zip(context.cloned())
+        .map(|(attempt, turn)| crate::harness::native::DispatchAttempt { attempt, turn });
     let effectful = !matches!(
         tool.effect.effect_class,
         EffectClass::Pure | EffectClass::ReadOnly

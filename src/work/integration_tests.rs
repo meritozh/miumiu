@@ -983,4 +983,78 @@ mod b1 {
         assert!((claimed_by + active - 1_000..=asked_by + active).contains(&expires), "{expires} is not when the Work's active time runs out");
         assert_eq!(fs::read_to_string(env.directory.join("value.txt")).unwrap(), "source\n", "a declined edit never runs");
     }
+
+    /// One round of a coding Work over `repo` on a host that grants Work's
+    /// orchestration, ready to run: the Work's spec asks for `harness` and
+    /// its round holds `work_graph`; every model call reaches `model`.
+    #[cfg(feature = "feature-work-graph")]
+    struct GraphRound {
+        worktree: PathBuf,
+        input: crate::runtime::execution::ExecutionInput,
+        ledger: crate::harness::ledger::AttemptLedger,
+        sessions: crate::runtime::chat_runtime::SessionRuntime,
+        start: crate::work::execution::WorkExecutionStart,
+    }
+
+    #[cfg(feature = "feature-work-graph")]
+    async fn graph_round(f: &mut Fixture, shell: bool, harness: miumiu_contracts::harness::HarnessSelection, model: MockModel) -> GraphRound {
+        let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+        let environments = sandbox.root().join(".test-work-environments");
+        f.work = WorkRuntime::with_options(
+            f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
+            sandbox, environments, Some(crate::features::standard_snapshot()),
+        ).unwrap();
+        let rt = runtime(f);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        // A Work gets its orchestration only from a host with graph services.
+        rt.install_graph_services(context.clone(), registry.clone(), super::execution_tests::router(model.clone()));
+        let r = repo(f);
+        let mut request = create_request(f);
+        request.spec.directories.clear();
+        request.spec.coding = Some(CodingProject { repository: r, base: "HEAD".into(), shell });
+        request.spec.harness = harness;
+        let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
+        let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
+        let env = rt.prepare_environment(id, &project).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = super::execution_tests::reserve(f, id);
+        let grants = crate::work::tools::assemble(&rt, &input, &f.view(id).spec.definition).unwrap();
+        assert!(grants.iter().any(|g| g.tool.name == "work_graph"), "the round holds work_graph");
+        let start = super::execution_tests::claim(f, &registry, input.clone(), grants);
+        let ledger = super::execution_tests::ledger(f);
+        let sessions = super::execution_tests::sessions(f, &rt, context, registry, ledger.clone(), model).await;
+        GraphRound { worktree: env.directory.clone(), input, ledger, sessions, start }
+    }
+
+    /// The model turns of a round that runs `steps` as a Work graph and then
+    /// answers.
+    #[cfg(feature = "feature-work-graph")]
+    fn graph_turns(tools: &[&str], steps: serde_json::Value) -> MockModel {
+        MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("plan-it", "work_graph", json!({"request": {"tools": tools, "steps": steps}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("ran the graph"), MockStreamEvent::final_response_with_default_usage()],
+        ])
+    }
+
+    /// A Work graph's tool leaf passes the gate of the round's attempt, and
+    /// what it did is recorded there: at the unattended default
+    /// (auto-accept-edits) the leaf's project edit runs without asking, its
+    /// intent and receipt go on the round's attempt, and the attempt ends
+    /// with no action left open.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_graph_leaf_records_its_effect_on_the_rounds_attempt() {
+        let mut f = Fixture::new();
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let model = graph_turns(&["project_write"], edit);
+        let round = graph_round(&mut f, false, Default::default(), model).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the leaf runs without waiting for the owner");
+
+        assert_eq!(fs::read_to_string(round.worktree.join("value.txt")).unwrap(), "changed\n");
+        let attempt = round.ledger.current(&round.input.run.run_id).unwrap().unwrap();
+        assert!(attempt.approvals.is_empty() && attempt.pending_actions.is_empty(), "{:?} {:?}", attempt.approvals, attempt.pending_actions);
+        let leaf = attempt.recent_effects.iter().find(|e| e.action_id.starts_with("leaf/")).expect("the leaf's receipt is on the round's attempt");
+        assert_eq!(leaf.outcome, "succeeded");
+    }
 }

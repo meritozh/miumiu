@@ -64,7 +64,7 @@ where
     })
 }
 /// A router whose `general` and `chat` routes both reach `model`.
-fn router<M>(model: M) -> Arc<crate::llm::router::LlmRouter>
+pub(super) fn router<M>(model: M) -> Arc<crate::llm::router::LlmRouter>
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {

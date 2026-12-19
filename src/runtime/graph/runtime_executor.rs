@@ -27,7 +27,9 @@ use super::executor::{
 use super::model::{EffectClass, NodeKind};
 use super::planner::ToolContract;
 
+#[cfg(feature = "feature-work")]
 mod work;
+#[cfg(feature = "feature-work")]
 pub(crate) use work::WorkNodeExecutor;
 pub(crate) const MAX_NODE_OUTPUT_BYTES: usize = 256 * 1024;
 

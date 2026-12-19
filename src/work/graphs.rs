@@ -195,6 +195,9 @@ impl ChildTool {
             .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
             .for_child(child.clone())?;
         let contracts = tool_set_contracts(&snapshot)?;
+        let attempt = ctx.attempt.clone().ok_or_else(|| {
+            NoToolEffect::new(anyhow::anyhow!("a Work graph runs only in its round's attempt"))
+        })?;
         let services = self
             .runtime
             .graph_services
@@ -213,6 +216,7 @@ impl ChildTool {
                 router: services.router.clone(),
                 tools: snapshot,
                 lease: child.clone(),
+                attempt,
             }),
         )
         .with_feature_snapshot(child.features().clone())

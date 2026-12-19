@@ -1,6 +1,8 @@
 //! Executes graph leaves with the tool instances and live lease captured by
 //! the owning worker. No global registry fallback or implicit memory recall.
+//! Each tool leaf passes the gate of the round's attempt first.
 use super::*;
+use crate::harness::native::{DispatchAttempt, NativeAttempt};
 use crate::runtime::execution::{ExecutionHandle, ModelCallKind};
 use crate::runtime::graph::{binding::stable_hash, model::GraphNode};
 
@@ -11,6 +13,9 @@ pub(crate) struct WorkNodeExecutor {
     pub router: Arc<LlmRouter>,
     pub tools: ToolSetSnapshot,
     pub lease: ExecutionHandle,
+    /// The attempt of the round whose tool call drives the graph: a leaf's
+    /// approval, intent and receipt go on it.
+    pub attempt: DispatchAttempt,
 }
 
 #[async_trait]
@@ -52,7 +57,14 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                     tool_name,
                     tool_schema_hash.as_deref(),
                 )?;
-                let output = leaf_output(leaf.run(&req.input, None).await)?;
+                let admitted = AdmittedLeaf::admit(&self.attempt, &req, &leaf.tool)
+                    .await
+                    .map_err(|e| NodeExecutionFailure::permanent("leaf_gate", e.to_string()))?;
+                let result = leaf.run(&req.input, admitted.handler()).await;
+                admitted
+                    .finish(result.outcome)
+                    .map_err(|e| NodeExecutionFailure::effect_unknown("leaf_receipt", e.to_string()))?;
+                let output = leaf_output(result)?;
                 finalize_tool_output(&self.tools, tool_name, output, req.node.effect_class)
             }
             NodeKind::RestrictedAgent { prompt, allowed_tools, output_schema }
@@ -121,6 +133,57 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                 Ok(result)
             }
             _ => Err(reject(anyhow::anyhow!("node has no work-scoped execution adapter"))),
+        }
+    }
+}
+
+/// A tool leaf the round's attempt admitted. Its receipt goes on the attempt
+/// when it ends, and one dropped before that (its node timed out, or its
+/// graph was cancelled) is recorded with an unknown effect, as the engine
+/// records its node. An unknown leaf effect is its graph's to reconcile: the
+/// graph suspends on it and Work asks the owner, so the attempt goes on.
+struct AdmittedLeaf {
+    handler: Option<Arc<dyn ToolHandler>>,
+    open: Option<(NativeAttempt, String)>,
+}
+
+impl AdmittedLeaf {
+    /// Puts the leaf of `req` through the gate of `at`, as a call of its
+    /// turn: a read once what the turn read still stands, an effect once the
+    /// gate allows it or the owner accepts it, with its intent on the
+    /// attempt. Fails with no effect when the gate refuses it, the owner
+    /// declines it, or the attempt stopped.
+    async fn admit(at: &DispatchAttempt, req: &NodeExecutionRequest, tool: &Tool) -> anyhow::Result<Self> {
+        if matches!(tool.effect.effect_class, EffectClass::Pure | EffectClass::ReadOnly) {
+            at.attempt.before_read(&at.turn).await?;
+            return Ok(Self { handler: None, open: None });
+        }
+        let id = format!("leaf/{}", req.execution_id);
+        let handler = at.attempt.before_effect(&at.turn, &id, tool, &req.input).await?;
+        Ok(Self { handler, open: Some((at.attempt.clone(), id)) })
+    }
+
+    /// The handler pinned to the target the owner approved, if they did.
+    fn handler(&self) -> Option<&Arc<dyn ToolHandler>> {
+        self.handler.as_ref()
+    }
+
+    /// Records how the leaf's effect ended on the attempt.
+    fn finish(mut self, outcome: ToolOutcome) -> anyhow::Result<()> {
+        match self.open.take() {
+            Some((attempt, id)) => attempt.record_receipt(&id, outcome, None),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AdmittedLeaf {
+    fn drop(&mut self) {
+        if let Some((attempt, id)) = self.open.take() {
+            if let Err(error) = attempt.record_receipt(&id, ToolOutcome::EffectUnknown, None) {
+                // The intent stays open: the attempt then ends awaiting reconciliation.
+                tracing::warn!(action = %id, %error, "a dropped graph leaf left its intent open");
+            }
         }
     }
 }
