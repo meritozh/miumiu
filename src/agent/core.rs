@@ -169,17 +169,6 @@ impl Agent {
         }
     }
 
-    /// The tools of the Work execution this agent runs for, as its grant
-    /// exposes them.
-    pub(crate) fn execution_tools(&self) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        let execution = self
-            .config
-            .execution
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("a Work round runs for an execution"))?;
-        Ok(self.registry.execution_snapshot(execution))
-    }
-
     /// Freezes a per-turn tool snapshot rebound to `workspace` for enabled
     /// workspace/shell tools without mutating the shared `ToolRegistry`.
     pub(crate) fn workspace_tools_snapshot(

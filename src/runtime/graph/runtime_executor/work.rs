@@ -1,8 +1,12 @@
 //! Executes graph leaves with the tool instances and live lease captured by
 //! the owning worker. No global registry fallback or implicit memory recall.
-//! Each tool leaf passes the gate of the round's attempt first.
+//! Each tool leaf passes the gate of the round's attempt first; a delegated
+//! step runs only tools that gate lets through unasked.
 use super::*;
-use crate::harness::native::{DispatchAttempt, NativeAttempt};
+use crate::harness::{
+    native::{DispatchAttempt, NativeAttempt},
+    permission::{builtin_gate, Gate},
+};
 use crate::runtime::execution::{ExecutionHandle, ModelCallKind};
 use crate::runtime::graph::{binding::stable_hash, model::GraphNode};
 
@@ -91,6 +95,23 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                 bounded_output(value, EffectClass::Pure)
             }
             NodeKind::Agent { prompt: task, .. } => {
+                // The delegated step runs its lease's tools, which the round
+                // may not see, in a turn of its own, past no gate and with
+                // nobody to ask, so it may hold only tools the round's mode
+                // runs unasked.
+                let at = &self.attempt.attempt;
+                if let Some(tool) = self
+                    .registry
+                    .execution_snapshot(&self.lease)
+                    .list_tools()
+                    .into_iter()
+                    .find(|t| builtin_gate(&t.effect, &at.grant.mode, at.consent) != Gate::Allow)
+                {
+                    return Err(reject(anyhow::anyhow!(
+                        "a delegated step cannot ask its owner, and this round asks before {}; run it as a work_graph step",
+                        tool.name
+                    )));
+                }
                 let config = AgentConfig {
                     execution: Some(self.lease.clone()),
                     feature_scope: self.lease.scope(),

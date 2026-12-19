@@ -158,19 +158,6 @@ impl ToolSetSnapshot {
         read.tool.input_schema = source.input_schema;
         Ok(self)
     }
-    pub(crate) fn for_controlled_work(mut self, read_only: bool) -> Self {
-        use crate::tools::types::WorkToolRole;
-        Arc::make_mut(&mut self.tools).retain(|name, entry| {
-            matches!(
-                entry.tool.effect.work_role,
-                Some(WorkToolRole::Local | WorkToolRole::Source)
-            ) || (!read_only
-                && matches!(name.as_str(), "project_edit" | "project_write")
-                && entry.tool.effect.work_role == Some(WorkToolRole::ExternalWrite))
-        });
-        self
-    }
-
     pub(crate) fn for_child(
         &self,
         child: crate::runtime::execution::ExecutionHandle,
