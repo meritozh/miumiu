@@ -1550,3 +1550,19 @@ impl AttemptLedger {
         }
     }
 }
+
+#[cfg(test)]
+impl AttemptLedger {
+    /// Leaves an open lease under `id` that no reader decodes, as a store
+    /// another version wrote might hold (`true`), or removes it (`false`).
+    pub(crate) fn plant_undecodable_lease(&self, id: &str, present: bool) -> Result<()> {
+        let key = format!("open/{id}");
+        let mutation = if present {
+            StateMutation::Put { key: key.into_bytes(), value: json!("not a lease"), expected_revision: None }
+        } else {
+            StateMutation::Delete { key: key.into_bytes(), expected_revision: None }
+        };
+        self.state.apply(NS, vec![mutation])?;
+        Ok(())
+    }
+}

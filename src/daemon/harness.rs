@@ -1084,6 +1084,63 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// The first `harness_changed` view on a session's stream that `wanted`
+    /// picks. A stream that ends, or pushes no such view within ten seconds,
+    /// fails the test.
+    async fn pushed_view(
+        events: &mut crate::daemon::client::OwnedRuntimeEvents,
+        wanted: impl Fn(&SessionHarnessView) -> bool,
+    ) -> SessionHarnessView {
+        let found = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                if let Ok(DaemonEventPayload::HarnessChanged(view)) = event.map(|e| e.payload) {
+                    if wanted(&view) {
+                        return Some(view);
+                    }
+                }
+            }
+            None
+        })
+        .await;
+        match found {
+            Ok(Some(view)) => view,
+            Ok(None) => panic!("the session's stream ended"),
+            Err(_) => panic!("the session's stream pushed no such harness view within ten seconds"),
+        }
+    }
+
+    /// A harness view that can't be read skips that second's push and keeps
+    /// the session's stream: once the view reads again, the stream pushes
+    /// what changed meanwhile. An open lease of any session that does not
+    /// decode is enough. The stream used to end there, and the desktop, which
+    /// does not subscribe again, then got none of the session's events.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_harness_view_that_cannot_be_read_keeps_the_sessions_stream() {
+        use miumiu_contracts::permission::RuntimeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let mut events = client.runtime_events(&session).await.unwrap();
+        pushed_view(&mut events, |_| true).await;
+
+        let ledger = runtime.harness().ledger();
+        ledger.plant_undecodable_lease("from-another-version", true).unwrap();
+        assert!(current_session(&runtime, &session).is_err(), "the view can't be read");
+        let modes = SessionHarnessUpdate { runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)), ..Default::default() };
+        let saved = client.update_session_harness(&session, &modes).await.unwrap();
+        // Two ticks or more read nothing.
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        ledger.plant_undecodable_lease("from-another-version", false).unwrap();
+        let view = pushed_view(&mut events, |view| view.settings == saved).await;
+        assert_eq!(view.settings.runtime_mode, Some(RuntimeMode::ApprovalRequired));
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// `GET /v1/approvals` lists what waits for the owner: a running
     /// attempt's pending approvals that have not expired, soonest first, then
     /// the graph runs stopped at an approval node, each under an id of its own

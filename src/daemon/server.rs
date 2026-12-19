@@ -1529,13 +1529,25 @@ async fn event_stream_handler(
             let mut refresh = tokio::time::interval(Duration::from_secs(1));
             refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut previous = None;
+            // The error the harness view last failed with, logged once until it changes.
+            let mut unreadable = None;
             loop {
                 let step = tokio::select! {
                     _ = refresh.tick(), if query.harness => {
-                        let Ok(view) = super::harness::current_session(&owner, _session_guard.session_id())
-                            .map_err(|error| tracing::warn!(%error, "reading session harness projection")) else {
-                            break;
+                        // A view that can't be read skips this tick and keeps the
+                        // stream: its other events still flow, the next tick reads again.
+                        let view = match super::harness::current_session(&owner, _session_guard.session_id()) {
+                            Ok(view) => view,
+                            Err(error) => {
+                                let error = format!("{error:#}");
+                                if unreadable.as_ref() != Some(&error) {
+                                    tracing::warn!(%error, "reading session harness projection; retrying every second");
+                                }
+                                unreadable = Some(error);
+                                continue;
+                            }
                         };
+                        unreadable = None;
                         let token = (
                             view.draft.as_ref().map(|d| d.live_sequence),
                             view.settings.clone(),
