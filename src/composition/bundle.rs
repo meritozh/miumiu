@@ -353,15 +353,10 @@ async fn start_services<B: Bundle>(
     let tools = Arc::new(ToolRegistry::new());
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
 
-    // Startup recovery, in order: the ledger decides what it can about the
-    // attempts the previous process left (recover), projects decided outcomes
-    // into history and run records (replay), the run records still running
-    // become interrupted, and then the open-turn walk ends every turn without a
-    // live owner. Graph recovery (start_graph) and Work recovery run later and
-    // read the turns this leaves. This is the only attempt ledger: every module
-    // that reads or writes attempts receives it from here. Work's round guards
-    // go in with it whenever Work is compiled: recovery closes Work-bound
-    // attempts before (and whether or not) the Work runtime starts.
+    // This is the only attempt ledger: every module that reads or writes
+    // attempts receives it from here. Work's round guards go in with it
+    // whenever Work is compiled: recovery closes Work-bound attempts before
+    // (and whether or not) the Work runtime starts.
     #[cfg(feature = "feature-work")]
     let round_guards: Option<Arc<dyn crate::harness::round::RoundGuards>> = Some(Arc::new(crate::work::WorkGuards));
     #[cfg(not(feature = "feature-work"))]
@@ -377,18 +372,7 @@ async fn start_services<B: Bundle>(
     session_sweeper.forget_copies_of_pending_purges().await?;
     let stop_sweeping = tokio_util::sync::CancellationToken::new();
     cleanup.sweeper = Some((stop_sweeping.clone(), session_sweeper.clone().spawn(stop_sweeping)));
-    ledger.recover()?;
-    ledger.replay_projections(&runs, &context).await?;
-    let recovery = runs.recover_incomplete().await?;
-    let native_recovery = context.recover_interrupted(&ledger).await?;
-    if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 {
-        tracing::warn!(
-            runs = recovery.runs,
-            steps = recovery.steps,
-            native_operations = native_recovery,
-            "recovered incomplete executions"
-        );
-    }
+    recover_executions(&ledger, &runs, &context).await?;
 
     let prompts = Arc::new(PromptRuntime::new());
     register_core_prompts(&prompts, &config, &sandbox, &store, &topics)?;
@@ -614,6 +598,33 @@ async fn start_services<B: Bundle>(
         distill_enabled,
         cleanup: owned_cleanup,
     })
+}
+
+/// Startup recovery of the executions the previous process left, before the
+/// harness is built, in order: the ledger decides what it can about the
+/// attempts left open (recover), projects decided outcomes into history and
+/// run records (replay), the run records still running become interrupted,
+/// and then the open-turn walk ends every turn without a live owner. The
+/// harness's `restore`, graph recovery (start_graph) and Work recovery run
+/// later and read the turns this leaves.
+pub(crate) async fn recover_executions(
+    ledger: &crate::harness::ledger::AttemptLedger,
+    runs: &RunEngine,
+    context: &ContextCoordinator,
+) -> anyhow::Result<()> {
+    ledger.recover()?;
+    ledger.replay_projections(runs, context).await?;
+    let recovery = runs.recover_incomplete().await?;
+    let native_recovery = context.recover_interrupted(ledger).await?;
+    if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 {
+        tracing::warn!(
+            runs = recovery.runs,
+            steps = recovery.steps,
+            native_operations = native_recovery,
+            "recovered incomplete executions"
+        );
+    }
+    Ok(())
 }
 
 fn register_core_prompts(
