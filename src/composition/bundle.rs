@@ -347,7 +347,7 @@ async fn start_services<B: Bundle>(
         sandbox_root,
         crate::tools::sandbox::SandboxLimits::default(),
         &protected_paths(paths, dirs::home_dir().as_deref()),
-        crate::tools::confinement::ProcessPolicy::default(),
+        process_policy(&config).await,
     )?;
     let tools = Arc::new(ToolRegistry::new());
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
@@ -445,7 +445,7 @@ async fn start_services<B: Bundle>(
     #[cfg(feature = "feature-skills")]
     let skills = if compiled.contains(&crate::features::EXTENSION_SKILLS) {
         Arc::new(
-            start_skills(paths, &config, &tools, cleanup).await?,
+            start_skills(paths, &config, &tools, &sandbox, cleanup).await?,
         )
     } else {
         Arc::new(Vec::new())
@@ -729,8 +729,10 @@ fn register_native_feature_tools(
                 .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
         }
     }
+    // Without process confinement there is no shell to offer: it never runs
+    // unconfined.
     #[cfg(feature = "feature-shell")]
-    if compiled.contains(&crate::features::PROCESS_SHELL) {
+    if compiled.contains(&crate::features::PROCESS_SHELL) && sandbox.confines_processes() {
         cleanup.tool_registrations.push(tools.register_scoped(
             FeatureScopeId::GLOBAL,
             crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()),
@@ -785,6 +787,22 @@ fn start_memory_upkeep(
     );
     let stop = tokio_util::sync::CancellationToken::new();
     cleanup.memory_upkeep = Some((stop.clone(), upkeep.spawn(stop)));
+}
+
+/// Probes `sandbox-exec` once. When it does not work nothing that runs confined
+/// runs at all: no shell is registered, and skill scripts, coding Work shells and
+/// external agents refuse with "process confinement unavailable".
+async fn process_policy(config: &AppConfig) -> crate::tools::confinement::ProcessPolicy {
+    use crate::tools::confinement::{shell_environment, ProcessPolicy, SANDBOX_EXEC};
+    let environment = shell_environment(std::env::vars_os(), &config.shell_env);
+    let policy = ProcessPolicy::probe(PathBuf::from(SANDBOX_EXEC), environment).await;
+    if !policy.confines() {
+        tracing::warn!(
+            launcher = SANDBOX_EXEC,
+            "process confinement unavailable: no shell is offered, and skill scripts, coding Work shells and external agents refuse to run"
+        );
+    }
+    policy
 }
 
 /// Paths no file tool may read or write, wherever the workspace is: everything the
@@ -848,6 +866,7 @@ async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
     tools: &ToolRegistry,
+    sandbox: &Arc<crate::tools::sandbox::Sandbox>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Vec<SkillPackage>> {
     let roots = if config.skills.roots.is_empty() {
@@ -866,6 +885,7 @@ async fn start_skills(
             &packages,
             tools,
             FeatureScopeId::GLOBAL,
+            sandbox,
         )?);
     Ok(packages)
 }
@@ -1139,6 +1159,31 @@ mod tests {
         assert_eq!(protected_paths(&paths, None).len(), paths.daemon_owned().len());
     }
 
+    /// Without a working sandbox-exec no shell is registered; the file tools are.
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test]
+    async fn no_shell_is_registered_without_process_confinement() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RuntimeStore::open(temp.path().join("state")).unwrap());
+        let database = Arc::new(crate::runtime::context::open_database(temp.path().join("context")).unwrap());
+        let context = ContextCoordinator::new(database, store).unwrap();
+        let features = crate::features::standard_snapshot();
+        let compiled = [crate::features::PROCESS_SHELL, crate::features::WORKSPACE_READ];
+        let registered = |processes| {
+            let sandbox = crate::tools::sandbox::Sandbox::protecting(temp.path().to_path_buf(), Default::default(), &[], processes).unwrap();
+            let tools = ToolRegistry::new();
+            let mut cleanup = CompositionCleanup::new();
+            register_native_feature_tools(&compiled, &sandbox, &context, &tools, &mut cleanup).unwrap();
+            let names: Vec<String> = tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools().into_iter().map(|tool| tool.name).collect();
+            names
+        };
+        use crate::tools::confinement::ProcessPolicy;
+        let unconfined = registered(ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await);
+        assert!(!unconfined.iter().any(|name| name == "shell") && unconfined.iter().any(|name| name == "read"), "{unconfined:?}");
+        let confined = registered(ProcessPolicy::default());
+        assert!(confined.iter().any(|name| name == "shell"), "{confined:?}");
+    }
+
     #[test]
     fn default_bundle_profile_contains_only_compiled_features() {
         let snapshot = DefaultBundle::default_profile().snapshot().unwrap();
@@ -1301,6 +1346,10 @@ mod tests {
             let granted = DefaultBundle::compiled_features().contains(&feature) && features.contains_feature_id(feature);
             assert_eq!(tools.iter().any(|tool| tool.name == name), granted, "{name}");
         }
+        // The shell is offered only where the startup probe found sandbox-exec working.
+        let shell = DefaultBundle::compiled_features().contains(&crate::features::PROCESS_SHELL)
+            && features.contains_feature_id(crate::features::PROCESS_SHELL);
+        assert_eq!(tools.iter().any(|tool| tool.name == "shell"), shell && composition.sandbox.confines_processes());
         // The context tool comes with knowledge/memory.
         assert_eq!(
             tools.iter().any(|tool| tool.name == "context"),

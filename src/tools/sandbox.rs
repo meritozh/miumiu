@@ -192,32 +192,37 @@ impl Sandbox {
     /// `Protection` says for a shell. `opened` is a directory the shell reads and
     /// writes even though it lies in a protected one (a coding Work's worktree in the
     /// data root); a workspace outside every protected path needs no opening.
+    /// The shell starts with the daemon's allowlisted environment.
     pub fn shell_confinement(&self, opened: Option<&Path>) -> anyhow::Result<Confinement> {
-        self.confinement(Protection::shell_denies, opened.map(|directory| (directory, Access::ReadWrite)))
+        let processes = &self.policy.processes;
+        let launcher = processes.launcher()?;
+        let profile = self.profile(Protection::shell_denies, opened.map(|directory| (directory, Access::ReadWrite)))?;
+        Ok(profile.confine(launcher, processes.shell_environment()))
     }
 
     /// The confinement for a skill script: a shell's, with the script's package
-    /// directory readable but not writable even though it lies in a protected one.
+    /// directory readable but not writable even though it lies in a protected one,
+    /// and an empty environment.
     pub fn script_confinement(&self, package: &Path) -> anyhow::Result<Confinement> {
-        self.confinement(Protection::shell_denies, Some((package, Access::Read)))
+        let launcher = self.policy.processes.launcher()?;
+        let profile = self.profile(Protection::shell_denies, Some((package, Access::Read)))?;
+        Ok(profile.confine(launcher, &[]))
     }
 
     /// The confinement for an external agent process (agy, Codex): only the daemon's
     /// own data is denied, so it reads neither the API keys in `config.json` nor the
     /// capabilities for the daemon's control API, while it reads its own login.
-    /// Nothing is opened.
+    /// Nothing is opened, and the environment is empty: the driver sets what its
+    /// agent needs.
     pub fn agent_confinement(&self) -> anyhow::Result<Confinement> {
-        self.confinement(Protection::agent_denies, None)
+        let launcher = self.policy.processes.launcher()?;
+        let profile = self.profile(Protection::agent_denies, None)?;
+        Ok(profile.confine(launcher, &[]))
     }
 
     // In order: deny each protected path, then open the directory if it lies in one,
     // which re-denies the protected paths inside it.
-    fn confinement(
-        &self,
-        denies: fn(Protection) -> Option<Access>,
-        opened: Option<(&Path, Access)>,
-    ) -> anyhow::Result<Confinement> {
-        let launcher = self.policy.processes.launcher()?;
+    fn profile(&self, denies: fn(Protection) -> Option<Access>, opened: Option<(&Path, Access)>) -> anyhow::Result<Profile> {
         let denied: Vec<(&Path, Access)> = self
             .policy
             .protected
@@ -234,7 +239,7 @@ impl Sandbox {
             })?;
             open(&mut profile, &denied, &directory, access)?;
         }
-        Ok(profile.confine(launcher))
+        Ok(profile)
     }
 }
 
@@ -502,7 +507,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_is_confined_without_a_working_launcher_or_with_an_unwritable_path() {
         let tmp = tempfile::tempdir().unwrap();
-        let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec")).await;
+        let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec"), Vec::new()).await;
         let unconfined = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], missing).unwrap();
         assert!(!unconfined.confines_processes());
         let rebound = unconfined.rebind(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap();

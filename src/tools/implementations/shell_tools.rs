@@ -1,6 +1,6 @@
 use crate::tools::process;
 use crate::tools::sandbox::Sandbox;
-use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_core::profiles::{FeatureId, PROCESS_SHELL};
 
 use std::sync::Arc;
@@ -26,9 +26,12 @@ impl ToolHandler for ShellHandler {
         context: &ToolInvocationContext,
     ) -> anyhow::Result<serde_json::Value> {
         let (command, timeout_secs) = shell_arguments(input)?;
-
+        // The workspace needs no opening: a workspace inside a protected
+        // directory exposes nothing of it, as to the file tools.
+        let confinement = self.sandbox.shell_confinement(None).map_err(NoToolEffect::new)?;
         process::run(
             command,
+            confinement,
             self.sandbox.root(),
             Duration::from_secs(timeout_secs),
             || context.stopped(),
@@ -53,7 +56,7 @@ pub fn shell_arguments(input: &serde_json::Value) -> anyhow::Result<(&str, u64)>
 pub fn shell_tool(sandbox: Arc<Sandbox>) -> Tool {
     Tool {
         name: "shell".into(),
-        description: "Run a shell command in the workspace".into(),
+        description: "Run a shell command in the workspace. It runs confined: MiuMiu's data and credential stores (except reading ~/.ssh) are off limits, and only a few environment variables are passed on.".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "properties": {
@@ -95,7 +98,10 @@ mod tests {
     use crate::tools::sandbox::SandboxLimits;
 
     fn shell_registry(root: &std::path::Path, scope: FeatureScopeId) -> (ToolRegistry, ToolRegistration) {
-        let sandbox = Sandbox::new(root.to_path_buf(), SandboxLimits::default()).unwrap();
+        confined_registry(Sandbox::new(root.to_path_buf(), SandboxLimits::default()).unwrap(), scope)
+    }
+
+    fn confined_registry(sandbox: Arc<Sandbox>, scope: FeatureScopeId) -> (ToolRegistry, ToolRegistration) {
         let registry = ToolRegistry::new();
         let registration = registry.register_scoped(scope, shell_tool(sandbox)).unwrap();
         (registry, registration)
@@ -122,5 +128,73 @@ mod tests {
 
         let denied = registry.snapshot(other, &features).execute("shell", &serde_json::json!({ "command": "printf nope" }), &ToolInvocationContext::new(other, &features)).await;
         assert!(!denied.success && denied.error.unwrap().contains("not available"));
+    }
+
+    async fn run(registry: &ToolRegistry, scope: FeatureScopeId, command: &str) -> crate::tools::types::ToolResult {
+        let features = crate::features::standard_snapshot();
+        let snapshot = registry.snapshot(scope, &features);
+        snapshot.execute("shell", &serde_json::json!({ "command": command }), &ToolInvocationContext::new(scope, &features)).await
+    }
+
+    /// The shell runs in its workspace, under the sandbox's protected paths, with
+    /// only the allowlisted environment and the names config `shellEnv` adds.
+    #[tokio::test]
+    async fn the_shell_reaches_neither_protected_paths_nor_the_daemons_secrets() {
+        use crate::tools::confinement::{shell_environment, ProcessPolicy, SANDBOX_EXEC};
+        use crate::tools::sandbox::{ProtectedPath, Protection};
+        use std::ffi::OsString;
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(workspace.join(".aws")).unwrap();
+        std::fs::write(workspace.join(".aws/credentials"), "aws-secret").unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("config.json"), "api-key").unwrap();
+        // HOME is the tempdir, so the login shell reads no owner profile.
+        let daemon = [
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("PATH", "/usr/bin:/bin"),
+            ("SSH_AUTH_SOCK", "/private/tmp/agent.sock"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-env-secret"),
+            ("MIUMIU_PASSED", "passed-on"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let processes = ProcessPolicy::probe(SANDBOX_EXEC.into(), shell_environment(daemon, &["MIUMIU_PASSED".into()])).await;
+        let protected = [
+            ProtectedPath::new(&data, Protection::DaemonOwned),
+            ProtectedPath::new(workspace.join(".aws"), Protection::Credential),
+        ];
+        let sandbox = Sandbox::protecting(workspace.clone(), SandboxLimits::default(), &protected, processes).unwrap();
+        let scope = FeatureScopeId::new(9);
+        let (registry, _registration) = confined_registry(sandbox, scope);
+
+        let config = data.join("config.json");
+        for denied in ["cat .aws/credentials".to_string(), format!("cat {}", config.display()), format!("ln -s {} c && cat c", config.display())] {
+            let result = run(&registry, scope, &denied).await;
+            assert!(result.success, "{:?}", result.error);
+            assert_eq!(result.output["success"], false, "{denied}");
+            assert!(result.output["stderr"].as_str().unwrap().contains("Operation not permitted"), "{denied}: {}", result.output);
+        }
+        let result = run(&registry, scope, "echo made > made.txt && env").await;
+        assert_eq!(result.output["command"], "echo made > made.txt && env");
+        let env = result.output["stdout"].as_str().unwrap();
+        assert!(env.contains("SSH_AUTH_SOCK=/private/tmp/agent.sock") && env.contains("MIUMIU_PASSED=passed-on"), "{env}");
+        assert!(!env.contains("AWS_SECRET_ACCESS_KEY"), "{env}");
+        assert_eq!(std::fs::read_to_string(workspace.join("made.txt")).unwrap(), "made\n");
+    }
+
+    /// Without a working sandbox-exec the shell runs nothing, and says so before
+    /// any effect.
+    #[tokio::test]
+    async fn the_shell_refuses_to_run_unconfined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let processes = crate::tools::confinement::ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await;
+        let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], processes).unwrap();
+        let scope = FeatureScopeId::new(10);
+        let (registry, _registration) = confined_registry(sandbox, scope);
+        let result = run(&registry, scope, "touch ran").await;
+        assert_eq!(result.error.as_deref(), Some("process confinement unavailable"));
+        assert_eq!(result.outcome, miumiu_core::tool::ToolOutcome::FailedNoEffect);
+        assert!(!tmp.path().join("ran").exists());
     }
 }

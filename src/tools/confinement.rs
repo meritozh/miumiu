@@ -1,9 +1,9 @@
 //! Child processes run under macOS `sandbox-exec`. A profile in its language
 //! (SBPL) bounds the files a process and its descendants may read and write.
 //! This module owns that language, the launcher and the probe that decides
-//! whether the launcher works; which paths a profile denies or opens is the
-//! sandbox's policy (`sandbox.rs`).
-use std::ffi::OsStr;
+//! whether the launcher works, and the environment a shell starts with; which
+//! paths a profile denies or opens is the sandbox's policy (`sandbox.rs`).
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,27 +12,54 @@ use std::time::Duration;
 /// Where macOS keeps the launcher.
 pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// Whether this host can start confined processes, settled once at startup.
-/// Without a working launcher nothing that would run confined runs at all.
+/// The variables a shell inherits from the daemon besides those config
+/// `shellEnv` names: what a login shell and its tools need to find themselves,
+/// and the owner's SSH agent for SSH Git, not the daemon's secrets.
+const SHELL_ENV: [&str; 9] = ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "TERM", "TMPDIR", "SSH_AUTH_SOCK"];
+
+/// The variables of `vars` a shell may inherit: the allowlist, every `LC_*`,
+/// and the names in `extra` (config `shellEnv`).
+pub fn shell_environment(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    extra: &[String],
+) -> Vec<(OsString, OsString)> {
+    vars.into_iter()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                SHELL_ENV.contains(&name) || name.starts_with("LC_") || extra.iter().any(|extra| extra == name)
+            })
+        })
+        .collect()
+}
+
+/// How this host starts confined processes, settled once at startup: whether
+/// the launcher works (without it nothing that would run confined runs at
+/// all) and the environment a shell starts with.
 #[derive(Clone, Debug)]
 pub struct ProcessPolicy {
     /// The launcher, when it confines processes here.
     launcher: Option<PathBuf>,
+    shell_environment: Vec<(OsString, OsString)>,
 }
 
 impl Default for ProcessPolicy {
-    /// The system launcher, taken to work without a probe. A missing or
-    /// broken launcher still runs nothing: the spawn fails, or `sandbox-exec`
-    /// exits before it starts the program.
+    /// The system launcher, taken to work without a probe, and this process's
+    /// environment as a shell may inherit it. A missing or broken launcher
+    /// still runs nothing: the spawn fails, or `sandbox-exec` exits before it
+    /// starts the program.
     fn default() -> Self {
-        Self { launcher: Some(PathBuf::from(SANDBOX_EXEC)) }
+        Self {
+            launcher: Some(PathBuf::from(SANDBOX_EXEC)),
+            shell_environment: shell_environment(std::env::vars_os(), &[]),
+        }
     }
 }
 
 impl ProcessPolicy {
     /// Runs `launcher` once with a profile that allows everything; it is used
-    /// only if that run succeeds.
-    pub async fn probe(launcher: PathBuf) -> Self {
+    /// only if that run succeeds. A shell gets `shell_environment` (see
+    /// [`shell_environment`]).
+    pub async fn probe(launcher: PathBuf, shell_environment: Vec<(OsString, OsString)>) -> Self {
         let mut command = tokio::process::Command::new(&launcher);
         command
             .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
@@ -44,7 +71,7 @@ impl ProcessPolicy {
             tokio::time::timeout(Duration::from_secs(5), command.status()).await,
             Ok(Ok(status)) if status.success()
         );
-        Self { launcher: works.then_some(launcher) }
+        Self { launcher: works.then_some(launcher), shell_environment }
     }
 
     /// Whether confined processes can run here.
@@ -56,6 +83,10 @@ impl ProcessPolicy {
         self.launcher
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("process confinement unavailable"))
+    }
+
+    pub(crate) fn shell_environment(&self) -> &[(OsString, OsString)] {
+        &self.shell_environment
     }
 }
 
@@ -109,8 +140,8 @@ impl Profile {
         self.rule("allow", "file-read-metadata", "literal", path)
     }
 
-    pub(crate) fn confine(self, launcher: &Path) -> Confinement {
-        Confinement { launcher: launcher.to_path_buf(), profile: self.text }
+    pub(crate) fn confine(self, launcher: &Path, environment: &[(OsString, OsString)]) -> Confinement {
+        Confinement { launcher: launcher.to_path_buf(), profile: self.text, environment: environment.to_vec() }
     }
 
     // The kernel matches canonical paths only, so a path given through a
@@ -129,12 +160,13 @@ impl Profile {
     }
 }
 
-/// The launcher and profile a child process starts under, with an empty
-/// environment. Only `Sandbox` builds one.
+/// The launcher and profile a child process starts under, and the only
+/// environment it gets. Only `Sandbox` builds one.
 #[derive(Clone, Debug)]
 pub struct Confinement {
     launcher: PathBuf,
     profile: String,
+    environment: Vec<(OsString, OsString)>,
 }
 
 impl Confinement {
@@ -144,10 +176,16 @@ impl Confinement {
     }
 
     /// A command that starts `program` confined: the launcher with the
-    /// profile, then `program`, which the caller gives its arguments.
+    /// profile, then `program`, which the caller gives its arguments, with
+    /// this environment and nothing else of the daemon's.
     pub fn command(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.launcher);
-        command.arg("-p").arg(&self.profile).arg(program).env_clear();
+        command
+            .arg("-p")
+            .arg(&self.profile)
+            .arg(program)
+            .env_clear()
+            .envs(self.environment.iter().map(|(name, value)| (name, value)));
         command
     }
 }
@@ -158,12 +196,32 @@ mod tests {
 
     #[tokio::test]
     async fn the_probe_keeps_a_launcher_only_when_it_runs_a_program() {
-        assert!(ProcessPolicy::probe(PathBuf::from(SANDBOX_EXEC)).await.confines());
-        let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec")).await;
+        assert!(ProcessPolicy::probe(PathBuf::from(SANDBOX_EXEC), Vec::new()).await.confines());
+        let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec"), Vec::new()).await;
         assert!(!missing.confines());
         assert_eq!(missing.launcher().unwrap_err().to_string(), "process confinement unavailable");
-        let failing = ProcessPolicy::probe(PathBuf::from("/usr/bin/false")).await;
+        let failing = ProcessPolicy::probe(PathBuf::from("/usr/bin/false"), Vec::new()).await;
         assert!(!failing.confines());
+    }
+
+    #[test]
+    fn a_shell_inherits_the_allowlist_its_locale_and_the_configured_names_only() {
+        let vars = [
+            ("HOME", "/Users/owner"),
+            ("PATH", "/usr/bin:/bin"),
+            ("SSH_AUTH_SOCK", "/private/tmp/agent.sock"),
+            ("LC_ALL", "C"),
+            ("LCX", "not a locale"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
+            ("OPENAI_API_KEY", "sk-secret"),
+            ("GITHUB_TOKEN", "passed-on"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let names = |extra: &[String]| -> Vec<String> {
+            shell_environment(vars.clone(), extra).into_iter().map(|(name, _)| name.into_string().unwrap()).collect()
+        };
+        assert_eq!(names(&[]), ["HOME", "PATH", "SSH_AUTH_SOCK", "LC_ALL"]);
+        assert_eq!(names(&["GITHUB_TOKEN".into()]), ["HOME", "PATH", "SSH_AUTH_SOCK", "LC_ALL", "GITHUB_TOKEN"]);
     }
 
     #[test]
@@ -176,7 +234,7 @@ mod tests {
         profile.deny(Access::Write, Path::new("/tmp/fine")).unwrap();
         profile.allow_metadata(Path::new("/tmp")).unwrap();
         assert_eq!(
-            profile.confine(Path::new(SANDBOX_EXEC)).profile(),
+            profile.confine(Path::new(SANDBOX_EXEC), &[]).profile(),
             "(version 1)\n(allow default)\n(deny file-write* (subpath \"/tmp/fine\"))\n(allow file-read-metadata (literal \"/tmp\"))\n"
         );
     }

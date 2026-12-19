@@ -71,6 +71,10 @@ pub struct AppConfig {
     /// for a wider one is refused; one that asks for none is lowered to it.
     #[serde(default = "widest_runtime_mode", skip_serializing_if = "is_widest_runtime_mode")]
     pub max_runtime_mode: RuntimeMode,
+    /// Environment variables a shell inherits from the daemon besides the
+    /// fixed allowlist; each is a variable name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shell_env: Vec<String>,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
     pub llm: miumiu_contracts::llm::LlmConfig,
@@ -365,6 +369,19 @@ fn validate_memory_config(memory: &MemoryConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
+    let is_name = |name: &str| {
+        name.chars().next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    match names.iter().find(|name| !is_name(name)) {
+        Some(name) => Err(ConfigError::Validation(format!(
+            "shellEnv entry {name:?} is not an environment variable name"
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
     if !(1..=4).contains(&work.max_active_work) {
         return Err(ConfigError::Validation(
@@ -479,6 +496,7 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         harness_advisor: false,
         disabled_harnesses: Vec::new(),
         max_runtime_mode: widest_runtime_mode(),
+        shell_env: Vec::new(),
         shadow_planner_enabled: false,
         llm: LlmConfig {
             providers: HashMap::from([(
@@ -552,6 +570,7 @@ struct RawAppConfig {
     harness_advisor: bool,
     disabled_harnesses: Vec<String>,
     max_runtime_mode: Option<RuntimeMode>,
+    shell_env: Vec<String>,
     shadow_planner_enabled: bool,
     agents: Option<AgentProfilesConfig>,
     workspace_root: Option<String>,
@@ -657,6 +676,7 @@ pub fn load_config_for_profile(
     validate_memory_config(&raw_cfg.memory)?;
     validate_daemon_config(&raw_cfg.daemon, true)?;
     validate_mcp_config(&raw_cfg.mcp)?;
+    validate_shell_env(&raw_cfg.shell_env)?;
     if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
     }
@@ -709,6 +729,7 @@ pub fn load_config_for_profile(
         harness_advisor: raw_cfg.harness_advisor,
         disabled_harnesses: raw_cfg.disabled_harnesses,
         max_runtime_mode: raw_cfg.max_runtime_mode.unwrap_or_else(widest_runtime_mode),
+        shell_env: raw_cfg.shell_env,
         shadow_planner_enabled: raw_cfg.shadow_planner_enabled,
         llm,
         agents,
@@ -1012,6 +1033,29 @@ mod tests {
         assert_eq!(serde_json::to_value(&*cfg).unwrap()["maxRuntimeMode"], "auto-accept-edits");
         let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "maxRuntimeMode": "everything" })).unwrap_err();
         assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("everything")), "{error}");
+    }
+
+    /// `shellEnv` names the variables a shell inherits beyond the allowlist; the
+    /// stub leaves it out, and an entry that is no variable name is refused.
+    #[test]
+    fn load_config_reads_the_shell_environment_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let load = |config: serde_json::Value| {
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            load_config(&paths)
+        };
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        assert!(cfg.shell_env.is_empty());
+        assert!(stub_config_json(&crate::compiled_default_profile()).get("shellEnv").is_none());
+        let named = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "shellEnv": ["GITHUB_TOKEN", "_X1"] });
+        let LoadConfigResult::Ok(cfg) = load(named).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.shell_env, ["GITHUB_TOKEN", "_X1"]);
+        assert_eq!(serde_json::to_value(&*cfg).unwrap()["shellEnv"], serde_json::json!(["GITHUB_TOKEN", "_X1"]));
+        for bad in ["", "A=B", "1ST", "LC_*", "a b"] {
+            let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "shellEnv": [bad] })).unwrap_err();
+            assert!(matches!(&error, ConfigError::Validation(msg) if msg.contains("shellEnv")), "{bad}: {error}");
+        }
     }
 
     #[test]

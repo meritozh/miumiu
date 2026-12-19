@@ -1,5 +1,7 @@
 use anyhow::{bail, Context};
-use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::process::{Invocation, Program};
+use crate::tools::sandbox::Sandbox;
+use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_core::profiles::{FeatureId, EXTENSION_SKILLS};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -141,7 +143,8 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn script_tools(packages: &[SkillPackage]) -> Vec<Tool> {
+/// One tool per executable script; each runs confined by `sandbox`.
+pub fn script_tools(packages: &[SkillPackage], sandbox: &Arc<Sandbox>) -> Vec<Tool> {
     let mut registrations = Vec::new();
     for package in packages {
         for script in package.scripts.iter().filter(|script| script.executable) {
@@ -175,6 +178,7 @@ pub fn script_tools(packages: &[SkillPackage]) -> Vec<Tool> {
                 handler: Arc::new(SkillScriptHandler {
                     script_path: PathBuf::from(&script.path),
                     root_path: PathBuf::from(&package.root_path),
+                    sandbox: sandbox.clone(),
                 }),
             });
         }
@@ -185,6 +189,7 @@ pub fn script_tools(packages: &[SkillPackage]) -> Vec<Tool> {
 struct SkillScriptHandler {
     script_path: PathBuf,
     root_path: PathBuf,
+    sandbox: Arc<Sandbox>,
 }
 
 /// Maximum wall-clock seconds a skill script subprocess may run before
@@ -209,10 +214,13 @@ impl ToolHandler for SkillScriptHandler {
             })
             .unwrap_or_default();
 
-        // The script runs in its own process group with a cleared environment; a
-        // timeout or a stopped turn kills the whole group, and output is bounded.
+        // The script runs confined in its own process group with an empty
+        // environment, reading but not writing its package; a timeout or a
+        // stopped turn kills the whole group, and output is bounded.
+        let confinement = self.sandbox.script_confinement(&self.root_path).map_err(NoToolEffect::new)?;
+        let invocation = Invocation::Exec { path: &self.script_path, args: &args };
         let output = crate::tools::process::run_program(
-            crate::tools::process::Program::Isolated { path: &self.script_path, args: &args },
+            Program { invocation, confinement },
             &self.root_path,
             std::time::Duration::from_secs(SKILL_SCRIPT_TIMEOUT_SECS),
             || context.stopped(),
@@ -250,6 +258,55 @@ mod tests {
         assert_eq!(report.packages[0].name, "Demo");
         assert_eq!(report.packages[0].scripts.len(), 1);
     }
+
+    /// A skill script runs from its package in the protected skills directory: it
+    /// reads its package, writes nothing there, reads no other package, and gets
+    /// none of the daemon's environment. Without sandbox-exec it does not run.
+    #[tokio::test]
+    async fn a_skill_script_runs_confined_to_reading_its_own_package() {
+        use crate::tools::confinement::ProcessPolicy;
+        use crate::tools::sandbox::{ProtectedPath, Protection, SandboxLimits};
+        let tmp = tempfile::tempdir().unwrap();
+        let skills = tmp.path().join("skills");
+        let package = skills.join("demo");
+        std::fs::create_dir_all(package.join("scripts")).unwrap();
+        std::fs::create_dir_all(skills.join("other")).unwrap();
+        std::fs::write(package.join("SKILL.md"), "---\nname: Demo\n---\nbody").unwrap();
+        std::fs::write(skills.join("other/SKILL.md"), "other skill").unwrap();
+        let script = package.join("scripts/probe.sh");
+        std::fs::write(&script, "#!/bin/sh\nhead -1 SKILL.md\nenv\ncat ../other/SKILL.md\ntouch written\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let report = load_skill_roots(&[skills.to_string_lossy().to_string()]);
+        let protected = [ProtectedPath::new(&skills, Protection::DaemonOwned)];
+        let scope = FeatureScopeId::new(11);
+        let features = crate::features::standard_snapshot();
+        let context = ToolInvocationContext::new(scope, &features);
+        let run = |policy: ProcessPolicy| {
+            let sandbox = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &protected, policy).unwrap();
+            let registry = ToolRegistry::new();
+            let registrations = register_skill_tools(&report.packages, &registry, scope, &sandbox).unwrap();
+            let snapshot = registry.snapshot(scope, &features);
+            let name = crate::tools::registry::extension_tool_name("skill", &["demo", "probe"]);
+            let context = &context;
+            async move {
+                let result = snapshot.execute(&name, &serde_json::json!({}), context).await;
+                drop(registrations);
+                result
+            }
+        };
+
+        let result = run(ProcessPolicy::default()).await;
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(result.output["stdout"].as_str().unwrap().lines().next(), Some("---"));
+        assert!(!result.output["stdout"].as_str().unwrap().contains("HOME="), "{}", result.output);
+        let stderr = result.output["stderr"].as_str().unwrap();
+        assert!(stderr.contains("../other/SKILL.md: Operation not permitted") && stderr.contains("written: Operation not permitted"), "{stderr}");
+        assert!(!package.join("written").exists());
+
+        let unconfined = run(ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await).await;
+        assert_eq!(unconfined.error.as_deref(), Some("process confinement unavailable"));
+        assert_eq!(unconfined.outcome, miumiu_core::tool::ToolOutcome::FailedNoEffect);
+    }
 }
 
 use crate::features::FeatureScopeId;
@@ -258,8 +315,9 @@ pub fn register_skill_tools(
     packages: &[SkillPackage],
     registry: &ToolRegistry,
     scope: FeatureScopeId,
+    sandbox: &Arc<Sandbox>,
 ) -> anyhow::Result<Vec<ToolRegistration>> {
-    script_tools(packages)
+    script_tools(packages, sandbox)
         .into_iter()
         .map(|t| registry.register_scoped(scope, t))
         .collect()

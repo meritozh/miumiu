@@ -1,6 +1,8 @@
 //! A child process owns its Unix process group until its leader is reaped: on exit,
 //! timeout or revocation the whole group is terminated, so no descendant outlives the
-//! call, and captured output is bounded.
+//! call, and captured output is bounded. Every child runs confined (`sandbox-exec`),
+//! with only the environment its confinement gives it.
+use crate::tools::confinement::Confinement;
 use nix::{
     sys::signal::{killpg, Signal},
     unistd::Pid,
@@ -112,33 +114,39 @@ impl Drop for Group {
     }
 }
 
-/// What to run: a shell command line, or a program with arguments and a cleared
-/// environment (for code that must not see the daemon's environment).
-pub enum Program<'a> {
+/// What to run and the confinement it runs under.
+pub struct Program<'a> {
+    pub invocation: Invocation<'a>,
+    pub confinement: Confinement,
+}
+
+/// A shell command line, run by `/bin/sh -lc`, or a program with arguments.
+pub enum Invocation<'a> {
     Shell(&'a str),
-    Isolated { path: &'a Path, args: &'a [String] },
+    Exec { path: &'a Path, args: &'a [String] },
 }
 
 impl Program<'_> {
     fn command(&self) -> Command {
-        match self {
-            Program::Shell(line) => {
-                let mut command = Command::new("/bin/sh");
+        match &self.invocation {
+            Invocation::Shell(line) => {
+                let mut command = self.confinement.command("/bin/sh");
                 command.arg("-lc").arg(line);
                 command
             }
-            Program::Isolated { path, args } => {
-                let mut command = Command::new(path);
-                command.args(args.iter()).env_clear();
+            Invocation::Exec { path, args } => {
+                let mut command = self.confinement.command(path);
+                command.args(args.iter());
                 command
             }
         }
     }
 
+    /// What was run, as its caller asked for it: the launcher and profile stay out.
     fn label(&self) -> String {
-        match self {
-            Program::Shell(line) => (*line).to_owned(),
-            Program::Isolated { path, args } => std::iter::once(path.display().to_string())
+        match &self.invocation {
+            Invocation::Shell(line) => (*line).to_owned(),
+            Invocation::Exec { path, args } => std::iter::once(path.display().to_string())
                 .chain(args.iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" "),
@@ -148,11 +156,12 @@ impl Program<'_> {
 
 pub async fn run(
     command: &str,
+    confinement: Confinement,
     cwd: &Path,
     timeout: Duration,
     stopped: impl Fn() -> bool,
 ) -> anyhow::Result<serde_json::Value> {
-    run_program(Program::Shell(command), cwd, timeout, stopped).await
+    run_program(Program { invocation: Invocation::Shell(command), confinement }, cwd, timeout, stopped).await
 }
 
 /// Runs `program` to completion; a timeout or revocation is an error.
@@ -171,12 +180,14 @@ pub async fn run_program(
 
 pub async fn run_observed(
     command: &str,
+    confinement: Confinement,
     cwd: &Path,
     timeout: Duration,
     stopped: impl Fn() -> bool,
     started: impl FnOnce(i32) -> anyhow::Result<()>,
 ) -> anyhow::Result<serde_json::Value> {
-    run_spawned(Program::Shell(command), cwd, timeout, stopped, started).await
+    let program = Program { invocation: Invocation::Shell(command), confinement };
+    run_spawned(program, cwd, timeout, stopped, started).await
 }
 
 async fn run_spawned(
@@ -265,11 +276,18 @@ async fn run_spawned(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::sandbox::Sandbox;
+
+    fn shell(dir: &Path) -> Confinement {
+        Sandbox::new(dir.to_path_buf(), Default::default()).unwrap().shell_confinement(None).unwrap()
+    }
+
     #[tokio::test]
     async fn b1_drains_both_pipes_and_reaps_a_stubborn_child_group() {
         let d = tempfile::tempdir().unwrap();
         let output = run(
             "head -c 300000 /dev/zero; head -c 400000 /dev/zero >&2",
+            shell(d.path()),
             d.path(),
             Duration::from_secs(5),
             || false,
@@ -282,6 +300,7 @@ mod tests {
         assert!(output["stdout"].as_str().unwrap().len() <= RETAIN_BYTES + 32);
         let output = run_observed(
             "trap '' TERM; sleep 15 & echo $! > child; wait",
+            shell(d.path()),
             d.path(),
             Duration::from_secs(1),
             || false,
@@ -291,6 +310,7 @@ mod tests {
         .unwrap();
         assert_eq!(output["stop_reason"], "timed out");
         assert_eq!(output["leader_reaped"], true);
+        assert_eq!(output["command"], "trap '' TERM; sleep 15 & echo $! > child; wait");
         let pid = std::fs::read_to_string(d.path().join("child"))
             .unwrap()
             .trim()
@@ -306,22 +326,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_isolated_program_gets_no_daemon_environment_and_is_killed_on_timeout() {
+    async fn a_script_gets_no_daemon_environment_and_is_killed_on_timeout() {
         let d = tempfile::tempdir().unwrap();
         let script = d.path().join("probe.sh");
         std::fs::write(&script, "#!/bin/sh\nenv\nsleep 15 & echo $! > child\nwait\n").unwrap();
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         // SAFETY: test-only; the variable is unique to this test.
         unsafe { std::env::set_var("MIUMIU_TEST_SECRET_KEY", "sk-secret") };
-        let error = run_program(Program::Isolated { path: &script, args: &[] }, d.path(), Duration::from_secs(1), || false)
+        let sandbox = Sandbox::new(d.path().to_path_buf(), Default::default()).unwrap();
+        let program = |path, args| Program { invocation: Invocation::Exec { path, args }, confinement: sandbox.script_confinement(d.path()).unwrap() };
+        let error = run_program(program(&script, &[]), d.path(), Duration::from_secs(1), || false)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error}");
         let pid = std::fs::read_to_string(d.path().join("child")).unwrap().trim().parse().unwrap();
         for _ in 0..50 {
             if nix::sys::signal::kill(Pid::from_raw(pid), None) == Err(nix::errno::Errno::ESRCH) {
-                let output = run_program(Program::Isolated { path: Path::new("/usr/bin/env"), args: &[] }, d.path(), Duration::from_secs(5), || false).await.unwrap();
-                assert!(!output["stdout"].as_str().unwrap().contains("sk-secret"));
+                let output = run_program(program(Path::new("/usr/bin/env"), &[]), d.path(), Duration::from_secs(5), || false).await.unwrap();
+                assert_eq!(output["stdout"], "");
+                assert_eq!(output["command"], "/usr/bin/env");
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

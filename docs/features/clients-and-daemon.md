@@ -60,6 +60,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   "harnessAdvisor": false,
   "disabledHarnesses": [],
   "maxRuntimeMode": "full-access",
+  "shellEnv": [],
   "shadowPlannerEnabled": false,
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
@@ -75,6 +76,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 
 - `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
 - `maxRuntimeMode`（默认 `full-access`，可取 `approval-required`、`auto-accept-edits`、`auto`）是任何 harness 尝试的运行模式上限：要求更宽模式的轮次与 Work 回合被拒绝，没有要求的降到它；每次派发都按当前的值重新检查。
+- `shellEnv`（默认空）列出 shell 另外从 daemon 继承的环境变量名，例如 `["GITHUB_TOKEN"]`；每项必须是变量名（字母、数字与 `_`，不以数字开头），加载配置时校验，修改后需重启 daemon。除此之外 shell 只继承 `HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`LANG`、`LC_*`、`TERM`、`TMPDIR` 与 `SSH_AUTH_SOCK`。shell 以登录 shell（`/bin/sh -lc`）运行，你的 profile 文件里导出的变量不受这份名单限制。
 - `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
   - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
@@ -102,7 +104,8 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   }
   ```
 
-- 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude` 与文件 `~/.claude.json`、`~/.netrc`。shell 工具目前不受此限制，见 [H 线设计](../plans/2026-12-h-line.md) §3.8（第 10 步）。
+- 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude` 与文件 `~/.claude.json`、`~/.netrc`。
+- shell、编码 Work 的 shell 与 skill 脚本在 macOS 的 `sandbox-exec` 下运行，它们与它们拉起的子进程同样读写不了这些路径，经符号链接也一样；只有 `~/.ssh` 可读不可写，SSH 的 Git 要用它（私钥因此可读）。编码 Work 的 shell 可以读写它自己在数据目录里的 worktree，skill 脚本可以读、不能写它自己的技能包目录。skill 脚本不继承任何环境变量。daemon 启动时试跑一次 `sandbox-exec`；它不能用时不提供 `shell` 工具，skill 脚本与编码 Work 的 shell 以 `process confinement unavailable` 拒绝执行，不退回不受约束的执行。`gh`、`docker`、`kubectl` 等工具自己的令牌目录不在列表里，shell 照常能用它们。
 
 ## 直接调用工具
 

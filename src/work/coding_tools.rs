@@ -342,10 +342,16 @@ impl Bound {
                 )
             }
             Kind::Shell => {
+                // The worktree lies in the data root, so its shell opens it.
+                let confinement = self
+                    .runtime
+                    .sandbox()
+                    .shell_confinement(Some(&self.env.directory))
+                    .map_err(NoToolEffect::new)?;
                 self.runtime
                     .store
                     .mark_external_write(binding.work_id, binding.cycle_no)?;
-                self.shell(&env, &key, args, executor, stopped)
+                self.shell(&env, &key, args, confinement, executor, stopped)
             }
             Kind::Evidence => self.freeze(&env, &key),
             _ => unreachable!("reads have no effect intent"),
@@ -361,6 +367,7 @@ impl Bound {
         env: &EnvironmentRecord,
         key: &str,
         args: &Value,
+        confinement: crate::tools::confinement::Confinement,
         executor: &tokio::runtime::Handle,
         stopped: impl Fn() -> bool,
     ) -> anyhow::Result<Value> {
@@ -379,6 +386,7 @@ impl Bound {
         );
         let mut output = executor.block_on(crate::tools::process::run_observed(
             command,
+            confinement,
             &self.env.directory,
             timeout,
             stopped,

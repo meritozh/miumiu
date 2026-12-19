@@ -890,6 +890,54 @@ mod b1 {
         assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
     }
 
+    /// A coding Work's worktree lies in the daemon's data root, which its shell is
+    /// otherwise kept out of: the shell opens the worktree, so Git and writes work
+    /// there, while the rest of the data root can be neither read nor listed.
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coding_shell_works_in_its_worktree_and_reaches_nothing_else_of_the_data_root() {
+        use crate::runtime::execution::ExecutionHandle;
+        use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
+        use crate::tools::types::ToolInvocationContext;
+        let mut f = Fixture::new();
+        let data = f.dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("config.json"), "api-key").unwrap();
+        let protected = [ProtectedPath::new(&data, Protection::DaemonOwned)];
+        let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &protected, Default::default()).unwrap();
+        f.work = WorkRuntime::with_options(
+            f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
+            sandbox, data.join("work-environments"), Some(crate::features::standard_snapshot()),
+        ).unwrap();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        let (id, project) = coding(&rt, &f, &r, true);
+        let env = rt.prepare_environment(id, &project).unwrap();
+        assert!(env.directory.starts_with(data.canonicalize().unwrap()));
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = execution_tests::reserve(&f, id);
+        let registry = ToolRegistry::new();
+        let grants = crate::work::coding_tools::assemble(&rt, &input, &project).unwrap();
+        let start = execution_tests::claim(&f, &registry, input, grants);
+        let _ctx = execution_tests::deliver(&f, &start).await;
+        let root = start.scope.handle();
+        async fn shell(reg: &ToolRegistry, h: &ExecutionHandle, id: &str, command: &str) -> serde_json::Value {
+            let inv = ToolInvocationContext::new(h.scope(), h.features()).with_execution(Some(h.clone())).with_run(h.run().clone()).with_invocation_id(id);
+            let res = reg.execution_snapshot(h).execute("shell", &json!({"command": command}), &inv).await;
+            assert!(res.success, "{:?}", res.error);
+            res.output
+        }
+        let worked = shell(&registry, &root, "work", "cd . && realpath . && git status --porcelain && printf changed > value.txt && git diff --stat").await;
+        assert_eq!(worked["success"], true, "{worked}");
+        assert!(worked["stdout"].as_str().unwrap().contains("value.txt | 2 +-"), "{worked}");
+        assert_eq!(fs::read_to_string(env.directory.join("value.txt")).unwrap(), "changed");
+        for (id, denied) in [("config", "cat ../../config.json"), ("list", "ls .."), ("data", "ls ../..")] {
+            let output = shell(&registry, &root, id, denied).await;
+            assert_eq!(output["success"], false, "{denied}: {output}");
+            assert!(output["stderr"].as_str().unwrap().contains("Operation not permitted"), "{denied}: {output}");
+        }
+    }
+
     /// A coding Work round runs at auto-accept-edits when its spec names no
     /// mode, sees its own shell and runs it in its worktree without asking:
     /// granting ExecuteShell is the owner's standing consent (O1), and every
