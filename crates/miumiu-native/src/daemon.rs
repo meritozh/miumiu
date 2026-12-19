@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use base64::Engine;
 use futures::StreamExt;
+use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution};
 use miumiu_contracts::session::{
     extract_turn_artifacts, mime_type_for_path, ArtifactRef, AttachmentRef, ConversationTurnRecord,
 };
@@ -13,7 +14,7 @@ pub use miumiu_contracts::daemon::{
     path_segment, sse_fields, SetupProviderOption, SseDecoder, DAEMON_API_VERSION,
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -188,6 +189,38 @@ impl DaemonHttpClient {
         }
         let resp = req.send().await?;
         decode_json_response(resp).await
+    }
+
+    /// Sends `body` and reads the reply as `T`: both shapes the daemon takes
+    /// from miumiu-contracts, so a reply that drifted from them fails here.
+    async fn exchange<B: Serialize + ?Sized, T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> anyhow::Result<T> {
+        let mut req = self.authorize(self.http.request(method, self.url(path)));
+        if let Some(body) = body {
+            req = req.json(body);
+        }
+        let reply = decode_json_response(req.send().await?).await?;
+        serde_json::from_value(reply).with_context(|| format!("unexpected daemon reply to {path}"))
+    }
+
+    /// Everything that waits for the owner (`GET /v1/approvals`).
+    pub(crate) async fn approvals(&self) -> anyhow::Result<ApprovalList> {
+        self.exchange::<(), _>(reqwest::Method::GET, "/v1/approvals", None).await
+    }
+
+    /// Answers the request `id` where it waits; the daemon replies with its
+    /// resolution, or refuses (HTTP 404) once it no longer waits.
+    pub(crate) async fn answer_approval(
+        &self,
+        id: &str,
+        answer: &ApprovalAnswer,
+    ) -> anyhow::Result<ApprovalResolution> {
+        let path = format!("/v1/approvals/{}", path_segment(id)?);
+        self.exchange(reqwest::Method::POST, &path, Some(answer)).await
     }
 
     pub(crate) async fn load_session(

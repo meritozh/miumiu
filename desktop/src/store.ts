@@ -2,9 +2,11 @@ import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
 import { httpStatus } from "./daemonError";
-import { progressed, toolEnded, toolStarted } from "./streamEvents";
+import { approvalRequested, approvalResolved, progressed, toolEnded, toolStarted } from "./streamEvents";
 import type {
   AppearanceMode,
+  ApprovalDecision,
+  ApprovalView,
   ArtifactRef,
   AttachmentRef,
   ChatSessionSummary,
@@ -170,6 +172,12 @@ export const copiedId = signal<string | null>(null);
 export const workspaceFiles = signal<string[]>([]);
 export const workspaceFileQuery = signal("");
 
+// Requests that wait for the owner, in every session: as `/v1/approvals` last listed them,
+// with the approval events since applied.
+export const approvals = signal<ApprovalView[]>([]);
+/** Requests whose answer is on its way, by id. */
+export const answeringApprovals = signal<Record<string, boolean>>({});
+
 // Derived selectors
 export const activeSession = computed<ChatSessionSummary | null>(() => {
   const sid = activeSessionId();
@@ -237,6 +245,23 @@ export const isStreamingActive = computed(
   () => streamingSessionId() !== null && streamingSessionId() === activeSessionId(),
 );
 
+/** The waiting requests the open session answers: its own and its child sessions'. */
+export const activeApprovals = computed(() =>
+  approvals().filter((waiting) => waiting.root_session_id === activeSessionId()),
+);
+
+/** How many requests wait for the owner, in every session. */
+export const pendingApprovalCount = computed(() => approvals().length);
+
+/** How many waiting requests each session answers, by session id. */
+export const pendingBySession = computed<Record<string, number>>(() => {
+  const counts: Record<string, number> = {};
+  for (const waiting of approvals()) {
+    counts[waiting.root_session_id] = (counts[waiting.root_session_id] ?? 0) + 1;
+  }
+  return counts;
+});
+
 export const sessionArtifacts = computed<ArtifactRef[]>(() => {
   const out: ArtifactRef[] = [];
   const seen = new Set<string>();
@@ -279,6 +304,7 @@ export const sessionRunActivity = computed<RunActivityRow[]>(() => {
 
 // Internal non-reactive tracking
 let sessionLoadSeq = 0;
+let approvalsLoadSeq = 0;
 let stopEventStream: (() => void) | null = null;
 let elapsedTimer: number | null = null;
 let copyResetTimer: number | null = null;
@@ -425,7 +451,15 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
         focusTopicId.set(ev.topic.topicId);
       }
     }
+  } else if (payload.event === "approval_requested") {
+    approvals.update((prev) => approvalRequested(prev, payload.value));
+  } else if (payload.event === "approval_resolved") {
+    approvals.update((prev) => approvalResolved(prev, payload.value));
+  } else if (payload.event === "approvals_changed") {
+    void loadApprovals();
   } else if (payload.event === "resync_required") {
+    // A stream that fell behind may have missed approval events too.
+    void loadApprovals();
     const sid = activeSessionId();
     if (sid) {
       void loadSessionView(sid);
@@ -436,6 +470,51 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
       void loadSessionView(conv.session_id);
     }
   }
+}
+
+/** Lists what waits for the owner now; only the latest read applies. */
+async function loadApprovals(): Promise<void> {
+  const seq = ++approvalsLoadSeq;
+  try {
+    const listed = await bridge.listApprovals();
+    if (seq === approvalsLoadSeq) approvals.set(listed.approvals ?? []);
+  } catch (err) {
+    if (seq === approvalsLoadSeq) showError(err);
+  }
+}
+
+/**
+ * Answers a waiting request by its id. One that no longer waits (answered elsewhere,
+ * expired, or its turn moved on) leaves the list, which is read again.
+ */
+export async function answerApproval(view: ApprovalView, decision: ApprovalDecision): Promise<void> {
+  if (answeringApprovals()[view.id]) return;
+  answeringApprovals.update((prev) => ({ ...prev, [view.id]: true }));
+  try {
+    const resolution = await bridge.answerApproval(view.id, decision);
+    approvals.update((prev) => approvalResolved(prev, resolution));
+  } catch (err) {
+    if (httpStatus(err) === 404) {
+      approvals.update((prev) => approvalResolved(prev, { id: view.id }));
+      showError(t("approvals.noLongerWaits"));
+      void loadApprovals();
+    } else {
+      showError(err);
+    }
+  } finally {
+    answeringApprovals.update((prev) => {
+      const { [view.id]: _done, ...rest } = prev;
+      return rest;
+    });
+  }
+}
+
+/** Opens a listed session with a request waiting in it, another than the open one first. */
+export async function openPendingSession(): Promise<void> {
+  const listed = new Set(sessions().map((s) => s.session_id));
+  const waiting = approvals().filter((a) => listed.has(a.root_session_id));
+  const next = waiting.find((a) => a.root_session_id !== activeSessionId()) ?? waiting[0];
+  if (next) await selectSession(next.root_session_id);
 }
 
 async function loadSessionTopics(sessionId: string): Promise<void> {
@@ -546,8 +625,9 @@ export async function connectAndLoadWorkspace(): Promise<void> {
   if (initialSessionId) {
     stopEventStream?.();
     stopEventStream = bridge.subscribeEvents(initialSessionId, handleRuntimeBridgeEvent);
-    await loadSessionView(initialSessionId);
   }
+  void loadApprovals();
+  if (initialSessionId) await loadSessionView(initialSessionId);
 }
 
 async function finishOnboarding(action: () => Promise<void>): Promise<void> {
@@ -813,6 +893,12 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
       break;
     case "progress":
       streamingTools.update((prev) => progressed(prev, ev.data));
+      break;
+    case "approval_requested":
+      approvals.update((prev) => approvalRequested(prev, ev.data));
+      break;
+    case "approval_resolved":
+      approvals.update((prev) => approvalResolved(prev, ev.data));
       break;
     case "error":
       showError(

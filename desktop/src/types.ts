@@ -332,6 +332,56 @@ export interface LoadSessionResponse {
   expiredAtTs?: number | null;
 }
 
+// Approvals, as `miumiu-contracts` (`approval.rs`, `permission.rs`, `harness.rs`) serializes
+// them: their keys are snake_case.
+
+/** The owner's answer to a request that waits. */
+export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
+
+/** What an attempt's request is about. */
+export type RequestKind = "command" | "file-change" | "permission";
+
+/** One attempt of a run, at the fence it was dispatched at. */
+export interface AttemptKey {
+  run_id: string;
+  attempt_id: string;
+  fence: number;
+}
+
+/** Where a request waits: an effect of a running attempt, or a graph run at an approval node. */
+export type ApprovalSource =
+  | {
+      source: "attempt";
+      key: AttemptKey;
+      approval_id: string;
+      kind: RequestKind;
+      /** The Work whose round the attempt runs. */
+      work_id?: string | null;
+      expires_at_ms: number;
+    }
+  | { source: "graph"; run_id: string; node_id: string };
+
+/** One request waiting for the owner, answered by its `id`. */
+export type ApprovalView = {
+  id: string;
+  /** The session it is answered in: its streams carry its events. */
+  root_session_id: string;
+  session_id: string;
+  description: string;
+} & ApprovalSource;
+
+/** A request that no longer waits; `decision` is absent when it ended unanswered. */
+export interface ApprovalResolution {
+  id: string;
+  root_session_id: string;
+  session_id: string;
+  decision?: ApprovalDecision | null;
+}
+
+export interface ApprovalList {
+  approvals: ApprovalView[];
+}
+
 export interface ChatStreamEvent {
   type:
     | "request_started"
@@ -341,6 +391,8 @@ export interface ChatStreamEvent {
     | "progress"
     | "tool_start"
     | "tool_end"
+    | "approval_requested"
+    | "approval_resolved"
     | "done"
     | "error";
   sessionId: string;
@@ -358,6 +410,9 @@ export type DaemonEventPayload =
   | { event: "topic_updated"; value: TopicUpdatedEvent }
   | { event: "projects_changed"; value: ProjectRecord[] }
   | { event: "sessions_changed"; value: ChatSessionSummary[] }
+  | { event: "approval_requested"; value: ApprovalView }
+  | { event: "approval_resolved"; value: ApprovalResolution }
+  | { event: "approvals_changed" }
   | { event: "resync_required" }
   | { event: string; value?: unknown };
 

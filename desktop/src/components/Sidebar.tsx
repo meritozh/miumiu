@@ -6,6 +6,9 @@ import {
   chatsExpanded,
   createNewChat,
   isProjectExpanded,
+  openPendingSession,
+  pendingBySession,
+  pendingApprovalCount,
   projectModal,
   projects,
   mainPanel,
@@ -52,6 +55,16 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       >
         {props.session.title || t("session.untitled")}
       </Text>
+      <If when={pendingBySession()[props.session.session_id]}>
+        {(count) => (
+          <Text
+            testID={`session-pending-${props.session.session_id}`}
+            class={`text-[11px] font-semibold pl-2 ${isSelected() ? "text-white" : "text-primary"}`}
+          >
+            {t("sidebar.sessionPending", { count: count() })}
+          </Text>
+        )}
+      </If>
       <If when={Boolean(props.session.expired_at_ts)}>
         <Text
           testID={`session-expired-${props.session.session_id}`}
@@ -191,6 +204,20 @@ export function Sidebar() {
       </Scroll>
 
       <View class="px-2.5 py-3 border-t border-sidebar-border/60 gap-0.5">
+        <If when={pendingApprovalCount() > 0}>
+          <View
+            testID="sidebar-pending"
+            role="button"
+            accessibilityLabel={t("sidebar.pendingA11y", { count: pendingApprovalCount() })}
+            class="flex-row items-center justify-between rounded-lg px-2.5 py-2 hover:bg-sidebar-accent active:bg-sidebar-accent"
+            onPress={() => void openPendingSession()}
+          >
+            <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.pending")}</Text>
+            <Text testID="sidebar-pending-count" class="text-[12px] font-semibold text-primary">
+              {String(pendingApprovalCount())}
+            </Text>
+          </View>
+        </If>
         <View
           testID="memories-btn"
           role="button"

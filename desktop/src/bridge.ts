@@ -1,5 +1,8 @@
 import { MiuMiuNative } from "miumiu/native";
 import type {
+  ApprovalDecision,
+  ApprovalList,
+  ApprovalResolution,
   AttachmentRef,
   ChatSessionSummary,
   ChatStreamEvent,
@@ -219,6 +222,18 @@ export const bridge = {
 
   updateSettings(payload: UpdateSettingsRequest): Promise<UpdateSettingsResponse> {
     return api("POST", "/v1/settings", payload);
+  },
+
+  /** Everything that waits for the owner, in every session. */
+  async listApprovals(): Promise<ApprovalList> {
+    return parseJson<ApprovalList>(await MiuMiuNative.listApprovals());
+  },
+
+  /** Answers a waiting request by its id; refused with HTTP 404 once it no longer waits. */
+  async answerApproval(id: string, decision: ApprovalDecision): Promise<ApprovalResolution> {
+    return parseJson<ApprovalResolution>(
+      await MiuMiuNative.answerApproval(id, JSON.stringify({ decision })),
+    );
   },
 
   subscribeEvents(

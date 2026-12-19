@@ -73,10 +73,28 @@ sidebar:
   settings: "Settings"
   untitledChatA11y: "Untitled Chat"
   expired: "Expired"
+  pending: "Pending"
+  pendingA11y: "Requests waiting for you: %{count}. Open a chat that has one."
+  sessionPending: "%{count} waiting"
   project:
     toggle: "Toggle project %{name}"
     newChat: "New chat in %{name}"
     edit: "Edit project %{name}"
+
+approvals:
+  kind:
+    command: "Run a command"
+    fileChange: "Change files"
+    permission: "Grant a permission"
+    graphStep: "Approve this step"
+  answer:
+    accept: "Accept"
+    acceptForSession: "Accept for this session"
+    decline: "Decline"
+    cancel: "Cancel this turn"
+  waitsUntil: "Waits until %{time}"
+  work: "For Work %{id}"
+  noLongerWaits: "This request no longer waits: it was answered elsewhere or it expired."
 
 topBar:
   showSidebar: "Show sidebar"

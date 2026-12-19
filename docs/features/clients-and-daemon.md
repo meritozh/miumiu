@@ -135,6 +135,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
   - 用户气泡右对齐，支持图片与本地文件附件，提供 `Reply`、`Edit`（`TruncateFrom` 并重提）与 `Copy`。
   - 助手回复左对齐，提供可折叠的 `Worked for Xs >` 思考/工具摘要、流式 Markdown 渲染、可点击的文件产物标签（调用系统打开）、圆角图片预览卡、`Copy`、`Fork` 与 `Reply to topic`。
   - 每轮展示简洁 `Topic` 标签（点击按话题过滤视图），工作通知卡支持点击 `Reply to topic`。
+- **审批**：轮次等你回答时，对话末尾出现审批卡片：写明要做什么（运行命令、修改文件、授予权限，或图的「确认这一步」）、请求的描述与等到几点（之后按拒绝处理），按钮「同意 / 本会话内同意 / 拒绝 / 取消本轮」，图的审批步骤只有「同意 / 拒绝」。卡片按 `/v1/approvals` 的 `id` 回答，在别处（CLI、另一个窗口）回答过或已过期的请求，回答时提示它已不再等待并消失。会话的卡片是根会话为它的那些（子会话的审批也在这里）；启动时读一次 `/v1/approvals`，之后按会话流与聊天流上的 `approval_requested`、`approval_resolved` 增减，收到 `approvals_changed` 或 `resync_required` 时重读。侧边栏底部的「待处理」显示所有会话里等你回答的请求数（没有时不显示），点它打开有请求的对话；有请求的会话在列表里标出个数。Work 回合的审批在 Work 自己的会话里，那个会话不在侧边栏里，只计入总数，用 `miumiu approvals` 与 `miumiu approve` 回答。
 - **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。
 - **右侧 Inspector 抽屉**：默认收起，可从右上角切换展开，包含：
   - **Topics**：通过 SSE `topic_updated` 实时更新，显示状态（`Active` / `Needs reply` / `Suspended` / `Resolved`）、待决关注与关联 `Work`，支持过滤、定向回复、挂起/恢复及单话题工作区覆盖。

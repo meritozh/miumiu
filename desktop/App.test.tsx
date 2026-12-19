@@ -21,6 +21,8 @@ interface StubOptions {
   language?: "system" | "zh" | "en";
   /** The system's locale the app opens in (default `en-US`, as `nsh test` opens it). */
   locale?: string;
+  /** What `/v1/approvals` lists, as miumiu-contracts' `ApprovalView` serializes it. */
+  approvals?: Record<string, unknown>[];
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -54,6 +56,8 @@ function createNativeStubs(opts: StubOptions) {
   }[] = [];
   const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
   const purgeDigests: string[] = [];
+  let waiting = [...(opts.approvals ?? [])];
+  const approvalAnswers: { id: string; decision: string }[] = [];
   const loadedSessions: string[] = [];
   const memoryRequests: { method: string; path: string; body: Record<string, unknown> }[] = [];
   const memory = (id: string, memoryClass: string, origin: string, text: string, revision: number) => ({
@@ -293,6 +297,16 @@ function createNativeStubs(opts: StubOptions) {
         // argument arrives as null and cannot be called: live events cannot be pushed here.
         "MiuMiuNative.subscribeEvents": () => null,
         "MiuMiuNative.readImageDataUrl": () => null,
+        "MiuMiuNative.listApprovals": () => JSON.stringify({ approvals: waiting }),
+        "MiuMiuNative.answerApproval": (id: string, answerJson: string) => {
+          const { decision } = JSON.parse(answerJson) as { decision: string };
+          approvalAnswers.push({ id, decision });
+          const answered = waiting.find((a) => a.id === id);
+          if (!answered) throw new Error(`HTTP 404: approval ${id} no longer waits`);
+          waiting = waiting.filter((a) => a.id !== id);
+          const { root_session_id, session_id } = answered;
+          return JSON.stringify({ id, root_session_id, session_id, decision });
+        },
         "MiuMiuNative.sendMessage": (sessionId: string, payloadJson: string) => {
           const payload = JSON.parse(payloadJson) as {
             text: string;
@@ -314,6 +328,11 @@ function createNativeStubs(opts: StubOptions) {
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
     getSettingsUpdates: () => settingsUpdates,
+    getApprovalAnswers: () => approvalAnswers,
+    /** The request is answered elsewhere (the CLI): it no longer waits. */
+    answerElsewhere: (id: string) => {
+      waiting = waiting.filter((a) => a.id !== id);
+    },
     /** Someone else rewrites a memory: the revision the app holds is stale. */
     reviseMemoryElsewhere: (id: string) => {
       const target = memories.find((m) => m.id === id);
@@ -781,4 +800,89 @@ test("a language chosen in English stays English on a Chinese system", async () 
   expect(app.texts()).toContain("New Chat");
   expect(app.texts()).toContain("Settings");
   expect(app.texts()).not.toContain("设置");
+});
+
+// Requests as miumiu-contracts' `ApprovalView` serializes them (approval.rs).
+const commandRequest = (id: string, session: string, description: string) => ({
+  id,
+  root_session_id: session,
+  session_id: session,
+  description,
+  source: "attempt",
+  key: { run_id: `run-${id}`, attempt_id: "a-1", fence: 1 },
+  approval_id: `call-${id}`,
+  kind: "command",
+  expires_at_ms: new Date(2026, 11, 20, 14, 7).getTime(),
+});
+const otherChat = {
+  session_id: "sess-2",
+  title: "Trip",
+  preview: "",
+  source: "chat",
+  status: "idle",
+  turn_count: 1,
+  created_at_ts: 0,
+  updated_at_ts: 0,
+  project_id: null,
+};
+
+test("the open session's requests show as cards answered by their id, and the sidebar counts them all", async () => {
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    extraSessions: [otherChat],
+    approvals: [
+      commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test"),
+      { id: "bbbbbbbbbbb2", root_session_id: "sess-1", session_id: "sess-1", description: "Ship it?", source: "graph", run_id: "g-1", node_id: "ask" },
+      commandRequest("ccccccccccc3", "sess-2", "shell · rm -rf build"),
+    ],
+  });
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  expect(app.texts()).toContain("Run a command");
+  expect(app.texts()).toContain("shell · cargo test");
+  expect(app.texts()).toContain("Waits until 2:07 PM");
+  expect(app.shows("id:approval-card-ccccccccccc3")).toBe(false);
+  // The count is the only text that is a bare number.
+  expect(app.texts()).toContain("3");
+  expect(app.texts()).toContain("2 waiting");
+  expect(app.texts()).toContain("1 waiting");
+  // A graph's approval step takes only accept or decline.
+  expect(app.shows("id:approval-accept-bbbbbbbbbbb2")).toBe(true);
+  expect(app.shows("id:approval-acceptForSession-bbbbbbbbbbb2")).toBe(false);
+  expect(app.shows("id:approval-cancel-bbbbbbbbbbb2")).toBe(false);
+
+  await app.press("id:approval-acceptForSession-aaaaaaaaaaa1");
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1", { state: "gone" });
+  await app.press("id:approval-decline-bbbbbbbbbbb2");
+  await app.waitFor("id:approval-cards", { state: "gone" });
+  expect(stubs.getApprovalAnswers()).toEqual([
+    { id: "aaaaaaaaaaa1", decision: "acceptForSession" },
+    { id: "bbbbbbbbbbb2", decision: "decline" },
+  ]);
+  expect(app.texts()).toContain("1");
+  expect(app.texts()).not.toContain("3");
+  expect(app.shows("id:session-pending-sess-1")).toBe(false);
+
+  // The sidebar's pending row opens the session the last one waits in.
+  await app.press("id:sidebar-pending");
+  await app.waitFor("id:approval-card-ccccccccccc3");
+  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-2");
+
+  // Answered elsewhere meanwhile: the card goes, and the app says why.
+  stubs.answerElsewhere("ccccccccccc3");
+  await app.press("id:approval-cancel-ccccccccccc3");
+  await app.waitFor("This request no longer waits: it was answered elsewhere or it expired.");
+  expect(app.shows("id:approval-card-ccccccccccc3")).toBe(false);
+  expect(app.shows("id:sidebar-pending")).toBe(false);
+});
+
+test("on a Chinese system a request's card and the pending count are in Chinese", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    locale: "zh-CN",
+    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
+  });
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  for (const text of ["运行命令", "等到 14:07", "同意", "本会话内同意", "拒绝", "取消本轮", "待处理", "1 待处理"]) {
+    expect(app.texts()).toContain(text);
+  }
 });

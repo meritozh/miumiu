@@ -13,7 +13,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream;
+use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView};
 use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
+use miumiu_contracts::harness::AttemptKey;
+use miumiu_contracts::permission::{ApprovalDecision, RequestKind};
 use miumiu_native::{DaemonConnection, DaemonHost, DesktopLanguage, LaunchState, SetupProviderOption};
 use nsh_core::geometry::{Edges, Points, size};
 use nsh_core::platform::{Environment, Idiom, Os};
@@ -112,6 +115,10 @@ struct MockDaemonState {
     purge_posts: Vec<String>,
     memories: Vec<Value>,
     memory_requests: Vec<String>,
+    /// What `/v1/approvals` lists, in miumiu-contracts' shape.
+    approvals: Vec<ApprovalView>,
+    /// The answers `POST /v1/approvals/{id}` took, decoded as `ApprovalAnswer`.
+    approval_answers: Vec<(String, ApprovalDecision)>,
 }
 
 impl MockDaemonState {
@@ -150,6 +157,8 @@ impl MockDaemonState {
                 memory_json("m2", "knowledge", "owner", "The Louvre is closed on Tuesdays"),
             ],
             memory_requests: vec![],
+            approvals: vec![],
+            approval_answers: vec![],
         }
     }
 
@@ -358,6 +367,40 @@ async fn clear_memories_handler(State(state): State<Arc<Mutex<MockDaemonState>>>
     Json(json!({ "forgotten": forgotten }))
 }
 
+/// A command an attempt of `session` asks the owner about.
+fn command_request(id: &str, session: &str, description: &str) -> ApprovalView {
+    ApprovalView {
+        id: id.into(),
+        root_session_id: session.into(),
+        session_id: session.into(),
+        description: description.into(),
+        source: ApprovalSource::Attempt {
+            key: AttemptKey { run_id: format!("run-{id}"), attempt_id: "a-1".into(), fence: 1 },
+            approval_id: format!("call-{id}"),
+            kind: RequestKind::Command,
+            work_id: None,
+            expires_at_ms: 4_102_444_800_000,
+        },
+    }
+}
+
+async fn list_approvals_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<ApprovalList> {
+    Json(ApprovalList { approvals: state.lock().unwrap().approvals.clone() })
+}
+
+/// As the daemon answers a request where it waits: the body must be an
+/// `ApprovalAnswer` (an unknown field is refused), and one that no longer
+/// waits is a 404.
+async fn answer_approval_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(id): AxumPath<String>, Json(answer): Json<ApprovalAnswer>) -> Response {
+    let mut s = state.lock().unwrap();
+    s.approval_answers.push((id.clone(), answer.decision));
+    let Some(at) = s.approvals.iter().position(|view| view.id == id) else {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("approval {id} no longer waits") }))).into_response();
+    };
+    let view = s.approvals.remove(at);
+    Json(ApprovalResolution { id, root_session_id: view.root_session_id, session_id: view.session_id, decision: Some(answer.decision) }).into_response()
+}
+
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
@@ -415,9 +458,11 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
     assert!(!prompt.is_empty(), "POST /chat missing message text: {req}");
     let attachments = req.get("attachments").cloned().unwrap_or_else(|| json!([]));
 
+    let asked = prompt.contains("needs approval").then(|| command_request("chatasked001", &session_id, "shell · make deploy"));
     let (run_id, reply_text) = {
         let mut s = state.lock().unwrap();
         s.chat_requests.push(req.clone());
+        s.approvals.extend(asked.clone());
         s.run_seq += 1;
         let run_id = format!("run-{}", s.run_seq);
         let ws = Path::new(&s.workspace_root);
@@ -441,12 +486,16 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
         (run_id, reply)
     };
 
-    let events: Vec<Result<Event, std::convert::Infallible>> = vec![
+    let mut events: Vec<Result<Event, std::convert::Infallible>> = vec![
         Ok(Event::default().event("turn_start").data(json!({ "runId": run_id }).to_string())),
         Ok(Event::default().event("reasoning").data("Planned landmarks, cafes, and Seine stroll.")),
+    ];
+    // As the daemon's chat stream carries the requests its turn asks.
+    events.extend(asked.map(|view| Ok(Event::default().event("approval_requested").data(serde_json::to_string(&view).unwrap()))));
+    events.extend([
         Ok(Event::default().event("text_delta").data(reply_text)),
         Ok(Event::default().event("done").data("[DONE]")),
-    ];
+    ]);
     let mut resp = Sse::new(stream::iter(events)).keep_alive(KeepAlive::default()).into_response();
     resp.headers_mut().insert("x-miumiu-request-id", axum::http::HeaderValue::from_str(&format!("req-{run_id}")).unwrap());
     resp
@@ -532,6 +581,8 @@ fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: i
         .route("/v1/models/chat-route", post(set_chat_route_handler))
         .route("/v1/workspace/files", get(workspace_files_handler))
         .route("/v1/events", get(events_handler))
+        .route("/v1/approvals", get(list_approvals_handler))
+        .route("/v1/approvals/{id}", post(answer_approval_handler))
         .layer(middleware::from_fn(verify_daemon_headers))
         .with_state(state.clone());
 
@@ -912,4 +963,59 @@ fn the_saved_language_shows_at_launch_and_the_setting_switches_it_through_the_na
     h.app.wait_until("language saved", Duration::from_secs(3), |_| h.state.lock().unwrap().language == DesktopLanguage::Zh).unwrap();
     let saved: Vec<Value> = h.state.lock().unwrap().settings_updates.iter().map(|u| u["language"].clone()).collect();
     assert_eq!(saved, [json!("en"), json!("zh")]);
+}
+
+#[test]
+fn approvals_from_either_stream_show_in_their_session_are_answered_by_id_and_counted() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+    h.app.wait_for("id:composer-input").unwrap();
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+
+    // A request of the open session, as its `/v1/events` stream announces it.
+    let asked = command_request("asked0000001", "sess-default", "shell · cargo test");
+    {
+        let mut s = h.state.lock().unwrap();
+        s.approvals.push(asked.clone());
+        s.push_event(1, json!({ "event": "approval_requested", "value": asked }));
+        s.push_event(2, json!({ "event": "approvals_changed" }));
+    }
+    h.app.wait_for("id:approval-card-asked0000001").unwrap();
+    assert!(h.app.screen().shows("shell · cargo test") && h.app.screen().matches("id:session-pending-sess-default").unwrap());
+    h.app.wait_for("id:sidebar-pending").unwrap();
+
+    h.app.press("id:approval-accept-asked0000001").unwrap();
+    h.app.wait_for_gone("id:approval-card-asked0000001", Duration::from_secs(3)).unwrap();
+    assert_eq!(h.state.lock().unwrap().approval_answers, [("asked0000001".to_owned(), ApprovalDecision::Accept)]);
+    h.app.wait_for_gone("id:sidebar-pending", Duration::from_secs(3)).unwrap();
+
+    // Another session's request: this stream only hears that the list changed.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.sessions.push(session_json("sess-other", "Other chat", "", 5, 1, Value::Null));
+        let listed = Value::Array(s.sessions.clone());
+        s.approvals.push(command_request("elsewhere001", "sess-other", "shell · ls"));
+        s.push_event(3, json!({ "event": "sessions_changed", "value": listed }));
+        s.push_event(4, json!({ "event": "approvals_changed" }));
+    }
+    h.app.wait_for("id:session-pending-sess-other").unwrap();
+    assert!(!h.app.screen().matches("id:approval-card-elsewhere001").unwrap());
+
+    // A turn's own request arrives on its `/chat` stream and stays until it is answered.
+    h.app.wait_type("id:composer-input", "Deploy it, this needs approval");
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_for("id:approval-card-chatasked001").unwrap();
+    h.app.wait_for("Worked for 9s").unwrap();
+    assert!(h.app.screen().matches("id:approval-card-chatasked001").unwrap());
+
+    // Answered elsewhere: its resolution takes it away.
+    {
+        let mut s = h.state.lock().unwrap();
+        let view = s.approvals.iter().position(|v| v.id == "chatasked001").map(|at| s.approvals.remove(at)).unwrap();
+        let resolution = ApprovalResolution { id: view.id, root_session_id: view.root_session_id, session_id: view.session_id, decision: Some(ApprovalDecision::Decline) };
+        s.push_event(5, json!({ "event": "approval_resolved", "value": resolution }));
+        s.push_event(6, json!({ "event": "approvals_changed" }));
+    }
+    h.app.wait_for_gone("id:approval-card-chatasked001", Duration::from_secs(3)).unwrap();
+    assert!(h.app.screen().matches("id:session-pending-sess-other").unwrap());
 }

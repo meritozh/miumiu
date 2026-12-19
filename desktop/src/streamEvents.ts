@@ -1,8 +1,10 @@
-import type { StreamingToolEntry } from "./types";
+import type { ApprovalView, StreamingToolEntry } from "./types";
 
-// Decoding of the daemon's chat stream events into the live "working" rows. Pure: the
-// store applies the result, and the message list words it. Field names follow src/daemon/presentation.rs (tool_start,
-// tool_end) and the chat SSE `progress` event in src/daemon/server.rs.
+// Decoding of the daemon's stream events into what the app shows: the live "working" rows
+// and the requests that wait for the owner. Pure: the store applies the result, and the
+// components word it. Field names follow src/daemon/presentation.rs (tool_start, tool_end),
+// the chat SSE `progress` event in src/daemon/server.rs, and miumiu-contracts' approval.rs
+// (`approval_requested`, `approval_resolved`, which both `/chat` and `/v1/events` carry).
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -58,4 +60,36 @@ export function progressed(rows: StreamingToolEntry[], data: unknown): Streaming
     failed: false,
   };
   return rows[rows.length - 1]?.id === "progress" ? [...rows.slice(0, -1), entry] : [...rows, entry];
+}
+
+/** The request an `approval_requested` event carries, when it has the shape `/v1/approvals` lists. */
+function approvalView(data: unknown): ApprovalView | null {
+  const obj = asRecord(data);
+  if (!obj || !text(obj, "id") || !text(obj, "root_session_id") || !text(obj, "session_id")) return null;
+  if (typeof obj.description !== "string") return null;
+  const located =
+    obj.source === "attempt"
+      ? asRecord(obj.key) !== null && text(obj, "approval_id") !== null && text(obj, "kind") !== null &&
+        typeof obj.expires_at_ms === "number"
+      : obj.source === "graph" && text(obj, "run_id") !== null && text(obj, "node_id") !== null;
+  return located ? (obj as unknown as ApprovalView) : null;
+}
+
+/**
+ * A request began waiting (`approval_requested`): listed once by its id, so the same event
+ * from both of the open session's streams lists it once. A malformed one changes nothing.
+ */
+export function approvalRequested(list: ApprovalView[], data: unknown): ApprovalView[] {
+  const view = approvalView(data);
+  if (!view) return list;
+  const at = list.findIndex((waiting) => waiting.id === view.id);
+  return at < 0 ? [...list, view] : list.map((waiting, i) => (i === at ? view : waiting));
+}
+
+/** A request no longer waits (`approval_resolved`, `{id, decision}`); one not listed changes nothing. */
+export function approvalResolved(list: ApprovalView[], data: unknown): ApprovalView[] {
+  const id = text(asRecord(data), "id");
+  return id !== null && list.some((waiting) => waiting.id === id)
+    ? list.filter((waiting) => waiting.id !== id)
+    : list;
 }

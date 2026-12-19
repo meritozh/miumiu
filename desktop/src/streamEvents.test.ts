@@ -1,5 +1,6 @@
 import { expect, test } from "nsh/test";
-import { progressed, toolEnded, toolStarted } from "./streamEvents";
+import { approvalRequested, approvalResolved, progressed, toolEnded, toolStarted } from "./streamEvents";
+import type { ApprovalView } from "./types";
 
 // Payload shapes as the daemon sends them (src/daemon/presentation.rs, chat SSE).
 const start = (id: string, name: string, args: Record<string, unknown>) => ({
@@ -38,4 +39,48 @@ test("progress shows the model step and replaces its own previous row", () => {
   rows = progressed(rows, { epoch: 0, modelIterations: 2, compactedMessages: 0, usage: {} });
   expect(rows.map((r) => [r.id, r.step])).toEqual([["progress", 2]]);
   expect(progressed(rows, "not an object")).toEqual(rows);
+});
+
+// Requests as miumiu-contracts' `ApprovalView` serializes them (approval.rs), and as both
+// `/chat` (`approval_requested` data) and `/v1/events` (the payload's `value`) carry them.
+const command = {
+  id: "1a2b3c4d5e6f",
+  root_session_id: "chat-1",
+  session_id: "chat-1",
+  description: "shell · cargo test",
+  source: "attempt",
+  key: { run_id: "run-1", attempt_id: "a-1", fence: 1 },
+  approval_id: "call-1",
+  kind: "command",
+  expires_at_ms: 9,
+};
+const step = {
+  id: "3c4d5e6f7a8b",
+  root_session_id: "chat-1",
+  session_id: "chat-1",
+  description: "Ship it?",
+  source: "graph",
+  run_id: "g-1",
+  node_id: "ask",
+};
+
+test("a request is listed once by its id, however many streams announce it", () => {
+  let list = approvalRequested([], command);
+  list = approvalRequested(list, step);
+  list = approvalRequested(list, command);
+  expect(list.map((a) => a.id)).toEqual(["1a2b3c4d5e6f", "3c4d5e6f7a8b"]);
+  const unchanged: ApprovalView[] = list;
+  for (const bad of [null, "x", { ...command, id: "" }, { ...command, source: "chat" }, { ...step, node_id: 3 }]) {
+    expect(approvalRequested(list, bad)).toBe(unchanged);
+  }
+});
+
+test("a resolution takes its request off the list, and one not listed changes nothing", () => {
+  const list = approvalRequested(approvalRequested([], command), step);
+  const resolved = approvalResolved(list, { id: "1a2b3c4d5e6f", root_session_id: "chat-1", session_id: "chat-1", decision: "accept" });
+  expect(resolved.map((a) => a.id)).toEqual(["3c4d5e6f7a8b"]);
+  // An expired request resolves without a decision.
+  expect(approvalResolved(resolved, { id: "3c4d5e6f7a8b", root_session_id: "chat-1", session_id: "chat-1" })).toEqual([]);
+  expect(approvalResolved(list, { id: "unknown" })).toBe(list);
+  expect(approvalResolved(list, "not an object")).toBe(list);
 });

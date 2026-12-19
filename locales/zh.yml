@@ -73,10 +73,28 @@ sidebar:
   settings: "设置"
   untitledChatA11y: "未命名对话"
   expired: "已过期"
+  pending: "待处理"
+  pendingA11y: "等你回答的请求：%{count} 个。打开有请求的对话。"
+  sessionPending: "%{count} 待处理"
   project:
     toggle: "展开或收起项目 %{name}"
     newChat: "在 %{name} 中新建对话"
     edit: "编辑项目 %{name}"
+
+approvals:
+  kind:
+    command: "运行命令"
+    fileChange: "修改文件"
+    permission: "授予权限"
+    graphStep: "确认这一步"
+  answer:
+    accept: "同意"
+    acceptForSession: "本会话内同意"
+    decline: "拒绝"
+    cancel: "取消本轮"
+  waitsUntil: "等到 %{time}"
+  work: "属于 Work %{id}"
+  noLongerWaits: "这个请求已不再等待：在别处回答过，或者已经过期。"
 
 topBar:
   showSidebar: "显示侧边栏"

@@ -17,7 +17,8 @@ use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set
 use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 pub use plugin_config::DesktopLanguage;
-use serde::Serialize;
+use miumiu_contracts::approval::ApprovalAnswer;
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
@@ -130,6 +131,13 @@ where
     F: std::future::Future<Output = anyhow::Result<Value>> + Send + 'static,
 {
     spawn_later(async move { Ok(fut.await?.to_string()) })
+}
+
+/// Reads a payload the app sends as the miumiu-contracts type it names:
+/// one that drifted from it (an unknown field, a value it does not take) is
+/// refused before anything reaches the daemon.
+fn contract_payload<T: DeserializeOwned>(payload_json: &str, what: &str) -> anyhow::Result<T> {
+    serde_json::from_str(payload_json).with_context(|| format!("invalid {what} payload"))
 }
 
 fn spawn_blocking_json<T, F>(work: F) -> Later<String>
@@ -280,6 +288,21 @@ impl MiuMiuNative {
         });
         Stop::new(move || {
             let _ = cancel_tx.send(());
+        })
+    }
+
+    /// Lists everything that waits for the owner (`GET /v1/approvals`) as JSON `ApprovalList`.
+    pub fn list_approvals() -> Later<String> {
+        spawn_json_later(async { Ok(serde_json::to_value(ensure_client_async().await?.approvals().await?)?) })
+    }
+
+    /// Answers the waiting request `id` with an `ApprovalAnswer` (`{decision}`) and
+    /// resolves to its `ApprovalResolution`; HTTP 404 once it no longer waits.
+    pub fn answer_approval(id: String, answer_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let answer: ApprovalAnswer = contract_payload(&answer_json, "approval answer")?;
+            let client = ensure_client_async().await?;
+            Ok(serde_json::to_value(client.answer_approval(&id, &answer).await?)?)
         })
     }
 
@@ -579,6 +602,87 @@ pub(crate) mod tests {
         }
         assert_eq!(payloads[0]["attachments"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon's side of the approval routes in their miumiu-contracts
+    /// shapes: the list and the resolution are built from the types, and the
+    /// answer the client sends must decode as `ApprovalAnswer` (which refuses
+    /// an unknown field). A reply that drifted from its type is refused.
+    #[tokio::test]
+    async fn daemon_http_client_lists_and_answers_approvals_in_their_contract_shapes() {
+        use miumiu_contracts::approval::{ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView};
+        use miumiu_contracts::harness::AttemptKey;
+        use miumiu_contracts::permission::{ApprovalDecision, RequestKind};
+
+        let waiting = ApprovalList {
+            approvals: vec![
+                ApprovalView {
+                    id: "a1b2c3d4e5f6".into(),
+                    root_session_id: "s1".into(),
+                    session_id: "s1".into(),
+                    description: "shell · cargo test".into(),
+                    source: ApprovalSource::Attempt {
+                        key: AttemptKey { run_id: "r1".into(), attempt_id: "at1".into(), fence: 1 },
+                        approval_id: "call-1".into(),
+                        kind: RequestKind::Command,
+                        work_id: None,
+                        expires_at_ms: 9_000,
+                    },
+                },
+                ApprovalView {
+                    id: "0f9e8d7c6b5a".into(),
+                    root_session_id: "s2".into(),
+                    session_id: "s2".into(),
+                    description: "Ship it?".into(),
+                    source: ApprovalSource::Graph { run_id: "g1".into(), node_id: "ask".into() },
+                },
+            ],
+        };
+        let listed = serde_json::to_value(&waiting).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut answers = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                let reply = match (req.method.as_str(), req.path.as_str()) {
+                    ("GET", "/v1/approvals") => json_http_response(&listed, ""),
+                    ("POST", "/v1/approvals/a1b2c3d4e5f6") => {
+                        let answer: ApprovalAnswer = serde_json::from_str(&req.body).unwrap();
+                        answers.push(answer.decision);
+                        let resolution = ApprovalResolution {
+                            id: "a1b2c3d4e5f6".into(),
+                            root_session_id: "s1".into(),
+                            session_id: "s1".into(),
+                            decision: Some(answer.decision),
+                        };
+                        json_http_response(&serde_json::to_value(resolution).unwrap(), "")
+                    }
+                    // A resolution without its id: not the contract's shape.
+                    ("POST", "/v1/approvals/drifted") => json_http_response(&json!({ "decision": "accept" }), ""),
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            answers
+        });
+
+        let client = DaemonHttpClient::new(DaemonConnection {
+            base_url: format!("http://{addr}"), auth_token: None, memory_operator_capability: "cap".into(), data_root: "/tmp".into(),
+        });
+        assert_eq!(client.approvals().await.unwrap(), waiting);
+        let answer: ApprovalAnswer = contract_payload(r#"{"decision":"acceptForSession"}"#, "approval answer").unwrap();
+        let resolved = client.answer_approval("a1b2c3d4e5f6", &answer).await.unwrap();
+        assert_eq!((resolved.id.as_str(), resolved.decision), ("a1b2c3d4e5f6", Some(ApprovalDecision::AcceptForSession)));
+        let drifted = client.answer_approval("drifted", &answer).await.unwrap_err();
+        assert!(drifted.to_string().contains("unexpected daemon reply"), "{drifted:#}");
+        assert_eq!(server.await.unwrap(), [ApprovalDecision::AcceptForSession]);
+
+        // What the app may send is the contract's answer, nothing else.
+        for bad in [r#"{"decision":"approve"}"#, r#"{"decision":"accept","control_revision":2}"#, "accept"] {
+            assert!(contract_payload::<ApprovalAnswer>(bad, "approval answer").is_err(), "{bad}");
+        }
     }
 
     fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> (u16, Arc<Mutex<Option<Value>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
