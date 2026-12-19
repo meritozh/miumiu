@@ -151,6 +151,7 @@
 - H2 第 11 步之二，会话的模式有了写入口：`POST /v1/sessions/{id}/harness` 改为补丁，只改给出的设置（偏好的 profile、运行模式、交互模式，`null` 清除），视图带上全部设置，`harness_changed` 随模式变化推送；`miumiu session mode <id> <mode> [--plan]` 设置模式、不动偏好，`miumiu harness prefer` 只改偏好、不动模式。以前写入口只收 `{profile}`，会话的模式只有测试能设（[H 线设计](2026-12-h-line.md) §3.9）。
 - H2 第 11 步之三，审批事件与 `miumiu chat` 的就地提示：账本在提交之后广播开始与停止等待主人的审批，会话的 `/v1/events` 流与 `/chat` 流按根会话收到 `approval_requested`、`approval_resolved`，所有流都收到 `approvals_changed`（图的审批步骤经 daemon 的图操作改变时也推）；`miumiu chat` 的轮次等审批时提示 `[y]es / [s]ession / [n]o / [c]ancel` 并按回答决定，在别处回答了就不再问，输入不是终端或用 `--message` 时提示用 `miumiu approve`。以前轮次等审批时终端上什么都不显示，只能另开 `miumiu harness` 查。第 11 步至此完成（[H 线设计](2026-12-h-line.md) §3.9）。
 - H2 第 11 步评审后的修正之一：会话设置的补丁只检查它给出的 profile。以前合并之后再查，偏好的驱动被 `disabledHarnesses` 停用后，`miumiu session mode` 以「不认识的 profile」失败，要先清掉偏好才能收紧模式（[H 线设计](2026-12-h-line.md) §3.9）。
+- H2 第 11 步评审后的修正之二：会话设置只写给已有的聊天会话，不认识的 id 返回 404。以前打错 id 的 `miumiu session mode` 也回报成功，设置存在一个没有会话的 id 下，真正的会话照旧按原来的模式跑；清除过的会话也会重新有一行设置（[H 线设计](2026-12-h-line.md) §3.9）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
   - Work 图的写叶子在等审批时 daemon 重启，节点判为效果不明、请主人核对，尽管回合尝试上没有它的意图；第 19 步按第 18 步记下的回合尝试自动判定（[H 线设计](2026-12-h-line.md) §3.3）。

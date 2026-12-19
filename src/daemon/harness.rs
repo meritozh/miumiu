@@ -314,11 +314,16 @@ async fn candidates(
     Json(runtime.harness().candidates(&selection).await)
 }
 
+/// Changes an existing chat session's settings. An id that names none, such
+/// as a mistyped one, is refused (404) as `/chat` and `/v1/events` refuse
+/// it: its settings would apply to nothing while the caller reads them back
+/// as saved.
 async fn update_settings(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
     Json(update): Json<SessionHarnessUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
+    super::server::open_session(&runtime, &session).await?;
     map_err(runtime.harness().update_session_harness(&session, update), Some(StatusCode::BAD_REQUEST))
 }
 
@@ -768,7 +773,8 @@ mod tests {
     /// modes keep the preferred profile, a preference keeps the modes, and
     /// `null` clears one. An unknown profile is refused and changes nothing.
     /// The session's harness view and its `harness_changed` events show the
-    /// settings as saved.
+    /// settings as saved. An id that names no session is refused (404), and
+    /// nothing is saved under it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_update_changes_only_the_settings_it_names() {
         use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
@@ -812,6 +818,11 @@ mod tests {
         let cleared = client.update_session_harness(&session, &clear).await.unwrap();
         assert_eq!(cleared, SessionHarness { runtime_mode: None, ..preferring });
         assert_eq!(client.session_harness(&session).await.unwrap().settings, cleared);
+
+        let mistyped = format!("{session}-typo");
+        let unknown = client.update_session_harness(&mistyped, &modes).await.unwrap_err();
+        assert!(unknown.to_string().contains("404"), "{unknown:#}");
+        assert_eq!(runtime.harness().session_harness(&mistyped).unwrap(), SessionHarness::default(), "nothing is saved under an unknown id");
 
         events.shutdown().await;
         drop(server);

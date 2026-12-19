@@ -625,7 +625,7 @@ async fn session_snapshot_handler(
 }
 
 /// An existing session, loaded on demand; never creates one (404 for unknown ids).
-async fn open_session(runtime: &Runtime, session_id: &str) -> Result<Arc<SessionAgent>, ApiError> {
+pub(super) async fn open_session(runtime: &Runtime, session_id: &str) -> Result<Arc<SessionAgent>, ApiError> {
     runtime
         .open_session(session_id)
         .await
