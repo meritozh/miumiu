@@ -10,7 +10,7 @@ pub(crate) mod drivers;
 pub mod inbox;
 pub mod ledger;
 pub(crate) mod native;
-mod permission;
+pub(crate) mod permission;
 pub(crate) mod round;
 mod routing;
 

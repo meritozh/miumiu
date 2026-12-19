@@ -76,7 +76,7 @@ impl ToolHandler for Submit {
             .ok_or_else(|| anyhow::anyhow!("human turn required"))?;
         let proposal: IntakeProposal =
             serde_json::from_value(without_null_fields(input.clone()))?;
-        Ok(json!({"items":self.intake.submit(handle,proposal).await?}))
+        Ok(json!({"items":self.intake.submit_from(handle,proposal,ctx.attempt_mode).await?}))
     }
 }
 #[derive(Deserialize)]

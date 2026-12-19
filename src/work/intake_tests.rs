@@ -617,3 +617,66 @@ async fn chat_prefixes_reach_the_chat_request_but_not_history_or_a_work_round() 
     assert!(round.contains("Continue the authorized work"), "{round}");
     assert!([BOARD, EPHEMERAL, PERSONAL].iter().all(|p| !round.contains(p)), "{round}");
 }
+
+/// A Work created from a chat turn runs no wider than the attempt that
+/// created it: a plan turn's Work plans and an approval-required turn's
+/// asks, both frozen into the spec; a full-access turn's Work keeps its
+/// unattended default.
+#[tokio::test]
+async fn a_work_created_in_chat_runs_no_wider_than_the_turn_that_created_it() {
+    use crate::harness::HarnessSelection;
+    use crate::llm::{providers::mock::{MockModel, MockStreamEvent}, types::ChatContentPart};
+    use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
+    let f = Fixture::new();
+    let (work, context, intake) = setup(&f);
+    let dir = f.dir.path().canonicalize().unwrap();
+    // The tool's strict schema names every field, null where left out.
+    let proposal = |goal: &str| serde_json::json!({"items": [{
+        "basis": format!("The human explicitly assigned {goal}"), "work_id": null, "expected_revision": null,
+        "action": {"kind": "create", "related_work": null, "related_artifacts": null, "spec": {
+            "goal": goal, "requirements": ["Written comparison with sources"], "directories": [dir],
+            "coding": null, "constraints": null, "web_origins": null, "completion": null, "budget": null,
+        }},
+    }]});
+    let turn = |goal: &str| vec![
+        vec![MockStreamEvent::tool_call(goal, "work_intake", proposal(goal)), MockStreamEvent::final_response_with_total_tokens(10)],
+        vec![MockStreamEvent::text("created"), MockStreamEvent::final_response_with_total_tokens(10)],
+    ];
+    let model = MockModel::from_stream_turns(["planned", "asking", "free"].into_iter().flat_map(turn));
+    // The front tools, registered as the composition root registers them.
+    let registry = Arc::new(ToolRegistry::new());
+    let _front: Vec<_> = front_tools::tools(intake.clone()).into_iter().map(|t| registry.register_scoped(FeatureScopeId::GLOBAL, t).unwrap()).collect();
+    let sessions = super::execution_tests::sessions(&f, &work, context.clone(), registry, super::execution_tests::ledger(&f), model).await;
+    sessions.attach_work_intake(intake);
+    let chat = sessions.try_create_session("front").await.unwrap();
+    let mut created = Vec::new();
+    for (goal, selection) in [
+        ("planned", HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() }),
+        ("asking", HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() }),
+        ("free", HarnessSelection::default()),
+    ] {
+        let text = format!("Please create the {goal} work");
+        let parts = vec![ChatContentPart::text(&text)];
+        let mut prepared = chat.prepare_turn_with_attachments(&text, parts.clone(), Vec::new());
+        prepared.bind_harness(selection);
+        let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
+            schema_version: 1,
+            session_id: "front".into(),
+            message_id: uuid::Uuid::new_v4().to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            run: prepared.run_context().clone(),
+            content_digest: crate::runtime::chat_requests::content_digest(&parts, &parts).unwrap(),
+        };
+        prepared.bind_human_input(crate::runtime::chat_requests::accept(crate::daemon::HumanMessageOrigin::for_test(), context.state.clone(), receipt).unwrap());
+        chat.run_test_prepared(prepared, parts).await.unwrap();
+        let WorkQueryResult::List(page) = f.work.query(WorkQuery::List { phase: None, after: None, limit: 50 }).unwrap() else { unreachable!() };
+        let id = page.items.iter().map(|w| w.work_id).find(|id| !created.contains(id)).unwrap_or_else(|| panic!("the {goal} turn created no Work"));
+        created.push(id);
+    }
+    let harness: Vec<_> = created.iter().map(|id| f.view(*id).spec.definition.harness).collect();
+    assert_eq!(harness, [
+        HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() },
+        HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() },
+        HarnessSelection::default(),
+    ]);
+}

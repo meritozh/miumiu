@@ -51,6 +51,9 @@ pub(crate) struct Asked {
     pub interaction: Option<InteractionMode>,
 }
 
+/// What every driver runs an unattended call at when it asks for nothing.
+pub(crate) const UNATTENDED: RuntimeMode = RuntimeMode::AutoAcceptEdits;
+
 /// A call that asked for more than its bound allows does not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Refused {
@@ -78,7 +81,7 @@ pub(crate) fn resolve(
 ) -> Result<EffectiveMode, Refused> {
     let default_runtime = match caller {
         Caller::Chat if traits.in_process => RuntimeMode::FullAccess,
-        Caller::Chat | Caller::Unattended => RuntimeMode::AutoAcceptEdits,
+        Caller::Chat | Caller::Unattended => UNATTENDED,
     };
     let mut mode = EffectiveMode {
         runtime: asked.runtime.unwrap_or(default_runtime),

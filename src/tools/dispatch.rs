@@ -158,6 +158,7 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
     }
 
     let native = context.and_then(|c| c.native_attempt());
+    ctx.attempt_mode = native.as_ref().map(|attempt| attempt.grant.mode);
     let effectful = !matches!(
         tool.effect.effect_class,
         EffectClass::Pure | EffectClass::ReadOnly

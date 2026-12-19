@@ -22,6 +22,9 @@ pub struct ToolInvocationContext {
     pub(crate) user_turn: Option<crate::runtime::context::UserTurnHandle>,
     #[serde(skip)]
     pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
+    /// The mode of the harness attempt that dispatched the call, if one did.
+    #[serde(skip)]
+    pub(crate) attempt_mode: Option<miumiu_contracts::permission::EffectiveMode>,
     #[serde(skip)]
     pub feature_scope: FeatureScopeId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,6 +57,7 @@ impl ToolInvocationContext {
             feature_scope: scope,
             attempt_abort: None,
             execution: None,
+            attempt_mode: None,
             user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
             run: None,

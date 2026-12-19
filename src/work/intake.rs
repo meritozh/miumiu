@@ -166,6 +166,18 @@ pub(crate) struct WorkIntake {
     pub(super) gate: tokio::sync::Mutex<()>,
     pub(super) notice_gate: tokio::sync::Mutex<()>,
 }
+/// The harness selection a Work created from a chat attempt at `bound` is
+/// frozen with: it runs unattended at its default unless the attempt that
+/// created it ran stricter, and then no wider than that attempt.
+fn within(bound: &miumiu_contracts::permission::EffectiveMode) -> crate::harness::HarnessSelection {
+    use miumiu_contracts::permission::InteractionMode;
+    crate::harness::HarnessSelection {
+        runtime_mode: (bound.runtime < crate::harness::permission::UNATTENDED).then_some(bound.runtime),
+        interaction_mode: (bound.interaction == InteractionMode::Plan).then_some(InteractionMode::Plan),
+        ..Default::default()
+    }
+}
+
 impl WorkIntake {
     pub(crate) fn new(runtime: Arc<WorkRuntime>, context: Arc<ContextCoordinator>) -> Arc<Self> {
         Arc::new(Self {
@@ -178,10 +190,23 @@ impl WorkIntake {
         })
     }
 
+    #[cfg(test)]
     pub(crate) async fn submit(
         self: &Arc<Self>,
         handle: &UserTurnHandle,
         proposal: IntakeProposal,
+    ) -> anyhow::Result<Vec<IntakeOutcome>> {
+        self.submit_from(handle, proposal, None).await
+    }
+
+    /// Accepts `proposal` for the human turn `handle`, from a harness attempt
+    /// at `attempt_mode` if one made it. A Work it creates runs no wider than
+    /// that attempt.
+    pub(crate) async fn submit_from(
+        self: &Arc<Self>,
+        handle: &UserTurnHandle,
+        proposal: IntakeProposal,
+        attempt_mode: Option<miumiu_contracts::permission::EffectiveMode>,
     ) -> anyhow::Result<Vec<IntakeOutcome>> {
         let _gate = self.gate.lock().await;
         handle.validate(handle.scope(), Some(handle.run())).await?;
@@ -236,6 +261,9 @@ impl WorkIntake {
                         "select a Work harness through the authorized Work form or CLI"
                     );
                     let mut spec = spec.clone();
+                    if let Some(bound) = &attempt_mode {
+                        spec.harness = within(bound);
+                    }
                     // Natural source URLs name their origin, never all of the web.
                     for origin in &mut spec.web_origins {
                         *origin = source_origin(origin)?;
