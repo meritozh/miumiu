@@ -114,6 +114,7 @@
 - H2 第 7a 步之三，工具的审批类别（v5 之内）：`ToolEffectContract` 加上 `approval: ApprovalClass`（`workspaceEdit`、`child`、`internal`，默认最保守的 `command`），在注册处声明：`write`、`edit` 与 Work 的 `ProjectWrite` 是编辑，聊天的 `delegate` 与 Work 的 `Graph`、`Delegate` 是子调用，Work 的证据、产物、报告、提问、按命令授权的 `context` 与前台的 `work_intake` 是内部记录，shell、skill 脚本与 MCP 照默认。Work 授权的类别与 `WorkToolRole` 在同一个 match 里定下。还没有谁读它（第 8 步的闸门才读），它进了图工具契约的摘要（[H 线设计](2026-12-h-line.md) §3.3、§7.5）。
 - H2 第 7a 步之四，审批的形状（v5 之内）：尝试的审批记下请求的类别（`command`、`file-change`、`permission`）、对象（工具名加实际输入的摘要）与回答；控制命令 `approve`、`deny` 合成 `decide { approval_id, action_digest, decision }`，回答取 `accept`、`acceptForSession`、`decline`、`cancel`。行为照旧：只接受 `accept` 与 `decline`，另两个要第 8 步的会话授权与取消，现在报错、不改变什么；CLI 的 `approve`、`deny` 照旧（[H 线设计](2026-12-h-line.md) §3.4、§7.5）。
 - H2 第 7a 步之五，`RunKind` 删去只在测试里出现的 `Workflow`、`Memory`（v5 之内），测试改用 `Task`。第 7a 步至此完成：H2 的持久化形状、`RestartPolicy`、`ApprovalClass` 与 `RunKind` 都已在 v5 里，行为按机械映射不变，`src/harness` 不再引用 `crate::work`（[H 线设计](2026-12-h-line.md) §7.5）。
+- H2 第 7a 步补测：回合尝试交接时的花费归属经按测试设定读数的回合计量测（账本计数与回合读数之差取大、调用在途时 token 未知、不计量尝试的调用次数未知、预算用完或没有基线时拒绝），两个经会话入口的交接测试另断言派发写下的重启策略、`unmetered` 与模式（[H 线设计](2026-12-h-line.md) §7.5）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
