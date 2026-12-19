@@ -2842,13 +2842,13 @@ mod tests {
         let mut expected = Vec::new();
         for index in 0..70 {
             let mut turn = ConversationTurnRecord::new(
-                "default", format!("page-turn-{index}"), RunKind::Workflow, format!("turn-{index}:{}", "z".repeat(256 * 1024)),
+                "default", format!("page-turn-{index}"), RunKind::Task, format!("turn-{index}:{}", "z".repeat(256 * 1024)),
             );
             turn.status = ConversationStatus::Completed;
             present_ended(&runtime, &turn).await;
             expected.push(turn);
         }
-        let mut wide = ConversationTurnRecord::new("default", "many-items", RunKind::Workflow, "wide");
+        let mut wide = ConversationTurnRecord::new("default", "many-items", RunKind::Task, "wide");
         wide.status = ConversationStatus::Completed;
         for index in 1..140 {
             wide.items.push(notice_item(format!("wide:{index}"), index, wide.started_at_ts, format!("row {index}")));
@@ -2874,7 +2874,7 @@ mod tests {
         all_ids.dedup();
         assert_eq!(all_ids.len(), expected.len());
 
-        let mut extra = ConversationTurnRecord::new("default", "late-turn", RunKind::Workflow, "new");
+        let mut extra = ConversationTurnRecord::new("default", "late-turn", RunKind::Task, "new");
         extra.status = ConversationStatus::Completed;
         present_ended(&runtime, &extra).await;
         let stale = session_snapshot_handler(State(runtime.clone()), Path("default".into()), Query(SessionPageQuery { cursor: first.next_cursor })).await;

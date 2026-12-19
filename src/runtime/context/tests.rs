@@ -639,7 +639,7 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
 
     // Presentation preview falls back to earlier readable source after later purge:
     // the turn opens with one snapshot and closes with its final one.
-    let mut p_rec = ConversationTurnRecord::new("pres", "pres-run", RunKind::Workflow, "earlier original");
+    let mut p_rec = ConversationTurnRecord::new("pres", "pres-run", RunKind::Task, "earlier original");
     let p_run = RunContext::external("pres", "pres-run", &standard_snapshot());
     coordinator
         .append_marked(&p_run, TurnMark::Open { kind: TurnKind::Agent }, "pres-run:view".into(), HistoryKind::Notice, json!({ "presentation": p_rec }), Vec::new())
@@ -939,7 +939,7 @@ async fn a_step_input_recovered_after_its_turn_closed_stays_in_the_window() {
 async fn session_reader_cache_pagination_and_purge_invalidation() {
     let (_tmp, coordinator) = coordinator();
     for i in 0..70 {
-        let mut rec = ConversationTurnRecord::new("pages", format!("run-{i}"), RunKind::Workflow, format!("task {i}"));
+        let mut rec = ConversationTurnRecord::new("pages", format!("run-{i}"), RunKind::Task, format!("task {i}"));
         rec.status = ConversationStatus::Completed;
         coordinator.present_receipt(&rec, Vec::new()).await.unwrap();
     }

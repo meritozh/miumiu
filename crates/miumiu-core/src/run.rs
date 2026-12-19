@@ -7,8 +7,6 @@ use crate::{FeatureSnapshot, TopicId, WorkBinding};
 pub enum RunKind {
     Chat,
     Subagent,
-    Workflow,
-    Memory,
     Task,
     Work,
 }
@@ -141,5 +139,16 @@ mod tests {
         assert_eq!(child.topic_id, Some(topic_id));
         assert_eq!(child.profile_id, "child");
         assert_eq!(child.feature_digest, child_features.digest);
+    }
+
+    /// The kinds a run can be, as they are persisted; the workflow and
+    /// memory kinds nothing produced are gone.
+    #[test]
+    fn run_kinds_keep_their_persisted_names() {
+        let kinds = [RunKind::Chat, RunKind::Subagent, RunKind::Task, RunKind::Work];
+        assert_eq!(serde_json::to_value(kinds).unwrap(), serde_json::json!(["chat", "subagent", "task", "work"]));
+        for gone in ["workflow", "memory"] {
+            assert!(serde_json::from_value::<RunKind>(serde_json::json!(gone)).is_err(), "{gone}");
+        }
     }
 }
