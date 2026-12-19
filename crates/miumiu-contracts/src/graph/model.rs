@@ -220,8 +220,6 @@ pub enum EdgeWhen {
 pub struct PlanRevision {
     #[serde(default)]
     pub context_refs: Vec<mmdb::context::RecordPin>,
-    #[serde(default)]
-    pub constraint_revision: u64,
     #[serde(default = "graph_schema_version")]
     pub schema_version: u32,
     pub run_id: String,
@@ -269,14 +267,11 @@ pub enum ReplanCause {
     },
 }
 
-/// Run-owned constraints and recovery pointers, independent of a template.
+/// Run-owned goal, references and recovery pointers, independent of a template.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GraphContextState {
     pub goal: String,
-    pub constraints: Vec<String>,
-    pub constraint_revision: u64,
-    pub constraint_sources: Vec<mmdb::context::RecordPin>,
     pub references: Vec<mmdb::context::RecordPin>,
     pub pending_change: Option<ReplanCause>,
     pub evidence_checked: Option<String>,
@@ -291,8 +286,6 @@ pub struct PlannerContext {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<mmdb::context::RecordPin>,
     pub goal: String,
-    pub constraints: Vec<String>,
-    pub constraint_revision: u64,
     pub records: Vec<mmdb::context::ContextRecord>,
 }
 

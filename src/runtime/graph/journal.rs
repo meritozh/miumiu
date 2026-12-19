@@ -533,7 +533,6 @@ mod tests {
         };
         let plan = PlanRevision {
             context_refs: Vec::new(),
-            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),
             revision: 1,
@@ -667,7 +666,6 @@ mod tests {
         replan_run.next_event_seq = 3;
         let plan_v2 = PlanRevision {
             context_refs: Vec::new(),
-            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "checkpoint".to_string(),
             revision: 2,

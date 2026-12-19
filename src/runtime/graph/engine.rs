@@ -260,7 +260,6 @@ impl GraphEngine {
         let now = now_u64();
         let plan = PlanRevision {
             context_refs: request.context.references.clone(),
-            constraint_revision: request.context.constraint_revision,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.clone(),
             revision: 1,

@@ -8,7 +8,7 @@ use mmdb::context::{HistoryKind, RecordPin};
 use mmdb::Actor;
 
 impl GraphEngine {
-    /// The planner sees the run's goal, constraints and the references the Work supplied;
+    /// The planner sees the run's goal and the references the Work supplied;
     /// only Work engines carry a planner.
     pub(super) async fn planner_context(
         &self,
@@ -17,8 +17,6 @@ impl GraphEngine {
     ) -> anyhow::Result<PlannerContext> {
         Ok(PlannerContext {
             goal: state.goal.clone(),
-            constraints: state.constraints.clone(),
-            constraint_revision: state.constraint_revision,
             references: state.references.clone(),
             records: Vec::new(),
         })
@@ -168,7 +166,6 @@ impl GraphEngine {
             if let ReplanCause::NewEvidence { sources, .. } = &cause {
                 references.extend(sources.clone());
             }
-            references.extend(snapshot.context.constraint_sources.clone());
             let observations = self.planner_observations(run_id, &cause, &snapshot.inputs)?;
             let request = ReplanRequest {
                 run: Some(run_context.clone()),
@@ -212,23 +209,6 @@ impl GraphEngine {
         {
             return Ok(None);
         }
-        if stored.value.context.constraint_revision != snapshot.context.constraint_revision {
-            let mut run = stored.value;
-            run.status = GraphRunStatus::Running;
-            run.updated_at_ts = now_u64();
-            let events = append_events(
-                &mut run,
-                vec![EventSpec::run(
-                    RunEventKind::ReplanDiscarded,
-                    json!({"reason": "constraint revision changed"}),
-                )],
-            )?;
-            return Ok(Some(
-                self.store
-                    .commit_run_events(CasWrite::update(run, stored.revision), events)?
-                    .value,
-            ));
-        }
 
         let fail_replan = |run_stored: Stored<GraphRun>, error: anyhow::Error| -> anyhow::Result<Option<GraphRun>> {
             if run_stored.value.status == GraphRunStatus::Replanning {
@@ -250,7 +230,7 @@ impl GraphEngine {
 
         // An evidence check only asks whether the plan should change; when it cannot be
         // answered (planner error, invalid or unbuildable proposal) the plan stands and
-        // the run continues. Failure and constraint replans still fail the run.
+        // the run continues. A failure replan still fails the run.
         let evidence_check = matches!(cause, ReplanCause::NewEvidence { .. });
         let keep_plan = |mut run: GraphRun, revision: u64, error: Option<String>| -> anyhow::Result<Option<GraphRun>> {
             if let ReplanCause::NewEvidence { execution_id, .. } = &cause {
@@ -309,7 +289,6 @@ impl GraphEngine {
         };
         let plan = PlanRevision {
             context_refs: references.clone(),
-            constraint_revision: run.context.constraint_revision,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_owned(),
             revision,

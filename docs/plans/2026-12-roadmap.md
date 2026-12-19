@@ -127,6 +127,7 @@
 - H2 第 7c 步之一，行为不变：delegate 的子 Agent 的系统提示不再写进图节点的 config，改由图执行器持有。组合根构造 `RuntimeGraphExecutor` 时交给它 delegate 的说明（主人的系统提示加「focused sub-agent」附言，文字不变），delegate 工具不再持有系统提示。补测的断言没动（[H 线设计](2026-12-h-line.md) §7.1）。
 - H2 第 7c 步之二，有类型的 agent 节点（v5 之内）：图节点的 `opaqueLegacy { adapter, config }` 换成 `agent { prompt, selection }`（`selection` 是 contracts 里新加的 `CallSelection`），delegate 与 Work 的委派都建这种节点，执行器不再按 adapter 字符串分派；两个执行器仍走原来的子轮次路径。校验沿用旧规则（任务非空、`NonIdempotentWrite`），并暂时拒绝非默认的选择，免得写了却不照做；规划器照旧拒绝 agent 节点。完整的校验在第 28 步（[H 线设计](2026-12-h-line.md) §7.1）。
 - H2 第 7c 步评审后改测：Work 图里 agent 节点的测试不再按字段直接构造 `WorkNodeExecutor`，改经 `run_work` 跑一个回合：模型调 Work 的 `delegate`，经建图、校验与 `drive_work` 跑完子图，回合拿回子轮次的文字。生产者写下非默认的选择时这个测试失败，以前不会（[H 线设计](2026-12-h-line.md) §7.1）。
+- H2 第 7d 步，删除图里已无入口的约束（v5 之内）：图运行上下文的 `constraints`、`constraint_revision`、`constraint_sources`，交给规划器的上下文里的 `constraints`、`constraint_revision` 与图计划的 `constraint_revision` 删掉，规划提示词不再带约束；重规划时按约束版本丢弃提案的分支随之删除（版本没有写者，走不到），`ReplanDiscarded` 事件仍记被重启打断的证据检查。唯一的入口 `POST /graph/runs/{id}/constraints` 在 1a 已删；Work 自己的约束不受影响。第 7 步至此完成（[H 线设计](2026-12-h-line.md) §7.4）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

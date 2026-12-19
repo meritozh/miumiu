@@ -188,7 +188,7 @@ fn output_format_examples() -> Value {
 }
 
 fn build_initial_prompt(request: &InitialPlanRequest) -> Result<String, GraphPlannerError> {
-    if request.context.records.len() > 12 || request.context.constraints.len() > 32 {
+    if request.context.records.len() > 12 {
         return Err(GraphPlannerError::LimitExceeded("selected context count is too large".into()));
     }
     serialize_sanitized_prompt(
@@ -621,7 +621,6 @@ mod tests {
         };
         let current = PlanRevision {
             context_refs: Vec::new(),
-            constraint_revision: 0,
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: "r1".into(),
             revision: 1,

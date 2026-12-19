@@ -21,7 +21,7 @@ MiuMiu 严格分离**控制面（客户端）**与**数据面（daemon 与存储
 | 上下文与记忆 | `POST /context/read`, `GET /v1/sessions/{session_id}/runs/{run_id}/working-context`, `GET/POST /v1/memories`, `GET/PATCH/DELETE /v1/memories/{id}`, `POST /v1/memories/clear` | 源码分页、工作上下文检查、记忆的列出/查看/手写/改写/遗忘/清除（`src/daemon/memories.rs`，语义在 `ContextCoordinator`）。 |
 | 持续工作 | `/v1/work-items*`, `/v1/attention`, `/v1/sessions/{session}/goals` | Work 列表、创建、版本化命令、事件/输入/待决关注/交付/周期/产物读取。 |
 | 执行 Harness | `/v1/harness/*`, `/v1/sessions/{session}/harness`, `/v1/sessions/{session}/receipts/{message}` | 候选检查、只读审阅提交、回执与事件查询、Attempt 控制/观测、产物读取与本地 Profile 保存。 |
-| 工作流与图 | `/graph/runs*` | 图运行的查看与控制（约束、取消、挂起、恢复、审批、效果核对）。图由 delegate 与持续工作创建。 |
+| 工作流与图 | `/graph/runs*` | 图运行的查看与控制（取消、挂起、恢复、审批、效果核对）。图由 delegate 与持续工作创建。 |
 | 工具与系统观测 | `/v1/tools/execute`, `/v1/catalog*`, `/v1/logs` | 直接调用工具（每次操作自成一轮，重试按 MMDB 历史回放结果）、模型清单维护与最近聊天轮次检视。 |
 
 - **未启用能力显式拒绝**：当前 Bundle 或 profile 未启用的可选能力端点统一返回 `feature_unavailable`，不构造隐式兜底服务。
