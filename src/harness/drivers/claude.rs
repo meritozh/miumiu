@@ -11,7 +11,7 @@ use uuid::Uuid;
 pub(super) const VERSION: &str = "claude-agent-sdk/0.3.322";
 const ADAPTER: &str = include_str!("claude-sdk/adapter.mjs");
 /// The installed SDK's manifest, under the adapter directory.
-const MANIFEST: &str = "node_modules/@anthropic-ai/claude-agent-sdk/package.json";
+pub(super) const MANIFEST: &str = "node_modules/@anthropic-ai/claude-agent-sdk/package.json";
 
 fn sdk_root() -> Result<PathBuf> {
     let path = std::env::var_os("MIUMIU_CLAUDE_SDK_DIR")
@@ -26,6 +26,28 @@ fn sdk_root() -> Result<PathBuf> {
     );
     path.canonicalize()
         .context("Claude SDK directory unavailable")
+}
+
+/// Checks, from its manifest, that the SDK installed at `sdk` is the pinned
+/// one. The adapter speaks only that SDK and exits before it answers when
+/// it finds another, so this is told before Node starts, as a version the
+/// probe can keep.
+pub(super) fn installed(sdk: &Path) -> Result<()> {
+    let read = || anyhow::Ok(serde_json::from_slice::<Value>(&std::fs::read(sdk.join(MANIFEST))?)?);
+    let manifest = read().context("Claude Agent SDK manifest unreadable")?;
+    let reported = manifest["version"]
+        .as_str()
+        .context("Claude Agent SDK manifest names no version")?;
+    let pinned = VERSION.trim_start_matches("claude-agent-sdk/");
+    if reported != pinned {
+        return Err(Incompatible {
+            tool: "Claude Agent SDK",
+            required: pinned,
+            reported: reported.into(),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// The Node.js on the daemon's `PATH`.
@@ -78,6 +100,7 @@ struct Session {
 }
 impl Session {
     async fn open(launch: &Launch, state: &NativeState, resume: Option<&NativeBinding>) -> Result<Self> {
+        installed(&launch.sdk)?;
         let fingerprint = launch.fingerprint()?;
         let mut cmd = command(&launch.node, &state.cwd);
         cmd.env("HOME", &state.root)
