@@ -665,6 +665,35 @@ async fn an_external_answer_after_its_checkout_moved_fails_without_a_report() {
     assert!(proposal.is_none());
 }
 
+/// A round's active time stops a driver outside the daemon too: a time
+/// limit no longer keeps it out of routing, and once the Work may stay
+/// active no longer the host stops the attempt. The answer the driver gives
+/// after that is cancelled, and the round gets no report.
+#[tokio::test]
+async fn a_rounds_active_time_stops_a_driver_outside_the_daemon() {
+    use crate::harness::{fake::{Ending, FakeDriver, Script, Step}, ledger::AttemptPhase};
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let (_, _, mut req) = git_checkout_request(&f);
+    (req.spec.budget, req.spec.harness.fixed) = (WorkBudget { max_active_ms: Some(300), ..Default::default() }, Some("fake".into()));
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let tools = Arc::new(ToolRegistry::new());
+    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept, Step::AwaitStop], ending: Ending::Answer(checkout_answer(&input)) }]));
+    let ledger = super::execution_tests::ledger(&f);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let sessions = super::execution_tests::sessions_over(&f, &rt, context, tools, ledger.clone(), MockModel::from_stream_turns(Vec::new()), vec![fake.clone()]).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), sessions.run_work(start)).await.expect("the round's active time stops the driver");
+
+    let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
+    assert_eq!(attempt.decision.selected.as_deref(), Some("fake"));
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+    assert_eq!(attempt.phase, AttemptPhase::Cancelled, "{:?}", attempt.report);
+    let proposal: Option<ReportProposal> = rt.store.get(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
+    assert!(proposal.is_none());
+}
+
 /// A restart left a round's attempt on a driver outside the daemon awaiting
 /// reconciliation, and the driver reports the answer it gave. The answer
 /// settles into the round's report only while the owner `reopen` rebuilds

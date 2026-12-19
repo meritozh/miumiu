@@ -776,15 +776,18 @@ impl AttemptCoordinator {
     }
 
     /// Whether the host wants the attempt stopped: the turn was aborted, its
-    /// deadline passed, its round stopped, or it lost its fence. An abort or
-    /// a passed deadline also records the stop. The builtin's own loop keeps
-    /// the deadline of an attempt it runs; for any other driver it is kept
-    /// here.
+    /// deadline passed, its round stopped (its Work's active time ran out,
+    /// say), or it lost its fence. An abort records the stop. The builtin's
+    /// own loop keeps the deadline and the round's limits of an attempt it
+    /// runs; for any other driver they are kept here, and a passed deadline
+    /// or a stopped round records the stop too, so an answer the driver
+    /// gives afterwards is cancelled.
     fn should_stop(&self, req: &TurnRequest<'_>, key: &AttemptKey) -> Result<bool> {
         let current = self.ledger.current(&key.run_id)?.context("lost dispatch authority")?;
-        let past_deadline = !current.scope.restart.in_process
-            && current.scope.deadline_ms.is_some_and(|deadline| chrono::Utc::now().timestamp_millis() >= deadline);
-        let stopped = req.turn.is_aborted() || past_deadline;
+        let round_stopped = req.round.as_ref().and_then(|r| r.lease.stopped()).is_some();
+        let past_deadline = current.scope.deadline_ms.is_some_and(|deadline| chrono::Utc::now().timestamp_millis() >= deadline);
+        let outside = !current.scope.restart.in_process;
+        let stopped = req.turn.is_aborted() || outside && (past_deadline || round_stopped);
         if stopped && matches!(current.phase, AttemptPhase::Running | AttemptPhase::Dispatching) {
             self.ledger.control(
                 key,
@@ -798,6 +801,6 @@ impl AttemptCoordinator {
         Ok(stopped
             || current.key != *key
             || !matches!(current.phase, AttemptPhase::Dispatching | AttemptPhase::Running)
-            || req.round.as_ref().and_then(|r| r.lease.stopped()).is_some())
+            || round_stopped)
     }
 }

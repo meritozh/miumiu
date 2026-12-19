@@ -136,6 +136,7 @@
 - H2 第 8 步之六，模式的解析：`permission::resolve` 取代「不指定就是 `full-access`」。请求先取调用自己的，聊天再取会话设置；默认值按调用方与驱动定（聊天里内置 `full-access`、外部 `auto-accept-edits`，Work 回合一律 `auto-accept-edits`）；新的 config 键 `maxRuntimeMode`（默认 `full-access`）是界限，显式请求高于它就拒绝（`mode_refused`），默认值降到它；profile 上限照旧收窄。驱动跑不了时回退并记 `fallback`：审阅驱动把任何轮次放在 `plan`（有显式检出的非 `plan` 聊天轮次也准入，但回退的候选只在被选中时才跑，不按「eligible_profile」自动接手），内置驱动的 `auto` 回退到 `approval-required`，`mode_unsupported` 与保存 profile 时对上限的报错删掉。交接的后继按前任实际跑的模式显式收窄、两档都不得更宽。更窄的聊天检出改为要求 `plan` 或会询问命令的模式（以前要求只读或写审批）（[H 线设计](2026-12-h-line.md) §3.2）。
 - H2 第 8 步之七，删除聊天的固定检出审阅：聊天的 `plan` 轮次不再要求 Git 检出、不再钉提交，内置驱动用牢笼里的 `read`、`glob`、`grep` 读指定目录现在的样子；`Agent::pinned_review_tools`、`pinned_checkout::snapshot`（只含 `list_files`、`read_file` 的快照）与 profile 可以点名这两个工具的特例删掉，交接给审阅驱动时也不再把工具强制成这两个。Work 的研究回合与外部审阅驱动照旧读固定提交；从审阅驱动交接给聊天里的内置驱动时，后继不钉提交，聊天的交接只在后继钉了提交时才比对，Work 回合的后继仍必须钉前任的提交（[H 线设计](2026-12-h-line.md) §3.7）。`for_controlled_work` 留到第 9 步。
 - H2 第 8 步之八，聊天里建的 Work 不比建它的那一轮宽：工具调用带上派发它的内置尝试的模式，`work_intake` 建 Work 时，尝试比 Work 的默认值 `auto-accept-edits` 严就冻结进规格（`plan` 的轮次建的 Work 为 `plan`，`approval-required` 的为 `approval-required`）。闸门让 `work_intake` 在 `plan` 与会询问的聊天轮次里可见、不询问之后，没有这条规则这样的轮次就能建出无人值守地改东西的 Work。第 8 步至此完成（[H 线设计](2026-12-h-line.md) §3.2）。
+- H2 第 8 步补正：Work 的活跃时间用完、回合租约停下时，宿主对进程外的驱动也记下停止（与截止时间相同），之后交来的回答判 `Cancelled`、回合没有报告。之五只取消了驱动的 `stop`，不理会 `stop` 的驱动给出的回答会照常结算成回合报告；补上的测试经 `run_work` 让一个外部驱动跑完 300 ms 的活跃时间（[H 线设计](2026-12-h-line.md) §3.2）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
