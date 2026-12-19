@@ -5,7 +5,7 @@ use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::types::Tool;
-use crate::tools::types::{ApprovalClass, WorkToolRole};
+use crate::tools::types::{ApprovalClass, ToolEffectContract, WorkToolRole};
 use mmdb::context::RecordPin;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -106,6 +106,16 @@ impl ExecutionTool {
     }
 }
 
+/// How a project shell grant is classed: it acts outside Work's own records,
+/// and asking before it is asking before a command. Nothing else a Work
+/// grants is classed so.
+const PROJECT_SHELL: (WorkToolRole, ApprovalClass) = (WorkToolRole::ExternalWrite, ApprovalClass::Command);
+
+/// Whether `effect` is a Work round's own project shell, as its grant classes it.
+pub(crate) fn is_project_shell(effect: &ToolEffectContract) -> bool {
+    (effect.work_role, effect.approval) == (Some(PROJECT_SHELL.0), PROJECT_SHELL.1)
+}
+
 impl ExecutionTool {
     /// How the grant classes its tool: its role for delegation and restart,
     /// and what asking before its effect would be about. A tool without an
@@ -117,7 +127,7 @@ impl ExecutionTool {
         match self.operation {
             Some(Graph | Delegate) => (WorkToolRole::ChildExecution, ApprovalClass::Child),
             Some(ProjectWrite) => (WorkToolRole::ExternalWrite, ApprovalClass::WorkspaceEdit),
-            Some(ProjectShell) => (WorkToolRole::ExternalWrite, ApprovalClass::Command),
+            Some(ProjectShell) => PROJECT_SHELL,
             Some(ProjectRead) => (WorkToolRole::Source, own),
             Some(CodeEvidence | SaveArtifact | Report | RequestInput) => (WorkToolRole::Local, ApprovalClass::Internal),
             None if self.commands.is_some() => (WorkToolRole::Source, ApprovalClass::Internal),

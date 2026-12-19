@@ -1,7 +1,10 @@
 //! What an attempt may do without asking the owner. The builtin driver puts
 //! `builtin_gate` before every effect of its tools; a plan attempt does not
 //! even see a tool it may not run (`exposes`).
-use crate::tools::types::{ApprovalClass, ToolEffectContract};
+use crate::{
+    runtime::execution::is_project_shell,
+    tools::types::{ApprovalClass, ToolEffectContract},
+};
 use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use miumiu_core::EffectClass;
 
@@ -14,6 +17,14 @@ pub(crate) enum Gate {
     Ask,
     /// Never runs at this mode: a plan attempt changes nothing of its own.
     Refuse,
+}
+
+/// What the owner consented to beyond what the attempt's mode allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Consent {
+    /// The attempt's round grants its own project shell, which then runs
+    /// without asking.
+    pub round_shell: bool,
 }
 
 /// Whether a tool of `effect` runs at any mode without asking: it only
@@ -32,12 +43,16 @@ pub(crate) fn exposes(effect: &ToolEffectContract, mode: &EffectiveMode) -> bool
 }
 
 /// Whether the builtin runs an effect of `effect` at `mode`, asks first, or
-/// refuses it; the first rule that holds decides.
-pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode) -> Gate {
+/// refuses it, given what the owner already consented to; the first rule
+/// that holds decides.
+pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, consent: Consent) -> Gate {
     if !exposes(effect, mode) {
         return Gate::Refuse;
     }
     if never_asks(effect) || mode.runtime == RuntimeMode::FullAccess {
+        return Gate::Allow;
+    }
+    if consent.round_shell && is_project_shell(effect) {
         return Gate::Allow;
     }
     // The jail already keeps an edit's canonical path inside the workspace.
@@ -84,13 +99,34 @@ mod tests {
             ("command", command, [Ask, Ask, Ask, Allow]),
         ];
         for (name, effect, expected) in rows {
-            let decided = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Default)));
+            let decided = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Default), Consent::default()));
             assert_eq!(decided, expected, "{name}");
-            let planned = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Plan)));
+            let planned = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Plan), Consent::default()));
             let in_plan = if matches!(name, "edit" | "command") { Refuse } else { Allow };
             assert_eq!(planned, [in_plan; 4], "{name} in plan");
             assert_eq!(exposes(&effect, &mode(Full, InteractionMode::Plan)), in_plan == Allow, "{name} exposed in plan");
             assert!(exposes(&effect, &mode(Required, InteractionMode::Default)), "{name} exposed outside plan");
         }
+    }
+
+    /// A Work round whose grant includes its shell runs that shell without
+    /// asking in any mode but plan (O1); without the grant it asks, and the
+    /// consent covers no other command.
+    #[test]
+    fn a_rounds_own_shell_runs_on_its_standing_consent() {
+        use crate::tools::types::WorkToolRole;
+        use RuntimeMode::{ApprovalRequired as Required, Auto, AutoAcceptEdits as Edits};
+        let shell = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command) };
+        let command = effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command);
+        let edit = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::IdempotentWrite, ApprovalClass::WorkspaceEdit) };
+        let granted = Consent { round_shell: true };
+        for runtime in [Required, Edits, Auto] {
+            let at = mode(runtime, InteractionMode::Default);
+            assert_eq!(builtin_gate(&shell, &at, granted), Gate::Allow, "{runtime:?}");
+            assert_eq!(builtin_gate(&shell, &at, Consent::default()), Gate::Ask, "{runtime:?}");
+            assert_eq!(builtin_gate(&command, &at, granted), Gate::Ask, "{runtime:?}");
+        }
+        assert_eq!(builtin_gate(&edit, &mode(Required, InteractionMode::Default), granted), Gate::Ask);
+        assert_eq!(builtin_gate(&shell, &mode(Edits, InteractionMode::Plan), granted), Gate::Refuse);
     }
 }

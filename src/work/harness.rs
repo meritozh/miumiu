@@ -97,6 +97,9 @@ impl WorkReview {
             root,
             external_exclusion,
             mutation: input.environment_id.is_some(),
+            // Granting ExecuteShell consents to the shell in the Work's own
+            // worktree for good (O1).
+            standing_shell: spec.mandate.actions.contains(&WorkAction::ExecuteShell),
         };
         Self {
             runtime,

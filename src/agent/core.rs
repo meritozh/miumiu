@@ -183,22 +183,15 @@ impl Agent {
         }
     }
 
-    /// The tools of the Work execution this agent runs for, kept to those
-    /// that only act through the gate: Work's own records and reads, and the
-    /// project's edits unless `read_only`.
-    pub(crate) fn bounded_tools(
-        &self,
-        read_only: bool,
-    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+    /// The tools of the Work execution this agent runs for, as its grant
+    /// exposes them.
+    pub(crate) fn execution_tools(&self) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
         let execution = self
             .config
             .execution
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("a Work round runs for an execution"))?;
-        Ok(self
-            .registry
-            .execution_snapshot(execution)
-            .for_controlled_work(read_only))
+        Ok(self.registry.execution_snapshot(execution))
     }
 
     /// Freezes a per-turn tool snapshot rebound to `workspace` for enabled

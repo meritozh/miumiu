@@ -2,7 +2,7 @@
 //! the builtin gate at the attempt's mode: it runs, waits for the owner, or
 //! is refused.
 use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, AttemptPhase};
-use super::permission::{builtin_gate, exposes, Gate};
+use super::permission::{builtin_gate, exposes, Consent, Gate};
 use crate::runtime::context::ContextTurn;
 use crate::tools::registry::ToolSetSnapshot;
 use crate::tools::types::ApprovalClass;
@@ -17,6 +17,8 @@ pub(crate) struct NativeAttempt {
     pub ledger: AttemptLedger,
     pub key: AttemptKey,
     pub tools: Option<ToolSetSnapshot>,
+    /// What the owner consented to beyond the attempt's mode.
+    pub consent: Consent,
 }
 
 impl NativeAttempt {
@@ -96,7 +98,7 @@ impl NativeAttempt {
             .to_hex()
             .to_string())
         };
-        let gate = builtin_gate(&tool.effect, &self.grant.mode);
+        let gate = builtin_gate(&tool.effect, &self.grant.mode, self.consent);
         if gate == Gate::Refuse {
             bail!("a plan attempt cannot run {}", tool.name);
         }

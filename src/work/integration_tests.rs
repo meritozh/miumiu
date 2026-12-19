@@ -856,4 +856,42 @@ mod b1 {
         fs::write(env.directory.join("local.conf"), "fail").unwrap();
         assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
     }
+
+    /// A coding Work round that runs at auto-accept-edits sees its own
+    /// shell and runs it in its worktree without asking: granting
+    /// ExecuteShell is the owner's standing consent (O1), and every other
+    /// tool the round holds runs without asking at that mode too.
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test]
+    async fn a_round_runs_its_own_shell_on_its_grant_without_asking() {
+        use miumiu_contracts::permission::RuntimeMode;
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        let mut request = create_request(&f);
+        request.spec.directories.clear();
+        request.spec.coding = Some(CodingProject { repository: r.clone(), base: "HEAD".into(), shell: true });
+        request.spec.harness.runtime_mode = Some(RuntimeMode::AutoAcceptEdits);
+        let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
+        let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
+        let env = rt.prepare_environment(id, &project).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = super::execution_tests::reserve(&f, id);
+        let grants = crate::work::tools::assemble(&rt, &input, &f.view(id).spec.definition).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let start = super::execution_tests::claim(&f, &registry, input.clone(), grants);
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("run-it", "shell", json!({"command": "printf ran > ran.txt"})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("ran it"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let ledger = super::execution_tests::ledger(&f);
+        let sessions = super::execution_tests::sessions(&f, &rt, context, registry, ledger.clone(), model).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the shell runs without waiting for the owner");
+
+        assert_eq!(fs::read_to_string(env.directory.join("ran.txt")).unwrap(), "ran");
+        let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
+        assert_eq!(attempt.scope.mode.runtime, RuntimeMode::AutoAcceptEdits);
+        assert!(attempt.approvals.is_empty(), "{:?}", attempt.approvals);
+    }
 }

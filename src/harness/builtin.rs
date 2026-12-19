@@ -5,6 +5,7 @@ use super::{
     driver::{DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, OutcomeProjection},
     native::NativeAttempt,
+    permission::{builtin_gate, Consent, Gate},
     routing::BUILTIN,
     ModelBinding,
 };
@@ -143,15 +144,22 @@ impl HarnessDriver for BuiltinDriver {
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
         let plan = grant.mode.interaction == InteractionMode::Plan;
+        let consent = Consent { round_shell: req.round.as_ref().is_some_and(|r| r.owner.limits().standing_shell) };
         let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
         let tools = match (&req.round, pinned) {
-            (Some(round), Some((path, revision))) => Some(round.owner.pinned_tools(req.agent.bounded_tools(true)?, path, revision).await?),
+            (Some(round), Some((path, revision))) => {
+                let reads = req.agent.execution_tools()?.for_controlled_work(true);
+                Some(round.owner.pinned_tools(reads, path, revision).await?)
+            }
             (None, Some((path, revision))) => Some(req.agent.pinned_review_tools(path, revision).await?),
-            // A Work round's graph leaves and delegated children run their
-            // tools past the gate, so a round that asks before any effect
-            // keeps them hidden.
-            (Some(_), None) if plan || grant.mode.runtime < RuntimeMode::FullAccess => Some(req.agent.bounded_tools(plan)?),
-            (Some(_), None) => None,
+            (Some(_), None) => {
+                // A Work round's graph leaves and delegated children run its
+                // tools past the gate, so a round that would ask before any
+                // of them keeps those hidden.
+                let tools = req.agent.execution_tools()?;
+                let asks = tools.list_tools().iter().any(|t| builtin_gate(&t.effect, &grant.mode, consent) == Gate::Ask);
+                (plan || asks).then(|| tools.for_controlled_work(plan))
+            }
             (None, None) => {
                 // A chat turn's tools work in the checkout it named, else in
                 // its topic's workspace; the gate decides what asks.
@@ -169,6 +177,7 @@ impl HarnessDriver for BuiltinDriver {
             key: key.clone(),
             ledger: self.ledger.clone(),
             tools,
+            consent,
             profile: selected.profile.clone(),
         };
         let local = req.turn.attempt_turn();

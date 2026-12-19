@@ -38,6 +38,9 @@ pub(crate) struct RoundLimits {
     pub external_exclusion: Option<&'static str>,
     /// Whether the round's attempts must change their workspace.
     pub mutation: bool,
+    /// Whether the round's grant is the owner's standing consent to its own
+    /// project shell, so that shell runs without asking.
+    pub standing_shell: bool,
 }
 
 /// The report a round's owner made of an attempt's answer. Its shape is the
