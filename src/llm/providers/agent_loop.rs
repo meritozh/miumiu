@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{ensure, Result};
 use futures::StreamExt;
-use miumiu_contracts::agent_loop::{AgentLoop, LoopTurn, TurnPhase};
 use miumiu_contracts::llm::ReasoningEffort;
 use miumiu_contracts::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
@@ -461,39 +460,20 @@ pub struct AgentRunOutput {
     pub compaction_summary: Option<String>,
 }
 
-pub struct BuiltinLoop;
-
-#[async_trait::async_trait]
-impl AgentLoop for BuiltinLoop {
-    async fn run(&self, turn: &mut dyn LoopTurn) -> Result<()> {
-        loop {
-            match turn.phase() {
-                TurnPhase::Model { steps_in_window } => {
-                    turn.request_model(steps_in_window >= 32).await?
-                }
-                TurnPhase::Tools { .. } => turn.execute_tools().await?,
-                TurnPhase::Finished => return Ok(()),
-                TurnPhase::Failed => anyhow::bail!("cannot resume a failed turn"),
-            }
-        }
-    }
-}
-
 pub async fn run_agent_with_model(
     model: impl ModelClient + 'static,
     params: AgentRunParams,
 ) -> Result<AgentRunOutput> {
-    run_with_driver(Arc::new(model), params, &BuiltinLoop).await
+    run_agent_turn(Arc::new(model), params).await
 }
 
-pub(crate) async fn run_with_driver(
+pub(crate) async fn run_agent_turn(
     model: Arc<dyn ModelClient>,
     params: AgentRunParams,
-    driver: &dyn AgentLoop,
 ) -> Result<AgentRunOutput> {
     params.validate_execution()?;
     let guard = params.replay_guard.clone();
-    let result = drive_model(model, params, driver).await;
+    let result = async { BoundTurn::new(model, params)?.run().await }.await;
     result.map_err(|error| {
         if guard.load(Ordering::SeqCst) {
             let cause = format!("{error:#}");
@@ -518,17 +498,8 @@ async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
     Ok(())
 }
 
-/// Drive each model/tool boundary explicitly so persisted state is acknowledged
-/// before the next operation. Epoch rollover never completes the task by itself.
-async fn drive_model(
-    model: Arc<dyn ModelClient>,
-    params: AgentRunParams,
-    driver: &dyn AgentLoop,
-) -> Result<AgentRunOutput> {
-    let mut turn = BoundTurn::new(model, params)?;
-    driver.run(&mut turn).await?;
-    turn.into_output()
-}
+/// Model steps a window takes before the turn asks for a checkpoint.
+const CHECKPOINT_STEPS: usize = 32;
 
 enum TurnState {
     Model(RouteChanged),
@@ -540,6 +511,9 @@ enum TurnState {
     },
     Finished(AgentRunOutput),
 }
+
+/// The builtin loop: one live turn bound to its model, advanced one host-authorized
+/// model or tool step at a time. An error ends the turn.
 struct BoundTurn {
     model: Arc<dyn ModelClient>,
     params: AgentRunParams,
@@ -547,70 +521,6 @@ struct BoundTurn {
     hook: AbortHook,
     // Taking the state before dispatch also prevents retries after failed or cancelled I/O.
     state: Option<TurnState>,
-}
-
-#[async_trait::async_trait]
-impl LoopTurn for BoundTurn {
-    fn phase(&self) -> TurnPhase {
-        match &self.state {
-            Some(TurnState::Model(cursor)) => TurnPhase::Model {
-                steps_in_window: cursor.epoch_iterations,
-            },
-            Some(TurnState::Tools { calls, .. }) => TurnPhase::Tools {
-                pending: calls.len(),
-            },
-            Some(TurnState::Finished(_)) => TurnPhase::Finished,
-            None => TurnPhase::Failed,
-        }
-    }
-
-    async fn request_model(&mut self, checkpoint: bool) -> Result<()> {
-        let state = self.state.take();
-        let Some(TurnState::Model(cursor)) = state else {
-            self.state = state;
-            anyhow::bail!("model step outside its turn boundary");
-        };
-        self.state = Some(self.model_step(cursor, checkpoint).await?);
-        Ok(())
-    }
-    async fn execute_tools(&mut self) -> Result<()> {
-        let state = self.state.take();
-        let Some(TurnState::Tools {
-            mut cursor,
-            snapshot,
-            calls,
-            ids,
-        }) = state
-        else {
-            self.state = state;
-            anyhow::bail!("no pending tool batch");
-        };
-        let results = tools::run(
-            &self.params,
-            &snapshot,
-            &self.hook,
-            self.budget.as_ref(),
-            &calls,
-            &ids,
-        )
-        .await?;
-        cursor.history.push(ModelMessage::User { content: results });
-        self.state = Some(
-            if self
-                .params
-                .control
-                .execution
-                .as_ref()
-                .and_then(|e| e.stopped())
-                == Some(crate::runtime::execution::ExecutionStop::Reported)
-            {
-                TurnState::Finished(cursor.finish(&self.params, ControlledStop::Reported).await?)
-            } else {
-                TurnState::Model(cursor)
-            },
-        );
-        Ok(())
-    }
 }
 
 impl BoundTurn {
@@ -649,6 +559,75 @@ impl BoundTurn {
             hook,
             state: Some(TurnState::Model(cursor)),
         })
+    }
+
+    /// Drive each model/tool boundary explicitly so persisted state is acknowledged
+    /// before the next operation. Epoch rollover never completes the task by itself.
+    /// Each step's future is boxed: a model step's is large, and inlined into every
+    /// caller's future it overflows a worker thread's stack in debug builds.
+    async fn run(mut self) -> Result<AgentRunOutput> {
+        loop {
+            match &self.state {
+                Some(TurnState::Model(cursor)) => {
+                    let checkpoint = cursor.epoch_iterations >= CHECKPOINT_STEPS;
+                    Box::pin(self.request_model(checkpoint)).await?
+                }
+                Some(TurnState::Tools { .. }) => Box::pin(self.execute_tools()).await?,
+                Some(TurnState::Finished(_)) => return self.into_output(),
+                None => anyhow::bail!("cannot resume a failed turn"),
+            }
+        }
+    }
+
+    /// Starts one admitted model step, optionally checkpointing the window first.
+    async fn request_model(&mut self, checkpoint: bool) -> Result<()> {
+        let state = self.state.take();
+        let Some(TurnState::Model(cursor)) = state else {
+            self.state = state;
+            anyhow::bail!("model step outside its turn boundary");
+        };
+        self.state = Some(self.model_step(cursor, checkpoint).await?);
+        Ok(())
+    }
+
+    /// Executes only the batch frozen for this response, under its original authority.
+    async fn execute_tools(&mut self) -> Result<()> {
+        let state = self.state.take();
+        let Some(TurnState::Tools {
+            mut cursor,
+            snapshot,
+            calls,
+            ids,
+        }) = state
+        else {
+            self.state = state;
+            anyhow::bail!("no pending tool batch");
+        };
+        let results = tools::run(
+            &self.params,
+            &snapshot,
+            &self.hook,
+            self.budget.as_ref(),
+            &calls,
+            &ids,
+        )
+        .await?;
+        cursor.history.push(ModelMessage::User { content: results });
+        self.state = Some(
+            if self
+                .params
+                .control
+                .execution
+                .as_ref()
+                .and_then(|e| e.stopped())
+                == Some(crate::runtime::execution::ExecutionStop::Reported)
+            {
+                TurnState::Finished(cursor.finish(&self.params, ControlledStop::Reported).await?)
+            } else {
+                TurnState::Model(cursor)
+            },
+        );
+        Ok(())
     }
 
     /// Only a settled turn has an output.
@@ -1299,7 +1278,7 @@ mod tests {
 
     #[cfg(feature = "provider-openai")]
     #[tokio::test]
-    async fn registered_openai_provider_runs_with_an_independent_loop() {
+    async fn registered_openai_provider_runs_an_agent_turn() {
         use crate::llm::{
             providers::PROVIDERS,
             registry::Registry,
@@ -1321,24 +1300,7 @@ mod tests {
             .iter()
             .find(|p| p.id == ProviderId::OpenAi)
             .unwrap();
-        struct SingleCompletion(Arc<AtomicBool>);
-        #[async_trait::async_trait]
-        impl AgentLoop for SingleCompletion {
-            async fn run(&self, turn: &mut dyn LoopTurn) -> Result<()> {
-                assert!(matches!(turn.phase(), TurnPhase::Model { .. }));
-                assert!(turn.execute_tools().await.is_err());
-                turn.request_model(false).await?;
-                assert_eq!(turn.phase(), TurnPhase::Finished);
-                self.0.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        }
-        let observed = Arc::new(AtomicBool::new(false));
-        let router = LlmRouter::with_agent_loop(
-            Arc::new(registry),
-            [openai.mount()],
-            Arc::new(SingleCompletion(observed.clone())),
-        );
+        let router = LlmRouter::new(Arc::new(registry), [openai.mount()]);
         assert!(router.has_provider(ProviderId::OpenAi));
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{
@@ -1360,7 +1322,6 @@ mod tests {
             .await
             .unwrap();
         endpoint.assert_async().await;
-        assert!(observed.load(Ordering::SeqCst));
         assert_eq!(out.stop_reason, StopReason::Stop);
         assert_eq!(
             (out.usage.total_tokens, out.usage.cached_input_tokens),
@@ -1368,32 +1329,6 @@ mod tests {
         );
         assert!(std::iter::from_fn(|| rx.try_recv().ok())
             .any(|e| matches!(e, AgentEvent::TextDelta { delta } if delta == "wire reply")));
-    }
-
-    #[tokio::test]
-    async fn early_loop_return_cannot_settle_a_turn() {
-        struct EarlyReturn;
-        #[async_trait::async_trait]
-        impl AgentLoop for EarlyReturn {
-            async fn run(&self, _: &mut dyn LoopTurn) -> Result<()> {
-                Ok(())
-            }
-        }
-        let model =
-            MockModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
-        let (events, mut receiver) = broadcast::channel(16);
-        let result = run_with_driver(
-            Arc::new(model),
-            params(Vec::new(), ModelMessage::user("hello"), false, events),
-            &EarlyReturn,
-        )
-        .await;
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("without a settled turn"));
-        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

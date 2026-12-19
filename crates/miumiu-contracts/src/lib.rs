@@ -1,7 +1,6 @@
 //! Shared Rust interfaces and durable data exchanged by MiuMiu plugins and the host.
 //! The bundle selects implementations. Work and session owners issue execution authority.
 pub mod agent_event;
-pub mod agent_loop;
 pub mod context;
 pub mod daemon;
 pub mod execution;

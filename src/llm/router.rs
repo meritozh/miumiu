@@ -100,7 +100,6 @@ fn circuit_key(provider: &str, task: TaskType) -> String {
 // ── Router ────────────────────────────────────────────────────────────
 
 pub struct LlmRouter {
-    agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
     registry: Arc<Registry>,
     auth_configuration_id: uuid::Uuid,
     providers: HashMap<ProviderId, ConnectModel>,
@@ -161,22 +160,9 @@ impl LlmRouter {
         registry: Arc<Registry>,
         providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
     ) -> Self {
-        Self::with_agent_loop(
-            registry,
-            providers,
-            Arc::new(crate::llm::providers::agent_loop::BuiltinLoop),
-        )
-    }
-
-    pub fn with_agent_loop(
-        registry: Arc<Registry>,
-        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
-        agent_loop: Arc<dyn miumiu_contracts::agent_loop::AgentLoop>,
-    ) -> Self {
         Self {
             registry,
             providers: providers.into_iter().collect(),
-            agent_loop,
             auth_configuration_id: uuid::Uuid::new_v4(),
             circuits: Mutex::new(HashMap::new()),
         }
@@ -644,7 +630,7 @@ impl LlmRouter {
             params.run_context.as_ref().map(|r| r.session_id.as_str()),
         );
         let model = connect(routed, key)?;
-        crate::llm::providers::agent_loop::run_with_driver(model, params, self.agent_loop.as_ref())
+        crate::llm::providers::agent_loop::run_agent_turn(model, params)
             .instrument(span)
             .await
     }

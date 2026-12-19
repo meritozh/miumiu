@@ -42,6 +42,6 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 ## 运行预算与检查点
 
 - Agent 运行默认由任务完成驱动，无硬性轮次、token 或时长上限。
-- 内置 `BuiltinLoop` 在同一窗口累计执行 32 个模型步后主动请求检查点，由宿主持久化进度并在同一 `Run` 内继续推进。
+- 内置执行循环在同一窗口累计执行 32 个模型步后主动请求检查点，由宿主持久化进度并在同一 `Run` 内继续推进。
 - 可通过 `agents.runBudget`（`maxModelIterations`、`maxTotalTokens`、`maxDurationSecs`，省略维度即不限制）配置硬预算，触达后保留已完成工具结果，并以类型化终止原因（`iteration_limit`、`token_budget`、`deadline`）结束未完成轮次。
 - 协作式取消与重复相同工具调用检测作为独立安全机制持续生效。
