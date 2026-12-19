@@ -23,6 +23,8 @@ interface StubOptions {
   locale?: string;
   /** What `/v1/approvals` lists, as miumiu-contracts' `ApprovalView` serializes it. */
   approvals?: Record<string, unknown>[];
+  /** The session's own harness settings (`SessionHarness`); unset by default. */
+  harnessSettings?: Record<string, unknown>;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -58,6 +60,45 @@ function createNativeStubs(opts: StubOptions) {
   const purgeDigests: string[] = [];
   let waiting = [...(opts.approvals ?? [])];
   const approvalAnswers: { id: string; decision: string }[] = [];
+  let harnessSettings: Record<string, unknown> = {
+    preference: null,
+    runtime_mode: null,
+    interaction_mode: null,
+    ...(opts.harnessSettings ?? {}),
+  };
+  const harnessUpdates: Record<string, unknown>[] = [];
+  const candidateSelections: Record<string, unknown>[] = [];
+  // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
+  // harness has no reviewer, so it runs `auto` as approval-required; Claude only reads; this
+  // Codex is not the version the read-only profile needs.
+  const decisionFor = (selection: Record<string, unknown>) => {
+    const requested = (selection.runtime_mode as string | null) ?? null;
+    const asksPlan = selection.interaction_mode === "plan";
+    const candidate = (profile_id: string, available: boolean, mode: Record<string, unknown>, detail: string | null = null) => ({
+      profile_id,
+      driver: profile_id,
+      available,
+      reason: available ? null : "unavailable",
+      detail,
+      mode: { requested, ...mode },
+    });
+    const candidates = [
+      candidate("builtin", true, {
+        runtime: requested === "auto" ? "approval-required" : requested ?? "full-access",
+        interaction: asksPlan ? "plan" : "default",
+        fallback: requested === "auto",
+      }),
+      candidate("claude-code", true, { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan }),
+      candidate(
+        "codex",
+        false,
+        { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan },
+        "Codex 0.167.2 is required for the read-only profile; this one reports `0.178.0`",
+      ),
+    ];
+    const preferred = candidates.find((c) => c.available && c.profile_id === selection.preference);
+    return { selected: preferred?.profile_id ?? "builtin", reason: preferred ? "user_preference" : "builtin_default", candidates };
+  };
   const loadedSessions: string[] = [];
   const memoryRequests: { method: string; path: string; body: Record<string, unknown> }[] = [];
   const memory = (id: string, memoryClass: string, origin: string, text: string, revision: number) => ({
@@ -204,6 +245,9 @@ function createNativeStubs(opts: StubOptions) {
       bootstrap.defaultSessionId = "sess-2";
       return JSON.stringify({ sessionId: "sess-1", memoriesErased: 1 });
     }
+    if (method === "GET" && /^\/v1\/sessions\/[^/]+\/harness$/.test(path)) {
+      return JSON.stringify({ settings: harnessSettings, latest: null, queued_request: null });
+    }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
       return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
     }
@@ -298,6 +342,17 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.subscribeEvents": () => null,
         "MiuMiuNative.readImageDataUrl": () => null,
         "MiuMiuNative.listApprovals": () => JSON.stringify({ approvals: waiting }),
+        "MiuMiuNative.updateSessionHarness": (_sessionId: string, updateJson: string) => {
+          const update = JSON.parse(updateJson) as Record<string, unknown>;
+          harnessUpdates.push(update);
+          harnessSettings = { ...harnessSettings, ...update };
+          return JSON.stringify(harnessSettings);
+        },
+        "MiuMiuNative.harnessCandidates": (selectionJson: string) => {
+          const selection = JSON.parse(selectionJson) as Record<string, unknown>;
+          candidateSelections.push(selection);
+          return JSON.stringify(decisionFor(selection));
+        },
         "MiuMiuNative.answerApproval": (id: string, answerJson: string) => {
           const { decision } = JSON.parse(answerJson) as { decision: string };
           approvalAnswers.push({ id, decision });
@@ -329,6 +384,8 @@ function createNativeStubs(opts: StubOptions) {
     getMemoryRequests: () => memoryRequests,
     getSettingsUpdates: () => settingsUpdates,
     getApprovalAnswers: () => approvalAnswers,
+    getHarnessUpdates: () => harnessUpdates,
+    getCandidateSelections: () => candidateSelections,
     /** The request is answered elsewhere (the CLI): it no longer waits. */
     answerElsewhere: (id: string) => {
       waiting = waiting.filter((a) => a.id !== id);
@@ -883,6 +940,76 @@ test("on a Chinese system a request's card and the pending count are in Chinese"
   });
   await app.waitFor("id:approval-card-aaaaaaaaaaa1");
   for (const text of ["运行命令", "等到 14:07", "同意", "本会话内同意", "拒绝", "取消本轮", "待处理", "1 待处理"]) {
+    expect(app.texts()).toContain(text);
+  }
+});
+
+test("the mode picker sets what the session's turns ask for, and says why a harness runs another", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false });
+  await app.waitFor("id:mode-picker-btn");
+  expect(app.texts()).toContain("Default");
+  expect(app.texts()).toContain("Automatic");
+  expect(app.shows("id:composer-mode-notice")).toBe(false);
+
+  // Opening the picker changes nothing.
+  await app.press("id:mode-picker-btn");
+  await app.waitFor("id:mode-picker-popover");
+  expect(stubs.getHarnessUpdates()).toEqual([]);
+  for (const text of ["Approval required", "Auto-accept edits", "Full access", "Edits inside the workspace run; commands ask first."]) {
+    expect(app.texts()).toContain(text);
+  }
+
+  await app.press("id:mode-option-auto");
+  await app.waitFor("builtin can't run Auto, so turns here run at Approval required.");
+  expect(stubs.getHarnessUpdates()).toEqual([{ runtime_mode: "auto" }]);
+  expect(stubs.getCandidateSelections().at(-1)).toEqual({ preference: null, runtime_mode: "auto", interaction_mode: null });
+
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-plan-toggle");
+  await app.waitFor("Plan · Auto");
+  // Back to each harness's own default: the setting is cleared, not set to full access.
+  await app.press("id:mode-option-default");
+  await app.waitFor("id:composer-mode-notice", { state: "gone" });
+  expect(app.texts()).toContain("Plan · Default");
+  expect(stubs.getHarnessUpdates()).toEqual([{ runtime_mode: "auto" }, { interaction_mode: "plan" }, { runtime_mode: null }]);
+});
+
+test("the harness picker lists each harness and why one cannot run, and sets the session's preference", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false });
+  await app.press("id:harness-picker-btn");
+  await app.waitFor("id:harness-picker-popover");
+  for (const text of [
+    "Routing chooses for each turn.",
+    "builtin",
+    "Available",
+    "claude-code",
+    "Only reads: runs in Plan",
+    "codex",
+    "Unavailable: Codex 0.167.2 is required for the read-only profile; this one reports `0.178.0`",
+  ]) {
+    expect(app.texts()).toContain(text);
+  }
+  expect(app.enabled("id:harness-option-codex")).toBe(false);
+  expect(stubs.getHarnessUpdates()).toEqual([]);
+
+  await app.press("id:harness-option-claude-code");
+  await app.waitFor("claude-code only reads, so turns here run in Plan.");
+  expect(stubs.getHarnessUpdates()).toEqual([{ preference: "claude-code" }]);
+  expect(app.shows("id:harness-picker-popover")).toBe(false);
+
+  await app.press("id:harness-picker-btn");
+  await app.press("id:harness-option-auto");
+  await app.waitFor("id:composer-mode-notice", { state: "gone" });
+  expect(app.texts()).toContain("Automatic");
+  expect(stubs.getHarnessUpdates().at(-1)).toEqual({ preference: null });
+});
+
+test("on a Chinese system the session's mode and why it falls back are in Chinese", async () => {
+  const { app } = await openApp({ needsSetup: false, locale: "zh-CN", harnessSettings: { runtime_mode: "auto" } });
+  await app.waitFor("builtin 跑不了「自动」，这里的轮次按「需要审批」运行。");
+  expect(app.texts()).toContain("自动选择");
+  await app.press("id:mode-picker-btn");
+  for (const text of ["运行模式", "默认", "需要审批", "自动接受编辑", "完全访问", "计划"]) {
     expect(app.texts()).toContain(text);
   }
 });

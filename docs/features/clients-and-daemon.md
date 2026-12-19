@@ -136,7 +136,10 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
   - 助手回复左对齐，提供可折叠的 `Worked for Xs >` 思考/工具摘要、流式 Markdown 渲染、可点击的文件产物标签（调用系统打开）、圆角图片预览卡、`Copy`、`Fork` 与 `Reply to topic`。
   - 每轮展示简洁 `Topic` 标签（点击按话题过滤视图），工作通知卡支持点击 `Reply to topic`。
 - **审批**：轮次等你回答时，对话末尾出现审批卡片：写明要做什么（运行命令、修改文件、授予权限，或图的「确认这一步」）、请求的描述与等到几点（之后按拒绝处理），按钮「同意 / 本会话内同意 / 拒绝 / 取消本轮」，图的审批步骤只有「同意 / 拒绝」。卡片按 `/v1/approvals` 的 `id` 回答，在别处（CLI、另一个窗口）回答过或已过期的请求，回答时提示它已不再等待并消失。会话的卡片是根会话为它的那些（子会话的审批也在这里）；启动时读一次 `/v1/approvals`，之后按会话流与聊天流上的 `approval_requested`、`approval_resolved` 增减，收到 `approvals_changed` 或 `resync_required` 时重读。侧边栏底部的「待处理」显示所有会话里等你回答的请求数（没有时不显示），点它打开有请求的对话；有请求的会话在列表里标出个数。Work 回合的审批在 Work 自己的会话里，那个会话不在侧边栏里，只计入总数，用 `miumiu approvals` 与 `miumiu approve` 回答。
-- **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。
+- **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。模型选择器左边是会话的两项 harness 设置，写进 `POST /v1/sessions/{id}/harness`，对会话里没指定的轮次生效：
+  - **模式**：「默认」（交给各 harness 自己的默认：内置 `full-access`、外部 agent `auto-accept-edits`，清除会话的设置，不等于「完全访问」）与四档运行模式「需要审批 / 自动接受编辑 / 自动 / 完全访问」，每档注明它在什么之前询问；另有「计划」开关，开着时轮次只读。
+  - **Harness**：「自动选择」（清除偏好，由路由每轮选择）与 `/v1/harness/candidates` 按会话当前设置列出的每个 harness：可用、改按哪一档运行或只读，不可用的写明原因、不能选。
+  - 路由按会话的设置选中的 harness 跑不了要的模式时，输入框下方说明原因（例如「builtin 跑不了「自动」，这里的轮次按「需要审批」运行。」、只读的审阅驱动「只读，这里的轮次在计划模式下运行」）；会话指定了设置而没有 harness 能跑时（例如模式高于 `maxRuntimeMode`），写明原因。打开选择器不改任何设置；每次改动之后、打开 harness 选择器时重读候选。会话的设置在别处（`miumiu session mode`、`miumiu harness prefer`）改了，按会话流的 `harness_changed` 跟着变。
 - **右侧 Inspector 抽屉**：默认收起，可从右上角切换展开，包含：
   - **Topics**：通过 SSE `topic_updated` 实时更新，显示状态（`Active` / `Needs reply` / `Suspended` / `Resolved`）、待决关注与关联 `Work`，支持过滤、定向回复、挂起/恢复及单话题工作区覆盖。
   - **Artifacts**：当前会话产物列表。

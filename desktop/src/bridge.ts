@@ -17,7 +17,11 @@ import type {
   ProjectRecord,
   ReasoningEffort,
   RouteConfig,
+  RoutingDecision,
   RuntimeBridgeEvent,
+  SessionHarness,
+  SessionHarnessUpdate,
+  SessionHarnessView,
   SessionPurgePreview,
   SessionPurgeReceipt,
   SessionTopicsResponse,
@@ -234,6 +238,31 @@ export const bridge = {
     return parseJson<ApprovalResolution>(
       await MiuMiuNative.answerApproval(id, JSON.stringify({ decision })),
     );
+  },
+
+  /** The session's harness view: its own settings and its latest attempt. */
+  sessionHarness(sessionId: string): Promise<SessionHarnessView> {
+    return api("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/harness`);
+  },
+
+  /** Changes the settings the update names (`null` clears one); resolves to them as saved. */
+  async updateSessionHarness(sessionId: string, update: SessionHarnessUpdate): Promise<SessionHarness> {
+    return parseJson<SessionHarness>(
+      await MiuMiuNative.updateSessionHarness(sessionId, JSON.stringify(update)),
+    );
+  },
+
+  /**
+   * What routing chooses for a turn that asks what the session's settings say (sent as a
+   * `HarnessSelection`): each harness, the mode it would run at, and why one cannot run.
+   */
+  async harnessCandidates(settings: SessionHarness): Promise<RoutingDecision> {
+    const selection = {
+      preference: settings.preference,
+      runtime_mode: settings.runtime_mode,
+      interaction_mode: settings.interaction_mode,
+    };
+    return parseJson<RoutingDecision>(await MiuMiuNative.harnessCandidates(JSON.stringify(selection)));
   },
 
   subscribeEvents(

@@ -1,5 +1,13 @@
 import { expect, test } from "nsh/test";
-import { approvalRequested, approvalResolved, progressed, toolEnded, toolStarted } from "./streamEvents";
+import {
+  approvalRequested,
+  approvalResolved,
+  harnessView,
+  progressed,
+  sameSettings,
+  toolEnded,
+  toolStarted,
+} from "./streamEvents";
 import type { ApprovalView } from "./types";
 
 // Payload shapes as the daemon sends them (src/daemon/presentation.rs, chat SSE).
@@ -83,4 +91,21 @@ test("a resolution takes its request off the list, and one not listed changes no
   expect(approvalResolved(resolved, { id: "3c4d5e6f7a8b", root_session_id: "chat-1", session_id: "chat-1" })).toEqual([]);
   expect(approvalResolved(list, { id: "unknown" })).toBe(list);
   expect(approvalResolved(list, "not an object")).toBe(list);
+});
+
+// The session harness view as src/daemon/harness.rs serializes it (`harness_changed`).
+test("a harness view is read when it carries the session's settings", () => {
+  const settings = { preference: null, runtime_mode: "auto", interaction_mode: null };
+  const view = { draft: null, settings, latest: { run_id: "run-1", phase: "running" }, queued_request: null };
+  expect(harnessView(view)?.settings).toEqual(settings);
+  expect(harnessView({ latest: null })).toBe(null);
+  expect(harnessView("x")).toBe(null);
+});
+
+test("two readings of a session's settings agree when every setting does, unset or null alike", () => {
+  const unset = { preference: null, runtime_mode: null, interaction_mode: null };
+  expect(sameSettings(unset, { ...unset })).toBe(true);
+  expect(sameSettings(null, unset)).toBe(true);
+  expect(sameSettings(unset, { ...unset, interaction_mode: "plan" })).toBe(false);
+  expect(sameSettings({ ...unset, preference: "codex" }, { ...unset, preference: "builtin" })).toBe(false);
 });

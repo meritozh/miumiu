@@ -22,7 +22,7 @@ cargo build --locked --bin miumiu            # nsh run 拉起 daemon 时需要�
 nsh run                                      # 启动桌面端（会自动发现或拉起本地 daemon）
 ```
 
-模型 provider 在桌面端的引导页或设置页配置，也可以直接编辑 `~/.miumiu/config.json`（`miumiu config` 打印它的路径和内容）。桌面端界面有简体中文与英文，默认跟随系统语言，可在设置页切换；文案在 `locales/`。轮次要你同意时，桌面端在对话里显示审批卡片，侧边栏的「待处理」数出所有会话里等你回答的请求。`miumiu --help` 列出全部 CLI 子命令。
+模型 provider 在桌面端的引导页或设置页配置，也可以直接编辑 `~/.miumiu/config.json`（`miumiu config` 打印它的路径和内容）。桌面端界面有简体中文与英文，默认跟随系统语言，可在设置页切换；文案在 `locales/`。轮次要你同意时，桌面端在对话里显示审批卡片，侧边栏的「待处理」数出所有会话里等你回答的请求；输入框旁可以设置会话的运行模式（含只读的「计划」）与偏好的 harness。`miumiu --help` 列出全部 CLI 子命令。
 
 ## 文档
 

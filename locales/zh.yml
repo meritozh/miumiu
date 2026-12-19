@@ -96,6 +96,37 @@ approvals:
   work: "属于 Work %{id}"
   noLongerWaits: "这个请求已不再等待：在别处回答过，或者已经过期。"
 
+harness:
+  mode:
+    default: "默认"
+    approvalRequired: "需要审批"
+    autoAcceptEdits: "自动接受编辑"
+    auto: "自动"
+    fullAccess: "完全访问"
+  modeHint:
+    default: "各 harness 自己的默认：MiuMiu 自己的完全访问，外部 agent 自动接受编辑。"
+    approvalRequired: "每次修改、运行命令、调用外部工具之前都问。"
+    autoAcceptEdits: "工作区里的编辑直接执行，命令先问。"
+    auto: "只在不可撤销的操作之前问，要 harness 有替你判断的审阅者。"
+    fullAccess: "从不询问。"
+  modePicker: "模式"
+  runtimeModes: "运行模式"
+  plan: "计划"
+  planHint: "轮次只读，不做任何修改。"
+  planChip: "计划 · %{mode}"
+  harnessPicker: "Harness"
+  harnesses: "Harness"
+  automatic: "自动选择"
+  automaticHint: "每一轮由路由选择。"
+  available: "可用"
+  runsInstead: "改按「%{mode}」运行"
+  runsPlan: "只读：在计划模式下运行"
+  unavailable: "不可用：%{reason}"
+  notice:
+    fallback: "%{harness} 跑不了「%{requested}」，这里的轮次按「%{runtime}」运行。"
+    planOnly: "%{harness} 只读，这里的轮次在计划模式下运行。"
+    blocked: "没有 harness 能按这些设置运行：%{reason}"
+
 topBar:
   showSidebar: "显示侧边栏"
   newChat: "新建对话"

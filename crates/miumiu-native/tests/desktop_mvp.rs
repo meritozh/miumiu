@@ -15,8 +15,11 @@ use axum::{Json, Router};
 use futures::stream;
 use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView};
 use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
-use miumiu_contracts::harness::AttemptKey;
-use miumiu_contracts::permission::{ApprovalDecision, RequestKind};
+use miumiu_contracts::harness::{
+    AttemptKey, Candidate, DriverInputKind, DriverModes, DriverTraits, HarnessSelection, RoutingDecision, SessionHarness,
+    SessionHarnessUpdate, WorkspaceNeed,
+};
+use miumiu_contracts::permission::{ApprovalDecision, EffectiveMode, InteractionMode, RequestKind, RuntimeMode, RuntimeModes};
 use miumiu_native::{DaemonConnection, DaemonHost, DesktopLanguage, LaunchState, SetupProviderOption};
 use nsh_core::geometry::{Edges, Points, size};
 use nsh_core::platform::{Environment, Idiom, Os};
@@ -119,6 +122,15 @@ struct MockDaemonState {
     approvals: Vec<ApprovalView>,
     /// The answers `POST /v1/approvals/{id}` took, decoded as `ApprovalAnswer`.
     approval_answers: Vec<(String, ApprovalDecision)>,
+    /// The default session's own harness settings, and the latest attempt its view shows.
+    session_harness: SessionHarness,
+    latest_attempt: Value,
+    /// The updates `POST /v1/sessions/{id}/harness` took, decoded as `SessionHarnessUpdate`.
+    harness_updates: Vec<SessionHarnessUpdate>,
+    /// The selections `POST /v1/harness/candidates` took, decoded as `HarnessSelection`.
+    candidate_selections: Vec<HarnessSelection>,
+    /// Whether each `/v1/events` subscription asked for `harness_changed`.
+    events_harness: Vec<bool>,
 }
 
 impl MockDaemonState {
@@ -159,7 +171,17 @@ impl MockDaemonState {
             memory_requests: vec![],
             approvals: vec![],
             approval_answers: vec![],
+            session_harness: SessionHarness::default(),
+            latest_attempt: Value::Null,
+            harness_updates: vec![],
+            candidate_selections: vec![],
+            events_harness: vec![],
         }
+    }
+
+    /// The session harness view, as `GET /v1/sessions/{id}/harness` and `harness_changed` carry it.
+    fn harness_view(&self) -> Value {
+        json!({ "settings": self.session_harness, "latest": self.latest_attempt, "queued_request": null })
     }
 
     /// Pushes a daemon event to every `/v1/events` subscriber.
@@ -401,6 +423,50 @@ async fn answer_approval_handler(State(state): State<Arc<Mutex<MockDaemonState>>
     Json(ApprovalResolution { id, root_session_id: view.root_session_id, session_id: view.session_id, decision: Some(answer.decision) }).into_response()
 }
 
+async fn session_harness_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
+    Json(state.lock().unwrap().harness_view())
+}
+
+/// As the daemon patches a session's settings: the body must be a `SessionHarnessUpdate`.
+async fn update_session_harness_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(update): Json<SessionHarnessUpdate>) -> Json<SessionHarness> {
+    let mut s = state.lock().unwrap();
+    s.harness_updates.push(update.clone());
+    s.session_harness = update.apply(s.session_harness.clone());
+    Json(s.session_harness.clone())
+}
+
+/// MiuMiu's own harness for a selection: it has no reviewer, so it runs `auto` as approval-required.
+fn builtin_candidate(selection: &HarnessSelection) -> Candidate {
+    let requested = selection.runtime_mode;
+    let fallback = requested == Some(RuntimeMode::Auto);
+    Candidate {
+        driver: "builtin".into(),
+        traits: DriverTraits {
+            in_process: true, observable: false, meters_model_calls: true, input: DriverInputKind::SessionWindow,
+            workspace: WorkspaceNeed::Optional, resumes_native_thread: false,
+            modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::AutoAcceptEdits, RuntimeMode::FullAccess])),
+        },
+        mode: EffectiveMode {
+            runtime: if fallback { RuntimeMode::ApprovalRequired } else { requested.unwrap_or(RuntimeMode::FullAccess) },
+            interaction: selection.interaction_mode.unwrap_or_default(),
+            requested,
+            fallback,
+        },
+        checkout_revision: None, model: None, profile: None, profile_id: "builtin".into(), version: "0.1.0".into(),
+        profile_rev: "builtin-v1".into(), available: true, reason: None, detail: None, probed_at_ms: 1,
+    }
+}
+
+async fn harness_candidates_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(selection): Json<HarnessSelection>) -> Json<RoutingDecision> {
+    let mut s = state.lock().unwrap();
+    let builtin = builtin_candidate(&selection);
+    s.candidate_selections.push(selection);
+    Json(RoutingDecision {
+        policy_version: 1, host: "local".into(), advice: None, selected: Some("builtin".into()), reason: "builtin_default".into(),
+        candidates: vec![builtin], workspace: None, profile_rev: None,
+    })
+}
+
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
@@ -501,8 +567,12 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
     resp
 }
 
-async fn events_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
-    let frames = state.lock().unwrap().events.subscribe();
+async fn events_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Query(query): Query<HashMap<String, String>>) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>>> {
+    let frames = {
+        let mut s = state.lock().unwrap();
+        s.events_harness.push(query.get("harness").is_some_and(|v| v == "true"));
+        s.events.subscribe()
+    };
     let events = stream::unfold(frames, |mut frames| async move {
         loop {
             match frames.recv().await {
@@ -582,6 +652,8 @@ fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: i
         .route("/v1/workspace/files", get(workspace_files_handler))
         .route("/v1/events", get(events_handler))
         .route("/v1/approvals", get(list_approvals_handler))
+        .route("/v1/sessions/{session_id}/harness", get(session_harness_handler).post(update_session_harness_handler))
+        .route("/v1/harness/candidates", post(harness_candidates_handler))
         .route("/v1/approvals/{id}", post(answer_approval_handler))
         .layer(middleware::from_fn(verify_daemon_headers))
         .with_state(state.clone());
@@ -1018,4 +1090,33 @@ fn approvals_from_either_stream_show_in_their_session_are_answered_by_id_and_cou
     }
     h.app.wait_for_gone("id:approval-card-chatasked001", Duration::from_secs(3)).unwrap();
     assert!(h.app.screen().matches("id:session-pending-sess-other").unwrap());
+}
+
+#[test]
+fn a_sessions_mode_is_set_through_the_native_client_and_follows_its_harness_view() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+    h.app.wait_for("id:mode-picker-btn").unwrap();
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+    assert!(h.state.lock().unwrap().events_harness.iter().all(|asked| *asked), "the stream asks for harness_changed");
+
+    h.app.press("id:mode-picker-btn").unwrap();
+    h.app.wait_press("id:mode-option-auto");
+    h.app.wait_for("builtin can't run Auto, so turns here run at Approval required.").unwrap();
+    {
+        let s = h.state.lock().unwrap();
+        assert_eq!(serde_json::to_value(&s.harness_updates).unwrap(), json!([{ "runtime_mode": "auto" }]));
+        assert_eq!(s.candidate_selections.last().unwrap().runtime_mode, Some(RuntimeMode::Auto));
+    }
+
+    // Changed elsewhere (`miumiu session mode … full-access --plan`): the view the stream pushes shows it.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.session_harness = SessionHarness { preference: None, runtime_mode: Some(RuntimeMode::FullAccess), interaction_mode: Some(InteractionMode::Plan) };
+        let view = s.harness_view();
+        s.push_event(1, json!({ "event": "harness_changed", "value": view }));
+    }
+    h.app.wait_for("Plan · Full access").unwrap();
+    h.app.wait_for_gone("id:composer-mode-notice", Duration::from_secs(3)).unwrap();
+    assert_eq!(h.state.lock().unwrap().candidate_selections.last().unwrap().runtime_mode, Some(RuntimeMode::FullAccess));
 }

@@ -7,6 +7,7 @@ use anyhow::Context;
 use base64::Engine;
 use futures::StreamExt;
 use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution};
+use miumiu_contracts::harness::{HarnessSelection, RoutingDecision, SessionHarness, SessionHarnessUpdate};
 use miumiu_contracts::session::{
     extract_turn_artifacts, mime_type_for_path, ArtifactRef, AttachmentRef, ConversationTurnRecord,
 };
@@ -223,6 +224,23 @@ impl DaemonHttpClient {
         self.exchange(reqwest::Method::POST, &path, Some(answer)).await
     }
 
+    /// Changes the session's own harness settings as `update` says (a setting
+    /// it names as `null` clears); the daemon replies with them as saved.
+    pub(crate) async fn update_session_harness(
+        &self,
+        session_id: &str,
+        update: &SessionHarnessUpdate,
+    ) -> anyhow::Result<SessionHarness> {
+        let path = format!("/v1/sessions/{}/harness", path_segment(session_id)?);
+        self.exchange(reqwest::Method::POST, &path, Some(update)).await
+    }
+
+    /// What routing chooses for `selection`: every harness, the mode it would
+    /// run at, and why one cannot run.
+    pub(crate) async fn harness_candidates(&self, selection: &HarnessSelection) -> anyhow::Result<RoutingDecision> {
+        self.exchange(reqwest::Method::POST, "/v1/harness/candidates", Some(selection)).await
+    }
+
     pub(crate) async fn load_session(
         &self,
         session_id: &str,
@@ -424,7 +442,8 @@ impl DaemonHttpClient {
             .authorize(
                 self.http
                     .get(self.url("/v1/events"))
-                    .query(&[("scope", "chat"), ("sessionId", session_id)]),
+                    // `harness` adds `harness_changed`: the session's settings and latest attempt.
+                    .query(&[("scope", "chat"), ("sessionId", session_id), ("harness", "true")]),
             )
             .send()
             .await

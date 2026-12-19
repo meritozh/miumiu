@@ -32,6 +32,7 @@ import {
   PlusIcon,
   StopIcon,
 } from "./Icons";
+import { HarnessPicker, ModeNotice, ModePicker } from "./HarnessControls";
 import { accentBlue, Button, IconButton, PillOption } from "./ui";
 
 const EFFORT_VALUES: ReasoningEffort[] = ["low", "medium", "high", "max"];
@@ -137,6 +138,8 @@ export function Composer() {
             </IconButton>
 
             <View class="flex-row items-center gap-2">
+              <ModePicker />
+              <HarnessPicker />
               <View
                 ref={(el) => {
                   pickerButtonRef = el;
@@ -185,7 +188,8 @@ export function Composer() {
           </View>
         </View>
 
-        <View class="flex-row items-center justify-end min-h-[18px] mt-1.5 pr-1">
+        <View class="flex-row items-center justify-end min-h-[18px] mt-1.5 pl-1 pr-1">
+          <ModeNotice />
           <If when={activeProject()}>
             {(proj) => (
               <Text testID="active-project-caption" class="text-[11px] text-muted-foreground">

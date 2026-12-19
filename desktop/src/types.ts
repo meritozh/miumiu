@@ -382,6 +382,61 @@ export interface ApprovalList {
   approvals: ApprovalView[];
 }
 
+/** How far a turn may act before it asks the owner, from asking before every change to never. */
+export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+
+/** Whether a turn may change anything: `plan` only reads. */
+export type InteractionMode = "plan" | "default";
+
+/** A session's own harness settings (`SessionHarness`); `null` leaves it to each harness's default. */
+export interface SessionHarness {
+  preference: string | null;
+  runtime_mode: RuntimeMode | null;
+  interaction_mode: InteractionMode | null;
+}
+
+/** A change to a session's settings: a setting it names takes the value (`null` clears it). */
+export type SessionHarnessUpdate = Partial<SessionHarness>;
+
+/** The modes an attempt runs at, and whether its harness could not run the one asked. */
+export interface EffectiveMode {
+  runtime: RuntimeMode;
+  interaction: InteractionMode;
+  requested?: RuntimeMode | null;
+  fallback: boolean;
+}
+
+/** A harness routing can choose: whether it can run now, why not, and the mode it would run at. */
+export interface HarnessCandidate {
+  profile_id: string;
+  driver: string;
+  available: boolean;
+  reason?: string | null;
+  detail?: string | null;
+  mode: EffectiveMode;
+}
+
+/** What routing chooses for a selection (`RoutingDecision`). */
+export interface RoutingDecision {
+  selected?: string | null;
+  reason: string;
+  candidates: HarnessCandidate[];
+}
+
+/** The latest attempt of a session's turn, as the daemon's harness view shows it. */
+export interface HarnessRunView {
+  run_id: string;
+  /** The attempt's phase (`needs_reconciliation`, `settled`, ...), or `accepted` / `blocked`. */
+  phase: string;
+  key?: AttemptKey | null;
+}
+
+/** A session's harness view (`GET /v1/sessions/{id}/harness`, `harness_changed`). */
+export interface SessionHarnessView {
+  settings: SessionHarness;
+  latest?: HarnessRunView | null;
+}
+
 export interface ChatStreamEvent {
   type:
     | "request_started"
@@ -413,6 +468,7 @@ export type DaemonEventPayload =
   | { event: "approval_requested"; value: ApprovalView }
   | { event: "approval_resolved"; value: ApprovalResolution }
   | { event: "approvals_changed" }
+  | { event: "harness_changed"; value: SessionHarnessView }
   | { event: "resync_required" }
   | { event: string; value?: unknown };
 

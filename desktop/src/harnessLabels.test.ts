@@ -1,7 +1,16 @@
 import { setLocale } from "nsh/i18n";
 import { expect, test } from "nsh/test";
-import { approvalAnswerLabel, approvalAnswers, approvalKindLabel, approvalWaitText } from "./harnessLabels";
-import type { ApprovalView } from "./types";
+import {
+  approvalAnswerLabel,
+  approvalAnswers,
+  approvalKindLabel,
+  approvalWaitText,
+  candidateStatus,
+  harnessChipLabel,
+  modeChipLabel,
+  modeNotice,
+} from "./harnessLabels";
+import type { ApprovalView, HarnessCandidate, RoutingDecision, SessionHarness } from "./types";
 
 const attempt = (kind: "command" | "file-change" | "permission"): ApprovalView => ({
   id: "1a2b3c4d5e6f",
@@ -44,6 +53,62 @@ test("a request says what it asks, until when it waits, and which answers it tak
   ]);
 });
 
+// Settings as `SessionHarness` serializes them, candidates as `Candidate` (contracts' harness.rs).
+const unset: SessionHarness = { preference: null, runtime_mode: null, interaction_mode: null };
+const candidate = (profile_id: string, mode: Partial<HarnessCandidate["mode"]>, available = true): HarnessCandidate => ({
+  profile_id,
+  driver: profile_id,
+  available,
+  reason: available ? null : "unavailable",
+  detail: available ? null : "adapter unavailable",
+  mode: { runtime: "full-access", interaction: "default", requested: null, fallback: false, ...mode },
+});
+const decide = (selected: string | null, ...candidates: HarnessCandidate[]): RoutingDecision => ({
+  selected,
+  reason: selected ? "builtin_default" : "no_candidate",
+  candidates,
+});
+
+test("the pickers' buttons say the session's mode and the harness it prefers", () => {
+  expect(modeChipLabel(null)).toBe("Default");
+  expect(modeChipLabel({ ...unset, runtime_mode: "auto-accept-edits" })).toBe("Auto-accept edits");
+  expect(modeChipLabel({ ...unset, interaction_mode: "plan" })).toBe("Plan · Default");
+  expect(harnessChipLabel(unset)).toBe("Automatic");
+  expect(harnessChipLabel({ ...unset, preference: "codex" })).toBe("codex");
+});
+
+test("a harness says whether it runs the session's settings, and how", () => {
+  expect(candidateStatus(candidate("builtin", {}))).toBe("Available");
+  expect(candidateStatus(candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true }))).toBe(
+    "Runs at Approval required instead",
+  );
+  expect(candidateStatus(candidate("claude-code", { interaction: "plan", fallback: true }))).toBe("Only reads: runs in Plan");
+  expect(candidateStatus(candidate("codex", {}, false))).toBe("Unavailable: adapter unavailable");
+});
+
+test("the notice says why the chosen harness will not run what the session asks", () => {
+  const auto = { ...unset, runtime_mode: "auto" as const };
+  const builtinAuto = candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true });
+  expect(modeNotice(decide("builtin", builtinAuto), auto)).toBe(
+    "builtin can't run Auto, so turns here run at Approval required.",
+  );
+  const reviewer = candidate("claude-code", { interaction: "plan", fallback: true });
+  expect(modeNotice(decide("claude-code", reviewer), { ...unset, preference: "claude-code" })).toBe(
+    "claude-code only reads, so turns here run in Plan.",
+  );
+  // A session that asks for plan is not falling back when its harness only reads.
+  expect(modeNotice(decide("builtin", candidate("builtin", { interaction: "plan" })), { ...unset, interaction_mode: "plan" })).toBe(null);
+  expect(modeNotice(decide("builtin", candidate("builtin", {})), unset)).toBe(null);
+  expect(modeNotice(null, auto)).toBe(null);
+  // Nothing can run them: why the harness it would have run on cannot.
+  const refused = { ...candidate("builtin", {}, false), reason: "mode_refused", detail: "full-access is above maxRuntimeMode" };
+  expect(modeNotice(decide(null, refused), { ...unset, runtime_mode: "full-access" })).toBe(
+    "No harness can run these settings: full-access is above maxRuntimeMode",
+  );
+  // A session that asked for nothing says nothing about it (no model yet, say).
+  expect(modeNotice(decide(null, refused), unset)).toBe(null);
+});
+
 // Last: the language stays Chinese until `setLocale(null)` takes effect.
 test("in Chinese a request's labels follow the language", () => {
   setLocale("zh");
@@ -51,6 +116,10 @@ test("in Chinese a request's labels follow the language", () => {
     expect(approvalKindLabel(attempt("file-change"))).toBe("修改文件");
     expect(approvalWaitText(attempt("command"))).toBe("等到 14:07");
     expect(approvalAnswers(attempt("command")).map(approvalAnswerLabel)).toEqual(["同意", "本会话内同意", "拒绝", "取消本轮"]);
+    expect(modeChipLabel({ ...unset, runtime_mode: "full-access", interaction_mode: "plan" })).toBe("计划 · 完全访问");
+    expect(candidateStatus(candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true }))).toBe(
+      "改按「需要审批」运行",
+    );
   } finally {
     setLocale(null);
   }

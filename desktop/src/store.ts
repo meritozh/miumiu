@@ -2,7 +2,15 @@ import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
 import { httpStatus } from "./daemonError";
-import { approvalRequested, approvalResolved, progressed, toolEnded, toolStarted } from "./streamEvents";
+import {
+  approvalRequested,
+  approvalResolved,
+  harnessView,
+  progressed,
+  sameSettings,
+  toolEnded,
+  toolStarted,
+} from "./streamEvents";
 import type {
   AppearanceMode,
   ApprovalDecision,
@@ -25,7 +33,11 @@ import type {
   ProviderSummary,
   ReasoningEffort,
   RouteConfig,
+  RoutingDecision,
   RuntimeBridgeEvent,
+  SessionHarness,
+  SessionHarnessUpdate,
+  SessionHarnessView,
   SessionPurgePreview,
   SettingsSnapshot,
   SetupProviderOption,
@@ -178,6 +190,11 @@ export const approvals = signal<ApprovalView[]>([]);
 /** Requests whose answer is on its way, by id. */
 export const answeringApprovals = signal<Record<string, boolean>>({});
 
+/** The open session's harness view: its own settings and its latest attempt. */
+export const sessionHarness = signal<SessionHarnessView | null>(null);
+/** What routing chooses for the open session's settings: each harness, its mode, why one cannot run. */
+export const harnessDecision = signal<RoutingDecision | null>(null);
+
 // Derived selectors
 export const activeSession = computed<ChatSessionSummary | null>(() => {
   const sid = activeSessionId();
@@ -305,6 +322,7 @@ export const sessionRunActivity = computed<RunActivityRow[]>(() => {
 // Internal non-reactive tracking
 let sessionLoadSeq = 0;
 let approvalsLoadSeq = 0;
+let harnessDecisionSeq = 0;
 let stopEventStream: (() => void) | null = null;
 let elapsedTimer: number | null = null;
 let copyResetTimer: number | null = null;
@@ -429,7 +447,8 @@ function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[], wsRoot: string): 
   }
 }
 
-function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
+/** Applies an event of the stream that follows `sessionId`. */
+function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): void {
   if (msg.type !== "runtime") return;
   const payload = msg.data?.payload;
   if (!payload) return;
@@ -457,6 +476,9 @@ function handleRuntimeBridgeEvent(msg: RuntimeBridgeEvent): void {
     approvals.update((prev) => approvalResolved(prev, payload.value));
   } else if (payload.event === "approvals_changed") {
     void loadApprovals();
+  } else if (payload.event === "harness_changed") {
+    const view = harnessView(payload.value);
+    if (view && sessionId === activeSessionId()) applySessionHarness(sessionId, view);
   } else if (payload.event === "resync_required") {
     // A stream that fell behind may have missed approval events too.
     void loadApprovals();
@@ -517,6 +539,58 @@ export async function openPendingSession(): Promise<void> {
   if (next) await selectSession(next.root_session_id);
 }
 
+/** Shows the open session's harness view; what routing chooses is read again when its settings changed. */
+function applySessionHarness(sessionId: string, view: SessionHarnessView): void {
+  const before = sessionHarness();
+  sessionHarness.set(view);
+  if (!before || !sameSettings(before.settings, view.settings)) {
+    void loadHarnessDecision(sessionId, view.settings);
+  }
+}
+
+async function loadSessionHarness(sessionId: string): Promise<void> {
+  try {
+    const view = await bridge.sessionHarness(sessionId);
+    if (activeSessionId() === sessionId) applySessionHarness(sessionId, view);
+  } catch (err) {
+    if (activeSessionId() === sessionId) showError(err);
+  }
+}
+
+/** Reads what routing chooses for a turn of the session that asks what its settings say. */
+async function loadHarnessDecision(sessionId: string, settings: SessionHarness): Promise<void> {
+  const seq = ++harnessDecisionSeq;
+  try {
+    const decision = await bridge.harnessCandidates(settings);
+    if (seq === harnessDecisionSeq && activeSessionId() === sessionId) harnessDecision.set(decision);
+  } catch (err) {
+    if (seq === harnessDecisionSeq) showError(err);
+  }
+}
+
+/** Reads again what routing chooses for the open session (each harness probes as it is now). */
+export function refreshHarnessDecision(): void {
+  const sid = activeSessionId();
+  const settings = sessionHarness()?.settings;
+  if (sid && settings) void loadHarnessDecision(sid, settings);
+}
+
+/**
+ * Changes the open session's harness settings the update names (`null` clears one: the turns
+ * then take each harness's default). What routing chooses is read again: a mode the daemon
+ * saves may still be one no harness runs (above `maxRuntimeMode`, say).
+ */
+export async function changeSessionHarness(update: SessionHarnessUpdate): Promise<void> {
+  const sid = activeSessionId();
+  if (!sid) return;
+  await withErrorToast(async () => {
+    const settings = await bridge.updateSessionHarness(sid, update);
+    if (activeSessionId() !== sid) return;
+    sessionHarness.update((prev) => ({ latest: prev?.latest ?? null, settings }));
+    await loadHarnessDecision(sid, settings);
+  });
+}
+
 async function loadSessionTopics(sessionId: string): Promise<void> {
   try {
     const res = await bridge.listTopics(sessionId);
@@ -532,8 +606,10 @@ async function loadSessionTopics(sessionId: string): Promise<void> {
 
 /** Topics first: a turn's artifacts resolve against the workspace of the active topic. */
 async function loadSessionView(sessionId: string): Promise<void> {
+  const harness = loadSessionHarness(sessionId);
   await loadSessionTopics(sessionId);
   await loadSessionTurns(sessionId);
+  await harness;
 }
 
 async function loadSessionTurns(sessionId: string): Promise<void> {
@@ -624,7 +700,9 @@ export async function connectAndLoadWorkspace(): Promise<void> {
 
   if (initialSessionId) {
     stopEventStream?.();
-    stopEventStream = bridge.subscribeEvents(initialSessionId, handleRuntimeBridgeEvent);
+    stopEventStream = bridge.subscribeEvents(initialSessionId, (msg) =>
+      handleRuntimeBridgeEvent(initialSessionId, msg),
+    );
   }
   void loadApprovals();
   if (initialSessionId) await loadSessionView(initialSessionId);
@@ -666,11 +744,13 @@ export async function selectSession(sessionId: string): Promise<void> {
       focusTopicId.set(null);
       selectedTopicFilterId.set(null);
       replyTarget.set(null);
+      sessionHarness.set(null);
+      harnessDecision.set(null);
     }
   });
   if (changed) {
     stopEventStream?.();
-    stopEventStream = bridge.subscribeEvents(sessionId, handleRuntimeBridgeEvent);
+    stopEventStream = bridge.subscribeEvents(sessionId, (msg) => handleRuntimeBridgeEvent(sessionId, msg));
   }
   await withErrorToast(async () => {
     await loadSessionView(sessionId);

@@ -96,6 +96,37 @@ approvals:
   work: "For Work %{id}"
   noLongerWaits: "This request no longer waits: it was answered elsewhere or it expired."
 
+harness:
+  mode:
+    default: "Default"
+    approvalRequired: "Approval required"
+    autoAcceptEdits: "Auto-accept edits"
+    auto: "Auto"
+    fullAccess: "Full access"
+  modeHint:
+    default: "Each harness's own: full access for MiuMiu's, auto-accept edits for an external agent."
+    approvalRequired: "Asks before every change, command and outside tool."
+    autoAcceptEdits: "Edits inside the workspace run; commands ask first."
+    auto: "Asks only before what can't be undone, where the harness has a reviewer to judge it."
+    fullAccess: "Never asks."
+  modePicker: "Mode"
+  runtimeModes: "Runtime mode"
+  plan: "Plan"
+  planHint: "Turns only read and change nothing."
+  planChip: "Plan · %{mode}"
+  harnessPicker: "Harness"
+  harnesses: "Harness"
+  automatic: "Automatic"
+  automaticHint: "Routing chooses for each turn."
+  available: "Available"
+  runsInstead: "Runs at %{mode} instead"
+  runsPlan: "Only reads: runs in Plan"
+  unavailable: "Unavailable: %{reason}"
+  notice:
+    fallback: "%{harness} can't run %{requested}, so turns here run at %{runtime}."
+    planOnly: "%{harness} only reads, so turns here run in Plan."
+    blocked: "No harness can run these settings: %{reason}"
+
 topBar:
   showSidebar: "Show sidebar"
   newChat: "New chat"

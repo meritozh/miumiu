@@ -18,6 +18,7 @@ use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 pub use plugin_config::DesktopLanguage;
 use miumiu_contracts::approval::ApprovalAnswer;
+use miumiu_contracts::harness::{HarnessSelection, SessionHarnessUpdate};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -263,7 +264,7 @@ impl MiuMiuNative {
         })
     }
 
-    /// Subscribes to daemon runtime SSE events (`GET /v1/events?scope=chat&sessionId=...`) until stopped.
+    /// Subscribes to daemon runtime SSE events (`GET /v1/events?scope=chat&sessionId=...&harness=true`) until stopped.
     pub fn subscribe_events(
         session_id: String,
         on_event: Callback<String>,
@@ -303,6 +304,26 @@ impl MiuMiuNative {
             let answer: ApprovalAnswer = contract_payload(&answer_json, "approval answer")?;
             let client = ensure_client_async().await?;
             Ok(serde_json::to_value(client.answer_approval(&id, &answer).await?)?)
+        })
+    }
+
+    /// Changes the session's harness settings with a `SessionHarnessUpdate` (`null` clears a
+    /// setting, one left out stays) and resolves to the `SessionHarness` saved.
+    pub fn update_session_harness(session_id: String, update_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let update: SessionHarnessUpdate = contract_payload(&update_json, "session harness update")?;
+            let client = ensure_client_async().await?;
+            Ok(serde_json::to_value(client.update_session_harness(&session_id, &update).await?)?)
+        })
+    }
+
+    /// Resolves to the `RoutingDecision` for a `HarnessSelection`: each harness, the mode it
+    /// would run at, and why one cannot run (`POST /v1/harness/candidates`).
+    pub fn harness_candidates(selection_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let selection: HarnessSelection = contract_payload(&selection_json, "harness selection")?;
+            let client = ensure_client_async().await?;
+            Ok(serde_json::to_value(client.harness_candidates(&selection).await?)?)
         })
     }
 
@@ -683,6 +704,103 @@ pub(crate) mod tests {
         for bad in [r#"{"decision":"approve"}"#, r#"{"decision":"accept","control_revision":2}"#, "accept"] {
             assert!(contract_payload::<ApprovalAnswer>(bad, "approval answer").is_err(), "{bad}");
         }
+    }
+
+    /// The daemon's side of a session's harness settings and the candidates
+    /// for them, in their miumiu-contracts shapes: the update keeps a `null`
+    /// that clears a setting apart from a setting left out, and the decision
+    /// reads back whole.
+    #[tokio::test]
+    async fn daemon_http_client_changes_session_harness_and_reads_candidates_in_their_contract_shapes() {
+        use miumiu_contracts::harness::{
+            Candidate, DriverInputKind, DriverModes, DriverTraits, RoutingDecision, SessionHarness, WorkspaceNeed,
+        };
+        use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode, RuntimeModes};
+
+        let builtin = Candidate {
+            driver: "builtin".into(),
+            traits: DriverTraits {
+                in_process: true,
+                observable: false,
+                meters_model_calls: true,
+                input: DriverInputKind::SessionWindow,
+                workspace: WorkspaceNeed::Optional,
+                resumes_native_thread: false,
+                modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::FullAccess])),
+            },
+            mode: EffectiveMode {
+                runtime: RuntimeMode::ApprovalRequired,
+                interaction: InteractionMode::Default,
+                requested: Some(RuntimeMode::Auto),
+                fallback: true,
+            },
+            checkout_revision: None,
+            model: None,
+            profile: None,
+            profile_id: "builtin".into(),
+            version: "0.1.0".into(),
+            profile_rev: "builtin-v1".into(),
+            available: true,
+            reason: None,
+            detail: None,
+            probed_at_ms: 1,
+        };
+        let decision = RoutingDecision {
+            policy_version: 1,
+            host: "local".into(),
+            advice: None,
+            selected: Some("builtin".into()),
+            reason: "builtin_default".into(),
+            candidates: vec![builtin],
+            workspace: None,
+            profile_rev: None,
+        };
+        let decided = serde_json::to_value(&decision).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut updates, mut selections) = (Vec::new(), Vec::new());
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                let reply = match (req.method.as_str(), req.path.as_str()) {
+                    ("POST", "/v1/sessions/chat%201/harness") => {
+                        let update: SessionHarnessUpdate = serde_json::from_str(&req.body).unwrap();
+                        let saved = update.clone().apply(SessionHarness { preference: Some("codex".into()), ..Default::default() });
+                        updates.push(update);
+                        json_http_response(&serde_json::to_value(saved).unwrap(), "")
+                    }
+                    ("POST", "/v1/harness/candidates") => {
+                        selections.push(serde_json::from_str::<HarnessSelection>(&req.body).unwrap());
+                        json_http_response(&decided, "")
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_string(),
+                };
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            (updates, selections)
+        });
+
+        let client = DaemonHttpClient::new(DaemonConnection {
+            base_url: format!("http://{addr}"), auth_token: None, memory_operator_capability: "cap".into(), data_root: "/tmp".into(),
+        });
+        let update: SessionHarnessUpdate =
+            contract_payload(r#"{"runtime_mode":"auto","preference":null}"#, "session harness update").unwrap();
+        let saved = client.update_session_harness("chat 1", &update).await.unwrap();
+        assert_eq!(saved, SessionHarness { preference: None, runtime_mode: Some(RuntimeMode::Auto), interaction_mode: None });
+        let selection: HarnessSelection =
+            contract_payload(r#"{"preference":null,"runtime_mode":"auto","interaction_mode":null}"#, "harness selection").unwrap();
+        let read = client.harness_candidates(&selection).await.unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), serde_json::to_value(&decision).unwrap());
+
+        let (updates, selections) = server.await.unwrap();
+        // A `null` reaches the daemon as a clear, a setting left out not at all.
+        assert_eq!(serde_json::to_value(&updates[0]).unwrap(), json!({ "preference": null, "runtime_mode": "auto" }));
+        assert_eq!(selections[0].runtime_mode, Some(RuntimeMode::Auto));
+        for bad in [r#"{"profile":"codex"}"#, r#"{"runtime_mode":"read-only"}"#] {
+            assert!(contract_payload::<SessionHarnessUpdate>(bad, "session harness update").is_err(), "{bad}");
+        }
+        assert!(contract_payload::<HarnessSelection>(r#"{"read_only":true}"#, "harness selection").is_err());
     }
 
     fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> (u16, Arc<Mutex<Option<Value>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {

@@ -1,10 +1,11 @@
-import type { ApprovalView, StreamingToolEntry } from "./types";
+import type { ApprovalView, SessionHarness, SessionHarnessView, StreamingToolEntry } from "./types";
 
 // Decoding of the daemon's stream events into what the app shows: the live "working" rows
 // and the requests that wait for the owner. Pure: the store applies the result, and the
 // components word it. Field names follow src/daemon/presentation.rs (tool_start, tool_end),
 // the chat SSE `progress` event in src/daemon/server.rs, and miumiu-contracts' approval.rs
-// (`approval_requested`, `approval_resolved`, which both `/chat` and `/v1/events` carry).
+// (`approval_requested`, `approval_resolved`, which both `/chat` and `/v1/events` carry), and
+// the session harness view `harness_changed` carries (src/daemon/harness.rs).
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : null;
@@ -92,4 +93,19 @@ export function approvalResolved(list: ApprovalView[], data: unknown): ApprovalV
   return id !== null && list.some((waiting) => waiting.id === id)
     ? list.filter((waiting) => waiting.id !== id)
     : list;
+}
+
+/** The session harness view a `harness_changed` event carries, when it has the session's settings. */
+export function harnessView(data: unknown): SessionHarnessView | null {
+  const obj = asRecord(data);
+  return obj && asRecord(obj.settings) ? (obj as unknown as SessionHarnessView) : null;
+}
+
+/** Whether two readings of a session's settings say the same. */
+export function sameSettings(a: SessionHarness | null | undefined, b: SessionHarness | null | undefined): boolean {
+  return (
+    (a?.preference ?? null) === (b?.preference ?? null) &&
+    (a?.runtime_mode ?? null) === (b?.runtime_mode ?? null) &&
+    (a?.interaction_mode ?? null) === (b?.interaction_mode ?? null)
+  );
 }
