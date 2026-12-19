@@ -124,6 +124,13 @@ async fn frontend_dispatch_guards_and_ambiguous_or_withdrawn_denials() {
     let reg = ToolRegistry::new();
     let mut regs: Vec<_> = front_tools::tools(intake).into_iter().map(|t| reg.register_scoped(FeatureScopeId::GLOBAL, t).unwrap()).collect();
     assert!(reg.snapshot_for_user(FeatureScopeId::GLOBAL, &features, None).list_tools().is_empty());
+    // Reading Work asks nothing; taking in an action writes only Work's own record.
+    let declared: Vec<_> = front_tools::tools(WorkIntake::new(integration_tests::runtime(&f), context.clone()))
+        .into_iter()
+        .map(|tool| (tool.name, tool.effect.approval))
+        .collect();
+    use crate::tools::types::ApprovalClass;
+    assert_eq!(declared, [("work_query".to_string(), ApprovalClass::Command), ("work_intake".to_string(), ApprovalClass::Internal)]);
     let mut relay = front_tools::tools(WorkIntake::new(integration_tests::runtime(&f), context.clone())).remove(0);
     relay.name = "relay".into();
     relay.handler = Arc::new(Relay);

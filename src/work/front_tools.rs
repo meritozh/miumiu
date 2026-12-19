@@ -40,7 +40,7 @@ request was not persistently accepted.";
 pub(crate) fn tools(intake: Arc<WorkIntake>) -> Vec<Tool> {
     vec![
         tool("work_query", "Read bounded work facts or context. get presents exact current work/question/delivery versions in this conversation without changing its association. context returns only references from before this human message. Queries never schedule research.", query_schema(), ToolEffectContract::read_only(), Arc::new(Query {intake:intake.clone()})),
-        tool("work_intake", "Accept one frozen group of human-directed work actions. Server binds original input, identity and authority. Do not invent an actor, operation ID or approval flag. Changes need expected_revision; follow_up preserves all omitted spec fields. Acceptance cannot use a version first read in this same turn.", proposal_schema(), ToolEffectContract::idempotent_write(), Arc::new(Submit {intake})),
+        tool("work_intake", "Accept one frozen group of human-directed work actions. Server binds original input, identity and authority. Do not invent an actor, operation ID or approval flag. Changes need expected_revision; follow_up preserves all omitted spec fields. Acceptance cannot use a version first read in this same turn.", proposal_schema(), ToolEffectContract::idempotent_write().with_approval(ApprovalClass::Internal), Arc::new(Submit {intake})),
     ]
 }
 fn tool(

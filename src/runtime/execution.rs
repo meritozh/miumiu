@@ -5,7 +5,7 @@ use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::types::Tool;
-use crate::tools::types::WorkToolRole;
+use crate::tools::types::{ApprovalClass, WorkToolRole};
 use mmdb::context::RecordPin;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,20 +107,27 @@ impl ExecutionTool {
 }
 
 impl ExecutionTool {
-    pub(crate) fn role(&self) -> WorkToolRole {
+    /// How the grant classes its tool: its role for delegation and restart,
+    /// and what asking before its effect would be about. A tool without an
+    /// operation keeps the approval class it was registered with, unless a
+    /// command grant restricts it to Work's own records.
+    pub(crate) fn classes(&self) -> (WorkToolRole, ApprovalClass) {
         use ExecutionOperation::*;
+        let own = self.tool.effect.approval;
         match self.operation {
-            Some(Graph | Delegate) => WorkToolRole::ChildExecution,
-            Some(ProjectWrite | ProjectShell) => WorkToolRole::ExternalWrite,
-            Some(ProjectRead) => WorkToolRole::Source,
-            Some(CodeEvidence | SaveArtifact | Report | RequestInput) => WorkToolRole::Local,
-            None if self.commands.is_some()
-                || self.tool.effect.work_role == Some(WorkToolRole::Source) =>
-            {
-                WorkToolRole::Source
-            }
-            None => WorkToolRole::Local,
+            Some(Graph | Delegate) => (WorkToolRole::ChildExecution, ApprovalClass::Child),
+            Some(ProjectWrite) => (WorkToolRole::ExternalWrite, ApprovalClass::WorkspaceEdit),
+            Some(ProjectShell) => (WorkToolRole::ExternalWrite, ApprovalClass::Command),
+            Some(ProjectRead) => (WorkToolRole::Source, own),
+            Some(CodeEvidence | SaveArtifact | Report | RequestInput) => (WorkToolRole::Local, ApprovalClass::Internal),
+            None if self.commands.is_some() => (WorkToolRole::Source, ApprovalClass::Internal),
+            None if self.tool.effect.work_role == Some(WorkToolRole::Source) => (WorkToolRole::Source, own),
+            None => (WorkToolRole::Local, own),
         }
+    }
+
+    pub(crate) fn role(&self) -> WorkToolRole {
+        self.classes().0
     }
     pub(crate) fn source(tool: Tool) -> anyhow::Result<Self> {
         let mut grant = Self::read_only(tool)?;
@@ -190,8 +197,9 @@ impl ExecutionScope {
                 !commands.contains_key(&grant.tool.name),
                 "duplicate execution tool"
             );
-            let role = grant.role();
+            let (role, approval) = grant.classes();
             grant.tool.effect.work_role = Some(role);
+            grant.tool.effect.approval = approval;
             commands.insert(grant.tool.name.clone(), (role, grant.commands));
             registrations.push(registry.register_scoped(scope, grant.tool)?);
         }

@@ -11,7 +11,7 @@ use crate::runtime::graph::model::{
     EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus, NodeKind, RetryPolicy,
     GRAPH_SCHEMA_VERSION,
 };
-use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{ApprovalClass, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use serde_json::{json, Value};
 use std::sync::{Arc, Weak};
 
@@ -192,7 +192,7 @@ pub fn build_delegate_tool(
             "required": ["status", "output", "childRunId"]
         }),
         feature: FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid"),
-        effect: ToolEffectContract::non_idempotent_write(),
+        effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
         distillable: false,
         handler: Arc::new(handler),
     }

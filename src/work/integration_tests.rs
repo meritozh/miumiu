@@ -833,6 +833,14 @@ mod b1 {
         let start = execution_tests::claim(&f, &registry, input, grants);
         let _ctx = execution_tests::deliver(&f, &start).await;
         let root = start.scope.handle();
+        // Its project edits are workspace edits, its shell a command, its evidence Work's own record.
+        use crate::tools::types::ApprovalClass;
+        let snapshot = registry.execution_snapshot(&root);
+        let class = |name: &str| snapshot.get(name).unwrap().effect.approval;
+        assert_eq!(
+            [class("fixture_write"), class("project_edit"), class("shell"), class("code_evidence")],
+            [ApprovalClass::WorkspaceEdit, ApprovalClass::WorkspaceEdit, ApprovalClass::Command, ApprovalClass::Internal]
+        );
         let child = root.child("file-child", &["fixture_write".to_string()].into_iter().collect()).unwrap();
         async fn call(reg: &ToolRegistry, h: &ExecutionHandle, name: &str, id: &str, args: serde_json::Value) -> serde_json::Value {
             let inv = ToolInvocationContext::new(h.scope(), h.features()).with_execution(Some(h.clone())).with_run(h.run().clone()).with_invocation_id(id);

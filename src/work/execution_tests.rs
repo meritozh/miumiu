@@ -254,6 +254,8 @@ async fn snapshot_gates_nested_dispatch_and_context_grants() {
     let nsnap = reg2.execution_snapshot(&nh);
     let ninv = ToolInvocationContext::new(nh.scope(), nh.features()).with_run(n_in.run.clone()).with_execution(Some(nh.clone()));
     assert_eq!(nsnap.get("context").unwrap().input_schema["properties"]["request"]["anyOf"].as_array().unwrap().len(), 1);
+    // A command grant keeps the tool to Work's own records; a plain read keeps its own class.
+    assert_eq!((nsnap.get("context").unwrap().effect.approval, nsnap.get("read").unwrap().effect.approval), (ApprovalClass::Internal, ApprovalClass::Command));
     assert_eq!(nsnap.execute("context", &json!({"request":{"command":"save_note","text":"nope"}}), &ninv).await.outcome, ToolOutcome::RejectedBeforeDispatch);
     let nested = nsnap.execute("nested", &json!({}), &ninv).await;
     assert!(nested.success && nested.output["nested_dispatched"] == false && reads.load(Ordering::SeqCst) == 0);
@@ -422,6 +424,41 @@ struct LostWrite;
 impl ToolHandler for LostWrite {
     async fn execute(&self, _: &serde_json::Value, _: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("connection lost after the write was sent")
+    }
+}
+
+/// A Work grant declares what asking before each tool's effect would be
+/// about from the same operation that gives the tool its role. A coding
+/// Work's project tools are classed in its integration test.
+#[tokio::test]
+async fn a_work_grant_classes_each_tool_for_approval_with_its_role() {
+    use ApprovalClass::*;
+    use ExecutionOperation::*;
+    use WorkToolRole::*;
+    let f = Fixture::new();
+    let mut user = f.user("class the grant");
+    user.features = crate::features::standard_snapshot();
+    let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
+    spec.mandate.orchestration.extend([WorkOrchestration::Graph, WorkOrchestration::Delegate]);
+    let input = reserve(&f, create_work(&f.work, &user, OperationId::new(), spec, None).unwrap().work_id);
+    let tool = |name: &str, feature: &str| {
+        let mut tool = read_tool(name, Arc::new(Count(Arc::default())));
+        tool.feature = crate::features::FeatureId::new(feature).unwrap();
+        tool.effect = ToolEffectContract::non_idempotent_write();
+        tool
+    };
+    let work = crate::features::ORCHESTRATION_WORK;
+    let grants = [
+        ("run_graph", Graph, WorkOrchestration::Graph.feature(), ChildExecution, Child),
+        ("hand_out", ExecutionOperation::Delegate, WorkOrchestration::Delegate.feature(), ChildExecution, Child),
+        ("report", Report, work, Local, Internal),
+    ];
+    let registry = ToolRegistry::new();
+    let start = claim(&f, &registry, input, grants.iter().map(|(name, op, feature, ..)| ExecutionTool::work(tool(name, feature), *op)).collect());
+    let snapshot = registry.execution_snapshot(&start.scope.handle());
+    for (name, _, _, role, class) in grants {
+        let effect = snapshot.get(name).unwrap().effect;
+        assert_eq!((effect.work_role, effect.approval), (Some(role), class), "{name}");
     }
 }
 

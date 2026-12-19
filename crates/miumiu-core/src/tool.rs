@@ -18,6 +18,24 @@ impl WorkToolRole {
     }
 }
 
+/// What asking the owner before a tool's effect would be about, declared
+/// where the tool is registered. A tool whose effect is `Pure` or `ReadOnly`
+/// never asks, whatever its class.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalClass {
+    /// Edits files inside the workspace.
+    WorkspaceEdit,
+    /// Starts a child call or a graph, which gate their own effects.
+    Child,
+    /// Writes only what MiuMiu itself records.
+    Internal,
+    /// Anything else: a command, a script, a tool from outside. The most
+    /// conservative, so the default.
+    #[default]
+    Command,
+}
+
 /// Explicit external-effect contract for a tool.
 ///
 /// `effect_class` controls retry safety. The capability flags describe which
@@ -29,6 +47,7 @@ pub struct ToolEffectContract {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_role: Option<WorkToolRole>,
     pub effect_class: EffectClass,
+    pub approval: ApprovalClass,
     /// Opt-in for independent reads which may overlap other declared reads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub concurrent_read: bool,
@@ -45,6 +64,7 @@ impl ToolEffectContract {
     pub const fn new(effect_class: EffectClass) -> Self {
         Self {
             effect_class,
+            approval: ApprovalClass::Command,
             concurrent_read: false,
             cooperative_cancel: false,
             max_duration_ms: None,
@@ -67,6 +87,11 @@ impl ToolEffectContract {
 
     pub const fn non_idempotent_write() -> Self {
         Self::new(EffectClass::NonIdempotentWrite)
+    }
+
+    pub const fn with_approval(mut self, approval: ApprovalClass) -> Self {
+        self.approval = approval;
+        self
     }
 
     pub const fn with_cooperative_timeout(mut self, max_duration_ms: u64) -> Self {

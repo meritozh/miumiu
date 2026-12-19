@@ -1254,6 +1254,27 @@ mod tests {
         let features = DefaultBundle::default_profile().snapshot().unwrap();
         let memory = DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY);
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools();
+        // Each tool declares what asking before its effect would be about
+        // where it is registered; any other is a command.
+        use crate::tools::types::ApprovalClass;
+        let classes: Vec<_> = tools.iter().map(|tool| (tool.name.as_str(), tool.effect.approval)).collect();
+        let declared: Vec<_> = tools
+            .iter()
+            .map(|tool| {
+                let class = match tool.name.as_str() {
+                    "write" | "edit" => ApprovalClass::WorkspaceEdit,
+                    "delegate" => ApprovalClass::Child,
+                    "work_intake" => ApprovalClass::Internal,
+                    _ => ApprovalClass::Command,
+                };
+                (tool.name.as_str(), class)
+            })
+            .collect();
+        assert_eq!(classes, declared);
+        for (name, feature) in [("write", crate::features::WORKSPACE_WRITE), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {
+            let granted = DefaultBundle::compiled_features().contains(&feature) && features.contains_feature_id(feature);
+            assert_eq!(tools.iter().any(|tool| tool.name == name), granted, "{name}");
+        }
         // The context tool comes with knowledge/memory.
         assert_eq!(
             tools.iter().any(|tool| tool.name == "context"),
