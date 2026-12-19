@@ -4,6 +4,7 @@ import type {
   ApprovalList,
   ApprovalResolution,
   AttachmentRef,
+  ReconcileRequest,
   ChatSessionSummary,
   ChatStreamEvent,
   ConnectBootstrapResponse,
@@ -263,6 +264,11 @@ export const bridge = {
       interaction_mode: settings.interaction_mode,
     };
     return parseJson<RoutingDecision>(await MiuMiuNative.harnessCandidates(JSON.stringify(selection)));
+  },
+
+  /** Records how a turn waiting for reconciliation ended; HTTP 404 once it no longer waits, 409 when refused. */
+  async reconcileAttempt(request: ReconcileRequest): Promise<void> {
+    await MiuMiuNative.reconcileAttempt(JSON.stringify(request));
   },
 
   subscribeEvents(

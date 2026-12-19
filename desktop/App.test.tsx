@@ -25,6 +25,8 @@ interface StubOptions {
   approvals?: Record<string, unknown>[];
   /** The session's own harness settings (`SessionHarness`); unset by default. */
   harnessSettings?: Record<string, unknown>;
+  /** The latest attempt the session's harness view shows (`HarnessRunView`); none by default. */
+  latestAttempt?: Record<string, unknown>;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -67,6 +69,8 @@ function createNativeStubs(opts: StubOptions) {
     ...(opts.harnessSettings ?? {}),
   };
   const harnessUpdates: Record<string, unknown>[] = [];
+  let latestAttempt: Record<string, unknown> | null = opts.latestAttempt ?? null;
+  const reconciliations: Record<string, unknown>[] = [];
   const candidateSelections: Record<string, unknown>[] = [];
   // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
   // harness has no reviewer, so it runs `auto` as approval-required; Claude only reads; this
@@ -246,7 +250,7 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({ sessionId: "sess-1", memoriesErased: 1 });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/harness$/.test(path)) {
-      return JSON.stringify({ settings: harnessSettings, latest: null, queued_request: null });
+      return JSON.stringify({ settings: harnessSettings, latest: latestAttempt, queued_request: null });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
       return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
@@ -348,6 +352,16 @@ function createNativeStubs(opts: StubOptions) {
           harnessSettings = { ...harnessSettings, ...update };
           return JSON.stringify(harnessSettings);
         },
+        "MiuMiuNative.reconcileAttempt": (requestJson: string) => {
+          const request = JSON.parse(requestJson) as { key: unknown; outcome: string; evidence: string };
+          reconciliations.push(request);
+          // As the daemon refuses it: this turn left no answer to keep.
+          if (request.outcome === "settled") {
+            throw new Error("HTTP 409: the attempt has no answer to keep, so it cannot be reconciled as settled");
+          }
+          latestAttempt = { ...latestAttempt, phase: request.outcome };
+          return JSON.stringify({ key: request.key, phase: request.outcome });
+        },
         "MiuMiuNative.harnessCandidates": (selectionJson: string) => {
           const selection = JSON.parse(selectionJson) as Record<string, unknown>;
           candidateSelections.push(selection);
@@ -386,6 +400,7 @@ function createNativeStubs(opts: StubOptions) {
     getApprovalAnswers: () => approvalAnswers,
     getHarnessUpdates: () => harnessUpdates,
     getCandidateSelections: () => candidateSelections,
+    getReconciliations: () => reconciliations,
     /** The request is answered elsewhere (the CLI): it no longer waits. */
     answerElsewhere: (id: string) => {
       waiting = waiting.filter((a) => a.id !== id);
@@ -1010,6 +1025,51 @@ test("on a Chinese system the session's mode and why it falls back are in Chines
   expect(app.texts()).toContain("自动选择");
   await app.press("id:mode-picker-btn");
   for (const text of ["运行模式", "默认", "需要审批", "自动接受编辑", "完全访问", "计划"]) {
+    expect(app.texts()).toContain(text);
+  }
+});
+
+test("a turn waiting for reconciliation shows a card that records how the owner says it ended", async () => {
+  const key = { run_id: "run-doubt", attempt_id: "a-1", fence: 1 };
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    latestAttempt: { run_id: "run-doubt", phase: "needs_reconciliation", key },
+  });
+  await app.waitFor("id:reconcile-card");
+  expect(app.texts()).toContain("How did this turn end?");
+  // Nothing is recorded without what the owner checked.
+  expect(app.enabled("id:reconcile-failed")).toBe(false);
+  await app.type("id:reconcile-evidence-input", "The file is unchanged");
+  expect(app.enabled("id:reconcile-failed")).toBe(true);
+
+  await app.press("id:reconcile-settled");
+  await app.waitFor("Couldn't record this outcome: the attempt has no answer to keep, so it cannot be reconciled as settled");
+  expect(app.shows("id:reconcile-card")).toBe(true);
+  await app.press("id:reconcile-failed");
+  await app.waitFor("id:reconcile-card", { state: "gone" });
+  expect(stubs.getReconciliations()).toEqual([
+    { key, outcome: "settled", evidence: "The file is unchanged" },
+    { key, outcome: "failed", evidence: "The file is unchanged" },
+  ]);
+});
+
+test("a session whose latest turn ended as it should shows no reconciliation card", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    latestAttempt: { run_id: "run-done", phase: "settled", key: { run_id: "run-done", attempt_id: "a-1", fence: 1 } },
+  });
+  await app.waitFor("id:mode-picker-btn");
+  expect(app.shows("id:reconcile-card")).toBe(false);
+});
+
+test("on a Chinese system the reconciliation card is in Chinese", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    locale: "zh-CN",
+    latestAttempt: { run_id: "run-doubt", phase: "needs_reconciliation", key: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 } },
+  });
+  await app.waitFor("id:reconcile-card");
+  for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {
     expect(app.texts()).toContain(text);
   }
 });

@@ -1,12 +1,13 @@
 // What the chat says about the harness, in the language the app shows (call these where the
 // text is shown): its requests to the owner, the modes a session's turns run at, and the
-// harnesses routing can choose.
+// harnesses routing can choose, and how a turn MiuMiu cannot account for ended.
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   ApprovalDecision,
   ApprovalView,
   HarnessCandidate,
+  ReconcileOutcome,
   RoutingDecision,
   RuntimeMode,
   SessionHarness,
@@ -111,3 +112,8 @@ export function modeNotice(decision: RoutingDecision | null, settings: SessionHa
     runtime: modeLabel(chosen.mode.runtime),
   });
 }
+
+/** How the owner may say a turn waiting for reconciliation ended. */
+export const RECONCILE_OUTCOMES: readonly ReconcileOutcome[] = ["settled", "failed", "cancelled"];
+
+export const reconcileOutcomeLabel = (outcome: ReconcileOutcome): string => t(`reconcile.outcome.${outcome}`);

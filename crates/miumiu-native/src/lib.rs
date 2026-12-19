@@ -18,7 +18,7 @@ use nsh_core::file_dialog::OpenDialog;
 use nsh_core::prelude::*;
 pub use plugin_config::DesktopLanguage;
 use miumiu_contracts::approval::ApprovalAnswer;
-use miumiu_contracts::harness::{HarnessSelection, SessionHarnessUpdate};
+use miumiu_contracts::harness::{HarnessSelection, ReconcileRequest, SessionHarnessUpdate};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -324,6 +324,15 @@ impl MiuMiuNative {
             let selection: HarnessSelection = contract_payload(&selection_json, "harness selection")?;
             let client = ensure_client_async().await?;
             Ok(serde_json::to_value(client.harness_candidates(&selection).await?)?)
+        })
+    }
+
+    /// Records the owner's account (`ReconcileRequest`: attempt key, outcome, evidence) of an
+    /// attempt that waits for reconciliation; HTTP 404 once it no longer waits, 409 when refused.
+    pub fn reconcile_attempt(request_json: String) -> Later<String> {
+        spawn_json_later(async move {
+            let request: ReconcileRequest = contract_payload(&request_json, "reconciliation")?;
+            ensure_client_async().await?.reconcile_attempt(&request).await
         })
     }
 
@@ -801,6 +810,51 @@ pub(crate) mod tests {
             assert!(contract_payload::<SessionHarnessUpdate>(bad, "session harness update").is_err(), "{bad}");
         }
         assert!(contract_payload::<HarnessSelection>(r#"{"read_only":true}"#, "harness selection").is_err());
+    }
+
+    /// The owner's reconciliation reaches the daemon as a `ReconcileRequest`,
+    /// which names no actor (the daemon records the owner); a refusal comes
+    /// back with its status and reason.
+    #[tokio::test]
+    async fn daemon_http_client_sends_a_reconciliation_in_its_contract_shape() {
+        use miumiu_contracts::harness::{AttemptKey, ReconcileOutcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/v1/harness/attempts/reconcile"));
+                let request: ReconcileRequest = serde_json::from_str(&req.body).unwrap();
+                let reply = if request.outcome == ReconcileOutcome::Settled {
+                    let body = json!({ "error": "the attempt has no answer to keep, so it cannot be reconciled as settled" }).to_string();
+                    format!("HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                } else {
+                    json_http_response(&json!({ "key": request.key, "phase": request.outcome }), "")
+                };
+                requests.push(request);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+
+        let client = DaemonHttpClient::new(DaemonConnection {
+            base_url: format!("http://{addr}"), auth_token: None, memory_operator_capability: "cap".into(), data_root: "/tmp".into(),
+        });
+        let key = json!({ "run_id": "r1", "attempt_id": "a1", "fence": 2 });
+        let send = |outcome: &str| {
+            contract_payload::<ReconcileRequest>(&json!({ "key": key, "outcome": outcome, "evidence": "checked the file" }).to_string(), "reconciliation").unwrap()
+        };
+        let refused = client.reconcile_attempt(&send("settled")).await.unwrap_err();
+        assert_eq!(refused.to_string(), "HTTP 409: the attempt has no answer to keep, so it cannot be reconciled as settled");
+        assert_eq!(client.reconcile_attempt(&send("failed")).await.unwrap()["phase"], "failed");
+        let requests = server.await.unwrap();
+        assert_eq!(requests[1].key, AttemptKey { run_id: "r1".into(), attempt_id: "a1".into(), fence: 2 });
+
+        let with_actor = json!({ "key": key, "outcome": "failed", "evidence": "x", "actor": "owner" }).to_string();
+        assert!(contract_payload::<ReconcileRequest>(&with_actor, "reconciliation").is_err());
     }
 
     fn start_mock_setup_server(paths: &plugin_config::RuntimePaths, cap: &str) -> (u16, Arc<Mutex<Option<Value>>>, tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>) {

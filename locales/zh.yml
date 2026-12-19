@@ -127,6 +127,17 @@ harness:
     planOnly: "%{harness} 只读，这里的轮次在计划模式下运行。"
     blocked: "没有 harness 能按这些设置运行：%{reason}"
 
+reconcile:
+  title: "这一轮最后怎样了？"
+  body: "MiuMiu 停下时这一轮可能正在修改东西，它说不清发生了什么。请核对之后记下结果；在你记下之前，会话一直等着。"
+  evidencePlaceholder: "你核对了什么，例如文件没有变"
+  outcome:
+    settled: "已完成"
+    failed: "已失败"
+    cancelled: "已取消"
+  refused: "没能记下这个结果：%{reason}"
+  noLongerWaits: "这一轮已不再等你记下结果。"
+
 topBar:
   showSidebar: "显示侧边栏"
   newChat: "新建对话"

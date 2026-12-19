@@ -9,6 +9,8 @@ import {
   harnessChipLabel,
   modeChipLabel,
   modeNotice,
+  RECONCILE_OUTCOMES,
+  reconcileOutcomeLabel,
 } from "./harnessLabels";
 import type { ApprovalView, HarnessCandidate, RoutingDecision, SessionHarness } from "./types";
 
@@ -109,6 +111,10 @@ test("the notice says why the chosen harness will not run what the session asks"
   expect(modeNotice(decide(null, refused), unset)).toBe(null);
 });
 
+test("a turn waiting for reconciliation ended as completed, failed or cancelled", () => {
+  expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["Completed", "Failed", "Cancelled"]);
+});
+
 // Last: the language stays Chinese until `setLocale(null)` takes effect.
 test("in Chinese a request's labels follow the language", () => {
   setLocale("zh");
@@ -120,6 +126,7 @@ test("in Chinese a request's labels follow the language", () => {
     expect(candidateStatus(candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true }))).toBe(
       "改按「需要审批」运行",
     );
+    expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["已完成", "已失败", "已取消"]);
   } finally {
     setLocale(null);
   }

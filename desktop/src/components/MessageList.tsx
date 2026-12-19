@@ -53,6 +53,7 @@ import {
   ForkIcon,
 } from "./Icons";
 import { ApprovalCards } from "./ApprovalCards";
+import { ReconcileCard } from "./ReconcileCard";
 import { accentBlue, Button, IconButton } from "./ui";
 
 function userPromptOf(turn: EnrichedTurn): { text: string; attachments: AttachmentRef[] } {
@@ -612,6 +613,7 @@ export function MessageList() {
 
           <LiveStreamingTurn />
           <ApprovalCards />
+          <ReconcileCard />
         </If>
       </View>
     </Scroll>

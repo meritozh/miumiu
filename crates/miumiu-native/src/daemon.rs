@@ -7,7 +7,9 @@ use anyhow::Context;
 use base64::Engine;
 use futures::StreamExt;
 use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution};
-use miumiu_contracts::harness::{HarnessSelection, RoutingDecision, SessionHarness, SessionHarnessUpdate};
+use miumiu_contracts::harness::{
+    HarnessSelection, ReconcileRequest, RoutingDecision, SessionHarness, SessionHarnessUpdate,
+};
 use miumiu_contracts::session::{
     extract_turn_artifacts, mime_type_for_path, ArtifactRef, AttachmentRef, ConversationTurnRecord,
 };
@@ -239,6 +241,13 @@ impl DaemonHttpClient {
     /// run at, and why one cannot run.
     pub(crate) async fn harness_candidates(&self, selection: &HarnessSelection) -> anyhow::Result<RoutingDecision> {
         self.exchange(reqwest::Method::POST, "/v1/harness/candidates", Some(selection)).await
+    }
+
+    /// Records the owner's account of an attempt that waits for reconciliation;
+    /// the daemon replies with the attempt's key and phase, or refuses: HTTP 404
+    /// once it no longer waits, 409 when it cannot take this outcome.
+    pub(crate) async fn reconcile_attempt(&self, request: &ReconcileRequest) -> anyhow::Result<Value> {
+        self.exchange(reqwest::Method::POST, "/v1/harness/attempts/reconcile", Some(request)).await
     }
 
     pub(crate) async fn load_session(

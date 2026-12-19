@@ -127,6 +127,17 @@ harness:
     planOnly: "%{harness} only reads, so turns here run in Plan."
     blocked: "No harness can run these settings: %{reason}"
 
+reconcile:
+  title: "How did this turn end?"
+  body: "MiuMiu stopped while this turn may have been changing something, so it can't tell what happened. Check, then record how it ended; the session waits until you do."
+  evidencePlaceholder: "What you checked, e.g. the file is unchanged"
+  outcome:
+    settled: "Completed"
+    failed: "Failed"
+    cancelled: "Cancelled"
+  refused: "Couldn't record this outcome: %{reason}"
+  noLongerWaits: "This turn no longer waits for you to say how it ended."
+
 topBar:
   showSidebar: "Show sidebar"
   newChat: "New chat"

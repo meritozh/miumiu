@@ -431,6 +431,16 @@ export interface HarnessRunView {
   key?: AttemptKey | null;
 }
 
+/** What the owner attests became of an attempt that waits for reconciliation. */
+export type ReconcileOutcome = "settled" | "failed" | "cancelled";
+
+/** The owner's account of such an attempt (`ReconcileRequest`): the daemon records it as theirs. */
+export interface ReconcileRequest {
+  key: AttemptKey;
+  outcome: ReconcileOutcome;
+  evidence: string;
+}
+
 /** A session's harness view (`GET /v1/sessions/{id}/harness`, `harness_changed`). */
 export interface SessionHarnessView {
   settings: SessionHarness;

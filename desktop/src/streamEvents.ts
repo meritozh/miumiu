@@ -1,4 +1,4 @@
-import type { ApprovalView, SessionHarness, SessionHarnessView, StreamingToolEntry } from "./types";
+import type { ApprovalView, AttemptKey, SessionHarness, SessionHarnessView, StreamingToolEntry } from "./types";
 
 // Decoding of the daemon's stream events into what the app shows: the live "working" rows
 // and the requests that wait for the owner. Pure: the store applies the result, and the
@@ -108,4 +108,10 @@ export function sameSettings(a: SessionHarness | null | undefined, b: SessionHar
     (a?.runtime_mode ?? null) === (b?.runtime_mode ?? null) &&
     (a?.interaction_mode ?? null) === (b?.interaction_mode ?? null)
   );
+}
+
+/** The session's latest attempt, while it waits for the owner to say how it ended. */
+export function waitingForReconciliation(view: SessionHarnessView | null): AttemptKey | null {
+  const latest = view?.latest;
+  return latest?.phase === "needs_reconciliation" && asRecord(latest.key) ? (latest.key ?? null) : null;
 }

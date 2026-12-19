@@ -1,7 +1,7 @@
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
-import { httpStatus } from "./daemonError";
+import { httpStatus, refusalReason } from "./daemonError";
 import {
   approvalRequested,
   approvalResolved,
@@ -10,6 +10,7 @@ import {
   sameSettings,
   toolEnded,
   toolStarted,
+  waitingForReconciliation,
 } from "./streamEvents";
 import type {
   AppearanceMode,
@@ -32,6 +33,7 @@ import type {
   ProjectRecord,
   ProviderSummary,
   ReasoningEffort,
+  ReconcileOutcome,
   RouteConfig,
   RoutingDecision,
   RuntimeBridgeEvent,
@@ -194,6 +196,8 @@ export const answeringApprovals = signal<Record<string, boolean>>({});
 export const sessionHarness = signal<SessionHarnessView | null>(null);
 /** What routing chooses for the open session's settings: each harness, its mode, why one cannot run. */
 export const harnessDecision = signal<RoutingDecision | null>(null);
+/** Whether the owner's account of the open session's turn is on its way. */
+export const reconciling = signal(false);
 
 // Derived selectors
 export const activeSession = computed<ChatSessionSummary | null>(() => {
@@ -266,6 +270,9 @@ export const isStreamingActive = computed(
 export const activeApprovals = computed(() =>
   approvals().filter((waiting) => waiting.root_session_id === activeSessionId()),
 );
+
+/** The open session's latest attempt, while it waits for the owner to say how it ended. */
+export const awaitingReconciliation = computed(() => waitingForReconciliation(sessionHarness()));
 
 /** How many requests wait for the owner, in every session. */
 export const pendingApprovalCount = computed(() => approvals().length);
@@ -589,6 +596,31 @@ export async function changeSessionHarness(update: SessionHarnessUpdate): Promis
     sessionHarness.update((prev) => ({ latest: prev?.latest ?? null, settings }));
     await loadHarnessDecision(sid, settings);
   });
+}
+
+/**
+ * Records how the open session's turn that waits for reconciliation ended, with what the owner
+ * checked; the session's view is read again either way. The daemon refuses `settled` for a turn
+ * that left no answer to keep.
+ */
+export async function reconcileLatestAttempt(outcome: ReconcileOutcome, evidence: string): Promise<void> {
+  const sid = activeSessionId();
+  const key = awaitingReconciliation();
+  const checked = evidence.trim();
+  if (!sid || !key || !checked || reconciling()) return;
+  reconciling.set(true);
+  try {
+    await bridge.reconcileAttempt({ key, outcome, evidence: checked });
+  } catch (err) {
+    showError(
+      httpStatus(err) === 404
+        ? t("reconcile.noLongerWaits")
+        : t("reconcile.refused", { reason: refusalReason(err) }),
+    );
+  } finally {
+    reconciling.set(false);
+  }
+  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
 }
 
 async function loadSessionTopics(sessionId: string): Promise<void> {

@@ -7,6 +7,7 @@ import {
   sameSettings,
   toolEnded,
   toolStarted,
+  waitingForReconciliation,
 } from "./streamEvents";
 import type { ApprovalView } from "./types";
 
@@ -108,4 +109,19 @@ test("two readings of a session's settings agree when every setting does, unset 
   expect(sameSettings(null, unset)).toBe(true);
   expect(sameSettings(unset, { ...unset, interaction_mode: "plan" })).toBe(false);
   expect(sameSettings({ ...unset, preference: "codex" }, { ...unset, preference: "builtin" })).toBe(false);
+});
+
+test("a session waits for reconciliation while its latest attempt's phase says so", () => {
+  const settings = { preference: null, runtime_mode: null, interaction_mode: null };
+  const key = { run_id: "run-1", attempt_id: "a-1", fence: 2 };
+  const view = (phase: string, withKey = true) => ({
+    settings,
+    latest: { run_id: "run-1", phase, ...(withKey ? { key } : {}) },
+  });
+  expect(waitingForReconciliation(view("needs_reconciliation"))).toEqual(key);
+  expect(waitingForReconciliation(view("failed"))).toBe(null);
+  // Accepted but not yet dispatched: no attempt to reconcile.
+  expect(waitingForReconciliation(view("needs_reconciliation", false))).toBe(null);
+  expect(waitingForReconciliation({ settings, latest: null })).toBe(null);
+  expect(waitingForReconciliation(null)).toBe(null);
 });

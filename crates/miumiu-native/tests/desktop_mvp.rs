@@ -16,8 +16,8 @@ use futures::stream;
 use miumiu_contracts::approval::{ApprovalAnswer, ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView};
 use miumiu_contracts::daemon::{DAEMON_API_VERSION_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
 use miumiu_contracts::harness::{
-    AttemptKey, Candidate, DriverInputKind, DriverModes, DriverTraits, HarnessSelection, RoutingDecision, SessionHarness,
-    SessionHarnessUpdate, WorkspaceNeed,
+    AttemptKey, Candidate, DriverInputKind, DriverModes, DriverTraits, HarnessSelection, ReconcileOutcome, ReconcileRequest,
+    RoutingDecision, SessionHarness, SessionHarnessUpdate, WorkspaceNeed,
 };
 use miumiu_contracts::permission::{ApprovalDecision, EffectiveMode, InteractionMode, RequestKind, RuntimeMode, RuntimeModes};
 use miumiu_native::{DaemonConnection, DaemonHost, DesktopLanguage, LaunchState, SetupProviderOption};
@@ -131,6 +131,8 @@ struct MockDaemonState {
     candidate_selections: Vec<HarnessSelection>,
     /// Whether each `/v1/events` subscription asked for `harness_changed`.
     events_harness: Vec<bool>,
+    /// The reconciliations `POST /v1/harness/attempts/reconcile` took, decoded as `ReconcileRequest`.
+    reconciliations: Vec<ReconcileRequest>,
 }
 
 impl MockDaemonState {
@@ -176,6 +178,7 @@ impl MockDaemonState {
             harness_updates: vec![],
             candidate_selections: vec![],
             events_harness: vec![],
+            reconciliations: vec![],
         }
     }
 
@@ -467,6 +470,16 @@ async fn harness_candidates_handler(State(state): State<Arc<Mutex<MockDaemonStat
     })
 }
 
+/// As the daemon records the owner's reconciliation: the body must be a `ReconcileRequest`
+/// (which names no actor), and the attempt's phase becomes the outcome.
+async fn reconcile_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(request): Json<ReconcileRequest>) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    s.latest_attempt["phase"] = json!(request.outcome);
+    let reply = json!({ "key": request.key, "phase": request.outcome });
+    s.reconciliations.push(request);
+    Json(reply)
+}
+
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
@@ -654,6 +667,7 @@ fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: i
         .route("/v1/approvals", get(list_approvals_handler))
         .route("/v1/sessions/{session_id}/harness", get(session_harness_handler).post(update_session_harness_handler))
         .route("/v1/harness/candidates", post(harness_candidates_handler))
+        .route("/v1/harness/attempts/reconcile", post(reconcile_handler))
         .route("/v1/approvals/{id}", post(answer_approval_handler))
         .layer(middleware::from_fn(verify_daemon_headers))
         .with_state(state.clone());
@@ -1119,4 +1133,31 @@ fn a_sessions_mode_is_set_through_the_native_client_and_follows_its_harness_view
     h.app.wait_for("Plan · Full access").unwrap();
     h.app.wait_for_gone("id:composer-mode-notice", Duration::from_secs(3)).unwrap();
     assert_eq!(h.state.lock().unwrap().candidate_selections.last().unwrap().runtime_mode, Some(RuntimeMode::FullAccess));
+}
+
+#[test]
+fn a_turn_waiting_for_reconciliation_is_reconciled_through_the_native_client() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+    h.app.wait_for("id:mode-picker-btn").unwrap();
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+    assert!(!h.app.screen().matches("id:reconcile-card").unwrap());
+
+    // A restart left the latest turn's write in doubt: the stream pushes the session's view.
+    let key = AttemptKey { run_id: "run-doubt".into(), attempt_id: "a-1".into(), fence: 3 };
+    {
+        let mut s = h.state.lock().unwrap();
+        s.latest_attempt = json!({ "run_id": "run-doubt", "phase": "needs_reconciliation", "key": key, "cursor": 4, "control_revision": 2 });
+        let view = s.harness_view();
+        s.push_event(1, json!({ "event": "harness_changed", "value": view }));
+    }
+    h.app.wait_for("id:reconcile-card").unwrap();
+    h.app.type_text("id:reconcile-evidence-input", "The deploy log shows it never ran").unwrap();
+    h.app.press("id:reconcile-cancelled").unwrap();
+    h.app.wait_for_gone("id:reconcile-card", Duration::from_secs(3)).unwrap();
+    let reconciled = h.state.lock().unwrap().reconciliations.clone();
+    assert_eq!(
+        reconciled,
+        [ReconcileRequest { key, outcome: ReconcileOutcome::Cancelled, evidence: "The deploy log shows it never ran".into() }]
+    );
 }
