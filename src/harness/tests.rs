@@ -1,7 +1,7 @@
 use super::drivers::NativeBinding;
 use super::inbox::{self, Claim, Delivery, InputKind, StepBatch};
 use super::ledger::{
-    AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
+    ApprovalPhase, ApprovalRequest, AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict, OutcomeProjection,
 };
 use super::round::{RoundGuards, RoundOwner, Rounds};
@@ -11,7 +11,7 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_requests::{self, ChatRequestReceipt};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::runtime::store::RuntimeStore;
-use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+use miumiu_contracts::permission::{ApprovalDecision, EffectiveMode, InteractionMode, RequestKind, RuntimeMode};
 use miumiu_core::{FeatureSnapshot, WorkBinding};
 use std::path::Path;
 use std::sync::Arc;
@@ -122,14 +122,15 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert_eq!(err.downcast_ref::<LeaseConflict>().unwrap().reason, "workspace_busy");
 
     let future = chrono::Utc::now().timestamp_millis() + 60_000;
-    ledger.request_approval(&a1.key, "ap-1", "dig-1", "write file", future).unwrap();
+    let write = ApprovalRequest { id: "ap-1", digest: "dig-1", kind: RequestKind::FileChange, subject: "write:abc", description: "write file", expires_at_ms: future };
+    ledger.request_approval(&a1.key, &write).unwrap();
     let rec = ledger
         .control(
             &a1.key,
             &ControlCommand {
                 command_id: "cmd-app".into(),
                 control_revision: a1.control_revision,
-                action: ControlAction::Approve { approval_id: "ap-1".into(), action_digest: "dig-1".into() },
+                action: ControlAction::Decide { approval_id: "ap-1".into(), action_digest: "dig-1".into(), decision: ApprovalDecision::Accept },
             },
         )
         .unwrap();
@@ -204,6 +205,50 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert!(recovered.iter().any(|r| r.key == a6.key && r.phase == AttemptPhase::NeedsReconciliation));
     assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == a4.key));
     assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
+}
+
+/// The owner answers an approval with a decision, and the attempt keeps the
+/// answer with what was asked. Until the ledger keeps session grants and
+/// cancels along with a denial, it takes only accept and decline; the two
+/// others are refused and change nothing.
+#[test]
+fn an_approval_takes_an_accept_or_a_decline() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let run = run_ctx("run-decide", "sess-decide");
+    let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
+    let a = ledger.accepted(&a.key, None).unwrap();
+    let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+    for id in ["ap-1", "ap-2"] {
+        let request = ApprovalRequest { id, digest: "dig", kind: RequestKind::Command, subject: "shell:abc", description: "run a command", expires_at_ms };
+        ledger.request_approval(&a.key, &request).unwrap();
+    }
+    let decide = |command: &str, id: &str, decision| {
+        let control_revision = ledger.current(&run.run_id).unwrap().unwrap().control_revision;
+        let action = ControlAction::Decide { approval_id: id.into(), action_digest: "dig".into(), decision };
+        ledger.control(&a.key, &ControlCommand { command_id: command.into(), control_revision, action })
+    };
+    let approval = |id: &str| ledger.current(&run.run_id).unwrap().unwrap().approvals.into_iter().find(|g| g.approval_id == id).unwrap();
+    for (decision, name) in [(ApprovalDecision::AcceptForSession, "acceptForSession"), (ApprovalDecision::Cancel, "cancel")] {
+        let refused = decide(name, "ap-1", decision).unwrap_err().to_string();
+        assert_eq!(refused, format!("approval decision \"{name}\" is not supported yet"));
+    }
+    assert_eq!((approval("ap-1").phase, approval("ap-1").decision), (ApprovalPhase::Pending, None));
+
+    assert_eq!(decide("decline", "ap-1", ApprovalDecision::Decline).unwrap().status, ControlStatus::Accepted);
+    assert_eq!(decide("accept", "ap-2", ApprovalDecision::Accept).unwrap().status, ControlStatus::Accepted);
+    let (declined, accepted) = (approval("ap-1"), approval("ap-2"));
+    assert_eq!((declined.phase, declined.decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Decline)));
+    assert_eq!((accepted.phase, accepted.decision), (ApprovalPhase::Approved, Some(ApprovalDecision::Accept)));
+    assert_eq!((accepted.kind, accepted.subject.as_str()), (RequestKind::Command, "shell:abc"));
+
+    // On the wire a decision is one control; approve and deny are gone.
+    let decided = serde_json::json!({"kind": "decide", "approval_id": "ap-1", "action_digest": "dig", "decision": "acceptForSession"});
+    assert!(matches!(serde_json::from_value(decided).unwrap(), ControlAction::Decide { decision: ApprovalDecision::AcceptForSession, .. }));
+    for old in ["approve", "deny"] {
+        let action = serde_json::json!({"kind": old, "approval_id": "ap-1", "action_digest": "dig"});
+        assert!(serde_json::from_value::<ControlAction>(action).is_err(), "{old}");
+    }
 }
 
 /// A report's projection keeps the names it was persisted under when it was

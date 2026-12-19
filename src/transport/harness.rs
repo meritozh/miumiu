@@ -11,7 +11,7 @@ use crate::{
     memory::paths::RuntimePaths,
 };
 use anyhow::Context;
-use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
+use miumiu_contracts::permission::{ApprovalDecision, InteractionMode, RuntimeMode};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -169,16 +169,18 @@ impl From<Action> for ControlAction {
             Action::Approve {
                 approval_id,
                 action_digest,
-            } => Self::Approve {
+            } => Self::Decide {
                 approval_id,
                 action_digest,
+                decision: ApprovalDecision::Accept,
             },
             Action::Deny {
                 approval_id,
                 action_digest,
-            } => Self::Deny {
+            } => Self::Decide {
                 approval_id,
                 action_digest,
+                decision: ApprovalDecision::Decline,
             },
             Action::Handoff { profile_id, reason } => Self::Handoff { profile_id, reason },
             Action::Reconcile {

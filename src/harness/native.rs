@@ -1,9 +1,11 @@
 //! Native dispatch gates share the same fence as controls. Read-only turns
 //! freeze trusted file handlers in their own registry before the first step.
-use super::ledger::{ApprovalPhase, AttemptKey, AttemptLedger, AttemptPhase};
+use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, AttemptPhase};
 use crate::runtime::context::ContextTurn;
 use crate::tools::registry::ToolSetSnapshot;
+use crate::tools::types::ApprovalClass;
 use anyhow::{ensure, Context, Result};
+use miumiu_contracts::permission::RequestKind;
 use serde_json::{json, Value};
 
 #[derive(Clone)]
@@ -97,9 +99,10 @@ impl NativeAttempt {
                     None,
                 ),
             };
-            Ok((identity(&effective)?, description, handler))
+            let subject = format!("{}:{}", tool.name, blake3::hash(&serde_json::to_vec(&effective)?).to_hex());
+            Ok((identity(&effective)?, description, handler, subject))
         };
-        let (digest, description, handler) = capture()?;
+        let (digest, description, handler, subject) = capture()?;
         if !self.approve_writes {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest))
                 .await?;
@@ -111,11 +114,20 @@ impl NativeAttempt {
             .filter(|c| !c.is_control())
             .take(512)
             .collect::<String>();
-        self.with_sources(ctx, || {
-            self.ledger
-                .request_approval(&self.key, id, &digest, &description, expires)
-        })
-        .await?;
+        let kind = match tool.effect.approval {
+            ApprovalClass::WorkspaceEdit => RequestKind::FileChange,
+            ApprovalClass::Child | ApprovalClass::Internal | ApprovalClass::Command => RequestKind::Command,
+        };
+        let request = ApprovalRequest {
+            id,
+            digest: &digest,
+            kind,
+            subject: &subject,
+            description: &description,
+            expires_at_ms: expires,
+        };
+        self.with_sources(ctx, || self.ledger.request_approval(&self.key, &request))
+            .await?;
         loop {
             self.check()?;
             let record = self
@@ -136,7 +148,7 @@ impl NativeAttempt {
                 ApprovalPhase::Approved => {
                     // Resolve the real handler's effective target a second time.
                     // A conflicting approval cannot release the original action.
-                    let valid = capture().is_ok_and(|(current, _, _)| current == digest);
+                    let valid = capture().is_ok_and(|(current, ..)| current == digest);
                     if !valid {
                         self.ledger.invalidate_approval(
                             &self.key,

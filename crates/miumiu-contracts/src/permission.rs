@@ -52,6 +52,27 @@ impl Default for EffectiveMode {
     }
 }
 
+/// The owner's answer to an approval request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    Accept,
+    /// Accept, and accept the same request again for the rest of the session.
+    AcceptForSession,
+    Decline,
+    /// Decline, and stop the attempt that asked.
+    Cancel,
+}
+
+/// What an approval request is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RequestKind {
+    Command,
+    FileChange,
+    Permission,
+}
+
 /// A set of runtime modes; it lists them in their order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RuntimeModes(u8);

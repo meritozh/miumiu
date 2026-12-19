@@ -9,7 +9,7 @@ use super::{
     routing, RoutingDecision,
 };
 use anyhow::{bail, ensure, Context, Result};
-use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
+use miumiu_contracts::permission::{ApprovalDecision, EffectiveMode, InteractionMode, RequestKind};
 use miumiu_core::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -301,9 +301,26 @@ pub enum ApprovalPhase {
 pub struct Approval {
     pub approval_id: String,
     pub action_digest: String,
+    pub kind: RequestKind,
+    /// What the request is about, stable across the session's attempts: the
+    /// tool and a digest of its effective input.
+    pub subject: String,
     pub description: String,
     pub expires_at_ms: i64,
     pub phase: ApprovalPhase,
+    /// The owner's answer, once given.
+    pub decision: Option<ApprovalDecision>,
+}
+
+/// What an attempt asks the owner to decide before one of its effects.
+pub struct ApprovalRequest<'a> {
+    pub id: &'a str,
+    /// The digest of the exact action the approval releases.
+    pub digest: &'a str,
+    pub kind: RequestKind,
+    pub subject: &'a str,
+    pub description: &'a str,
+    pub expires_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -318,8 +335,7 @@ pub struct ControlCommand {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControlAction {
     Cancel,
-    Approve { approval_id: String, action_digest: String },
-    Deny { approval_id: String, action_digest: String },
+    Decide { approval_id: String, action_digest: String, decision: ApprovalDecision },
     Handoff { profile_id: String, reason: String },
     Reconcile { outcome: AttemptPhase, evidence: String, actor: String },
 }
@@ -921,22 +937,21 @@ impl AttemptLedger {
             .collect()
     }
 
-    pub fn request_approval(
-        &self,
-        key: &AttemptKey,
-        id: &str,
-        digest: &str,
-        description: &str,
-        expires_at_ms: i64,
-    ) -> Result<()> {
+    pub fn request_approval(&self, key: &AttemptKey, request: &ApprovalRequest<'_>) -> Result<()> {
+        let ApprovalRequest { id, digest, kind, subject, description, expires_at_ms } = *request;
         bounded_id(id)?;
         bounded_id(digest)?;
+        bounded_id(subject)?;
         ensure!(description.len() <= 8192 && !description.trim().is_empty(), "missing approval description");
         self.transaction(&key.run_id, None, |tx| {
             let a = tx.current_mut(key)?;
             if let Some(old) = a.approvals.iter().find(|g| g.approval_id == id) {
                 ensure!(
-                    old.action_digest == digest && old.description == description && old.expires_at_ms == expires_at_ms,
+                    old.action_digest == digest
+                        && old.kind == kind
+                        && old.subject == subject
+                        && old.description == description
+                        && old.expires_at_ms == expires_at_ms,
                     "approval parameters changed"
                 );
                 return Ok(());
@@ -946,9 +961,12 @@ impl AttemptLedger {
             let approval = Approval {
                 approval_id: id.into(),
                 action_digest: digest.into(),
+                kind,
+                subject: subject.into(),
                 description: description.into(),
                 expires_at_ms,
                 phase: ApprovalPhase::Pending,
+                decision: None,
             };
             a.approvals.push(approval.clone());
             tx.save_attempt()?;
@@ -1081,7 +1099,17 @@ impl AttemptLedger {
                     a.invalidate_approvals();
                 }
             }
-            ControlAction::Approve { approval_id, action_digest } | ControlAction::Deny { approval_id, action_digest } => {
+            ControlAction::Decide { approval_id, action_digest, decision } => {
+                let phase = match decision {
+                    ApprovalDecision::Accept => ApprovalPhase::Approved,
+                    ApprovalDecision::Decline => ApprovalPhase::Denied,
+                    // Both need what this ledger does not keep yet: a grant
+                    // for the session, or the attempt's cancellation along
+                    // with the denial.
+                    ApprovalDecision::AcceptForSession | ApprovalDecision::Cancel => {
+                        bail!("approval decision {} is not supported yet", serde_json::to_value(decision)?)
+                    }
+                };
                 if a.phase != AttemptPhase::Running {
                     return Ok(ControlStatus::Blocked);
                 }
@@ -1094,11 +1122,8 @@ impl AttemptLedger {
                 if g.phase != ApprovalPhase::Pending {
                     return Ok(ControlStatus::AlreadyResolved);
                 }
-                g.phase = if matches!(action, ControlAction::Approve { .. }) {
-                    ApprovalPhase::Approved
-                } else {
-                    ApprovalPhase::Denied
-                };
+                g.phase = phase;
+                g.decision = Some(*decision);
             }
             ControlAction::Reconcile { outcome, evidence, actor } => {
                 bounded_id(actor)?;
