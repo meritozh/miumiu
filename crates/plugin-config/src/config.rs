@@ -2,6 +2,7 @@ use crate::load_llm_config;
 use crate::RuntimePaths;
 use miumiu_contracts::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
 use miumiu_contracts::mcp::McpServerConfig;
+use miumiu_contracts::permission::RuntimeMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -66,6 +67,10 @@ pub struct AppConfig {
     pub harness_advisor: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_harnesses: Vec<String>,
+    /// The widest runtime mode any harness attempt runs at. A turn that asks
+    /// for a wider one is refused; one that asks for none is lowered to it.
+    #[serde(default = "widest_runtime_mode", skip_serializing_if = "is_widest_runtime_mode")]
+    pub max_runtime_mode: RuntimeMode,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
     pub llm: miumiu_contracts::llm::LlmConfig,
@@ -93,6 +98,14 @@ pub struct AppConfig {
     /// composition root to log; never written back.
     #[serde(skip)]
     pub read_warnings: Vec<String>,
+}
+
+fn widest_runtime_mode() -> RuntimeMode {
+    RuntimeMode::FullAccess
+}
+
+fn is_widest_runtime_mode(mode: &RuntimeMode) -> bool {
+    *mode == widest_runtime_mode()
 }
 
 /// Memory upkeep: distilling chat sessions into memories and expiring the
@@ -465,6 +478,7 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
     let cfg = AppConfig {
         harness_advisor: false,
         disabled_harnesses: Vec::new(),
+        max_runtime_mode: widest_runtime_mode(),
         shadow_planner_enabled: false,
         llm: LlmConfig {
             providers: HashMap::from([(
@@ -537,6 +551,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
 struct RawAppConfig {
     harness_advisor: bool,
     disabled_harnesses: Vec<String>,
+    max_runtime_mode: Option<RuntimeMode>,
     shadow_planner_enabled: bool,
     agents: Option<AgentProfilesConfig>,
     workspace_root: Option<String>,
@@ -693,6 +708,7 @@ pub fn load_config_for_profile(
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         harness_advisor: raw_cfg.harness_advisor,
         disabled_harnesses: raw_cfg.disabled_harnesses,
+        max_runtime_mode: raw_cfg.max_runtime_mode.unwrap_or_else(widest_runtime_mode),
         shadow_planner_enabled: raw_cfg.shadow_planner_enabled,
         llm,
         agents,
@@ -975,6 +991,27 @@ mod tests {
             let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "memory": memory })).unwrap_err();
             assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("unknown field")), "{error}");
         }
+    }
+
+    /// `maxRuntimeMode` names the widest runtime mode any harness attempt
+    /// runs at; left out it is full access, and the stub does not write it.
+    #[test]
+    fn load_config_reads_the_runtime_mode_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let load = |config: serde_json::Value| {
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            load_config(&paths)
+        };
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.max_runtime_mode, RuntimeMode::FullAccess);
+        assert!(stub_config_json(&crate::compiled_default_profile()).get("maxRuntimeMode").is_none());
+        let capped = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "maxRuntimeMode": "auto-accept-edits" });
+        let LoadConfigResult::Ok(cfg) = load(capped).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.max_runtime_mode, RuntimeMode::AutoAcceptEdits);
+        assert_eq!(serde_json::to_value(&*cfg).unwrap()["maxRuntimeMode"], "auto-accept-edits");
+        let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "maxRuntimeMode": "everything" })).unwrap_err();
+        assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("everything")), "{error}");
     }
 
     #[test]

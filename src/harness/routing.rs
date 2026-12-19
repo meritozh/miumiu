@@ -1,7 +1,8 @@
 //! Routing has no execution authority. Only a committed attempt may start a driver.
 use super::{
     builtin::resolve_model,
-    driver::{DriverInputKind, DriverModes, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
+    driver::{DriverInputKind, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
+    permission::{resolve, Asked, Bound, Caller, Refused},
     AttemptCoordinator,
 };
 use crate::{
@@ -96,13 +97,6 @@ impl AttemptCoordinator {
             .get()
             .context("bundle components unavailable")?;
         resolve_model(&components.model, profile.model.as_ref(), false)?;
-        if let Some(ceiling) = profile.runtime_mode {
-            ensure!(
-                runs(self.registry.drivers.for_profile(&profile.id).traits(), ceiling),
-                "runtime mode {} is not supported yet",
-                serde_json::to_value(ceiling)?
-            );
-        }
         if let Some(names) = &profile.tools {
             let active = components
                 .tools
@@ -151,6 +145,8 @@ pub(super) struct HarnessRouter {
     pub workspace: PathBuf,
     pub read_feature: bool,
     pub hard_chat_budget: bool,
+    /// The widest runtime mode any attempt runs at (`maxRuntimeMode`).
+    pub ceiling: RuntimeMode,
 }
 
 pub(super) struct Requirements<'a> {
@@ -184,40 +180,12 @@ pub(super) struct Admission<'a> {
     pub mode: EffectiveMode,
 }
 
-/// The mode a turn on `selection` runs at under the ceilings of `profile`. A
-/// selection that names no mode runs at full access, free to change things.
-pub(super) fn requested_mode(selection: &HarnessSelection, profile: Option<&HarnessProfile>) -> EffectiveMode {
-    let mut mode = EffectiveMode { requested: selection.runtime_mode, ..Default::default() };
-    mode.runtime = selection.runtime_mode.unwrap_or(mode.runtime);
-    mode.interaction = selection.interaction_mode.unwrap_or(mode.interaction);
-    if let Some(profile) = profile {
-        mode.runtime = mode.runtime.min(profile.runtime_mode.unwrap_or(RuntimeMode::FullAccess));
-        mode.interaction = mode.interaction.min(profile.interaction_mode);
-    }
-    mode
-}
-
-/// Narrows `selection` to ask for no wider a mode than `mode`, the mode an
-/// earlier attempt of the turn ran at.
+/// Makes `selection` ask for no wider a mode than `mode`, the mode an earlier
+/// attempt of the turn ran at: a successor runs no wider than the attempt it
+/// takes over from, whatever its own default.
 pub(super) fn ask_within(selection: &mut HarnessSelection, mode: &EffectiveMode) {
-    let asked = requested_mode(selection, None);
-    if mode.runtime < asked.runtime {
-        selection.runtime_mode = Some(mode.runtime);
-    }
-    if mode.interaction < asked.interaction {
-        selection.interaction_mode = Some(mode.interaction);
-    }
-}
-
-/// Whether a driver of `traits` runs an attempt at `runtime` as asked. One
-/// that only plans runs every attempt in plan, where the runtime mode
-/// changes nothing; any other declares the runtime modes it runs, and runs
-/// no other rather than running one as another.
-fn runs(traits: &DriverTraits, runtime: RuntimeMode) -> bool {
-    match traits.modes {
-        DriverModes::PlanOnly => true,
-        DriverModes::Runtime(modes) => modes.contains(runtime),
-    }
+    selection.runtime_mode = Some(selection.runtime_mode.map_or(mode.runtime, |asked| asked.min(mode.runtime)));
+    selection.interaction_mode = Some(selection.interaction_mode.map_or(mode.interaction, |asked| asked.min(mode.interaction)));
 }
 
 impl Admission<'_> {
@@ -226,7 +194,6 @@ impl Admission<'_> {
     pub(super) fn admits(&self, traits: &DriverTraits) -> std::result::Result<(), (&'static str, &str)> {
         let (a, req, selection) = (self, self.requirements, self.selection);
         let plan = a.mode.interaction == InteractionMode::Plan;
-        let asks_writes = a.mode.runtime == RuntimeMode::ApprovalRequired;
         if (selection.workspace.is_some() || plan && !req.is_work) && a.workspace.is_none() {
             return Err(("workspace_unavailable", "checkout does not resolve inside the authorized root"));
         }
@@ -237,14 +204,8 @@ impl Admission<'_> {
             return Err(("scope_unavailable", "a read-only reviewer cannot provide the required coding Work mutation and evidence"));
         }
         let pinned = traits.workspace == WorkspaceNeed::PinnedCheckout;
-        if pinned && (!plan || a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
-            return Err(("insufficient_isolation", "external review needs a read-only grant for an explicit checkout"));
-        }
-        if traits.modes == DriverModes::PlanOnly && !plan {
-            return Err(("insufficient_isolation", "this driver runs only in plan"));
-        }
-        if !runs(traits, a.mode.runtime) {
-            return Err(("mode_unsupported", "this driver does not run this runtime mode yet"));
+        if pinned && (a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
+            return Err(("insufficient_isolation", "external review needs an explicit checkout"));
         }
         if !traits.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));
@@ -262,8 +223,10 @@ impl Admission<'_> {
         if plan && selection.workspace.is_some() && a.pinned_checkout.is_none() {
             return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
         }
-        if !plan && !asks_writes && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
-            return Err(("insufficient_isolation", "a narrower chat checkout requires the read-only profile"));
+        // At full access nothing asks before a command, which may act
+        // outside the narrower checkout.
+        if !plan && a.mode.runtime == RuntimeMode::FullAccess && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
+            return Err(("insufficient_isolation", "a narrower chat checkout requires plan or a mode that asks before commands"));
         }
         Ok(())
     }
@@ -315,7 +278,13 @@ impl HarnessRouter {
             let profile = profiles.get(id);
             let driver = self.drivers.for_profile(id);
             let traits = driver.traits();
-            let mode = requested_mode(selection, profile);
+            let caller = if req.is_work { Caller::Unattended } else { Caller::Chat };
+            let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
+            let resolved = resolve(caller, asked, Bound::ceiling(self.ceiling), profile, traits);
+            let mode = match &resolved {
+                Ok(mode) => *mode,
+                Err(Refused { asked, .. }) => *asked,
+            };
             let mut candidate = Candidate {
                 driver: driver.id().into(),
                 traits: *traits,
@@ -340,7 +309,11 @@ impl HarnessRouter {
                 pinned_checkout: pinned_checkout.as_deref(),
                 mode,
             };
-            if let Err((code, detail)) = admission.admits(traits) {
+            if let Err(Refused { reason, .. }) = resolved {
+                candidate.available = false;
+                candidate.reason = Some("mode_refused".into());
+                candidate.detail = Some(reason);
+            } else if let Err((code, detail)) = admission.admits(traits) {
                 candidate.available = false;
                 candidate.reason = Some(code.into());
                 candidate.detail = Some(detail.into());
@@ -378,9 +351,12 @@ impl HarnessRouter {
                 .map(|id| (id.to_owned(), reason))
         })
         .or_else(|| {
+            // A candidate that would run a stricter mode than the turn's runs
+            // only when chosen: an external reviewer nobody picked does not
+            // take over a turn that asked to change things.
             candidates
                 .iter()
-                .filter(|c| c.available)
+                .filter(|c| c.available && !c.mode.fallback)
                 .min_by_key(|c| &c.profile_id)
                 .map(|c| (c.profile_id.clone(), "eligible_profile"))
         });

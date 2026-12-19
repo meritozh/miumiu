@@ -126,6 +126,7 @@ impl AttemptCoordinator {
         workspace: PathBuf,
         features: &FeatureSnapshot,
         budget: bool,
+        ceiling: miumiu_contracts::permission::RuntimeMode,
         orders: String,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -136,6 +137,7 @@ impl AttemptCoordinator {
                 workspace,
                 read_feature: features.contains_feature_id(crate::features::WORKSPACE_READ),
                 hard_chat_budget: budget,
+                ceiling,
             },
             drafts: Default::default(),
             ledger,
@@ -185,10 +187,18 @@ impl AttemptCoordinator {
     /// settings.
     pub fn set_preference(&self, session: &str, profile: Option<&str>) -> Result<()> {
         let mut settings = self.session_harness(session)?;
-        if let Some(id) = profile {
+        settings.preference = profile.map(str::to_owned);
+        self.save_session_harness(session, settings)
+    }
+
+    /// Replaces the chat session's harness settings: its preferred profile,
+    /// which must be known, and the modes its turns ask for when they name
+    /// none.
+    pub fn save_session_harness(&self, session: &str, settings: SessionHarness) -> Result<()> {
+        self.store.assert_chat_session(session)?;
+        if let Some(id) = settings.preference.as_deref() {
             ensure!(self.known(id)?, "unknown harness profile");
         }
-        settings.preference = profile.map(str::to_owned);
         self.store.state().put(SESSIONS, session, serde_json::to_value(settings)?)?;
         Ok(())
     }
@@ -267,8 +277,14 @@ impl AttemptCoordinator {
             req.round.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
             "a Work round takes no chat prefixes or recalled memories"
         );
-        if req.round.is_none() && req.selection.preference.is_none() {
-            req.selection.preference = self.preference(&req.run.session_id)?;
+        if req.round.is_none() {
+            // A chat turn asks what its session asks, where it names nothing
+            // itself; a topic follows its session.
+            let session = self.session_harness(&req.run.session_id)?;
+            let selection = &mut req.selection;
+            selection.preference = selection.preference.take().or(session.preference);
+            selection.runtime_mode = selection.runtime_mode.or(session.runtime_mode);
+            selection.interaction_mode = selection.interaction_mode.or(session.interaction_mode);
         }
         let recent = self.ledger.recent_success(&req.run.session_id)?;
         let recent_id = recent.as_ref().and_then(|r| r.decision.selected.as_deref());

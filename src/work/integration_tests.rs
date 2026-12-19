@@ -495,6 +495,8 @@ fn git_checkout_request(f: &Fixture) -> (PathBuf, String, WorkCreateRequest) {
 /// A read-only round on a fixed Git checkout runs on the builtin harness with
 /// the round's pinned source: its attempt records the admitted revision, and
 /// the model's file read returns that revision, not the edited working copy.
+/// In plan the round still sees its report and question tools, which only
+/// write Work's own records.
 #[tokio::test]
 async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
     let f = Fixture::new();
@@ -512,6 +514,8 @@ async fn a_read_only_round_on_a_git_checkout_reads_its_pinned_revision() {
     assert_eq!(requests.len(), 2);
     let read = requests[0].tools.iter().find(|t| t.name == "read_file").expect("the round can read its checkout");
     assert!(read.description.contains("fixed Git revision"), "{}", read.description);
+    let seen: Vec<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(seen.contains(&"work_report") && seen.contains(&"work_request_input"), "{seen:?}");
     let result = serde_json::to_string(&requests[1].messages).unwrap();
     assert!(result.contains("pinned text") && !result.contains("edited text"), "{result}");
     let rounds = rt.store.page::<ExecutionRound>(&format!("work/{id}/round/"), None, 50).unwrap().items;
@@ -857,10 +861,10 @@ mod b1 {
         assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
     }
 
-    /// A coding Work round that runs at auto-accept-edits sees its own
-    /// shell and runs it in its worktree without asking: granting
-    /// ExecuteShell is the owner's standing consent (O1), and every other
-    /// tool the round holds runs without asking at that mode too.
+    /// A coding Work round runs at auto-accept-edits when its spec names no
+    /// mode, sees its own shell and runs it in its worktree without asking:
+    /// granting ExecuteShell is the owner's standing consent (O1), and every
+    /// other tool the round holds runs without asking at that mode too.
     #[cfg(feature = "feature-shell")]
     #[tokio::test]
     async fn a_round_runs_its_own_shell_on_its_grant_without_asking() {
@@ -871,7 +875,6 @@ mod b1 {
         let mut request = create_request(&f);
         request.spec.directories.clear();
         request.spec.coding = Some(CodingProject { repository: r.clone(), base: "HEAD".into(), shell: true });
-        request.spec.harness.runtime_mode = Some(RuntimeMode::AutoAcceptEdits);
         let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
         let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
         let env = rt.prepare_environment(id, &project).unwrap();
@@ -891,7 +894,8 @@ mod b1 {
 
         assert_eq!(fs::read_to_string(env.directory.join("ran.txt")).unwrap(), "ran");
         let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
-        assert_eq!(attempt.scope.mode.runtime, RuntimeMode::AutoAcceptEdits);
+        let unattended = miumiu_contracts::permission::EffectiveMode { runtime: RuntimeMode::AutoAcceptEdits, interaction: Default::default(), requested: None, fallback: false };
+        assert_eq!(attempt.scope.mode, unattended);
         assert!(attempt.approvals.is_empty(), "{:?}", attempt.approvals);
     }
 

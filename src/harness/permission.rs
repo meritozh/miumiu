@@ -1,12 +1,126 @@
-//! What an attempt may do without asking the owner. The builtin driver puts
-//! `builtin_gate` before every effect of its tools; a plan attempt does not
-//! even see a tool it may not run (`exposes`).
+//! What an attempt may do without asking the owner. `resolve` decides the
+//! mode a call runs at; the builtin driver then puts `builtin_gate` before
+//! every effect of its tools, and a plan attempt does not even see a tool it
+//! may not run (`exposes`).
 use crate::{
     runtime::execution::is_project_shell,
     tools::types::{ApprovalClass, ToolEffectContract},
 };
-use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+use miumiu_contracts::{
+    harness::{DriverModes, DriverTraits, HarnessProfile},
+    permission::{EffectiveMode, InteractionMode, RuntimeMode},
+};
 use miumiu_core::EffectClass;
+
+/// Who a call runs for, which decides the mode it runs at when it asks for
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Caller {
+    /// A chat turn: the owner is there. The builtin runs at full access, a
+    /// driver outside the daemon at auto-accept-edits. A child call, of a
+    /// chat turn or of a Work round alike, takes these defaults under its
+    /// parent's mode as its bound: the builtin then runs at its parent's
+    /// mode, any other driver at no more than auto-accept-edits.
+    Chat,
+    /// A Work round, or an agent node of a graph no Work owns: nobody is
+    /// there, so every driver runs at auto-accept-edits.
+    Unattended,
+}
+
+/// The widest mode a call may run at: the daemon's `maxRuntimeMode`, and
+/// for a child call its parent's mode too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bound {
+    pub runtime: RuntimeMode,
+    pub interaction: InteractionMode,
+}
+
+impl Bound {
+    /// The daemon's own bound: at most `runtime`, in either interaction mode.
+    pub(crate) fn ceiling(runtime: RuntimeMode) -> Self {
+        Self { runtime, interaction: InteractionMode::Default }
+    }
+}
+
+/// What a call asked for, from the first source that names each mode: the
+/// call's own selection, then its session's settings (chat) or its Work's
+/// spec.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Asked {
+    pub runtime: Option<RuntimeMode>,
+    pub interaction: Option<InteractionMode>,
+}
+
+/// A call that asked for more than its bound allows does not run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Refused {
+    /// The mode the call asked for.
+    pub asked: EffectiveMode,
+    pub reason: String,
+}
+
+fn name(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+}
+
+/// The mode a call of `caller` that `asked` runs at on a driver of `traits`,
+/// configured by `profile`, within `bound`. A mode the call asked for above
+/// its bound refuses the call; a default above it is lowered to it, since a
+/// default is no request. The profile's ceilings then lower the mode. A
+/// driver that only plans runs it in plan; one that does not run the
+/// runtime mode runs approval-required instead. Either records `fallback`.
+pub(crate) fn resolve(
+    caller: Caller,
+    asked: Asked,
+    bound: Bound,
+    profile: Option<&HarnessProfile>,
+    traits: &DriverTraits,
+) -> Result<EffectiveMode, Refused> {
+    let default_runtime = match caller {
+        Caller::Chat if traits.in_process => RuntimeMode::FullAccess,
+        Caller::Chat | Caller::Unattended => RuntimeMode::AutoAcceptEdits,
+    };
+    let mut mode = EffectiveMode {
+        runtime: asked.runtime.unwrap_or(default_runtime),
+        interaction: asked.interaction.unwrap_or_default(),
+        requested: asked.runtime,
+        fallback: false,
+    };
+    if asked.runtime.is_some_and(|runtime| runtime > bound.runtime) {
+        let reason = format!("runtime mode {} is above the bound {}", name(mode.runtime), name(bound.runtime));
+        return Err(Refused { asked: mode, reason });
+    }
+    if asked.interaction.is_some_and(|interaction| interaction > bound.interaction) {
+        let reason = format!("interaction mode {} is above the bound {}", name(mode.interaction), name(bound.interaction));
+        return Err(Refused { asked: mode, reason });
+    }
+    mode.runtime = mode.runtime.min(bound.runtime);
+    mode.interaction = mode.interaction.min(bound.interaction);
+    if let Some(profile) = profile {
+        mode.runtime = mode.runtime.min(profile.runtime_mode.unwrap_or(RuntimeMode::FullAccess));
+        mode.interaction = mode.interaction.min(profile.interaction_mode);
+    }
+    match traits.modes {
+        DriverModes::PlanOnly if mode.interaction != InteractionMode::Plan => {
+            mode.interaction = InteractionMode::Plan;
+            mode.fallback = true;
+        }
+        DriverModes::PlanOnly => {}
+        DriverModes::Runtime(modes) if modes.contains(mode.runtime) => {}
+        DriverModes::Runtime(modes) if modes.contains(RuntimeMode::ApprovalRequired) => {
+            mode.runtime = RuntimeMode::ApprovalRequired;
+            mode.fallback = true;
+        }
+        DriverModes::Runtime(_) => {
+            let reason = match mode.runtime {
+                RuntimeMode::ApprovalRequired => "this driver does not run approval-required".to_owned(),
+                runtime => format!("this driver runs neither {} nor approval-required", name(runtime)),
+            };
+            return Err(Refused { asked: mode, reason });
+        }
+    }
+    Ok(mode)
+}
 
 /// What the gate says about one effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,5 +299,109 @@ mod tests {
         assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(2 * hour) }), now + 2 * hour);
         assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(48 * hour) }), now + 24 * hour);
         assert_eq!(approval_expiry(now, Some(now + hour), Asker::Round { active_left_ms: Some(2 * hour) }), now + hour);
+    }
+
+    /// A driver of `modes` that runs in the daemon when `in_process`.
+    fn driver(in_process: bool, modes: DriverModes) -> DriverTraits {
+        DriverTraits { in_process, modes, ..crate::harness::builtin::TRAITS }
+    }
+
+    fn ran(runtime: RuntimeMode, interaction: InteractionMode, requested: Option<RuntimeMode>, fallback: bool) -> EffectiveMode {
+        EffectiveMode { runtime, interaction, requested, fallback }
+    }
+
+    /// What a call that asks for nothing runs at: in a chat the builtin runs
+    /// at full access and any other driver at auto-accept-edits; unattended,
+    /// every driver at auto-accept-edits. A mode the call asks for wins.
+    #[test]
+    fn a_call_runs_its_request_or_its_callers_default() {
+        use InteractionMode::{Default as Free, Plan};
+        use RuntimeMode::*;
+        let builtin = crate::harness::builtin::TRAITS;
+        let outside = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
+        let open = Bound::ceiling(FullAccess);
+        let none = Asked::default();
+        let resolved = |caller, asked, traits: &DriverTraits| resolve(caller, asked, open, None, traits).unwrap();
+        assert_eq!(resolved(Caller::Chat, none, &builtin), ran(FullAccess, Free, None, false));
+        assert_eq!(resolved(Caller::Chat, none, &outside), ran(AutoAcceptEdits, Free, None, false));
+        assert_eq!(resolved(Caller::Unattended, none, &builtin), ran(AutoAcceptEdits, Free, None, false));
+        assert_eq!(resolved(Caller::Unattended, none, &outside), ran(AutoAcceptEdits, Free, None, false));
+        let asked = Asked { runtime: Some(ApprovalRequired), interaction: Some(Plan) };
+        assert_eq!(resolved(Caller::Chat, asked, &builtin), ran(ApprovalRequired, Plan, Some(ApprovalRequired), false));
+        let wider = Asked { runtime: Some(FullAccess), interaction: None };
+        assert_eq!(resolved(Caller::Unattended, wider, &builtin), ran(FullAccess, Free, Some(FullAccess), false));
+    }
+
+    /// A child call and the daemon's ceiling bound a call the same way: a
+    /// mode asked above the bound refuses the call, with the reason; a
+    /// default above it is lowered to it. A child of a plan parent plans.
+    #[test]
+    fn a_bound_refuses_a_request_above_it_and_lowers_a_default() {
+        use InteractionMode::{Default as Free, Plan};
+        use RuntimeMode::*;
+        let builtin = crate::harness::builtin::TRAITS;
+        let outside = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
+        let ceiling = Bound::ceiling(AutoAcceptEdits);
+        assert_eq!(resolve(Caller::Chat, Asked::default(), ceiling, None, &builtin).unwrap(), ran(AutoAcceptEdits, Free, None, false));
+        let asked = Asked { runtime: Some(FullAccess), interaction: None };
+        let refused = resolve(Caller::Chat, asked, ceiling, None, &builtin).unwrap_err();
+        assert_eq!(refused.reason, "runtime mode full-access is above the bound auto-accept-edits");
+        assert_eq!(refused.asked, ran(FullAccess, Free, Some(FullAccess), false));
+        let within = Asked { runtime: Some(ApprovalRequired), interaction: None };
+        assert_eq!(resolve(Caller::Chat, within, ceiling, None, &builtin).unwrap().runtime, ApprovalRequired);
+
+        // A child of a chat attempt at approval-required in plan.
+        let parent = Bound { runtime: ApprovalRequired, interaction: Plan };
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin).unwrap(), ran(ApprovalRequired, Plan, None, false));
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside).unwrap(), ran(ApprovalRequired, Plan, None, false));
+        let free = Asked { runtime: None, interaction: Some(Free) };
+        let refused = resolve(Caller::Chat, free, parent, None, &builtin).unwrap_err();
+        assert_eq!(refused.reason, "interaction mode default is above the bound plan");
+        // A child of a full-access attempt, a chat turn or a Work round that
+        // asked for full access: the builtin takes its parent's mode, any
+        // other driver no more than auto-accept-edits.
+        let parent = Bound { runtime: FullAccess, interaction: Free };
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin).unwrap().runtime, FullAccess);
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside).unwrap().runtime, AutoAcceptEdits);
+        // A child of a Work round at its default: auto-accept-edits on both.
+        let parent = Bound { runtime: AutoAcceptEdits, interaction: Free };
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin).unwrap().runtime, AutoAcceptEdits);
+        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside).unwrap().runtime, AutoAcceptEdits);
+    }
+
+    /// A profile's ceilings lower whatever the call runs at; they refuse
+    /// nothing.
+    #[test]
+    fn a_profiles_ceilings_lower_the_mode() {
+        use RuntimeMode::*;
+        let builtin = crate::harness::builtin::TRAITS;
+        let careful: HarnessProfile = serde_json::from_value(serde_json::json!({"id": "careful", "revision": 1, "runtime_mode": "approval-required", "interaction_mode": "plan"})).unwrap();
+        let asked = Asked { runtime: Some(FullAccess), interaction: None };
+        let mode = resolve(Caller::Chat, asked, Bound::ceiling(FullAccess), Some(&careful), &builtin).unwrap();
+        assert_eq!(mode, ran(ApprovalRequired, InteractionMode::Plan, Some(FullAccess), false));
+    }
+
+    /// A driver that cannot run the mode runs a stricter one and records the
+    /// fallback: one that only plans runs in plan, whatever was asked; the
+    /// builtin, with no reviewer of its own, runs `auto` as
+    /// approval-required. A driver that runs neither is refused.
+    #[test]
+    fn a_driver_that_cannot_run_the_mode_falls_back() {
+        use InteractionMode::{Default as Free, Plan};
+        use RuntimeMode::*;
+        let open = Bound::ceiling(FullAccess);
+        let builtin = crate::harness::builtin::TRAITS;
+        let auto = Asked { runtime: Some(Auto), interaction: None };
+        assert_eq!(resolve(Caller::Chat, auto, open, None, &builtin).unwrap(), ran(ApprovalRequired, Free, Some(Auto), true));
+        let reviewer = crate::harness::fake::TRAITS;
+        assert_eq!(resolve(Caller::Chat, Asked::default(), open, None, &reviewer).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
+        let planned = Asked { runtime: None, interaction: Some(Plan) };
+        assert_eq!(resolve(Caller::Chat, planned, open, None, &reviewer).unwrap(), ran(AutoAcceptEdits, Plan, None, false));
+        let full_only = driver(true, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&[FullAccess])));
+        let asked = Asked { runtime: Some(ApprovalRequired), interaction: None };
+        let refused = resolve(Caller::Chat, asked, open, None, &full_only).unwrap_err();
+        assert_eq!(refused.reason, "this driver does not run approval-required");
+        let auto = Asked { runtime: Some(Auto), interaction: None };
+        assert_eq!(resolve(Caller::Chat, auto, open, None, &full_only).unwrap_err().reason, "this driver runs neither auto nor approval-required");
     }
 }

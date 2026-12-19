@@ -5,7 +5,7 @@ use super::{
     driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
     ledger::{usage_tokens, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, RestartPolicy, Spend},
     round::RoundMeter,
-    routing::{ask_within, requested_mode, Requirements},
+    routing::{ask_within, Requirements},
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
 };
 use crate::agent::types::AgentRunBudget;
@@ -42,7 +42,8 @@ impl AttemptScope {
             prior.add(Some(1), usage_tokens(&usage));
         }
         Self {
-            mode: requested_mode(&req.selection, None),
+            // The widest mode; admission narrows it to the candidate's.
+            mode: Default::default(),
             calls: budget.max_model_iterations.map(|n| n.get() as u64),
             tokens: budget.max_total_tokens.map(NonZeroU64::get),
             deadline_ms: budget
@@ -129,8 +130,8 @@ impl AttemptScope {
 
     pub(super) fn narrow(&mut self, selected: &Candidate, driver: &DriverTraits, work_transfer: bool) -> Result<()> {
         ensure!(selected.mode.interaction <= self.mode.interaction, "target does not enforce read-only access");
-        self.mode.interaction = selected.mode.interaction;
-        self.mode.runtime = self.mode.runtime.min(selected.mode.runtime);
+        ensure!(selected.mode.runtime <= self.mode.runtime, "target runs a wider runtime mode than its grant");
+        self.mode = selected.mode;
         if let Some(p) = &selected.profile {
             self.calls = minimum(self.calls, p.model_call_limit.map(|n| n.get() as u64));
             self.tokens = minimum(self.tokens, p.token_limit.map(NonZeroU64::get));

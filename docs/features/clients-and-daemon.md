@@ -59,6 +59,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   },
   "harnessAdvisor": false,
   "disabledHarnesses": [],
+  "maxRuntimeMode": "full-access",
   "shadowPlannerEnabled": false,
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
@@ -73,6 +74,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 ```
 
 - `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
+- `maxRuntimeMode`（默认 `full-access`，可取 `approval-required`、`auto-accept-edits`、`auto`）是任何 harness 尝试的运行模式上限：要求更宽模式的轮次与 Work 回合被拒绝，没有要求的降到它；每次派发都按当前的值重新检查。
 - `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
   - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
