@@ -286,8 +286,10 @@ impl AttemptCoordinator {
                     .any(|p| !matches!(p, ChatContentPart::Text { .. }))
                     .then_some("unsupported input kind")
             });
+            // Only a model meter keeps a token or call limit; a deadline and a
+            // round's active time stop any driver through `should_stop`.
             let hard_budget = limits.map_or(self.registry.hard_chat_budget, |l| {
-                l.budget.max_tokens.is_some() || l.budget.max_model_calls.is_some() || l.budget.max_active_ms.is_some()
+                l.budget.max_tokens.is_some() || l.budget.max_model_calls.is_some()
             });
             let inherited = prior.as_ref().map(|a| AttemptScope::after(self, a)).transpose()?;
             if let Some(grant) = &inherited {
@@ -297,8 +299,7 @@ impl AttemptCoordinator {
             let hard_budget = hard_budget
                 || inherited.as_ref().is_some_and(|g| g.hard())
                 || agent_budget.max_total_tokens.is_some()
-                || agent_budget.max_model_iterations.is_some()
-                || agent_budget.max_duration.is_some();
+                || agent_budget.max_model_iterations.is_some();
             let mut decision = self
                 .registry
                 .evaluate(
@@ -758,9 +759,16 @@ impl AttemptCoordinator {
         select.disclose_standing_orders.then(|| blake3::hash(self.standing_orders.as_bytes()).to_hex().to_string())
     }
 
+    /// Whether the host wants the attempt stopped: the turn was aborted, its
+    /// deadline passed, its round stopped, or it lost its fence. An abort or
+    /// a passed deadline also records the stop. The builtin's own loop keeps
+    /// the deadline of an attempt it runs; for any other driver it is kept
+    /// here.
     fn should_stop(&self, req: &TurnRequest<'_>, key: &AttemptKey) -> Result<bool> {
         let current = self.ledger.current(&key.run_id)?.context("lost dispatch authority")?;
-        let stopped = req.turn.is_aborted();
+        let past_deadline = !current.scope.restart.in_process
+            && current.scope.deadline_ms.is_some_and(|deadline| chrono::Utc::now().timestamp_millis() >= deadline);
+        let stopped = req.turn.is_aborted() || past_deadline;
         if stopped && matches!(current.phase, AttemptPhase::Running | AttemptPhase::Dispatching) {
             self.ledger.control(
                 key,

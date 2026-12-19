@@ -768,6 +768,15 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
 
 /// `chat_sessions` routing over `others` besides the builtin.
 async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>, others: Vec<Arc<dyn super::HarnessDriver>>) -> ChatSessions {
+    chat_sessions_with(model, others, Default::default()).await
+}
+
+/// `chat_sessions_over` whose turns run under the agents' run `budget`.
+async fn chat_sessions_with(
+    model: Arc<dyn miumiu_contracts::model::ModelClient>,
+    others: Vec<Arc<dyn super::HarnessDriver>>,
+    budget: crate::agent::types::AgentRunBudget,
+) -> ChatSessions {
     use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
@@ -791,7 +800,7 @@ async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>
         .into_iter()
         .map(|tool| tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap())
         .collect();
-    let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
+    let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), budget, sandbox));
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let drivers = test_drivers(&ledger, router.clone(), others, &[]);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, String::new());
@@ -1833,6 +1842,28 @@ async fn stopping_an_attempt_cancels_its_drivers_stop() {
 
     let attempt = attempt_in(&f, "stopped");
     assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("cancelled by driver")));
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+}
+
+/// A deadline no longer keeps a driver outside the daemon out of a turn: only
+/// a token or call limit needs the daemon's meter. The host stops the
+/// driver once the deadline passes, and an answer it gives after that is
+/// cancelled.
+#[tokio::test]
+async fn a_driver_outside_the_daemon_is_stopped_at_its_deadline() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let script = Script { steps: vec![Step::Accept, Step::AwaitStop], ending: Ending::Answer("too late".into()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let budget = crate::agent::types::AgentRunBudget { max_duration: Some(std::time::Duration::from_millis(300)), ..Default::default() };
+    let model = crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new());
+    let f = chat_sessions_with(Arc::new(model), vec![fake.clone()], budget).await;
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), ask_the_fake(&f, "late", "take your time"));
+    asked.await.expect("the deadline stops the driver").unwrap_err();
+
+    let attempt = attempt_in(&f, "late");
+    assert_eq!(attempt.decision.selected.as_deref(), Some("fake"));
+    assert!(attempt.scope.deadline_ms.is_some() && attempt.stop_requested);
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("execution completed after cancellation")));
     assert!(fake.runs.lock().unwrap()[0].stopped);
 }
 

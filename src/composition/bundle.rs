@@ -505,9 +505,7 @@ async fn start_services<B: Bundle>(
         drivers,
         sandbox.root().into(),
         agents.default_features(),
-        budget.max_total_tokens.is_some()
-            || budget.max_model_iterations.is_some()
-            || budget.max_duration_secs.is_some(),
+        budget.max_total_tokens.is_some() || budget.max_model_iterations.is_some(),
         format_standing_orders(&config.standing_orders),
     );
     harness.configure(

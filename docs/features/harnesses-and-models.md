@@ -15,7 +15,7 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 - **路由优先级**：自动选择按“会话偏好 -> 启用的 `harnessAdvisor` 建议 -> 近期成功记录 -> `builtin` 默认”依次决定；`disabledHarnesses` 可禁用指定外部适配器。
 - **披露给外部 agent 的内容**：外部适配器只拿到本轮问题与工作区；`--disclose-history` 另外带上最近可见的对话，`--disclose-standing-orders` 带上 standing orders。个人记忆与知识记忆从不发给外部 agent（记忆只在内置驱动的请求里注入）；Work 两样都不披露。
 - **模式**：轮次按运行模式（`approval-required`、`auto-accept-edits`、`auto`、`full-access`）与交互模式（`plan` 只读、`default`）运行，profile 可以给两者设上限。内置 harness 在每个效果之前过闸门：`plan`（`miumiu harness … --checkout`）只读，看不到会写或跑命令的工具；`approval-required`（`--approve-writes`）时每个写文件、跑命令、调外部工具的效果都要审批；`auto-accept-edits` 时工作区里的编辑直接执行，命令仍要审批；`full-access` 与不指定时一样，不询问。读、子调用与只写 MiuMiu 自己记录的工具（如 Work 的报告、`work_intake`）在任何模式下都不询问。`auto` 还没有驱动能跑：要求它的轮次不被准入（候选的原因是 `mode_unsupported`），profile 也不能以它为上限，保存时报错。审批用控制命令 `decide` 回答（`accept`、`acceptForSession`、`decline`、`cancel`），尝试记下请求的类别（`command`、`file-change`、`permission`）、对象（工具名加实际输入的摘要）与回答；`acceptForSession` 另记下主人对这个对象的同意，本会话之后同一个对象（例如同一工作区里的同一条命令）不再询问，换了工作区就是另一个对象，照问；清除会话时这些同意一并删除。`cancel` 拒绝并停下提问的这一轮。聊天里的审批 15 分钟没有回答就按拒绝处理；Work 回合的审批最多等到 Work 的活跃时间用完（等待也算活跃时间），至多 24 小时。`miumiu harness control … approve|deny` 是 `accept` 与 `decline` 的写法。
-- **只读审阅与预算门控**：外部适配器用于只读代码审阅（只在 `plan` 下运行）；若请求要求的硬预算超出适配器可强制执行的范围，记录阻塞决策而不放行。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
+- **只读审阅与预算门控**：外部适配器用于只读代码审阅（只在 `plan` 下运行）；若请求有 token 或模型调用次数的硬上限，而适配器的模型调用不经 daemon 计量，记录阻塞决策而不放行。截止时间与 Work 的活跃时间不再挡住外部适配器：到点时 daemon 取消它的尝试，之后才交来的回答按取消处理。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
 - **队列、纠偏、交接与恢复**：
   - 排队的 `Followup` 启动新轮次；`Steer` 可进入下一个符合条件的原生执行步，回执记录消费各输入的确切步次。
   - daemon 重启后，排队但尚未开始的输入不会自动执行：它们被标为已撤回，所在会话收到一条提示，请你按需重新发送。

@@ -91,13 +91,14 @@ impl AttemptScope {
         Ok(())
     }
 
+    /// Whether the grant limits tokens or model calls, which only a driver
+    /// whose model calls the daemon meters can keep. A deadline and a
+    /// round's active time stop any driver.
     pub(super) fn hard(&self) -> bool {
         self.owner_budget.max_tokens.is_some()
             || self.owner_budget.max_model_calls.is_some()
-            || self.owner_budget.max_active_ms.is_some()
             || self.calls.is_some()
             || self.tokens.is_some()
-            || self.deadline_ms.is_some()
     }
 
     fn remaining(cap: Option<u64>, spent: Option<u64>, name: &str) -> Result<Option<u64>> {
