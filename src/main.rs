@@ -1,4 +1,5 @@
-use std::io::{self, Write};
+use std::collections::VecDeque;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::time::Duration;
@@ -13,7 +14,7 @@ use miumiu::transport::cli::{
     parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
     McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
 };
-use miumiu_contracts::approval::{ApprovalSource, ApprovalView};
+use miumiu_contracts::approval::{ApprovalResolution, ApprovalSource, ApprovalView};
 use miumiu_contracts::harness::SessionHarnessUpdate;
 use miumiu_contracts::permission::{ApprovalDecision, InteractionMode};
 use miumiu_contracts::memory::{
@@ -193,14 +194,15 @@ async fn run_chat(
         Some(sid) => sid,
         None => client.bootstrap().await?.default_session_id,
     };
-
     if let Some(message) = one_shot_message {
         let mut submission = daemon_client::ChatSubmission::new(message.clone(), message);
         submission.topic_id = pinned_topic;
         submission.reply_to_item_id = reply_to_override;
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                if print_turn_until_done(&client, &session_id, events).await? == TurnEnd::Cancelled {
+                // Nothing reads stdin after this turn, so it is not asked on:
+                // a read left waiting would hold the exit until Enter.
+                if print_turn_until_done(&client, &session_id, events, None).await? == TurnEnd::Cancelled {
                     exit_interrupted();
                 }
             }
@@ -217,6 +219,8 @@ async fn run_chat(
     }
     println!("Type your message and press Enter. Commands: /topics, /topic <id|auto>, /reply <item_id>, /quit.\n");
 
+    // Approvals are asked on a terminal; piped input is the conversation's.
+    let terminal = io::stdin().is_terminal();
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("you> ");
@@ -276,7 +280,7 @@ async fn run_chat(
         submission.reply_to_item_id = reply_to_override.take();
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                print_turn_until_done(&client, &session_id, events).await?;
+                print_turn_until_done(&client, &session_id, events, terminal.then_some(&mut stdin)).await?;
             }
             daemon_client::ChatResponse::Existing(_) => {
                 anyhow::bail!("unexpected replay receipt for new chat turn");
@@ -766,24 +770,27 @@ fn exit_interrupted() -> ! {
     std::process::exit(130);
 }
 
-/// Prints one streamed turn. The first Ctrl-C asks the daemon to cancel the turn and
-/// keeps printing until it ends; a second one stops waiting and exits.
+/// Prints one streamed turn, asking on `terminal` about each approval the turn
+/// waits on. The first Ctrl-C asks the daemon to cancel the turn and keeps
+/// printing until it ends; a second one stops waiting and exits.
 async fn print_turn_until_done(
     client: &daemon_client::DaemonClient,
     session_id: &str,
     events: daemon_client::OwnedAgentEvents,
+    terminal: Option<&mut StdinLines>,
 ) -> Result<TurnEnd> {
-    let output = print_daemon_agent_output(events);
+    let prompt = ApprovalPrompt { client, terminal, waiting: VecDeque::new(), cancelled: false };
+    let output = print_daemon_agent_output(events, prompt);
     tokio::pin!(output);
     tokio::select! {
-        result = &mut output => return result.map(|()| TurnEnd::Finished),
+        result = &mut output => return result,
         signal = tokio::signal::ctrl_c() => signal?,
     }
     eprintln!("\n[cancelling the turn; press Ctrl-C again to stop waiting]");
     client.cancel_chat(session_id).await?;
     tokio::select! {
         result = &mut output => match result {
-            Ok(()) => Ok(TurnEnd::Finished),
+            Ok(end) => Ok(end),
             // A turn the user cancelled ends with the daemon's error event.
             Err(error) => {
                 eprintln!("[turn cancelled: {error:#}]");
@@ -798,8 +805,19 @@ async fn print_turn_until_done(
     }
 }
 
-async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) -> Result<()> {
-    while let Some(event) = events.recv().await {
+async fn print_daemon_agent_output(
+    mut events: daemon_client::OwnedAgentEvents,
+    mut prompt: ApprovalPrompt<'_, BufReader<tokio::io::Stdin>>,
+) -> Result<TurnEnd> {
+    loop {
+        let event = tokio::select! {
+            event = events.recv() => event,
+            line = prompt.read_answer() => {
+                prompt.answer(line?).await;
+                continue;
+            }
+        };
+        let Some(event) = event else { break };
         match event.map_err(anyhow::Error::msg)? {
             AgentEvent::TextDelta { delta } => {
                 print!("{delta}");
@@ -809,7 +827,14 @@ async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) 
                 println!("\n");
                 break;
             }
+            // The owner's own cancel ends the turn the way Ctrl-C does.
+            AgentEvent::Error { message } if prompt.cancelled => {
+                eprintln!("[turn cancelled: {}]", terminal_safe_bounded(&message, 512));
+                return Ok(TurnEnd::Cancelled);
+            }
             AgentEvent::Error { message } => anyhow::bail!(message),
+            AgentEvent::ApprovalRequested { approval } => prompt.requested(approval),
+            AgentEvent::ApprovalResolved { resolution } => prompt.resolved(&resolution),
             AgentEvent::ToolStart { .. }
             | AgentEvent::ToolEnd { .. }
             | AgentEvent::HarnessDraft { .. }
@@ -818,12 +843,224 @@ async fn print_daemon_agent_output(mut events: daemon_client::OwnedAgentEvents) 
             | AgentEvent::Progress { .. } => {}
         }
     }
-    Ok(())
+    Ok(TurnEnd::Finished)
+}
+
+type StdinLines = tokio::io::Lines<BufReader<tokio::io::Stdin>>;
+
+/// The approvals a streaming turn waits on, asked on the terminal one at a
+/// time. Without a terminal to ask on, it says how to answer them instead.
+struct ApprovalPrompt<'a, R> {
+    client: &'a daemon_client::DaemonClient,
+    terminal: Option<&'a mut tokio::io::Lines<R>>,
+    /// The front one is being asked.
+    waiting: VecDeque<ApprovalView>,
+    /// The owner answered `cancel`, which stops the turn.
+    cancelled: bool,
+}
+
+impl<R: tokio::io::AsyncBufRead + Unpin> ApprovalPrompt<'_, R> {
+    fn requested(&mut self, approval: ApprovalView) {
+        if self.terminal.is_none() {
+            eprintln!("{}", approval_hint(&approval));
+            return;
+        }
+        self.waiting.push_back(approval);
+        if self.waiting.len() == 1 {
+            self.ask();
+        }
+    }
+
+    fn resolved(&mut self, resolution: &ApprovalResolution) {
+        let asked = self.waiting.front().is_some_and(|approval| approval.id == resolution.id);
+        self.waiting.retain(|approval| approval.id != resolution.id);
+        if asked {
+            let how = resolution
+                .decision
+                .map_or_else(|| "no longer waits".to_owned(), |decision| format!("was answered elsewhere: {}", wire_name(decision)));
+            println!("\n[approval {} {how}]", resolution.id);
+            self.ask();
+        }
+    }
+
+    /// The next line typed in answer to the request being asked; never ends
+    /// while none is asked.
+    async fn read_answer(&mut self) -> io::Result<Option<String>> {
+        match (&mut self.terminal, self.waiting.is_empty()) {
+            (Some(lines), false) => lines.next_line().await,
+            _ => std::future::pending().await,
+        }
+    }
+
+    async fn answer(&mut self, line: Option<String>) {
+        let Some(line) = line else {
+            // The terminal closed: what waits is left to another client.
+            self.terminal = None;
+            for approval in self.waiting.drain(..) {
+                eprintln!("{}", approval_hint(&approval));
+            }
+            return;
+        };
+        let Some(approval) = self.waiting.front().cloned() else { return };
+        let Some(decision) = approval_answer(&line, &approval.source) else {
+            self.ask();
+            return;
+        };
+        match self.client.decide(&approval, decision).await {
+            Ok(()) => {
+                self.cancelled |= decision == ApprovalDecision::Cancel;
+                println!("[{}]", wire_name(decision));
+            }
+            Err(error) => eprintln!("[approval {} not answered: {error:#}]", approval.id),
+        }
+        self.waiting.retain(|waiting| waiting.id != approval.id);
+        self.ask();
+    }
+
+    /// Asks about the front request, if any.
+    fn ask(&self) {
+        let Some(approval) = self.waiting.front() else { return };
+        let choices = match approval.source {
+            ApprovalSource::Attempt { .. } => "[y]es / [s]ession / [n]o / [c]ancel",
+            ApprovalSource::Graph { .. } => "[y]es / [n]o",
+        };
+        print!("\n[approval] {}\n{choices}: ", terminal_safe_bounded(&approval.description, 512));
+        let _ = io::stdout().flush();
+    }
+}
+
+fn approval_hint(approval: &ApprovalView) -> String {
+    format!(
+        "[approval {} waits: {}; answer with `miumiu approve {}`]",
+        approval.id,
+        terminal_safe_bounded(&approval.description, 512),
+        approval.id
+    )
+}
+
+/// The decision a typed answer gives, if the request takes it: a graph's
+/// approval step takes only yes or no.
+fn approval_answer(answer: &str, source: &ApprovalSource) -> Option<ApprovalDecision> {
+    let attempt = matches!(source, ApprovalSource::Attempt { .. });
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(ApprovalDecision::Accept),
+        "n" | "no" => Some(ApprovalDecision::Decline),
+        "s" | "session" if attempt => Some(ApprovalDecision::AcceptForSession),
+        "c" | "cancel" if attempt => Some(ApprovalDecision::Cancel),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A typed answer gives the decision it names, in either case and with
+    /// spaces around it; a graph's approval step takes only yes or no, and
+    /// anything else is no answer.
+    #[test]
+    fn a_typed_answer_names_its_decision() {
+        let key = miumiu_contracts::harness::AttemptKey { run_id: "r".into(), attempt_id: "a".into(), fence: 1 };
+        let attempt = ApprovalSource::Attempt {
+            key,
+            control_revision: 0,
+            approval_id: "call".into(),
+            action_digest: "d".into(),
+            kind: miumiu_contracts::permission::RequestKind::Command,
+            work_id: None,
+            expires_at_ms: 0,
+        };
+        let graph = ApprovalSource::Graph { run_id: "g".into(), node_id: "ask".into() };
+        for (typed, decision) in [
+            ("y", ApprovalDecision::Accept),
+            (" Yes ", ApprovalDecision::Accept),
+            ("s", ApprovalDecision::AcceptForSession),
+            ("session", ApprovalDecision::AcceptForSession),
+            ("n", ApprovalDecision::Decline),
+            ("NO", ApprovalDecision::Decline),
+            ("c", ApprovalDecision::Cancel),
+            ("cancel", ApprovalDecision::Cancel),
+        ] {
+            assert_eq!(approval_answer(typed, &attempt), Some(decision), "{typed:?}");
+        }
+        assert_eq!((approval_answer("y", &graph), approval_answer("n", &graph)), (Some(ApprovalDecision::Accept), Some(ApprovalDecision::Decline)));
+        for typed in ["s", "c", "session", "cancel"] {
+            assert_eq!(approval_answer(typed, &graph), None, "{typed:?}");
+        }
+        for typed in ["", "maybe", "yy", "always"] {
+            assert_eq!(approval_answer(typed, &attempt), None, "{typed:?}");
+        }
+    }
+
+    /// The chat asks about a waiting approval, asks again after an answer the
+    /// request does not take, and decides the one it takes; a cancel is
+    /// remembered, so the turn it stops ends as the owner's own cancel. A
+    /// terminal that closes leaves what waits to another client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_chat_prompt_decides_what_it_is_told_and_remembers_a_cancel() {
+        use miumiu::harness::ledger::{ApprovalPhase, ApprovalRequest, AttemptPhase, AttemptScope};
+        use tokio::io::AsyncBufReadExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let route = json!({"provider": "openai", "model": "gpt-4o"});
+        let mut cfg = json!({
+            "agents": miumiu::runtime::config::AgentProfilesConfig::default(),
+            "workspaceRoot": temp.path(),
+            "llm": {"providers": {"openai": {"apiKey": "stub", "baseUrl": "http://127.0.0.1:1"}}, "routing": {"chat": route, "general": route}}
+        });
+        std::fs::write(&paths.config, cfg.to_string()).unwrap();
+        let runtime = std::sync::Arc::new(
+            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await.unwrap(),
+        );
+        let cap = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
+        let (shutdown, receiver) = tokio::sync::watch::channel(false);
+        let server = miumiu::daemon::server::ChatServer::start(runtime.clone(), 0, None, cap, receiver).await.unwrap();
+        cfg["daemon"] = json!({"port": server.port});
+        std::fs::write(&paths.config, cfg.to_string()).unwrap();
+        std::fs::write(&paths.pid_file, std::process::id().to_string()).unwrap();
+
+        let ledger = runtime.harness().ledger();
+        let ask = |session: &str, id: &str| {
+            let mut run = miumiu_core::RunContext::root(session, miumiu_core::RunKind::Chat, &Default::default());
+            run.run_id = format!("run-{session}");
+            let decision = serde_json::from_value(json!({
+                "policy_version": 1, "selected": "builtin", "reason": "builtin_default", "candidates": [], "workspace": null, "profile_rev": null
+            }))
+            .unwrap();
+            let attempt = ledger.dispatch(&run, None, decision, AttemptScope::default()).unwrap();
+            let attempt = ledger.accepted(&attempt.key, None).unwrap();
+            let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+            let request = ApprovalRequest { id, digest: "digest", kind: miumiu_contracts::permission::RequestKind::Command, subject: "shell:abc", description: "shell · printf x", expires_at_ms };
+            ledger.request_approval(&attempt.key, &request).unwrap();
+            attempt.key
+        };
+        let key = ask("prompted", "call-1");
+        let client = daemon_client::DaemonClient::connect_or_start(&paths).await.unwrap();
+        let mut typed = (&b"maybe\nc\n"[..]).lines();
+        let mut prompt = ApprovalPrompt { client: &client, terminal: Some(&mut typed), waiting: VecDeque::new(), cancelled: false };
+        prompt.requested(client.approvals().await.unwrap().remove(0));
+        for _ in 0..2 {
+            let line = prompt.read_answer().await.unwrap();
+            prompt.answer(line).await;
+        }
+        assert!(prompt.cancelled && prompt.waiting.is_empty());
+        let attempt = ledger.attempt(&key).unwrap().unwrap();
+        assert_eq!(attempt.phase, AttemptPhase::Stopping);
+        assert_eq!((attempt.approvals[0].phase, attempt.approvals[0].decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Cancel)));
+
+        ask("unanswered", "call-2");
+        prompt.requested(client.approvals().await.unwrap().remove(0));
+        let line = prompt.read_answer().await.unwrap();
+        assert_eq!(line, None, "the terminal closed");
+        prompt.answer(line).await;
+        assert!(prompt.terminal.is_none() && prompt.waiting.is_empty());
+        assert_eq!(client.approvals().await.unwrap().len(), 1, "the request still waits for another client");
+
+        shutdown.send(true).unwrap();
+        server.wait_for_shutdown(Duration::from_secs(2)).await.unwrap();
+        runtime.shutdown(Duration::from_secs(2)).await.unwrap();
+    }
 
     #[test]
     fn workflow_json_and_terminal_safety_invariants() {

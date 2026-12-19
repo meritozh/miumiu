@@ -183,7 +183,11 @@ impl ConversationProjector {
         self.event_at_ms = occurred_at_ms;
         let mut events = Vec::new();
         match event {
-            AgentEvent::HarnessDraft { .. } => {}
+            // Approvals reach a session's streams from the attempt ledger;
+            // the turn's conversation does not show them.
+            AgentEvent::HarnessDraft { .. }
+            | AgentEvent::ApprovalRequested { .. }
+            | AgentEvent::ApprovalResolved { .. } => {}
             AgentEvent::TextDelta { delta } => {
                 self.finish_stream(false, ConversationStatus::Completed, &mut events);
                 let item_id = self.ensure_stream(true, &mut events);

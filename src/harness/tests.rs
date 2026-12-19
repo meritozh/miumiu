@@ -264,6 +264,58 @@ fn an_approval_takes_each_decision() {
     }
 }
 
+/// The ledger announces what starts and stops waiting for the owner once it
+/// is committed: a request (asked again with the same parameters, it is no
+/// new request), the owner's answer, an approval that expired, and one left
+/// open when its attempt stopped.
+#[test]
+fn the_ledger_announces_what_starts_and_stops_waiting() {
+    use super::ledger::{ApprovalNotice, PendingApproval};
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let mut notices = ledger.subscribe_approvals();
+    let run = run_ctx("run-notices", "sess-notices");
+    let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
+    let a = ledger.accepted(&a.key, None).unwrap();
+    let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+    let request = |id| ApprovalRequest { id, digest: "dig", kind: RequestKind::Command, subject: "shell:abc", description: "run a command", expires_at_ms };
+    for id in ["ap-1", "ap-2", "ap-3", "ap-1"] {
+        ledger.request_approval(&a.key, &request(id)).unwrap();
+    }
+    let resolved = |id: &str, decision| ApprovalNotice::Resolved {
+        key: a.key.clone(),
+        session_id: "sess-notices".into(),
+        approval_id: id.into(),
+        decision,
+    };
+    let mut announced = Vec::new();
+    while let Ok(notice) = notices.try_recv() {
+        announced.push(notice);
+    }
+    let asked: Vec<_> = announced
+        .iter()
+        .map(|notice| match notice {
+            ApprovalNotice::Requested(PendingApproval { key, session_id, approval, .. }) => {
+                assert_eq!((key, session_id.as_str(), approval.phase), (&a.key, "sess-notices", ApprovalPhase::Pending));
+                approval.approval_id.as_str()
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(asked, ["ap-1", "ap-2", "ap-3"]);
+
+    let control_revision = ledger.current(&run.run_id).unwrap().unwrap().control_revision;
+    let action = ControlAction::Decide { approval_id: "ap-1".into(), action_digest: "dig".into(), decision: ApprovalDecision::Decline };
+    ledger.control(&a.key, &ControlCommand { command_id: "decline".into(), control_revision, action }).unwrap();
+    assert_eq!(notices.try_recv().unwrap(), resolved("ap-1", Some(ApprovalDecision::Decline)));
+    ledger.invalidate_approval(&a.key, "ap-2", "dig", "expired").unwrap();
+    assert_eq!(notices.try_recv().unwrap(), resolved("ap-2", None));
+    let control_revision = ledger.current(&run.run_id).unwrap().unwrap().control_revision;
+    ledger.control(&a.key, &ControlCommand { command_id: "stop".into(), control_revision, action: ControlAction::Cancel }).unwrap();
+    assert_eq!(notices.try_recv().unwrap(), resolved("ap-3", None));
+    assert!(notices.try_recv().is_err(), "nothing else changed");
+}
+
 /// A report's projection keeps the names it was persisted under when it was
 /// a string.
 #[test]

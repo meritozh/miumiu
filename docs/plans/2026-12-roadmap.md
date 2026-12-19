@@ -149,6 +149,7 @@
 - H2 第 10 步第二轮评审的修正之二：MiuMiu 自己在编码 Work 的仓库与 worktree 上跑的 Git 也在 `sandbox-exec` 下运行，与 shell 同样的 profile 放行 worktree，环境只有 `PATH` 与 `HOME`。原来它不受约束，shell 在 worktree 里建一个带 clean filter 的嵌套仓库，效果之后的扫描就以 daemon 的身份执行它，读得到 `config.json` 与环境里的密钥。没有能用的 `sandbox-exec` 时编码 Work 建不起来（[H 线设计](2026-12-h-line.md) §3.8）。
 - H2 第 11 步之一，待处理的审批有了入口：`GET /v1/approvals` 列出运行中尝试未答、未过期的审批与停在审批节点上、不归 Work 的图运行，每项带唯一的 `id`、回答它的根会话与来源；`miumiu approvals` 列出，`miumiu approve <id> [--for-session|--decline|--cancel]` 按来源回答（尝试的审批用 `decide` 控制，图的用 `/graph/runs/{id}/approval`，只取同意或拒绝）。以前回答一条审批要先查到尝试的键、控制修订号与动作摘要，再用 `miumiu harness control` 发（[H 线设计](2026-12-h-line.md) §3.9）。
 - H2 第 11 步之二，会话的模式有了写入口：`POST /v1/sessions/{id}/harness` 改为补丁，只改给出的设置（偏好的 profile、运行模式、交互模式，`null` 清除），视图带上全部设置，`harness_changed` 随模式变化推送；`miumiu session mode <id> <mode> [--plan]` 设置模式、不动偏好，`miumiu harness prefer` 只改偏好、不动模式。以前写入口只收 `{profile}`，会话的模式只有测试能设（[H 线设计](2026-12-h-line.md) §3.9）。
+- H2 第 11 步之三，审批事件与 `miumiu chat` 的就地提示：账本在提交之后广播开始与停止等待主人的审批，会话的 `/v1/events` 流与 `/chat` 流按根会话收到 `approval_requested`、`approval_resolved`，所有流都收到 `approvals_changed`（图的审批步骤经 daemon 的图操作改变时也推）；`miumiu chat` 的轮次等审批时提示 `[y]es / [s]ession / [n]o / [c]ancel` 并按回答决定，在别处回答了就不再问，输入不是终端或用 `--message` 时提示用 `miumiu approve`。以前轮次等审批时终端上什么都不显示，只能另开 `miumiu harness` 查。第 11 步至此完成（[H 线设计](2026-12-h-line.md) §3.9）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
   - Work 图的写叶子在等审批时 daemon 重启，节点判为效果不明、请主人核对，尽管回合尝试上没有它的意图；第 19 步按第 18 步记下的回合尝试自动判定（[H 线设计](2026-12-h-line.md) §3.3）。

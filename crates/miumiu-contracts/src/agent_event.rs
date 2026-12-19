@@ -1,4 +1,5 @@
 use crate::{
+    approval::{ApprovalResolution, ApprovalView},
     harness::AttemptKey,
     llm::{StopReason, TokenUsage},
 };
@@ -52,6 +53,17 @@ pub enum AgentEvent {
         success: bool,
         outcome: miumiu_core::tool::ToolOutcome,
         error: Option<String>,
+    },
+    /// A request waits for the owner in the session the chat stream
+    /// follows: its own, or one of its child sessions'. The daemon sends it
+    /// from the attempt ledger to the streams of the root session; no turn
+    /// emits it.
+    ApprovalRequested {
+        approval: ApprovalView,
+    },
+    /// A request `ApprovalRequested` announced no longer waits.
+    ApprovalResolved {
+        resolution: ApprovalResolution,
     },
     Done {
         stop_reason: StopReason,

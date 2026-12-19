@@ -250,6 +250,9 @@ impl ContextTurn {
             AgentEvent::HarnessDraft { .. } => {
                 anyhow::bail!("a live harness preview has no history record")
             }
+            AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. } => {
+                anyhow::bail!("an approval lives in the attempt ledger, not in a turn's history")
+            }
             AgentEvent::TurnStart { .. } => {
                 self.close_message(&mut state, MessageStatus::Interrupted, Value::Null).await?;
                 state.model_draft = draft_id.is_some();

@@ -407,6 +407,14 @@ pub enum DaemonEventPayload {
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
     ProjectsChanged(Vec<ProjectRecord>),
     SessionsChanged(Vec<ChatSessionSummary>),
+    /// A request waits for the owner in the session the stream follows (or
+    /// in one of its child sessions).
+    ApprovalRequested(miumiu_contracts::approval::ApprovalView),
+    /// A request `approval_requested` announced no longer waits.
+    ApprovalResolved(miumiu_contracts::approval::ApprovalResolution),
+    /// What waits for the owner changed somewhere: `GET /v1/approvals` reads
+    /// it as it is now.
+    ApprovalsChanged,
     ResyncRequired,
 }
 

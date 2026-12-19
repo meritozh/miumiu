@@ -12,8 +12,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use super::protocol::DaemonEventPayload;
+use crate::runtime::store::RuntimeStore;
 use miumiu_contracts::{
-    approval::{ApprovalList, ApprovalSource, ApprovalView},
+    approval::{ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView},
     harness::{SessionHarness, SessionHarnessUpdate},
 };
 use serde::{Deserialize, Serialize};
@@ -45,12 +47,16 @@ fn approval_id(parts: &[&str]) -> String {
     hasher.finalize().to_hex()[..12].to_owned()
 }
 
+fn attempt_approval_id(key: &AttemptKey, approval: &str) -> String {
+    approval_id(&["attempt", &key.run_id, &key.attempt_id, approval])
+}
+
 /// An attempt's approval as the owner sees it.
-fn attempt_approval(runtime: &Runtime, pending: PendingApproval) -> ApprovalView {
+fn attempt_approval(store: &RuntimeStore, pending: PendingApproval) -> ApprovalView {
     let PendingApproval { key, session_id, control_revision, work, approval } = pending;
     ApprovalView {
-        id: approval_id(&["attempt", &key.run_id, &key.attempt_id, &approval.approval_id]),
-        root_session_id: runtime.store.root_session(&session_id),
+        id: attempt_approval_id(&key, &approval.approval_id),
+        root_session_id: store.root_session(&session_id),
         session_id,
         description: approval.description,
         source: ApprovalSource::Attempt {
@@ -65,17 +71,22 @@ fn attempt_approval(runtime: &Runtime, pending: PendingApproval) -> ApprovalView
     }
 }
 
-/// A graph run's approval node as the owner sees it, when the daemon answers
-/// it: a run that a Work owns asks its Work's owner through the Work instead.
-fn graph_approval(runtime: &Runtime, run: GraphRun) -> Option<ApprovalView> {
-    if run.work_owner.is_some() {
+/// Whether `run` waits at an approval node that the daemon answers: a run
+/// that a Work owns asks its Work's owner through the Work instead.
+pub(super) fn graph_waits_for_owner(run: &GraphRun) -> bool {
+    run.awaits_approval() && run.work_owner.is_none()
+}
+
+/// A graph run's approval node as the owner sees it.
+fn graph_approval(store: &RuntimeStore, run: GraphRun) -> Option<ApprovalView> {
+    if !graph_waits_for_owner(&run) {
         return None;
     }
     let suspension = run.suspension?;
     let execution = suspension.execution_id.as_deref().unwrap_or(&suspension.node_id);
     Some(ApprovalView {
         id: approval_id(&["graph", &run.run_id, execution]),
-        root_session_id: runtime.store.root_session(&run.session_id),
+        root_session_id: store.root_session(&run.session_id),
         session_id: run.session_id,
         description: suspension
             .payload
@@ -92,13 +103,69 @@ fn graph_approval(runtime: &Runtime, run: GraphRun) -> Option<ApprovalView> {
 fn pending_approvals(runtime: &Runtime) -> anyhow::Result<Vec<ApprovalView>> {
     let mut attempts = runtime.harness().ledger().pending_approvals()?;
     attempts.sort_by_key(|pending| pending.approval.expires_at_ms);
-    let mut approvals: Vec<_> = attempts.into_iter().map(|pending| attempt_approval(runtime, pending)).collect();
+    let mut approvals: Vec<_> = attempts.into_iter().map(|pending| attempt_approval(&runtime.store, pending)).collect();
     if let Ok(graph) = runtime.graph_engine() {
         let mut runs = graph.store().awaiting_approval()?;
         runs.sort_by_key(|run| run.updated_at_ts);
-        approvals.extend(runs.into_iter().filter_map(|run| graph_approval(runtime, run)));
+        approvals.extend(runs.into_iter().filter_map(|run| graph_approval(&runtime.store, run)));
     }
     Ok(approvals)
+}
+
+/// A change to what an attempt asks the owner, as a session's streams show
+/// it. A graph's approval node only changes the list (`approvals_changed`).
+pub(super) enum ApprovalEvent {
+    Requested(ApprovalView),
+    Resolved(ApprovalResolution),
+}
+
+impl ApprovalEvent {
+    fn of(store: &RuntimeStore, notice: ApprovalNotice) -> Self {
+        match notice {
+            ApprovalNotice::Requested(pending) => Self::Requested(attempt_approval(store, pending)),
+            ApprovalNotice::Resolved { key, session_id, approval_id, decision } => Self::Resolved(ApprovalResolution {
+                id: attempt_approval_id(&key, &approval_id),
+                root_session_id: store.root_session(&session_id),
+                session_id,
+                decision,
+            }),
+        }
+    }
+
+    /// The session whose streams carry it.
+    pub(super) fn root_session_id(&self) -> &str {
+        match self {
+            Self::Requested(view) => &view.root_session_id,
+            Self::Resolved(resolution) => &resolution.root_session_id,
+        }
+    }
+
+    /// What a stream that follows `session` shows of it: the event itself in
+    /// the session it is answered in, elsewhere that the list changed.
+    pub(super) fn payload_for(self, session: &str) -> DaemonEventPayload {
+        match self {
+            event if event.root_session_id() != session => DaemonEventPayload::ApprovalsChanged,
+            Self::Requested(view) => DaemonEventPayload::ApprovalRequested(view),
+            Self::Resolved(resolution) => DaemonEventPayload::ApprovalResolved(resolution),
+        }
+    }
+}
+
+/// Follows what attempts start and stop asking the owner, from the moment it
+/// subscribes: subscribe before the turn whose approvals it should carry.
+pub(super) struct ApprovalFeed {
+    notices: tokio::sync::broadcast::Receiver<ApprovalNotice>,
+    store: Arc<RuntimeStore>,
+}
+
+impl ApprovalFeed {
+    pub(super) fn subscribe(runtime: &Runtime) -> Self {
+        Self { notices: runtime.harness().ledger().subscribe_approvals(), store: runtime.store.clone() }
+    }
+
+    pub(super) async fn recv(&mut self) -> Result<ApprovalEvent, tokio::sync::broadcast::error::RecvError> {
+        self.notices.recv().await.map(|notice| ApprovalEvent::of(&self.store, notice))
+    }
 }
 
 async fn approvals(State(runtime): State<Arc<Runtime>>) -> Result<impl IntoResponse, ApiError> {
@@ -543,6 +610,160 @@ mod tests {
         run.run_id
     }
 
+    /// The approval payloads a session's stream carries, up to and with the
+    /// first that `last` picks.
+    async fn approval_payloads(
+        events: &mut crate::daemon::client::OwnedRuntimeEvents,
+        last: impl Fn(&DaemonEventPayload) -> bool,
+    ) -> Vec<DaemonEventPayload> {
+        let mut seen = Vec::new();
+        let collected = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                let payload = event.unwrap().payload;
+                if !matches!(
+                    payload,
+                    DaemonEventPayload::ApprovalRequested(_) | DaemonEventPayload::ApprovalResolved(_) | DaemonEventPayload::ApprovalsChanged
+                ) {
+                    continue;
+                }
+                let done = last(&payload);
+                seen.push(payload);
+                if done {
+                    return;
+                }
+            }
+        })
+        .await;
+        assert!(collected.is_ok(), "the stream ended or stalled after {} approval payloads", seen.len());
+        seen
+    }
+
+    fn changed(payload: &DaemonEventPayload) -> bool {
+        matches!(payload, DaemonEventPayload::ApprovalsChanged)
+    }
+
+    /// An attempt's request and its answer reach the streams of the session
+    /// the request is answered in (`approval_requested` with the request as
+    /// `/v1/approvals` lists it, `approval_resolved` with the answer), each
+    /// followed by `approvals_changed`; another session's stream gets only
+    /// `approvals_changed`. Answering a graph's approval step changes the
+    /// list too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approvals_reach_the_streams_of_the_session_they_are_answered_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let asking = runtime.default_session().await.unwrap().session_id().to_owned();
+        let created: Value = client.post_json("/chat/new", &json!({})).await.unwrap();
+        let other = created["sessionId"].as_str().unwrap().to_owned();
+        let mut asking_events = client.runtime_events(&asking).await.unwrap();
+        let mut other_events = client.runtime_events(&other).await.unwrap();
+        for events in [&mut asking_events, &mut other_events] {
+            let first = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap().unwrap();
+            assert!(matches!(first.payload, DaemonEventPayload::ResyncRequired));
+        }
+
+        asking_attempt(&runtime, &asking, "run-streamed", &[("call-1", 60_000)]);
+        let listed = client.approvals().await.unwrap().remove(0);
+        match approval_payloads(&mut asking_events, changed).await.as_slice() {
+            [DaemonEventPayload::ApprovalRequested(view), DaemonEventPayload::ApprovalsChanged] => assert_eq!(view, &listed),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(approval_payloads(&mut other_events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
+
+        client.decide(&listed, ApprovalDecision::AcceptForSession).await.unwrap();
+        match approval_payloads(&mut asking_events, changed).await.as_slice() {
+            [DaemonEventPayload::ApprovalResolved(resolution), DaemonEventPayload::ApprovalsChanged] => {
+                assert_eq!((resolution.id.as_str(), resolution.root_session_id.as_str()), (listed.id.as_str(), asking.as_str()));
+                assert_eq!(resolution.decision, Some(ApprovalDecision::AcceptForSession));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(approval_payloads(&mut other_events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
+
+        graph_at_approval(&runtime, &asking).await;
+        let step = client.approvals().await.unwrap().remove(0);
+        client.decide(&step, ApprovalDecision::Decline).await.unwrap();
+        for events in [&mut asking_events, &mut other_events] {
+            assert!(matches!(approval_payloads(events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
+        }
+
+        asking_events.shutdown().await;
+        other_events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A chat stream carries, while its turn runs, the requests that wait for
+    /// the owner in its session and their answers, and none of another
+    /// session's; the client reads them as approval events.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_stream_carries_its_sessions_approvals_while_its_turn_runs() {
+        use crate::agent::types::AgentEvent;
+        use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient};
+        use axum::response::sse::Sse;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let (owner, followed) = (runtime.clone(), session.clone());
+        let router = Router::new().route("/chat", post(move || {
+            let (runtime, session) = (owner.clone(), followed.clone());
+            async move {
+                let (sender, receiver) = tokio::sync::broadcast::channel(16);
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
+                let feed = ApprovalFeed::subscribe(&runtime);
+                let asked_in = session.clone();
+                let turn = async move {
+                    let key = asking_attempt(&runtime, &asked_in, "run-turn", &[("call-here", 60_000)]);
+                    asking_attempt(&runtime, "elsewhere", "run-elsewhere", &[("call-there", 60_000)]);
+                    let ledger = runtime.harness().ledger();
+                    let control_revision = ledger.current(&key.run_id)?.unwrap().control_revision;
+                    let action = ControlAction::Decide { approval_id: "call-here".into(), action_digest: "digest".into(), decision: ApprovalDecision::Accept };
+                    ledger.control(&key, &ControlCommand { command_id: "accept".into(), control_revision, action })?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    sender.send(AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: Default::default() })?;
+                    Ok(())
+                };
+                tokio::spawn(async move {
+                    crate::daemon::server::drive_chat_sse(turn, receiver, tx, "approval-test", &session, None, None, Some(feed)).await
+                });
+                let mut response = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response();
+                response.headers_mut().insert(crate::daemon::protocol::DAEMON_REQUEST_ID_HEADER, axum::http::HeaderValue::from_static("approval-test"));
+                response
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = DaemonClient::connected_for_test(port, "test-cap-000000000000000000000000".into());
+        let ChatResponse::Stream { mut events, .. } = client.submit_chat(&session, &ChatSubmission::new("hi".into(), "hi".into())).await.unwrap() else {
+            panic!("expected a stream");
+        };
+        let mut approvals = Vec::new();
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                match event.unwrap() {
+                    AgentEvent::Done { .. } => return,
+                    event @ (AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }) => approvals.push(event),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        serving.abort();
+        assert!(ended.is_ok(), "the turn's stream ends with its turn");
+        match approvals.as_slice() {
+            [AgentEvent::ApprovalRequested { approval }, AgentEvent::ApprovalResolved { resolution }] => {
+                assert!(matches!(&approval.source, ApprovalSource::Attempt { approval_id, .. } if approval_id == "call-here"));
+                assert_eq!((approval.root_session_id.as_str(), resolution.id.as_str()), (session.as_str(), approval.id.as_str()));
+                assert_eq!(resolution.decision, Some(ApprovalDecision::Accept));
+            }
+            other => panic!("{other:?}"),
+        }
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// `POST /v1/sessions/{id}/harness` changes only the settings it names:
     /// modes keep the preferred profile, a preference keeps the modes, and
     /// `null` clears one. An unknown profile is refused and changes nothing.
@@ -550,7 +771,6 @@ mod tests {
     /// settings as saved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_update_changes_only_the_settings_it_names() {
-        use crate::daemon::protocol::DaemonEventPayload;
         use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
         let dir = tempfile::tempdir().unwrap();
         let runtime = standard_runtime(&dir).await;

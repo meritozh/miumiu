@@ -323,6 +323,60 @@ pub struct PendingApproval {
     pub approval: Approval,
 }
 
+impl PendingApproval {
+    fn of(attempt: &AttemptRecord, approval: &Approval) -> Self {
+        Self {
+            key: attempt.key.clone(),
+            session_id: attempt.session_id.clone(),
+            control_revision: attempt.control_revision,
+            work: attempt.work,
+            approval: approval.clone(),
+        }
+    }
+}
+
+/// A change to what waits for the owner, announced once it is committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalNotice {
+    /// An attempt asks the owner.
+    Requested(PendingApproval),
+    /// An approval no longer waits: the owner answered it with `decision`,
+    /// or, with none, it ended unanswered (it expired, its target changed, or
+    /// its attempt stopped or moved on).
+    Resolved {
+        key: AttemptKey,
+        session_id: String,
+        approval_id: String,
+        decision: Option<ApprovalDecision>,
+    },
+}
+
+/// The approvals an attempt had waiting when a transaction began.
+struct Waiting {
+    key: AttemptKey,
+    session_id: String,
+    ids: Vec<String>,
+}
+
+impl Waiting {
+    fn of(attempt: &AttemptRecord) -> Self {
+        Self {
+            key: attempt.key.clone(),
+            session_id: attempt.session_id.clone(),
+            ids: attempt
+                .approvals
+                .iter()
+                .filter(|g| g.phase == ApprovalPhase::Pending)
+                .map(|g| g.approval_id.clone())
+                .collect(),
+        }
+    }
+
+    fn holds(&self, key: &AttemptKey, id: &str) -> bool {
+        self.key == *key && self.ids.iter().any(|waiting| waiting == id)
+    }
+}
+
 /// What an attempt asks the owner to decide before one of its effects.
 pub struct ApprovalRequest<'a> {
     pub id: &'a str,
@@ -412,6 +466,8 @@ pub struct AttemptLedger {
     notify: Arc<tokio::sync::Notify>,
     /// Absent when no round owner is compiled in; a write bound to a round then fails.
     guards: Option<Arc<dyn RoundGuards>>,
+    /// What starts and stops waiting for the owner, as it is committed.
+    approvals: tokio::sync::broadcast::Sender<ApprovalNotice>,
 }
 
 impl AttemptRecord {
@@ -662,7 +718,44 @@ impl Transaction<'_> {
 
 impl AttemptLedger {
     pub(crate) fn new(state: Arc<StateStore>, guards: Option<Arc<dyn RoundGuards>>) -> Self {
-        Self { state, notify: Arc::new(tokio::sync::Notify::new()), guards }
+        Self { state, notify: Arc::new(tokio::sync::Notify::new()), guards, approvals: tokio::sync::broadcast::channel(64).0 }
+    }
+
+    /// Follows what starts and stops waiting for the owner from now on.
+    pub fn subscribe_approvals(&self) -> tokio::sync::broadcast::Receiver<ApprovalNotice> {
+        self.approvals.subscribe()
+    }
+
+    /// Tells subscribers which approvals a committed transaction started or
+    /// stopped waiting for the owner: `before` waited when it began, `after`
+    /// is the run's attempt now.
+    fn announce(&self, before: Option<Waiting>, after: Option<&AttemptRecord>) {
+        let mut notices = Vec::new();
+        if let Some(before) = &before {
+            let same = after.filter(|a| a.key == before.key);
+            for id in &before.ids {
+                let now = same.and_then(|a| a.approvals.iter().find(|g| g.approval_id == *id));
+                if now.is_none_or(|g| g.phase != ApprovalPhase::Pending) {
+                    notices.push(ApprovalNotice::Resolved {
+                        key: before.key.clone(),
+                        session_id: before.session_id.clone(),
+                        approval_id: id.clone(),
+                        decision: now.and_then(|g| g.decision),
+                    });
+                }
+            }
+        }
+        if let Some(after) = after {
+            let asked = after
+                .approvals
+                .iter()
+                .filter(|g| g.phase == ApprovalPhase::Pending && !before.as_ref().is_some_and(|b| b.holds(&after.key, &g.approval_id)));
+            notices.extend(asked.map(|g| ApprovalNotice::Requested(PendingApproval::of(after, g))));
+        }
+        for notice in notices {
+            // Nobody may be following; the ledger is the record.
+            let _ = self.approvals.send(notice);
+        }
     }
 
     fn guards(&self) -> Result<&dyn RoundGuards> {
@@ -713,6 +806,7 @@ impl AttemptLedger {
                 Some(k) => Some(get::<AttemptRecord>(&self.state, &attempt_key(k))?.context("attempt record missing")?),
                 None => None,
             };
+            let waiting = attempt.as_ref().map(|(a, _)| Waiting::of(a));
             let mut tx = Transaction { ledger: self, head, head_rev, attempt, attempt_dirty: false, writes: Vec::new() };
             let value = op(&mut tx)?;
             if tx.attempt_dirty {
@@ -725,7 +819,10 @@ impl AttemptLedger {
             }
             tx.writes.push(put(key.clone(), &tx.head, tx.head_rev)?);
             match self.state.apply_namespaced(tx.writes) {
-                Ok(()) => return Ok(value),
+                Ok(()) => {
+                    self.announce(waiting, tx.attempt.as_ref().map(|(a, _)| a));
+                    return Ok(value);
+                }
                 Err(mmdb::core::Error::StateRevisionConflict { namespace, .. })
                     if namespace == "runtime.harness_inbox_v1" =>
                 {
@@ -1034,13 +1131,7 @@ impl AttemptLedger {
                         .approvals
                         .iter()
                         .filter(|g| g.phase == ApprovalPhase::Pending && now < g.expires_at_ms)
-                        .map(|approval| PendingApproval {
-                            key: attempt.key.clone(),
-                            session_id: attempt.session_id.clone(),
-                            control_revision: attempt.control_revision,
-                            work: attempt.work,
-                            approval: approval.clone(),
-                        }),
+                        .map(|approval| PendingApproval::of(&attempt, approval)),
                 );
             }
             after = page.next_after;

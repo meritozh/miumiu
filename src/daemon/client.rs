@@ -784,6 +784,12 @@ fn parse_agent_event(event_type: &str, data: &str) -> anyhow::Result<AgentEvent>
         "reasoning" => AgentEvent::Reasoning { delta: data.into() },
         "error" => AgentEvent::Error { message: data.into() },
         "harness_draft" => AgentEvent::HarnessDraft { draft: serde_json::from_str(data).context("invalid harness draft event")? },
+        "approval_requested" => AgentEvent::ApprovalRequested {
+            approval: serde_json::from_str(data).context("invalid approval_requested event")?,
+        },
+        "approval_resolved" => AgentEvent::ApprovalResolved {
+            resolution: serde_json::from_str(data).context("invalid approval_resolved event")?,
+        },
         "turn_start" => AgentEvent::TurnStart { turn: serde_json::from_str::<TurnStartData>(data).context("invalid turn_start event")?.turn },
         "progress" => {
             let p: ProgressData = serde_json::from_str(data).context("invalid progress event")?;

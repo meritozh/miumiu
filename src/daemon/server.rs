@@ -1506,6 +1506,7 @@ async fn event_stream_handler(
     let mut presentations = runtime.context.subscribe_presentations();
     let mut topics = runtime.topics().subscribe();
     let mut control = runtime.control_events().subscribe();
+    let mut approvals = super::harness::ApprovalFeed::subscribe(&runtime);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
     let owner = runtime.clone();
     runtime
@@ -1550,6 +1551,7 @@ async fn event_stream_handler(
                     e = presentations.recv() => map_broadcast(e, |v| (v.session_id() == _session_guard.session_id()).then_some(DaemonEventPayload::Conversation(v))),
                     e = topics.recv() => map_broadcast(e, |v| (v.session_id == _session_guard.session_id()).then_some(DaemonEventPayload::TopicUpdated(v))),
                     e = control.recv() => map_broadcast(e, Some),
+                    e = approvals.recv() => map_broadcast(e, |event| Some(event.payload_for(_session_guard.session_id()))),
                 };
                 let payload = match step {
                     BroadcastStep::Emit(p) => p,
@@ -1562,7 +1564,16 @@ async fn event_stream_handler(
                     &payload,
                     DaemonEventPayload::Conversation(crate::runtime::conversation::ConversationEvent::TurnCompleted { .. })
                 );
+                // An approval of this session changes the list every client
+                // counts too.
+                let listed = matches!(
+                    &payload,
+                    DaemonEventPayload::ApprovalRequested(_) | DaemonEventPayload::ApprovalResolved(_)
+                );
                 let mut payloads = vec![payload];
+                if listed {
+                    payloads.push(DaemonEventPayload::ApprovalsChanged);
+                }
                 if turn_finished {
                     match owner.store.list_chat_sessions(SESSION_LIST_LIMIT).await {
                         Ok(sessions) => payloads.push(DaemonEventPayload::SessionsChanged(sessions)),
@@ -1784,10 +1795,18 @@ where
     Fut: std::future::Future<Output = anyhow::Result<GraphRun>> + Send + 'static,
 {
     validate_identifier("runId", &run_id)?;
+    let waited = runtime
+        .graph_engine()
+        .ok()
+        .and_then(|graph| graph.store().get_run(&run_id).ok().flatten())
+        .is_some_and(|stored| super::harness::graph_waits_for_owner(&stored.value));
     let run = runtime
         .run_graph_op(run_id, f)
         .await
         .map_err(|e| ApiError::graph(op_name, &e))?;
+    if waited || super::harness::graph_waits_for_owner(&run) {
+        runtime.control_events().emit(DaemonEventPayload::ApprovalsChanged);
+    }
     Ok(Json(json!({ "ok": true, "run": public_json(&run) })))
 }
 
@@ -2002,12 +2021,16 @@ async fn chat_handler(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let (run_id, subscriber, transport_context) = (prepared.run_context().run_id.clone(), prepared.subscribe(), runtime.context.clone());
     let preview_owner = headers.get("x-miumiu-harness-drafts").is_some_and(|v| v == "1").then(|| runtime.harness().clone());
+    // Subscribed before the turn starts, so it carries every approval the
+    // turn asks for.
+    let approvals = super::harness::ApprovalFeed::subscribe(&runtime);
     let (req_id, sess_id) = (request_id.clone(), session_id.clone());
 
     runtime.spawn_tracked(async move {
         let _permit = _permit;
         tracing::info!(request_id = %req_id, session_id = %sess_id, "starting turn execution");
-        drive_chat_sse(session.run_queued(prepared, input, stop, wake), subscriber, tx, &req_id, &sess_id, Some(transport_context), preview_owner).await;
+        let turn = session.run_queued(prepared, input, stop, wake);
+        drive_chat_sse(turn, subscriber, tx, &req_id, &sess_id, Some(transport_context), preview_owner, Some(approvals)).await;
     }).await;
 
     let boxed: ChatEventStream = Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx));
@@ -2074,7 +2097,11 @@ async fn replay_chat_receipt(
     response
 }
 
-async fn drive_chat_sse<F>(
+/// Streams one chat turn: its own events, and the approvals that wait for
+/// the owner in its session (`approvals`, the session being their root)
+/// while it runs.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn drive_chat_sse<F>(
     turn: F,
     mut subscriber: tokio::sync::broadcast::Receiver<AgentEvent>,
     tx: tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
@@ -2082,6 +2109,7 @@ async fn drive_chat_sse<F>(
     session_id: &str,
     context: Option<Arc<crate::runtime::context::ContextCoordinator>>,
     preview_owner: Option<Arc<crate::harness::AttemptCoordinator>>,
+    mut approvals: Option<super::harness::ApprovalFeed>,
 ) where
     F: std::future::Future<Output = anyhow::Result<()>>,
 {
@@ -2111,6 +2139,18 @@ async fn drive_chat_sse<F>(
                 }
                 _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
                     forward_sse(&tx, &mut client_connected, Event::default().data("")).await;
+                }
+                event = next_approval(&mut approvals), if approvals.is_some() => {
+                    match event {
+                        Ok(event) if event.root_session_id() == session_id => {
+                            forward_sse(&tx, &mut client_connected, approval_sse(event)).await;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(request_id, session_id, "chat stream missed {n} approval notices");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => approvals = None,
+                    }
                 }
                 event = subscriber.recv(), if agent_events_open => {
                     match event {
@@ -2183,6 +2223,22 @@ async fn drive_chat_sse<F>(
         }
     };
     tokio::join!(execute, stream);
+}
+
+async fn next_approval(
+    feed: &mut Option<super::harness::ApprovalFeed>,
+) -> Result<super::harness::ApprovalEvent, tokio::sync::broadcast::error::RecvError> {
+    match feed {
+        Some(feed) => feed.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn approval_sse(event: super::harness::ApprovalEvent) -> Event {
+    match event {
+        super::harness::ApprovalEvent::Requested(view) => json_event("approval_requested", json!(view)),
+        super::harness::ApprovalEvent::Resolved(resolution) => json_event("approval_resolved", json!(resolution)),
+    }
 }
 
 async fn forward_sse(
@@ -2804,7 +2860,7 @@ mod tests {
                     for event in events.iter() { sender.send(event.clone()).unwrap(); }
                     Ok(())
                 };
-                tokio::spawn(drive_chat_sse(turn, receiver, tx, "bounded-test", "main", Some(context), None));
+                tokio::spawn(drive_chat_sse(turn, receiver, tx, "bounded-test", "main", Some(context), None, None));
                 let mut resp = Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx)).into_response();
                 resp.headers_mut().insert(DAEMON_REQUEST_ID_HEADER, HeaderValue::from_static("bounded-test"));
                 resp
@@ -2938,7 +2994,7 @@ mod tests {
                 completed_clone.store(true, Ordering::SeqCst);
                 Ok(())
             },
-            subscriber, tx, "req-drop", "default", None, None,
+            subscriber, tx, "req-drop", "default", None, None, None,
         ));
         started_rx.await.unwrap();
         let _ = finish_tx.send(());
@@ -2953,7 +3009,7 @@ mod tests {
                 let _ = events2.send(AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: Default::default() });
                 Ok(())
             },
-            subscriber2, tx2, "req-bp", "default", None, None,
+            subscriber2, tx2, "req-bp", "default", None, None, None,
         ));
         let mut received = Vec::new();
         while let Some(item) = rx2.recv().await {

@@ -2,7 +2,7 @@
 //! events a session's streams carry.
 use crate::{
     harness::AttemptKey,
-    permission::RequestKind,
+    permission::{ApprovalDecision, RequestKind},
 };
 use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,20 @@ pub enum ApprovalSource {
     /// A graph run stopped at an approval node, answered with
     /// `POST /graph/runs/{run_id}/approval`: it takes only accept or decline.
     Graph { run_id: String, node_id: String },
+}
+
+/// A request that no longer waits, as the streams of its root session
+/// announce it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalResolution {
+    /// The id its view had.
+    pub id: String,
+    pub root_session_id: String,
+    pub session_id: String,
+    /// The owner's answer. None when it ended unanswered: it expired, its
+    /// target changed, or the attempt that asked stopped or moved on.
+    #[serde(default)]
+    pub decision: Option<ApprovalDecision>,
 }
 
 /// Everything that waits for the owner, from `GET /v1/approvals`.
