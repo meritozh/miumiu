@@ -121,6 +121,7 @@
 - H2 第 7a 步评审后改测：回合交接的花费归属不再直接测私有的 `AttemptScope::after`，改经 Work 的 `run_work` 与 `control(Handoff)` 测（派发写下的基线、预算用完时拒绝、后继从账本计数与回合读数逐项取大的花费起步、回合有调用在途时 token 未知），不计量尝试交接的花费在外部驱动交给内置的测试里测（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7b 步之一，删除 FeatureInstance 层（v5 之内）：profile 的 `features` 每项改为 `{ feature, config }`，`FeatureSnapshot.grants` 以 `FeatureId` 为键，Work 规格里的授权快照随之改形状；删去 `FeatureInstanceId`、`contains_instance`，`attenuate` 按特性名裁剪，摘要域名升为 `miumiu.feature-profile.v2`（子快照 `miumiu.feature-snapshot.v2`）。`config.json` 里带 `id` 的旧条目在读取时处理：与 `feature` 相同就丢掉 `id`，不同就报错（[H 线设计](2026-12-h-line.md) §7.5、§7.6）。
 - H2 第 7b 步之二，`orchestration/workflow` 改名为 `orchestration/work-graph`，Cargo 特性 `feature-workflow` 改名为 `feature-work-graph`（依赖 `feature-work`）。`config.json` 里的旧名读作新名，daemon 启动时按条记一行警告；Work 规格里持久化的旧名不迁移（v5 之内）。第 7b 步至此完成（[H 线设计](2026-12-h-line.md) §7.5、§7.6）。
+- H2 第 7b 步评审后的修正：`config.json` 里只把 `feature` 改成 `orchestration/work-graph`、留着旧 `id` `orchestration/workflow` 的条目照常读取，不再因「实例 id 已删除」让 daemon 起不来；比较 `id` 与 `feature` 前两者都按改名表换成新名（[H 线设计](2026-12-h-line.md) §7.6）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

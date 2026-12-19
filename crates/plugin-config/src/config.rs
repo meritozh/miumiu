@@ -555,12 +555,20 @@ const RENAMED_FEATURES: [(&str, &str); 1] = [(
     miumiu_core::profiles::ORCHESTRATION_WORK_GRAPH,
 )];
 
+/// The name a feature goes by now, for a name an older config may have written.
+fn current_feature_name(name: &str) -> &str {
+    RENAMED_FEATURES
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |&(_, new)| new)
+}
+
 /// Rewrites the feature entries of `agents.profiles` that older configs wrote,
 /// since `miumiu reset` leaves config.json alone. Instance ids are gone: an id
-/// equal to its feature (the only kind a bundle ever mounted) is dropped; any
-/// other id named something that no longer exists and is refused. A renamed
-/// feature is read under its new name, with a warning that the file still has
-/// the old one.
+/// naming its own feature (the only kind a bundle ever mounted), under the
+/// feature's old or new name, is dropped; any other id named something that no
+/// longer exists and is refused. A renamed feature is read under its new name,
+/// with a warning that the file still has the old one.
 fn read_older_profile_features(config: &mut serde_json::Value) -> Result<Vec<String>, ConfigError> {
     let mut warnings = Vec::new();
     let Some(profiles) = config
@@ -580,7 +588,13 @@ fn read_older_profile_features(config: &mut serde_json::Value) -> Result<Vec<Str
             let Some(entry) = entry.as_object_mut() else { continue };
             if let Some(id) = entry.remove("id") {
                 let feature = entry.get("feature").unwrap_or(&serde_json::Value::Null);
-                if &id != feature {
+                // An owner who renames only the feature, as the warning below
+                // asks, leaves the id under the old name.
+                let names_its_feature = match (id.as_str(), feature.as_str()) {
+                    (Some(id), Some(feature)) => current_feature_name(id) == current_feature_name(feature),
+                    _ => false,
+                };
+                if !names_its_feature {
                     return Err(ConfigError::Validation(format!(
                         "agents.profiles.{name}.features[{index}] has instance id {id} for feature {feature}: \
                          feature instance ids were removed; list each feature once, without an id"
@@ -833,15 +847,27 @@ mod tests {
             cfg.read_warnings,
             ["agents.profiles.personal.features[0]: feature `orchestration/workflow` is now `orchestration/work-graph` and was read as it; rename it in config.json"]
         );
+        // Renaming only the feature, as the warning asks, leaves the id under the
+        // old name; it still names its own feature and is dropped.
+        write(serde_json::json!([
+            { "id": "orchestration/workflow", "feature": "orchestration/work-graph" },
+        ]));
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.agents.profiles["personal"].features.iter().map(|entry| entry.feature.as_str()).collect::<Vec<_>>(), ["orchestration/work-graph"]);
+        assert!(cfg.read_warnings.is_empty(), "{:?}", cfg.read_warnings);
         // Both names in one profile are one feature granted twice.
         write(serde_json::json!([{ "feature": "orchestration/workflow" }, { "feature": "orchestration/work-graph" }]));
         let error = load_config(&paths).unwrap_err().to_string();
         assert!(error.contains("duplicate feature `orchestration/work-graph`"), "{error}");
 
-        // Any other id named an instance that no longer exists.
+        // Any other id named an instance that no longer exists, a renamed
+        // feature's old name included.
         write(serde_json::json!([{ "id": "project-read", "feature": "workspace/read" }]));
         let error = load_config(&paths).unwrap_err().to_string();
         assert!(error.contains("agents.profiles.personal.features[0]") && error.contains("\"project-read\"") && error.contains("\"workspace/read\"") && error.contains("instance ids were removed"), "{error}");
+        write(serde_json::json!([{ "id": "orchestration/workflow", "feature": "workspace/read" }]));
+        let error = load_config(&paths).unwrap_err().to_string();
+        assert!(error.contains("\"orchestration/workflow\"") && error.contains("instance ids were removed"), "{error}");
     }
 
     #[test]

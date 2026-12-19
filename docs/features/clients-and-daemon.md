@@ -78,7 +78,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
   - `distill.turns`（默认 `32`，`1..=1000`）：上次提炼之后关闭的聊天轮次满这么多个就提炼，不等闲置；
   - `decayAfterDays`（默认 `90`，`0..=3650`，`0` 表示不过期）：会话闲置这么多天后过期，历史原文删除。
-- `agents.profiles` 里每个 profile 的 `features` 每项是 `{ "feature": …, "config": … }`（`config` 可省），一个特性至多一条。以前的写法每项另带实例 id `id`：`id` 与 `feature` 相同的条目照常读取、丢掉 `id`；不同的条目让加载失败，报错指出实例 id 已删除、每个特性一条。改了名的 `orchestration/workflow` 读作 `orchestration/work-graph`，daemon 启动时按条记一行警告，提醒把文件里的旧名改掉；同一 profile 里新旧两个名字都写了，就是同一特性写了两条，加载失败。`miumiu reset` 不改 `config.json`。
+- `agents.profiles` 里每个 profile 的 `features` 每项是 `{ "feature": …, "config": … }`（`config` 可省），一个特性至多一条。以前的写法每项另带实例 id `id`：`id` 与 `feature` 相同的条目照常读取、丢掉 `id`（改了名的特性，新旧两个名字算相同，所以只把 `feature` 改成新名、留着旧 `id` 的条目也照常读取）；不同的条目让加载失败，报错指出实例 id 已删除、每个特性一条。改了名的 `orchestration/workflow` 读作 `orchestration/work-graph`，daemon 启动时按条记一行警告，提醒把文件里的旧名改掉；同一 profile 里新旧两个名字都写了，就是同一特性写了两条，加载失败。`miumiu reset` 不改 `config.json`。
 - **默认会话**：`/v1/bootstrap` 的 `defaultSessionId` 是 daemon 的默认聊天会话，`miumiu chat` 不带 `--session` 时用它，桌面端启动时先打开它。它过期或被清除之后，下一次取默认会话（`/v1/bootstrap`、daemon 启动）时 daemon 新建一个 `chat-<ulid>` 会话代替它；结束的会话不会再被当作默认会话，重启后也一样。
 - **会话列表与过期**：会话列表（`/v1/bootstrap` 的 `sessions`、`/v1/events` 的 `sessions_changed` 事件）的每一项带 `expired_at_ts`（毫秒，未过期时没有这个字段）。新建、分叉、改名、截断重提、轮次结束、清除与过期都会推送 `sessions_changed`，带当时的会话列表。过期的会话照常列出，标题、预览、轮次数与状态是过期前固定下来的（之后改名仍然生效）；`GET /v1/sessions/{id}` 返回空的 `conversations` 与 `tools`，带 `expiredAtTs`；向它发消息、清空、截断重提、直接调用工具与 `POST /v1/sessions/{id}/fork` 返回 409。已清除的会话不再列出，返回 404。会话没有删除接口（`DELETE /v1/sessions/{id}` 已删除）：要去掉一个会话就清除它（`/v1/sessions/{id}/purge`）。
 - `workspaceRoot` 为 `null` 时，文件与命令工具使用数据目录中的 `workspace/`（默认 `~/.miumiu/workspace`），不再使用 daemon 进程的当前目录。
