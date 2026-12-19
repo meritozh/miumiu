@@ -926,6 +926,39 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A Work round's request, as the list shows it, names its Work and is
+    /// answered in the round's own session.
+    #[test]
+    fn a_rounds_request_names_its_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(dir.path().join("runtime")).unwrap();
+        let binding = miumiu_core::WorkBinding {
+            work_id: miumiu_core::WorkId::new(),
+            cycle_no: 1,
+            assignment_id: miumiu_core::AssignmentId::new(),
+            assignment_generation: 1,
+        };
+        let key = AttemptKey { run_id: "run-round".into(), attempt_id: "a-1".into(), fence: 1 };
+        let approval = Approval {
+            approval_id: "call-1".into(),
+            action_digest: "digest".into(),
+            kind: RequestKind::FileChange,
+            subject: "project_write:abc".into(),
+            description: "project_write · value.txt".into(),
+            expires_at_ms: 9,
+            phase: ApprovalPhase::Pending,
+            decision: None,
+        };
+        let pending = PendingApproval { key: key.clone(), session_id: "worker-1".into(), work: Some(binding), approval };
+        let view = attempt_approval(&store, pending);
+        assert_eq!((view.session_id.as_str(), view.root_session_id.as_str()), ("worker-1", "worker-1"));
+        assert_eq!(view.id, attempt_approval_id(&key, "call-1"));
+        assert_eq!(
+            view.source,
+            ApprovalSource::Attempt { key, approval_id: "call-1".into(), kind: RequestKind::FileChange, work_id: Some(binding.work_id), expires_at_ms: 9 }
+        );
+    }
+
     /// `POST /v1/sessions/{id}/harness` changes only the settings it names:
     /// modes keep the preferred profile, a preference keeps the modes, and
     /// `null` clears one. An unknown profile is refused and changes nothing.
