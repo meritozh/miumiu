@@ -517,7 +517,7 @@ impl WorkRuntime {
         {
             return Err(WorkError::Unauthorized);
         }
-        if spec.coding.is_some() && spec.harness.read_only {
+        if spec.coding.is_some() && spec.harness.asks_plan() {
             return Err(WorkError::Invalid(
                 "a coding Work requires a mutation-capable execution profile",
             ));

@@ -118,7 +118,7 @@ pub(crate) fn assemble(
         .harness
         .workspace
         .as_ref()
-        .filter(|_| spec.harness.read_only);
+        .filter(|_| spec.harness.asks_plan());
     for resource in &spec.mandate.resources {
         if let Some(root) = fixed_checkout {
             match resource {

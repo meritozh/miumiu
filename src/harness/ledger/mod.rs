@@ -9,6 +9,7 @@ use super::{
     routing, RoutingDecision,
 };
 use anyhow::{bail, ensure, Context, Result};
+use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
 use miumiu_core::RunContext;
 use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -67,19 +68,47 @@ impl Spend {
     }
 }
 
+/// What a restart may find of an attempt, fixed from its driver's traits and
+/// mode at dispatch: startup recovery runs before any driver is registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartPolicy {
+    /// It ran in the daemon, so nothing of it outlives a restart.
+    pub in_process: bool,
+    /// Its driver can tell after a restart what became of it.
+    pub observable: bool,
+    pub effects: AttemptEffects,
+}
+
+/// The builtin's: in the daemon, not observable, free to change things.
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self { in_process: true, observable: false, effects: AttemptEffects::MayWrite }
+    }
+}
+
+/// What an attempt may have changed, by the mode it was dispatched at, not by
+/// what it was seen doing: a write a driver makes without asking is known
+/// only once made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptEffects {
+    /// It ran in plan.
+    ReadOnly,
+    MayWrite,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AttemptScope {
     pub run: Option<RunContext>,
-    /// Set at dispatch from the driver's traits: it runs outside the daemon or
-    /// meters no model call (every driver today is both or neither). Restart
-    /// recovery reads it as "the effect is in doubt", Work and handoffs as
-    /// "no in-process meter counted its usage". Step 7a persists the two apart.
-    pub external_driver: bool,
+    /// The mode the attempt runs at; a successor runs at no wider one.
+    pub mode: EffectiveMode,
+    pub restart: RestartPolicy,
+    /// No daemon meter counts the attempt's model calls: its round reserves
+    /// them as unknown, and a handoff counts its calls as unknown.
+    pub unmetered: bool,
     pub checkout_revision: Option<String>,
     pub host: String,
-    pub read_only: bool,
-    pub approve_writes: bool,
     pub tools: Option<BTreeSet<String>>,
     pub calls: Option<u64>,
     pub tokens: Option<u64>,
@@ -332,7 +361,9 @@ pub struct LeaseConflict {
 pub(super) struct Lease {
     pub key: AttemptKey,
     session_id: String,
-    read_only: bool,
+    /// The attempt only reads its workspace, so it shares it with any other
+    /// attempt that only reads.
+    shares_workspace: bool,
     workspace: Option<PathBuf>,
 }
 
@@ -516,7 +547,7 @@ impl Transaction<'_> {
         let next = Lease {
             key: key.clone(),
             session_id: self.head.session_id.clone(),
-            read_only: scope.read_only,
+            shares_workspace: scope.mode.interaction == InteractionMode::Plan,
             workspace: scope
                 .workspace
                 .as_ref()
@@ -544,7 +575,7 @@ impl Transaction<'_> {
                 }
                 let reason = if active.session_id == next.session_id {
                     Some("session_busy")
-                } else if (!next.read_only || !active.read_only)
+                } else if (!next.shares_workspace || !active.shares_workspace)
                     && next.workspace.as_ref().zip(active.workspace.as_ref()).is_some_and(|(a, b)| a.starts_with(b) || b.starts_with(a))
                 {
                     Some("workspace_busy")
@@ -725,7 +756,7 @@ impl AttemptLedger {
             if let Some(binding) = run.work {
                 let guards = self.guards()?;
                 tx.writes.push(guards.dispatch_guard(&self.state, binding, &run.run_id)?);
-                if scope.external_driver {
+                if scope.unmetered {
                     tx.writes.push(guards.reserve_unmetered(&self.state, binding)?);
                 }
             }
@@ -1254,7 +1285,7 @@ impl AttemptLedger {
         if phase.is_terminal() {
             let (work, unmetered) = {
                 let cur = tx.current(key)?;
-                (cur.work, cur.scope.external_driver)
+                (cur.work, cur.scope.unmetered)
             };
             if let Some(binding) = work {
                 let (writes, current) =

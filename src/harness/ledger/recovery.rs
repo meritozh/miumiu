@@ -83,15 +83,16 @@ impl AttemptLedger {
 
     /// Startup reconciliation of attempts the previous daemon left open.
     ///
-    /// A builtin attempt runs inside the daemon, so after a restart nothing of it is
-    /// still running: unless a tool effect intent has no receipt (`pending_actions`), it
-    /// ends `Interrupted` and releases its session and workspace leases. External
-    /// attempts and builtin attempts with an unresolved effect need reconciliation.
+    /// An attempt that ran inside the daemon (`RestartPolicy::in_process`) has
+    /// nothing of it still running after a restart: unless a tool effect intent has
+    /// no receipt (`pending_actions`), it ends `Interrupted` and releases its session
+    /// and workspace leases. Attempts outside the daemon and in-process attempts
+    /// with an unresolved effect need reconciliation.
     pub fn recover(&self) -> Result<Vec<AttemptRecord>> {
         self.unresolved()?
             .into_iter()
             .map(|a| {
-                let effect_in_doubt = a.scope.external_driver || !a.pending_actions.is_empty();
+                let effect_in_doubt = !a.scope.restart.in_process || !a.pending_actions.is_empty();
                 if effect_in_doubt && a.phase == AttemptPhase::NeedsReconciliation {
                     return Ok(a);
                 }

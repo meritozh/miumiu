@@ -9,6 +9,7 @@ use crate::harness::{
     HarnessDriver, RoutingDecision,
 };
 use crate::tools::pinned_checkout::tests::git;
+use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -90,7 +91,8 @@ fn checkout(dir: &Path) -> PathBuf {
 
 /// A read-only review of `workspace`.
 fn review(workspace: &Path) -> ProbeTarget<'_> {
-    ProbeTarget { profile: None, workspace: Some(workspace), is_work: false, read_only: true, approve_writes: false, pinned_checkout: None }
+    let mode = EffectiveMode { interaction: InteractionMode::Plan, ..Default::default() };
+    ProbeTarget { profile: None, workspace: Some(workspace), is_work: false, mode, pinned_checkout: None }
 }
 
 /// An update of Codex keeps the profile revision a candidate records, so an
@@ -267,7 +269,11 @@ fn accepted(dir: &Path, workspace: &Path, profile_rev: &str) -> AttemptRecord {
             workspace: Some(workspace.to_owned()),
             profile_rev: Some(profile_rev.into()),
         },
-        scope: AttemptScope { workspace: Some(workspace.to_owned()), read_only: true, ..Default::default() },
+        scope: AttemptScope {
+            workspace: Some(workspace.to_owned()),
+            mode: EffectiveMode { interaction: InteractionMode::Plan, ..Default::default() },
+            ..Default::default()
+        },
         native: Some(native),
         acknowledged: false,
         control_revision: 1,

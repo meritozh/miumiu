@@ -11,6 +11,7 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_requests::{self, ChatRequestReceipt};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::runtime::store::RuntimeStore;
+use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use miumiu_core::{FeatureSnapshot, WorkBinding};
 use std::path::Path;
 use std::sync::Arc;
@@ -58,8 +59,9 @@ fn decision_builtin() -> RoutingDecision {
 }
 
 fn scope_ws(ws: Option<&Path>, read_only: bool) -> AttemptScope {
+    let interaction = if read_only { InteractionMode::Plan } else { InteractionMode::Default };
     AttemptScope {
-        read_only,
+        mode: EffectiveMode { interaction, ..Default::default() },
         workspace: ws.map(Path::to_path_buf),
         ..Default::default()
     }
@@ -300,7 +302,7 @@ fn round_guards_refuse_a_revoked_round_and_settle_usage_with_the_outcome() {
     let ledger = AttemptLedger::new(env.state.clone(), Some(guards.clone()));
     let binding = round_binding();
     // An attempt nobody meters in process: its dispatch reserves the round's meter.
-    let unmetered = AttemptScope { external_driver: true, ..scope_ws(None, true) };
+    let unmetered = AttemptScope { unmetered: true, ..scope_ws(None, true) };
     let a = ledger.dispatch(&round_run("round-1", binding), None, decision_builtin(), unmetered).unwrap();
     assert_eq!(round_row(&env, "fence").unwrap().0, "round-1");
     assert!(round_row(&env, "reserved").is_some());
@@ -435,7 +437,7 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
 
     let inj = receipt("r-inj", "s1", "m-inj", "req-inj", "steer text");
     let mut non_default = default_sel.clone();
-    non_default.read_only = true;
+    non_default.interaction_mode = Some(InteractionMode::Plan);
     assert!(inbox::enqueue(
         HumanMessageOrigin::for_test(),
         &env.state,
@@ -898,10 +900,31 @@ fn recorded(decision: &RoutingDecision) -> Vec<serde_json::Value> {
     decision.candidates.iter().map(candidate).collect()
 }
 
-/// A candidate excluded before any probe ran.
+/// The traits of the built-in driver `id`.
+fn traits_of(id: &str) -> super::driver::DriverTraits {
+    match id {
+        "builtin" => super::builtin::TRAITS,
+        "codex" | "claude-code" => super::drivers::PINNED_REVIEW,
+        _ => panic!("{id} is no built-in driver"),
+    }
+}
+
+/// The mode a candidate asked to only read, or not, at full access, records.
+fn plan_mode(plan: bool) -> serde_json::Value {
+    let interaction = if plan { InteractionMode::Plan } else { InteractionMode::Default };
+    serde_json::to_value(EffectiveMode { interaction, ..Default::default() }).unwrap()
+}
+
+/// A candidate of the built-in driver `id` excluded before any probe ran.
 fn excluded(id: &str, profile_rev: &str, reason: &str, detail: &str) -> serde_json::Value {
+    excluded_as(id, traits_of(id), profile_rev, reason, detail)
+}
+
+/// A candidate of a driver of `traits` excluded before any probe ran; it
+/// asked to only read when its revision is the read-only one.
+fn excluded_as(id: &str, traits: super::driver::DriverTraits, profile_rev: &str, reason: &str, detail: &str) -> serde_json::Value {
     serde_json::json!({
-        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
+        "driver": id, "traits": traits, "mode": plan_mode(profile_rev == "builtin-read-v1"),
         "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
         "version": env!("CARGO_PKG_VERSION"), "profile_rev": profile_rev,
         "available": false, "reason": reason, "detail": detail,
@@ -940,9 +963,12 @@ fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion:
 /// route of `capture_router` names the same model, and no checkout is pinned.
 fn builtin_admitted(read_only: bool, approve_writes: bool, workspace: &Path) -> serde_json::Value {
     let model = serde_json::json!({"provider": "openai", "model": "capture"});
-    let identity = serde_json::json!([crate::features::standard_snapshot().digest, null, model, read_only, approve_writes, workspace, null]);
+    let interaction = if read_only { InteractionMode::Plan } else { InteractionMode::Default };
+    let requested = approve_writes.then_some(RuntimeMode::ApprovalRequired);
+    let mode = EffectiveMode { runtime: requested.unwrap_or(RuntimeMode::FullAccess), interaction, requested, fallback: false };
+    let identity = serde_json::json!([crate::features::standard_snapshot().digest, null, model, mode.interaction, mode.runtime, workspace, null]);
     serde_json::json!({
-        "capabilities": {"read_only": read_only, "controlled_writes": !read_only, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false},
+        "driver": "builtin", "traits": super::builtin::TRAITS, "mode": mode,
         "checkout_revision": null, "model": model, "profile": null, "profile_id": "builtin",
         "version": env!("CARGO_PKG_VERSION"), "profile_rev": blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
         "available": true, "reason": null, "detail": null,
@@ -953,7 +979,7 @@ fn builtin_admitted(read_only: bool, approve_writes: bool, workspace: &Path) -> 
 /// process started.
 fn no_checkout(id: &str, version: &str) -> serde_json::Value {
     serde_json::json!({
-        "capabilities": {"read_only": false, "controlled_writes": false, "interrupt": false, "native_resume": false, "hard_model_budget": false, "pinned_git_reads": false},
+        "driver": id, "traits": traits_of(id), "mode": plan_mode(true),
         "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
         "version": version, "profile_rev": "",
         "available": false, "reason": "unavailable", "detail": "a fixed readable Git checkout is required",
@@ -980,7 +1006,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
 
     // A read-only review of a directory that is no Git checkout: the builtin
     // has no baseline to pin, and each reviewer's probe finds no checkout.
-    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = routed(dir.path(), false, &[]).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
@@ -1042,11 +1068,11 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
         excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
     ]);
     let no_mutation = "a read-only reviewer cannot provide the required coding Work mutation and evidence";
-    let read_checkout = HarnessSelection { read_only: true, ..checkout };
+    let read_checkout = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..checkout };
     let decision = harness.registry.evaluate(&read_checkout, round_asks(Some(&root), true, false, Some(coding))).await;
     assert_eq!(recorded(&decision), ["builtin", "claude-code", "codex"].map(|id| excluded(id, "builtin-read-v1", "scope_unavailable", no_mutation)));
 
-    let review = HarnessSelection { read_only: true, ..Default::default() };
+    let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
     let grants = "review and artifact grants are required";
     let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, Some(grants))).await;
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
@@ -1069,7 +1095,7 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
         no_checkout("codex", "codex-app-server/0.167.2"),
     ]);
 
-    let rootless = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let rootless = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let unresolved = "checkout does not resolve inside the authorized root";
     let decision = harness.registry.evaluate(&rootless, round_asks(None, false, false, None)).await;
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
@@ -1096,7 +1122,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
     assert_eq!(recorded(&decision), ids.map(|id| excluded(id, "builtin-v1", "workspace_unavailable", unresolved)));
 
-    let read_only = HarnessSelection { read_only: true, ..Default::default() };
+    let read_only = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
     let decision = harness.registry.evaluate(&read_only, chat_asks(false, None)).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(true, false, &root),
@@ -1113,7 +1139,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
         excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
         excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
     ]);
-    let approved = HarnessSelection { approve_writes: true, ..narrower };
+    let approved = HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..narrower };
     let decision = harness.registry.evaluate(&approved, chat_asks(false, None)).await;
     assert_eq!(recorded(&decision)[0], builtin_admitted(false, true, &root.join("review")));
 
@@ -1124,7 +1150,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
         excluded("claude-code", "builtin-v1", "insufficient_isolation", review_only),
         excluded("codex", "builtin-v1", "insufficient_isolation", review_only),
     ]);
-    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = harness.registry.evaluate(&review, chat_asks(false, Some(unsupported))).await;
     assert_eq!(recorded(&decision), [
@@ -1196,7 +1222,7 @@ impl super::HarnessDriver for DeclaredDriver {
 /// both ids are kept from custom profiles.
 #[tokio::test]
 async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
-    use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
+    use super::driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed};
     use serde_json::json;
     let reviewer = DriverTraits {
         in_process: false,
@@ -1205,6 +1231,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
         input: DriverInputKind::DisclosedText,
         workspace: WorkspaceNeed::PinnedCheckout,
         resumes_native_thread: true,
+        modes: DriverModes::PlanOnly,
     };
     let local = DriverTraits {
         in_process: true,
@@ -1213,12 +1240,14 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
         input: DriverInputKind::SessionWindow,
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: false,
+        modes: super::builtin::TRAITS.modes,
     };
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
         vec![Arc::new(DeclaredDriver { id: "declared-local", traits: local }), Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })]
     };
-    let probed = |id: &str, capabilities: serde_json::Value| json!({
-        "capabilities": capabilities, "checkout_revision": "declared-commit", "model": null, "profile": null,
+    let probed = |id: &str, traits: DriverTraits, plan: bool| json!({
+        "driver": id, "traits": traits, "mode": plan_mode(plan),
+        "checkout_revision": "declared-commit", "model": null, "profile": null,
         "profile_id": id, "version": "declared-1", "profile_rev": format!("{id}-rev"),
         "available": true, "reason": null, "detail": null,
     });
@@ -1227,23 +1256,23 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
     let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
     let review_only = "external review needs a read-only grant for an explicit checkout";
     assert_eq!(recorded(&chat)[1..], [
-        probed("declared-local", json!({"read_only": false, "controlled_writes": true, "interrupt": true, "native_resume": true, "hard_model_budget": true, "pinned_git_reads": false})),
-        excluded("declared-review", "builtin-v1", "insufficient_isolation", review_only),
+        probed("declared-local", local, false),
+        excluded_as("declared-review", reviewer, "builtin-v1", "insufficient_isolation", review_only),
     ]);
 
-    let review = HarnessSelection { read_only: true, workspace: Some("review".into()), ..Default::default() };
+    let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("declared-review"), "eligible_profile"));
     assert_eq!(recorded(&decision)[1..], [
-        excluded("declared-local", "builtin-read-v1", "insufficient_isolation", no_baseline),
-        probed("declared-review", json!({"read_only": true, "controlled_writes": false, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": true})),
+        excluded_as("declared-local", local, "builtin-read-v1", "insufficient_isolation", no_baseline),
+        probed("declared-review", reviewer, true),
     ]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
     let harness = routed_over(dir.path(), true, declared(), &[]);
     let decision = harness.candidates(&review).await;
-    assert_eq!(recorded(&decision)[2], excluded("declared-review", "builtin-read-v1", "budget_unenforceable", unenforceable));
+    assert_eq!(recorded(&decision)[2], excluded_as("declared-review", reviewer, "builtin-read-v1", "budget_unenforceable", unenforceable));
     for id in ["declared-local", "declared-review"] {
         let profile = serde_json::from_value(json!({"id": id, "revision": 0})).unwrap();
         assert_eq!(harness.save_profile(profile).unwrap_err().to_string(), "invalid custom profile id", "{id}");
@@ -1258,7 +1287,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
 /// explicit checkout.
 #[tokio::test]
 async fn routing_reads_each_declared_trait_on_its_own() {
-    use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
+    use super::driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed};
     use serde_json::json;
     let unmetered = DriverTraits {
         in_process: true,
@@ -1267,6 +1296,7 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         input: DriverInputKind::SessionWindow,
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: false,
+        modes: super::builtin::TRAITS.modes,
     };
     let open_review = DriverTraits {
         in_process: false,
@@ -1275,47 +1305,49 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         input: DriverInputKind::DisclosedText,
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: true,
+        modes: DriverModes::PlanOnly,
     };
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
         vec![Arc::new(DeclaredDriver { id: "declared-open-review", traits: open_review }), Arc::new(DeclaredDriver { id: "declared-unmetered", traits: unmetered })]
     };
-    let probed = |id: &str, read_only: bool, controlled_writes: bool| json!({
-        "capabilities": {"read_only": read_only, "controlled_writes": controlled_writes, "interrupt": true, "native_resume": true, "hard_model_budget": false, "pinned_git_reads": false},
+    let probed = |id: &str, traits: DriverTraits, plan: bool| json!({
+        "driver": id, "traits": traits, "mode": plan_mode(plan),
         "checkout_revision": "declared-commit", "model": null, "profile": null,
         "profile_id": id, "version": "declared-1", "profile_rev": format!("{id}-rev"),
         "available": true, "reason": null, "detail": null,
     });
     let dir = tempfile::tempdir().unwrap();
-    let ungated = "the host cannot gate the writes of a driver outside the daemon";
+    let ungated = "this driver runs only in plan";
     let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
     assert_eq!(recorded(&chat)[1..], [
-        excluded("declared-open-review", "builtin-v1", "insufficient_isolation", ungated),
-        probed("declared-unmetered", false, true),
+        excluded_as("declared-open-review", open_review, "builtin-v1", "insufficient_isolation", ungated),
+        probed("declared-unmetered", unmetered, false),
     ]);
-    let read_only = HarnessSelection { read_only: true, ..Default::default() };
+    let read_only = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
     let review = routed_over(dir.path(), false, declared(), &[]).candidates(&read_only).await;
-    assert_eq!(recorded(&review)[1..], [probed("declared-open-review", true, false), probed("declared-unmetered", true, false)]);
+    assert_eq!(recorded(&review)[1..], [probed("declared-open-review", open_review, true), probed("declared-unmetered", unmetered, true)]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
     let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&HarnessSelection::default()).await;
     assert_eq!(recorded(&budgeted)[1..], [
-        excluded("declared-open-review", "builtin-v1", "insufficient_isolation", ungated),
-        excluded("declared-unmetered", "builtin-v1", "budget_unenforceable", unenforceable),
+        excluded_as("declared-open-review", open_review, "builtin-v1", "insufficient_isolation", ungated),
+        excluded_as("declared-unmetered", unmetered, "builtin-v1", "budget_unenforceable", unenforceable),
     ]);
     let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&read_only).await;
     assert_eq!(recorded(&budgeted)[1..], [
-        excluded("declared-open-review", "builtin-read-v1", "budget_unenforceable", unenforceable),
-        excluded("declared-unmetered", "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded_as("declared-open-review", open_review, "builtin-read-v1", "budget_unenforceable", unenforceable),
+        excluded_as("declared-unmetered", unmetered, "builtin-read-v1", "budget_unenforceable", unenforceable),
     ]);
 }
 
 /// The registry refuses a driver, the builtin, an enabled or a disabled one,
 /// whose traits disagree on where it runs: in the daemon but given only
 /// disclosed text or continuing a native thread; outside it but given the
-/// session window or metered by the daemon.
+/// session window, metered by the daemon or running beyond plan; or reading
+/// a pinned checkout beyond plan.
 #[test]
 fn the_registry_refuses_a_driver_whose_traits_disagree() {
-    use super::driver::{DriverInputKind, DriverTraits};
+    use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
     let (local, remote) = (super::builtin::TRAITS, super::drivers::PINNED_REVIEW);
     let driver = |id: &'static str, traits: DriverTraits| -> Arc<dyn super::HarnessDriver> { Arc::new(DeclaredDriver { id, traits }) };
     let refused = |result: anyhow::Result<super::Drivers>| result.err().expect("contradictory traits were accepted").to_string();
@@ -1324,6 +1356,8 @@ fn the_registry_refuses_a_driver_whose_traits_disagree() {
         (DriverTraits { resumes_native_thread: true, ..local }, "harness driver odd runs in the daemon, so it has no native thread to resume"),
         (DriverTraits { input: DriverInputKind::SessionWindow, ..remote }, "harness driver odd must read the session window exactly when it runs in the daemon"),
         (DriverTraits { meters_model_calls: true, ..remote }, "harness driver odd runs outside the daemon, so no daemon meter sees its model calls"),
+        (DriverTraits { modes: local.modes, ..remote }, "harness driver odd runs outside the daemon, where the host cannot gate its writes, so it runs only in plan"),
+        (DriverTraits { workspace: WorkspaceNeed::PinnedCheckout, ..local }, "harness driver odd reads a pinned checkout, so it runs only in plan"),
     ];
     for (traits, reason) in contradictions {
         assert_eq!(refused(super::Drivers::new(driver("odd", traits), [], &[])), reason);
@@ -1355,7 +1389,7 @@ async fn fake_turn(
 ) -> (Arc<crate::runtime::chat_runtime::SessionAgent>, crate::runtime::chat_runtime::PreparedChatTurn) {
     let session = f.sessions.try_create_session(session).await.unwrap();
     let mut prepared = session.prepare_turn_with_attachments(asked, vec![ChatContentPart::text(asked)], Vec::new());
-    let selection = HarnessSelection { fixed: Some("fake".into()), read_only: true, workspace: workspace.map(Path::to_owned), ..Default::default() };
+    let selection = HarnessSelection { fixed: Some("fake".into()), interaction_mode: Some(InteractionMode::Plan), workspace: workspace.map(Path::to_owned), ..Default::default() };
     prepared.bind_harness(selection);
     (session, prepared)
 }

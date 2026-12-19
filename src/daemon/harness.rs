@@ -58,8 +58,7 @@ pub struct HarnessRunView {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HarnessGrantView {
-    pub read_only: bool,
-    pub approve_writes: bool,
+    pub mode: miumiu_contracts::permission::EffectiveMode,
     pub disclose_history: bool,
     pub disclose_standing_orders: bool,
     pub checkout_revision: Option<String>,
@@ -86,8 +85,7 @@ impl HarnessRunView {
             result.phase = serde_json::from_value(serde_json::to_value(a.phase)?)?;
             result.decision = Some(a.decision);
             result.grants = Some(HarnessGrantView {
-                read_only: a.scope.read_only,
-                approve_writes: a.scope.approve_writes,
+                mode: a.scope.mode,
                 disclose_history: a.scope.disclose_history,
                 disclose_standing_orders: a.scope.disclose_standing_orders,
                 checkout_revision: a.scope.checkout_revision,

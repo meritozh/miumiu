@@ -14,7 +14,8 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 
 - **路由优先级**：自动选择按“会话偏好 -> 启用的 `harnessAdvisor` 建议 -> 近期成功记录 -> `builtin` 默认”依次决定；`disabledHarnesses` 可禁用指定外部适配器。
 - **披露给外部 agent 的内容**：外部适配器只拿到本轮问题与工作区；`--disclose-history` 另外带上最近可见的对话，`--disclose-standing-orders` 带上 standing orders。个人记忆与知识记忆从不发给外部 agent（记忆只在内置驱动的请求里注入）；Work 两样都不披露。
-- **只读审阅与预算门控**：外部适配器用于只读代码审阅；若请求要求的硬预算超出适配器可强制执行的范围，记录阻塞决策而不放行。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
+- **模式**：轮次按运行模式（`approval-required`、`auto-accept-edits`、`auto`、`full-access`）与交互模式（`plan` 只读、`default`）运行，profile 可以给两者设上限。目前只区分两件事：`plan` 即只读（`miumiu harness … --checkout`），`approval-required` 时每个写操作都要审批（`--approve-writes`）；其余模式与不指定时一样，不询问。
+- **只读审阅与预算门控**：外部适配器用于只读代码审阅（只在 `plan` 下运行）；若请求要求的硬预算超出适配器可强制执行的范围，记录阻塞决策而不放行。后续轮次可通过内置 `review_evidence` 工具在源仍可见时查看审阅报告与 Git 摘录。
 - **队列、纠偏、交接与恢复**：
   - 排队的 `Followup` 启动新轮次；`Steer` 可进入下一个符合条件的原生执行步，回执记录消费各输入的确切步次。
   - daemon 重启后，排队但尚未开始的输入不会自动执行：它们被标为已撤回，所在会话收到一条提示，请你按需重新发送。

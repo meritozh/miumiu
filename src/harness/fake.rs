@@ -1,7 +1,7 @@
 //! A scripted harness driver, the fourth adapter of `HarnessDriver`: tests run
 //! attempts through the coordinator on it, with no process behind it.
 use super::{
-    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    driver::{DriverEvent, DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     drivers::NativeBinding,
     ledger::{AttemptKey, AttemptRecord},
     RoutingDecision,
@@ -11,7 +11,7 @@ use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::Notify;
 
 /// Outside the daemon, given the disclosed text, with or without a workspace:
-/// admitted to any read-only turn, observable after a restart.
+/// admitted to any turn in plan, observable after a restart.
 pub(crate) const TRAITS: DriverTraits = DriverTraits {
     in_process: false,
     observable: true,
@@ -19,6 +19,7 @@ pub(crate) const TRAITS: DriverTraits = DriverTraits {
     input: DriverInputKind::DisclosedText,
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: true,
+    modes: DriverModes::PlanOnly,
 };
 
 /// What one attempt on the fake does, in order, and how it ends.

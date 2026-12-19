@@ -71,7 +71,10 @@ impl SpecArgs {
                 .transpose()?,
             harness: crate::harness::HarnessSelection {
                 fixed: self.harness,
-                read_only: self.checkout.is_some(),
+                interaction_mode: self
+                    .checkout
+                    .is_some()
+                    .then_some(miumiu_contracts::permission::InteractionMode::Plan),
                 workspace: self.checkout.map(std::fs::canonicalize).transpose()?,
                 ..Default::default()
             },

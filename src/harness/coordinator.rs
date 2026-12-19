@@ -10,6 +10,7 @@ use super::{
     routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
 };
+use miumiu_contracts::harness::SessionHarness;
 use crate::{
     agent::{
         core::{Agent, AgentTurn},
@@ -31,7 +32,8 @@ use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const PREFERENCES: &str = "runtime.harness_preferences_v1";
+/// Each chat session's `SessionHarness`, by session id.
+const SESSIONS: &str = "runtime.session_harness_v1";
 
 pub struct AttemptCoordinator {
     pub(super) registry: HarnessRouter,
@@ -166,23 +168,28 @@ impl AttemptCoordinator {
 
     pub fn ledger(&self) -> &AttemptLedger { &self.ledger }
 
-    pub fn preference(&self, session: &str) -> Result<Option<String>> {
+    /// The chat session's own harness settings.
+    pub fn session_harness(&self, session: &str) -> Result<SessionHarness> {
         self.store.assert_chat_session(session)?;
-        self.store
-            .state()
-            .get(PREFERENCES, session)?
-            .map(|entry| serde_json::from_value(entry.value))
-            .transpose()
-            .map(Option::flatten)
-            .map_err(Into::into)
+        Ok(match self.store.state().get(SESSIONS, session)? {
+            Some(entry) => serde_json::from_value(entry.value)?,
+            None => SessionHarness::default(),
+        })
     }
 
+    pub fn preference(&self, session: &str) -> Result<Option<String>> {
+        Ok(self.session_harness(session)?.preference)
+    }
+
+    /// Sets the profile routing prefers for `session`, keeping its other
+    /// settings.
     pub fn set_preference(&self, session: &str, profile: Option<&str>) -> Result<()> {
-        self.store.assert_chat_session(session)?;
+        let mut settings = self.session_harness(session)?;
         if let Some(id) = profile {
             ensure!(self.known(id)?, "unknown harness profile");
         }
-        self.store.state().put(PREFERENCES, session, json!(profile))?;
+        settings.preference = profile.map(str::to_owned);
+        self.store.state().put(SESSIONS, session, serde_json::to_value(settings)?)?;
         Ok(())
     }
 
@@ -284,8 +291,7 @@ impl AttemptCoordinator {
             });
             let inherited = prior.as_ref().map(|a| AttemptScope::after(self, a)).transpose()?;
             if let Some(grant) = &inherited {
-                req.selection.read_only |= grant.read_only;
-                req.selection.approve_writes |= grant.approve_writes;
+                super::routing::ask_within(&mut req.selection, &grant.mode);
             }
             let agent_budget = req.agent.run_budget();
             let hard_budget = hard_budget

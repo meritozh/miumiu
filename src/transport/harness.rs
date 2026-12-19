@@ -11,6 +11,7 @@ use crate::{
     memory::paths::RuntimePaths,
 };
 use anyhow::Context;
+use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -20,10 +21,10 @@ pub struct SelectionArgs {
     /// Require this exact profile, or omit for automatic routing.
     #[arg(long)]
     profile: Option<String>,
-    /// Explicitly authorize a read-only review in this checkout.
+    /// Explicitly authorize a read-only review (plan mode) in this checkout.
     #[arg(long)]
     checkout: Option<PathBuf>,
-    /// Require per-action approval for writes.
+    /// Require per-action approval for writes (approval-required mode).
     #[arg(long)]
     approve_writes: bool,
     /// Include currently visible and authorized conversation history.
@@ -37,9 +38,9 @@ impl SelectionArgs {
     fn selection(self) -> HarnessSelection {
         HarnessSelection {
             fixed: self.profile,
-            read_only: self.checkout.is_some(),
+            interaction_mode: self.checkout.is_some().then_some(InteractionMode::Plan),
             workspace: self.checkout,
-            approve_writes: self.approve_writes,
+            runtime_mode: self.approve_writes.then_some(RuntimeMode::ApprovalRequired),
             disclose_history: self.disclose_history,
             disclose_standing_orders: self.disclose_standing_orders,
             ..Default::default()

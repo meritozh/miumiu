@@ -2,7 +2,7 @@
 //! session's window, through the host's tool gates (`NativeAttempt`). Every
 //! custom profile configures it.
 use super::{
-    driver::{DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    driver::{DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, OutcomeProjection},
     native::NativeAttempt,
     routing::BUILTIN,
@@ -18,9 +18,12 @@ use crate::{
     runtime::conversation::{ConversationItemContent, ConversationStatus},
 };
 use anyhow::{bail, ensure, Context, Result};
+use miumiu_contracts::permission::{InteractionMode, RuntimeMode, RuntimeModes};
 use serde_json::json;
 use std::sync::Arc;
 
+/// In the daemon, metered, in the session's window. It has no reviewer of its
+/// own to decide for the owner, so it runs no `auto`.
 pub(super) const TRAITS: DriverTraits = DriverTraits {
     in_process: true,
     observable: false,
@@ -28,11 +31,12 @@ pub(super) const TRAITS: DriverTraits = DriverTraits {
     input: DriverInputKind::SessionWindow,
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: false,
+    modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::AutoAcceptEdits, RuntimeMode::FullAccess])),
 };
 
 /// The profile revision a candidate records before any probe admitted it.
-pub(super) fn unprobed_revision(read_only: bool) -> &'static str {
-    if read_only {
+pub(super) fn unprobed_revision(plan: bool) -> &'static str {
+    if plan {
         "builtin-read-v1"
     } else {
         "builtin-v1"
@@ -88,6 +92,7 @@ impl HarnessDriver for BuiltinDriver {
     }
 
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
+        let plan = target.mode.interaction == InteractionMode::Plan;
         let pinned = target.profile.and_then(|p| p.model.as_ref());
         let model = match resolve_model(&self.models, pinned, target.is_work) {
             Ok(model) => model,
@@ -96,19 +101,19 @@ impl HarnessDriver for BuiltinDriver {
                     available: false,
                     reason: Some(error.to_string()),
                     version: env!("CARGO_PKG_VERSION").into(),
-                    profile_rev: unprobed_revision(target.read_only).into(),
+                    profile_rev: unprobed_revision(plan).into(),
                     checkout_rev: None,
                     model: None,
                 }
             }
         };
-        let checkout_rev = target.read_only.then(|| target.pinned_checkout.map(str::to_owned)).flatten();
+        let checkout_rev = plan.then(|| target.pinned_checkout.map(str::to_owned)).flatten();
         let identity = json!([
             self.feature_digest,
             target.profile,
             model,
-            target.read_only,
-            target.approve_writes,
+            target.mode.interaction,
+            target.mode.runtime,
             target.workspace,
             checkout_rev
         ]);
@@ -133,7 +138,10 @@ impl HarnessDriver for BuiltinDriver {
             .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        let (read_only, approve_writes) = (grant.read_only, grant.approve_writes);
+        // Every write asks under approval-required; any other runtime mode
+        // asks none.
+        let read_only = grant.mode.interaction == InteractionMode::Plan;
+        let approve_writes = grant.mode.runtime == RuntimeMode::ApprovalRequired;
         let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
             match &req.round {
                 Some(round) => {

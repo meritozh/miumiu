@@ -8,7 +8,7 @@ use super::{
     HarnessProfile, ModelBinding, RoutingDecision,
 };
 use anyhow::{ensure, Result};
-use miumiu_contracts::harness::NativeBinding;
+use miumiu_contracts::{harness::NativeBinding, permission::EffectiveMode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -17,77 +17,42 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// What a driver is, as far as routing, dispatch and recovery depend on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DriverTraits {
-    /// Runs inside the daemon and writes the turn's history as it goes. An
-    /// attempt it failed while still dispatching had no effect; a restart
-    /// leaves nothing of it running.
-    pub in_process: bool,
-    /// Can tell after a restart what became of an attempt it accepted.
-    pub observable: bool,
-    /// Every model call it makes passes the daemon's meter, so it can keep a
-    /// hard token or call budget.
-    pub meters_model_calls: bool,
-    /// What it is given of the turn.
-    pub input: DriverInputKind,
-    /// What it needs of the turn's workspace.
-    pub workspace: WorkspaceNeed,
-    /// Can continue the native thread the session's last attempt left.
-    pub resumes_native_thread: bool,
-}
+pub(crate) use miumiu_contracts::harness::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed};
 
-impl DriverTraits {
-    /// Whether the driver may run only under a read-only grant: the host
-    /// cannot gate the writes of a process it does not run, and a pinned
-    /// checkout is only read.
-    pub(crate) fn needs_read_only(&self) -> bool {
-        !self.in_process || self.workspace == WorkspaceNeed::PinnedCheckout
-    }
-
-    /// Refuses traits that disagree on where the driver runs. An in-process
-    /// driver writes the turn's history as it goes, which only the session
-    /// window lets it do, and no driver outside the daemon can be handed the
-    /// session's agent; only the disclosed text carries a native thread to
-    /// continue; and no daemon meter sees the model calls of a process
-    /// outside it. The coordinator hands a driver its input by `input` but
-    /// tells by `in_process` whether a failed dispatch had an effect and
-    /// whether a restart left the attempt running, so traits that disagree
-    /// would misjudge either without a word.
-    fn check(&self, id: &str) -> Result<()> {
-        ensure!(
-            self.in_process == (self.input == DriverInputKind::SessionWindow),
-            "harness driver {id} must read the session window exactly when it runs in the daemon"
-        );
-        ensure!(
-            !(self.in_process && self.resumes_native_thread),
-            "harness driver {id} runs in the daemon, so it has no native thread to resume"
-        );
-        ensure!(
-            self.in_process || !self.meters_model_calls,
-            "harness driver {id} runs outside the daemon, so no daemon meter sees its model calls"
-        );
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DriverInputKind {
-    /// The session itself: its history, the host's tools and the caller's
-    /// prefixes.
-    SessionWindow,
-    /// Only a package of text the host disclosed, under the sources that
-    /// authorize it.
-    DisclosedText,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkspaceNeed {
-    /// Runs with or without one.
-    Optional,
-    /// Only reads a fixed Git commit of an explicit workspace, so it never
-    /// writes.
-    PinnedCheckout,
+/// Refuses traits that disagree on where the driver runs. An in-process
+/// driver writes the turn's history as it goes, which only the session
+/// window lets it do, and no driver outside the daemon can be handed the
+/// session's agent; only the disclosed text carries a native thread to
+/// continue; and no daemon meter sees the model calls of a process outside
+/// it. The coordinator hands a driver its input by `input` but tells by
+/// `in_process` whether a failed dispatch had an effect and whether a
+/// restart left the attempt running, so traits that disagree would misjudge
+/// either without a word. A driver that reads a pinned checkout never
+/// writes, and the host cannot gate the writes of a process it does not
+/// run, so either runs only in plan.
+fn check(id: &str, traits: &DriverTraits) -> Result<()> {
+    ensure!(
+        traits.in_process == (traits.input == DriverInputKind::SessionWindow),
+        "harness driver {id} must read the session window exactly when it runs in the daemon"
+    );
+    ensure!(
+        !(traits.in_process && traits.resumes_native_thread),
+        "harness driver {id} runs in the daemon, so it has no native thread to resume"
+    );
+    ensure!(
+        traits.in_process || !traits.meters_model_calls,
+        "harness driver {id} runs outside the daemon, so no daemon meter sees its model calls"
+    );
+    let plan_only = traits.modes == DriverModes::PlanOnly;
+    ensure!(
+        traits.in_process || plan_only,
+        "harness driver {id} runs outside the daemon, where the host cannot gate its writes, so it runs only in plan"
+    );
+    ensure!(
+        traits.workspace != WorkspaceNeed::PinnedCheckout || plan_only,
+        "harness driver {id} reads a pinned checkout, so it runs only in plan"
+    );
+    Ok(())
 }
 
 /// The candidate routing asks a driver about.
@@ -95,8 +60,8 @@ pub(crate) struct ProbeTarget<'a> {
     pub profile: Option<&'a HarnessProfile>,
     pub workspace: Option<&'a Path>,
     pub is_work: bool,
-    pub read_only: bool,
-    pub approve_writes: bool,
+    /// The mode the candidate's attempt would run at.
+    pub mode: EffectiveMode,
     /// The commit of `workspace` the host pinned for a read-only review.
     pub pinned_checkout: Option<&'a str>,
 }
@@ -219,12 +184,12 @@ impl Drivers {
         others: impl IntoIterator<Item = Arc<dyn HarnessDriver>>,
         disabled: &[String],
     ) -> Result<Self> {
-        builtin.traits().check(builtin.id())?;
+        check(builtin.id(), builtin.traits())?;
         let mut reserved = BTreeSet::from([builtin.id().to_owned()]);
         let mut enabled = BTreeMap::new();
         for driver in others {
             let id = driver.id().to_owned();
-            driver.traits().check(&id)?;
+            check(&id, driver.traits())?;
             ensure!(reserved.insert(id.clone()), "two harness drivers share the id {id}");
             if !disabled.contains(&id) {
                 enabled.insert(id, driver);

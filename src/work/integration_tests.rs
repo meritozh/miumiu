@@ -10,6 +10,18 @@ use crate::llm::providers::mock::{MockModel, MockStreamEvent};
 use miumiu_contracts::model::{ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream};
 use std::{path::PathBuf, sync::atomic::{AtomicUsize, Ordering}, time::Duration};
 
+/// The grant dispatch fixes for a read-only reviewer outside the daemon.
+fn reviewer_scope() -> crate::harness::ledger::AttemptScope {
+    use crate::harness::ledger::{AttemptEffects, AttemptScope, RestartPolicy};
+    use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
+    AttemptScope {
+        mode: EffectiveMode { interaction: InteractionMode::Plan, ..Default::default() },
+        restart: RestartPolicy { in_process: false, observable: true, effects: AttemptEffects::ReadOnly },
+        unmetered: true,
+        ..Default::default()
+    }
+}
+
 pub(super) fn features() -> FeatureSnapshot {
     crate::features::research_profile().snapshot().unwrap()
 }
@@ -476,7 +488,7 @@ fn git_checkout_request(f: &Fixture) -> (PathBuf, String, WorkCreateRequest) {
     std::fs::write(repo.join("value.txt"), "edited text\n").unwrap();
     let mut req = create_request(f);
     req.spec.directories = vec![repo.clone()];
-    (req.spec.harness.workspace, req.spec.harness.read_only) = (Some(repo.clone()), true);
+    (req.spec.harness.workspace, req.spec.harness.interaction_mode) = (Some(repo.clone()), Some(miumiu_contracts::permission::InteractionMode::Plan));
     (repo, commit, req)
 }
 
@@ -569,7 +581,7 @@ async fn an_external_answer_on_a_git_checkout_reaches_its_round_as_the_report() 
         workspace: Some(repo.clone()),
         profile_rev: None,
     };
-    let scope = AttemptScope { external_driver: true, read_only: true, checkout_revision: Some(commit.clone()), workspace: Some(repo.clone()), ..Default::default() };
+    let scope = AttemptScope { checkout_revision: Some(commit.clone()), workspace: Some(repo.clone()), ..reviewer_scope() };
     let attempt = super::execution_tests::ledger(&f).dispatch(&input.run, None, decision, scope).unwrap();
 
     let [(requirement, _)] = input.requirements.iter().collect::<Vec<_>>()[..] else { panic!("{:?}", input.requirements) };
@@ -677,7 +689,7 @@ async fn a_recovered_answer_settles_only_on_the_checkout_its_reopened_owner_cove
             workspace: Some(workspace.clone()),
             profile_rev: Some("fake-rev".into()),
         };
-        let scope = AttemptScope { external_driver: true, read_only: true, checkout_revision: Some(commit.clone()), workspace: Some(workspace), ..Default::default() };
+        let scope = AttemptScope { checkout_revision: Some(commit.clone()), workspace: Some(workspace), ..reviewer_scope() };
         let ledger = super::execution_tests::ledger(&f);
         let attempt = ledger.dispatch(&input.run, None, decision.clone(), scope).unwrap();
         ledger.accepted(&attempt.key, Some(FakeDriver::binding(&attempt.key, &decision))).unwrap();

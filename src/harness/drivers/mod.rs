@@ -11,7 +11,7 @@ pub(crate) use claude::ClaudeSdkDriver;
 pub(crate) use codex::{CodexDriver, CodexInstall};
 
 use super::{
-    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
+    driver::{DriverEvent, DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::AttemptRecord,
 };
 use anyhow::{ensure, Context, Result};
@@ -29,8 +29,8 @@ use tokio_util::sync::CancellationToken;
 pub use miumiu_contracts::harness::NativeBinding;
 
 /// Both reviewers: out of the daemon, unmetered, given the disclosed text,
-/// reading only the pinned commit, observable and resumable through their
-/// native thread.
+/// reading only the pinned commit (so only in plan), observable and
+/// resumable through their native thread.
 pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
     in_process: false,
     observable: true,
@@ -38,6 +38,7 @@ pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
     input: DriverInputKind::DisclosedText,
     workspace: WorkspaceNeed::PinnedCheckout,
     resumes_native_thread: true,
+    modes: DriverModes::PlanOnly,
 };
 
 pub(super) async fn emit(

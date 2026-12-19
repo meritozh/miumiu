@@ -1,5 +1,8 @@
-//! Harness selection, capabilities and versioned profile descriptions.
-use crate::llm::RouteConfig;
+//! Harness selection, driver traits and versioned profile descriptions.
+use crate::{
+    llm::RouteConfig,
+    permission::{EffectiveMode, InteractionMode, RuntimeMode, RuntimeModes},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -26,10 +29,12 @@ impl ModelBinding {
 pub struct HarnessProfile {
     pub id: String,
     pub revision: u64,
+    /// The most this profile runs at; none caps nothing.
     #[serde(default)]
-    pub read_only: bool,
+    pub runtime_mode: Option<RuntimeMode>,
+    /// `Plan` keeps every attempt of this profile to reads.
     #[serde(default)]
-    pub approve_writes: bool,
+    pub interaction_mode: InteractionMode,
     #[serde(default)]
     pub model: Option<ModelBinding>,
     /// None inherits the current authorized tools. An explicit empty set grants none.
@@ -48,8 +53,10 @@ pub const BUILTIN: &str = "builtin";
 pub struct HarnessSelection {
     pub fixed: Option<String>,
     pub preference: Option<String>,
-    pub read_only: bool,
-    pub approve_writes: bool,
+    /// The runtime mode the turn asks for; none takes the default.
+    pub runtime_mode: Option<RuntimeMode>,
+    /// The interaction mode the turn asks for; none takes the default.
+    pub interaction_mode: Option<InteractionMode>,
     pub disclose_history: bool,
     /// Let an external agent see the owner's standing orders. Personal
     /// memories are never disclosed to one.
@@ -61,21 +68,84 @@ impl HarnessSelection {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
     }
+
+    /// Whether the turn asks to only read.
+    pub fn asks_plan(&self) -> bool {
+        self.interaction_mode == Some(InteractionMode::Plan)
+    }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub read_only: bool,
-    pub controlled_writes: bool,
-    pub interrupt: bool,
-    pub native_resume: bool,
-    pub hard_model_budget: bool,
-    pub pinned_git_reads: bool,
+/// A session's own harness settings; a topic follows its session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionHarness {
+    /// The profile automatic routing prefers for the session.
+    pub preference: Option<String>,
+    pub runtime_mode: Option<RuntimeMode>,
+    pub interaction_mode: Option<InteractionMode>,
 }
+
+/// What a driver is, as far as routing, dispatch and recovery depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverTraits {
+    /// Runs inside the daemon and writes the turn's history as it goes. An
+    /// attempt it failed while still dispatching had no effect; a restart
+    /// leaves nothing of it running.
+    pub in_process: bool,
+    /// Can tell after a restart what became of an attempt it accepted.
+    pub observable: bool,
+    /// Every model call it makes passes the daemon's meter, so it can keep a
+    /// hard token or call budget.
+    pub meters_model_calls: bool,
+    /// What it is given of the turn.
+    pub input: DriverInputKind,
+    /// What it needs of the turn's workspace.
+    pub workspace: WorkspaceNeed,
+    /// Can continue the native thread the session's last attempt left.
+    pub resumes_native_thread: bool,
+    /// The modes it runs attempts at.
+    pub modes: DriverModes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverInputKind {
+    /// The session itself: its history, the host's tools and the caller's
+    /// prefixes.
+    SessionWindow,
+    /// Only a package of text the host disclosed, under the sources that
+    /// authorize it.
+    DisclosedText,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceNeed {
+    /// Runs with or without one.
+    Optional,
+    /// Only reads a fixed Git commit of an explicit workspace, so it never
+    /// writes.
+    PinnedCheckout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverModes {
+    /// Only reads: every attempt it runs is in plan.
+    PlanOnly,
+    /// Runs attempts in either interaction mode, at these runtime modes.
+    Runtime(RuntimeModes),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
-    #[serde(default)]
-    pub capabilities: Capabilities,
+    /// The driver that runs this profile: the driver of that id, or the
+    /// builtin for a custom profile.
+    pub driver: String,
+    pub traits: DriverTraits,
+    /// The mode an attempt on this candidate runs at: what the turn asked,
+    /// within the profile's ceilings.
+    pub mode: EffectiveMode,
     #[serde(default)]
     pub checkout_revision: Option<String>,
     #[serde(default)]
@@ -111,4 +181,36 @@ pub struct NativeBinding {
     pub turn_id: String,
     pub profile_rev: String,
     pub storage_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A turn and a profile name their modes; the flags the modes replaced
+    /// are refused.
+    #[test]
+    fn selections_and_profiles_name_modes_and_refuse_the_old_flags() {
+        let selection: HarnessSelection =
+            serde_json::from_value(json!({"runtime_mode": "approval-required", "interaction_mode": "plan"})).unwrap();
+        assert_eq!(
+            (selection.runtime_mode, selection.interaction_mode, selection.asks_plan()),
+            (Some(RuntimeMode::ApprovalRequired), Some(InteractionMode::Plan), true)
+        );
+        for old in ["read_only", "approve_writes"] {
+            assert!(serde_json::from_value::<HarnessSelection>(json!({old: true})).is_err(), "{old}");
+            assert!(serde_json::from_value::<HarnessProfile>(json!({"id": "p", "revision": 0, old: true})).is_err(), "{old}");
+        }
+        let profile: HarnessProfile = serde_json::from_value(json!({"id": "p", "revision": 0})).unwrap();
+        assert_eq!((profile.runtime_mode, profile.interaction_mode), (None, InteractionMode::Default));
+    }
+
+    #[test]
+    fn driver_modes_keep_their_wire_shape() {
+        assert_eq!(serde_json::to_value(DriverModes::PlanOnly).unwrap(), json!("plan_only"));
+        let runtime = DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::FullAccess, RuntimeMode::ApprovalRequired]));
+        assert_eq!(serde_json::to_value(runtime).unwrap(), json!({"runtime": ["approval-required", "full-access"]}));
+        assert_eq!(serde_json::from_value::<DriverModes>(json!({"runtime": ["full-access", "approval-required"]})).unwrap(), runtime);
+    }
 }

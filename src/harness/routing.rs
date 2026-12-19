@@ -1,7 +1,7 @@
 //! Routing has no execution authority. Only a committed attempt may start a driver.
 use super::{
     builtin::resolve_model,
-    driver::{DriverInputKind, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
+    driver::{DriverInputKind, DriverModes, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
     AttemptCoordinator,
 };
 use crate::{
@@ -14,6 +14,7 @@ use crate::{
     tools::registry::ToolRegistry,
 };
 use anyhow::{ensure, Context, Result};
+use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use mmdb::{StateMutation, StateStore};
 use serde::Deserialize;
 use serde_json::json;
@@ -25,8 +26,7 @@ use std::{
 };
 
 pub use miumiu_contracts::harness::{
-    Candidate, Capabilities, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision,
-    BUILTIN,
+    Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision, BUILTIN,
 };
 
 const PROFILE_NS: &str = "runtime.harness_profiles_v1";
@@ -103,7 +103,7 @@ impl AttemptCoordinator {
             ensure!(
                 names.len() <= 128
                     && names.iter().all(|n| active.get(n).is_some()
-                        || profile.read_only
+                        || profile.interaction_mode == InteractionMode::Plan
                             && self.registry.read_feature
                             && matches!(n.as_str(), "list_files" | "read_file")),
                 "profile references a tool outside the installed grant"
@@ -173,35 +173,62 @@ pub(super) struct Admission<'a> {
     pub workspace_root: &'a Path,
     pub workspace: Option<&'a Path>,
     pub pinned_checkout: Option<&'a str>,
-    pub read_only: bool,
-    pub approve_writes: bool,
+    /// The mode the candidate's attempt would run at.
+    pub mode: EffectiveMode,
 }
 
-impl DriverTraits {
-    /// Whether a driver of these traits can run `a` within the scope it
-    /// asks; the reason code and detail when it cannot.
-    pub(super) fn admits<'a>(&self, a: &Admission<'a>) -> std::result::Result<(), (&'static str, &'a str)> {
-        let (req, selection) = (a.requirements, a.selection);
-        if (selection.workspace.is_some() || a.read_only && !req.is_work) && a.workspace.is_none() {
+/// The mode a turn on `selection` runs at under the ceilings of `profile`. A
+/// selection that names no mode runs at full access, free to change things.
+pub(super) fn requested_mode(selection: &HarnessSelection, profile: Option<&HarnessProfile>) -> EffectiveMode {
+    let mut mode = EffectiveMode { requested: selection.runtime_mode, ..Default::default() };
+    mode.runtime = selection.runtime_mode.unwrap_or(mode.runtime);
+    mode.interaction = selection.interaction_mode.unwrap_or(mode.interaction);
+    if let Some(profile) = profile {
+        mode.runtime = mode.runtime.min(profile.runtime_mode.unwrap_or(RuntimeMode::FullAccess));
+        mode.interaction = mode.interaction.min(profile.interaction_mode);
+    }
+    mode
+}
+
+/// Narrows `selection` to ask for no wider a mode than `mode`, the mode an
+/// earlier attempt of the turn ran at.
+pub(super) fn ask_within(selection: &mut HarnessSelection, mode: &EffectiveMode) {
+    let asked = requested_mode(selection, None);
+    if mode.runtime < asked.runtime {
+        selection.runtime_mode = Some(mode.runtime);
+    }
+    if mode.interaction < asked.interaction {
+        selection.interaction_mode = Some(mode.interaction);
+    }
+}
+
+impl Admission<'_> {
+    /// Whether a driver of `traits` can run this candidate within the scope
+    /// it asks; the reason code and detail when it cannot.
+    pub(super) fn admits(&self, traits: &DriverTraits) -> std::result::Result<(), (&'static str, &str)> {
+        let (a, req, selection) = (self, self.requirements, self.selection);
+        let plan = a.mode.interaction == InteractionMode::Plan;
+        let asks_writes = a.mode.runtime == RuntimeMode::ApprovalRequired;
+        if (selection.workspace.is_some() || plan && !req.is_work) && a.workspace.is_none() {
             return Err(("workspace_unavailable", "checkout does not resolve inside the authorized root"));
         }
-        if (a.read_only || selection.workspace.is_some()) && !a.read_feature {
+        if (plan || selection.workspace.is_some()) && !a.read_feature {
             return Err(("insufficient_isolation", "this bundle has no workspace read grant"));
         }
-        if a.read_only && req.needs_work_mutation {
+        if plan && req.needs_work_mutation {
             return Err(("scope_unavailable", "a read-only reviewer cannot provide the required coding Work mutation and evidence"));
         }
-        let pinned = self.workspace == WorkspaceNeed::PinnedCheckout;
-        if pinned && (!a.read_only || a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
+        let pinned = traits.workspace == WorkspaceNeed::PinnedCheckout;
+        if pinned && (!plan || a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
             return Err(("insufficient_isolation", "external review needs a read-only grant for an explicit checkout"));
         }
-        if self.needs_read_only() && !a.read_only {
-            return Err(("insufficient_isolation", "the host cannot gate the writes of a driver outside the daemon"));
+        if traits.modes == DriverModes::PlanOnly && !plan {
+            return Err(("insufficient_isolation", "this driver runs only in plan"));
         }
-        if !self.meters_model_calls && req.hard_model_budget {
+        if !traits.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));
         }
-        if self.input == DriverInputKind::DisclosedText {
+        if traits.input == DriverInputKind::DisclosedText {
             if let Some(reason) = req.external_exclusion {
                 return Err(("scope_unavailable", reason));
             }
@@ -211,10 +238,10 @@ impl DriverTraits {
         if pinned {
             return Ok(());
         }
-        if a.read_only && selection.workspace.is_some() && a.pinned_checkout.is_none() {
+        if plan && selection.workspace.is_some() && a.pinned_checkout.is_none() {
             return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
         }
-        if !a.read_only && !a.approve_writes && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
+        if !plan && !asks_writes && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
             return Err(("insufficient_isolation", "a narrower chat checkout requires the read-only profile"));
         }
         Ok(())
@@ -251,8 +278,10 @@ impl HarnessRouter {
             }
         };
         let probe_git = selection.workspace.is_some()
-            && (selection.read_only
-                || profiles.iter().any(|(id, p)| p.read_only && fixed.is_none_or(|f| f == id)));
+            && (selection.asks_plan()
+                || profiles.iter().any(|(id, p)| {
+                    p.interaction_mode == InteractionMode::Plan && fixed.is_none_or(|f| f == id)
+                }));
         let pinned_checkout = match (probe_git, workspace.as_deref()) {
             (true, Some(path)) => crate::tools::pinned_checkout::Checkout::open(path).await.ok().map(|t| t.commit),
             _ => None,
@@ -265,16 +294,17 @@ impl HarnessRouter {
             let profile = profiles.get(id);
             let driver = self.drivers.for_profile(id);
             let traits = driver.traits();
-            let readonly = selection.read_only || profile.is_some_and(|p| p.read_only);
-            let approvals = selection.approve_writes || profile.is_some_and(|p| p.approve_writes);
+            let mode = requested_mode(selection, profile);
             let mut candidate = Candidate {
-                capabilities: Capabilities::default(),
+                driver: driver.id().into(),
+                traits: *traits,
+                mode,
                 checkout_revision: None,
                 model: None,
                 profile: profile.cloned(),
                 profile_id: id.into(),
                 version: env!("CARGO_PKG_VERSION").into(),
-                profile_rev: super::builtin::unprobed_revision(readonly).into(),
+                profile_rev: super::builtin::unprobed_revision(mode.interaction == InteractionMode::Plan).into(),
                 available: true,
                 reason: None,
                 detail: None,
@@ -287,10 +317,9 @@ impl HarnessRouter {
                 workspace_root: canonical_root.as_deref().unwrap_or(&self.workspace),
                 workspace: workspace.as_deref(),
                 pinned_checkout: pinned_checkout.as_deref(),
-                read_only: readonly,
-                approve_writes: approvals,
+                mode,
             };
-            if let Err((code, detail)) = traits.admits(&admission) {
+            if let Err((code, detail)) = admission.admits(traits) {
                 candidate.available = false;
                 candidate.reason = Some(code.into());
                 candidate.detail = Some(detail.into());
@@ -300,8 +329,7 @@ impl HarnessRouter {
                         profile,
                         workspace: workspace.as_deref(),
                         is_work: req.is_work,
-                        read_only: readonly,
-                        approve_writes: approvals,
+                        mode,
                         pinned_checkout: pinned_checkout.as_deref(),
                     })
                     .await;
@@ -314,16 +342,6 @@ impl HarnessRouter {
                     candidate.reason = Some("unavailable".into());
                     candidate.detail = Some(probe.reason.unwrap_or_else(|| "adapter unavailable".into()));
                 }
-            }
-            if candidate.available {
-                candidate.capabilities = Capabilities {
-                    read_only: readonly,
-                    controlled_writes: traits.in_process && !readonly,
-                    interrupt: true,
-                    native_resume: true,
-                    hard_model_budget: traits.meters_model_calls,
-                    pinned_git_reads: traits.workspace == WorkspaceNeed::PinnedCheckout || readonly && pinned_checkout.is_some(),
-                };
             }
             candidates.push(candidate);
         }
@@ -390,14 +408,14 @@ impl HarnessRouter {
             .candidates
             .iter()
             .filter(|c| c.available)
-            .map(|c| json!({ "id": c.profile_id, "capabilities": c.capabilities, "cost": null, "latency": null }))
+            .map(|c| json!({ "id": c.profile_id, "traits": c.traits, "mode": c.mode, "cost": null, "latency": null }))
             .collect();
         if eligible.len() < 2 {
             return Ok(());
         }
         let category = if lease.is_some() {
             "background_work"
-        } else if decision.candidates.iter().filter(|c| c.available).all(|c| c.capabilities.read_only) {
+        } else if decision.candidates.iter().filter(|c| c.available).all(|c| c.mode.interaction == InteractionMode::Plan) {
             "repository_review"
         } else {
             "conversation"

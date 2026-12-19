@@ -12,6 +12,7 @@ pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod model;
+pub mod permission;
 pub mod prompt;
 pub mod run;
 mod secret;

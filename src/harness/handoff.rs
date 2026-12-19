@@ -2,14 +2,14 @@
 //! of every preceding fence. Target selection can only narrow that authority.
 use super::{
     disclosure::Package,
-    driver::{DriverInputKind, DriverTraits, WorkspaceNeed},
-    ledger::{usage_tokens, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, Spend},
+    driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
+    ledger::{usage_tokens, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, RestartPolicy, Spend},
     round::RoundMeter,
-    routing::Requirements,
+    routing::{ask_within, requested_mode, Requirements},
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
 };
 use crate::agent::types::AgentRunBudget;
-use miumiu_contracts::work::WorkBudget;
+use miumiu_contracts::{permission::InteractionMode, work::WorkBudget};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{num::{NonZeroU64, NonZeroUsize}, time::Duration};
@@ -42,8 +42,7 @@ impl AttemptScope {
             prior.add(Some(1), usage_tokens(&usage));
         }
         Self {
-            read_only: req.selection.read_only,
-            approve_writes: req.selection.approve_writes,
+            mode: requested_mode(&req.selection, None),
             calls: budget.max_model_iterations.map(|n| n.get() as u64),
             tokens: budget.max_total_tokens.map(NonZeroU64::get),
             deadline_ms: budget
@@ -70,7 +69,12 @@ impl AttemptScope {
         standing_orders_digest: Option<String>,
     ) -> Result<()> {
         self.run = Some(req.run.clone());
-        self.external_driver = !driver.in_process || !driver.meters_model_calls;
+        self.restart = RestartPolicy {
+            in_process: driver.in_process,
+            observable: driver.observable,
+            effects: if self.mode.interaction == InteractionMode::Plan { AttemptEffects::ReadOnly } else { AttemptEffects::MayWrite },
+        };
+        self.unmetered = !driver.meters_model_calls;
         self.checkout_revision = selected.checkout_revision.clone();
         self.host = decision.host.clone();
         self.sources = package.sources.clone();
@@ -123,9 +127,10 @@ impl AttemptScope {
     }
 
     pub(super) fn narrow(&mut self, selected: &Candidate, driver: &DriverTraits, work_transfer: bool) -> Result<()> {
-        self.read_only |= selected.capabilities.read_only;
+        ensure!(selected.mode.interaction <= self.mode.interaction, "target does not enforce read-only access");
+        self.mode.interaction = selected.mode.interaction;
+        self.mode.runtime = self.mode.runtime.min(selected.mode.runtime);
         if let Some(p) = &selected.profile {
-            self.approve_writes |= p.approve_writes;
             self.calls = minimum(self.calls, p.model_call_limit.map(|n| n.get() as u64));
             self.tokens = minimum(self.tokens, p.token_limit.map(NonZeroU64::get));
             if let Some(new) = &p.tools {
@@ -135,7 +140,7 @@ impl AttemptScope {
                 }
             }
         }
-        ensure!(!self.read_only || selected.capabilities.read_only, "target does not enforce read-only access");
+        let plan = self.mode.interaction == InteractionMode::Plan;
         let allowed = |name: &str| self.tools.as_ref().is_none_or(|s| s.contains(name));
         let unenforced = "target cannot enforce inherited budget or access scope";
         if !driver.meters_model_calls {
@@ -146,8 +151,8 @@ impl AttemptScope {
         if driver.in_process {
             ensure!(!work_transfer || allowed("work_report") || allowed("work_request_input"), "target has no granted Work reporting tool");
         }
-        if driver.needs_read_only() {
-            ensure!(self.read_only, unenforced);
+        if driver.modes == DriverModes::PlanOnly {
+            ensure!(plan, unenforced);
         }
         if driver.workspace == WorkspaceNeed::PinnedCheckout {
             ensure!(allowed("list_files") && allowed("read_file"), "target exceeds tool grant");
@@ -196,7 +201,7 @@ impl AttemptScope {
 
 impl AttemptLedger {
     fn handoff_spend(&self, a: &AttemptRecord) -> Spend {
-        if a.scope.external_driver {
+        if a.scope.unmetered {
             let report = a.report.as_ref();
             return if report.is_some_and(|r| r.not_started) {
                 Spend::zero()
@@ -268,7 +273,8 @@ impl AttemptCoordinator {
             );
             let mut grant = AttemptScope::after(self, &attempt)?;
             let workspace = if grant.explicit_workspace { attempt.scope.workspace.clone() } else { None };
-            let selection = HarnessSelection { fixed: Some(profile.to_owned()), read_only: grant.read_only, approve_writes: grant.approve_writes, workspace, ..Default::default() };
+            let mut selection = HarnessSelection { fixed: Some(profile.to_owned()), workspace, ..Default::default() };
+            ask_within(&mut selection, &grant.mode);
             let route = self
                 .registry
                 .evaluate(
@@ -298,12 +304,18 @@ impl AttemptCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::{ledger::AttemptKey, routing::Capabilities};
+    use crate::harness::ledger::AttemptKey;
+    use miumiu_contracts::permission::EffectiveMode;
     use std::path::PathBuf;
+
+    fn plan(read_only: bool) -> EffectiveMode {
+        let interaction = if read_only { InteractionMode::Plan } else { InteractionMode::Default };
+        EffectiveMode { interaction, ..Default::default() }
+    }
 
     fn grant_with(read_only: bool, calls: Option<u64>, tokens: Option<u64>) -> AttemptScope {
         AttemptScope {
-            read_only,
+            mode: plan(read_only),
             tools: Some(["read_file", "list_files", "edit_file"].into_iter().map(str::to_owned).collect()),
             calls,
             tokens,
@@ -314,11 +326,13 @@ mod tests {
 
     fn candidate(id: &str, read_only: bool, rev: Option<&str>, tools: Option<&[&str]>) -> Candidate {
         Candidate {
-            capabilities: Capabilities { read_only, ..Default::default() },
+            driver: id.into(),
+            traits: crate::harness::builtin::TRAITS,
+            mode: plan(read_only),
             checkout_revision: rev.map(str::to_owned),
             model: None,
             profile: tools.map(|t| crate::harness::HarnessProfile {
-                id: id.into(), revision: 1, read_only, approve_writes: false, model: None,
+                id: id.into(), revision: 1, runtime_mode: None, interaction_mode: plan(read_only).interaction, model: None,
                 tools: Some(t.iter().map(|s| (*s).to_owned()).collect()), model_call_limit: None, token_limit: None,
             }),
             profile_id: id.into(), version: "1".into(), profile_rev: "rev-1".into(),
