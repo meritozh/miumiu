@@ -176,6 +176,16 @@ pub(super) struct Admission<'a> {
     pub mode: EffectiveMode,
 }
 
+/// Whether routing may pick `c` though the turn did not choose it. A
+/// candidate that would run a stricter mode than the turn's, such as a
+/// reviewer that only plans for a turn that asked to change things, runs
+/// only when the turn fixes it or its session prefers it: a session's recent
+/// success, the advisor and the last-resort pick do not hand a turn to it,
+/// nor disclose the owner's message to an external reviewer nobody chose.
+fn runs_unchosen(c: &Candidate) -> bool {
+    c.available && !c.mode.fallback
+}
+
 /// Makes `selection` ask for no wider a mode than `mode`, the mode an earlier
 /// attempt of the turn ran at: a successor runs no wider than the attempt it
 /// takes over from, whatever its own default.
@@ -335,24 +345,25 @@ impl HarnessRouter {
             }
             candidates.push(candidate);
         }
+        // A fixed or preferred candidate runs even where it falls back, and
+        // so does the builtin default: what a turn that chose nothing gets,
+        // at `auto` as approval-required.
+        let runs: fn(&Candidate) -> bool = |c| c.available;
         let chosen = [
-            (fixed, "fixed"),
-            (selection.preference.as_deref(), "user_preference"),
-            (req.recent_success, "recent_success"),
-            (Some(BUILTIN), "builtin_default"),
+            (fixed, "fixed", runs),
+            (selection.preference.as_deref(), "user_preference", runs),
+            (req.recent_success, "recent_success", runs_unchosen),
+            (Some(BUILTIN), "builtin_default", runs),
         ]
         .into_iter()
-        .find_map(|(id, reason)| {
-            id.filter(|id| candidates.iter().any(|c| c.available && c.profile_id == *id))
+        .find_map(|(id, reason, runs)| {
+            id.filter(|id| candidates.iter().any(|c| runs(c) && c.profile_id == *id))
                 .map(|id| (id.to_owned(), reason))
         })
         .or_else(|| {
-            // A candidate that would run a stricter mode than the turn's runs
-            // only when chosen: an external reviewer nobody picked does not
-            // take over a turn that asked to change things.
             candidates
                 .iter()
-                .filter(|c| c.available && !c.mode.fallback)
+                .filter(|c| runs_unchosen(c))
                 .min_by_key(|c| &c.profile_id)
                 .map(|c| (c.profile_id.clone(), "eligible_profile"))
         });
@@ -397,25 +408,31 @@ impl HarnessRouter {
         if bounded || matches!(decision.reason.as_str(), "fixed" | "user_preference") {
             return Ok(());
         }
-        let eligible: Vec<_> = decision
+        // The advisor keeps routing's pick or names one routing could have
+        // picked unchosen.
+        let selected = decision.selected.as_deref();
+        let eligible: Vec<&Candidate> = decision
             .candidates
             .iter()
-            .filter(|c| c.available)
-            .map(|c| json!({ "id": c.profile_id, "traits": c.traits, "mode": c.mode, "cost": null, "latency": null }))
+            .filter(|c| runs_unchosen(c) || c.available && Some(c.profile_id.as_str()) == selected)
             .collect();
         if eligible.len() < 2 {
             return Ok(());
         }
         let category = if lease.is_some() {
             "background_work"
-        } else if decision.candidates.iter().filter(|c| c.available).all(|c| c.mode.interaction == InteractionMode::Plan) {
+        } else if eligible.iter().all(|c| c.mode.interaction == InteractionMode::Plan) {
             "repository_review"
         } else {
             "conversation"
         };
+        let offered: Vec<_> = eligible
+            .iter()
+            .map(|c| json!({ "id": c.profile_id, "traits": c.traits, "mode": c.mode, "cost": null, "latency": null }))
+            .collect();
         let request = ChatRequest {
             task_type: TaskType::General,
-            messages: vec![ChatMessage::User(json!({ "task_category": category, "eligible": eligible }).to_string())],
+            messages: vec![ChatMessage::User(json!({ "task_category": category, "eligible": offered }).to_string())],
             system_prompt: Some("Choose one eligible harness. Return only a JSON object with candidate_id and a short reason.".into()),
             max_tokens: Some(128),
             temperature: Some(0.),
@@ -437,17 +454,13 @@ impl HarnessRouter {
             ),
             _ => (None, None),
         };
-        let valid = suggestion.filter(|s| {
-            s.reason.len() <= 512
-                && !s.reason.trim().is_empty()
-                && decision.candidates.iter().any(|c| c.available && c.profile_id == s.candidate_id)
-        });
-        let selection = valid.as_ref().map(|s| json!({ "candidate_id": s.candidate_id, "reason": s.reason }));
-        if let Some(candidate) = valid.as_ref().and_then(|s| {
-            decision.candidates.iter().find(|c| c.available && c.profile_id == s.candidate_id)
-        }) {
-            decision.selected = Some(candidate.profile_id.clone());
-            decision.profile_rev = Some(candidate.profile_rev.clone());
+        let picked = suggestion
+            .filter(|s| s.reason.len() <= 512 && !s.reason.trim().is_empty())
+            .and_then(|s| eligible.iter().find(|c| c.profile_id == s.candidate_id).map(|c| (s, c.profile_rev.clone())));
+        let selection = picked.as_ref().map(|(s, _)| json!({ "candidate_id": s.candidate_id, "reason": s.reason }));
+        if let Some((s, profile_rev)) = picked {
+            decision.selected = Some(s.candidate_id);
+            decision.profile_rev = Some(profile_rev);
             decision.reason = "agent_suggestion".into();
         }
         decision.advice = Some(json!({ "state": "finished", "selection": selection, "usage": usage }));

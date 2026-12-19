@@ -1183,16 +1183,30 @@ fn routed_over(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDrive
 
 /// `routed_over` a daemon whose `maxRuntimeMode` is `ceiling`.
 fn routed_capped(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>, disabled: &[String], ceiling: RuntimeMode) -> Arc<super::AttemptCoordinator> {
+    routed_with(dir, budget, others, disabled, ceiling, None)
+}
+
+/// `routed_capped` whose `harnessAdvisor` is on and answers with `advisor`'s
+/// replies, when it is given.
+fn routed_with(
+    dir: &Path,
+    budget: bool,
+    others: Vec<Arc<dyn super::HarnessDriver>>,
+    disabled: &[String],
+    ceiling: RuntimeMode,
+    advisor: Option<crate::llm::providers::mock::MockModel>,
+) -> Arc<super::AttemptCoordinator> {
     let store = Arc::new(RuntimeStore::open(dir.join("runtime")).unwrap());
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(workspace.join("review")).unwrap();
     let features = crate::features::standard_snapshot();
-    let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
+    let advise = advisor.is_some();
+    let model = Arc::new(advisor.unwrap_or_else(|| crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let router = capture_router(model);
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let drivers = test_drivers(&ledger, router.clone(), others, disabled);
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, budget, ceiling, String::new());
-    harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, false);
+    harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, advise);
     harness
 }
 
@@ -1596,22 +1610,74 @@ async fn a_chat_turn_asks_for_its_sessions_modes() {
 /// A reviewer runs a turn that asked to change things only in plan, so it
 /// takes such a turn over only when chosen: on a narrower checkout the
 /// builtin at full access is excluded, and the reviewer, admitted with the
-/// fallback recorded, is not picked as the eligible profile. Fixed on it,
-/// the turn runs there in plan.
+/// fallback recorded, is picked neither as the eligible profile nor as the
+/// session's recent success; on the root the builtin default runs it. Fixed
+/// on it, the turn runs there in plan. A turn that asks to plan is no
+/// fallback for it, and its recent success still picks it.
 #[tokio::test]
 async fn a_reviewer_runs_a_writable_turn_only_when_chosen() {
     let reviewer = super::drivers::PINNED_REVIEW;
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> { vec![Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })] };
     let dir = tempfile::tempdir().unwrap();
+    let harness = routed_over(dir.path(), false, declared(), &[]);
+    let recently = || super::routing::Requirements { recent_success: Some("declared-review"), ..chat_asks(false, None) };
+    let picked = |decision: &RoutingDecision| (decision.selected.clone(), decision.reason.clone());
+    let picks = |id: Option<&str>, reason: &str| (id.map(str::to_owned), reason.to_owned());
     let narrower = HarnessSelection { workspace: Some("review".into()), ..Default::default() };
-    let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&narrower).await;
-    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
+    let decision = harness.candidates(&narrower).await;
+    assert_eq!(picked(&decision), picks(None, "no_eligible_profile"));
     let candidate = &recorded(&decision)[1];
     assert_eq!((&candidate["available"], &candidate["mode"]), (&serde_json::json!(true), &serde_json::to_value(mode_for(&reviewer, CHAT)).unwrap()));
+    assert_eq!(picked(&harness.registry.evaluate(&narrower, recently()).await), picks(None, "no_eligible_profile"));
+    let root = HarnessSelection { workspace: Some(".".into()), ..Default::default() };
+    let decision = harness.registry.evaluate(&root, recently()).await;
+    assert_eq!(recorded(&decision)[1]["available"], serde_json::json!(true));
+    assert_eq!(picked(&decision), picks(Some("builtin"), "builtin_default"));
 
-    let fixed = HarnessSelection { fixed: Some("declared-review".into()), ..narrower };
-    let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&fixed).await;
-    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("declared-review"), "fixed"));
+    let fixed = HarnessSelection { fixed: Some("declared-review".into()), ..narrower.clone() };
+    assert_eq!(picked(&harness.candidates(&fixed).await), picks(Some("declared-review"), "fixed"));
+    let plan = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..narrower };
+    let decision = harness.registry.evaluate(&plan, recently()).await;
+    assert_eq!(recorded(&decision)[1]["mode"], serde_json::to_value(mode_for(&reviewer, CHAT_PLAN)).unwrap());
+    assert_eq!(picked(&decision), picks(Some("declared-review"), "recent_success"));
+}
+
+/// The harness advisor keeps routing's pick or names a candidate routing
+/// could pick unchosen: a reviewer that would only plan a turn that asked to
+/// change things is not offered, and naming it keeps the turn on the
+/// builtin; on a turn that asks to plan the reviewer is no fallback, and the
+/// advisor's pick runs.
+#[tokio::test]
+async fn the_advisor_hands_a_writable_turn_to_no_reviewer() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let reviewer = super::drivers::PINNED_REVIEW;
+    let declared: Vec<Arc<dyn super::HarnessDriver>> = vec![Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })];
+    let suggestion = r#"{"candidate_id": "declared-review", "reason": "it reviews"}"#;
+    let advice = || vec![MockStreamEvent::text(suggestion), MockStreamEvent::final_response_with_default_usage()];
+    let advisor = MockModel::from_stream_turns([advice(), advice()]);
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed_with(dir.path(), false, declared, &[], RuntimeMode::FullAccess, Some(advisor.clone()));
+    let advised = |selection: HarnessSelection| {
+        let harness = harness.clone();
+        async move {
+            let mut decision = harness.registry.evaluate(&selection, chat_asks(false, None)).await;
+            assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
+            harness.registry.advise("advised", &mut decision, None, false).await.unwrap();
+            (decision.selected, decision.reason)
+        }
+    };
+    let root = HarnessSelection { workspace: Some(".".into()), ..Default::default() };
+    assert_eq!(advised(root.clone()).await, (Some("builtin".into()), "builtin_default".into()));
+    assert!(advisor.requests().is_empty(), "the advisor was offered no choice");
+    let plan = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..root.clone() };
+    assert_eq!(advised(plan).await, (Some("declared-review".into()), "agent_suggestion".into()));
+    assert_eq!(advisor.requests().len(), 1);
+    // With a second local profile there is a choice to offer, but not the
+    // reviewer, and naming it anyway keeps routing's pick.
+    harness.save_profile(serde_json::from_value(serde_json::json!({"id": "local", "revision": 0})).unwrap()).unwrap();
+    assert_eq!(advised(root).await, (Some("builtin".into()), "builtin_default".into()));
+    let offered = serde_json::to_string(&advisor.requests()[1]).unwrap();
+    assert!(offered.contains("local") && !offered.contains("declared-review"), "{offered}");
 }
 
 /// A driver that declares `traits` and finds every candidate it is asked
