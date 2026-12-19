@@ -1,18 +1,25 @@
 //! The Codex reviewer through its driver interface, against a stand-in for
 //! `codex app-server` that answers MiuMiu's handshake.
-use super::{codex, CodexDriver, CodexInstall};
-use crate::harness::{driver::ProbeTarget, HarnessDriver};
+use super::{codex, CodexDriver, CodexInstall, NativeBinding};
+use crate::harness::{
+    disclosure::Package,
+    driver::{DriverInput, DriverOutcome, DriverTurn, ProbeTarget},
+    ledger::{AttemptKey, AttemptPhase, AttemptRecord, AttemptScope},
+    HarnessDriver, RoutingDecision,
+};
 use crate::tools::pinned_checkout::tests::git;
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+use tokio_util::sync::CancellationToken;
 
 /// A stand-in for `codex app-server` at `dir/name`, of Codex `version`. Of
 /// the pinned version it passes the read-only handshake and reports `model`
 /// in the configuration it applied, which is where a real Codex release
-/// shows its own defaults. It logs each start to `dir/name.starts`, and
-/// exits at once while `dir/name.down` exists.
+/// shows its own defaults. It logs each start to `dir/name.starts`, exits
+/// at once while `dir/name.down` exists, and reports a host configuration
+/// layer, such as a managed `config.toml`, while `dir/name.layer` exists.
 fn fake_codex(dir: &Path, name: &str, version: &str, model: &str) -> PathBuf {
     let features: serde_json::Map<_, _> = codex::DISABLED.iter().map(|f| (f.to_string(), false.into())).collect();
     let config = serde_json::json!({"id": 2, "result": {"layers": [], "config": {
@@ -20,6 +27,8 @@ fn fake_codex(dir: &Path, name: &str, version: &str, model: &str) -> PathBuf {
         "mcp_servers": {}, "features": features,
         "permissions": {"miumiu_review": {"network": {"enabled": false}}}, "model": model,
     }}});
+    let mut layered = config.clone();
+    layered["result"]["layers"] = serde_json::json!([{"name": {"type": "system"}, "config": {"model": "managed"}}]);
     let path = dir.join(name);
     let script = format!(
         r#"#!/bin/sh
@@ -29,7 +38,7 @@ read -r _
 printf '{{"id":1,"result":{{"userAgent":"miumiu/{version} (stand-in)","codexHome":"%s"}}}}\n' "$CODEX_HOME"
 read -r _
 read -r _
-printf '%s\n' '{config}'
+if [ -e '{layer}' ]; then printf '%s\n' '{layered}'; else printf '%s\n' '{config}'; fi
 read -r _
 printf '%s\n' '{{"id":3,"result":{{"data":[],"nextCursor":null}}}}'
 read -r _
@@ -38,6 +47,7 @@ cat > /dev/null
 "#,
         log = dir.join(format!("{name}.starts")).display(),
         down = dir.join(format!("{name}.down")).display(),
+        layer = dir.join(format!("{name}.layer")).display(),
     );
     std::fs::write(&path, script).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -127,9 +137,10 @@ fn changed_at(path: &Path, seconds: u64) {
 
 /// A probe starts Codex only to shake hands with an executable it has not
 /// seen pass: the first time, and once the executable changed. What changes
-/// without the executable, the sign-in and the checkout, it reads on every
-/// probe, and a handshake that failed before Codex told its version is
-/// tried again on the next one.
+/// without the executable, the sign-in, the checkout and the private
+/// directory native sessions live under, it checks on every probe, and a
+/// handshake that failed before Codex told its version is tried again on
+/// the next one.
 #[tokio::test]
 async fn a_probe_shakes_hands_with_each_codex_executable_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,6 +169,11 @@ async fn a_probe_shakes_hands_with_each_codex_executable_once() {
     let moved = probe().await;
     assert!(moved.available, "{:?}", moved.reason);
     assert_eq!(moved.checkout_rev.as_deref(), Some(git(&repo, &["rev-parse", "HEAD"]).as_str()));
+    let native = dir.join("state/harness-native");
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let exposed = probe().await;
+    assert_eq!((exposed.available, exposed.reason.as_deref()), (false, Some("insecure native state directory")));
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(starts(&dir, "codex"), 1);
 
     changed_at(&executable, 1_000_000);
@@ -203,4 +219,112 @@ async fn a_probe_remembers_an_incompatible_codex_until_it_changes() {
     let changed = codex.probe(&target).await;
     assert_eq!((changed.available, changed.reason.as_deref()), (false, Some(refused)));
     assert_eq!(starts(&dir, "codex"), 2);
+}
+
+/// Dispatches a review of `workspace` to `codex` on the profile revision a
+/// probe bound.
+async fn dispatch(codex: &CodexDriver, workspace: &Path, profile_rev: &str) -> DriverOutcome {
+    let key = AttemptKey { run_id: "run".into(), attempt_id: "attempt".into(), fence: 1 };
+    let decision = RoutingDecision {
+        policy_version: 1,
+        host: "local".into(),
+        advice: None,
+        selected: Some("codex".into()),
+        reason: "user_preference".into(),
+        candidates: vec![],
+        workspace: Some(workspace.to_owned()),
+        profile_rev: Some(profile_rev.into()),
+    };
+    let package = Package { prompt: "Review the checkout.".into(), sources: vec![], epoch: 0 };
+    let (events, _host) = tokio::sync::mpsc::channel(8);
+    let input = DriverInput::Disclosed { package: &package, resume: None };
+    let turn = DriverTurn { key: &key, decision: &decision, input, stop: CancellationToken::new(), events };
+    codex.run(turn).await.unwrap()
+}
+
+/// An attempt on `workspace` that a previous daemon dispatched to Codex on
+/// `profile_rev` and saw accepted, its native state under `dir/state`.
+fn accepted(dir: &Path, workspace: &Path, profile_rev: &str) -> AttemptRecord {
+    let storage_id = "a".repeat(64);
+    std::fs::create_dir_all(dir.join("state/harness-native").join(&storage_id).join("empty-workspace")).unwrap();
+    let native = NativeBinding { native_thread_id: "thread".into(), turn_id: "turn".into(), profile_rev: profile_rev.into(), storage_id };
+    AttemptRecord {
+        schema_version: 1,
+        key: AttemptKey { run_id: "run".into(), attempt_id: "attempt".into(), fence: 1 },
+        session_id: "session".into(),
+        previous: None,
+        work: None,
+        work_report_applicable: None,
+        phase: AttemptPhase::Running,
+        decision: RoutingDecision {
+            policy_version: 1,
+            host: "local".into(),
+            advice: None,
+            selected: Some("codex".into()),
+            reason: "user_preference".into(),
+            candidates: vec![],
+            workspace: Some(workspace.to_owned()),
+            profile_rev: Some(profile_rev.into()),
+        },
+        scope: AttemptScope { workspace: Some(workspace.to_owned()), read_only: true, ..Default::default() },
+        native: Some(native),
+        acknowledged: false,
+        control_revision: 1,
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        report: None,
+        artifacts: vec![],
+        pending_actions: vec![],
+        completed_effects: 0,
+        recent_effects: vec![],
+        approvals: vec![],
+        handoff: None,
+        stop_requested: false,
+        model_calls: 0,
+        model_tokens: Some(0),
+        open_model_requests: 0,
+    }
+}
+
+/// A probe's pass vouches for more than the executable: the handshake also
+/// checks the configuration the host puts around it, which can change while
+/// the executable stays. Probes keep the pass until a process of that
+/// executable fails to start an attempt or to read a thread; the next probe
+/// then shakes hands again and refuses the Codex, so routing stops choosing
+/// it, and accepts it again once the host layer is gone.
+#[tokio::test]
+async fn a_codex_that_fails_to_start_is_checked_again_by_the_next_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(dir.join("state")).unwrap();
+    let repo = checkout(&dir);
+    let auth = dir.join("auth.json");
+    sign_in(&auth, "account", "token-1");
+    let codex = driver(&dir, &fake_codex(&dir, "codex", PINNED, "default"), &auth);
+    let target = review(&repo);
+    let probe = || codex.probe(&target);
+    let layered = "Codex config includes an unverified host layer";
+    let host_layer = dir.join("codex.layer");
+
+    let bound = probe().await;
+    assert!(bound.available, "{:?}", bound.reason);
+    std::fs::write(&host_layer, "").unwrap();
+    let kept = probe().await;
+    assert!(kept.available, "{:?}", kept.reason);
+    assert_eq!(starts(&dir, "codex"), 1);
+
+    let dispatched = dispatch(&codex, &repo, &bound.profile_rev).await;
+    assert!(matches!(&dispatched, DriverOutcome::NotStarted { reason } if reason == layered), "{dispatched:?}");
+    let refused = probe().await;
+    assert_eq!((refused.available, refused.reason.as_deref()), (false, Some(layered)));
+    assert_eq!(starts(&dir, "codex"), 3);
+
+    std::fs::remove_file(&host_layer).unwrap();
+    let back = probe().await;
+    assert!(back.available, "{:?}", back.reason);
+    std::fs::write(&host_layer, "").unwrap();
+    assert!(codex.observe(&accepted(&dir, &repo, &back.profile_rev)).await.is_none());
+    let refused = probe().await;
+    assert_eq!((refused.available, refused.reason.as_deref()), (false, Some(layered)));
+    assert_eq!(starts(&dir, "codex"), 6);
 }

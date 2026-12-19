@@ -187,7 +187,9 @@ pub(crate) trait HarnessDriver: Send + Sync {
     fn traits(&self) -> &DriverTraits;
     /// Whether the driver can run `target`, and what its candidate records.
     /// Asked on every routing decision, so it starts no attempt, and starts
-    /// a process only to check an executable it has not seen pass before.
+    /// a process only to check an executable it holds no current answer
+    /// from: one it has not seen, or one whose process then failed to start
+    /// an attempt.
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe;
     /// Runs one committed attempt; returns only after any process it owns has
     /// stopped. An error is a dispatch failure: the host tells from the

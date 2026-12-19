@@ -228,7 +228,7 @@ trait Reviewer: Send + Sync {
     fn profile(&self) -> Result<String>;
     /// The files its process starts from, found without starting it.
     fn executable(&self) -> Result<Vec<PathBuf>>;
-    /// The executable it last saw pass its handshake.
+    /// What its process last answered at a probe.
     fn verified(&self) -> &Verified;
     /// Starts its process in `scratch` and checks that the process holds
     /// the read-only profile.
@@ -313,10 +313,17 @@ struct Incompatible {
     reported: String,
 }
 
-/// What a reviewer's executable last answered of itself, by the stamp it
-/// had then: that it passed the handshake, or the version that kept it
-/// from passing. Both reviewers pin their version and their handshakes
-/// require it, so passing tells the version.
+/// What a reviewer's process last answered at a probe, by the stamp its
+/// executable had then: that it passed the handshake, or the version that
+/// kept it from passing. Both reviewers pin their version and their
+/// handshakes require it, so passing tells the version.
+///
+/// A version lasts as long as the executable does. A pass vouches for more:
+/// the handshake also checks what the host configures around the executable
+/// (Codex's configuration layers and permission profiles, the MCP servers
+/// Claude's session mounts), which can change while the executable stays.
+/// So a reviewer whose process then fails to start an attempt or to read a
+/// thread forgets the verdict, and the next probe shakes hands again.
 #[derive(Default)]
 struct Verified(Mutex<Option<(Stamp, std::result::Result<(), Incompatible>)>>);
 
@@ -330,20 +337,28 @@ impl Verified {
     fn keep(&self, stamp: Stamp, verdict: std::result::Result<(), Incompatible>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, verdict));
     }
+
+    /// Drops the verdict, whichever executable it was on.
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
-/// Shakes hands with the reviewer's process in a scratch directory that
-/// goes away with it, unless the executable is the one last answered for:
-/// a probe starts a process only the first time and once the executable
-/// changed. A handshake that failed for any reason but the version is not
-/// kept: a timeout, a process that would not start or a check after the
-/// version says nothing lasting about the executable.
+/// Checks the private directory every native session lives under, then
+/// shakes hands with the reviewer's process in a scratch directory there
+/// that goes away with it, unless the executable is the one last answered
+/// for: a probe starts a process only the first time, once the executable
+/// changed, and once a dispatch or an observation forgot the verdict. A
+/// handshake that failed for any reason but the version is not kept: a
+/// timeout, a process that would not start or a check after the version
+/// says nothing lasting about the executable.
 async fn handshake(reviewer: &impl Reviewer) -> Result<()> {
+    let parent = NativeState::parent(reviewer.state_root())?;
     let stamp = Stamp::of(reviewer.executable()?)?;
     if let Some(verdict) = reviewer.verified().of(&stamp) {
         return Ok(verdict?);
     }
-    let tmp = tempfile::tempdir_in(NativeState::parent(reviewer.state_root())?)?;
+    let tmp = tempfile::tempdir_in(parent)?;
     let scratch = NativeState {
         id: String::new(),
         root: tmp.path().to_owned(),
@@ -452,7 +467,13 @@ async fn run(reviewer: &impl Reviewer, turn: DriverTurn<'_>) -> DriverOutcome {
             }
         }
     };
-    reviewer.turn(&state, &checkout, &request, stop, events).await
+    let outcome = reviewer.turn(&state, &checkout, &request, stop, events).await;
+    // The turn did not start, perhaps because the process failed a check
+    // the last probe's pass vouched for: the next probe shakes hands again.
+    if matches!(outcome, DriverOutcome::NotStarted { .. }) {
+        reviewer.verified().forget();
+    }
+    outcome
 }
 
 async fn observe(reviewer: &impl Reviewer, attempt: &AttemptRecord) -> Option<DriverOutcome> {
@@ -466,7 +487,13 @@ async fn observe(reviewer: &impl Reviewer, attempt: &AttemptRecord) -> Option<Dr
             "bound checkout or profile changed"
         );
         let state = NativeState::reopen(reviewer.state_root(), binding)?;
-        reviewer.recover(&state, binding).await
+        let recovered = reviewer.recover(&state, binding).await;
+        // As in `run`: the thread could not be read, perhaps because the
+        // process failed a check the last probe's pass vouched for.
+        if recovered.is_err() {
+            reviewer.verified().forget();
+        }
+        recovered
     }
     .await;
     result.ok().flatten()
