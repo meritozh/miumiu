@@ -107,6 +107,7 @@
 - H1 第 5c 步评审后的修正，Claude 的 SDK 版本：起会话之前先读 SDK 清单里的版本，不是钉住的 0.3.322 就报出它的版本，探测记下这个回答，不再每次都拉起一个马上退出的 Node。以前适配器在 Node 里才发现、退出时什么都不回，探测每次只得到「harness connection closed」。新测试按清单判版本；一次临时的端到端探测（假 SDK 清单写 0.3.346、记录启动次数的 node）两次探测零次启动，以前是两次（[H 线设计](2026-12-h-line.md) §2.1）。
 - Claude 适配器的清单改回驱动钉住的 SDK 0.3.322：dependabot 把 `package.json` 一路升到了 0.3.346（之后它的 npm 条目已经去掉），驱动、适配器与 SDK 自带的 Claude Code 2.1.322 却只认 0.3.322，照清单装出来的 SDK 探测时不可用；功能与架构文档写的 0.3.337 也改成 0.3.322。要用更新的 SDK，须先在装好它、配好密钥的机器上跑通真实握手，再一起改驱动的 `VERSION`、适配器的两道版本检查与清单，这会改变 Claude 的修订号（D3）。
 - H1 第 6 步，删除 `AgentLoop`、`LoopTurn`：contracts 的 `agent_loop` 模块（连同 `TurnPhase`）删掉，`BuiltinLoop` 的循环并进内置执行循环 `BoundTurn`，`LlmRouter` 不再带可替换的循环。行为不变：两个测试替身测的边界先改由直接驱动 `BoundTurn` 的测试固定（没有冻结的批次不执行工具、批次待执行时不开新的模型步、没走到终态就没有输出、失败的模型步不再派发），删除时断言没动；OpenAI 的线上测试改跑生产的循环（[H 线设计](2026-12-h-line.md) §2.7）。
+- H1 第 6 步评审后的补测：内置执行循环的步骤边界改经公开入口 `run_agent_with_model` 测（工具批次落在两次模型步之间，第二次模型请求才带着工具结果；失败的模型步结束轮次，模型只被请求一次），不再乱序调 `BoundTurn` 的私有方法、断言私有状态；「没走到终态就没有输出」从公开入口触发不了，删掉（[H 线设计](2026-12-h-line.md) §2.7）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 
@@ -151,7 +152,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 执行授权 `ExecutionAuthority` | `contracts/src/execution.rs:42` | 只有 `WorkAuthority`，没有测试替身 | — | 与 AGENTS.md「单一实现不设接口」冲突。H3 若需要第二种授权（聊天或 agent 调用）就保留并收窄，否则并入 Work |
 | 编译期装配 `Bundle` | `src/composition/bundle.rs:59` | standard、minimal、research | 一个 impl 加 Cargo feature | 保留；条件编译收回组合根 |
 | 桌面宿主 `DaemonHost` | `crates/miumiu-native/src/lib.rs:34` | `LocalDaemonHost`、测试替身 | 实现 trait | 保留 |
-| Agent loop `AgentLoop`/`LoopTurn` + `Bundle::agent_loop` | `contracts/src/agent_loop.rs:14-23` | `BuiltinLoop` 与 2 个测试替身；`LoopTurn` 只有 `BoundTurn`；没有任何 bundle 覆盖 `agent_loop` | — | 删掉 `Bundle::agent_loop` 钩子：「换一种方式跑 agent 回合」由 `HarnessDriver` 承担。`AgentLoop` 本身是否保留为 `BuiltinDriver` 的内部接口，在 H1 时按测试替身是否还有用决定（H1 第 6 步删除，替身测的边界改为直接驱动 `BoundTurn`） |
+| Agent loop `AgentLoop`/`LoopTurn` + `Bundle::agent_loop` | `contracts/src/agent_loop.rs:14-23` | `BuiltinLoop` 与 2 个测试替身；`LoopTurn` 只有 `BoundTurn`；没有任何 bundle 覆盖 `agent_loop` | — | 删掉 `Bundle::agent_loop` 钩子：「换一种方式跑 agent 回合」由 `HarnessDriver` 承担。`AgentLoop` 本身是否保留为 `BuiltinDriver` 的内部接口，在 H1 时按测试替身是否还有用决定（H1 第 6 步删除，替身测的边界改经公开入口 `run_agent_with_model` 测） |
 | 权限策略 | 新增模块（纯函数，不设 trait） | — | — | 模式到行为的映射是数据（每个 ACP agent 一张表），不需要多态 |
 | 存储 | MMDB | — | — | 固定，不设存储 trait |
 

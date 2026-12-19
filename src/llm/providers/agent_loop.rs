@@ -1332,7 +1332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_run_only_from_the_batch_a_model_step_froze() {
+    async fn a_tool_batch_runs_between_the_model_steps_around_it() {
         let model = MockModel::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call_1", "echo", json!({ "text": "hi" })),
@@ -1344,67 +1344,47 @@ mod tests {
             ],
         ]);
         let (events, mut receiver) = broadcast::channel(64);
-        let mut ran_tools = move || {
-            std::iter::from_fn(|| receiver.try_recv().ok())
-                .any(|event| matches!(event, AgentEvent::ToolStart { .. }))
-        };
-        let mut turn = BoundTurn::new(
-            Arc::new(model.clone()),
+        let out = run_agent_with_model(
+            model.clone(),
             params(Vec::new(), ModelMessage::user("please echo"), false, events),
         )
+        .await
         .unwrap();
-        assert!(matches!(turn.state, Some(TurnState::Model(_))));
-        let error = turn.execute_tools().await.unwrap_err();
-        assert!(error.to_string().contains("no pending tool batch"));
-        assert!(matches!(turn.state, Some(TurnState::Model(_))));
+        assert_eq!(out.stop_reason, StopReason::Stop);
 
-        turn.request_model(false).await.unwrap();
-        assert!(matches!(&turn.state, Some(TurnState::Tools { calls, .. }) if calls.len() == 1));
-        assert!(!ran_tools());
-        let error = turn.request_model(false).await.unwrap_err();
-        assert!(error.to_string().contains("outside its turn boundary"));
-        assert_eq!(model.request_count(), 1);
-
-        turn.execute_tools().await.unwrap();
-        assert!(ran_tools());
-        assert!(matches!(turn.state, Some(TurnState::Model(_))));
-        turn.request_model(false).await.unwrap();
-        assert!(matches!(turn.state, Some(TurnState::Finished(_))));
-        assert_eq!(model.request_count(), 2);
-        assert_eq!(turn.into_output().unwrap().stop_reason, StopReason::Stop);
+        let steps = std::iter::from_fn(|| receiver.try_recv().ok())
+            .filter_map(|event| match event {
+                AgentEvent::TurnStart { .. } => Some("model"),
+                AgentEvent::ToolStart { .. } => Some("tool start"),
+                AgentEvent::ToolEnd { .. } => Some("tool end"),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps, ["model", "tool start", "tool end", "model"]);
+        let carries_tool_result = |request: &ModelRequest| {
+            request.messages.iter().any(|message| {
+                matches!(message, ModelMessage::User { content }
+                    if content.iter().any(|c| matches!(c, UserContent::ToolResult { .. })))
+            })
+        };
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(!carries_tool_result(&requests[0]));
+        assert!(carries_tool_result(&requests[1]));
     }
 
     #[tokio::test]
-    async fn an_unsettled_turn_has_no_output() {
-        let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
-        let (events, mut receiver) = broadcast::channel(16);
-        let turn = BoundTurn::new(
-            Arc::new(model.clone()),
-            params(Vec::new(), ModelMessage::user("hello"), false, events),
-        )
-        .unwrap();
-        let error = turn.into_output().err().unwrap();
-        assert!(error.to_string().contains("without a settled turn"));
-        assert_eq!(model.request_count(), 0);
-        assert!(receiver.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn a_failed_model_step_is_never_dispatched_again() {
+    async fn a_failed_model_step_ends_the_turn_without_another_dispatch() {
         let model = MockModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
         let (events, _receiver) = broadcast::channel(16);
-        let mut turn = BoundTurn::new(
-            Arc::new(model.clone()),
+        let error = run_agent_with_model(
+            model.clone(),
             params(Vec::new(), ModelMessage::user("hello"), false, events),
         )
-        .unwrap();
-        let error = turn.request_model(false).await.unwrap_err();
-        assert!(error.to_string().contains("ran out of scripted turns"));
-        assert!(turn.state.is_none());
-
-        let error = turn.request_model(false).await.unwrap_err();
-        assert!(error.to_string().contains("outside its turn boundary"));
-        assert!(turn.execute_tools().await.is_err());
+        .await
+        .err()
+        .expect("a model step with no scripted reply fails");
+        assert!(format!("{error:#}").contains("ran out of scripted turns"));
         assert_eq!(model.request_count(), 1);
     }
 
