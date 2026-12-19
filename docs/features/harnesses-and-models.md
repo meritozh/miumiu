@@ -20,6 +20,7 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
   - daemon 重启后，排队但尚未开始的输入不会自动执行：它们被标为已撤回，所在会话收到一条提示，请你按需重新发送。
   - 交接（handoff）关闭旧 Attempt，携带已验证效果与产物引用，在同一 `Run` 下绑定新 fence。
   - 重启后可通过 `miumiu harness observe` 核对原生回执；效果仍未知的记录保持租约直至核对完成。
+  - 外部审阅尝试绑定的 profile 修订只含驱动、它要求的只读配置、登录与固定检出，不含工具自己报告的版本与配置；登录换了或检出有了新提交，修订就变，尝试不再续用。
 - **Session Goal**：会话目标绑定 `Work` 与固定计划，由 Work 引擎结合人工审阅、有限轮次上限、待办状态与周期计划（带稳定 occurrence ID）逐轮受理。
 - **CLI 入口**：`miumiu harness candidates|submit|receipt|show|events|artifact|observe|profiles|save-profile`。
 

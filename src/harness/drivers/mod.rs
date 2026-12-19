@@ -4,6 +4,8 @@
 mod claude;
 mod codex;
 mod process;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use claude::ClaudeSdkDriver;
 pub(crate) use codex::{CodexDriver, CodexInstall};
@@ -215,10 +217,16 @@ const PROTOCOL_REV: &str = "readonly-git-evidence-v2";
 #[async_trait::async_trait]
 trait Reviewer: Send + Sync {
     fn state_root(&self) -> &Path;
+    /// The version MiuMiu pins it to, which its handshake requires.
     fn version(&self) -> &'static str;
-    /// The fingerprint of the configuration its process reports, probed in
-    /// `scratch`.
-    async fn configuration(&self, scratch: &NativeState) -> Result<String>;
+    /// What names it in its profile revision.
+    fn name(&self) -> &'static str;
+    /// The digest of the profile it runs under, read without starting its
+    /// process.
+    fn profile(&self) -> Result<String>;
+    /// Starts its process in `scratch` and checks that the process holds
+    /// the read-only profile.
+    async fn handshake(&self, scratch: &NativeState) -> Result<()>;
     async fn turn(
         &self,
         state: &NativeState,
@@ -230,27 +238,25 @@ trait Reviewer: Send + Sync {
     async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>>;
 }
 
-async fn prepare(reviewer: &impl Reviewer, workspace: &Path) -> Result<(Checkout, String)> {
+/// The checkout at `workspace`, and the revision that binds an attempt to
+/// it and to the reviewer's profile. Starts no process: nothing the
+/// reviewer's executable reports of itself, its version included, enters
+/// the revision, so an update of the tool leaves an attempt bound to it
+/// observable and its native thread resumable.
+async fn bind(reviewer: &impl Reviewer, workspace: &Path) -> Result<(Checkout, String)> {
     let checkout = Checkout::open(workspace)
         .await
         .context("a fixed readable Git checkout is required")?;
-    let tmp = tempfile::tempdir_in(NativeState::parent(reviewer.state_root())?)?;
-    let scratch = NativeState {
-        id: String::new(),
-        root: tmp.path().to_owned(),
-        cwd: tmp.path().to_owned(),
-    };
-    let config = reviewer.configuration(&scratch).await?;
-    let revision = revision(reviewer.version(), &checkout, &config)?;
+    let revision = revision(reviewer.name(), &reviewer.profile()?, &checkout)?;
     Ok((checkout, revision))
 }
 
-fn revision(version: &str, checkout: &Checkout, config: &str) -> Result<String> {
+fn revision(name: &str, profile: &str, checkout: &Checkout) -> Result<String> {
     let meta = checkout.root.metadata()?;
     Ok(hash(serde_json::to_vec(&(
         PROTOCOL_REV,
-        version,
-        config,
+        name,
+        profile,
         &checkout.root,
         meta.dev(),
         meta.ino(),
@@ -258,12 +264,26 @@ fn revision(version: &str, checkout: &Checkout, config: &str) -> Result<String> 
     ))?))
 }
 
-async fn probe(reviewer: &impl Reviewer, target: &ProbeTarget<'_>) -> Probe {
-    let prepared = match target.workspace {
-        Some(workspace) => prepare(reviewer, workspace).await,
-        None => Err(anyhow::anyhow!("missing workspace grant")),
+/// Shakes hands with the reviewer's process in a scratch directory that
+/// goes away with it.
+async fn handshake(reviewer: &impl Reviewer) -> Result<()> {
+    let tmp = tempfile::tempdir_in(NativeState::parent(reviewer.state_root())?)?;
+    let scratch = NativeState {
+        id: String::new(),
+        root: tmp.path().to_owned(),
+        cwd: tmp.path().to_owned(),
     };
-    match prepared {
+    reviewer.handshake(&scratch).await
+}
+
+async fn probe(reviewer: &impl Reviewer, target: &ProbeTarget<'_>) -> Probe {
+    let prepared = async {
+        let workspace = target.workspace.context("missing workspace grant")?;
+        let bound = bind(reviewer, workspace).await?;
+        handshake(reviewer).await?;
+        anyhow::Ok(bound)
+    };
+    match prepared.await {
         Ok((checkout, profile_rev)) => Probe {
             available: true,
             version: reviewer.version().into(),
@@ -314,7 +334,7 @@ async fn run(reviewer: &impl Reviewer, turn: DriverTurn<'_>) -> DriverOutcome {
             request.prompt.len() <= 512 * 1024,
             "external prompt exceeds disclosure limit"
         );
-        let (checkout, rev) = prepare(reviewer, &request.workspace).await?;
+        let (checkout, rev) = bind(reviewer, &request.workspace).await?;
         ensure!(
             rev == request.profile_rev,
             "harness profile, credentials or checkout changed"
@@ -355,7 +375,7 @@ async fn observe(reviewer: &impl Reviewer, attempt: &AttemptRecord) -> Option<Dr
         return None;
     };
     let result = async {
-        let (_, rev) = prepare(reviewer, workspace).await?;
+        let (_, rev) = bind(reviewer, workspace).await?;
         ensure!(
             rev == binding.profile_rev,
             "bound checkout or profile changed"

@@ -8,6 +8,9 @@ use std::{collections::VecDeque, path::Path, time::Duration};
 use tokio::time::{timeout, Instant};
 
 pub(super) const VERSION: &str = "codex-app-server/0.167.2";
+/// The driver's id, which names it in its profile revision in place of its
+/// version.
+const NAME: &str = "codex";
 const PROFILE: &str = "miumiu_review";
 /// The read-only profile MiuMiu asks of Codex, one `-c` override each.
 const OVERRIDES: &[&str] = &[
@@ -20,7 +23,7 @@ const OVERRIDES: &[&str] = &[
     "shell_environment_policy.inherit=\"none\"",
 ];
 const ENABLED: &[&str] = &["skip_host_skill_discovery"];
-const DISABLED: &[&str] = &[
+pub(super) const DISABLED: &[&str] = &[
     "shell_tool",
     "unified_exec",
     "apps",
@@ -49,7 +52,7 @@ struct Peer {
     id: u64,
 }
 impl Peer {
-    async fn open(binary: &Path, state: &NativeState) -> Result<(Self, String)> {
+    async fn open(binary: &Path, state: &NativeState) -> Result<Self> {
         let mut cmd = command(binary, &state.cwd);
         cmd.env("HOME", &state.root)
             .env("CODEX_HOME", &state.root)
@@ -69,7 +72,7 @@ impl Peer {
         };
         let result = peer.handshake(state).await;
         match result {
-            Ok(config) => Ok((peer, config)),
+            Ok(()) => Ok(peer),
             Err(e) => {
                 peer.wire.close().await;
                 Err(e)
@@ -118,7 +121,7 @@ impl Peer {
         };
         self.wire.send(&reply).await
     }
-    async fn handshake(&mut self, state: &NativeState) -> Result<String> {
+    async fn handshake(&mut self, state: &NativeState) -> Result<()> {
         let init = self
             .rpc(
                 "initialize",
@@ -174,7 +177,7 @@ impl Peer {
                 .is_some_and(|p| p.iter().any(|v| v["id"] == PROFILE && v["allowed"] == true)),
             "Codex read-only isolation unavailable"
         );
-        Ok(hash(serde_json::to_vec(active)?))
+        Ok(())
     }
     async fn thread(&mut self, state: &NativeState, req: &ExternalStart) -> Result<String> {
         let mut p = json!({"cwd":state.cwd,"runtimeWorkspaceRoots":[],"permissions":PROFILE,"approvalPolicy":"never",
@@ -254,11 +257,11 @@ impl CodexInstall {
     }
 }
 
-pub(super) async fn probe(install: &CodexInstall, state: &NativeState) -> Result<String> {
-    let (_, auth) = install.credentials()?;
-    let (mut peer, config) = Peer::open(&install.executable()?, state).await?;
-    peer.wire.close().await;
-    Ok(hash(format!("{auth}:{config}")))
+/// The digest of the profile a Codex attempt runs under: the sign-in's
+/// generation and the read-only profile MiuMiu asks of Codex. What Codex
+/// reports of itself stays out, so an update of Codex keeps the digest.
+fn profile(auth: &str) -> Result<String> {
+    Ok(hash(serde_json::to_vec(&(auth, PROFILE, OVERRIDES, ENABLED, DISABLED))?))
 }
 
 pub(super) async fn run(
@@ -271,12 +274,11 @@ pub(super) async fn run(
 ) -> DriverOutcome {
     let setup = async {
         let (cred, auth) = install.credentials()?;
-        let (mut peer, config) = Peer::open(&install.executable()?, state).await?;
         ensure!(
-            revision(VERSION, checkout, &hash(format!("{auth}:{config}")))?
-                == req.profile_rev,
+            revision(NAME, &profile(&auth)?, checkout)? == req.profile_rev,
             "Codex selection expired"
         );
+        let mut peer = Peer::open(&install.executable()?, state).await?;
         peer.rpc("account/login/start",json!({"type":"chatgptAuthTokens","accessToken":cred.access_token(),"chatgptAccountId":cred.account_id()})).await?;
         let thread = peer.thread(state, req).await?;
         anyhow::Ok((peer, thread))
@@ -483,7 +485,7 @@ pub(super) async fn observe(
     state: &NativeState,
     binding: &NativeBinding,
 ) -> Result<Option<DriverOutcome>> {
-    let (mut peer, _) = Peer::open(&install.executable()?, state).await?;
+    let mut peer = Peer::open(&install.executable()?, state).await?;
     let observation = async {
         let r = peer
             .rpc(
@@ -534,8 +536,18 @@ impl Reviewer for CodexDriver {
         VERSION
     }
 
-    async fn configuration(&self, scratch: &NativeState) -> Result<String> {
-        probe(&self.install, scratch).await
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn profile(&self) -> Result<String> {
+        profile(&self.install.credentials()?.1)
+    }
+
+    async fn handshake(&self, scratch: &NativeState) -> Result<()> {
+        let mut peer = Peer::open(&self.install.executable()?, scratch).await?;
+        peer.wire.close().await;
+        Ok(())
     }
 
     async fn turn(
@@ -557,7 +569,7 @@ impl Reviewer for CodexDriver {
 #[async_trait::async_trait]
 impl HarnessDriver for CodexDriver {
     fn id(&self) -> &str {
-        "codex"
+        NAME
     }
 
     fn traits(&self) -> &DriverTraits {

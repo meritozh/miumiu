@@ -104,11 +104,6 @@ impl Session {
         })
     }
 }
-pub(super) async fn probe(state: &NativeState) -> Result<String> {
-    let mut session = Session::open(&Launch::resolve()?, state, None).await?;
-    session.wire.close().await;
-    Ok(session.fingerprint)
-}
 
 pub(super) async fn run(
     state: &NativeState,
@@ -132,7 +127,7 @@ pub(super) async fn run(
         storage_id: state.id.clone(),
         profile_rev: req.profile_rev.clone(),
     };
-    let result = if revision(VERSION, checkout, &peer.fingerprint)
+    let result = if revision(VERSION, &peer.fingerprint, checkout)
         .ok()
         .as_ref()
         != Some(&req.profile_rev)
@@ -306,8 +301,20 @@ impl Reviewer for ClaudeSdkDriver {
         VERSION
     }
 
-    async fn configuration(&self, scratch: &NativeState) -> Result<String> {
-        probe(scratch).await
+    /// The pinned SDK version, as it always was (D3): the SDK lives in
+    /// MiuMiu's adapter directory and does not update itself.
+    fn name(&self) -> &'static str {
+        VERSION
+    }
+
+    fn profile(&self) -> Result<String> {
+        Launch::resolve()?.fingerprint()
+    }
+
+    async fn handshake(&self, scratch: &NativeState) -> Result<()> {
+        let mut session = Session::open(&Launch::resolve()?, scratch, None).await?;
+        session.wire.close().await;
+        Ok(())
     }
 
     async fn turn(
