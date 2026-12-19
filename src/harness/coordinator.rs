@@ -661,6 +661,12 @@ impl AttemptCoordinator {
         ))
     }
 
+    /// At startup, once the context is known and, for a round's attempts,
+    /// their owner: observes each attempt the previous process left
+    /// undecided (a round's attempts wait for the call that binds their
+    /// owner), and ends the turn of each one its observation decides as a
+    /// reconciliation would, in this same start. Then replays the
+    /// projections still pending.
     pub(crate) async fn restore(
         &self,
         context: &Arc<ContextCoordinator>,
@@ -672,12 +678,20 @@ impl AttemptCoordinator {
             self.rounds.get_or_init(|| Arc::downgrade(rounds));
         }
         for record in self.ledger().unresolved()? {
-            // A round's attempts wait for the restore that binds their owner.
             if record.work.is_some() != rounds.is_some() {
                 continue;
             }
             if let Err(error) = self.observe(&record).await {
-                tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution")
+                tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution");
+                continue;
+            }
+            let decided = self.ledger().current(&record.key.run_id)?.is_some_and(|a| {
+                a.key == record.key && a.phase.is_terminal() && a.handoff.is_none()
+            });
+            if decided {
+                if let Err(error) = self.project_reconciliation(&record.key).await {
+                    tracing::warn!(attempt_id=%record.key.attempt_id,%error,"observed outcome remains pending");
+                }
             }
         }
         self.ledger().replay_projections(runs, context).await

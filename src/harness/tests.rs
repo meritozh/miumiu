@@ -829,6 +829,8 @@ struct ChatSessions {
     runs: Arc<crate::runtime::run::RunEngine>,
     topics: Arc<crate::runtime::topic::TopicRegistry>,
     sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
+    /// The router the builtin answers through, for a coordinator a restart builds.
+    router: Arc<crate::llm::router::LlmRouter>,
 }
 
 /// A router that sends every request to `model`: the chat and general routes
@@ -895,7 +897,7 @@ async fn chat_sessions_with(
     let drivers = test_drivers(&ledger, router.clone(), others, &[]);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
-    harness.configure(router, tools, features, false);
+    harness.configure(router.clone(), tools, features, false);
     harness.restore(&context, &runs, None).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
@@ -907,7 +909,33 @@ async fn chat_sessions_with(
         },
         4,
     );
-    ChatSessions { _dir: dir, _tools: registered, context, harness, runs, topics, sessions }
+    ChatSessions { _dir: dir, _tools: registered, context, harness, runs, topics, sessions, router }
+}
+
+/// The daemon starting again over `f`'s stores, with `others` beside the
+/// builtin: the executions the last process left are recovered as the
+/// composition root recovers them, then a new coordinator over the same
+/// ledger state is restored. `f`'s sessions stay as they were.
+async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -> Arc<super::AttemptCoordinator> {
+    let store = f.context.runtime.clone();
+    let ledger = AttemptLedger::new(store.shared_state(), None);
+    crate::composition::bundle::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
+    let drivers = test_drivers(&ledger, f.router.clone(), others, &[]);
+    let workspace = f._dir.path().join("workspace");
+    let features = crate::features::standard_snapshot();
+    let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
+    harness.restore(&f.context, &f.runs, None).await.unwrap();
+    harness
+}
+
+/// How the turn of the one run in `session` ended, or `None` while it is open.
+async fn turn_end(f: &ChatSessions, session: &str) -> Option<mmdb::context::TurnStatus> {
+    let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == session).expect("the session ran a turn");
+    match f.context.turn_state(session, &run.run_id).await.unwrap() {
+        Some(mmdb::context::TurnState::Closed(summary)) => Some(summary.outcome.status),
+        Some(mmdb::context::TurnState::Open(_)) => None,
+        None => panic!("{session} has no turn"),
+    }
 }
 
 /// A native chat turn carries the personal memories only when the model it
@@ -2201,6 +2229,31 @@ async fn an_observed_answer_settles_only_while_its_sources_authorize_it() {
     let withdrawn = attempt_in(&f, "withdrawn");
     let report = withdrawn.report.unwrap();
     assert_eq!((withdrawn.phase, report.observed, report.error.as_deref()), (AttemptPhase::Cancelled, true, Some("original source authorization expired")));
+}
+
+/// At startup, an attempt left for reconciliation that its driver now
+/// reports answered ends its turn in that same start: the answer is in the
+/// turn, the turn and the run closed completed, and nothing is left to
+/// project. Before, the turn stayed open until the next start.
+#[tokio::test]
+async fn an_attempt_its_observation_decides_at_startup_ends_its_turn() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "observed", "review this change").await.unwrap_err();
+    assert_eq!(turn_end(&f, "observed").await, None);
+    fake.observes(Ending::Answer("the recovered review".into()));
+
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(attempt_in(&f, "observed").phase, AttemptPhase::Settled);
+    assert_eq!(turn_end(&f, "observed").await, Some(mmdb::context::TurnStatus::Completed));
+    let (answers, status) = answered_in(&f, "observed").await;
+    assert_eq!((answers, status), (vec!["the recovered review".to_owned()], crate::runtime::conversation::ConversationStatus::Completed));
+    let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == "observed").unwrap();
+    assert_eq!(run.status, crate::runtime::run::RunStatus::Completed);
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
 }
 
 /// The owner hands a turn from a driver outside the daemon to the builtin:
