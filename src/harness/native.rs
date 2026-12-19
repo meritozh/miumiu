@@ -2,8 +2,8 @@
 //! the builtin gate at the attempt's mode: it runs, waits for the owner, or
 //! is refused.
 use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, AttemptPhase};
-use super::permission::{builtin_gate, exposes, Consent, Gate};
-use crate::runtime::context::ContextTurn;
+use super::permission::{approval_expiry, builtin_gate, exposes, Asker, Consent, Gate};
+use crate::runtime::{context::ContextTurn, execution::ExecutionHandle};
 use crate::tools::registry::ToolSetSnapshot;
 use crate::tools::types::ApprovalClass;
 use anyhow::{bail, ensure, Context, Result};
@@ -19,6 +19,9 @@ pub(crate) struct NativeAttempt {
     pub tools: Option<ToolSetSnapshot>,
     /// What the owner consented to beyond the attempt's mode.
     pub consent: Consent,
+    /// The lease of the round the attempt runs for; none for a chat turn,
+    /// whose owner answers in the chat.
+    pub round: Option<ExecutionHandle>,
 }
 
 impl NativeAttempt {
@@ -129,7 +132,13 @@ impl NativeAttempt {
                 .await?;
             return Ok(handler);
         }
-        let expires = chrono::Utc::now().timestamp_millis() + 300_000;
+        let asker = match &self.round {
+            None => Asker::Chat,
+            Some(lease) => Asker::Round {
+                active_left_ms: lease.active_left().map(|left| i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
+            },
+        };
+        let expires = approval_expiry(chrono::Utc::now().timestamp_millis(), self.grant.deadline_ms, asker);
         let description = description
             .chars()
             .filter(|c| !c.is_control())

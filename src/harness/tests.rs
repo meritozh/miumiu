@@ -945,7 +945,8 @@ async fn decide(f: &ChatSessions, attempt: &super::ledger::AttemptRecord, pendin
 /// A builtin chat turn at approval-required asks before its write and writes
 /// once the owner accepts. The request is a file change about the write's
 /// subject (the tool and a digest of what it would write, not bound to the
-/// attempt as the action digest is), and the attempt keeps the answer.
+/// attempt as the action digest is), it waits 15 minutes for the owner, and
+/// the attempt keeps the answer.
 #[tokio::test]
 async fn an_approval_required_turn_writes_once_the_owner_accepts() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
@@ -961,8 +962,12 @@ async fn an_approval_required_turn_writes_once_the_owner_accepts() {
     let parts = vec![ChatContentPart::text(ASKED)];
     let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
     prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() });
+    let asked_from = chrono::Utc::now().timestamp_millis();
     let accept = async {
         let (attempt, pending) = pending_approval(&f).await;
+        let asked_by = chrono::Utc::now().timestamp_millis();
+        let wait = 15 * 60 * 1000;
+        assert!((asked_from + wait..=asked_by + wait).contains(&pending.expires_at_ms), "{} not 15 minutes on", pending.expires_at_ms);
         assert!(!note.exists(), "nothing is written before the owner answers");
         let action = ControlAction::Decide {
             approval_id: pending.approval_id.clone(),

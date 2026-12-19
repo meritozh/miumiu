@@ -19,6 +19,34 @@ pub(crate) enum Gate {
     Refuse,
 }
 
+/// How long a chat attempt's approval waits: the owner is there, and the
+/// attempt holds its workspace lease while it waits.
+const CHAT_APPROVAL_MS: i64 = 15 * 60 * 1000;
+/// The longest a round's approval waits.
+const ROUND_APPROVAL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Who answers an attempt's approvals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// The owner, in the chat the attempt runs for.
+    Chat,
+    /// The owner of an unattended round, which may stay active only
+    /// `active_left_ms` more, waiting included.
+    Round { active_left_ms: Option<i64> },
+}
+
+/// When an approval asked at `now_ms` expires, and is taken as declined:
+/// for a chat, 15 minutes on; for a round, when its active time runs out or
+/// 24 hours on, whichever is first; never after the attempt's deadline.
+pub(crate) fn approval_expiry(now_ms: i64, deadline_ms: Option<i64>, asker: Asker) -> i64 {
+    let waited = match asker {
+        Asker::Chat => CHAT_APPROVAL_MS,
+        Asker::Round { active_left_ms } => active_left_ms.map_or(ROUND_APPROVAL_MS, |left| left.min(ROUND_APPROVAL_MS)),
+    };
+    let expiry = now_ms.saturating_add(waited);
+    deadline_ms.map_or(expiry, |deadline| expiry.min(deadline))
+}
+
 /// What the owner consented to beyond what the attempt's mode allows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Consent {
@@ -144,5 +172,18 @@ mod tests {
             assert_eq!(builtin_gate(&effect, &asking, accepted), Gate::Allow, "{approval:?}");
             assert_eq!(builtin_gate(&effect, &mode(RuntimeMode::FullAccess, InteractionMode::Plan), accepted), Gate::Refuse, "{approval:?}");
         }
+    }
+
+    /// A chat's approval waits 15 minutes; a round's until its active time
+    /// runs out, at most 24 hours; neither outlives the attempt's deadline.
+    #[test]
+    fn an_approval_expires_by_who_answers_it() {
+        let (now, minute, hour) = (1_000_000, 60_000, 3_600_000);
+        assert_eq!(approval_expiry(now, None, Asker::Chat), now + 15 * minute);
+        assert_eq!(approval_expiry(now, Some(now + minute), Asker::Chat), now + minute);
+        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: None }), now + 24 * hour);
+        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(2 * hour) }), now + 2 * hour);
+        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(48 * hour) }), now + 24 * hour);
+        assert_eq!(approval_expiry(now, Some(now + hour), Asker::Round { active_left_ms: Some(2 * hour) }), now + hour);
     }
 }

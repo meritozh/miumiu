@@ -352,6 +352,11 @@ impl ExecutionHandle {
             self.0.authority.stopped()
         }
     }
+    /// How much longer the execution may stay active before its owner's
+    /// budget stops it, waiting included; none without such a budget.
+    pub(crate) fn active_left(&self) -> Option<std::time::Duration> {
+        self.0.authority.active_left()
+    }
     pub(crate) fn validate_identity(&self, run: &RunContext) -> anyhow::Result<()> {
         let mut identity = run.clone();
         identity.step_id = self.0.run.step_id;

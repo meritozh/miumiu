@@ -178,6 +178,7 @@ impl HarnessDriver for BuiltinDriver {
             ledger: self.ledger.clone(),
             tools,
             consent,
+            round: req.round.as_ref().map(|r| r.lease.clone()),
             profile: selected.profile.clone(),
         };
         let local = req.turn.attempt_turn();

@@ -41,6 +41,10 @@ pub struct ModelCall {
 #[async_trait::async_trait]
 pub trait ExecutionAuthority: Send + Sync {
     fn stopped(&self) -> Option<ExecutionStop>;
+    /// How much longer the execution may stay active before its budget stops
+    /// it; none when no budget limits its active time. The clock runs while
+    /// it waits.
+    fn active_left(&self) -> Option<std::time::Duration>;
     async fn admit_model(&self, call: ModelCall) -> anyhow::Result<()>;
     async fn settle_model(&self, id: &str, usage: Option<TokenUsage>) -> anyhow::Result<()>;
     /// Withdraws an admitted model call that was never sent.

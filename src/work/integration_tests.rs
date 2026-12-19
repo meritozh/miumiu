@@ -894,4 +894,60 @@ mod b1 {
         assert_eq!(attempt.scope.mode.runtime, RuntimeMode::AutoAcceptEdits);
         assert!(attempt.approvals.is_empty(), "{:?}", attempt.approvals);
     }
+
+    /// A coding Work round at approval-required asks before its project
+    /// edit, and the approval waits no longer than the Work's active time
+    /// left: the clock runs while it waits.
+    #[tokio::test]
+    async fn a_rounds_approval_waits_only_while_the_work_may_stay_active() {
+        use crate::harness::ledger::{ApprovalPhase, ControlAction, ControlCommand};
+        use miumiu_contracts::permission::{ApprovalDecision, RuntimeMode};
+        let f = Fixture::new();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        let mut request = create_request(&f);
+        request.spec.directories.clear();
+        request.spec.coding = Some(CodingProject { repository: r.clone(), base: "HEAD".into(), shell: false });
+        request.spec.harness.runtime_mode = Some(RuntimeMode::ApprovalRequired);
+        let active = 10 * 60 * 1000;
+        request.spec.budget.max_active_ms = Some(active);
+        let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
+        let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
+        let env = rt.prepare_environment(id, &project).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = super::execution_tests::reserve(&f, id);
+        let grants = crate::work::tools::assemble(&rt, &input, &f.view(id).spec.definition).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let claimed_by = chrono::Utc::now().timestamp_millis();
+        let start = super::execution_tests::claim(&f, &registry, input.clone(), grants);
+        let edit = json!({"path": "value.txt", "content": "changed\n"});
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("edit-it", "project_write", edit), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("left it"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let ledger = super::execution_tests::ledger(&f);
+        let sessions = super::execution_tests::sessions(&f, &rt, context, registry, ledger.clone(), model).await;
+        let decline = async {
+            let (attempt, pending) = loop {
+                if let Some(attempt) = ledger.current(&input.run.run_id).unwrap() {
+                    if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
+                        break (attempt, pending);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            let asked_by = chrono::Utc::now().timestamp_millis();
+            let action = ControlAction::Decide { approval_id: pending.approval_id.clone(), action_digest: pending.action_digest, decision: ApprovalDecision::Decline };
+            let command = ControlCommand { command_id: "decline-edit".into(), control_revision: attempt.control_revision, action };
+            sessions.harness().control(&attempt.key, &command).await.unwrap();
+            (pending.expires_at_ms, asked_by)
+        };
+        let both = async { tokio::join!(Box::pin(sessions.run_work(start)), decline) };
+        let (_, (expires, asked_by)) = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the round goes on once declined");
+
+        let active = active as i64;
+        assert!((claimed_by + active - 1_000..=asked_by + active).contains(&expires), "{expires} is not when the Work's active time runs out");
+        assert_eq!(fs::read_to_string(env.directory.join("value.txt")).unwrap(), "source\n", "a declined edit never runs");
+    }
 }

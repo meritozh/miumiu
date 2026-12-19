@@ -565,14 +565,15 @@ impl ExecutionAuthority for WorkAuthority {
                 .is_some_and(|state| validate(state, &self.input).is_err())
         {
             Some(ExecutionStop::Revoked)
-        } else if self
-            .remaining_ms
-            .is_some_and(|ms| self.started_at.elapsed().as_millis() >= ms as u128)
-        {
+        } else if self.active_left().is_some_and(|left| left.is_zero()) {
             Some(ExecutionStop::Budget)
         } else {
             None
         }
+    }
+    fn active_left(&self) -> Option<std::time::Duration> {
+        self.remaining_ms
+            .map(|ms| std::time::Duration::from_millis(ms).saturating_sub(self.started_at.elapsed()))
     }
     async fn admit_model(&self, call: ModelCall) -> anyhow::Result<()> {
         self.with_gate(move |owner, mut control| {
