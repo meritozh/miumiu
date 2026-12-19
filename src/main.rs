@@ -14,7 +14,8 @@ use miumiu::transport::cli::{
     McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
 };
 use miumiu_contracts::approval::{ApprovalSource, ApprovalView};
-use miumiu_contracts::permission::ApprovalDecision;
+use miumiu_contracts::harness::SessionHarnessUpdate;
+use miumiu_contracts::permission::{ApprovalDecision, InteractionMode};
 use miumiu_contracts::memory::{
     EditMemoryRequest, ForgetMemoryQuery, MemoryClass, MemoryListQuery, MemoryOrigin, MemoryState,
     MemoryView, NewMemoryRequest,
@@ -513,6 +514,18 @@ async fn run_session(subcommand: SessionCommands) -> Result<()> {
     let client = daemon_client::DaemonClient::connect_or_start(&paths).await?;
     match subcommand {
         SessionCommands::Purge { session, yes } => purge_session(&client, &session, yes).await,
+        SessionCommands::Mode { session, mode, plan } => {
+            let update = SessionHarnessUpdate {
+                runtime_mode: Some(mode.runtime_mode()),
+                interaction_mode: Some(plan.then_some(InteractionMode::Plan)),
+                ..Default::default()
+            };
+            let settings = client.update_session_harness(&session, &update).await?;
+            let runtime = settings.runtime_mode.map_or_else(|| "each harness's default".to_owned(), wire_name);
+            let plan = if settings.interaction_mode == Some(InteractionMode::Plan) { ", plan only" } else { "" };
+            println!("{}: {runtime}{plan}", terminal_safe_bounded(&session, 128));
+            Ok(())
+        }
     }
 }
 

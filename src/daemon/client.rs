@@ -536,8 +536,14 @@ impl DaemonClient {
             .await
     }
 
-    pub async fn prefer_harness(&self, session: &str, profile: Option<&str>) -> anyhow::Result<serde_json::Value> {
-        self.post_json(&format!("/v1/sessions/{}/harness", path_segment(session)?), &serde_json::json!({ "profile": profile })).await
+    /// Changes the session's harness settings as `update` says and returns
+    /// them as saved.
+    pub async fn update_session_harness(
+        &self,
+        session: &str,
+        update: &miumiu_contracts::harness::SessionHarnessUpdate,
+    ) -> anyhow::Result<miumiu_contracts::harness::SessionHarness> {
+        self.post_json(&format!("/v1/sessions/{}/harness", path_segment(session)?), update).await
     }
 
     pub async fn cancel_chat(&self, session_id: &str) -> anyhow::Result<()> {

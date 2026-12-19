@@ -1537,7 +1537,7 @@ async fn event_stream_handler(
                         };
                         let token = (
                             view.draft.as_ref().map(|d| d.live_sequence),
-                            view.preference.clone(),
+                            view.settings.clone(),
                             view.latest.as_ref().map(|v| (v.run_id.clone(), v.cursor)),
                             view.queued_request.as_ref().map(|r| r.sequence),
                         );

@@ -11,7 +11,10 @@ use crate::{
     memory::paths::RuntimePaths,
 };
 use anyhow::Context;
-use miumiu_contracts::permission::{ApprovalDecision, InteractionMode, RuntimeMode};
+use miumiu_contracts::{
+    harness::SessionHarnessUpdate,
+    permission::{ApprovalDecision, InteractionMode, RuntimeMode},
+};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -74,7 +77,8 @@ pub enum HarnessCommands {
     Receipt { session: String, request_id: String },
     /// Read this session's actual executor, latest attempt and preference.
     Session { session: String },
-    /// Prefer a profile in automatic routing. Omit PROFILE to clear.
+    /// Prefer a profile in automatic routing, keeping the session's modes.
+    /// Omit PROFILE to clear.
     Prefer {
         session: String,
         profile: Option<String>,
@@ -257,7 +261,8 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
             serde_json::to_value(client.session_harness(&session).await?)?
         }
         HarnessCommands::Prefer { session, profile } => {
-            client.prefer_harness(&session, profile.as_deref()).await?
+            let update = SessionHarnessUpdate { preference: Some(profile), ..Default::default() };
+            serde_json::to_value(client.update_session_harness(&session, &update).await?)?
         }
         HarnessCommands::Attempt(args) => {
             client.post_json("/v1/harness/attempts/show", &args.key()).await?

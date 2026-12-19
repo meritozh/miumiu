@@ -12,7 +12,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use miumiu_contracts::approval::{ApprovalList, ApprovalSource, ApprovalView};
+use miumiu_contracts::{
+    approval::{ApprovalList, ApprovalSource, ApprovalView},
+    harness::{SessionHarness, SessionHarnessUpdate},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -21,7 +24,7 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
     Router::new()
         .route("/v1/harness/candidates", post(candidates))
         .route("/v1/harness/profiles", get(profiles).post(save_profile))
-        .route("/v1/sessions/{session}/harness", get(session_view).post(prefer))
+        .route("/v1/sessions/{session}/harness", get(session_view).post(update_settings))
         .route("/v1/sessions/{session}/receipts/{message}", get(receipt))
         .route("/v1/harness/runs/{run}", get(run_view))
         .route("/v1/harness/runs/{run}/events", get(events))
@@ -187,16 +190,12 @@ impl HarnessRunView {
 pub struct SessionHarnessView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<miumiu_contracts::agent_event::HarnessDraft>,
-    pub preference: Option<String>,
+    /// The session's own settings: the profile routing prefers and the modes
+    /// its turns ask for when they name none.
+    pub settings: SessionHarness,
     pub latest: Option<HarnessRunView>,
     #[serde(default)]
     pub queued_request: Option<crate::harness::inbox::InputReceipt>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Preference {
-    profile: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -248,18 +247,12 @@ async fn candidates(
     Json(runtime.harness().candidates(&selection).await)
 }
 
-async fn prefer(
+async fn update_settings(
     State(runtime): State<Arc<Runtime>>,
     Path(session): Path<String>,
-    Json(body): Json<Preference>,
+    Json(update): Json<SessionHarnessUpdate>,
 ) -> Result<impl IntoResponse, ApiError> {
-    map_err(
-        runtime
-            .harness()
-            .set_preference(&session, body.profile.as_deref())
-            .map(|()| json!({ "profile": body.profile })),
-        Some(StatusCode::BAD_REQUEST),
-    )
+    map_err(runtime.harness().update_session_harness(&session, update), Some(StatusCode::BAD_REQUEST))
 }
 
 async fn receipt(
@@ -300,7 +293,7 @@ pub(super) fn current_session(
     runtime: &Runtime,
     session: &str,
 ) -> anyhow::Result<SessionHarnessView> {
-    let preference = runtime.harness().preference(session)?;
+    let settings = runtime.harness().session_harness(session)?;
     let state = runtime.store.shared_state();
     let accepted = chat_requests::latest(&state, session)?;
     let queued_request = accepted
@@ -326,7 +319,7 @@ pub(super) fn current_session(
         .transpose()?;
     Ok(SessionHarnessView {
         draft,
-        preference,
+        settings,
         latest,
         queued_request,
     })
@@ -548,6 +541,61 @@ mod tests {
         let run = engine.run(GraphRunRequest::new(session, graph, json!({}))).await.unwrap();
         assert_eq!(run.status, GraphRunStatus::Suspended);
         run.run_id
+    }
+
+    /// `POST /v1/sessions/{id}/harness` changes only the settings it names:
+    /// modes keep the preferred profile, a preference keeps the modes, and
+    /// `null` clears one. An unknown profile is refused and changes nothing.
+    /// The session's harness view and its `harness_changed` events show the
+    /// settings as saved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_update_changes_only_the_settings_it_names() {
+        use crate::daemon::protocol::DaemonEventPayload;
+        use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let mut events = client.runtime_events(&session).await.unwrap();
+
+        let modes = SessionHarnessUpdate {
+            runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)),
+            interaction_mode: Some(Some(InteractionMode::Plan)),
+            ..Default::default()
+        };
+        let asking = client.update_session_harness(&session, &modes).await.unwrap();
+        let expected = SessionHarness { preference: None, runtime_mode: Some(RuntimeMode::ApprovalRequired), interaction_mode: Some(InteractionMode::Plan) };
+        assert_eq!(asking, expected);
+        let streamed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(Ok(event)) = events.recv().await {
+                    if let DaemonEventPayload::HarnessChanged(view) = event.payload {
+                        if view.settings == expected {
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(streamed.is_ok(), "the session's stream shows its new modes");
+
+        let prefer = SessionHarnessUpdate { preference: Some(Some("builtin".into())), ..Default::default() };
+        let preferring = client.update_session_harness(&session, &prefer).await.unwrap();
+        assert_eq!(preferring, SessionHarness { preference: Some("builtin".into()), ..expected.clone() });
+        let unknown = SessionHarnessUpdate { preference: Some(Some("nowhere".into())), runtime_mode: Some(None), ..Default::default() };
+        let refused = client.update_session_harness(&session, &unknown).await.unwrap_err();
+        assert!(refused.to_string().contains("400"), "{refused:#}");
+        assert_eq!(client.session_harness(&session).await.unwrap().settings, preferring, "a refused update changes nothing");
+        let clear = SessionHarnessUpdate { runtime_mode: Some(None), ..Default::default() };
+        let cleared = client.update_session_harness(&session, &clear).await.unwrap();
+        assert_eq!(cleared, SessionHarness { runtime_mode: None, ..preferring });
+        assert_eq!(client.session_harness(&session).await.unwrap().settings, cleared);
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     /// `GET /v1/approvals` lists what waits for the owner: a running

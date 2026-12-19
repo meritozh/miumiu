@@ -10,7 +10,7 @@ use super::{
     routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
 };
-use miumiu_contracts::harness::SessionHarness;
+use miumiu_contracts::harness::{SessionHarness, SessionHarnessUpdate};
 use crate::{
     agent::{
         core::{Agent, AgentTurn},
@@ -179,28 +179,17 @@ impl AttemptCoordinator {
         })
     }
 
-    pub fn preference(&self, session: &str) -> Result<Option<String>> {
-        Ok(self.session_harness(session)?.preference)
-    }
-
-    /// Sets the profile routing prefers for `session`, keeping its other
-    /// settings.
-    pub fn set_preference(&self, session: &str, profile: Option<&str>) -> Result<()> {
-        let mut settings = self.session_harness(session)?;
-        settings.preference = profile.map(str::to_owned);
-        self.save_session_harness(session, settings)
-    }
-
-    /// Replaces the chat session's harness settings: its preferred profile,
-    /// which must be known, and the modes its turns ask for when they name
-    /// none.
-    pub fn save_session_harness(&self, session: &str, settings: SessionHarness) -> Result<()> {
-        self.store.assert_chat_session(session)?;
+    /// Changes the chat session's harness settings, its preferred profile
+    /// (which must be known) and the modes its turns ask for when they name
+    /// none, as `update` says; the settings it leaves out stay. Returns the
+    /// settings saved.
+    pub fn update_session_harness(&self, session: &str, update: SessionHarnessUpdate) -> Result<SessionHarness> {
+        let settings = update.apply(self.session_harness(session)?);
         if let Some(id) = settings.preference.as_deref() {
             ensure!(self.known(id)?, "unknown harness profile");
         }
-        self.store.state().put(SESSIONS, session, serde_json::to_value(settings)?)?;
-        Ok(())
+        self.store.state().put(SESSIONS, session, serde_json::to_value(&settings)?)?;
+        Ok(settings)
     }
 
     pub async fn candidates(&self, selection: &HarnessSelection) -> RoutingDecision {

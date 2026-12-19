@@ -835,7 +835,8 @@ async fn native_chat_sends_personal_memories_only_to_the_provider_it_trusts() {
     })).unwrap();
     f.harness.save_profile(pinned).unwrap();
 
-    f.harness.set_preference("pinned-elsewhere", Some("elsewhere")).unwrap();
+    let prefer = miumiu_contracts::harness::SessionHarnessUpdate { preference: Some(Some("elsewhere".into())), ..Default::default() };
+    f.harness.update_session_harness("pinned-elsewhere", prefer).unwrap();
     f.sessions.try_create_session("pinned-elsewhere").await.unwrap().run_test_turn("where do I live?").await.unwrap();
     f.sessions.try_create_session("chat-route").await.unwrap().run_test_turn("where do I live?").await.unwrap();
     let sent: Vec<String> = model.requests().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
@@ -1585,12 +1586,12 @@ async fn a_chat_turn_asks_for_its_sessions_modes() {
     let answer = || vec![MockStreamEvent::text("noted"), MockStreamEvent::final_response_with_default_usage()];
     let f = chat_sessions(Arc::new(MockModel::from_stream_turns([answer(), answer()]))).await;
     let session = f.sessions.try_create_session("careful").await.unwrap();
-    let settings = miumiu_contracts::harness::SessionHarness {
-        preference: None,
-        runtime_mode: Some(RuntimeMode::ApprovalRequired),
-        interaction_mode: Some(InteractionMode::Plan),
+    let settings = miumiu_contracts::harness::SessionHarnessUpdate {
+        runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)),
+        interaction_mode: Some(Some(InteractionMode::Plan)),
+        ..Default::default()
     };
-    f.harness.save_session_harness("careful", settings).unwrap();
+    f.harness.update_session_harness("careful", settings).unwrap();
     let run_turn = |selection: HarnessSelection| {
         let parts = vec![ChatContentPart::text("hello")];
         let mut prepared = session.prepare_turn_with_attachments("hello", parts.clone(), Vec::new());

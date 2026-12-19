@@ -112,6 +112,19 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
+    /// Set the modes the session's turns run at when they name none; the
+    /// profile it prefers stays.
+    Mode {
+        session: String,
+        /// How far a turn acts before it asks; `default` leaves it to each
+        /// harness (the builtin runs full access, an outside agent
+        /// auto-accept-edits).
+        #[arg(value_enum)]
+        mode: SessionModeArg,
+        /// Only read and plan: change nothing.
+        #[arg(long)]
+        plan: bool,
+    },
     /// Purge a chat session: preview what goes, then confirm. Its history and
     /// every memory taken from it are erased; forks keep their copies.
     Purge {
@@ -120,6 +133,29 @@ pub enum SessionCommands {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SessionModeArg {
+    ApprovalRequired,
+    AutoAcceptEdits,
+    Auto,
+    FullAccess,
+    Default,
+}
+
+impl SessionModeArg {
+    /// The runtime mode the session asks for; none for `default`.
+    pub fn runtime_mode(self) -> Option<miumiu_contracts::permission::RuntimeMode> {
+        use miumiu_contracts::permission::RuntimeMode;
+        match self {
+            Self::ApprovalRequired => Some(RuntimeMode::ApprovalRequired),
+            Self::AutoAcceptEdits => Some(RuntimeMode::AutoAcceptEdits),
+            Self::Auto => Some(RuntimeMode::Auto),
+            Self::FullAccess => Some(RuntimeMode::FullAccess),
+            Self::Default => None,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -439,6 +475,27 @@ mod tests {
             Commands::Session { subcommand: SessionCommands::Purge { session, yes: false } } if session == "chat-1"
         ));
         assert!(Cli::try_parse_from(["miumiu", "session", "purge"]).is_err());
+    }
+
+    #[test]
+    fn session_mode_parses_each_runtime_mode_and_plan() {
+        use miumiu_contracts::permission::RuntimeMode;
+        let mode = |args: &[&str]| match parse(args).command {
+            Commands::Session { subcommand: SessionCommands::Mode { session, mode, plan } } => (session, mode.runtime_mode(), plan),
+            _ => panic!("{args:?}"),
+        };
+        assert_eq!(mode(&["miumiu", "session", "mode", "s1", "auto-accept-edits", "--plan"]), ("s1".into(), Some(RuntimeMode::AutoAcceptEdits), true));
+        for (name, runtime) in [
+            ("approval-required", Some(RuntimeMode::ApprovalRequired)),
+            ("auto", Some(RuntimeMode::Auto)),
+            ("full-access", Some(RuntimeMode::FullAccess)),
+            ("default", None),
+        ] {
+            assert_eq!(mode(&["miumiu", "session", "mode", "s1", name]), ("s1".into(), runtime, false), "{name}");
+        }
+        for invalid in [&["miumiu", "session", "mode", "s1", "plan"][..], &["miumiu", "session", "mode", "s1"], &["miumiu", "session", "mode", "s1", "full_access"]] {
+            assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

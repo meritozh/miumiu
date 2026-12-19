@@ -85,6 +85,36 @@ pub struct SessionHarness {
     pub interaction_mode: Option<InteractionMode>,
 }
 
+/// A change to a session's harness settings (`POST /v1/sessions/{id}/harness`):
+/// each setting it names takes the given value, `null` clears it, and one it
+/// leaves out stays.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionHarnessUpdate {
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::daemon::deserialize_double_option")]
+    pub preference: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::daemon::deserialize_double_option")]
+    pub runtime_mode: Option<Option<RuntimeMode>>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::daemon::deserialize_double_option")]
+    pub interaction_mode: Option<Option<InteractionMode>>,
+}
+
+impl SessionHarnessUpdate {
+    /// `settings` with this change made.
+    pub fn apply(self, mut settings: SessionHarness) -> SessionHarness {
+        if let Some(preference) = self.preference {
+            settings.preference = preference;
+        }
+        if let Some(runtime_mode) = self.runtime_mode {
+            settings.runtime_mode = runtime_mode;
+        }
+        if let Some(interaction_mode) = self.interaction_mode {
+            settings.interaction_mode = interaction_mode;
+        }
+        settings
+    }
+}
+
 /// What a driver is, as far as routing, dispatch and recovery depend on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverTraits {
@@ -212,6 +242,27 @@ mod tests {
         }
         let profile: HarnessProfile = serde_json::from_value(json!({"id": "p", "revision": 0})).unwrap();
         assert_eq!((profile.runtime_mode, profile.interaction_mode), (None, InteractionMode::Default));
+    }
+
+    /// An update replaces what it names, clears what it names as null and
+    /// keeps the rest; it refuses a setting it does not know.
+    #[test]
+    fn a_session_update_changes_only_what_it_names() {
+        let settings = SessionHarness {
+            preference: Some("codex".into()),
+            runtime_mode: Some(RuntimeMode::FullAccess),
+            interaction_mode: Some(InteractionMode::Plan),
+        };
+        let update: SessionHarnessUpdate =
+            serde_json::from_value(json!({"runtime_mode": "approval-required", "interaction_mode": null})).unwrap();
+        assert_eq!(serde_json::to_value(&update).unwrap(), json!({"runtime_mode": "approval-required", "interaction_mode": null}));
+        assert_eq!(
+            update.apply(settings.clone()),
+            SessionHarness { runtime_mode: Some(RuntimeMode::ApprovalRequired), interaction_mode: None, ..settings.clone() }
+        );
+        let nothing: SessionHarnessUpdate = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(nothing.apply(settings.clone()), settings);
+        assert!(serde_json::from_value::<SessionHarnessUpdate>(json!({"profile": "codex"})).is_err());
     }
 
     #[test]
