@@ -65,19 +65,29 @@ pub(crate) struct TurnRequest<'a> {
 }
 
 /// One committed attempt, as the host runs and settles it: the turn it runs
-/// for, the routing decision it was admitted on, and the package that
-/// authorizes what it was given.
+/// for, the routing decision it was admitted on, the package that
+/// authorizes what it was given, and what of the turn its driver is given.
 struct Committed<'a> {
     req: &'a TurnRequest<'a>,
     decision: &'a RoutingDecision,
     key: &'a AttemptKey,
     package: &'a Package,
+    input: DriverInputKind,
 }
 
 impl Committed<'_> {
     /// The candidate the attempt was admitted as.
     fn candidate(&self) -> Option<&Candidate> {
         self.decision.candidates.iter().find(|c| Some(&c.profile_id) == self.decision.selected.as_ref())
+    }
+
+    /// Whether the driver is given the package's text. The package's
+    /// authority then bounds the whole attempt: the pump stops the driver
+    /// once the disclosure changed, and whatever the driver says it settled
+    /// on settles only while the package still validates. A driver in the
+    /// session window reads history through guards of its own.
+    fn disclosed(&self) -> bool {
+        self.input == DriverInputKind::DisclosedText
     }
 }
 
@@ -385,7 +395,7 @@ impl AttemptCoordinator {
                     AttemptReport { not_started: true, ..AttemptReport::error("cancelled before dispatch") },
                 )
             } else {
-                let at = Committed { req: &req, decision: &decision, key, package: &package };
+                let at = Committed { req: &req, decision: &decision, key, package: &package, input: traits.input };
                 Box::pin(self.run_attempt(&at, driver, resume)).await
             };
             let record = match execution {
@@ -442,7 +452,7 @@ impl AttemptCoordinator {
     /// trait asks, and ends the attempt as its outcome settles.
     async fn run_attempt(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, resume: Option<NativeBinding>) -> Result<AttemptRecord> {
         let stop_requested = || self.should_stop(at.req, at.key);
-        let input = match driver.traits().input {
+        let input = match at.input {
             DriverInputKind::SessionWindow => DriverInput::Local { request: at.req, stop_requested: &stop_requested },
             DriverInputKind::DisclosedText => DriverInput::Disclosed { package: at.package, resume },
         };
@@ -457,7 +467,6 @@ impl AttemptCoordinator {
     /// that failed, stops the driver and fails the attempt whatever the
     /// driver then says.
     async fn pump(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, input: DriverInput<'_>) -> Result<Ended> {
-        let disclosed = matches!(input, DriverInput::Disclosed { .. });
         let stop = CancellationToken::new();
         let (events, mut rx) = mpsc::channel(32);
         let task = driver.run(DriverTurn { key: at.key, decision: at.decision, input, stop: stop.clone(), events });
@@ -479,7 +488,7 @@ impl AttemptCoordinator {
                     outcome = Some(result);
                     Ok(())
                 }
-                _ = watch_tick(&self.ledger, &mut clock), if outcome.is_none() => self.check(at, disclosed, &stop, &mut draft).await,
+                _ = watch_tick(&self.ledger, &mut clock), if outcome.is_none() => self.check(at, &stop, &mut draft).await,
             };
             if let Err(error) = taken {
                 stop.cancel();
@@ -532,12 +541,11 @@ impl AttemptCoordinator {
     }
 
     /// Cancels `stop` once the host wants the attempt stopped, or once the
-    /// disclosure a driver was given lost its authority (a driver in the
-    /// session window reads history through guards of its own); otherwise
-    /// previews the draft that changed.
-    async fn check(&self, at: &Committed<'_>, disclosed: bool, stop: &CancellationToken, draft: &mut DraftWriter<'_>) -> Result<()> {
+    /// disclosure a driver was given lost its authority; otherwise previews
+    /// the draft that changed.
+    async fn check(&self, at: &Committed<'_>, stop: &CancellationToken, draft: &mut DraftWriter<'_>) -> Result<()> {
         let stopped = self.should_stop(at.req, at.key)?
-            || disclosed && at.req.context.coordinator.availability_epoch().await? != at.package.epoch;
+            || at.disclosed() && at.req.context.coordinator.availability_epoch().await? != at.package.epoch;
         if stopped {
             stop.cancel();
         } else if !stop.is_cancelled() && draft.changed() {
@@ -555,23 +563,30 @@ impl AttemptCoordinator {
 
     /// The phase and report an attempt ends with, from how its driver says
     /// it ended. A driver that wrote its turn ends as it reports; any other
-    /// ending keeps the usage the driver reported.
+    /// ending keeps the usage the driver reported. An attempt whose driver
+    /// was given disclosed text settles, however it ended, only while the
+    /// package's epoch is unchanged and its sources are still available;
+    /// otherwise it is cancelled.
     async fn settle(&self, at: &Committed<'_>, ended: Ended) -> Result<(AttemptPhase, AttemptReport)> {
         let Ended { outcome, usage } = ended;
-        Ok(match outcome {
+        let (phase, report) = match outcome {
             DriverOutcome::Finished { phase, report } => (phase, report),
-            DriverOutcome::Answered { text, binding } => return self.settle_live_answer(at, &text, binding, usage).await,
+            DriverOutcome::Answered { text, binding } => self.settle_live_answer(at, &text, binding, usage.clone()).await?,
             DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
-            DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage, ..AttemptReport::error(reason) }),
-            DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("cancelled by driver") }),
-            DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage, ..AttemptReport::error(reason) }),
-        })
+            DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
+            DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage: usage.clone(), ..AttemptReport::error("cancelled by driver") }),
+            DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
+        };
+        let (coordinator, package) = (&at.req.context.coordinator, at.package);
+        if at.disclosed() && phase == AttemptPhase::Settled && validate_guard(coordinator, Some(&at.req.run), &package.sources, Some(package.epoch)).is_err() {
+            return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("authorization changed before settlement") }));
+        }
+        Ok((phase, report))
     }
 
-    /// Settles an answer the driver just gave, bound to its native turn. It
-    /// settles only while the disclosure it was made from is unchanged and,
-    /// once its report is ready, while the sources that authorized it are
-    /// still available; otherwise the attempt is cancelled.
+    /// Settles an answer the driver just gave, bound to its native turn: it
+    /// is cancelled at once when the disclosure it was made from changed,
+    /// before the host keeps it or asks the round's owner for a report.
     async fn settle_live_answer(
         &self,
         at: &Committed<'_>,
@@ -579,19 +594,15 @@ impl AttemptCoordinator {
         binding: NativeBinding,
         usage: Option<TokenUsage>,
     ) -> Result<(AttemptPhase, AttemptReport)> {
-        let (req, package) = (at.req, at.package);
+        let req = at.req;
         self.ledger.accepted(at.key, Some(binding))?;
-        if req.context.coordinator.availability_epoch().await? != package.epoch {
+        if req.context.coordinator.availability_epoch().await? != at.package.epoch {
             return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("disclosure changed before settlement") }));
         }
         let root = at.decision.workspace.as_ref().context("checkout missing")?;
         let expected_commit = at.candidate().and_then(|c| c.checkout_revision.as_deref());
         let owner = req.round.as_ref().map(|r| r.owner);
-        let (phase, report) = self.settle_external_completion(at.key, root, text, usage.clone(), false, owner, Some(expected_commit)).await?;
-        if phase == AttemptPhase::Settled && validate_guard(&req.context.coordinator, Some(&req.run), &package.sources, Some(package.epoch)).is_err() {
-            return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("authorization changed before settlement") }));
-        }
-        Ok((phase, report))
+        self.settle_external_completion(at.key, root, text, usage, false, owner, Some(expected_commit)).await
     }
 
     #[allow(clippy::too_many_arguments)]

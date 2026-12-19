@@ -1485,6 +1485,27 @@ async fn an_answer_settles_as_cancelled_once_its_disclosure_changed() {
     assert!(answered_in(&f, "stale").await.0.is_empty());
 }
 
+/// A driver given disclosed text settles under the disclosure's authority
+/// however it says it ended: a finished turn it reports once a source
+/// elsewhere was withdrawn settles as cancelled, and its answer never
+/// reaches the turn.
+#[tokio::test]
+async fn a_finished_turn_settles_as_cancelled_once_its_disclosure_changed() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let fake = Arc::new(FakeDriver::new("fake", []));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let unrelated = unrelated_turn(&f).await;
+    let steps = vec![Step::Accept, Step::Act(Box::new(withdraw(&f.context, &unrelated)))];
+    let report = AttemptReport { projection: Some(OutcomeProjection::Answer), answer: Some("a stale review".into()), ..Default::default() };
+    fake.push(Script { steps, ending: Ending::Outcome(DriverOutcome::Finished { phase: AttemptPhase::Settled, report }) });
+    ask_the_fake(&f, "finished", "review this change").await.unwrap_err();
+
+    let attempt = attempt_in(&f, "finished");
+    assert_eq!((attempt.phase, attempt.report.unwrap().error.as_deref()), (AttemptPhase::Cancelled, Some("authorization changed before settlement")));
+    assert!(answered_in(&f, "finished").await.0.is_empty());
+}
+
 /// After a restart, an answer observed for an attempt left in reconciliation
 /// settles only while the sources that authorized it are still available:
 /// one whose owner's message was withdrawn meanwhile is cancelled.
