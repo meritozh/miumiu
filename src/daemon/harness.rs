@@ -16,7 +16,7 @@ use super::protocol::DaemonEventPayload;
 use crate::runtime::store::RuntimeStore;
 use miumiu_contracts::{
     approval::{ApprovalAnswer, ApprovalList, ApprovalResolution, ApprovalSource, ApprovalView},
-    harness::{SessionHarness, SessionHarnessUpdate},
+    harness::{ReconcileOutcome, ReconcileRequest, SessionHarness, SessionHarnessUpdate},
     permission::ApprovalDecision,
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/harness/runs/{run}", get(run_view))
         .route("/v1/harness/runs/{run}/events", get(events))
         .route("/v1/harness/attempts/control", post(control))
+        .route("/v1/harness/attempts/reconcile", post(reconcile))
         .route("/v1/harness/attempts/observe", post(observe))
         .route("/v1/harness/attempts/show", post(attempt_view))
         .route("/v1/harness/artifacts/read", post(artifact))
@@ -522,6 +523,48 @@ async fn control(
         runtime.harness().control(&body.key, &body.command).await,
         Some(StatusCode::CONFLICT),
     )
+}
+
+/// Records the owner's account of an attempt that waits for reconciliation:
+/// a `reconcile` control at the attempt's control revision as it reads now,
+/// with the owner as its actor. When another control moves the revision on
+/// first, it is sent again while the attempt still waits. A refusal says
+/// why: the attempt no longer waits, or (for `settled`) it has no answer to
+/// keep.
+async fn reconcile(
+    State(runtime): State<Arc<Runtime>>,
+    Json(ReconcileRequest { key, outcome, evidence }): Json<ReconcileRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let harness = runtime.harness();
+    let phase = match outcome {
+        ReconcileOutcome::Settled => AttemptPhase::Settled,
+        ReconcileOutcome::Failed => AttemptPhase::Failed,
+        ReconcileOutcome::Cancelled => AttemptPhase::Cancelled,
+    };
+    let waiting = |attempt: Option<&AttemptRecord>| attempt.is_some_and(|a| a.phase == AttemptPhase::NeedsReconciliation);
+    for _ in 0..3 {
+        let attempt = harness.ledger().attempt(&key).map_err(internal)?;
+        let Some(control_revision) = attempt.as_ref().filter(|a| waiting(Some(a))).map(|a| a.control_revision) else {
+            return Err(fail(StatusCode::NOT_FOUND, "attempt no longer waits for reconciliation"));
+        };
+        let command = ControlCommand {
+            command_id: uuid::Uuid::new_v4().to_string(),
+            control_revision,
+            action: ControlAction::Reconcile { outcome: phase, evidence: evidence.clone(), actor: "owner".into() },
+        };
+        let receipt = harness.control(&key, &command).await.map_err(|error| fail(StatusCode::CONFLICT, &error.to_string()))?;
+        match receipt.status {
+            ControlStatus::Accepted => return Ok(Json(json!({ "key": key, "phase": receipt.phase }))),
+            ControlStatus::ScopeChanged => continue,
+            ControlStatus::Blocked if waiting(harness.ledger().attempt(&key).map_err(internal)?.as_ref()) => {
+                return Err(fail(StatusCode::CONFLICT, "the attempt has no answer to keep, so it cannot be reconciled as settled"));
+            }
+            ControlStatus::Blocked | ControlStatus::StaleFence | ControlStatus::AlreadyResolved => {
+                return Err(fail(StatusCode::NOT_FOUND, "attempt no longer waits for reconciliation"));
+            }
+        }
+    }
+    Err(fail(StatusCode::CONFLICT, "the attempt kept changing while it was reconciled; try again"))
 }
 
 async fn artifact(
@@ -1085,6 +1128,61 @@ mod tests {
         let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
         assert_eq!(resolved.status, GraphRunStatus::Completed);
         assert!(server.client.approvals().await.unwrap().is_empty());
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The owner reconciles an attempt that waits for it by its key alone:
+    /// the daemon records the outcome as the owner's at the attempt's control
+    /// revision as it reads now. `settled` without an answer to keep is
+    /// refused while the attempt keeps waiting; once it is reconciled it no
+    /// longer waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_owner_reconciles_a_waiting_attempt_by_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        // A chat turn whose run record the outcome is projected into.
+        let run = RunContext::chat(&session, runtime.feature_snapshot());
+        let record = crate::runtime::conversation::ConversationTurnRecord::new(&session, &run.run_id, RunKind::Chat, "write it");
+        let parts = vec![crate::llm::types::ChatContentPart::text("write it")];
+        let _turn = runtime.context.begin_turn(run.clone(), parts, record, None).await.unwrap();
+        let _run = crate::runtime::run::RunEngine::new(runtime.store.clone()).begin(run.clone()).await.unwrap();
+        let attempt = ledger.dispatch(&run, None, builtin_decision(), AttemptScope::default()).unwrap();
+        let attempt = ledger.accepted(&attempt.key, None).unwrap();
+        // A write in flight leaves its outcome in doubt.
+        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        let waiting = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap();
+        assert_eq!(waiting.phase, AttemptPhase::NeedsReconciliation);
+        let key = waiting.key.clone();
+        let reconcile = |outcome: &str, evidence: &str| {
+            let request: ReconcileRequest =
+                serde_json::from_value(json!({ "key": key, "outcome": outcome, "evidence": evidence })).unwrap();
+            let client = &server.client;
+            async move { client.post_json::<Value, _>("/v1/harness/attempts/reconcile", &request).await }
+        };
+
+        let settled = reconcile("settled", "it wrote the file").await.unwrap_err();
+        assert!(settled.to_string().contains("no answer to keep"), "{settled:#}");
+        let empty = reconcile("failed", "  ").await.unwrap_err();
+        assert!(empty.to_string().contains("evidence"), "{empty:#}");
+        assert_eq!(ledger.attempt(&key).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation);
+
+        let reply = reconcile("failed", "the file is unchanged").await.unwrap();
+        assert_eq!(reply["phase"], "failed");
+        let reconciled = ledger.attempt(&key).unwrap().unwrap();
+        assert_eq!(reconciled.phase, AttemptPhase::Failed);
+        let note = reconciled.report.unwrap().reconciliation.unwrap();
+        assert_eq!(
+            (note.actor.as_str(), note.evidence.as_str(), note.resolved_actions.as_slice()),
+            ("owner", "the file is unchanged", ["call-write".to_owned()].as_slice())
+        );
+
+        let again = reconcile("cancelled", "twice").await.unwrap_err();
+        assert!(again.to_string().contains("no longer waits"), "{again:#}");
 
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();

@@ -213,6 +213,27 @@ pub struct AttemptKey {
     pub fence: u64,
 }
 
+/// What the owner attests became of an attempt that waits for reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    /// It finished: its answer stands.
+    Settled,
+    Failed,
+    Cancelled,
+}
+
+/// The owner's account of an attempt that waits for reconciliation
+/// (`POST /v1/harness/attempts/reconcile`): what became of it, and how they
+/// know. The daemon records it with the owner as its actor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileRequest {
+    pub key: AttemptKey,
+    pub outcome: ReconcileOutcome,
+    pub evidence: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeBinding {
     pub native_thread_id: String,
@@ -271,5 +292,24 @@ mod tests {
         let runtime = DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::FullAccess, RuntimeMode::ApprovalRequired]));
         assert_eq!(serde_json::to_value(runtime).unwrap(), json!({"runtime": ["approval-required", "full-access"]}));
         assert_eq!(serde_json::from_value::<DriverModes>(json!({"runtime": ["full-access", "approval-required"]})).unwrap(), runtime);
+    }
+
+    /// A reconciliation names the attempt, one of three terminal outcomes and
+    /// the owner's evidence; it takes no actor, which the daemon sets.
+    #[test]
+    fn a_reconciliation_names_its_attempt_outcome_and_evidence() {
+        let wire = json!({
+            "key": {"run_id": "run-1", "attempt_id": "a-1", "fence": 2},
+            "outcome": "cancelled", "evidence": "I stopped it in the terminal"
+        });
+        let request: ReconcileRequest = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(request.outcome, ReconcileOutcome::Cancelled);
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let mut with_actor = wire.clone();
+        with_actor["actor"] = json!("someone");
+        assert!(serde_json::from_value::<ReconcileRequest>(with_actor).is_err());
+        let mut running = wire;
+        running["outcome"] = json!("running");
+        assert!(serde_json::from_value::<ReconcileRequest>(running).is_err());
     }
 }
