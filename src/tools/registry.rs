@@ -121,6 +121,10 @@ impl ToolSetSnapshot {
     pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
         Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
     }
+    /// Keeps only the tools `keep` accepts.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&Tool) -> bool) {
+        Arc::make_mut(&mut self.tools).retain(|_, entry| keep(&entry.tool));
+    }
     /// Narrow an existing Work source grant while retaining its feature,
     /// effect classification, and per-invocation execution authority.
     pub(crate) fn pin_work_read(mut self, source: Tool) -> anyhow::Result<Self> {

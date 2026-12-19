@@ -686,14 +686,12 @@ impl BoundTurn {
                 params.context.as_ref().and_then(|c| c.native_attempt())
             {
                 attempt.check()?;
-                let mut selected = attempt.tools.unwrap_or_else(|| snapshot.clone());
+                let mut selected = attempt.tools.clone().unwrap_or_else(|| snapshot.clone());
                 if params.control.execution.is_none() {
                     // A chat child needs its own explicit grant and fenced Run.
                     selected.remove_tool("delegate");
                 }
-                if let Some(allow) = &attempt.grant.tools {
-                    selected.retain_names(allow);
-                }
+                attempt.visible(&mut selected);
                 selected
             } else {
                 snapshot

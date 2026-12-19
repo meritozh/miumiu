@@ -718,6 +718,9 @@ const PERSONAL: &str = "the owner lives in Lyon";
 /// trusted. The owner has one personal memory, `PERSONAL`.
 struct ChatSessions {
     _dir: TempDir,
+    /// The workspace's file tools (and shell, where compiled), registered
+    /// as the daemon registers them.
+    _tools: Vec<crate::tools::registry::ToolRegistration>,
     context: Arc<crate::runtime::context::ContextCoordinator>,
     harness: Arc<super::AttemptCoordinator>,
     runs: Arc<crate::runtime::run::RunEngine>,
@@ -768,6 +771,13 @@ async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
+    let mut registered = crate::tools::implementations::file_tools::file_tools(sandbox.clone());
+    #[cfg(feature = "feature-shell")]
+    registered.push(crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()));
+    let registered = registered
+        .into_iter()
+        .map(|tool| tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap())
+        .collect();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), Default::default(), sandbox));
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let drivers = test_drivers(&ledger, router.clone(), others, &[]);
@@ -785,7 +795,7 @@ async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>
         },
         4,
     );
-    ChatSessions { _dir: dir, context, harness, runs, topics, sessions }
+    ChatSessions { _dir: dir, _tools: registered, context, harness, runs, topics, sessions }
 }
 
 /// A native chat turn carries the personal memories only when the model it
@@ -898,6 +908,27 @@ async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attemp
     }
 }
 
+/// The latest run's attempt once it waits for the owner, and the approval it
+/// waits on.
+async fn pending_approval(f: &ChatSessions) -> (super::ledger::AttemptRecord, super::ledger::Approval) {
+    loop {
+        let current = f.runs.list_runs(1).unwrap().first().and_then(|run| f.harness.ledger().current(&run.run_id).unwrap());
+        if let Some(attempt) = current {
+            if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
+                return (attempt, pending);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The owner's `decision` on the `pending` approval of `attempt`.
+async fn decide(f: &ChatSessions, attempt: &super::ledger::AttemptRecord, pending: &super::ledger::Approval, decision: ApprovalDecision) -> ControlStatus {
+    let action = ControlAction::Decide { approval_id: pending.approval_id.clone(), action_digest: pending.action_digest.clone(), decision };
+    let id = format!("decide-{}", pending.approval_id);
+    f.harness.control(&attempt.key, &control(attempt, &id, action)).await.unwrap().status
+}
+
 /// A builtin chat turn at approval-required asks before its write and writes
 /// once the owner accepts. The request is a file change about the write's
 /// subject (the tool and a digest of what it would write, not bound to the
@@ -918,15 +949,7 @@ async fn an_approval_required_turn_writes_once_the_owner_accepts() {
     let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
     prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() });
     let accept = async {
-        let (attempt, pending) = loop {
-            let current = f.runs.list_runs(1).unwrap().first().and_then(|run| f.harness.ledger().current(&run.run_id).unwrap());
-            if let Some(attempt) = current {
-                if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
-                    break (attempt, pending);
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
+        let (attempt, pending) = pending_approval(&f).await;
         assert!(!note.exists(), "nothing is written before the owner answers");
         let action = ControlAction::Decide {
             approval_id: pending.approval_id.clone(),
@@ -955,6 +978,70 @@ async fn an_approval_required_turn_writes_once_the_owner_accepts() {
         (answered.phase, answered.decision, answered.kind, answered.subject.as_str()),
         (ApprovalPhase::Released, Some(ApprovalDecision::Accept), RequestKind::FileChange, pending.subject.as_str())
     );
+}
+
+/// A builtin chat turn at auto-accept-edits writes in its workspace at once
+/// and asks before a command: the shell's request is a command about the
+/// shell's subject, and a declined command does not run while the turn goes
+/// on.
+#[cfg(feature = "feature-shell")]
+#[tokio::test]
+async fn an_auto_accept_edits_turn_edits_at_once_and_asks_before_a_command() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "note it, then run it";
+    let write = serde_json::json!({"path": "note.txt", "content": "edited"});
+    let shell = serde_json::json!({"command": "printf ran > ran.txt"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("write-note", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("run-it", "shell", shell), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("declined"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let workspace = f._dir.path().join("workspace");
+    let session = f.sessions.try_create_session("editing").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::AutoAcceptEdits), ..Default::default() });
+    let decline = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(std::fs::read_to_string(workspace.join("note.txt")).unwrap(), "edited", "the edit ran without asking");
+        assert!(!workspace.join("ran.txt").exists(), "the command waits for the owner");
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::Decline).await, ControlStatus::Accepted);
+        (attempt.key, pending)
+    };
+    let both = async { tokio::join!(Box::pin(session.run_test_prepared(prepared, parts)), decline) };
+    let (turn, (key, pending)) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("the turn goes on once the owner declines");
+    turn.unwrap();
+
+    assert!(!workspace.join("ran.txt").exists(), "a declined command never runs");
+    assert_eq!(pending.kind, RequestKind::Command);
+    assert!(pending.subject.starts_with("shell:"), "{}", pending.subject);
+    let attempt = f.harness.ledger().attempt(&key).unwrap().unwrap();
+    assert_eq!((attempt.phase, attempt.scope.mode.runtime), (AttemptPhase::Settled, RuntimeMode::AutoAcceptEdits));
+    let asked: Vec<_> = attempt.approvals.iter().map(|a| (a.approval_id.as_str(), a.phase, a.decision)).collect();
+    assert_eq!(asked, [(pending.approval_id.as_str(), ApprovalPhase::Denied, Some(ApprovalDecision::Decline))], "only the command asked");
+}
+
+/// A plan chat turn shows its model only the tools that never ask: it reads
+/// the workspace through the jail's own read tools, and sees no tool that
+/// writes or runs a command.
+#[tokio::test]
+async fn a_plan_turn_sees_no_tool_that_would_ask() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "look around";
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("looked"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let session = f.sessions.try_create_session("planning").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() });
+    session.run_test_prepared(prepared, parts).await.unwrap();
+
+    let requests = model.requests();
+    let seen: std::collections::BTreeSet<&str> = requests[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(seen, ["glob", "grep", "read"].into_iter().collect());
 }
 
 /// The drivers a test daemon routes over: the builtin running attempts of
@@ -1286,29 +1373,32 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), ids.map(|id| excluded(id, "builtin-read-v1", "insufficient_isolation", no_reads)));
 }
 
-/// A runtime mode the builtin does not run yet is refused rather than run as
-/// another: routing excludes the builtin from a turn that asks for it, and no
-/// profile takes it as its ceiling.
+/// A runtime mode the builtin does not run is refused rather than run as
+/// another: routing excludes the builtin from a turn that asks for `auto`,
+/// and no profile takes it as its ceiling. Auto-accept-edits it runs.
 #[tokio::test]
 async fn routing_refuses_a_runtime_mode_its_driver_does_not_run() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let harness = routed(dir.path(), false, &[]);
     let profile = |mode: &str| serde_json::from_value(json!({"id": "careful", "revision": 0, "runtime_mode": mode})).unwrap();
-    for (mode, name) in [(RuntimeMode::AutoAcceptEdits, "auto-accept-edits"), (RuntimeMode::Auto, "auto")] {
-        let asked = HarnessSelection { runtime_mode: Some(mode), ..Default::default() };
-        let decision = harness.registry.evaluate(&asked, chat_asks(false, None)).await;
-        let builtin = &recorded(&decision)[0];
-        assert_eq!(decision.selected, None);
-        assert_eq!(
-            [&builtin["profile_id"], &builtin["available"], &builtin["reason"], &builtin["detail"], &builtin["mode"]["runtime"]],
-            [&json!("builtin"), &json!(false), &json!("mode_unsupported"), &json!("this driver does not run this runtime mode yet"), &json!(name)]
-        );
-        let refused = harness.save_profile(profile(name)).unwrap_err().to_string();
-        assert_eq!(refused, format!("runtime mode \"{name}\" is not supported yet"));
-    }
+    let asked = HarnessSelection { runtime_mode: Some(RuntimeMode::Auto), ..Default::default() };
+    let decision = harness.registry.evaluate(&asked, chat_asks(false, None)).await;
+    let builtin = &recorded(&decision)[0];
+    assert_eq!(decision.selected, None);
+    assert_eq!(
+        [&builtin["profile_id"], &builtin["available"], &builtin["reason"], &builtin["detail"], &builtin["mode"]["runtime"]],
+        [&json!("builtin"), &json!(false), &json!("mode_unsupported"), &json!("this driver does not run this runtime mode yet"), &json!("auto")]
+    );
+    let refused = harness.save_profile(profile("auto")).unwrap_err().to_string();
+    assert_eq!(refused, "runtime mode \"auto\" is not supported yet");
     assert!(harness.profiles().unwrap().is_empty());
-    assert_eq!(harness.save_profile(profile("approval-required")).unwrap().runtime_mode, Some(RuntimeMode::ApprovalRequired));
+
+    let edits = HarnessSelection { runtime_mode: Some(RuntimeMode::AutoAcceptEdits), ..Default::default() };
+    let decision = harness.registry.evaluate(&edits, chat_asks(false, None)).await;
+    assert_eq!(decision.selected.as_deref(), Some("builtin"));
+    assert_eq!(recorded(&decision)[0]["mode"]["runtime"], json!("auto-accept-edits"));
+    assert_eq!(harness.save_profile(profile("auto-accept-edits")).unwrap().runtime_mode, Some(RuntimeMode::AutoAcceptEdits));
 }
 
 /// A driver that declares `traits` and finds every candidate it is asked

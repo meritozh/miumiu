@@ -1,10 +1,12 @@
-//! Native dispatch gates share the same fence as controls. Read-only turns
-//! freeze trusted file handlers in their own registry before the first step.
+//! Native dispatch gates share the same fence as controls. Each effect passes
+//! the builtin gate at the attempt's mode: it runs, waits for the owner, or
+//! is refused.
 use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, AttemptPhase};
+use super::permission::{builtin_gate, exposes, Gate};
 use crate::runtime::context::ContextTurn;
 use crate::tools::registry::ToolSetSnapshot;
 use crate::tools::types::ApprovalClass;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use miumiu_contracts::permission::RequestKind;
 use serde_json::{json, Value};
 
@@ -15,10 +17,19 @@ pub(crate) struct NativeAttempt {
     pub ledger: AttemptLedger,
     pub key: AttemptKey,
     pub tools: Option<ToolSetSnapshot>,
-    pub approve_writes: bool,
 }
 
 impl NativeAttempt {
+    /// Keeps of `snapshot` only the tools the attempt may see: those its
+    /// grant names, and in plan only those that never ask.
+    pub fn visible(&self, snapshot: &mut ToolSetSnapshot) {
+        if let Some(allow) = &self.grant.tools {
+            snapshot.retain_names(allow);
+        }
+        let mode = self.grant.mode;
+        snapshot.retain(|tool| exposes(&tool.effect, &mode));
+    }
+
     pub fn model_intent(
         &self,
         id: &str,
@@ -85,8 +96,13 @@ impl NativeAttempt {
             .to_hex()
             .to_string())
         };
+        let gate = builtin_gate(&tool.effect, &self.grant.mode);
+        if gate == Gate::Refuse {
+            bail!("a plan attempt cannot run {}", tool.name);
+        }
+        let ask = gate == Gate::Ask;
         let capture = || -> Result<_> {
-            let prepared = if self.approve_writes {
+            let prepared = if ask {
                 tool.handler.prepare_approval(input)?
             } else {
                 None
@@ -103,7 +119,7 @@ impl NativeAttempt {
             Ok((identity(&effective)?, description, handler, subject))
         };
         let (digest, description, handler, subject) = capture()?;
-        if !self.approve_writes {
+        if !ask {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest))
                 .await?;
             return Ok(None);

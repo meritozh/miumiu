@@ -23,9 +23,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// In the daemon, metered, in the session's window. It has no reviewer of its
-/// own to decide for the owner, so it runs no `auto`; and its gate either
-/// asks before every effect or before none, so it runs no
-/// `auto-accept-edits` either until the gate tells edits from commands.
+/// own to decide for the owner, so it runs no `auto`.
 pub(super) const TRAITS: DriverTraits = DriverTraits {
     in_process: true,
     observable: false,
@@ -33,7 +31,11 @@ pub(super) const TRAITS: DriverTraits = DriverTraits {
     input: DriverInputKind::SessionWindow,
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: false,
-    modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::FullAccess])),
+    modes: DriverModes::Runtime(RuntimeModes::of(&[
+        RuntimeMode::ApprovalRequired,
+        RuntimeMode::AutoAcceptEdits,
+        RuntimeMode::FullAccess,
+    ])),
 };
 
 /// The profile revision a candidate records before any probe admitted it.
@@ -140,37 +142,33 @@ impl HarnessDriver for BuiltinDriver {
             .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        // Every effect asks under approval-required; full access, the only
-        // other runtime mode admitted here, asks none.
-        let read_only = grant.mode.interaction == InteractionMode::Plan;
-        let approve_writes = grant.mode.runtime == RuntimeMode::ApprovalRequired;
-        let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
-            match &req.round {
-                Some(round) => {
-                    let snapshot = req.agent.bounded_tools(Some(path), true)?;
-                    Some(round.owner.pinned_tools(snapshot, path, revision).await?)
-                }
-                None => Some(req.agent.pinned_review_tools(path, revision).await?),
+        let plan = grant.mode.interaction == InteractionMode::Plan;
+        let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
+        let tools = match (&req.round, pinned) {
+            (Some(round), Some((path, revision))) => Some(round.owner.pinned_tools(req.agent.bounded_tools(true)?, path, revision).await?),
+            (None, Some((path, revision))) => Some(req.agent.pinned_review_tools(path, revision).await?),
+            // A Work round's graph leaves and delegated children run their
+            // tools past the gate, so a round that asks before any effect
+            // keeps them hidden.
+            (Some(_), None) if plan || grant.mode.runtime < RuntimeMode::FullAccess => Some(req.agent.bounded_tools(plan)?),
+            (Some(_), None) => None,
+            (None, None) => {
+                // A chat turn's tools work in the checkout it named, else in
+                // its topic's workspace; the gate decides what asks.
+                let workspace = match req.selection.workspace {
+                    Some(_) => decision.workspace.as_deref(),
+                    None => req.chat_workspace_root.as_deref(),
+                };
+                workspace
+                    .map(|workspace| req.agent.workspace_tools_snapshot(workspace, req.context.user_turn()))
+                    .transpose()?
             }
-        } else if read_only || approve_writes {
-            Some(req.agent.bounded_tools(decision.workspace.as_deref(), read_only)?)
-        } else if req.round.is_none() {
-            match req.chat_workspace_root.as_deref() {
-                Some(workspace) => Some(
-                    req.agent
-                        .workspace_tools_snapshot(workspace, req.context.user_turn())?,
-                ),
-                None => None,
-            }
-        } else {
-            None
         };
         let native = NativeAttempt {
             grant: grant.clone(),
             key: key.clone(),
             ledger: self.ledger.clone(),
             tools,
-            approve_writes,
             profile: selected.profile.clone(),
         };
         let local = req.turn.attempt_turn();

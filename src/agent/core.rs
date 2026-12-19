@@ -183,33 +183,22 @@ impl Agent {
         }
     }
 
+    /// The tools of the Work execution this agent runs for, kept to those
+    /// that only act through the gate: Work's own records and reads, and the
+    /// project's edits unless `read_only`.
     pub(crate) fn bounded_tools(
         &self,
-        workspace: Option<&std::path::Path>,
         read_only: bool,
     ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        if let Some(execution) = &self.config.execution {
-            return Ok(self
-                .registry
-                .execution_snapshot(execution)
-                .for_controlled_work(read_only));
-        }
-        let root = workspace
-            .ok_or_else(|| anyhow::anyhow!("read-only review has no authorized workspace"))?;
-        let sandbox = self.workspace_sandbox(root.into())?;
-        let registry = ToolRegistry::new();
-        let mut registrations = Vec::new();
-        for tool in crate::tools::implementations::file_tools::file_tools(sandbox) {
-            if !read_only || tool.feature.as_str() == crate::features::WORKSPACE_READ {
-                registrations.push(registry.register_scoped(self.config.feature_scope, tool)?);
-            }
-        }
-        let snapshot = registry.snapshot(self.config.feature_scope, &self.config.feature_snapshot);
-        anyhow::ensure!(
-            !snapshot.list_tools().is_empty(),
-            "workspace reading is not enabled for this profile"
-        );
-        Ok(snapshot)
+        let execution = self
+            .config
+            .execution
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("a Work round runs for an execution"))?;
+        Ok(self
+            .registry
+            .execution_snapshot(execution)
+            .for_controlled_work(read_only))
     }
 
     /// Freezes a per-turn tool snapshot rebound to `workspace` for enabled
