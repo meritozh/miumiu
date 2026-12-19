@@ -140,6 +140,11 @@ impl Profile {
         self.rule("allow", "file-read-metadata", "literal", path)
     }
 
+    /// Denies renaming or removing `path` itself; what it contains is not affected.
+    pub(crate) fn deny_removal(&mut self, path: &Path) -> anyhow::Result<()> {
+        self.rule("deny", "file-write-unlink", "literal", path)
+    }
+
     pub(crate) fn confine(self, launcher: &Path, environment: &[(OsString, OsString)]) -> Confinement {
         Confinement { launcher: launcher.to_path_buf(), profile: self.text, environment: environment.to_vec() }
     }

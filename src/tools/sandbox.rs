@@ -1,5 +1,6 @@
 use crate::rooted_file;
 use crate::tools::confinement::{Access, Confinement, ProcessPolicy, Profile};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -221,7 +222,8 @@ impl Sandbox {
     }
 
     // In order: deny each protected path, then open the directory if it lies in one,
-    // which re-denies the protected paths inside it.
+    // which re-denies the protected paths inside it; last, keep every ancestor of a
+    // protected path in place.
     fn profile(&self, denies: fn(Protection) -> Option<Access>, opened: Option<(&Path, Access)>) -> anyhow::Result<Profile> {
         let denied: Vec<(&Path, Access)> = self
             .policy
@@ -238,6 +240,13 @@ impl Sandbox {
                 anyhow::anyhow!("directory {} cannot be canonicalized: {e}", directory.display())
             })?;
             open(&mut profile, &denied, &directory, access)?;
+        }
+        // Rules match paths, so renaming an ancestor would carry a protected path out
+        // from under its rule (`mv ~/.miumiu x`, then read `x/config.json`). No
+        // ancestor may be renamed or removed; written last, no opening reopens one.
+        let ancestors: BTreeSet<&Path> = denied.iter().flat_map(|(path, _)| path.ancestors().skip(1)).collect();
+        for ancestor in ancestors {
+            profile.deny_removal(ancestor)?;
         }
         Ok(profile)
     }
@@ -378,10 +387,12 @@ mod tests {
         write(&home.join(".aws/credentials"), "aws-secret");
         write(&home.join(".netrc"), "netrc-secret");
         write(&home.join(".ssh/id_test"), "ssh-key");
+        write(&home.join(".config/gcloud/creds"), "gcloud-secret");
         write(&tmp.join("data/config.json"), "api-key");
         let protected = vec![
             ProtectedPath::new(tmp.join("data"), Protection::DaemonOwned),
             ProtectedPath::new(home.join(".aws"), Protection::Credential),
+            ProtectedPath::new(home.join(".config/gcloud"), Protection::Credential),
             ProtectedPath::new(home.join(".netrc"), Protection::Credential),
             ProtectedPath::new(home.join(".ssh"), Protection::ShellReadable),
         ];
@@ -408,6 +419,12 @@ mod tests {
             format!("ln -s {} link && cat link", data.display()),
             "ln -s .aws/credentials aws && cat aws".into(),
             "sh -c 'sh -c \"cat .aws/credentials\"'".into(),
+            // A hard link names the same file elsewhere; renaming an ancestor of a
+            // protected path, the workspace itself included, would move it out of
+            // its rule.
+            "ln .aws/credentials hard && cat hard".into(),
+            "mv .config .cfg && cat .cfg/gcloud/creds".into(),
+            "cd .. && mv home moved && cat moved/.aws/credentials".into(),
         ] {
             let (ok, output) = sh(&shell, &home, &denied).await;
             assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
@@ -416,6 +433,9 @@ mod tests {
         assert_eq!(sh(&shell, &home, "cat .ssh/id_test").await, (true, "ssh-key".into()));
         assert_eq!(sh(&shell, &home, "echo notes > notes.txt && cat notes.txt").await, (true, "notes\n".into()));
         assert_eq!(std::fs::read_to_string(home.join(".ssh/id_test")).unwrap(), "ssh-key");
+        // Inside an ancestor everything else is still possible.
+        let (ok, output) = sh(&shell, &home, "mkdir .config/tool && echo x > .config/tool/a && mv .config/tool/a .config/tool/b && rm -r .config/tool").await;
+        assert!(ok, "{output}");
     }
 
     #[tokio::test]
@@ -495,12 +515,16 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (home, mut protected) = owner_home(tmp.path());
         write(&home.join(".codex/auth.json"), "codex-login");
+        write(&home.join(".miumiu/config.json"), "api-key");
         protected.push(ProtectedPath::new(home.join(".codex"), Protection::Credential));
+        protected.push(ProtectedPath::new(home.join(".miumiu/config.json"), Protection::DaemonOwned));
         let agent = sandbox(&home, &protected).agent_confinement().unwrap();
         assert!(!agent.profile().contains("(allow file"), "{}", agent.profile());
         let data = tmp.path().join("data/config.json");
-        let (ok, output) = sh(&agent, &home, &format!("cat {}", data.display())).await;
-        assert!(!ok && output.contains("Operation not permitted"), "{output}");
+        for denied in [format!("cat {}", data.display()), "cat .miumiu/config.json".into(), "mv .miumiu .mm && cat .mm/config.json".into()] {
+            let (ok, output) = sh(&agent, &home, &denied).await;
+            assert!(!ok && output.contains("Operation not permitted") && !output.contains("api-key"), "{denied}: {output}");
+        }
         assert_eq!(sh(&agent, &home, "cat .codex/auth.json && cat .aws/credentials").await, (true, "codex-loginaws-secret".into()));
     }
 
