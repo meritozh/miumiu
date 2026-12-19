@@ -1,7 +1,7 @@
 //! A durable intent owns one private checkout. Only a confirmed registration
 //! and directory identity may be used by an execution or maintenance action.
 use super::{context::put, store::NAMESPACE, WorkResult, WorkRuntime};
-use crate::tools::sandbox::Sandbox;
+use crate::tools::{confinement::{Access, Confinement}, sandbox::Sandbox};
 use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,7 +9,7 @@ use std::{
     io::Read,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 pub(super) const FILE_LIMIT: usize = 512 * 1024;
@@ -106,8 +106,9 @@ pub(super) fn resolve_coding_project(
             .to_str()
             .ok_or_else(|| anyhow::anyhow!("non-UTF8 repo"))?,
     )?;
+    let git = Git::new(sandbox, None)?;
     anyhow::ensure!(
-        project.repository == git_path(&project.repository, "--show-toplevel")?,
+        project.repository == git.path(&project.repository, "--show-toplevel")?,
         "select the repository root"
     );
     anyhow::ensure!(
@@ -117,7 +118,7 @@ pub(super) fn resolve_coding_project(
             && !project.base.chars().any(char::is_control),
         "invalid Git base"
     );
-    project.base = line(
+    project.base = git.line(
         &project.repository,
         &[
             "rev-parse",
@@ -164,105 +165,127 @@ fn ident(path: &Path) -> anyhow::Result<(u64, u64)> {
     );
     Ok((meta.dev(), meta.ino()))
 }
-pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
-    let mut cmd = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(key);
-        }
-    }
-    let out = cmd
-        .current_dir(cwd)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .args([
-            "--no-pager",
-            "--no-replace-objects",
-            "--no-optional-locks",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "core.untrackedCache=false",
-            "-c",
-            "core.fileMode=true",
-            "-c",
-            "diff.ignoreSubmodules=none",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .output()?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git {} failed ({}): {}",
-        args[0],
-        out.status,
-        String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)])
-    );
-    anyhow::ensure!(
-        out.stdout.len() <= OUTPUT_LIMIT,
-        "Git output exceeds evidence limit"
-    );
-    Ok(out.stdout)
+/// Git as the daemon runs it on a coding Work's repository and checkout. What it
+/// runs follows files a shell may have written (the repository's configuration
+/// and attributes, a nested repository's own configuration), so it runs confined
+/// as a shell is, with the checkout opened, and gets none of the daemon's
+/// environment but `PATH` and `HOME`.
+pub(super) struct Git {
+    confinement: Confinement,
 }
 
-fn line(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
-    Ok(String::from_utf8(git(cwd, args)?)?
-        .trim_end_matches('\n')
-        .to_owned())
-}
-fn git_path(cwd: &Path, arg: &str) -> anyhow::Result<PathBuf> {
-    Ok(PathBuf::from(line(cwd, &["rev-parse", "--path-format=absolute", arg])?).canonicalize()?)
-}
-fn controlled_config(repo: &Path) -> anyhow::Result<()> {
-    let config = git(repo, &["config", "--null", "--name-only", "--list"])?;
-    for key in config.split(|&b| b == 0) {
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-        anyhow::ensure!(
-            !(key.starts_with("filter.")
-                || key.starts_with("diff.")
-                    && (key.ends_with(".command") || key.ends_with(".textconv"))
-                || key.starts_with("extensions.partialclone")
-                || key == "core.alternaterefscommand"
-                || key.starts_with("remote.") && key.ends_with(".promisor")),
-            "unsupported executable Git configuration: {key}"
-        );
+impl Git {
+    /// Git confined to what a shell reaches, with `checkout` (a coding Work's
+    /// worktree in the data root, which need not exist yet) opened.
+    fn new(sandbox: &Sandbox, checkout: Option<&Path>) -> anyhow::Result<Self> {
+        let confinement = sandbox.program_confinement(checkout.map(|checkout| (checkout, Access::ReadWrite)))?;
+        Ok(Self { confinement })
     }
-    Ok(())
+
+    pub(super) fn run(&self, cwd: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+        let mut cmd = self.confinement.blocking_command("git");
+        for name in ["PATH", "HOME"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        let out = cmd
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "--no-optional-locks",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
+                "-c",
+                "core.untrackedCache=false",
+                "-c",
+                "core.fileMode=true",
+                "-c",
+                "diff.ignoreSubmodules=none",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {} failed ({}): {}",
+            args[0],
+            out.status,
+            String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)])
+        );
+        anyhow::ensure!(
+            out.stdout.len() <= OUTPUT_LIMIT,
+            "Git output exceeds evidence limit"
+        );
+        Ok(out.stdout)
+    }
+
+    fn line(&self, cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
+        Ok(String::from_utf8(self.run(cwd, args)?)?
+            .trim_end_matches('\n')
+            .to_owned())
+    }
+    fn path(&self, cwd: &Path, arg: &str) -> anyhow::Result<PathBuf> {
+        Ok(PathBuf::from(self.line(cwd, &["rev-parse", "--path-format=absolute", arg])?).canonicalize()?)
+    }
+    fn check_config(&self, repo: &Path) -> anyhow::Result<()> {
+        let config = self.run(repo, &["config", "--null", "--name-only", "--list"])?;
+        for key in config.split(|&b| b == 0) {
+            let key = String::from_utf8_lossy(key).to_ascii_lowercase();
+            anyhow::ensure!(
+                !(key.starts_with("filter.")
+                    || key.starts_with("diff.")
+                        && (key.ends_with(".command") || key.ends_with(".textconv"))
+                    || key.starts_with("extensions.partialclone")
+                    || key == "core.alternaterefscommand"
+                    || key.starts_with("remote.") && key.ends_with(".promisor")),
+                "unsupported executable Git configuration: {key}"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl EnvironmentRecord {
-    pub(super) fn check_confirmed(&self) -> anyhow::Result<()> {
+    /// Git for this checkout: confined, with the worktree opened.
+    pub(super) fn git(&self, sandbox: &Sandbox) -> anyhow::Result<Git> {
+        Git::new(sandbox, Some(&self.directory))
+    }
+    pub(super) fn check_confirmed(&self, sandbox: &Sandbox) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.confirmed_version.as_ref() == Some(&self.digest()?),
+            self.confirmed_version.as_ref() == Some(&self.digest(sandbox)?),
             "checkout changed outside the confirmed work effects"
         );
         Ok(())
     }
-    pub(super) fn confirm_effect(&mut self) -> anyhow::Result<()> {
-        self.confirmed_version = Some(self.digest()?);
+    pub(super) fn confirm_effect(&mut self, sandbox: &Sandbox) -> anyhow::Result<()> {
+        self.confirmed_version = Some(self.digest(sandbox)?);
         Ok(())
     }
-    pub(super) fn verify(&self) -> anyhow::Result<()> {
+    fn verify(&self, git: &Git) -> anyhow::Result<()> {
         anyhow::ensure!(
             Some(ident(&self.directory)?) == self.identity
                 && ident(&self.common_git_dir)? == self.common_identity,
             "environment directory was replaced"
         );
-        self.check_registration()
+        self.check_registration(git)
     }
-    fn check_registration(&self) -> anyhow::Result<()> {
+    fn check_registration(&self, git: &Git) -> anyhow::Result<()> {
         anyhow::ensure!(
-            git_path(&self.directory, "--git-common-dir")? == self.common_git_dir
-                && git_path(&self.directory, "--show-toplevel")? == self.directory,
+            git.path(&self.directory, "--git-common-dir")? == self.common_git_dir
+                && git.path(&self.directory, "--show-toplevel")? == self.directory,
             "checkout no longer belongs to the recorded repository"
         );
-        let listing = git(&self.repository, &["worktree", "list", "--porcelain", "-z"])?;
+        let listing = git.run(&self.repository, &["worktree", "list", "--porcelain", "-z"])?;
         let entry = format!("worktree {}", self.directory.display());
         anyhow::ensure!(
             listing
@@ -272,15 +295,18 @@ impl EnvironmentRecord {
                 .any(|l| l == b"detached"),
             "detached worktree registration missing"
         );
-        controlled_config(&self.directory)
+        git.check_config(&self.directory)
     }
-    pub(super) fn ensure_ready(&self) -> anyhow::Result<()> {
+    pub(super) fn ensure_ready(&self, sandbox: &Sandbox) -> anyhow::Result<()> {
+        self.ready(&self.git(sandbox)?)
+    }
+    fn ready(&self, git: &Git) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.status == EnvironmentStatus::Ready,
             "environment is {:?}",
             self.status
         );
-        self.verify()
+        self.verify(git)
     }
 }
 
@@ -329,7 +355,7 @@ impl WorkRuntime {
                     "bound project or base changed"
                 );
                 if record.status != EnvironmentStatus::Preparing {
-                    let digest = record.digest()?;
+                    let digest = record.digest(self.sandbox())?;
                     anyhow::ensure!(
                         record.confirmed_version.as_ref() == Some(&digest),
                         "checkout differs from its last confirmed effect; inspect and restore the recorded version before resuming"
@@ -344,7 +370,7 @@ impl WorkRuntime {
                     .mode(0o700)
                     .create(&self.environment_root)?;
                 let root = self.environment_root.canonicalize()?;
-                let common = git_path(&project.repository, "--git-common-dir")?;
+                let common = Git::new(self.sandbox(), None)?.path(&project.repository, "--git-common-dir")?;
                 let id = uuid::Uuid::new_v4().to_string();
                 let rec = EnvironmentRecord {
                     work,
@@ -363,14 +389,16 @@ impl WorkRuntime {
                 (rec, 1)
             }
         };
+        // The worktree need not exist yet: Git opens it, then creates it.
+        let git = record.git(self.sandbox())?;
         anyhow::ensure!(
-            git_path(&record.repository, "--git-common-dir")? == record.common_git_dir
+            git.path(&record.repository, "--git-common-dir")? == record.common_git_dir
                 && ident(&record.common_git_dir)? == record.common_identity,
             "source repository changed"
         );
-        controlled_config(&record.repository)?;
+        git.check_config(&record.repository)?;
         if !record.directory.try_exists()? {
-            git(
+            git.run(
                 &record.repository,
                 &[
                     "worktree",
@@ -385,10 +413,10 @@ impl WorkRuntime {
                 ],
             )?;
         }
-        record.check_registration()?;
+        record.check_registration(&git)?;
         anyhow::ensure!(
-            line(&record.directory, &["rev-parse", "HEAD"])? == record.base
-                && git(
+            git.line(&record.directory, &["rev-parse", "HEAD"])? == record.base
+                && git.run(
                     &record.directory,
                     &[
                         "status",
@@ -402,7 +430,7 @@ impl WorkRuntime {
         );
         record.identity = Some(ident(&record.directory)?);
         record.status = EnvironmentStatus::Ready;
-        record.confirmed_version = Some(record.digest()?);
+        record.confirmed_version = Some(record.scan_tree(&git, false)?.0);
         self.save_environment(&record, rev)?;
         Ok(record)
     }
@@ -420,9 +448,12 @@ pub(super) struct CodeVersion {
     pub added_files: std::collections::BTreeMap<String, String>,
 }
 impl EnvironmentRecord {
-    pub(super) fn root_handle(&self) -> anyhow::Result<std::fs::File> {
+    pub(super) fn root_handle(&self, sandbox: &Sandbox) -> anyhow::Result<std::fs::File> {
+        self.open_root(&self.git(sandbox)?)
+    }
+    fn open_root(&self, git: &Git) -> anyhow::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
-        self.ensure_ready()?;
+        self.ready(git)?;
         let f = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -434,20 +465,20 @@ impl EnvironmentRecord {
         );
         Ok(f)
     }
-    pub(super) fn digest(&self) -> anyhow::Result<String> {
-        Ok(self.scan_tree(false)?.0)
+    pub(super) fn digest(&self, sandbox: &Sandbox) -> anyhow::Result<String> {
+        Ok(self.scan_tree(&self.git(sandbox)?, false)?.0)
     }
-    pub(super) fn version(&self) -> anyhow::Result<CodeVersion> {
+    pub(super) fn version(&self, sandbox: &Sandbox) -> anyhow::Result<CodeVersion> {
         Ok(self
-            .scan_tree(true)?
+            .scan_tree(&self.git(sandbox)?, true)?
             .1
             .expect("full evidence requested"))
     }
-    fn scan_tree(&self, include_evidence: bool) -> anyhow::Result<(String, Option<CodeVersion>)> {
+    fn scan_tree(&self, git: &Git, include_evidence: bool) -> anyhow::Result<(String, Option<CodeVersion>)> {
         use base64::Engine as _;
-        let root = self.root_handle()?;
-        let head = line(&self.directory, &["rev-parse", "HEAD"])?;
-        let diff = String::from_utf8(git(
+        let root = self.open_root(git)?;
+        let head = git.line(&self.directory, &["rev-parse", "HEAD"])?;
+        let diff = String::from_utf8(git.run(
             &self.directory,
             &[
                 "diff",
@@ -458,7 +489,7 @@ impl EnvironmentRecord {
                 "--",
             ],
         )?)?;
-        let staged_diff = String::from_utf8(git(
+        let staged_diff = String::from_utf8(git.run(
             &self.directory,
             &[
                 "diff",
@@ -470,14 +501,14 @@ impl EnvironmentRecord {
                 "--",
             ],
         )?)?;
-        let flags = git(&self.directory, &["ls-files", "-v", "-z"])?;
+        let flags = git.run(&self.directory, &["ls-files", "-v", "-z"])?;
         anyhow::ensure!(
             flags
                 .split(|&b| b == 0)
                 .all(|f| f.is_empty() || f.first() == Some(&b'H')),
             "index flags conceal working tree changes"
         );
-        let list = git(
+        let list = git.run(
             &self.directory,
             &[
                 "ls-files",
@@ -488,7 +519,7 @@ impl EnvironmentRecord {
             ],
         )?;
         let others = if include_evidence {
-            git(
+            git.run(
                 &self.directory,
                 &["ls-files", "--others", "--exclude-standard", "-z"],
             )?

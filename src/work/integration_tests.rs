@@ -788,11 +788,11 @@ mod b1 {
         let mut env = rt.prepare_environment(work, &project).unwrap();
         env.validation_inputs.insert("local.conf".into());
         fs::write(env.directory.join("local.conf"), "secret-one").unwrap();
-        let before = env.version().unwrap();
+        let before = env.version(rt.sandbox()).unwrap();
         assert!(before.files.contains_key("image.bin") && before.files.contains_key("local.conf") && !before.added_files.contains_key("local.conf"));
         assert!(!serde_json::to_string(&before).unwrap().contains("secret-one"));
         fs::write(env.directory.join("local.conf"), "secret-two").unwrap();
-        assert_ne!(env.version().unwrap().digest, before.digest);
+        assert_ne!(env.version(rt.sandbox()).unwrap().digest, before.digest);
     }
 
     #[cfg(feature = "feature-shell")]
@@ -807,21 +807,21 @@ mod b1 {
         let ae = rt.prepare_environment(a, &pa).unwrap();
         let be = rt.prepare_environment(b, &pb).unwrap();
         assert!(ae.id == rt.prepare_environment(a, &pa).unwrap().id && ae.id != be.id);
-        let (afd, bfd) = (ae.root_handle().unwrap(), be.root_handle().unwrap());
+        let (afd, bfd) = (ae.root_handle(rt.sandbox()).unwrap(), be.root_handle(rt.sandbox()).unwrap());
         let p = Path::new("value.txt");
         environment::write(&afd, p, b"left").unwrap();
         environment::write(&bfd, p, b"right").unwrap();
         assert_eq!((fs::read(r.join(p)).unwrap(), environment::read(&afd, p).unwrap(), environment::read(&bfd, p).unwrap()), (b"source\n".to_vec(), b"left".to_vec(), b"right".to_vec()));
-        let ver = ae.version().unwrap().digest;
+        let ver = ae.version(rt.sandbox()).unwrap().digest;
         fs::write(ae.directory.join("new.txt"), "additional").unwrap();
-        assert_ne!(ver, ae.version().unwrap().digest);
+        assert_ne!(ver, ae.version(rt.sandbox()).unwrap().digest);
         std::os::unix::fs::symlink(&r, ae.directory.join("foreign")).unwrap();
         for bad in ["foreign/value.txt", "../value.txt", ".git", "/etc/passwd"] {
             assert!(environment::write(&afd, Path::new(bad), b"attack").is_err());
         }
         assert!(rt.prepare_environment(a, &pa).is_err());
         git(&ae.directory, &["update-index", "--assume-unchanged", "value.txt"]);
-        assert!(ae.version().is_err());
+        assert!(ae.version(rt.sandbox()).is_err());
         git(&ae.directory, &["update-index", "--no-assume-unchanged", "value.txt"]);
         drop((afd, bfd, rt));
         let f = f.reopen();
@@ -885,34 +885,32 @@ mod b1 {
         assert_eq!(call(&registry, &root, "shell", "validate", json!({"verify":true,"validationInputs":["local.conf"],"command":"grep -qx pass local.conf"})).await["verified"], true);
         let frozen = call(&registry, &root, "code_evidence", "freeze", json!({})).await;
         let artifacts: Vec<ArtifactEvidence> = serde_json::from_value(frozen["report_artifacts"].clone()).unwrap();
-        crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).unwrap();
+        crate::work::coding_tools::check_delivery(&f.work.store, f.work.sandbox(), id, &artifacts).unwrap();
         fs::write(env.directory.join("local.conf"), "fail").unwrap();
-        assert!(crate::work::coding_tools::check_delivery(&f.work.store, id, &artifacts).is_err());
+        assert!(crate::work::coding_tools::check_delivery(&f.work.store, f.work.sandbox(), id, &artifacts).is_err());
     }
 
     /// A coding Work round with its shell granted, on a host whose data root
     /// (`f.dir/data`, holding `config.json`) is protected as the daemon's own and
-    /// keeps the Work's worktrees; `processes` says whether confinement works.
+    /// keeps the Work's worktrees.
     #[cfg(feature = "feature-shell")]
     struct ShellRound {
-        rt: Arc<WorkRuntime>,
         env: crate::work::EnvironmentRecord,
         registry: ToolRegistry,
         root: crate::runtime::execution::ExecutionHandle,
-        binding: miumiu_core::WorkBinding,
         // The round's tools are offered only while it is claimed and delivered.
         _held: (crate::work::execution::WorkExecutionStart, Arc<ContextCoordinator>),
     }
 
     #[cfg(feature = "feature-shell")]
     impl ShellRound {
-        async fn open(f: &mut Fixture, processes: crate::tools::confinement::ProcessPolicy) -> Self {
+        async fn open(f: &mut Fixture) -> Self {
             use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
             let data = f.dir.path().join("data");
             fs::create_dir_all(&data).unwrap();
             fs::write(data.join("config.json"), "api-key").unwrap();
             let protected = [ProtectedPath::new(&data, Protection::DaemonOwned)];
-            let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &protected, &[], processes).unwrap();
+            let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &protected, &[], Default::default()).unwrap();
             f.work = WorkRuntime::with_options(
                 f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
                 sandbox, data.join("work-environments"), Some(crate::features::standard_snapshot()),
@@ -924,13 +922,12 @@ mod b1 {
             assert!(env.directory.starts_with(data.canonicalize().unwrap()));
             f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
             let input = execution_tests::reserve(f, id);
-            let binding = input.run.work.unwrap();
             let registry = ToolRegistry::new();
             let grants = crate::work::coding_tools::assemble(&rt, &input, &project).unwrap();
             let start = execution_tests::claim(f, &registry, input, grants);
             let context = execution_tests::deliver(f, &start).await;
             let root = start.scope.handle();
-            Self { rt, env, registry, root, binding, _held: (start, context) }
+            Self { env, registry, root, _held: (start, context) }
         }
 
         async fn shell(&self, id: &str, command: &str) -> crate::tools::types::ToolResult {
@@ -948,7 +945,7 @@ mod b1 {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_coding_shell_works_in_its_worktree_and_reaches_nothing_else_of_the_data_root() {
         let mut f = Fixture::new();
-        let round = ShellRound::open(&mut f, Default::default()).await;
+        let round = ShellRound::open(&mut f).await;
         let worked = round.shell("work", "cd . && realpath . && git status --porcelain && printf changed > value.txt && git diff --stat").await;
         assert!(worked.success, "{:?}", worked.error);
         assert_eq!(worked.output["success"], true, "{}", worked.output);
@@ -961,20 +958,72 @@ mod b1 {
         }
     }
 
-    /// Without a working sandbox-exec the coding shell runs nothing: it refuses
-    /// before it marks the round as having written outside MiuMiu, so the
-    /// refusal has no effect to reconcile.
+    /// Without a working sandbox-exec a coding Work runs nothing, its shell or
+    /// MiuMiu's own Git on its repository: creating one is refused, granted a
+    /// shell or not, before anything is stored.
     #[cfg(feature = "feature-shell")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_coding_shell_refuses_to_run_unconfined_before_any_effect() {
+    async fn a_coding_work_runs_nothing_without_process_confinement() {
+        use crate::tools::sandbox::Sandbox;
         let mut f = Fixture::new();
         let unconfined = crate::tools::confinement::ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await;
-        let round = ShellRound::open(&mut f, unconfined).await;
-        let refused = round.shell("refused", "touch ran").await;
-        assert_eq!(refused.error.as_deref(), Some("process confinement unavailable"));
-        assert_eq!(refused.outcome, ToolOutcome::FailedNoEffect);
-        assert!(!round.env.directory.join("ran").exists());
-        assert!(!round.rt.store.has_external_write(round.binding.work_id, round.binding.cycle_no).unwrap());
+        let sandbox = Sandbox::protecting(f.dir.path().to_owned(), Default::default(), &[], &[], unconfined).unwrap();
+        f.work = WorkRuntime::with_options(
+            f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
+            sandbox, f.dir.path().join("work-environments"), Some(crate::features::standard_snapshot()),
+        ).unwrap();
+        let rt = runtime(&f);
+        let r = repo(&f);
+        for shell in [true, false] {
+            let mut request = create_request(&f);
+            request.spec.directories.clear();
+            request.spec.coding = Some(CodingProject { repository: r.clone(), base: "HEAD".into(), shell });
+            let error = rt.create(crate::features::standard_snapshot(), request).unwrap_err();
+            assert!(error.to_string().contains("process confinement unavailable"), "shell {shell}: {error}");
+        }
+        assert!(rt.store.list(None, 10).unwrap().items.is_empty());
+    }
+
+    /// MiuMiu scans a coding Work's checkout with Git after each of its effects,
+    /// and Git runs what the checkout configures: a nested repository's clean
+    /// filter, which the configuration check of the checkout itself never sees.
+    /// The shell writes one; the Git that runs it is as confined as that shell,
+    /// so the filter runs but reads neither the data root nor the daemon's
+    /// environment. A filter in the checkout's own configuration is refused
+    /// before Git runs.
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn git_runs_what_a_checkout_configures_only_as_confined_as_its_shell() {
+        // SAFETY: test-only; the variable is unique to this test.
+        unsafe { std::env::set_var("MIUMIU_TEST_GIT_SECRET", "env-secret") };
+        let git = "export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1; git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null";
+        let filter = |out: &Path, config: &Path| {
+            format!("sh -c 'echo ran >> {0}; cat {1} >> {0} 2>&1; echo \"[\\$MIUMIU_TEST_GIT_SECRET]\" >> {0}; cat'", out.display(), config.display())
+        };
+        for nested in [true, false] {
+            let mut f = Fixture::new();
+            let round = ShellRound::open(&mut f).await;
+            let out = f.dir.path().join("filtered");
+            let filter = filter(&out, &f.dir.path().join("data/config.json"));
+            let command = if nested {
+                format!("{git} init -q sub && cd sub && {git} config filter.x.clean \"{filter}\" && echo '* filter=x' > .gitattributes && echo s > s.txt && {git} add . && {git} commit -qm s && touch s.txt && cd .. && {git} add sub && rm {}", out.display())
+            } else {
+                format!("{git} config filter.x.clean \"{filter}\" && echo '* filter=x' > .gitattributes")
+            };
+            let result = round.shell("filter", &command).await;
+            let filtered = fs::read_to_string(&out).unwrap_or_default();
+            assert!(!filtered.contains("api-key") && !filtered.contains("env-secret"), "{filtered}");
+            if nested {
+                // The shell's own Git ran the filter too, but removed what it
+                // wrote; the scan after the shell ran it, then refused the
+                // nested repository as no file of the checkout.
+                assert!(filtered.starts_with("ran\n") && filtered.contains("Operation not permitted") && filtered.contains("[]"), "{filtered}");
+                assert_eq!(result.error.as_deref(), Some("expected regular file"));
+            } else {
+                assert!(filtered.is_empty(), "{filtered}");
+                assert!(result.error.unwrap().contains("unsupported executable Git configuration: filter.x.clean"));
+            }
+        }
     }
 
     /// A coding Work round runs at auto-accept-edits when its spec names no

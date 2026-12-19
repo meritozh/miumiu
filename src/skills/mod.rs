@@ -1,4 +1,5 @@
 use anyhow::{bail, Context};
+use crate::tools::confinement::Access;
 use crate::tools::process::{Invocation, Program};
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
@@ -217,7 +218,7 @@ impl ToolHandler for SkillScriptHandler {
         // The script runs confined in its own process group with an empty
         // environment, reading but not writing its package; a timeout or a
         // stopped turn kills the whole group, and output is bounded.
-        let confinement = self.sandbox.script_confinement(&self.root_path).map_err(NoToolEffect::new)?;
+        let confinement = self.sandbox.program_confinement(Some((&self.root_path, Access::Read))).map_err(NoToolEffect::new)?;
         let invocation = Invocation::Exec { path: &self.script_path, args: &args };
         let output = crate::tools::process::run_program(
             Program { invocation, confinement },

@@ -2,7 +2,7 @@
 //! Each effect has a durable dispatch intent before crossing into the host.
 use super::{
     context::{put, SaveContent},
-    environment::{self, git, EnvironmentRecord},
+    environment::{self, EnvironmentRecord},
     store::NAMESPACE,
     *,
 };
@@ -74,7 +74,7 @@ pub(super) fn assemble(
         input.environment_id.as_deref() == Some(&env.id),
         "assignment bound to a different environment"
     );
-    env.ensure_ready()?;
+    env.ensure_ready(runtime.sandbox())?;
     let mut kinds = vec![
         Kind::List,
         Kind::Read,
@@ -137,7 +137,7 @@ impl ToolHandler for Bound {
         let target = if matches!(self.kind, Kind::Write | Kind::Edit) {
             let path = Path::new(field(input, "path")?);
             environment::validate(path)?;
-            Some(crate::rooted_file::PinnedTarget::capture(&self.env.root_handle()?, path)?)
+            Some(crate::rooted_file::PinnedTarget::capture(&self.env.root_handle(self.runtime.sandbox())?, path)?)
         } else {
             return Ok(None);
         };
@@ -230,10 +230,11 @@ impl Bound {
         executor: &tokio::runtime::Handle,
         stopped: impl Fn() -> bool,
     ) -> anyhow::Result<Value> {
-        let root = self.env.root_handle().map_err(NoToolEffect::new)?;
+        let sandbox = self.runtime.sandbox();
+        let root = self.env.root_handle(sandbox).map_err(NoToolEffect::new)?;
         if matches!(self.kind, Kind::List) {
             let pattern = input["pattern"].as_str().unwrap_or(".");
-            let bytes = git(
+            let bytes = self.env.git(sandbox)?.run(
                 &self.env.directory,
                 &[
                     "ls-files",
@@ -266,7 +267,7 @@ impl Bound {
             .store
             .get_rev::<EnvironmentRecord>(&env_key)?
             .ok_or(WorkError::NotFound)?;
-        env.check_confirmed().map_err(NoToolEffect::new)?;
+        env.check_confirmed(sandbox).map_err(NoToolEffect::new)?;
         let mut declare = |path: &str| -> anyhow::Result<()> {
             environment::validate(Path::new(path))?;
             anyhow::ensure!(
@@ -357,7 +358,7 @@ impl Bound {
             _ => unreachable!("reads have no effect intent"),
         };
         if result.is_ok() && matches!(self.kind, Kind::Write | Kind::Edit | Kind::Shell) {
-            env.confirm_effect()?;
+            env.confirm_effect(sandbox)?;
             self.apply(vec![put(env_key, &env, rev)?])?;
         }
         result
@@ -378,7 +379,7 @@ impl Bound {
         let before = args["verify"]
             .as_bool()
             .unwrap_or(false)
-            .then(|| env.digest())
+            .then(|| env.digest(self.runtime.sandbox()))
             .transpose()
             .map_err(NoToolEffect::new)?;
         let timeout = std::time::Duration::from_secs(
@@ -393,7 +394,7 @@ impl Bound {
             |_| Ok(()),
         ))?;
         if let Some(before) = before {
-            let after = env.digest()?;
+            let after = env.digest(self.runtime.sandbox())?;
             output["validationInputs"] = json!(env.validation_inputs);
             output["verified"] = json!(output["success"] == true && before == after);
             output["before"] = json!(before);
@@ -413,7 +414,7 @@ impl Bound {
 
 impl Bound {
     fn freeze(&self, env: &EnvironmentRecord, key: &str) -> anyhow::Result<Value> {
-        let version = env.version().map_err(NoToolEffect::new)?;
+        let version = env.version(self.runtime.sandbox()).map_err(NoToolEffect::new)?;
         let spec = self
             .runtime
             .store
@@ -488,12 +489,13 @@ fn current_validation(
 }
 pub(super) fn check_delivery(
     store: &super::store::WorkStore,
+    sandbox: &crate::tools::sandbox::Sandbox,
     work: WorkId,
     artifacts: &[ArtifactEvidence],
 ) -> WorkResult<()> {
     let env: EnvironmentRecord = store.require(&format!("environment/{work}"))?;
     let current = env
-        .digest()
+        .digest(sandbox)
         .map_err(|e| WorkError::Rejected(e.to_string()))?;
     let revision = store.work(work)?.spec_revision;
     let spec = store.spec(work, revision)?;

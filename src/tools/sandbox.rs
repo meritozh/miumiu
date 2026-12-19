@@ -221,12 +221,14 @@ impl Sandbox {
         Ok(profile.confine(launcher, processes.shell_environment()))
     }
 
-    /// The confinement for a skill script: a shell's, with the script's package
-    /// directory readable but not writable even though it lies in a protected one,
-    /// and an empty environment.
-    pub fn script_confinement(&self, package: &Path) -> anyhow::Result<Confinement> {
+    /// The confinement for a program the daemon runs with none of its environment:
+    /// a shell's profile, with `opened` open for its access even though it lies in a
+    /// protected directory (a skill script reads its package; Git reads and writes a
+    /// coding Work's worktree), and an empty environment. The caller sets what the
+    /// program needs.
+    pub fn program_confinement(&self, opened: Option<(&Path, Access)>) -> anyhow::Result<Confinement> {
         let launcher = self.policy.processes.launcher()?;
-        let profile = self.profile(Protection::shell_denies, Some((package, Access::Read)))?;
+        let profile = self.profile(Protection::shell_denies, opened)?;
         Ok(profile.confine(launcher, &[]))
     }
 
@@ -569,7 +571,7 @@ mod tests {
         write(&script, "#!/bin/sh\ncat SKILL.md\n");
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let protected = [ProtectedPath::new(&skills, Protection::DaemonOwned)];
-        let confinement = sandbox(tmp.path(), &protected).script_confinement(&package).unwrap();
+        let confinement = sandbox(tmp.path(), &protected).program_confinement(Some((&package, Access::Read))).unwrap();
         let output = confinement.command(&script).current_dir(&package).output().await.unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"demo skill");
@@ -604,7 +606,7 @@ mod tests {
         let unconfined = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], &[], missing).unwrap();
         assert!(!unconfined.confines_processes());
         let rebound = unconfined.rebind(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap();
-        for refused in [rebound.shell_confinement(None), rebound.script_confinement(tmp.path()), rebound.agent_confinement()] {
+        for refused in [rebound.shell_confinement(None), rebound.program_confinement(Some((tmp.path(), Access::Read))), rebound.agent_confinement()] {
             assert_eq!(refused.unwrap_err().to_string(), "process confinement unavailable");
         }
 

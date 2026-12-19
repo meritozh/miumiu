@@ -918,7 +918,7 @@ impl WorkRuntime {
                 .is_some()
         {
             let delivery = snapshot.delivery.as_ref().ok_or(WorkError::NotFound)?;
-            super::coding_tools::check_delivery(&self.store, work_id, &delivery.artifacts)?;
+            super::coding_tools::check_delivery(&self.store, &self.sandbox, work_id, &delivery.artifacts)?;
         }
         if matches!(action, WorkUserAction::Resume) {
             // Resuming accepts the worst case for model calls whose usage stayed unknown
@@ -980,6 +980,7 @@ impl WorkRuntime {
                 if matches!(proposal.next, ReportNext::Deliver) {
                     super::coding_tools::check_delivery(
                         &self.store,
+                        &self.sandbox,
                         work_id,
                         &proposal.artifacts,
                     )?;
@@ -990,6 +991,7 @@ impl WorkRuntime {
                     if matches!(report.draft.next, ReportNext::Deliver) {
                         current = super::coding_tools::check_delivery(
                             &self.store,
+                            &self.sandbox,
                             work_id,
                             &report.draft.artifacts,
                         )

@@ -334,7 +334,7 @@ mod tests {
         // SAFETY: test-only; the variable is unique to this test.
         unsafe { std::env::set_var("MIUMIU_TEST_SECRET_KEY", "sk-secret") };
         let sandbox = Sandbox::new(d.path().to_path_buf(), Default::default()).unwrap();
-        let program = |path, args| Program { invocation: Invocation::Exec { path, args }, confinement: sandbox.script_confinement(d.path()).unwrap() };
+        let program = |path, args| Program { invocation: Invocation::Exec { path, args }, confinement: sandbox.program_confinement(Some((d.path(), crate::tools::confinement::Access::Read))).unwrap() };
         let error = run_program(program(&script, &[]), d.path(), Duration::from_secs(1), || false)
             .await
             .unwrap_err();

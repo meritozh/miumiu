@@ -621,8 +621,8 @@ impl WorkDriver {
                 {
                     return Ok(Some(RecoveryReason::EnvironmentChanged));
                 }
-                env.ensure_ready()
-                    .and_then(|()| env.check_confirmed())
+                env.ensure_ready(self.runtime.sandbox())
+                    .and_then(|()| env.check_confirmed(self.runtime.sandbox()))
                     .map_err(|e| WorkError::Rejected(e.to_string()))?;
             }
         }

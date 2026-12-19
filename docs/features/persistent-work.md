@@ -22,7 +22,7 @@
 
 - **话题级关联**：对话与 `Work` 的关联按 `(session_id, topic_id)` 持久保存在 `runtime.work_dialogue_v2`，单个 `Topic` 可关联 `0..N` 件 `Work`。
 - **研究授权**：可显式限定允许读取的本地来源目录与精确 HTTP 来源；不从模糊请求自动推断目录或网络权限。
-- **编码授权**：受信任项目的编码工作在独立 Git 副本中修改文件，并按需显式授予宿主 shell；文件工具路径约束对对应工具强制生效。授予 shell 就是长期同意：回合在自己 worktree 里的 shell 不再逐条审批（`plan` 的回合仍看不到它）。这个 shell 在 `sandbox-exec` 下运行：可以读写自己的 worktree（Git 与构建照常），读写不了数据目录里的其它内容与凭据目录（`~/.ssh` 只读），环境变量只有白名单与 config 的 `shellEnv`（见[客户端与 daemon](clients-and-daemon.md)）。所以在聊天里经 `work_intake` 授予 shell 只限跑命令不询问的轮次（`full-access`）；跑命令要询问的轮次建带 shell 的 Work 会被拒绝，这时经 Work 表单或 CLI 授予。
+- **编码授权**：受信任项目的编码工作在独立 Git 副本中修改文件，并按需显式授予宿主 shell；文件工具路径约束对对应工具强制生效。授予 shell 就是长期同意：回合在自己 worktree 里的 shell 不再逐条审批（`plan` 的回合仍看不到它）。这个 shell 在 `sandbox-exec` 下运行：可以读写自己的 worktree（Git 与构建照常），读写不了数据目录里的其它内容与凭据目录（`~/.ssh` 只读），环境变量只有白名单与 config 的 `shellEnv`（见[客户端与 daemon](clients-and-daemon.md)）。MiuMiu 每次效果之后用 Git 扫描 worktree，这个 Git 也受同样的约束，所以 shell 写进仓库配置的命令（例如嵌套仓库的 clean filter）被它执行时，同样碰不到这些内容；没有能用的 `sandbox-exec` 时编码 Work 建不起来。所以在聊天里经 `work_intake` 授予 shell 只限跑命令不询问的轮次（`full-access`）；跑命令要询问的轮次建带 shell 的 Work 会被拒绝，这时经 Work 表单或 CLI 授予。
 - **运行模式**：Work 回合无人值守，不指定模式时跑 `auto-accept-edits`。回合在任何模式下都看得到授权里的全部工具，由闸门决定问什么：`work_graph` 的每个工具步骤与回合自己的工具调用一样过闸门，会询问的步骤在回合的尝试上等主人审批（拒绝或过期时这一步失败、不执行），审批、执行意图与回执都记在回合的尝试上；`delegate` 委派的一步还不能向主人询问，只有它要用的每个工具在回合的模式下都不询问时才跑，否则这一步失败（例如 `approval-required` 的回合委派项目编辑），这时改用 `work_graph` 的步骤。在聊天里经 `work_intake` 建的 Work 不比建它的那一轮宽：`plan` 的聊天轮次建的 Work 冻结为 `plan`，`approval-required` 的冻结为 `approval-required`；CLI 与 Work 表单可以直接设模式，受 `maxRuntimeMode` 约束。
 - **能力衰减与独立账本**：`Work` 派生的子 Agent 与工作流图只能按授权收缩能力，所有模型调用、工具结果与预算消耗均归属到具体 `Work`，不因共享知识或目录而混淆。子 Agent 收到的工作输入作为带来源的 Notice 传递，无法替用户扩大授权。
 

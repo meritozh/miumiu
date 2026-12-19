@@ -800,7 +800,7 @@ async fn process_policy(config: &AppConfig) -> crate::tools::confinement::Proces
     if !policy.confines() {
         tracing::warn!(
             launcher = SANDBOX_EXEC,
-            "process confinement unavailable: no shell is offered, and skill scripts, coding Work shells and external agents refuse to run"
+            "process confinement unavailable: no shell is offered, and skill scripts, coding Works and external agents refuse to run"
         );
     }
     policy

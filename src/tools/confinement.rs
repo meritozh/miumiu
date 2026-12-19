@@ -92,7 +92,7 @@ impl ProcessPolicy {
 
 /// File access a profile rule names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Access {
+pub enum Access {
     Read,
     Write,
     ReadWrite,
@@ -184,7 +184,12 @@ impl Confinement {
     /// profile, then `program`, which the caller gives its arguments, with
     /// this environment and nothing else of the daemon's.
     pub fn command(&self, program: impl AsRef<OsStr>) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.launcher);
+        self.blocking_command(program).into()
+    }
+
+    /// The same command, for a caller that waits for it on its own thread.
+    pub fn blocking_command(&self, program: impl AsRef<OsStr>) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.launcher);
         command
             .arg("-p")
             .arg(&self.profile)
