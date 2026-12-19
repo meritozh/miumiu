@@ -473,8 +473,7 @@ pub(crate) async fn run_agent_turn(
 ) -> Result<AgentRunOutput> {
     params.validate_execution()?;
     let guard = params.replay_guard.clone();
-    let result = async { BoundTurn::new(model, params)?.run().await }.await;
-    result.map_err(|error| {
+    BoundTurn::run(model, params).await.map_err(|error| {
         if guard.load(Ordering::SeqCst) {
             let cause = format!("{error:#}");
             error.context(NonReplayableAgentError { cause })
@@ -501,6 +500,9 @@ async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
 /// Model steps a window takes before the turn asks for a checkpoint.
 const CHECKPOINT_STEPS: usize = 32;
 
+/// Where a turn stands between steps. Each step consumes the state it advances and
+/// returns the next one: an error drops the turn with its state, and cancellation
+/// drops the whole future, so a failed or cancelled step is never dispatched again.
 enum TurnState {
     Model(RouteChanged),
     Tools {
@@ -519,13 +521,39 @@ struct BoundTurn {
     params: AgentRunParams,
     budget: Option<WindowBudget>,
     hook: AbortHook,
-    // Taking the state before dispatch also prevents retries after failed or cancelled I/O.
-    state: Option<TurnState>,
 }
 
 impl BoundTurn {
-    /// Binds the turn at its first model step, or at the step a route change left.
-    fn new(model: Arc<dyn ModelClient>, mut params: AgentRunParams) -> Result<Self> {
+    /// Drive each model/tool boundary explicitly so persisted state is acknowledged
+    /// before the next operation. Epoch rollover never completes the task by itself.
+    /// Each step's future is boxed: a model step's is large, and inlined into every
+    /// caller's future it overflows a worker thread's stack in debug builds.
+    async fn run(model: Arc<dyn ModelClient>, params: AgentRunParams) -> Result<AgentRunOutput> {
+        let (turn, cursor) = Self::bind(model, params)?;
+        let mut state = TurnState::Model(cursor);
+        loop {
+            state = match state {
+                TurnState::Model(cursor) => {
+                    let checkpoint = cursor.epoch_iterations >= CHECKPOINT_STEPS;
+                    Box::pin(turn.model_step(cursor, checkpoint)).await?
+                }
+                TurnState::Tools {
+                    cursor,
+                    snapshot,
+                    calls,
+                    ids,
+                } => Box::pin(turn.tool_step(cursor, snapshot, calls, ids)).await?,
+                TurnState::Finished(output) => return Ok(output),
+            };
+        }
+    }
+
+    /// Binds the turn to its model at its first model step, or at the step a route
+    /// change left.
+    fn bind(
+        model: Arc<dyn ModelClient>,
+        mut params: AgentRunParams,
+    ) -> Result<(Self, RouteChanged)> {
         let budget = if params.context.is_some() {
             Some(WindowBudget::resolve(
                 params.model_context_limit,
@@ -552,57 +580,23 @@ impl BoundTurn {
         let hook = AbortHook::new(params.aborted.clone());
         *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
             std::mem::take(&mut cursor.recent_calls);
-        Ok(Self {
+        let turn = Self {
             model,
             params,
             budget,
             hook,
-            state: Some(TurnState::Model(cursor)),
-        })
-    }
-
-    /// Drive each model/tool boundary explicitly so persisted state is acknowledged
-    /// before the next operation. Epoch rollover never completes the task by itself.
-    /// Each step's future is boxed: a model step's is large, and inlined into every
-    /// caller's future it overflows a worker thread's stack in debug builds.
-    async fn run(mut self) -> Result<AgentRunOutput> {
-        loop {
-            match &self.state {
-                Some(TurnState::Model(cursor)) => {
-                    let checkpoint = cursor.epoch_iterations >= CHECKPOINT_STEPS;
-                    Box::pin(self.request_model(checkpoint)).await?
-                }
-                Some(TurnState::Tools { .. }) => Box::pin(self.execute_tools()).await?,
-                Some(TurnState::Finished(_)) => return self.into_output(),
-                None => anyhow::bail!("cannot resume a failed turn"),
-            }
-        }
-    }
-
-    /// Starts one admitted model step, optionally checkpointing the window first.
-    async fn request_model(&mut self, checkpoint: bool) -> Result<()> {
-        let state = self.state.take();
-        let Some(TurnState::Model(cursor)) = state else {
-            self.state = state;
-            anyhow::bail!("model step outside its turn boundary");
         };
-        self.state = Some(self.model_step(cursor, checkpoint).await?);
-        Ok(())
+        Ok((turn, cursor))
     }
 
     /// Executes only the batch frozen for this response, under its original authority.
-    async fn execute_tools(&mut self) -> Result<()> {
-        let state = self.state.take();
-        let Some(TurnState::Tools {
-            mut cursor,
-            snapshot,
-            calls,
-            ids,
-        }) = state
-        else {
-            self.state = state;
-            anyhow::bail!("no pending tool batch");
-        };
+    async fn tool_step(
+        &self,
+        mut cursor: RouteChanged,
+        snapshot: crate::tools::registry::ToolSetSnapshot,
+        calls: Vec<ModelToolCall>,
+        ids: Vec<String>,
+    ) -> Result<TurnState> {
         let results = tools::run(
             &self.params,
             &snapshot,
@@ -613,31 +607,23 @@ impl BoundTurn {
         )
         .await?;
         cursor.history.push(ModelMessage::User { content: results });
-        self.state = Some(
-            if self
-                .params
-                .control
-                .execution
-                .as_ref()
-                .and_then(|e| e.stopped())
-                == Some(crate::runtime::execution::ExecutionStop::Reported)
-            {
-                TurnState::Finished(cursor.finish(&self.params, ControlledStop::Reported).await?)
-            } else {
-                TurnState::Model(cursor)
-            },
-        );
-        Ok(())
-    }
-
-    /// Only a settled turn has an output.
-    fn into_output(self) -> Result<AgentRunOutput> {
-        match self.state {
-            Some(TurnState::Finished(output)) => Ok(output),
-            _ => anyhow::bail!("agent loop returned without a settled turn"),
+        let reported = self
+            .params
+            .control
+            .execution
+            .as_ref()
+            .and_then(|e| e.stopped())
+            == Some(crate::runtime::execution::ExecutionStop::Reported);
+        if reported {
+            return cursor
+                .finish(&self.params, ControlledStop::Reported)
+                .await
+                .map(TurnState::Finished);
         }
+        Ok(TurnState::Model(cursor))
     }
 
+    /// Starts one admitted model step, optionally checkpointing the window first.
     async fn model_step(&self, mut cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
         let params = &self.params;
         let budget = &self.budget;
