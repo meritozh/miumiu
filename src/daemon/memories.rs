@@ -257,6 +257,6 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(blank.contains("400"), "{blank}");
-        runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 }

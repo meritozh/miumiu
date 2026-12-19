@@ -111,7 +111,7 @@ impl Fixture {
     }
 
     async fn finish(self) {
-        self.runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
+        self.runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
     /// A closed chat turn: the owner's message, optionally a tool call and

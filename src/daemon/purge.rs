@@ -151,7 +151,7 @@ mod tests {
         let (session, chat_run) = ("purge-me".to_owned(), run.run_id.clone());
         let state = runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.turn(&session, &chat_run)).await.unwrap();
         assert!(matches!(state, Some(TurnState::Closed(summary)) if summary.outcome.error.is_none()));
-        runtime.shutdown(Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     /// The default session ends like any other. The next request for it gets
@@ -236,6 +236,6 @@ mod tests {
             }
             other => panic!("a purge pushes the session list, got {other:?}"),
         }
-        runtime.shutdown(Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 }

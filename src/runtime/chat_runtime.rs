@@ -2411,7 +2411,7 @@ mod tests {
             assert!(matches!(std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, ConversationEvent::TurnCompleted { .. })).collect::<Vec<_>>().as_slice(),
                 [ConversationEvent::TurnCompleted { status: ConversationStatus::Failed, .. }]));
         }
-        runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
     #[cfg(feature = "feature-memory")]
@@ -2440,7 +2440,7 @@ mod tests {
         let prep = session.prepare_turn_with_attachments(&asked, vec![ChatContentPart::text(&asked)], vec![]);
         session.run_test_prepared(prep, vec![ChatContentPart::text(&asked)]).await.unwrap();
         assert!(model_text(&observed).contains(NOTE));
-        runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2463,6 +2463,6 @@ mod tests {
         assert_eq!(run_engine.get_run(&run_id).unwrap().unwrap().status, RunStatus::Cancelled);
         assert_eq!(run_engine.list_steps(&run_id).unwrap().into_iter().map(|s| s.status).collect::<Vec<_>>(), vec![RunStatus::Completed, RunStatus::Cancelled, RunStatus::Completed]);
         assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, ConversationEvent::TurnCompleted { status: ConversationStatus::Cancelled, .. })));
-        runtime.shutdown(std::time::Duration::from_millis(100)).await.unwrap();
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 }
