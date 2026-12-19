@@ -1214,7 +1214,9 @@ mod tests {
 
     /// A session's harness view names the attempt the session waits on until
     /// it is reconciled, also once the owner's next message became the
-    /// latest turn and was refused for it (the session stays busy).
+    /// latest turn and was refused for it (the session stays busy). The
+    /// session's stream pushes both views; the reconciliation changes nothing
+    /// else the stream compares, since the refused turn stays the latest.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sessions_view_names_the_attempt_it_waits_on_after_later_turns() {
         let dir = tempfile::tempdir().unwrap();
@@ -1226,6 +1228,7 @@ mod tests {
             let path = format!("/v1/sessions/{}/harness", crate::daemon::protocol::path_segment(&session).unwrap());
             server.client.get_json::<Value>(&path, &[]).await.unwrap()
         };
+        let mut events = server.client.runtime_events(&session).await.unwrap();
         assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
 
         let mut doubt = RunContext::root(&session, RunKind::Chat, &Default::default());
@@ -1247,11 +1250,19 @@ mod tests {
         let shown = view().await;
         assert_eq!((shown["latest"]["run_id"].as_str(), shown["latest"]["phase"].as_str()), (Some(next.run_id.as_str()), Some("blocked")));
         assert_eq!(serde_json::from_value::<AttemptKey>(shown["awaiting_reconciliation"].clone()).unwrap(), key);
+        let latest = |view: &SessionHarnessView| view.latest.as_ref().map(|l| (l.run_id.clone(), l.cursor));
+        let waiting = pushed_view(&mut events, |pushed| {
+            pushed.awaiting_reconciliation.as_ref() == Some(&key) && latest(pushed).is_some_and(|(run, _)| run == next.run_id)
+        })
+        .await;
 
         let request: ReconcileRequest = serde_json::from_value(json!({ "key": key, "outcome": "failed", "evidence": "nothing was written" })).unwrap();
         server.client.post_json::<Value, _>("/v1/harness/attempts/reconcile", &request).await.unwrap();
         assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
+        let reconciled = pushed_view(&mut events, |pushed| pushed.awaiting_reconciliation.is_none()).await;
+        assert_eq!(latest(&reconciled), latest(&waiting), "only awaiting_reconciliation changed");
 
+        events.shutdown().await;
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
