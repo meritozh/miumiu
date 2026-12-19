@@ -175,6 +175,14 @@ pub struct RoutingDecision {
     pub profile_rev: Option<String>,
 }
 
+/// One attempt of a run, at the fence it was dispatched at.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttemptKey {
+    pub run_id: String,
+    pub attempt_id: String,
+    pub fence: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NativeBinding {
     pub native_thread_id: String,

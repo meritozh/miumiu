@@ -20,7 +20,7 @@ use std::{
     sync::Arc,
 };
 
-pub use miumiu_contracts::agent_event::AttemptKey;
+pub use miumiu_contracts::harness::AttemptKey;
 
 const NS: &str = "runtime.harness_attempts_v1";
 const VERSION: u32 = 1;

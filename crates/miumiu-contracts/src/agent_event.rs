@@ -1,11 +1,8 @@
-use crate::llm::{StopReason, TokenUsage};
+use crate::{
+    harness::AttemptKey,
+    llm::{StopReason, TokenUsage},
+};
 use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AttemptKey {
-    pub run_id: String,
-    pub attempt_id: String,
-    pub fence: u64,
-}
 
 /// A replaceable public answer preview. Only the settled answer belongs to history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
