@@ -1,0 +1,360 @@
+//! The one way a turn reaches the harness: an agent call. A chat turn and a
+//! Work round run as calls in the session their caller owns; the call runs
+//! the turn's harness attempts and closes the turn.
+
+use crate::agent::core::AgentTurn;
+use crate::agent::prompt::PromptRequest;
+use crate::features::KNOWLEDGE_MEMORY;
+use crate::llm::types::ChatContentPart;
+use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
+use crate::runtime::conversation::{ConversationEvent, ConversationStatus, ConversationTurnRecord};
+use crate::runtime::run::{RunContext, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
+
+/// One agent call: a task run as harness attempts in a session's turn.
+pub(crate) struct AgentCall<'a> {
+    pub session: CallSession<'a>,
+    pub selection: crate::harness::HarnessSelection,
+    /// What the model is asked.
+    pub task: Vec<ChatContentPart>,
+    /// The Work round the call runs; none for a chat turn.
+    pub round: Option<RoundSpec>,
+}
+
+/// The session a call runs in.
+pub(crate) enum CallSession<'a> {
+    /// A turn of a session its caller owns, a chat turn or a Work round, in
+    /// the run the caller began there.
+    Owned(OwnedTurn<'a>),
+}
+
+/// What the caller that owns a session's turn set up before the call.
+pub(crate) struct OwnedTurn<'a> {
+    pub session: &'a SessionAgent,
+    pub run: RunGuard,
+    /// The turn its watchers subscribed to and its caller cancels.
+    pub turn: &'a AgentTurn,
+    /// The turn's view as first presented.
+    pub initial_turn: ConversationTurnRecord,
+    /// The words the turn records; a chat turn's model may be asked more.
+    pub canonical_user_parts: Vec<ChatContentPart>,
+    pub human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
+    pub route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+}
+
+/// A Work round's call: the round's admitted input and the owner the harness
+/// asks about the round's attempts.
+pub(crate) struct RoundSpec {
+    pub input: crate::runtime::execution::ExecutionInput,
+    pub owner: Box<dyn crate::harness::round::RoundOwner>,
+}
+
+struct TurnExecutionState {
+    /// The turn's view to close with: the turn as first presented until the
+    /// harness hands back its projection.
+    recorded_turn: Option<ConversationTurnRecord>,
+    terminal_event: Option<ConversationEvent>,
+}
+
+struct TurnExecutionInput {
+    selection: crate::harness::HarnessSelection,
+    human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
+    round: Option<RoundSpec>,
+    model_parts: Vec<ChatContentPart>,
+    canonical_user_parts: Vec<ChatContentPart>,
+    initial_turn: ConversationTurnRecord,
+    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+}
+
+impl SessionRuntime {
+    /// Runs `call` as its session's turn, through `AttemptCoordinator::execute`
+    /// (this is its only caller), then finalizes the run and closes the turn.
+    pub(crate) async fn run_agent_call(&self, call: AgentCall<'_>) -> anyhow::Result<()> {
+        let AgentCall { session: CallSession::Owned(owned), selection, task, round } = call;
+        let OwnedTurn {
+            session,
+            mut run,
+            turn: agent_turn,
+            initial_turn,
+            canonical_user_parts,
+            human_input,
+            route_decision,
+        } = owned;
+        let turn_id = run.context().run_id.clone();
+        let mut execution_state = TurnExecutionState {
+            recorded_turn: Some(initial_turn.clone()),
+            terminal_event: None,
+        };
+        let input = TurnExecutionInput {
+            selection,
+            human_input,
+            round,
+            model_parts: task,
+            canonical_user_parts,
+            initial_turn,
+            route_decision,
+        };
+        let execution = self
+            .execute_turn(session, &mut run, input, agent_turn, &mut execution_state)
+            .await;
+        let attempt = self.harness.ledger().current(&turn_id)?;
+        if attempt.as_ref().is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some()) {
+            anyhow::bail!("needs_reconciliation: {turn_id}");
+        }
+        if execution.is_err()
+            && attempt.as_ref().is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Settled)
+        {
+            return execution;
+        }
+        let execution_error = execution.err();
+        let finalization = match execution_error.as_ref() {
+            None => run.complete().await,
+            Some(error) => {
+                run.fail(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string()).await
+            }
+        };
+        let durable_run = self
+            .run_engine
+            .get_run(&turn_id)?
+            .ok_or_else(|| anyhow::anyhow!("terminal run '{turn_id}' is not durable"))?;
+        let terminal_event = self
+            .commit_terminal_turn(session, &durable_run, &mut execution_state)
+            .await?;
+        if let Some(attempt) = attempt {
+            if finalization.is_ok() && attempt.work.is_none() {
+                self.harness.ledger().ack_projection(&attempt.key)?;
+            }
+        }
+        let _ = session.conversation_tx.send(terminal_event);
+        match (execution_error, finalization.err()) {
+            (None, None) => Ok(()),
+            (Some(e), None) | (None, Some(e)) => Err(e),
+            (Some(e), Some(fe)) => Err(anyhow::anyhow!("{e}; additionally failed to finalize run: {fe}")),
+        }
+    }
+
+    async fn execute_turn(
+        &self,
+        session: &SessionAgent,
+        run: &mut RunGuard,
+        input: TurnExecutionInput,
+        agent_turn: &AgentTurn,
+        execution: &mut TurnExecutionState,
+    ) -> anyhow::Result<()> {
+        let chat_workspace_root = if input.round.is_none() {
+            session.resolve_effective_workspace(run.context().topic_id)?
+        } else {
+            None
+        };
+        run.begin_step(RunPhase::Prepare)?;
+        ensure_turn_not_aborted(agent_turn)?;
+        let (history, epoch) = if input.round.is_some() {
+            self.context.restore_before_execution(run.context()).await?
+        } else if run.context().topic_id.is_some() {
+            self.context
+                .restore_turn_window_with_topic(run.context(), input.route_decision.as_ref())
+                .await?
+        } else {
+            self.context.restore_window_at_epoch(&session.session_id).await?
+        };
+        session.agent.restore_model_window(history).await;
+        let round = match &input.round {
+            Some(round) => Some(crate::harness::round::Round {
+                owner: round.owner.as_ref(),
+                input: &round.input,
+                lease: session
+                    .execution
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
+                    .handle(),
+            }),
+            None => None,
+        };
+        let context = if let Some(round) = &round {
+            self.context
+                .begin_execution(round.input, &round.lease, input.initial_turn, Some(session.conversation_tx.clone()))
+                .await?
+        } else {
+            let ctx = self
+                .context
+                .begin_turn(
+                    run.context().clone(),
+                    input.canonical_user_parts.clone(),
+                    input.initial_turn,
+                    Some(session.conversation_tx.clone()),
+                )
+                .await?;
+            ctx.set_route_decision(input.route_decision);
+            ctx
+        };
+        context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
+        let _human_lease = input
+            .human_input
+            .as_ref()
+            .map(|receipt| {
+                context.authorize_user(
+                    receipt,
+                    session.feature_scope(),
+                    agent_turn.abort_handle(),
+                    session.feature_snapshot.as_ref().clone(),
+                )
+            })
+            .transpose()?;
+        ensure_turn_not_aborted(agent_turn)?;
+        run.complete_step()?;
+
+        let model_context = run.begin_step(RunPhase::AgentLoop)?;
+        let chat = round.is_none();
+        let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
+        let result = self
+            .harness
+            .execute(crate::harness::TurnRequest {
+                selection: input.selection,
+                chat_workspace_root,
+                run: model_context,
+                turn: agent_turn,
+                agent: &session.agent,
+                context: context.clone(),
+                canonical: &input.canonical_user_parts,
+                model_parts: input.model_parts,
+                prefixes,
+                recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
+                round,
+            })
+            .await;
+        let (turn, terminal) = context.projected_turn().await;
+        execution.recorded_turn = Some(match &result {
+            Ok(Some(external)) => {
+                session
+                    .agent
+                    .restore_model_window(self.context.restore_window(&session.session_id).await?)
+                    .await;
+                external.clone()
+            }
+            _ => turn,
+        });
+        execution.terminal_event = terminal;
+        match &result {
+            Ok(_) => run.complete_step()?,
+            Err(error) => {
+                let attempt = self.harness.ledger().current(&run.context().run_id)?;
+                run.fail_step(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string())?
+            }
+        }
+        run.begin_step(RunPhase::Commit)?;
+        if self.store.work_session_owner(&session.session_id)?.is_none() {
+            self.store.record_chat_activity(&session.session_id).await?;
+        }
+        run.complete_step()?;
+        result?;
+        self.metrics.inc_turns();
+        Ok(())
+    }
+
+    /// What a chat turn's model sees ahead of the user's words: the board of
+    /// the session's other topics, each linked Work tagged with the version
+    /// this session was shown, then the prompt runtime's ephemeral parts.
+    fn chat_prefixes(&self, session: &SessionAgent, run: &RunContext) -> Vec<ChatContentPart> {
+        let prompt = self.prompts.render(
+            &session.feature_snapshot,
+            &PromptRequest { session_id: run.session_id.clone(), topic_id: run.topic_id },
+        );
+        let board = run.topic_id.and_then(|focus| {
+            #[cfg(feature = "feature-work")]
+            let presented_works = self
+                .work_intake
+                .get()
+                .map(|intake| intake.presented_work_tags(&run.session_id))
+                .unwrap_or_default();
+            #[cfg(not(feature = "feature-work"))]
+            let presented_works = std::collections::HashMap::new();
+            self.context.render_ephemeral_topics_board(&run.session_id, focus, &presented_works)
+        });
+        board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()
+    }
+
+    async fn commit_terminal_turn(
+        &self,
+        session: &SessionAgent,
+        durable_run: &RunRecord,
+        execution_state: &mut TurnExecutionState,
+    ) -> anyhow::Result<ConversationEvent> {
+        let status = match durable_run.status {
+            RunStatus::Completed => ConversationStatus::Completed,
+            RunStatus::Failed => ConversationStatus::Failed,
+            RunStatus::Cancelled => ConversationStatus::Cancelled,
+            RunStatus::Running | RunStatus::Interrupted => {
+                anyhow::bail!("run '{}' has no durable terminal decision", durable_run.run_id)
+            }
+        };
+        let mut turn = execution_state
+            .recorded_turn
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("conversation run '{}' has no view", durable_run.run_id))?;
+        let (projected_completed_at, usage) = match execution_state.terminal_event.take() {
+            Some(ConversationEvent::TurnCompleted { completed_at_ts, usage, .. }) => {
+                (Some(completed_at_ts), usage)
+            }
+            _ => (None, None),
+        };
+        let completed_at_ts = projected_completed_at.or(durable_run.completed_at_ts).unwrap_or_else(now_u64);
+        let terminal_error = match status {
+            ConversationStatus::Completed => None,
+            ConversationStatus::Failed | ConversationStatus::Cancelled => durable_run
+                .error
+                .clone()
+                .or_else(|| Some("turn terminated".to_string())),
+            ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
+        };
+        crate::runtime::conversation::finish_turn(&mut turn, status, completed_at_ts, terminal_error.clone());
+        if let Some(topic_id) = turn.topic_id.or(durable_run.topic_id) {
+            turn.topic_id = Some(topic_id);
+            let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
+            let _ = self.topics.bind_items(&session.session_id, &item_ids, topic_id);
+        }
+        let outcome = crate::runtime::context::turn_outcome(
+            status,
+            terminal_error.as_deref(),
+            usage.as_ref(),
+            turn.elapsed_ms,
+        )?;
+        // A non-chat turn's final view is its presentation; a chat turn projects
+        // from its records.
+        let presentation = (turn.run_kind != RunKind::Chat).then_some(&turn);
+        self.context
+            .close_turn(&durable_run.context(), outcome, presentation)
+            .await?;
+        Ok(ConversationEvent::TurnCompleted {
+            session_id: session.session_id.clone(),
+            run_id: durable_run.run_id.clone(),
+            status,
+            completed_at_ts,
+            error: terminal_error,
+            usage,
+        })
+    }
+}
+
+/// A turn is cancelled when its caller aborted it, the agent loop stopped on a
+/// cancellation, or its harness attempt ended cancelled; every other error fails it.
+fn stop_cause(
+    turn: &AgentTurn,
+    attempt: Option<&crate::harness::ledger::AttemptRecord>,
+    error: &anyhow::Error,
+) -> crate::runtime::run::StopCause {
+    use crate::llm::providers::agent_loop::ControlledStop;
+    let loop_cancelled = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ControlledStop>() == Some(&ControlledStop::Cancelled));
+    let attempt_cancelled =
+        attempt.is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Cancelled);
+    if turn.is_aborted() || loop_cancelled || attempt_cancelled {
+        crate::runtime::run::StopCause::Cancelled
+    } else {
+        crate::runtime::run::StopCause::Failed
+    }
+}
+
+fn ensure_turn_not_aborted(turn: &AgentTurn) -> anyhow::Result<()> {
+    anyhow::ensure!(!turn.is_aborted(), "aborted by caller");
+    Ok(())
+}

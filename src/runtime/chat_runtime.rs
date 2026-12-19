@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::{broadcast, Mutex};
 use tokio::task::JoinSet;
@@ -9,12 +9,13 @@ use tokio::task::JoinSet;
 use crate::agent::core::{Agent, AgentTurn};
 use crate::agent::factory::AgentFactory;
 use crate::agent::types::AgentEvent;
-use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
+use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::types::{content_parts_text, ChatContentPart};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
+use crate::runtime::agent_call::{AgentCall, CallSession, OwnedTurn};
 use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{
     AttachmentRef, ConversationEvent, ConversationItemContent, ConversationStatus,
@@ -22,11 +23,11 @@ use crate::runtime::conversation::{
 };
 use crate::runtime::graph::{GraphEngine, GraphRun, GraphRunStatus};
 use crate::runtime::metrics::Metrics;
-use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
+use crate::runtime::run::{RunContext, RunEngine, RunKind};
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
-use crate::agent::prompt::{PromptRequest, PromptRuntime};
+use crate::agent::prompt::PromptRuntime;
 
 struct ActiveTurn {
     request_id: Option<String>,
@@ -35,19 +36,20 @@ struct ActiveTurn {
 
 /// One isolated chat session with serialized prompt execution.
 pub struct SessionAgent {
-    harness: Arc<crate::harness::AttemptCoordinator>,
-    execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
-    session_id: String,
+    /// The runtime this session's turns run their agent calls through; weak,
+    /// because the runtime's pool holds the session.
+    calls: Weak<SessionRuntime>,
+    pub(super) execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
+    pub(super) session_id: String,
     pub agent: Arc<Agent>,
     store: Arc<RuntimeStore>,
     context: Arc<ContextCoordinator>,
     topics: Arc<crate::runtime::topic::TopicRegistry>,
     topic_router: Arc<crate::runtime::topic::TopicRouter>,
     run_engine: Arc<RunEngine>,
-    prompts: Arc<PromptRuntime>,
     metrics: Arc<Metrics>,
-    conversation_tx: broadcast::Sender<ConversationEvent>,
-    feature_snapshot: Arc<FeatureSnapshot>,
+    pub(super) conversation_tx: broadcast::Sender<ConversationEvent>,
+    pub(super) feature_snapshot: Arc<FeatureSnapshot>,
     prompt_lock: Mutex<()>,
     inbox_change: tokio::sync::watch::Sender<u64>,
     active_turn: std::sync::Mutex<Option<ActiveTurn>>,
@@ -61,17 +63,19 @@ const NS_DEFAULT_SESSION: &str = "runtime.default_session_v1";
 const CURRENT_DEFAULT_SESSION: &str = "current";
 
 pub struct SessionRuntime {
-    harness: Arc<crate::harness::AttemptCoordinator>,
+    /// Handed to the sessions it builds, so their turns reach `run_agent_call`.
+    me: Weak<SessionRuntime>,
+    pub(super) harness: Arc<crate::harness::AttemptCoordinator>,
     builder: Arc<AgentFactory>,
-    store: Arc<RuntimeStore>,
-    context: Arc<ContextCoordinator>,
-    topics: Arc<crate::runtime::topic::TopicRegistry>,
+    pub(super) store: Arc<RuntimeStore>,
+    pub(super) context: Arc<ContextCoordinator>,
+    pub(super) topics: Arc<crate::runtime::topic::TopicRegistry>,
     topic_router: Arc<crate::runtime::topic::TopicRouter>,
-    run_engine: Arc<RunEngine>,
-    prompts: Arc<PromptRuntime>,
-    metrics: Arc<Metrics>,
+    pub(super) run_engine: Arc<RunEngine>,
+    pub(super) prompts: Arc<PromptRuntime>,
+    pub(super) metrics: Arc<Metrics>,
     #[cfg(feature = "feature-work")]
-    work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
+    pub(super) work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     sessions: crate::runtime::session_pool::SessionPool,
     /// Held while the default session is chosen, so one fresh id replaces an ended one.
     default_choice: Mutex<()>,
@@ -93,7 +97,7 @@ impl SessionRuntime {
         builder: Arc<AgentFactory>,
         dependencies: SessionRuntimeDependencies,
         max_sessions: usize,
-    ) -> Self {
+    ) -> Arc<Self> {
         let SessionRuntimeDependencies {
             harness,
             store,
@@ -104,7 +108,8 @@ impl SessionRuntime {
             prompts,
             metrics,
         } = dependencies;
-        Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
             harness,
             builder,
             store,
@@ -118,7 +123,7 @@ impl SessionRuntime {
             work_intake: Arc::new(std::sync::OnceLock::new()),
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
             default_choice: Mutex::new(()),
-        }
+        })
     }
 
     #[cfg(feature = "feature-work")]
@@ -172,7 +177,7 @@ impl SessionRuntime {
         self.sessions
             .open(id, || async {
                 let session = Arc::new(build_session_agent(
-                    &self.harness,
+                    self.me.clone(),
                     None,
                     id,
                     Arc::new(self.builder.build(id)),
@@ -181,7 +186,6 @@ impl SessionRuntime {
                     &self.topics,
                     &self.topic_router,
                     &self.run_engine,
-                    &self.prompts,
                     &self.metrics,
                     #[cfg(feature = "feature-work")]
                     self.work_intake.clone(),
@@ -207,7 +211,7 @@ impl SessionRuntime {
 pub(crate) async fn run_work(
         &self,
         start: crate::work::execution::WorkExecutionStart,
-    ) -> anyhow::Result<RunRecord> {
+    ) -> anyhow::Result<crate::runtime::run::RunRecord> {
         let crate::work::execution::WorkExecutionStart {
             review,
             run,
@@ -218,7 +222,7 @@ pub(crate) async fn run_work(
         let session_id = input.run.session_id.clone();
         let run_id = input.run.run_id.clone();
         let session = build_session_agent(
-            &self.harness,
+            self.me.clone(),
             Some(scope.clone()),
             &session_id,
             Arc::new(self.builder.build_for_execution(&session_id, &scope)),
@@ -227,7 +231,6 @@ pub(crate) async fn run_work(
             &self.topics,
             &self.topic_router,
             &self.run_engine,
-            &self.prompts,
             &self.metrics,
             #[cfg(feature = "feature-work")]
             self.work_intake.clone(),
@@ -236,20 +239,23 @@ pub(crate) async fn run_work(
         let initial_turn = ConversationTurnRecord::for_execution(&input)?;
         let parts = vec![ChatContentPart::text(input.model_text()?)];
         let turn = session.agent.new_turn();
-        let result = session
-            .execute_and_finalize(
-                run,
-                TurnExecutionInput {
-                    selection: review.selection.clone(),
-                    human_input: None,
-                    model_parts: parts.clone(),
-                    canonical_user_parts: parts,
+        let selection = review.selection.clone();
+        let task = parts.clone();
+        let result = self
+            .run_agent_call(AgentCall {
+                session: CallSession::Owned(OwnedTurn {
+                    session: &session,
+                    run,
+                    turn: &turn,
                     initial_turn,
+                    canonical_user_parts: parts,
+                    human_input: None,
                     route_decision: None,
-                    round: Some(RoundTurn { input, owner: Box::new(review) }),
-                },
-                &turn,
-            )
+                }),
+                selection,
+                task,
+                round: Some(crate::runtime::agent_call::RoundSpec { input, owner: Box::new(review) }),
+            })
             .await;
         let accounted = scope
             .handle()
@@ -301,7 +307,7 @@ pub(crate) async fn run_work(
 
 #[allow(clippy::too_many_arguments)]
 fn build_session_agent(
-    harness: &Arc<crate::harness::AttemptCoordinator>,
+    calls: Weak<SessionRuntime>,
     execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
     session_id: &str,
     agent: Arc<Agent>,
@@ -310,14 +316,13 @@ fn build_session_agent(
     topics: &Arc<crate::runtime::topic::TopicRegistry>,
     topic_router: &Arc<crate::runtime::topic::TopicRouter>,
     run_engine: &Arc<RunEngine>,
-    prompts: &Arc<PromptRuntime>,
     metrics: &Arc<Metrics>,
     #[cfg(feature = "feature-work")]
     work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     feature_snapshot: Arc<FeatureSnapshot>,
 ) -> SessionAgent {
     SessionAgent {
-        harness: harness.clone(),
+        calls,
         execution,
         session_id: session_id.to_string(),
         agent,
@@ -326,7 +331,6 @@ fn build_session_agent(
         topics: topics.clone(),
         topic_router: topic_router.clone(),
         run_engine: run_engine.clone(),
-        prompts: prompts.clone(),
         metrics: metrics.clone(),
         conversation_tx: broadcast::channel(1_024).0,
         feature_snapshot,
@@ -348,31 +352,6 @@ pub struct PreparedChatTurn {
     request_id: Option<String>,
     canonical_user_parts: Vec<ChatContentPart>,
     route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
-}
-
-struct TurnExecutionState {
-    /// The turn's view to close with: the turn as first presented until the
-    /// harness hands back its projection.
-    recorded_turn: Option<ConversationTurnRecord>,
-    terminal_event: Option<ConversationEvent>,
-}
-
-struct TurnExecutionInput {
-    selection: crate::harness::HarnessSelection,
-    human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
-    /// The Work round this turn runs; none for a chat turn.
-    round: Option<RoundTurn>,
-    model_parts: Vec<ChatContentPart>,
-    canonical_user_parts: Vec<ChatContentPart>,
-    initial_turn: ConversationTurnRecord,
-    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
-}
-
-/// A Work round's turn: the round's admitted input and the owner the harness
-/// asks about the round's attempts.
-struct RoundTurn {
-    input: crate::runtime::execution::ExecutionInput,
-    owner: Box<dyn crate::harness::round::RoundOwner>,
 }
 
 impl PreparedChatTurn {
@@ -803,6 +782,10 @@ impl SessionAgent {
             &prepared.agent_turn,
             prepared.request_id.clone(),
         );
+        let calls = self
+            .calls
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the session runtime has stopped"))?;
         self.last_active.store(
             chrono::Utc::now().timestamp() as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -887,262 +870,22 @@ impl SessionAgent {
                 human.message_id(),
             )?;
         }
-        self.execute_and_finalize(
-            run,
-            TurnExecutionInput {
+        calls
+            .run_agent_call(AgentCall {
+                session: CallSession::Owned(OwnedTurn {
+                    session: self,
+                    run,
+                    turn: &agent_turn,
+                    initial_turn,
+                    canonical_user_parts,
+                    human_input,
+                    route_decision: resolved_decision,
+                }),
                 selection,
-                human_input,
+                task: parts,
                 round: None,
-                model_parts: parts,
-                canonical_user_parts,
-                initial_turn,
-                route_decision: resolved_decision,
-            },
-            &agent_turn,
-        )
-        .await
-    }
-
-    async fn execute_and_finalize(
-        &self,
-        mut run: RunGuard,
-        input: TurnExecutionInput,
-        agent_turn: &AgentTurn,
-    ) -> anyhow::Result<()> {
-        let turn_id = run.context().run_id.clone();
-        let mut execution_state = TurnExecutionState {
-            recorded_turn: Some(input.initial_turn.clone()),
-            terminal_event: None,
-        };
-        let execution = self.execute_turn(&mut run, input, agent_turn, &mut execution_state).await;
-        let attempt = self.harness.ledger().current(&turn_id)?;
-        if attempt.as_ref().is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some()) {
-            anyhow::bail!("needs_reconciliation: {turn_id}");
-        }
-        if execution.is_err()
-            && attempt.as_ref().is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Settled)
-        {
-            return execution;
-        }
-        let execution_error = execution.err();
-        let finalization = match execution_error.as_ref() {
-            None => run.complete().await,
-            Some(error) => {
-                run.fail(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string()).await
-            }
-        };
-        let durable_run = self
-            .run_engine
-            .get_run(&turn_id)?
-            .ok_or_else(|| anyhow::anyhow!("terminal run '{turn_id}' is not durable"))?;
-        let terminal_event = self.commit_terminal_turn(&durable_run, &mut execution_state).await?;
-        if let Some(attempt) = attempt {
-            if finalization.is_ok() && attempt.work.is_none() {
-                self.harness.ledger().ack_projection(&attempt.key)?;
-            }
-        }
-        let _ = self.conversation_tx.send(terminal_event);
-        match (execution_error, finalization.err()) {
-            (None, None) => Ok(()),
-            (Some(e), None) | (None, Some(e)) => Err(e),
-            (Some(e), Some(fe)) => Err(anyhow::anyhow!("{e}; additionally failed to finalize run: {fe}")),
-        }
-    }
-
-    async fn execute_turn(
-        &self,
-        run: &mut RunGuard,
-        input: TurnExecutionInput,
-        agent_turn: &AgentTurn,
-        execution: &mut TurnExecutionState,
-    ) -> anyhow::Result<()> {
-        let chat_workspace_root = if input.round.is_none() {
-            self.resolve_effective_workspace(run.context().topic_id)?
-        } else {
-            None
-        };
-        run.begin_step(RunPhase::Prepare)?;
-        ensure_turn_not_aborted(agent_turn)?;
-        let (history, epoch) = if input.round.is_some() {
-            self.context.restore_before_execution(run.context()).await?
-        } else if run.context().topic_id.is_some() {
-            self.context
-                .restore_turn_window_with_topic(run.context(), input.route_decision.as_ref())
-                .await?
-        } else {
-            self.context.restore_window_at_epoch(&self.session_id).await?
-        };
-        self.agent.restore_model_window(history).await;
-        let round = match &input.round {
-            Some(round) => Some(crate::harness::round::Round {
-                owner: round.owner.as_ref(),
-                input: &round.input,
-                lease: self
-                    .execution
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
-                    .handle(),
-            }),
-            None => None,
-        };
-        let context = if let Some(round) = &round {
-            self.context
-                .begin_execution(round.input, &round.lease, input.initial_turn, Some(self.conversation_tx.clone()))
-                .await?
-        } else {
-            let ctx = self
-                .context
-                .begin_turn(
-                    run.context().clone(),
-                    input.canonical_user_parts.clone(),
-                    input.initial_turn,
-                    Some(self.conversation_tx.clone()),
-                )
-                .await?;
-            ctx.set_route_decision(input.route_decision);
-            ctx
-        };
-        context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
-        let _human_lease = input
-            .human_input
-            .as_ref()
-            .map(|receipt| {
-                context.authorize_user(
-                    receipt,
-                    self.feature_scope(),
-                    agent_turn.abort_handle(),
-                    self.feature_snapshot.as_ref().clone(),
-                )
             })
-            .transpose()?;
-        ensure_turn_not_aborted(agent_turn)?;
-        run.complete_step()?;
-
-        let model_context = run.begin_step(RunPhase::AgentLoop)?;
-        let chat = round.is_none();
-        let prefixes = if chat { self.chat_prefixes(&model_context) } else { Vec::new() };
-        let result = self
-            .harness
-            .execute(crate::harness::TurnRequest {
-                selection: input.selection,
-                chat_workspace_root,
-                run: model_context,
-                turn: agent_turn,
-                agent: &self.agent,
-                context: context.clone(),
-                canonical: &input.canonical_user_parts,
-                model_parts: input.model_parts,
-                prefixes,
-                recall_memory: chat && self.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
-                round,
-            })
-            .await;
-        let (turn, terminal) = context.projected_turn().await;
-        execution.recorded_turn = Some(match &result {
-            Ok(Some(external)) => {
-                self.agent.restore_model_window(self.context.restore_window(&self.session_id).await?).await;
-                external.clone()
-            }
-            _ => turn,
-        });
-        execution.terminal_event = terminal;
-        match &result {
-            Ok(_) => run.complete_step()?,
-            Err(error) => {
-                let attempt = self.harness.ledger().current(&run.context().run_id)?;
-                run.fail_step(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string())?
-            }
-        }
-        run.begin_step(RunPhase::Commit)?;
-        if self.store.work_session_owner(&self.session_id)?.is_none() {
-            self.store.record_chat_activity(&self.session_id).await?;
-        }
-        run.complete_step()?;
-        result?;
-        self.metrics.inc_turns();
-        Ok(())
-    }
-
-    /// What a chat turn's model sees ahead of the user's words: the board of
-    /// the session's other topics, each linked Work tagged with the version
-    /// this session was shown, then the prompt runtime's ephemeral parts.
-    fn chat_prefixes(&self, run: &RunContext) -> Vec<ChatContentPart> {
-        let prompt = self.prompts.render(
-            &self.feature_snapshot,
-            &PromptRequest { session_id: run.session_id.clone(), topic_id: run.topic_id },
-        );
-        let board = run.topic_id.and_then(|focus| {
-            #[cfg(feature = "feature-work")]
-            let presented_works = self
-                .work_intake
-                .get()
-                .map(|intake| intake.presented_work_tags(&run.session_id))
-                .unwrap_or_default();
-            #[cfg(not(feature = "feature-work"))]
-            let presented_works = std::collections::HashMap::new();
-            self.context.render_ephemeral_topics_board(&run.session_id, focus, &presented_works)
-        });
-        board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()
-    }
-
-    async fn commit_terminal_turn(
-        &self,
-        durable_run: &RunRecord,
-        execution_state: &mut TurnExecutionState,
-    ) -> anyhow::Result<ConversationEvent> {
-        let status = match durable_run.status {
-            RunStatus::Completed => ConversationStatus::Completed,
-            RunStatus::Failed => ConversationStatus::Failed,
-            RunStatus::Cancelled => ConversationStatus::Cancelled,
-            RunStatus::Running | RunStatus::Interrupted => {
-                anyhow::bail!("run '{}' has no durable terminal decision", durable_run.run_id)
-            }
-        };
-        let mut turn = execution_state
-            .recorded_turn
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("conversation run '{}' has no view", durable_run.run_id))?;
-        let (projected_completed_at, usage) = match execution_state.terminal_event.take() {
-            Some(ConversationEvent::TurnCompleted { completed_at_ts, usage, .. }) => {
-                (Some(completed_at_ts), usage)
-            }
-            _ => (None, None),
-        };
-        let completed_at_ts = projected_completed_at.or(durable_run.completed_at_ts).unwrap_or_else(now_u64);
-        let terminal_error = match status {
-            ConversationStatus::Completed => None,
-            ConversationStatus::Failed | ConversationStatus::Cancelled => durable_run
-                .error
-                .clone()
-                .or_else(|| Some("turn terminated".to_string())),
-            ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
-        };
-        crate::runtime::conversation::finish_turn(&mut turn, status, completed_at_ts, terminal_error.clone());
-        if let Some(topic_id) = turn.topic_id.or(durable_run.topic_id) {
-            turn.topic_id = Some(topic_id);
-            let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
-            let _ = self.topics.bind_items(&self.session_id, &item_ids, topic_id);
-        }
-        let outcome = crate::runtime::context::turn_outcome(
-            status,
-            terminal_error.as_deref(),
-            usage.as_ref(),
-            turn.elapsed_ms,
-        )?;
-        // A non-chat turn's final view is its presentation; a chat turn projects
-        // from its records.
-        let presentation = (turn.run_kind != RunKind::Chat).then_some(&turn);
-        self.context
-            .close_turn(&durable_run.context(), outcome, presentation)
-            .await?;
-        Ok(ConversationEvent::TurnCompleted {
-            session_id: self.session_id.clone(),
-            run_id: durable_run.run_id.clone(),
-            status,
-            completed_at_ts,
-            error: terminal_error,
-            usage,
-        })
+            .await
     }
 }
 
@@ -1152,31 +895,6 @@ fn reap_finished_tasks(tasks: &mut JoinSet<()>, label: &str) {
             tracing::warn!("{label} task panicked: {error}");
         }
     }
-}
-
-/// A turn is cancelled when its caller aborted it, the agent loop stopped on a
-/// cancellation, or its harness attempt ended cancelled; every other error fails it.
-fn stop_cause(
-    turn: &AgentTurn,
-    attempt: Option<&crate::harness::ledger::AttemptRecord>,
-    error: &anyhow::Error,
-) -> crate::runtime::run::StopCause {
-    use crate::llm::providers::agent_loop::ControlledStop;
-    let loop_cancelled = error
-        .chain()
-        .any(|cause| cause.downcast_ref::<ControlledStop>() == Some(&ControlledStop::Cancelled));
-    let attempt_cancelled =
-        attempt.is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Cancelled);
-    if turn.is_aborted() || loop_cancelled || attempt_cancelled {
-        crate::runtime::run::StopCause::Cancelled
-    } else {
-        crate::runtime::run::StopCause::Failed
-    }
-}
-
-fn ensure_turn_not_aborted(turn: &AgentTurn) -> anyhow::Result<()> {
-    anyhow::ensure!(!turn.is_aborted(), "aborted by caller");
-    Ok(())
 }
 
 struct ActiveTurnGuard<'a> {
@@ -1834,7 +1552,7 @@ impl Runtime {
     }
 }
 
-fn now_u64() -> u64 {
+pub(super) fn now_u64() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
@@ -1971,7 +1689,7 @@ mod tests {
     fn test_session(runtime: &Runtime, id: &str, mode: MockMode) -> SessionAgent {
         let agent = Arc::new(Agent::new(Arc::new(MockRouter(mode)), runtime.tool_registry.clone(), AgentConfig::default()));
         build_session_agent(
-            runtime.harness(),
+            Arc::downgrade(&runtime.session_runtime),
             None,
             id,
             agent,
@@ -1980,7 +1698,6 @@ mod tests {
             &runtime.topics,
             &crate::runtime::topic::TopicRouter::new(runtime.topics.clone(), None),
             &Arc::new(RunEngine::new(runtime.store.clone())),
-            runtime.prompts(),
             &runtime.metrics,
             #[cfg(feature = "feature-work")]
             Arc::new(std::sync::OnceLock::new()),

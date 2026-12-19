@@ -522,7 +522,7 @@ async fn start_services<B: Bundle>(
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 
     harness.restore(&context, &runs, None).await?;
-    let sessions = Arc::new(SessionRuntime::new(
+    let sessions = SessionRuntime::new(
         agents,
         SessionRuntimeDependencies {
             harness: harness.clone(),
@@ -535,7 +535,7 @@ async fn start_services<B: Bundle>(
             metrics: metrics.clone(),
         },
         config.daemon.max_sessions,
-    ));
+    );
     sessions.default_session().await?;
     cleanup.sessions = Some(sessions.clone());
 

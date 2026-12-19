@@ -42,7 +42,7 @@ where
 {
     let ledger = super::execution_tests::ledger(f);
     let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), ledger.clone(), model).await;
-    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, Arc::new(sess), reg, ledger).await.unwrap()
+    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, sess, reg, ledger).await.unwrap()
 }
 async fn boot_driver<M>(
     f: &Fixture,
@@ -1130,7 +1130,7 @@ mod b1 {
         worktree: Option<PathBuf>,
         input: crate::runtime::execution::ExecutionInput,
         ledger: crate::harness::ledger::AttemptLedger,
-        sessions: crate::runtime::chat_runtime::SessionRuntime,
+        sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
         start: crate::work::execution::WorkExecutionStart,
         registry: Arc<ToolRegistry>,
     }

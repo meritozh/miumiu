@@ -85,7 +85,7 @@ pub(super) async fn sessions<M>(
     tools: Arc<ToolRegistry>,
     ledger: crate::harness::ledger::AttemptLedger,
     model: M,
-) -> crate::runtime::chat_runtime::SessionRuntime
+) -> Arc<crate::runtime::chat_runtime::SessionRuntime>
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
@@ -100,7 +100,7 @@ pub(super) async fn sessions_over<M>(
     ledger: crate::harness::ledger::AttemptLedger,
     model: M,
     others: Vec<Arc<dyn crate::harness::HarnessDriver>>,
-) -> crate::runtime::chat_runtime::SessionRuntime
+) -> Arc<crate::runtime::chat_runtime::SessionRuntime>
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
@@ -119,7 +119,7 @@ async fn sessions_bound<M>(
     model: M,
     others: Vec<Arc<dyn crate::harness::HarnessDriver>>,
     rounds: Arc<dyn crate::harness::round::Rounds>,
-) -> crate::runtime::chat_runtime::SessionRuntime
+) -> Arc<crate::runtime::chat_runtime::SessionRuntime>
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
@@ -842,7 +842,7 @@ async fn an_unfinished_work_keeps_the_session_that_authorized_it_from_expiring()
     let work = f.work_runtime();
     let model = crate::llm::providers::mock::MockModel::default();
     let ledger = ledger(&f);
-    let sessions = Arc::new(sessions(&f, &work, context.clone(), Arc::new(ToolRegistry::new()), ledger.clone(), model).await);
+    let sessions = sessions(&f, &work, context.clone(), Arc::new(ToolRegistry::new()), ledger.clone(), model).await;
     let copies = SessionCopies::new(
         f.runtime.clone(),
         ledger,

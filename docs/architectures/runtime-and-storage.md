@@ -37,6 +37,7 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 ### 1. 会话与对话调度（`src/runtime/`）
 
 - **`Runtime`（`src/runtime/chat_runtime.rs`）**：daemon 持有的运行时入口，聚合已装配服务并对缺失的可选能力显式返回 `feature_unavailable`；它目前同时承担会话轮次编排、会话构建与配置重载（收窄见 `docs/plans/2026-12-roadmap.md`）。
+- **Agent 调用（`SessionRuntime::run_agent_call`，`src/runtime/agent_call.rs`）**：轮次到达 harness 的唯一入口，也是 `AttemptCoordinator::execute` 唯一的调用方。聊天轮次（会话认领排队的输入、开始 run 之后）与 Work 回合（`SessionRuntime::run_work`，run 由认领回合时开始）都以 `CallSession::Owned` 调它：调用方交来它所在的会话、已开始的 run、看着这一轮的 `AgentTurn` 与这一轮最初的视图，Work 回合另带回合输入与回合主人（`RoundSpec`）。它恢复模型窗口、开轮次（聊天 `begin_turn`，Work `begin_execution`）、拼聊天前缀、经 harness 跑这一轮的尝试，再结束 run、关闭轮次、确认投影。会话持有它的 `SessionRuntime` 的弱引用（运行时的池持有会话），会话的轮次经它调用；子会话（`Child`）与它的键、父级、来源与结果到第 15 步才加（H 线设计 §4.1）。
 - **默认会话（`SessionRuntime::default_session`）**：daemon 的默认聊天会话（`/v1/bootstrap` 的 `defaultSessionId`）与其它会话一样放在 `SessionPool` 里，计入 `maxSessions`，闲置时也可能被换出、下次打开时恢复。它的 id 只由 `SessionRuntime` 持有，存在 StateStore 的 `runtime.default_session_v1/current`；每次取默认会话时（启动时与 `/v1/bootstrap`）在一把锁下核对 MMDB 里这个会话仍是 Active，否则新建 `chat-<ulid>` 会话、写入它的会话记录后再记下新 id。清除与过期都不碰这个 id，所以清除中途崩溃也不会让结束的会话重新成为默认会话。
 - **`SessionPool`（`src/runtime/session_pool.rs`）**：管理会话容量与空闲清理；`conversation.rs` 负责对话投影。`Steer`/`Followup` 输入队列在 `src/harness/inbox.rs`，重启后的队列恢复由 `Runtime::recover_chat_inputs` 在 daemon 启动时执行：补写已投影的步输入，退回没有建立 run 的认领，再撤回所有尚未开始的输入并给相应会话写一条提示，不自动执行。
 - **`RunEngine`（`src/runtime/run/`）**：管理 `Run` 持久身份、输入、预算预留与结算以及中止/终止原因。一个 run 的工具调用与结果不在这里，读 MMDB 中该 run 轮次的调用索引（`context::turn_receipts`）；Work 结算回合时按回合所在会话读它。

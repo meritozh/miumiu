@@ -1,3 +1,4 @@
+pub(crate) mod agent_call;
 pub(crate) mod blocking;
 pub mod chat_requests;
 pub mod chat_runtime;

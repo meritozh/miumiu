@@ -828,7 +828,7 @@ struct ChatSessions {
     harness: Arc<super::AttemptCoordinator>,
     runs: Arc<crate::runtime::run::RunEngine>,
     topics: Arc<crate::runtime::topic::TopicRegistry>,
-    sessions: crate::runtime::chat_runtime::SessionRuntime,
+    sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
 }
 
 /// A router that sends every request to `model`: the chat and general routes
