@@ -422,6 +422,11 @@ async fn start_services<B: Bundle>(
                 &tools,
                 &context,
                 &default_features,
+                // Non-Work graphs have one producer, the delegate tool, so
+                // their agent nodes run under its instructions.
+                crate::tools::implementations::delegate_tool::sub_agent_instructions(
+                    &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
+                ),
             )
             .await?,
         )
@@ -453,7 +458,6 @@ async fn start_services<B: Bundle>(
             .expect("graph runtime must be started for delegate feature");
         let tool = crate::tools::implementations::delegate_tool::build_delegate_tool(
             graph_services.engine.clone(),
-            crate::agent::prompt::configured_system_prompt(&config.standing_orders),
         );
         debug_assert_eq!(
             tool.feature,
@@ -803,6 +807,7 @@ async fn start_graph(
     tools: &Arc<ToolRegistry>,
     coordinator: &Arc<ContextCoordinator>,
     features: &Arc<crate::features::FeatureSnapshot>,
+    agent_instructions: String,
 ) -> anyhow::Result<Arc<GraphRuntimeServices>> {
     let executor = Arc::new(
         RuntimeGraphExecutor::new(
@@ -810,6 +815,7 @@ async fn start_graph(
             router.clone(),
             FeatureScopeId::GLOBAL,
             features.clone(),
+            agent_instructions,
         )
         .with_context(coordinator.clone()),
     );

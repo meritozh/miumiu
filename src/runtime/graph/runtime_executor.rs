@@ -38,6 +38,9 @@ pub struct RuntimeGraphExecutor {
     feature_scope: FeatureScopeId,
     feature_snapshot: Arc<FeatureSnapshot>,
     worker_feature_snapshot: Arc<FeatureSnapshot>,
+    /// The system prompt its agent nodes run under: they carry only their
+    /// task, and the instructions belong to whoever runs them.
+    agent_instructions: String,
 }
 
 impl RuntimeGraphExecutor {
@@ -46,6 +49,7 @@ impl RuntimeGraphExecutor {
         router: Arc<LlmRouter>,
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
+        agent_instructions: String,
     ) -> Self {
         let worker_feature_snapshot = Arc::new(
             feature_snapshot
@@ -65,6 +69,7 @@ impl RuntimeGraphExecutor {
             feature_scope,
             feature_snapshot,
             worker_feature_snapshot,
+            agent_instructions,
         }
     }
 
@@ -271,7 +276,7 @@ impl RuntimeGraphExecutor {
             },
             feature_scope: self.feature_scope,
             feature_snapshot: self.worker_feature_snapshot.clone(),
-            system_prompt: config.get("systemPrompt").and_then(Value::as_str).unwrap_or_default().to_string(),
+            system_prompt: self.agent_instructions.clone(),
             ..Default::default()
         };
         let mode = match &self.context {
@@ -1048,7 +1053,13 @@ mod tests {
         }
 
         fn executor(&self) -> RuntimeGraphExecutor {
-            RuntimeGraphExecutor::new(self.registry.clone(), self.router.clone(), FeatureScopeId::GLOBAL, self.features.clone())
+            RuntimeGraphExecutor::new(
+                self.registry.clone(),
+                self.router.clone(),
+                FeatureScopeId::GLOBAL,
+                self.features.clone(),
+                crate::tools::implementations::delegate_tool::sub_agent_instructions("test"),
+            )
                 .with_context(self.context.clone())
         }
 
@@ -1168,7 +1179,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let handler = DelegateToolHandler { graph_engine: Arc::downgrade(&engine), system_prompt: "test".into() };
+        let handler = DelegateToolHandler { graph_engine: Arc::downgrade(&engine) };
         let invocation = ToolInvocationContext::new(FeatureScopeId::GLOBAL, &f.features).with_run(run.clone());
         let output = handler.execute(&arguments, &invocation).await.unwrap();
         assert_eq!(output["output"], ANSWER);

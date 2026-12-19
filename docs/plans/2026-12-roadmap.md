@@ -124,6 +124,7 @@
 - H2 第 7b 步评审后的修正：`config.json` 里只把 `feature` 改成 `orchestration/work-graph`、留着旧 `id` `orchestration/workflow` 的条目照常读取，不再因「实例 id 已删除」让 daemon 起不来；比较 `id` 与 `feature` 前两者都按改名表换成新名（[H 线设计](2026-12-h-line.md) §7.6）。
 - H2 第 7b 步评审后补记：运行与存储架构文档里 v5 之内的形状变化补上第 7b 步的三项：Work 授权快照以特性为键、特性摘要的域名升为 v2、`orchestration/workflow` 改名且 Work 规格里的旧名不迁移（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7c 步前补测：图的 agent 节点今天的三条行为先由测试固定。delegate 的子 Agent 的模型请求带着 delegate 的系统提示与「focused sub-agent」附言；Work 图里的 agent 节点在 Work 会话里按子租约跑委派的一步，模型收到任务与 Work 的委派说明，节点交回回答文本；规划器产出的 agent 节点被拒。以前去掉系统提示、或 Work 执行器不再接这种节点，都没有测试失败（[H 线设计](2026-12-h-line.md) §7.1）。
+- H2 第 7c 步之一，行为不变：delegate 的子 Agent 的系统提示不再写进图节点的 config，改由图执行器持有。组合根构造 `RuntimeGraphExecutor` 时交给它 delegate 的说明（主人的系统提示加「focused sub-agent」附言，文字不变），delegate 工具不再持有系统提示。补测的断言没动（[H 线设计](2026-12-h-line.md) §7.1）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

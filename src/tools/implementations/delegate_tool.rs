@@ -17,7 +17,6 @@ use std::sync::{Arc, Weak};
 
 pub struct DelegateToolHandler {
     pub graph_engine: Weak<GraphEngine>,
-    pub system_prompt: String,
 }
 
 #[async_trait::async_trait]
@@ -46,7 +45,7 @@ impl ToolHandler for DelegateToolHandler {
             .unwrap_or("delegate")
             .to_string();
 
-        let graph = delegate_graph(&label, &task, &self.system_prompt);
+        let graph = delegate_graph(&label, &task);
         let session_id = context
             .run
             .as_ref()
@@ -118,7 +117,16 @@ impl ToolHandler for DelegateToolHandler {
     }
 }
 
-fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefinition {
+/// The instructions a delegated sub-agent runs under: the assistant's system
+/// prompt, narrowed to the one task.
+pub fn sub_agent_instructions(system_prompt: &str) -> String {
+    format!(
+        "{system_prompt}\n\nYou are a focused sub-agent working on one task. \
+         Complete it and return the final result. Do not delegate."
+    )
+}
+
+fn delegate_graph(label: &str, task: &str) -> GraphDefinition {
     let limits = GraphLimits {
         max_replans: 0,
         ..GraphLimits::default()
@@ -132,13 +140,7 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
             node_id: "delegate".to_string(),
             kind: NodeKind::OpaqueLegacy {
                 adapter: "agent".to_string(),
-                config: json!({
-                    "prompt": task,
-                    "systemPrompt": format!(
-                        "{system_prompt}\n\nYou are a focused sub-agent working on one task. \
-                         Complete it and return the final result. Do not delegate."
-                    ),
-                }),
+                config: json!({ "prompt": task }),
             },
             effect_class: EffectClass::NonIdempotentWrite,
             input_bindings: Vec::new(),
@@ -153,13 +155,9 @@ fn delegate_graph(label: &str, task: &str, system_prompt: &str) -> GraphDefiniti
 }
 
 /// Build a complete `Tool` for the delegate tool.
-pub fn build_delegate_tool(
-    graph_engine: Arc<GraphEngine>,
-    system_prompt: String,
-) -> Tool {
+pub fn build_delegate_tool(graph_engine: Arc<GraphEngine>) -> Tool {
     let handler = DelegateToolHandler {
         graph_engine: Arc::downgrade(&graph_engine),
-        system_prompt,
     };
 
     Tool {
