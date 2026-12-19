@@ -522,47 +522,12 @@ async fn emit(params: &AgentRunParams, event: AgentEvent) -> Result<()> {
 /// before the next operation. Epoch rollover never completes the task by itself.
 async fn drive_model(
     model: Arc<dyn ModelClient>,
-    mut params: AgentRunParams,
+    params: AgentRunParams,
     driver: &dyn AgentLoop,
 ) -> Result<AgentRunOutput> {
-    let budget = if params.context.is_some() {
-        Some(WindowBudget::resolve(
-            params.model_context_limit,
-            params.model_input_limit,
-            params.model_output_limit,
-            None,
-        )?)
-    } else {
-        None
-    };
-    let mut cursor = params.continuation.take().unwrap_or_else(|| {
-        let mut history = params.history.clone();
-        history.push(params.prompt.clone());
-        RouteChanged {
-            history,
-            epoch: 1,
-            epoch_iterations: 0,
-            compacted_messages: 0,
-            compaction_summary: None,
-            last_output_tokens: 0,
-            recent_calls: Vec::new(),
-        }
-    });
-    let hook = AbortHook::new(params.aborted.clone());
-    *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
-        std::mem::take(&mut cursor.recent_calls);
-    let mut turn = BoundTurn {
-        model,
-        params,
-        budget,
-        hook,
-        state: Some(TurnState::Model(cursor)),
-    };
+    let mut turn = BoundTurn::new(model, params)?;
     driver.run(&mut turn).await?;
-    match turn.state {
-        Some(TurnState::Finished(output)) => Ok(output),
-        _ => anyhow::bail!("agent loop returned without a settled turn"),
-    }
+    turn.into_output()
 }
 
 enum TurnState {
@@ -649,6 +614,51 @@ impl LoopTurn for BoundTurn {
 }
 
 impl BoundTurn {
+    /// Binds the turn at its first model step, or at the step a route change left.
+    fn new(model: Arc<dyn ModelClient>, mut params: AgentRunParams) -> Result<Self> {
+        let budget = if params.context.is_some() {
+            Some(WindowBudget::resolve(
+                params.model_context_limit,
+                params.model_input_limit,
+                params.model_output_limit,
+                None,
+            )?)
+        } else {
+            None
+        };
+        let mut cursor = params.continuation.take().unwrap_or_else(|| {
+            let mut history = params.history.clone();
+            history.push(params.prompt.clone());
+            RouteChanged {
+                history,
+                epoch: 1,
+                epoch_iterations: 0,
+                compacted_messages: 0,
+                compaction_summary: None,
+                last_output_tokens: 0,
+                recent_calls: Vec::new(),
+            }
+        });
+        let hook = AbortHook::new(params.aborted.clone());
+        *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
+            std::mem::take(&mut cursor.recent_calls);
+        Ok(Self {
+            model,
+            params,
+            budget,
+            hook,
+            state: Some(TurnState::Model(cursor)),
+        })
+    }
+
+    /// Only a settled turn has an output.
+    fn into_output(self) -> Result<AgentRunOutput> {
+        match self.state {
+            Some(TurnState::Finished(output)) => Ok(output),
+            _ => anyhow::bail!("agent loop returned without a settled turn"),
+        }
+    }
+
     async fn model_step(&self, mut cursor: RouteChanged, checkpoint: bool) -> Result<TurnState> {
         let params = &self.params;
         let budget = &self.budget;
@@ -1384,6 +1394,83 @@ mod tests {
             .to_string()
             .contains("without a settled turn"));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn tools_run_only_from_the_batch_a_model_step_froze() {
+        let model = MockModel::from_stream_turns([
+            vec![
+                MockStreamEvent::tool_call("call_1", "echo", json!({ "text": "hi" })),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+            vec![
+                MockStreamEvent::text("done"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
+        ]);
+        let (events, mut receiver) = broadcast::channel(64);
+        let mut ran_tools = move || {
+            std::iter::from_fn(|| receiver.try_recv().ok())
+                .any(|event| matches!(event, AgentEvent::ToolStart { .. }))
+        };
+        let mut turn = BoundTurn::new(
+            Arc::new(model.clone()),
+            params(Vec::new(), ModelMessage::user("please echo"), false, events),
+        )
+        .unwrap();
+        assert!(matches!(turn.state, Some(TurnState::Model(_))));
+        let error = turn.execute_tools().await.unwrap_err();
+        assert!(error.to_string().contains("no pending tool batch"));
+        assert!(matches!(turn.state, Some(TurnState::Model(_))));
+
+        turn.request_model(false).await.unwrap();
+        assert!(matches!(&turn.state, Some(TurnState::Tools { calls, .. }) if calls.len() == 1));
+        assert!(!ran_tools());
+        let error = turn.request_model(false).await.unwrap_err();
+        assert!(error.to_string().contains("outside its turn boundary"));
+        assert_eq!(model.request_count(), 1);
+
+        turn.execute_tools().await.unwrap();
+        assert!(ran_tools());
+        assert!(matches!(turn.state, Some(TurnState::Model(_))));
+        turn.request_model(false).await.unwrap();
+        assert!(matches!(turn.state, Some(TurnState::Finished(_))));
+        assert_eq!(model.request_count(), 2);
+        assert_eq!(turn.into_output().unwrap().stop_reason, StopReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_turn_has_no_output() {
+        let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("unreached")]]);
+        let (events, mut receiver) = broadcast::channel(16);
+        let turn = BoundTurn::new(
+            Arc::new(model.clone()),
+            params(Vec::new(), ModelMessage::user("hello"), false, events),
+        )
+        .unwrap();
+        let error = turn.into_output().err().unwrap();
+        assert!(error.to_string().contains("without a settled turn"));
+        assert_eq!(model.request_count(), 0);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_model_step_is_never_dispatched_again() {
+        let model = MockModel::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
+        let (events, _receiver) = broadcast::channel(16);
+        let mut turn = BoundTurn::new(
+            Arc::new(model.clone()),
+            params(Vec::new(), ModelMessage::user("hello"), false, events),
+        )
+        .unwrap();
+        let error = turn.request_model(false).await.unwrap_err();
+        assert!(error.to_string().contains("ran out of scripted turns"));
+        assert!(turn.state.is_none());
+
+        let error = turn.request_model(false).await.unwrap_err();
+        assert!(error.to_string().contains("outside its turn boundary"));
+        assert!(turn.execute_tools().await.is_err());
+        assert_eq!(model.request_count(), 1);
     }
 
     #[tokio::test]
