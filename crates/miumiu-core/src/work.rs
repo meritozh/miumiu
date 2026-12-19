@@ -63,7 +63,7 @@ pub enum WorkOrchestration {
 impl WorkOrchestration {
     pub fn feature(self) -> &'static str {
         match self {
-            Self::Graph => crate::profiles::ORCHESTRATION_WORKFLOW,
+            Self::Graph => crate::profiles::ORCHESTRATION_WORK_GRAPH,
             Self::Delegate => crate::profiles::ORCHESTRATION_DELEGATE,
         }
     }

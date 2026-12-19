@@ -68,8 +68,8 @@ MiuMiu 通过 Cargo Feature 在编译期选择唯一默认 `Bundle`（多 Bundle
 
 | Bundle | 编译期启用的 Provider | 编译期启用的 Feature |
 | --- | --- | --- |
-| `StandardBundle` (`bundle-standard`, 默认) | `codex`, `anthropic`, `openai` | `workspace-read`, `workspace-write`, `shell`, `web`, `memory`, `skills`, `mcp`, `delegate`, `workflow`, `work` |
+| `StandardBundle` (`bundle-standard`, 默认) | `codex`, `anthropic`, `openai` | `workspace-read`, `workspace-write`, `shell`, `web`, `memory`, `skills`, `mcp`, `delegate`, `work-graph`, `work` |
 | `MinimalBundle` (`bundle-minimal`) | `anthropic`, `openai` | `workspace-read`, `workspace-write` |
 | `ResearchBundle` (`bundle-research`) | `anthropic`, `openai` | `workspace-read`, `web`, `memory`, `skills`, `work` |
 
-其中 `feature-mcp`、`feature-delegate`、`feature-workflow` 均依赖 `feature-memory`；`desktop` feature 仅在 macOS 目标平台启用 `miumiu-native` 与 `nsh-*` / `nsh-platform-macos`。
+其中 `feature-mcp`、`feature-delegate` 依赖 `feature-memory`，`feature-work-graph`（Work 的图编排与非 Work 图的启动恢复）依赖 `feature-work`；`desktop` feature 仅在 macOS 目标平台启用 `miumiu-native` 与 `nsh-*` / `nsh-platform-macos`。

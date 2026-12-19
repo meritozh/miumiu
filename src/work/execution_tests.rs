@@ -669,7 +669,7 @@ async fn child_lease_shares_limits_and_revocation() {
     assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
 }
 
-#[cfg(feature = "feature-workflow")]
+#[cfg(feature = "feature-work-graph")]
 #[tokio::test]
 async fn child_graph_creation_replay_and_plan_revision() {
     use crate::runtime::graph::{executor::*, model::*, planner::GraphPlannerError, GraphEngine, GraphPlanner, GraphRunRequest, GraphStore, InitialPlanRequest, ReplanRequest, ReplanResult};

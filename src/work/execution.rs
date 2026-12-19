@@ -374,7 +374,7 @@ fn validate_tool_grant(
                 !matches!(
                     feat,
                     crate::features::ORCHESTRATION_DELEGATE
-                        | crate::features::ORCHESTRATION_WORKFLOW
+                        | crate::features::ORCHESTRATION_WORK_GRAPH
                         | crate::features::PROCESS_SHELL
                         | crate::features::WORKSPACE_WRITE
                 ),

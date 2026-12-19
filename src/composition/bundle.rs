@@ -31,13 +31,13 @@ use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
 use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
-#[cfg(feature = "feature-workflow")]
+#[cfg(feature = "feature-work-graph")]
 use crate::runtime::graph::GraphRecoveryReport;
 use crate::runtime::graph::{GraphEngine, ToolContract};
 #[cfg(any(
     feature = "feature-delegate",
     feature = "feature-mcp",
-    feature = "feature-workflow"
+    feature = "feature-work-graph"
 ))]
 use crate::runtime::graph::{GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
@@ -85,7 +85,7 @@ impl Bundle for StandardBundle {
             crate::features::EXTENSION_SKILLS,
             crate::features::EXTENSION_MCP,
             crate::features::ORCHESTRATION_DELEGATE,
-            crate::features::ORCHESTRATION_WORKFLOW,
+            crate::features::ORCHESTRATION_WORK_GRAPH,
         ]
     }
 
@@ -155,7 +155,7 @@ pub type DefaultBundle = StandardBundle;
 
 pub(crate) struct GraphRuntimeServices {
     pub engine: Arc<GraphEngine>,
-    #[cfg(feature = "feature-workflow")]
+    #[cfg(feature = "feature-work-graph")]
     pub recovery: GraphRecoveryReport,
 }
 
@@ -277,6 +277,9 @@ impl CoreComposition {
                 anyhow::bail!("config stub written at {path}; configure a provider and restart");
             }
         };
+        for warning in &config.read_warnings {
+            tracing::warn!("config.json: {warning}");
+        }
         validate_bundle_config::<B>(&config)?;
 
         crate::runtime::state_reset::check_store_formats(paths)?;
@@ -400,12 +403,12 @@ async fn start_services<B: Bundle>(
     register_native_feature_tools(compiled, &sandbox, &context, &tools, cleanup)?;
 
     #[cfg(any(
-        feature = "feature-workflow",
+        feature = "feature-work-graph",
         feature = "feature-delegate",
         feature = "feature-mcp"
     ))]
     let graph = if [
-        crate::features::ORCHESTRATION_WORKFLOW,
+        crate::features::ORCHESTRATION_WORK_GRAPH,
         crate::features::ORCHESTRATION_DELEGATE,
         crate::features::EXTENSION_MCP,
     ]
@@ -426,7 +429,7 @@ async fn start_services<B: Bundle>(
         None
     };
     #[cfg(not(any(
-        feature = "feature-workflow",
+        feature = "feature-work-graph",
         feature = "feature-delegate",
         feature = "feature-mcp"
     )))]
@@ -549,7 +552,7 @@ async fn start_services<B: Bundle>(
                 &prompts,
                 &sandbox,
                 &default_features,
-                compiled.contains(&crate::features::ORCHESTRATION_WORKFLOW),
+                compiled.contains(&crate::features::ORCHESTRATION_WORK_GRAPH),
                 cleanup,
             )
             .await?,
@@ -792,7 +795,7 @@ fn protected_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
 #[cfg(any(
     feature = "feature-delegate",
     feature = "feature-mcp",
-    feature = "feature-workflow"
+    feature = "feature-work-graph"
 ))]
 async fn start_graph(
     store: &Arc<RuntimeStore>,
@@ -816,11 +819,11 @@ async fn start_graph(
             .with_context(coordinator.clone()),
     );
     let recovery = engine.recover_incomplete().await?;
-    #[cfg(not(feature = "feature-workflow"))]
+    #[cfg(not(feature = "feature-work-graph"))]
     let _ = recovery;
     Ok(Arc::new(GraphRuntimeServices {
         engine,
-        #[cfg(feature = "feature-workflow")]
+        #[cfg(feature = "feature-work-graph")]
         recovery,
     }))
 }

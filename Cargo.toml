@@ -51,7 +51,7 @@ bundle-standard = [
     "feature-skills",
     "feature-mcp",
     "feature-delegate",
-    "feature-workflow",
+    "feature-work-graph",
     "feature-work",
 ]
 bundle-minimal = [
@@ -83,7 +83,7 @@ feature-work = []
 feature-skills = []
 feature-mcp = ["feature-memory"]
 feature-delegate = ["feature-memory"]
-feature-workflow = ["feature-memory"]
+feature-work-graph = ["feature-work"]
 
 desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine", "dep:nsh-platform-macos"]
 

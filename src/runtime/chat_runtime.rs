@@ -1498,7 +1498,7 @@ impl Runtime {
         };
 
         let post_start = async {
-            #[cfg(feature = "feature-workflow")]
+            #[cfg(feature = "feature-work-graph")]
             if let Some(graph) = &graph {
                 let resumable: std::collections::HashSet<_> =
                     graph.recovery.resumable_run_ids.iter().cloned().collect();

@@ -35,7 +35,7 @@ impl UserAuthority {
 #[cfg(feature = "feature-work")]
 pub(crate) fn orchestration_compiled(mode: WorkOrchestration) -> bool {
     match mode {
-        WorkOrchestration::Graph => cfg!(feature = "feature-workflow"),
+        WorkOrchestration::Graph => cfg!(feature = "feature-work-graph"),
         WorkOrchestration::Delegate => cfg!(feature = "feature-delegate"),
     }
 }

@@ -13,7 +13,7 @@ pub const KNOWLEDGE_MEMORY: &str = "knowledge/memory";
 pub const EXTENSION_SKILLS: &str = "extension/skills";
 pub const EXTENSION_MCP: &str = "extension/mcp";
 pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
-pub const ORCHESTRATION_WORKFLOW: &str = "orchestration/workflow";
+pub const ORCHESTRATION_WORK_GRAPH: &str = "orchestration/work-graph";
 pub const ORCHESTRATION_WORK: &str = "orchestration/work";
 
 fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
@@ -43,7 +43,7 @@ pub fn standard_profile() -> FeatureProfile {
             EXTENSION_SKILLS,
             EXTENSION_MCP,
             ORCHESTRATION_DELEGATE,
-            ORCHESTRATION_WORKFLOW,
+            ORCHESTRATION_WORK_GRAPH,
             ORCHESTRATION_WORK,
         ],
     )
