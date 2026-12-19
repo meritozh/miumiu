@@ -475,73 +475,6 @@ async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
     assert_eq!(projected.status, crate::runtime::run::RunStatus::Failed);
 }
 
-/// A round owner whose meter reads whatever the test last set.
-struct ScriptedMeter(std::sync::Mutex<super::round::RoundMeter>);
-
-#[async_trait::async_trait]
-impl Rounds for ScriptedMeter {
-    fn meter(&self, _: WorkBinding, _: &miumiu_contracts::work::WorkBudget) -> anyhow::Result<super::round::RoundMeter> {
-        Ok(*self.0.lock().unwrap())
-    }
-
-    fn reopen(self: Arc<Self>, _: &super::ledger::AttemptRecord) -> anyhow::Result<Arc<dyn RoundOwner>> {
-        anyhow::bail!("this owner runs no live round")
-    }
-
-    async fn reconcile(&self, _: &AttemptLedger, _: &super::ledger::AttemptRecord) -> anyhow::Result<()> {
-        anyhow::bail!("this owner reconciles nothing")
-    }
-}
-
-/// What a round's attempt hands its successor: the spend since dispatch is
-/// the larger of the ledger's count and the round meter's delta, a count
-/// either side cannot tell stays unknown (tokens while a call is in flight,
-/// calls of an attempt the daemon did not meter), and a round whose budget is
-/// spent or unresolved, or that has no baseline to measure from, hands off
-/// nothing.
-#[tokio::test]
-async fn a_round_attempt_hands_off_what_its_round_meter_adds_to_the_ledger() {
-    use super::ledger::Spend;
-    use super::round::RoundMeter;
-    let dir = tempfile::tempdir().unwrap();
-    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
-    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
-    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
-    let model: Arc<dyn miumiu_contracts::model::ModelClient> = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
-    let ledger = AttemptLedger::new(store.shared_state(), Some(Arc::new(FakeGuards::default())));
-    let drivers = test_drivers(&ledger, capture_router(model), vec![], &[]);
-    let features = crate::features::standard_snapshot();
-    let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, dir.path().to_owned(), &features, false, String::new());
-    let reading = |calls, tokens, in_flight, exhausted| RoundMeter { settled: Spend { calls: Some(calls), tokens: Some(tokens) }, in_flight, exhausted };
-    let rounds = Arc::new(ScriptedMeter(std::sync::Mutex::new(reading(0, 0, false, false))));
-    let bound: Arc<dyn Rounds> = rounds.clone();
-    harness.restore(&context, &crate::runtime::run::RunEngine::new(store.clone()), Some(bound)).await.unwrap();
-
-    let binding = round_binding();
-    let dispatched = |run: &str, scope: AttemptScope| ledger.dispatch(&round_run(run, binding), None, decision_builtin(), scope).unwrap();
-    let at_dispatch = AttemptScope { prior: Spend::zero(), owner_meter_at_dispatch: Some(Spend { calls: Some(2), tokens: Some(100) }), ..scope_ws(None, false) };
-    let handed = |a: &super::ledger::AttemptRecord, now: RoundMeter| {
-        *rounds.0.lock().unwrap() = now;
-        AttemptScope::after(&harness, a).map(|scope| (scope.prior.calls, scope.prior.tokens, scope.owner_meter_at_dispatch.map(|m| (m.calls, m.tokens))))
-    };
-
-    // A metered attempt that made no call itself: the round's delta counts.
-    let metered = dispatched("metered", at_dispatch.clone());
-    assert_eq!(handed(&metered, reading(5, 400, false, false)).unwrap(), (Some(3), Some(300), Some((Some(5), Some(400)))));
-    assert_eq!(handed(&metered, reading(5, 400, true, false)).unwrap(), (Some(3), None, Some((Some(5), Some(400)))));
-    let refused = handed(&metered, reading(5, 400, false, true)).unwrap_err().to_string();
-    assert_eq!(refused, "Work budget exhausted or unresolved");
-
-    // One the daemon did not meter: it reported tokens but no calls.
-    let unmetered = dispatched("unmetered", AttemptScope { unmetered: true, ..at_dispatch.clone() });
-    let usage = crate::agent::types::TokenUsage { input_tokens: 400, output_tokens: 100, total_tokens: 500, ..Default::default() };
-    let unmetered = ledger.finish(&unmetered.key, AttemptPhase::Failed, AttemptReport { usage: Some(usage), ..AttemptReport::error("stopped") }).unwrap();
-    assert_eq!(handed(&unmetered, reading(5, 400, false, false)).unwrap(), (None, Some(500), Some((Some(5), Some(400)))));
-
-    let baseless = dispatched("baseless", AttemptScope { owner_meter_at_dispatch: None, ..at_dispatch });
-    assert_eq!(handed(&baseless, reading(5, 400, false, false)).unwrap_err().to_string(), "missing round meter baseline");
-}
-
 #[test]
 fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     let env = HarnessEnv::new();
@@ -1779,14 +1712,16 @@ async fn an_observed_answer_settles_only_while_its_sources_authorize_it() {
 
 /// The owner hands a turn from a driver outside the daemon to the builtin:
 /// the driver's stop is cancelled, and the builtin answers in a second
-/// attempt whose model sees the handoff record.
+/// attempt whose model sees the handoff record and that starts from what the
+/// driver reported it spent.
 #[tokio::test]
 async fn a_handoff_moves_a_turn_from_a_driver_outside_the_daemon_to_the_builtin() {
     use super::driver::DriverOutcome;
     use super::fake::{Ending, FakeDriver, Script, Step};
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     const REASON: &str = "the owner moved the review to the builtin";
-    let script = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let steps = vec![Step::Accept, Step::Usage { input_tokens: 30, output_tokens: 20 }, Step::Pause, Step::AwaitStop];
+    let script = Script { steps, ending: Ending::Outcome(DriverOutcome::Cancelled) };
     let fake = Arc::new(FakeDriver::new("fake", [script]));
     let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the builtin's review"), MockStreamEvent::final_response_with_default_usage()]]);
     let f = sessions_with_fake(&fake, model.clone()).await;
@@ -1807,6 +1742,9 @@ async fn a_handoff_moves_a_turn_from_a_driver_outside_the_daemon_to_the_builtin(
     let fixed = |a: &super::ledger::AttemptRecord| (a.scope.restart, a.scope.unmetered, a.scope.mode.interaction);
     assert_eq!(fixed(&first), (RestartPolicy { in_process: false, observable: true, effects: AttemptEffects::ReadOnly }, true, InteractionMode::Plan));
     assert_eq!(fixed(&last), (RestartPolicy { in_process: true, observable: false, effects: AttemptEffects::ReadOnly }, false, InteractionMode::Plan));
+    // No daemon meter counted the fake's calls, so the builtin inherits an
+    // unknown call count; the tokens the fake reported count.
+    assert_eq!((last.scope.prior.calls, last.scope.prior.tokens), (None, Some(50)));
     assert!(fake.runs.lock().unwrap()[0].stopped);
     let sent = serde_json::to_string(&model.requests()).unwrap();
     assert!(sent.contains(REASON), "{sent}");

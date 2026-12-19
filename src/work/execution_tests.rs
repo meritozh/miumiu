@@ -94,6 +94,25 @@ pub(super) async fn sessions_over<M>(
 where
     M: miumiu_contracts::model::ModelClient + Clone + 'static,
 {
+    let rounds: Arc<dyn crate::harness::round::Rounds> = work.clone();
+    sessions_bound(f, work, context, tools, ledger, model, others, rounds).await
+}
+/// `sessions_over` whose harness asks `rounds` about its rounds, not `work`.
+/// The harness holds it weakly: the caller keeps it alive.
+#[allow(clippy::too_many_arguments)]
+async fn sessions_bound<M>(
+    f: &Fixture,
+    work: &Arc<WorkRuntime>,
+    context: Arc<ContextCoordinator>,
+    tools: Arc<ToolRegistry>,
+    ledger: crate::harness::ledger::AttemptLedger,
+    model: M,
+    others: Vec<Arc<dyn crate::harness::HarnessDriver>>,
+    rounds: Arc<dyn crate::harness::round::Rounds>,
+) -> crate::runtime::chat_runtime::SessionRuntime
+where
+    M: miumiu_contracts::model::ModelClient + Clone + 'static,
+{
     let cfg = serde_json::from_value(json!({"providers":{"openai":{"apiKey":"test-only"}},"routing":{"general":{"provider":"openai","model":"work-test"},"chat":{"provider":"openai","model":"work-test"}}})).unwrap();
     let catalog = serde_json::from_value(json!([{"id":"work-test","provider":"openai","name":"work-test","limit":{"context":32768,"output":2048},"capabilities":{"tools":true,"reasoning":false,"attachment":false,"modalities":{"input":["text"],"output":["text"]}}}])).unwrap();
     let registry = Arc::new(crate::llm::registry::Registry::build(catalog, &cfg).unwrap());
@@ -105,7 +124,7 @@ where
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, drivers, Default::default(), &crate::features::standard_snapshot(), false, String::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
-    harness.restore(&context, &runs, Some(work.clone())).await.unwrap();
+    harness.restore(&context, &runs, Some(rounds)).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     crate::runtime::chat_runtime::SessionRuntime::new(
@@ -511,6 +530,111 @@ async fn reconciling_a_round_attempt_settles_the_round_and_ends_its_turn() {
     assert!(f.view(id).active_run.is_none());
     assert!(ledger.pending_projections().unwrap().iter().all(|p| p.key != attempt.key));
     assert!(matches!(context.turn_state(&session, &run_id).await.unwrap(), Some(TurnState::Closed(_))));
+}
+
+/// A round's meter that reads what the test last set, bound in place of
+/// Work's own: a live round asks its `Rounds` for nothing else.
+struct ScriptedMeter(std::sync::Mutex<crate::harness::round::RoundMeter>);
+#[async_trait::async_trait]
+impl crate::harness::round::Rounds for ScriptedMeter {
+    fn meter(&self, _: WorkBinding, _: &WorkBudget) -> anyhow::Result<crate::harness::round::RoundMeter> {
+        Ok(*self.0.lock().unwrap())
+    }
+    fn reopen(self: Arc<Self>, _: &crate::harness::ledger::AttemptRecord) -> anyhow::Result<Arc<dyn crate::harness::round::RoundOwner>> {
+        anyhow::bail!("this test restarts nothing")
+    }
+    async fn reconcile(&self, _: &crate::harness::ledger::AttemptLedger, _: &crate::harness::ledger::AttemptRecord) -> anyhow::Result<()> {
+        anyhow::bail!("this test reconciles nothing")
+    }
+}
+/// A read that tells the test it started, then waits until the test lets it
+/// finish: its round's attempt stays running with no model call in flight.
+struct Parked {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl ToolHandler for Parked {
+    async fn execute(&self, _: &serde_json::Value, _: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+        self.reached.notify_one();
+        self.release.notified().await;
+        Ok(json!({"read": true}))
+    }
+}
+
+/// When the owner hands a round's attempt to another profile, the successor
+/// starts from what the round spent since the reading dispatch fixed: per
+/// count, the larger of the ledger's own and the round meter's delta, with
+/// tokens unknown while one of the round's calls is in flight. The reading at
+/// the handoff becomes the successor's baseline. While the round's budget is
+/// spent or unresolved the handoff is refused.
+#[tokio::test]
+async fn a_round_attempt_hands_off_what_its_round_spent_since_dispatch() {
+    use crate::harness::{
+        ledger::{AttemptRecord, ControlAction, ControlCommand, ControlStatus, Spend},
+        round::RoundMeter,
+    };
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let f = Fixture::new();
+    let id = create(&f, WorkBudget::default());
+    let input = reserve(&f, id);
+    let run_id = input.run.run_id.clone();
+    let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let parked = read_tool("wait_for_owner", Arc::new(Parked { reached: reached.clone(), release: release.clone() }));
+    let tools = Arc::new(ToolRegistry::new());
+    let start = claim(&f, &tools, input.clone(), vec![ExecutionTool::read_only(parked).unwrap()]);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("park", "wait_for_owner", json!({})), MockStreamEvent::final_response_with_total_tokens(10)],
+        vec![MockStreamEvent::tool_call("park-again", "wait_for_owner", json!({})), MockStreamEvent::final_response_with_total_tokens(20)],
+        vec![MockStreamEvent::text("taken over"), MockStreamEvent::final_response_with_total_tokens(30)],
+    ]);
+    let reading = |calls, tokens, in_flight, exhausted| RoundMeter { settled: Spend { calls: Some(calls), tokens: Some(tokens) }, in_flight, exhausted };
+    let meter = Arc::new(ScriptedMeter(std::sync::Mutex::new(reading(2, 100, false, false))));
+    let work = f.work_runtime();
+    let ledger = ledger(&f);
+    let sessions = sessions_bound(&f, &work, context, tools, ledger.clone(), model, Vec::new(), meter.clone()).await;
+    sessions.harness().save_profile(serde_json::from_value(json!({"id": "second", "revision": 0})).unwrap()).unwrap();
+    // Hands the parked attempt to `profile` once the meter reads `now`.
+    let hand_off = |command: &'static str, profile: &'static str, now: RoundMeter| {
+        let (ledger, run_id, meter, sessions) = (&ledger, &run_id, &meter, &sessions);
+        async move {
+            let parked = ledger.current(run_id).unwrap().unwrap();
+            *meter.0.lock().unwrap() = now;
+            let action = ControlAction::Handoff { profile_id: profile.into(), reason: "the owner moved the round".into() };
+            let command = ControlCommand { command_id: command.into(), control_revision: parked.control_revision, action };
+            (parked.clone(), sessions.harness().control(&parked.key, &command).await.unwrap().status)
+        }
+    };
+    let owner = async {
+        reached.notified().await;
+        let (first, refused) = hand_off("while-spent", "second", reading(2, 400, false, true)).await;
+        let (_, moved) = hand_off("hand-over", "second", reading(2, 400, false, false)).await;
+        release.notify_one();
+        reached.notified().await;
+        let (second, moved_back) = hand_off("hand-back", "builtin", reading(3, 450, true, false)).await;
+        release.notify_one();
+        assert_eq!((refused, moved, moved_back), (ControlStatus::Blocked, ControlStatus::Accepted, ControlStatus::Accepted));
+        (first, second)
+    };
+    let both = async { tokio::join!(Box::pin(sessions.run_work(start)), owner) };
+    let (ran, (first, second)) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("each handoff stops the parked attempt");
+    ran.unwrap();
+
+    let prior = |a: &AttemptRecord| (a.scope.prior.calls, a.scope.prior.tokens);
+    let baseline = |a: &AttemptRecord| a.scope.owner_meter_at_dispatch.map(|m| (m.calls, m.tokens));
+    // Dispatch fixed the meter's reading at the time as the first attempt's baseline.
+    assert_eq!((prior(&first), baseline(&first)), ((Some(0), Some(0)), Some((Some(2), Some(100)))));
+    // The first made one call of 10 tokens; the meter adds no call but 300 tokens.
+    assert_eq!((second.key.fence, second.decision.selected.as_deref(), second.previous.as_ref()), (2, Some("second"), Some(&first.key)));
+    assert_eq!((prior(&second), baseline(&second)), ((Some(1), Some(300)), Some((Some(2), Some(400)))));
+    // The second made one call of 20 tokens, as many calls as the meter adds,
+    // but a call of the round is in flight: what its tokens add is unknown.
+    let last = ledger.current(&run_id).unwrap().unwrap();
+    assert_eq!((last.key.fence, last.decision.selected.as_deref(), last.previous.as_ref()), (3, Some("builtin"), Some(&second.key)));
+    assert_eq!((prior(&last), baseline(&last)), ((Some(2), None), Some((Some(3), Some(450)))));
 }
 
 #[tokio::test]
