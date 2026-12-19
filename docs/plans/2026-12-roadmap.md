@@ -116,6 +116,7 @@
 - H2 第 7a 步之五，`RunKind` 删去只在测试里出现的 `Workflow`、`Memory`（v5 之内），测试改用 `Task`。第 7a 步至此完成：H2 的持久化形状、`RestartPolicy`、`ApprovalClass` 与 `RunKind` 都已在 v5 里，行为按机械映射不变，`src/harness` 不再引用 `crate::work`（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7a 步补测：回合尝试交接时的花费归属经按测试设定读数的回合计量测（账本计数与回合读数之差取大、调用在途时 token 未知、不计量尝试的调用次数未知、预算用完或没有基线时拒绝），两个经会话入口的交接测试另断言派发写下的重启策略、`unmetered` 与模式（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7a 步评审后的修正：`src/harness` 不得引用 `crate::work` 的闸门改为按整条路径匹配整个文件，补上按行匹配漏掉的写法（分组导入里跟在别的项后面的 `work::`、`super::super::work`），不再误中 `miumiu_contracts` 的分组导入（[H 线设计](2026-12-h-line.md) §7.5）。
+- H2 第 7a 步评审后补测：内置的审批路径经会话入口测，`approval-required` 的聊天轮次调 `write`，主人回答前不写，审批记下 `file-change` 与工具名加摘要的对象，`decide accept` 之后写成并记下回答（[H 线设计](2026-12-h-line.md) §7.5）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

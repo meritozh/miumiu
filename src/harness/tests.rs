@@ -965,6 +965,65 @@ async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attemp
     }
 }
 
+/// A builtin chat turn at approval-required asks before its write and writes
+/// once the owner accepts. The request is a file change about the write's
+/// subject (the tool and a digest of what it would write, not bound to the
+/// attempt as the action digest is), and the attempt keeps the answer.
+#[tokio::test]
+async fn an_approval_required_turn_writes_once_the_owner_accepts() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "write the note";
+    let write = serde_json::json!({"path": "note.txt", "content": "approved"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("write-note", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("written"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let note = f._dir.path().join("workspace").join("note.txt");
+    let session = f.sessions.try_create_session("approving").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() });
+    let accept = async {
+        let (attempt, pending) = loop {
+            let current = f.runs.list_runs(1).unwrap().first().and_then(|run| f.harness.ledger().current(&run.run_id).unwrap());
+            if let Some(attempt) = current {
+                if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
+                    break (attempt, pending);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(!note.exists(), "nothing is written before the owner answers");
+        let action = ControlAction::Decide {
+            approval_id: pending.approval_id.clone(),
+            action_digest: pending.action_digest.clone(),
+            decision: ApprovalDecision::Accept,
+        };
+        let receipt = f.harness.control(&attempt.key, &control(&attempt, "accept-note", action)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+        (attempt.key, pending)
+    };
+    let both = async { tokio::join!(Box::pin(session.run_test_prepared(prepared, parts)), accept) };
+    let (turn, (key, pending)) = tokio::time::timeout(std::time::Duration::from_secs(30), both)
+        .await
+        .expect("the write runs once accepted");
+    turn.unwrap();
+
+    assert_eq!(pending.kind, RequestKind::FileChange);
+    let digest = pending.subject.strip_prefix("write:").expect("the subject names the tool");
+    assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()), "{}", pending.subject);
+    assert_ne!(digest, pending.action_digest);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "approved");
+    let attempt = f.harness.ledger().attempt(&key).unwrap().unwrap();
+    assert_eq!((attempt.phase, attempt.scope.mode.runtime), (AttemptPhase::Settled, RuntimeMode::ApprovalRequired));
+    let answered = attempt.approvals.iter().find(|a| a.approval_id == pending.approval_id).unwrap();
+    assert_eq!(
+        (answered.phase, answered.decision, answered.kind, answered.subject.as_str()),
+        (ApprovalPhase::Released, Some(ApprovalDecision::Accept), RequestKind::FileChange, pending.subject.as_str())
+    );
+}
+
 /// The drivers a test daemon routes over: the builtin running attempts of
 /// `ledger` on `models`, then `others` unless `disabled`.
 fn test_drivers(
