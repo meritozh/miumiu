@@ -1353,6 +1353,31 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), ids.map(|id| excluded(id, "builtin-read-v1", "insufficient_isolation", no_reads)));
 }
 
+/// A runtime mode the builtin does not run yet is refused rather than run as
+/// another: routing excludes the builtin from a turn that asks for it, and no
+/// profile takes it as its ceiling.
+#[tokio::test]
+async fn routing_refuses_a_runtime_mode_its_driver_does_not_run() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed(dir.path(), false, &[]);
+    let profile = |mode: &str| serde_json::from_value(json!({"id": "careful", "revision": 0, "runtime_mode": mode})).unwrap();
+    for (mode, name) in [(RuntimeMode::AutoAcceptEdits, "auto-accept-edits"), (RuntimeMode::Auto, "auto")] {
+        let asked = HarnessSelection { runtime_mode: Some(mode), ..Default::default() };
+        let decision = harness.registry.evaluate(&asked, chat_asks(false, None)).await;
+        let builtin = &recorded(&decision)[0];
+        assert_eq!(decision.selected, None);
+        assert_eq!(
+            [&builtin["profile_id"], &builtin["available"], &builtin["reason"], &builtin["detail"], &builtin["mode"]["runtime"]],
+            [&json!("builtin"), &json!(false), &json!("mode_unsupported"), &json!("this driver does not run this runtime mode yet"), &json!(name)]
+        );
+        let refused = harness.save_profile(profile(name)).unwrap_err().to_string();
+        assert_eq!(refused, format!("runtime mode \"{name}\" is not supported yet"));
+    }
+    assert!(harness.profiles().unwrap().is_empty());
+    assert_eq!(harness.save_profile(profile("approval-required")).unwrap().runtime_mode, Some(RuntimeMode::ApprovalRequired));
+}
+
 /// A driver that declares `traits` and finds every candidate it is asked
 /// about available; it never runs an attempt.
 struct DeclaredDriver {

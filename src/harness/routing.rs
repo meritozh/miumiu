@@ -96,6 +96,13 @@ impl AttemptCoordinator {
             .get()
             .context("bundle components unavailable")?;
         resolve_model(&components.model, profile.model.as_ref(), false)?;
+        if let Some(ceiling) = profile.runtime_mode {
+            ensure!(
+                runs(self.registry.drivers.for_profile(&profile.id).traits(), ceiling),
+                "runtime mode {} is not supported yet",
+                serde_json::to_value(ceiling)?
+            );
+        }
         if let Some(names) = &profile.tools {
             let active = components
                 .tools
@@ -202,6 +209,17 @@ pub(super) fn ask_within(selection: &mut HarnessSelection, mode: &EffectiveMode)
     }
 }
 
+/// Whether a driver of `traits` runs an attempt at `runtime` as asked. One
+/// that only plans runs every attempt in plan, where the runtime mode
+/// changes nothing; any other declares the runtime modes it runs, and runs
+/// no other rather than running one as another.
+fn runs(traits: &DriverTraits, runtime: RuntimeMode) -> bool {
+    match traits.modes {
+        DriverModes::PlanOnly => true,
+        DriverModes::Runtime(modes) => modes.contains(runtime),
+    }
+}
+
 impl Admission<'_> {
     /// Whether a driver of `traits` can run this candidate within the scope
     /// it asks; the reason code and detail when it cannot.
@@ -224,6 +242,9 @@ impl Admission<'_> {
         }
         if traits.modes == DriverModes::PlanOnly && !plan {
             return Err(("insufficient_isolation", "this driver runs only in plan"));
+        }
+        if !runs(traits, a.mode.runtime) {
+            return Err(("mode_unsupported", "this driver does not run this runtime mode yet"));
         }
         if !traits.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));

@@ -23,7 +23,9 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// In the daemon, metered, in the session's window. It has no reviewer of its
-/// own to decide for the owner, so it runs no `auto`.
+/// own to decide for the owner, so it runs no `auto`; and its gate either
+/// asks before every effect or before none, so it runs no
+/// `auto-accept-edits` either until the gate tells edits from commands.
 pub(super) const TRAITS: DriverTraits = DriverTraits {
     in_process: true,
     observable: false,
@@ -31,7 +33,7 @@ pub(super) const TRAITS: DriverTraits = DriverTraits {
     input: DriverInputKind::SessionWindow,
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: false,
-    modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::AutoAcceptEdits, RuntimeMode::FullAccess])),
+    modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::FullAccess])),
 };
 
 /// The profile revision a candidate records before any probe admitted it.
@@ -138,8 +140,8 @@ impl HarnessDriver for BuiltinDriver {
             .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        // Every write asks under approval-required; any other runtime mode
-        // asks none.
+        // Every effect asks under approval-required; full access, the only
+        // other runtime mode admitted here, asks none.
         let read_only = grant.mode.interaction == InteractionMode::Plan;
         let approve_writes = grant.mode.runtime == RuntimeMode::ApprovalRequired;
         let tools = if let (Some(path), Some(revision)) = (decision.workspace.as_deref(), selected.checkout_revision.as_deref()) {
