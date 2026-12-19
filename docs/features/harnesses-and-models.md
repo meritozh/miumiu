@@ -10,7 +10,7 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 | --- | --- |
 | `builtin` 与已保存的本地 Profile | 使用已配置模型、冻结工具快照与宿主权限校验；本地 Profile 可进一步限制模型、工具集、调用次数与 token 预算。写操作审批绑定到确切 Attempt 与目标。 |
 | `codex` | 通过 app-server stdio 驱动 Codex `0.167.2`。私密原生会话经由宿主 Git broker 读取已授权 Git 修订中的文件列表与 UTF-8 内容。 |
-| `claude-code` | 通过 stdio 驱动 `@anthropic-ai/claude-agent-sdk` `0.3.337` 适配器（清单见 `src/harness/drivers/claude-sdk/package.json`），复用同一宿主 Git broker。需配置 `MIUMIU_CLAUDE_SDK_DIR`（指向固定 Node 依赖的绝对路径）及 daemon 的 Anthropic 凭据。 |
+| `claude-code` | 通过 stdio 驱动 `@anthropic-ai/claude-agent-sdk` `0.3.322`（自带 Claude Code `2.1.322`）的适配器（清单见 `src/harness/drivers/claude-sdk/package.json`，驱动只认这个版本），复用同一宿主 Git broker。需配置 `MIUMIU_CLAUDE_SDK_DIR`（指向固定 Node 依赖的绝对路径）及 daemon 的 Anthropic 凭据。 |
 
 - **路由优先级**：自动选择按“会话偏好 -> 启用的 `harnessAdvisor` 建议 -> 近期成功记录 -> `builtin` 默认”依次决定；`disabledHarnesses` 可禁用指定外部适配器。
 - **披露给外部 agent 的内容**：外部适配器只拿到本轮问题与工作区；`--disclose-history` 另外带上最近可见的对话，`--disclose-standing-orders` 带上 standing orders。个人记忆与知识记忆从不发给外部 agent（记忆只在内置驱动的请求里注入）；Work 两样都不披露。
