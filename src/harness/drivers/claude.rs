@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 pub(super) const VERSION: &str = "claude-agent-sdk/0.3.322";
 const ADAPTER: &str = include_str!("claude-sdk/adapter.mjs");
+/// The installed SDK's manifest, under the adapter directory.
+const MANIFEST: &str = "node_modules/@anthropic-ai/claude-agent-sdk/package.json";
 
 fn sdk_root() -> Result<PathBuf> {
     let path = std::env::var_os("MIUMIU_CLAUDE_SDK_DIR")
@@ -19,12 +21,24 @@ fn sdk_root() -> Result<PathBuf> {
         });
     ensure!(path.is_absolute(), "Claude SDK directory must be absolute");
     ensure!(
-        path.join("node_modules/@anthropic-ai/claude-agent-sdk/package.json")
-            .is_file(),
+        path.join(MANIFEST).is_file(),
         "pinned @anthropic-ai/claude-agent-sdk 0.3.322 is not installed in the adapter directory"
     );
     path.canonicalize()
         .context("Claude SDK directory unavailable")
+}
+
+/// The Node.js on the daemon's `PATH`.
+fn node() -> Result<PathBuf> {
+    Ok(std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .filter(|d| d.is_absolute())
+                .map(|p| p.join("node"))
+                .find(|p| p.is_file())
+        })
+        .context("Node.js executable unavailable")?
+        .canonicalize()?)
 }
 /// What a Claude session starts: the pinned SDK, the Node.js that runs its
 /// adapter, and the daemon's API key.
@@ -36,15 +50,7 @@ struct Launch {
 impl Launch {
     fn resolve() -> Result<Self> {
         let sdk = sdk_root()?;
-        let node = std::env::var_os("PATH")
-            .and_then(|p| {
-                std::env::split_paths(&p)
-                    .filter(|d| d.is_absolute())
-                    .map(|p| p.join("node"))
-                    .find(|p| p.is_file())
-            })
-            .context("Node.js executable unavailable")?
-            .canonicalize()?;
+        let node = node()?;
         let key = std::env::var("ANTHROPIC_API_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -282,12 +288,13 @@ pub(super) async fn observe(
 /// checkout read-only.
 pub(crate) struct ClaudeSdkDriver {
     state_root: PathBuf,
+    verified: Verified,
 }
 
 impl ClaudeSdkDriver {
     /// Keeps each native session in a private directory under `state_root`.
     pub(crate) fn new(state_root: PathBuf) -> Self {
-        Self { state_root }
+        Self { state_root, verified: Verified::default() }
     }
 }
 
@@ -309,6 +316,16 @@ impl Reviewer for ClaudeSdkDriver {
 
     fn profile(&self) -> Result<String> {
         Launch::resolve()?.fingerprint()
+    }
+
+    /// Node.js and the SDK, whose bundled Claude Code the handshake also
+    /// checks: reinstalling the SDK rewrites its manifest.
+    fn executable(&self) -> Result<Vec<PathBuf>> {
+        Ok(vec![node()?, sdk_root()?.join(MANIFEST)])
+    }
+
+    fn verified(&self) -> &Verified {
+        &self.verified
     }
 
     async fn handshake(&self, scratch: &NativeState) -> Result<()> {

@@ -129,12 +129,19 @@ impl Peer {
             "capabilities":{"experimentalApi":true,"requestAttestation":false}}),
             )
             .await?;
-        ensure!(
-            init["userAgent"]
-                .as_str()
-                .is_some_and(|v| v.split_whitespace().next() == Some("miumiu/0.167.2")),
-            "Codex 0.167.2 is required for the read-only profile"
-        );
+        let reported = init["userAgent"]
+            .as_str()
+            .and_then(|v| v.split_whitespace().next())
+            .unwrap_or_default();
+        let pinned = VERSION.trim_start_matches("codex-app-server/");
+        if reported.strip_prefix("miumiu/") != Some(pinned) {
+            return Err(Incompatible {
+                tool: "Codex",
+                required: pinned,
+                reported: reported.trim_start_matches("miumiu/").into(),
+            }
+            .into());
+        }
         ensure!(
             Path::new(init["codexHome"].as_str().context("missing Codex home")?).canonicalize()?
                 == state.root.canonicalize()?,
@@ -516,13 +523,14 @@ pub(super) async fn observe(
 pub(crate) struct CodexDriver {
     state_root: PathBuf,
     install: CodexInstall,
+    verified: Verified,
 }
 
 impl CodexDriver {
     /// Keeps each native session in a private directory under `state_root`
     /// and runs the Codex `install` finds.
     pub(crate) fn new(state_root: PathBuf, install: CodexInstall) -> Self {
-        Self { state_root, install }
+        Self { state_root, install, verified: Verified::default() }
     }
 }
 
@@ -542,6 +550,14 @@ impl Reviewer for CodexDriver {
 
     fn profile(&self) -> Result<String> {
         profile(&self.install.credentials()?.1)
+    }
+
+    fn executable(&self) -> Result<Vec<PathBuf>> {
+        Ok(vec![self.install.executable()?])
+    }
+
+    fn verified(&self) -> &Verified {
+        &self.verified
     }
 
     async fn handshake(&self, scratch: &NativeState) -> Result<()> {

@@ -20,6 +20,8 @@ use std::{
     fs,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    sync::Mutex,
+    time::SystemTime,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -224,6 +226,10 @@ trait Reviewer: Send + Sync {
     /// The digest of the profile it runs under, read without starting its
     /// process.
     fn profile(&self) -> Result<String>;
+    /// The files its process starts from, found without starting it.
+    fn executable(&self) -> Result<Vec<PathBuf>>;
+    /// The executable it last saw pass its handshake.
+    fn verified(&self) -> &Verified;
     /// Starts its process in `scratch` and checks that the process holds
     /// the read-only profile.
     async fn handshake(&self, scratch: &NativeState) -> Result<()>;
@@ -264,16 +270,95 @@ fn revision(name: &str, profile: &str, checkout: &Checkout) -> Result<String> {
     ))?))
 }
 
+/// One file a reviewer's process starts from: its canonical path, inode,
+/// and the times its content and its inode last changed. A package manager
+/// may restore an archive's modification time, but replacing or rewriting
+/// the file always moves the inode change time.
+#[derive(Debug, PartialEq, Eq)]
+struct Stamped {
+    path: PathBuf,
+    inode: u64,
+    modified: SystemTime,
+    changed: (i64, i64),
+}
+
+/// The files a reviewer's process starts from, as the file system names
+/// them now.
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp(Vec<Stamped>);
+
+impl Stamp {
+    fn of(files: Vec<PathBuf>) -> Result<Self> {
+        let stamped = files.into_iter().map(|file| {
+            let path = file.canonicalize()?;
+            let meta = path.metadata()?;
+            anyhow::Ok(Stamped {
+                inode: meta.ino(),
+                modified: meta.modified()?,
+                changed: (meta.ctime(), meta.ctime_nsec()),
+                path,
+            })
+        });
+        Ok(Self(stamped.collect::<Result<_>>()?))
+    }
+}
+
+/// An executable that answered with a version its reviewer does not speak.
+/// That lasts as long as the executable does, so a probe remembers it.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{tool} {required} is required for the read-only profile; this one reports `{reported}`")]
+struct Incompatible {
+    tool: &'static str,
+    required: &'static str,
+    reported: String,
+}
+
+/// What a reviewer's executable last answered of itself, by the stamp it
+/// had then: that it passed the handshake, or the version that kept it
+/// from passing. Both reviewers pin their version and their handshakes
+/// require it, so passing tells the version.
+#[derive(Default)]
+struct Verified(Mutex<Option<(Stamp, std::result::Result<(), Incompatible>)>>);
+
+impl Verified {
+    /// The verdict on `stamp`, if this is the executable last answered for.
+    fn of(&self, stamp: &Stamp) -> Option<std::result::Result<(), Incompatible>> {
+        let known = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        known.as_ref().filter(|(seen, _)| seen == stamp).map(|(_, verdict)| verdict.clone())
+    }
+
+    fn keep(&self, stamp: Stamp, verdict: std::result::Result<(), Incompatible>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, verdict));
+    }
+}
+
 /// Shakes hands with the reviewer's process in a scratch directory that
-/// goes away with it.
+/// goes away with it, unless the executable is the one last answered for:
+/// a probe starts a process only the first time and once the executable
+/// changed. A handshake that failed for any reason but the version is not
+/// kept: a timeout, a process that would not start or a check after the
+/// version says nothing lasting about the executable.
 async fn handshake(reviewer: &impl Reviewer) -> Result<()> {
+    let stamp = Stamp::of(reviewer.executable()?)?;
+    if let Some(verdict) = reviewer.verified().of(&stamp) {
+        return Ok(verdict?);
+    }
     let tmp = tempfile::tempdir_in(NativeState::parent(reviewer.state_root())?)?;
     let scratch = NativeState {
         id: String::new(),
         root: tmp.path().to_owned(),
         cwd: tmp.path().to_owned(),
     };
-    reviewer.handshake(&scratch).await
+    let result = reviewer.handshake(&scratch).await;
+    match &result {
+        Ok(()) => reviewer.verified().keep(stamp, Ok(())),
+        Err(e) => {
+            if let Some(incompatible) = e.downcast_ref::<Incompatible>() {
+                reviewer.verified().keep(stamp, Err(incompatible.clone()));
+            }
+        }
+    }
+    result
 }
 
 async fn probe(reviewer: &impl Reviewer, target: &ProbeTarget<'_>) -> Probe {
