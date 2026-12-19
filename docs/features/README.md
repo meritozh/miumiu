@@ -25,6 +25,6 @@ MiuMiu 是用 Rust 编写的本地个人智能体服务。所有会话、持久�
 | **Harness** | 在宿主授权范围内执行任务的驱动（`builtin`、`codex`、`claude-code`）。 |
 | **Attempt** | 某个 `Run` 内由选定 Harness 执行的一段过程，持有独立 fence 与执行凭据。 |
 | **Bundle** | 编译期静态装配的一组内置能力实现与默认 profile（`standard` / `minimal` / `research`）。 |
-| **Feature Profile / Snapshot** | 为 Agent 选择能力实例与配置的版本化定义；每次执行冻结为不可变的 `FeatureSnapshot`。 |
+| **Feature Profile / Snapshot** | 为 Agent 选择能力（每个特性至多一条）及其配置的版本化定义；每次执行冻结为不可变的 `FeatureSnapshot`。 |
 | **Record Pin** | 指向 MMDB 中确切记录及版本的引用，读取时校验可见性、来源与当前用途。 |
 | **Checkpoint** | 绑定历史位置与来源的持久记录，用于恢复模型窗口或执行状态。 |

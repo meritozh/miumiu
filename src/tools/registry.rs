@@ -1,6 +1,6 @@
 //! Scoped tool registry with generation-safe reversible registrations.
 
-use crate::features::{FeatureInstanceId, FeatureScopeId, FeatureSnapshot};
+use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::tools::types::{Tool, ToolInvocationContext, ToolOutcome, ToolResult};
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap};
@@ -121,7 +121,7 @@ impl ToolSetSnapshot {
     pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
         Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
     }
-    /// Narrow an existing Work source grant while retaining its feature instance,
+    /// Narrow an existing Work source grant while retaining its feature,
     /// effect classification, and per-invocation execution authority.
     pub(crate) fn pin_work_read(mut self, source: Tool) -> anyhow::Result<Self> {
         use crate::tools::types::WorkToolRole;
@@ -327,11 +327,9 @@ impl ToolRegistry {
                 *scope == execution.scope()
                     && !entry.tool.handler.requires_user_turn()
                     && execution.permits_tool(name)
-                    && FeatureInstanceId::new(entry.tool.feature.as_str()).is_ok_and(|instance| {
-                        execution
-                            .features()
-                            .contains_instance(&instance, &entry.tool.feature)
-                    })
+                    && execution
+                        .features()
+                        .contains_feature_id(entry.tool.feature.as_str())
             })
             .map(|((_, name), entry)| (name.clone(), entry.clone()))
             .collect();
@@ -497,9 +495,7 @@ impl ToolRegistry {
             for ((entry_scope, name), entry) in &state.tools {
                 if *entry_scope == target_scope
                     && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
-                    && FeatureInstanceId::new(entry.tool.feature.as_str()).is_ok_and(|instance| {
-                        features.contains_instance(&instance, &entry.tool.feature)
-                    })
+                    && features.contains_feature_id(entry.tool.feature.as_str())
                 {
                     tools.insert(name.clone(), entry.clone());
                 }
@@ -574,9 +570,7 @@ async fn execute_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::features::{
-        FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, WORKSPACE_READ,
-    };
+    use crate::features::{FeatureId, WORKSPACE_READ};
     use crate::tools::types::{ToolEffectContract, ToolHandler};
     use serde_json::json;
 
@@ -801,26 +795,6 @@ mod tests {
             result.output,
             json!({"outcome": ToolOutcome::RejectedBeforeDispatch, "success": false})
         );
-    }
-
-    #[test]
-    fn snapshot_visibility_is_bound_to_canonical_feature_instance() {
-        let registry = ToolRegistry::new();
-        let scope = FeatureScopeId::new(7);
-        let _read = registry.register_scoped(scope, tool("read")).unwrap();
-        let custom_instance = FeatureProfile {
-            id: "worker".to_string(),
-            revision: 1,
-            features: vec![FeatureInstance {
-                id: FeatureInstanceId::new("workspace-primary").unwrap(),
-                feature: FeatureId::new(WORKSPACE_READ).unwrap(),
-                config: serde_json::Value::Null,
-            }],
-        }
-        .snapshot()
-        .unwrap();
-        assert!(registry.snapshot(scope, &custom_instance).get("read").is_none());
-        assert!(registry.snapshot(scope, &crate::features::standard_snapshot()).get("read").is_some());
     }
 
     #[test]

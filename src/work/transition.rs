@@ -848,16 +848,16 @@ fn validate_spec(spec: &SpecDraft, user: &UserAuthority) -> WorkResult<()> {
         .ensure_attenuates(&user.features)
         .map_err(|_| WorkError::Unauthorized)?;
     if spec.mandate.features != user.features {
-        let instances = spec
+        let features = spec
             .mandate
             .features
             .grants
             .keys()
-            .map(|id| id.as_str())
+            .map(|feature| feature.as_str())
             .collect::<Vec<_>>();
         let canonical = user
             .features
-            .attenuate(&spec.mandate.features.profile_id, &instances)
+            .attenuate(&spec.mandate.features.profile_id, &features)
             .map_err(|_| WorkError::Unauthorized)?;
         if canonical != spec.mandate.features {
             return Err(WorkError::Invalid(

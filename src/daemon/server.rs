@@ -1609,8 +1609,8 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
     let features = runtime
         .feature_snapshot()
         .grants
-        .values()
-        .map(|g| g.feature.as_str())
+        .keys()
+        .map(|feature| feature.as_str())
         .collect::<Vec<_>>();
     Json(json!({
         "status": "ok",

@@ -346,6 +346,21 @@ mod tests {
         persist_choices_impl(paths, request, false)
     }
 
+    /// The bundle's profile as an older config wrote it, with `workspace/read`
+    /// granted under an instance id other than its feature.
+    fn agents_with_read_instance(id: &str) -> Value {
+        let profile = DefaultBundle::default_profile();
+        let mut agents =
+            serde_json::to_value(crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
+        agents["profiles"][profile.id.as_str()]["features"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["feature"] == crate::features::WORKSPACE_READ)
+            .unwrap()["id"] = json!(id);
+        agents
+    }
+
     async fn poll_ok(port: u16) -> bool {
         let http = reqwest::Client::new();
         for _ in 0..100 {
@@ -421,20 +436,10 @@ mod tests {
             0o600
         );
 
-        // 2. Noncanonical feature instance is rejected without touching config.
-        let mut profile = DefaultBundle::default_profile();
-        let inst = profile
-            .features
-            .iter_mut()
-            .find(|i| i.feature.as_str() == crate::features::WORKSPACE_READ)
-            .unwrap();
-        inst.id = crate::features::FeatureInstanceId::new("setup-custom-read").unwrap();
+        // 2. A feature instance id is rejected without touching config.
         let mut cfg: Value =
             serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
-        cfg["agents"] = serde_json::to_value(
-            crate::runtime::config::AgentProfilesConfig::from_profile(profile),
-        )
-        .unwrap();
+        cfg["agents"] = agents_with_read_instance("setup-custom-read");
         let noncanonical = cfg.to_string();
         std::fs::write(&paths.config, &noncanonical).unwrap();
         assert!(validate_runtime_configuration(&paths).is_err());
@@ -522,17 +527,7 @@ mod tests {
 
         let bad = tempfile::tempdir().unwrap();
         let bad_paths = RuntimePaths::resolve(bad.path().to_str().unwrap());
-        let mut profile = DefaultBundle::default_profile();
-        profile
-            .features
-            .iter_mut()
-            .find(|i| i.feature.as_str() == crate::features::WORKSPACE_READ)
-            .unwrap()
-            .id = crate::features::FeatureInstanceId::new("skip-custom-read").unwrap();
-        let bad_raw = json!({
-            "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile)
-        })
-        .to_string();
+        let bad_raw = json!({ "agents": agents_with_read_instance("skip-custom-read") }).to_string();
         std::fs::write(&bad_paths.config, &bad_raw).unwrap();
         assert!(persist_skip_setup(&bad_paths).is_err());
         assert_eq!(std::fs::read_to_string(&bad_paths.config).unwrap(), bad_raw);

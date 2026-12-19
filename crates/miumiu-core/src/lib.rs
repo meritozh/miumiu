@@ -6,8 +6,8 @@ pub mod work;
 
 pub use effect::EffectClass;
 pub use feature::{
-    FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, FeatureProfileError,
-    FeatureScopeId, FeatureSnapshot,
+    FeatureId, FeatureProfile, FeatureProfileError, FeatureScopeId, FeatureSnapshot,
+    ProfileFeature,
 };
 pub use run::{RunContext, RunKind, RunPhase};
 pub use topic::TopicId;

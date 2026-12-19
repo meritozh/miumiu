@@ -119,6 +119,7 @@
 - H2 第 7a 步评审后补测：内置的审批路径经会话入口测，`approval-required` 的聊天轮次调 `write`，主人回答前不写，审批记下 `file-change` 与工具名加摘要的对象，`decide accept` 之后写成并记下回答（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7a 步评审后的修正：`auto-accept-edits` 与 `auto` 不再按 `full-access` 悄悄运行。内置驱动在第 8 步之前只声明 `approval-required` 与 `full-access`；准入拒绝驱动不跑的运行模式（`mode_unsupported`），保存 profile 时上限不受支持也报错（[H 线设计](2026-12-h-line.md) §7.5）。
 - H2 第 7a 步评审后改测：回合交接的花费归属不再直接测私有的 `AttemptScope::after`，改经 Work 的 `run_work` 与 `control(Handoff)` 测（派发写下的基线、预算用完时拒绝、后继从账本计数与回合读数逐项取大的花费起步、回合有调用在途时 token 未知），不计量尝试交接的花费在外部驱动交给内置的测试里测（[H 线设计](2026-12-h-line.md) §7.5）。
+- H2 第 7b 步之一，删除 FeatureInstance 层（v5 之内）：profile 的 `features` 每项改为 `{ feature, config }`，`FeatureSnapshot.grants` 以 `FeatureId` 为键，Work 规格里的授权快照随之改形状；删去 `FeatureInstanceId`、`contains_instance`，`attenuate` 按特性名裁剪，摘要域名升为 `miumiu.feature-profile.v2`（子快照 `miumiu.feature-snapshot.v2`）。`config.json` 里带 `id` 的旧条目在读取时处理：与 `feature` 相同就丢掉 `id`，不同就报错（[H 线设计](2026-12-h-line.md) §7.5、§7.6）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

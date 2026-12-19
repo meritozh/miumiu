@@ -998,22 +998,12 @@ pub(crate) fn validate_bundle_config<B: Bundle>(config: &AppConfig) -> anyhow::R
     let compiled_features = B::compiled_features();
     for profile in config.agents.profiles.values() {
         let snapshot = profile.snapshot()?;
-        for (instance, grant) in &snapshot.grants {
+        for feature in snapshot.grants.keys() {
             anyhow::ensure!(
-                compiled_features.contains(&grant.feature.as_str()),
-                "feature `{}` is selected by profile `{}` but not compiled into bundle `{}`",
-                grant.feature,
+                compiled_features.contains(&feature.as_str()),
+                "feature `{feature}` is selected by profile `{}` but not compiled into bundle `{}`",
                 snapshot.profile_id,
                 B::name()
-            );
-            // These bundles mount one canonical instance per feature. The core
-            // contract can represent other IDs, but no host tools resolve them.
-            anyhow::ensure!(
-                instance.as_str() == grant.feature.as_str(),
-                "feature instance `{instance}` in profile `{}` is not mounted by bundle `{}`; use instance id `{}` for this feature",
-                snapshot.profile_id,
-                B::name(),
-                grant.feature
             );
         }
     }
@@ -1118,28 +1108,30 @@ mod tests {
     #[test]
     fn default_bundle_profile_contains_only_compiled_features() {
         let snapshot = DefaultBundle::default_profile().snapshot().unwrap();
-        for grant in snapshot.grants.values() {
+        for feature in snapshot.grants.keys() {
             assert!(
-                DefaultBundle::compiled_features().contains(&grant.feature.as_str()),
-                "{} is not compiled into {}",
-                grant.feature,
+                DefaultBundle::compiled_features().contains(&feature.as_str()),
+                "{feature} is not compiled into {}",
                 DefaultBundle::name()
             );
         }
     }
 
     #[tokio::test]
-    async fn unresolved_feature_instances_are_rejected_before_runtime_stores_open() {
+    async fn feature_instance_ids_are_rejected_before_runtime_stores_open() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
-        let mut profile = DefaultBundle::default_profile();
-        profile
-            .features
-            .iter_mut()
-            .find(|instance| instance.feature.as_str() == crate::features::WORKSPACE_READ)
+        let profile = DefaultBundle::default_profile();
+        let mut agents =
+            serde_json::to_value(crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
+        // An older config's entry naming an instance other than its feature.
+        agents["profiles"][profile.id.as_str()]["features"]
+            .as_array_mut()
             .unwrap()
-            .id = crate::features::FeatureInstanceId::new("project-read").unwrap();
+            .iter_mut()
+            .find(|entry| entry["feature"] == crate::features::WORKSPACE_READ)
+            .unwrap()["id"] = json!("project-read");
         let config = json!({
             "llm": {
                 "providers": {"openai": {"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
@@ -1148,14 +1140,14 @@ mod tests {
                     "general": {"provider":"openai","model":"gpt-4o"}
                 }
             },
-            "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile)
+            "agents": agents
         });
         std::fs::write(&paths.config, config.to_string()).unwrap();
         let error = match CoreComposition::start::<DefaultBundle>(&paths).await {
             Err(error) => error,
             Ok(core) => {
                 core.shutdown().await.unwrap();
-                panic!("an unmounted feature instance must fail before publishing agents")
+                panic!("a feature instance id must fail before publishing agents")
             }
         };
         assert!(error.to_string().contains("project-read"), "{error}");

@@ -26,10 +26,10 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 
 ## 能力作用域（`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`）
 
-- **唯一权限来源**：`FeatureProfile` 是 Agent 能力的唯一定义源。内置 Bundle 将每个能力挂载到与其 `FeatureId` 同名的实例 ID；非法或未编译实例在打开存储前即被拒绝。
-- **不可变快照**：每个配置好的 profile 生成不可变的 `FeatureSnapshot`，包含 `profile_id`、`profile_revision`、排序后的精确 `FeatureInstanceId` 列表及配置摘要 `feature_digest`。
+- **唯一权限来源**：`FeatureProfile` 是 Agent 能力的唯一定义源。它的 `features` 每项是 `{ feature, config }`（`ProfileFeature`），每个特性至多一条；没有实例 id 这一层。重复的特性、非法或未编译的特性在打开存储前即被拒绝。
+- **不可变快照**：每个配置好的 profile 生成不可变的 `FeatureSnapshot`，包含 `profile_id`、`profile_revision`、以 `FeatureId` 为键的授权（每项只记配置摘要 `configDigest`）及整体摘要 `feature_digest`（域名 `miumiu.feature-profile.v2`，裁剪出的子快照为 `miumiu.feature-snapshot.v2`）。工具按自己声明的 `FeatureId` 在快照里查找授权。
 - **进程内作用域**：`FeatureScopeId` 仅存在于当前进程内存（`FeatureScopeId::GLOBAL` 用于 daemon 级工具，每个 Agent/worker 分配独立作用域），永不持久化；持久化记录只保存 `(profile_id, profile_revision, feature_digest)`。
-- **能力衰减**：派生子 Agent 或后台工作执行时，只能对父级 `FeatureSnapshot` 做子集裁剪，无法新增实例或修改已有实例配置。
+- **能力衰减**：派生子 Agent 或后台工作执行时，只能按特性名对父级 `FeatureSnapshot` 做子集裁剪（`attenuate`），无法新增特性或修改已有特性的配置。
 
 ## `ToolRegistry`、`PromptRuntime` 与 `AgentFactory`
 

@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -26,67 +27,69 @@ impl FeatureScopeId {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum FeatureProfileError {
-    #[error("invalid {kind} `{value}`")]
-    InvalidId { kind: &'static str, value: String },
+    #[error("invalid feature id `{0}`")]
+    InvalidFeatureId(String),
     #[error("feature profile id must be non-empty and at most {MAX_PROFILE_ID_BYTES} bytes")]
     InvalidProfileId,
     #[error("feature profile revision must be positive")]
     InvalidRevision,
-    #[error("duplicate feature instance `{0}`")]
-    DuplicateInstance(String),
-    #[error("child profile adds or changes feature instance `{0}`")]
+    #[error("duplicate feature `{0}`")]
+    DuplicateFeature(String),
+    #[error("child profile adds or changes feature `{0}`")]
     Escalation(String),
     #[error("feature configuration cannot be serialized: {0}")]
     InvalidConfig(String),
 }
 
-macro_rules! feature_id {
-    ($name:ident, $kind:literal) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-        #[serde(try_from = "String", into = "String")]
-        pub struct $name(String);
+/// The name of one capability, such as `workspace/read`. A profile grants a
+/// feature at most once, so the name is also the grant's key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FeatureId(String);
 
-        impl $name {
-            pub fn new(value: impl Into<String>) -> Result<Self, FeatureProfileError> {
-                let value = value.into();
-                validate_id($kind, &value)?;
-                Ok(Self(value))
-            }
+impl FeatureId {
+    pub fn new(value: impl Into<String>) -> Result<Self, FeatureProfileError> {
+        let value = value.into();
+        validate_feature_id(&value)?;
+        Ok(Self(value))
+    }
 
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-        }
-
-        impl TryFrom<String> for $name {
-            type Error = FeatureProfileError;
-
-            fn try_from(value: String) -> Result<Self, Self::Error> {
-                Self::new(value)
-            }
-        }
-
-        impl From<$name> for String {
-            fn from(value: $name) -> Self {
-                value.0
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(&self.0)
-            }
-        }
-    };
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-feature_id!(FeatureId, "feature id");
-feature_id!(FeatureInstanceId, "feature instance id");
+impl TryFrom<String> for FeatureId {
+    type Error = FeatureProfileError;
 
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<FeatureId> for String {
+    fn from(value: FeatureId) -> Self {
+        value.0
+    }
+}
+
+/// Grants are looked up by name: the id orders and compares as its string.
+impl Borrow<str> for FeatureId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FeatureId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// One feature a profile grants and the configuration it is granted with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FeatureInstance {
-    pub id: FeatureInstanceId,
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ProfileFeature {
     pub feature: FeatureId,
     #[serde(default)]
     pub config: Value,
@@ -98,13 +101,13 @@ pub struct FeatureProfile {
     pub id: String,
     pub revision: u64,
     #[serde(default)]
-    pub features: Vec<FeatureInstance>,
+    pub features: Vec<ProfileFeature>,
 }
 
+/// What a snapshot holds of one granted feature: the digest of its configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FeatureGrant {
-    pub feature: FeatureId,
     pub config_digest: String,
 }
 
@@ -114,7 +117,7 @@ pub struct FeatureSnapshot {
     pub profile_id: String,
     pub profile_revision: u64,
     pub digest: String,
-    pub grants: BTreeMap<FeatureInstanceId, FeatureGrant>,
+    pub grants: BTreeMap<FeatureId, FeatureGrant>,
 }
 
 impl FeatureProfile {
@@ -125,18 +128,15 @@ impl FeatureProfile {
         }
 
         let mut grants = BTreeMap::new();
-        for instance in &self.features {
-            if grants.contains_key(&instance.id) {
-                return Err(FeatureProfileError::DuplicateInstance(
-                    instance.id.to_string(),
-                ));
+        for entry in &self.features {
+            if grants.contains_key(&entry.feature) {
+                return Err(FeatureProfileError::DuplicateFeature(entry.feature.to_string()));
             }
-            let config = serde_json::to_vec(&instance.config)
+            let config = serde_json::to_vec(&entry.config)
                 .map_err(|error| FeatureProfileError::InvalidConfig(error.to_string()))?;
             grants.insert(
-                instance.id.clone(),
+                entry.feature.clone(),
                 FeatureGrant {
-                    feature: instance.feature.clone(),
                     config_digest: blake3::hash(&config).to_hex().to_string(),
                 },
             );
@@ -145,53 +145,45 @@ impl FeatureProfile {
         Ok(FeatureSnapshot {
             profile_id: self.id.clone(),
             profile_revision: self.revision,
-            digest: hash_grants(b"miumiu.feature-profile.v1\0", &self.id, self.revision, &grants),
+            digest: hash_grants(b"miumiu.feature-profile.v2\0", &self.id, self.revision, &grants),
             grants,
         })
     }
 }
 
 impl FeatureSnapshot {
-    /// Child capabilities may only remove exact parent feature instances.
+    /// Child capabilities may only remove parent features, each with its exact configuration.
     pub fn ensure_attenuates(&self, parent: &Self) -> Result<(), FeatureProfileError> {
-        for (id, grant) in &self.grants {
-            if parent.grants.get(id) != Some(grant) {
-                return Err(FeatureProfileError::Escalation(id.to_string()));
+        for (feature, grant) in &self.grants {
+            if parent.grants.get(feature) != Some(grant) {
+                return Err(FeatureProfileError::Escalation(feature.to_string()));
             }
         }
         Ok(())
     }
 
     pub fn contains_feature_id(&self, feature: &str) -> bool {
-        self.grants
-            .values()
-            .any(|grant| grant.feature.as_str() == feature)
-    }
-
-    pub fn contains_instance(&self, instance: &FeatureInstanceId, feature: &FeatureId) -> bool {
-        self.grants
-            .get(instance)
-            .is_some_and(|grant| &grant.feature == feature)
+        self.grants.contains_key(feature)
     }
 
     pub fn attenuate(
         &self,
         profile_id: impl Into<String>,
-        allowed_instances: &[&str],
+        allowed_features: &[&str],
     ) -> Result<Self, FeatureProfileError> {
         let profile_id = profile_id.into();
         validate_profile_id(&profile_id)?;
         let grants = self
             .grants
             .iter()
-            .filter(|(id, _)| allowed_instances.contains(&id.as_str()))
-            .map(|(id, grant)| (id.clone(), grant.clone()))
+            .filter(|(feature, _)| allowed_features.contains(&feature.as_str()))
+            .map(|(feature, grant)| (feature.clone(), grant.clone()))
             .collect::<BTreeMap<_, _>>();
         let child = Self {
             profile_id: profile_id.clone(),
             profile_revision: self.profile_revision,
             digest: hash_grants(
-                b"miumiu.feature-snapshot.v1\0",
+                b"miumiu.feature-snapshot.v2\0",
                 &profile_id,
                 self.profile_revision,
                 &grants,
@@ -207,16 +199,14 @@ fn hash_grants(
     domain: &[u8],
     profile_id: &str,
     revision: u64,
-    grants: &BTreeMap<FeatureInstanceId, FeatureGrant>,
+    grants: &BTreeMap<FeatureId, FeatureGrant>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(profile_id.as_bytes());
     hasher.update(&revision.to_be_bytes());
-    for (id, grant) in grants {
-        hasher.update(id.as_str().as_bytes());
-        hasher.update(b"\0");
-        hasher.update(grant.feature.as_str().as_bytes());
+    for (feature, grant) in grants {
+        hasher.update(feature.as_str().as_bytes());
         hasher.update(b"\0");
         hasher.update(grant.config_digest.as_bytes());
         hasher.update(b"\0");
@@ -243,7 +233,7 @@ fn validate_profile_id(value: &str) -> Result<(), FeatureProfileError> {
     Ok(())
 }
 
-fn validate_id(kind: &'static str, value: &str) -> Result<(), FeatureProfileError> {
+fn validate_feature_id(value: &str) -> Result<(), FeatureProfileError> {
     let valid = !value.is_empty()
         && value.len() <= MAX_FEATURE_ID_BYTES
         && value.bytes().all(|byte| {
@@ -263,10 +253,7 @@ fn validate_id(kind: &'static str, value: &str) -> Result<(), FeatureProfileErro
     if valid {
         Ok(())
     } else {
-        Err(FeatureProfileError::InvalidId {
-            kind,
-            value: value.to_string(),
-        })
+        Err(FeatureProfileError::InvalidFeatureId(value.to_string()))
     }
 }
 
@@ -275,57 +262,86 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn snapshot(id: &str, items: &[(&str, &str, Value)]) -> FeatureSnapshot {
+    fn profile(id: &str, items: &[(&str, Value)]) -> FeatureProfile {
         FeatureProfile {
             id: id.into(),
             revision: 1,
             features: items
                 .iter()
-                .map(|(inst, feat, cfg)| FeatureInstance {
-                    id: FeatureInstanceId::new(*inst).unwrap(),
-                    feature: FeatureId::new(*feat).unwrap(),
-                    config: cfg.clone(),
+                .map(|(feature, config)| ProfileFeature {
+                    feature: FeatureId::new(*feature).unwrap(),
+                    config: config.clone(),
                 })
                 .collect(),
         }
-        .snapshot()
-        .unwrap()
+    }
+
+    fn snapshot(id: &str, items: &[(&str, Value)]) -> FeatureSnapshot {
+        profile(id, items).snapshot().unwrap()
     }
 
     #[test]
     fn digest_is_independent_of_declaration_order() {
-        let a = ("web", "network/web", json!({"limit": 8}));
-        let b = ("read", "workspace/read", Value::Null);
+        let a = ("network/web", json!({"limit": 8}));
+        let b = ("workspace/read", Value::Null);
         assert_eq!(snapshot("main", &[a.clone(), b.clone()]).digest, snapshot("main", &[b, a]).digest);
     }
 
     #[test]
-    fn attenuation_blocks_escalation_config_changes_and_unselected_instances() {
+    fn a_profile_grants_each_feature_once() {
+        let twice = profile(
+            "main",
+            &[("workspace/read", json!({"root": "primary"})), ("workspace/read", json!({"root": "secret"}))],
+        );
+        assert_eq!(twice.snapshot(), Err(FeatureProfileError::DuplicateFeature("workspace/read".into())));
+    }
+
+    #[test]
+    fn attenuation_blocks_escalation_config_changes_and_unselected_features() {
         let parent = snapshot(
             "main",
             &[
-                ("workspace-primary", "workspace/read", json!({"root": "primary"})),
-                ("workspace-secret", "workspace/read", json!({"root": "secret"})),
-                ("delegate", "orchestration/delegate", Value::Null),
+                ("workspace/read", json!({"root": "primary"})),
+                ("network/web", Value::Null),
+                ("orchestration/delegate", Value::Null),
             ],
         );
-        let child = snapshot("worker", &[("workspace-primary", "workspace/read", json!({"root": "primary"}))]);
+        let child = snapshot("worker", &[("workspace/read", json!({"root": "primary"}))]);
         child.ensure_attenuates(&parent).unwrap();
 
-        let escalated = snapshot("worker", &[("shell", "process/shell", Value::Null)]);
-        assert!(matches!(escalated.ensure_attenuates(&parent), Err(FeatureProfileError::Escalation(id)) if id == "shell"));
+        let escalated = snapshot("worker", &[("process/shell", Value::Null)]);
+        assert_eq!(escalated.ensure_attenuates(&parent), Err(FeatureProfileError::Escalation("process/shell".into())));
 
-        let widened = snapshot("worker", &[("workspace-primary", "workspace/read", json!({"root": "all"}))]);
+        let widened = snapshot("worker", &[("workspace/read", json!({"root": "all"}))]);
         assert!(widened.ensure_attenuates(&parent).is_err());
 
-        let attenuated = parent.attenuate("worker", &["workspace-primary"]).unwrap();
-        assert!(attenuated.grants.contains_key(&FeatureInstanceId::new("workspace-primary").unwrap()));
-        assert!(!attenuated.grants.contains_key(&FeatureInstanceId::new("workspace-secret").unwrap()));
+        let attenuated = parent.attenuate("worker", &["workspace/read"]).unwrap();
+        assert!(attenuated.contains_feature_id("workspace/read"));
+        assert!(!attenuated.contains_feature_id("network/web"));
+        assert_eq!(attenuated.grants["workspace/read"], parent.grants["workspace/read"]);
+    }
+
+    #[test]
+    fn snapshots_persist_grants_keyed_by_feature() {
+        let snapshot = snapshot("main", &[("workspace/read", Value::Null)]);
+        let null_digest = blake3::hash(b"null").to_hex().to_string();
+        assert_eq!(
+            serde_json::to_value(&snapshot).unwrap(),
+            json!({
+                "profileId": "main",
+                "profileRevision": 1,
+                "digest": snapshot.digest,
+                "grants": { "workspace/read": { "configDigest": null_digest } },
+            })
+        );
     }
 
     #[test]
     fn ids_are_validated_during_deserialization() {
         assert!(serde_json::from_str::<FeatureId>("\"Workspace/Read\"").is_err());
         assert!(serde_json::from_str::<FeatureId>("\"workspace/read\"").is_ok());
+        // A profile entry is a feature and its configuration; instance ids are gone.
+        let entry = json!({"id": "workspace/read", "feature": "workspace/read"});
+        assert!(serde_json::from_value::<ProfileFeature>(entry).is_err());
     }
 }

@@ -544,13 +544,47 @@ struct RawAppConfig {
     daemon: DaemonConfig,
 }
 
+/// Rewrites the feature entries of `agents.profiles` that older configs wrote
+/// with an instance id. Instance ids are gone and `miumiu reset` leaves
+/// config.json alone, so an id equal to its feature (the only kind a bundle
+/// ever mounted) is dropped; any other id named something that no longer
+/// exists and is refused.
+fn read_older_profile_features(config: &mut serde_json::Value) -> Result<(), ConfigError> {
+    let Some(profiles) = config
+        .pointer_mut("/agents/profiles")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    for (name, profile) in profiles {
+        let Some(entries) = profile
+            .get_mut("features")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let Some(entry) = entry.as_object_mut() else { continue };
+            let Some(id) = entry.remove("id") else { continue };
+            let feature = entry.get("feature").unwrap_or(&serde_json::Value::Null);
+            if &id != feature {
+                return Err(ConfigError::Validation(format!(
+                    "agents.profiles.{name}.features[{index}] has instance id {id} for feature {feature}: \
+                     feature instance ids were removed; list each feature once, without an id"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Loads config.json, writing a stub when it is missing. A config without an `agents`
 /// section runs `default_profile`, the bundle's.
 pub fn load_config_for_profile(
     paths: &RuntimePaths,
     default_profile: &miumiu_core::profiles::FeatureProfile,
 ) -> Result<LoadConfigResult, ConfigError> {
-    let Some(parsed) = read_config_json(paths)? else {
+    let Some(mut parsed) = read_config_json(paths)? else {
         let json = serde_json::to_string_pretty(&stub_config_json(default_profile))
             .expect("stub config is always valid JSON");
         std::fs::write(&paths.config, format!("{json}\n"))?;
@@ -558,6 +592,7 @@ pub fn load_config_for_profile(
     };
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
+    read_older_profile_features(&mut parsed)?;
     let raw_cfg: RawAppConfig = serde_json::from_value(parsed).map_err(|e| ConfigError::InvalidJson {
         path: paths.config.clone(),
         reason: e.to_string(),
@@ -734,6 +769,37 @@ mod tests {
             "plugins": { "paths": ["./plugins/demo", 42] },
         }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
+    }
+
+    #[test]
+    fn load_config_reads_profile_features_written_with_instance_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let write = |features: serde_json::Value| {
+            let agents = serde_json::json!({
+                "defaultProfile": "personal",
+                "profiles": { "personal": { "id": "personal", "revision": 3, "features": features } },
+            });
+            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "agents": agents }).to_string()).unwrap();
+        };
+
+        // Older configs named each entry with an instance id equal to its feature.
+        write(serde_json::json!([
+            { "id": "workspace/read", "feature": "workspace/read" },
+            { "id": "network/web", "feature": "network/web", "config": { "limit": 8 } },
+            { "feature": "workspace/write" },
+        ]));
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        let profile = &cfg.agents.profiles["personal"];
+        let features: Vec<_> = profile.features.iter().map(|entry| (entry.feature.as_str(), entry.config.clone())).collect();
+        assert_eq!(features, [("workspace/read", serde_json::Value::Null), ("network/web", serde_json::json!({ "limit": 8 })), ("workspace/write", serde_json::Value::Null)]);
+        // Written back, the profile has no ids left.
+        assert!(serde_json::to_value(profile).unwrap()["features"].as_array().unwrap().iter().all(|entry| entry.get("id").is_none()));
+
+        // Any other id named an instance that no longer exists.
+        write(serde_json::json!([{ "id": "project-read", "feature": "workspace/read" }]));
+        let error = load_config(&paths).unwrap_err().to_string();
+        assert!(error.contains("agents.profiles.personal.features[0]") && error.contains("\"project-read\"") && error.contains("\"workspace/read\"") && error.contains("instance ids were removed"), "{error}");
     }
 
     #[test]

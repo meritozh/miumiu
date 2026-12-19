@@ -1,8 +1,8 @@
 //! Feature profiles are the sole source of agent capability scope.
 
 pub use crate::{
-    FeatureId, FeatureInstance, FeatureInstanceId, FeatureProfile, FeatureProfileError,
-    FeatureScopeId, FeatureSnapshot,
+    FeatureId, FeatureProfile, FeatureProfileError, FeatureScopeId, FeatureSnapshot,
+    ProfileFeature,
 };
 
 pub const WORKSPACE_READ: &str = "workspace/read";
@@ -22,8 +22,7 @@ fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
         revision,
         features: features
             .iter()
-            .map(|feature| FeatureInstance {
-                id: FeatureInstanceId::new(*feature).expect("static feature id is valid"),
+            .map(|feature| ProfileFeature {
                 feature: FeatureId::new(*feature).expect("static feature id is valid"),
                 config: serde_json::Value::Null,
             })
