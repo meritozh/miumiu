@@ -26,14 +26,15 @@ fn sdk_root() -> Result<PathBuf> {
     path.canonicalize()
         .context("Claude SDK directory unavailable")
 }
-struct Session {
-    wire: Connection,
-    session: String,
-    turn: String,
-    fingerprint: String,
+/// What a Claude session starts: the pinned SDK, the Node.js that runs its
+/// adapter, and the daemon's API key.
+struct Launch {
+    sdk: PathBuf,
+    node: PathBuf,
+    key: String,
 }
-impl Session {
-    async fn open(state: &NativeState, resume: Option<&NativeBinding>) -> Result<Self> {
+impl Launch {
+    fn resolve() -> Result<Self> {
         let sdk = sdk_root()?;
         let node = std::env::var_os("PATH")
             .and_then(|p| {
@@ -48,20 +49,37 @@ impl Session {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .context("Claude SDK read-only profile requires ANTHROPIC_API_KEY")?;
-        let fingerprint = hash(serde_json::to_vec(&(
+        Ok(Self { sdk, node, key })
+    }
+
+    /// Binds a profile revision to everything the session starts.
+    fn fingerprint(&self) -> Result<String> {
+        Ok(hash(serde_json::to_vec(&(
             VERSION,
             hash(ADAPTER),
-            &sdk,
-            &node,
-            hash(&key),
-        ))?);
-        let mut cmd = command(&node, &state.cwd);
+            &self.sdk,
+            &self.node,
+            hash(&self.key),
+        ))?))
+    }
+}
+
+struct Session {
+    wire: Connection,
+    session: String,
+    turn: String,
+    fingerprint: String,
+}
+impl Session {
+    async fn open(launch: &Launch, state: &NativeState, resume: Option<&NativeBinding>) -> Result<Self> {
+        let fingerprint = launch.fingerprint()?;
+        let mut cmd = command(&launch.node, &state.cwd);
         cmd.env("HOME", &state.root)
             .env("CLAUDE_CONFIG_DIR", state.root.join("claude"))
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .env("ANTHROPIC_API_KEY", key)
+            .env("ANTHROPIC_API_KEY", &launch.key)
             .args(["--input-type=module", "--eval", ADAPTER])
-            .arg(&sdk);
+            .arg(&launch.sdk);
         let mut wire = Connection::spawn(cmd)?;
         let session = resume
             .map(|b| b.native_thread_id.clone())
@@ -87,7 +105,7 @@ impl Session {
     }
 }
 pub(super) async fn probe(state: &NativeState) -> Result<String> {
-    let mut session = Session::open(state, None).await?;
+    let mut session = Session::open(&Launch::resolve()?, state, None).await?;
     session.wire.close().await;
     Ok(session.fingerprint)
 }
@@ -99,7 +117,8 @@ pub(super) async fn run(
     stop: CancellationToken,
     events: mpsc::Sender<DriverEvent>,
 ) -> DriverOutcome {
-    let mut peer = match Session::open(state, req.resume.as_ref()).await {
+    let opened = async { Session::open(&Launch::resolve()?, state, req.resume.as_ref()).await };
+    let mut peer = match opened.await {
         Ok(p) => p,
         Err(e) => {
             return DriverOutcome::NotStarted {

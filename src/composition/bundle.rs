@@ -486,7 +486,8 @@ async fn start_services<B: Bundle>(
             agents.default_features(),
         )),
         [
-            Arc::new(crate::harness::CodexDriver::new(state_dir.clone())) as Arc<dyn crate::harness::HarnessDriver>,
+            Arc::new(crate::harness::CodexDriver::new(state_dir.clone(), crate::harness::CodexInstall::host()))
+                as Arc<dyn crate::harness::HarnessDriver>,
             Arc::new(crate::harness::ClaudeSdkDriver::new(state_dir)),
         ],
         &config.disabled_harnesses,

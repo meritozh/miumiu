@@ -9,6 +9,17 @@ use tokio::time::{timeout, Instant};
 
 pub(super) const VERSION: &str = "codex-app-server/0.167.2";
 const PROFILE: &str = "miumiu_review";
+/// The read-only profile MiuMiu asks of Codex, one `-c` override each.
+const OVERRIDES: &[&str] = &[
+    "default_permissions=\"miumiu_review\"",
+    "permissions.miumiu_review.filesystem={\":minimal\"=\"read\"}",
+    "permissions.miumiu_review.network.enabled=false",
+    "approval_policy=\"never\"",
+    "web_search=\"disabled\"",
+    "project_doc_max_bytes=0",
+    "shell_environment_policy.inherit=\"none\"",
+];
+const ENABLED: &[&str] = &["skip_host_skill_discovery"];
 const DISABLED: &[&str] = &[
     "shell_tool",
     "unified_exec",
@@ -38,34 +49,17 @@ struct Peer {
     id: u64,
 }
 impl Peer {
-    async fn open(state: &NativeState) -> Result<(Self, String)> {
-        let binary = plugin_config::codex::binary()
-            .context("Codex executable not found")?
-            .canonicalize()?;
-        let mut cmd = command(&binary, &state.cwd);
+    async fn open(binary: &Path, state: &NativeState) -> Result<(Self, String)> {
+        let mut cmd = command(binary, &state.cwd);
         cmd.env("HOME", &state.root)
             .env("CODEX_HOME", &state.root)
-            .args([
-                "app-server",
-                "--stdio",
-                "--strict-config",
-                "-c",
-                "default_permissions=\"miumiu_review\"",
-                "-c",
-                "permissions.miumiu_review.filesystem={\":minimal\"=\"read\"}",
-                "-c",
-                "permissions.miumiu_review.network.enabled=false",
-                "-c",
-                "approval_policy=\"never\"",
-                "-c",
-                "web_search=\"disabled\"",
-                "-c",
-                "project_doc_max_bytes=0",
-                "-c",
-                "shell_environment_policy.inherit=\"none\"",
-                "--enable",
-                "skip_host_skill_discovery",
-            ]);
+            .args(["app-server", "--stdio", "--strict-config"]);
+        for setting in OVERRIDES {
+            cmd.args(["-c", setting]);
+        }
+        for feature in ENABLED {
+            cmd.args(["--enable", feature]);
+        }
         for feature in DISABLED {
             cmd.args(["--disable", feature]);
         }
@@ -220,24 +214,55 @@ impl Peer {
     }
 }
 
-fn credentials() -> Result<(plugin_config::codex::CodexCredentials, String)> {
-    let cred = plugin_config::codex::credentials()
-        .map_err(|_| anyhow::anyhow!("Codex ChatGPT login required"))?;
-    let id = cred
-        .account_id()
-        .context("Codex login lacks account binding")?;
-    let generation = hash(format!("{}:{}", id, cred.access_token()));
-    Ok((cred, generation))
+/// Where the driver finds Codex and the owner's sign-in.
+pub(crate) struct CodexInstall {
+    /// Finds the `codex` executable. Asked at every use, so installing
+    /// Codex takes effect without a restart.
+    pub executable: Box<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// The auth file `codex login` writes, read at every use.
+    pub auth: Option<PathBuf>,
 }
 
-pub(super) async fn probe(state: &NativeState) -> Result<String> {
-    let (_, auth) = credentials()?;
-    let (mut peer, config) = Peer::open(state).await?;
+impl CodexInstall {
+    /// The Codex the owner installed and signed in to, found where `codex
+    /// login` finds it.
+    pub(crate) fn host() -> Self {
+        Self {
+            executable: Box::new(plugin_config::codex::binary),
+            auth: plugin_config::codex::auth_file_path(),
+        }
+    }
+
+    fn executable(&self) -> Result<PathBuf> {
+        Ok((self.executable)()
+            .context("Codex executable not found")?
+            .canonicalize()?)
+    }
+
+    /// The sign-in, and its generation: a new token is a new generation.
+    fn credentials(&self) -> Result<(plugin_config::codex::CodexCredentials, String)> {
+        let cred = self
+            .auth
+            .as_deref()
+            .and_then(|path| plugin_config::codex::credentials_from_path(path).ok())
+            .context("Codex ChatGPT login required")?;
+        let id = cred
+            .account_id()
+            .context("Codex login lacks account binding")?;
+        let generation = hash(format!("{}:{}", id, cred.access_token()));
+        Ok((cred, generation))
+    }
+}
+
+pub(super) async fn probe(install: &CodexInstall, state: &NativeState) -> Result<String> {
+    let (_, auth) = install.credentials()?;
+    let (mut peer, config) = Peer::open(&install.executable()?, state).await?;
     peer.wire.close().await;
     Ok(hash(format!("{auth}:{config}")))
 }
 
 pub(super) async fn run(
+    install: &CodexInstall,
     state: &NativeState,
     checkout: &Checkout,
     req: &ExternalStart,
@@ -245,8 +270,8 @@ pub(super) async fn run(
     events: mpsc::Sender<DriverEvent>,
 ) -> DriverOutcome {
     let setup = async {
-        let (cred, auth) = credentials()?;
-        let (mut peer, config) = Peer::open(state).await?;
+        let (cred, auth) = install.credentials()?;
+        let (mut peer, config) = Peer::open(&install.executable()?, state).await?;
         ensure!(
             revision(VERSION, checkout, &hash(format!("{auth}:{config}")))?
                 == req.profile_rev,
@@ -454,10 +479,11 @@ fn terminal(
     }
 }
 pub(super) async fn observe(
+    install: &CodexInstall,
     state: &NativeState,
     binding: &NativeBinding,
 ) -> Result<Option<DriverOutcome>> {
-    let (mut peer, _) = Peer::open(state).await?;
+    let (mut peer, _) = Peer::open(&install.executable()?, state).await?;
     let observation = async {
         let r = peer
             .rpc(
@@ -487,12 +513,14 @@ pub(super) async fn observe(
 /// `CODEX_HOME`.
 pub(crate) struct CodexDriver {
     state_root: PathBuf,
+    install: CodexInstall,
 }
 
 impl CodexDriver {
-    /// Keeps each native session in a private directory under `state_root`.
-    pub(crate) fn new(state_root: PathBuf) -> Self {
-        Self { state_root }
+    /// Keeps each native session in a private directory under `state_root`
+    /// and runs the Codex `install` finds.
+    pub(crate) fn new(state_root: PathBuf, install: CodexInstall) -> Self {
+        Self { state_root, install }
     }
 }
 
@@ -507,7 +535,7 @@ impl Reviewer for CodexDriver {
     }
 
     async fn configuration(&self, scratch: &NativeState) -> Result<String> {
-        probe(scratch).await
+        probe(&self.install, scratch).await
     }
 
     async fn turn(
@@ -518,11 +546,11 @@ impl Reviewer for CodexDriver {
         stop: CancellationToken,
         events: mpsc::Sender<DriverEvent>,
     ) -> DriverOutcome {
-        run(state, checkout, start, stop, events).await
+        run(&self.install, state, checkout, start, stop, events).await
     }
 
     async fn recover(&self, state: &NativeState, binding: &NativeBinding) -> Result<Option<DriverOutcome>> {
-        observe(state, binding).await
+        observe(&self.install, state, binding).await
     }
 }
 

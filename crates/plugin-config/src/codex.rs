@@ -113,7 +113,8 @@ pub fn credentials() -> Result<CodexCredentials> {
     credentials_from_path(&path)
 }
 
-fn credentials_from_path(path: &Path) -> Result<CodexCredentials> {
+/// The ChatGPT sign-in in the auth file at `path`.
+pub fn credentials_from_path(path: &Path) -> Result<CodexCredentials> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("failed to read Codex authentication at {}", path.display()))?;
     let auth: CodexAuthFile = serde_json::from_slice(&bytes)

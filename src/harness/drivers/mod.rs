@@ -6,7 +6,7 @@ mod codex;
 mod process;
 
 pub(crate) use claude::ClaudeSdkDriver;
-pub(crate) use codex::CodexDriver;
+pub(crate) use codex::{CodexDriver, CodexInstall};
 
 use super::{
     driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},

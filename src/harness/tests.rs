@@ -884,7 +884,7 @@ fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCo
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
-        vec![Arc::new(super::CodexDriver::new(state.clone())), Arc::new(super::ClaudeSdkDriver::new(state))];
+        vec![Arc::new(super::CodexDriver::new(state.clone(), super::CodexInstall::host())), Arc::new(super::ClaudeSdkDriver::new(state))];
     routed_over(dir, budget, reviewers, disabled)
 }
 
@@ -1145,7 +1145,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let state = dir.path().join("state");
     let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
-        vec![Arc::new(super::CodexDriver::new(state.clone())), Arc::new(super::ClaudeSdkDriver::new(state))];
+        vec![Arc::new(super::CodexDriver::new(state.clone(), super::CodexInstall::host())), Arc::new(super::ClaudeSdkDriver::new(state))];
     let drivers = test_drivers(&ledger, capture_router(model), reviewers, &[]);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, String::new());
     let no_reads = "this bundle has no workspace read grant";
