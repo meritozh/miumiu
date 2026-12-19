@@ -289,10 +289,15 @@ impl<'a> GraphCtx<'a> {
                 v.nonempty(format!("{base}.prompt"), prompt, "approval prompt");
                 check_pure_control(v, node, &base, "Approval");
             }
-            NodeKind::OpaqueLegacy { adapter, .. } => {
-                v.nonempty(format!("{base}.adapter"), adapter, "legacy adapter");
+            NodeKind::Agent { prompt, selection } => {
+                v.nonempty(format!("{base}.prompt"), prompt, "agent prompt");
                 if node.effect_class != EffectClass::NonIdempotentWrite {
-                    v.err(format!("{base}.effectClass"), "OpaqueLegacy must declare NonIdempotentWrite");
+                    v.err(format!("{base}.effectClass"), "Agent nodes must declare NonIdempotentWrite");
+                }
+                // Both executors still run the old delegated-turn path, which
+                // cannot honour a selection; refused rather than ignored.
+                if !selection.is_default() {
+                    v.err(format!("{base}.selection"), "Agent nodes cannot choose a harness, mode or workspace yet");
                 }
             }
         }
@@ -547,11 +552,19 @@ mod tests {
         restricted.nodes[0].kind = NodeKind::RestrictedAgent { prompt: "Plan".into(), allowed_tools: vec!["read".into()], output_schema: Some(json!({"type": "object"})) };
         assert!(has_err(&validate_graph(&restricted).unwrap_err(), "allowedTools"));
 
-        let mut opaque = linear();
-        opaque.nodes[0].kind = NodeKind::OpaqueLegacy { adapter: "agent".into(), config: json!({"kind": "agent", "prompt": "work"}) };
-        opaque.nodes[0].effect_class = EffectClass::Pure;
-        assert!(has_err(&validate_graph(&opaque).unwrap_err(), "effectClass"));
-        opaque.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
-        validate_graph(&opaque).unwrap();
+        let mut agent = linear();
+        agent.nodes[0].kind = NodeKind::Agent { prompt: "work".into(), selection: Default::default() };
+        agent.nodes[0].effect_class = EffectClass::Pure;
+        assert!(has_err(&validate_graph(&agent).unwrap_err(), "effectClass"));
+        agent.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
+        validate_graph(&agent).unwrap();
+        agent.nodes[0].kind = NodeKind::Agent { prompt: " ".into(), selection: Default::default() };
+        assert!(has_err(&validate_graph(&agent).unwrap_err(), "agent prompt"));
+        let selection = miumiu_contracts::permission::CallSelection {
+            interaction_mode: Some(miumiu_contracts::permission::InteractionMode::Plan),
+            ..Default::default()
+        };
+        agent.nodes[0].kind = NodeKind::Agent { prompt: "work".into(), selection };
+        assert!(has_err(&validate_graph(&agent).unwrap_err(), "selection"));
     }
 }

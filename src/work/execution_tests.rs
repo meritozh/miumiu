@@ -699,7 +699,7 @@ async fn a_work_graph_agent_node_runs_the_delegated_step() {
         tools: registry.execution_snapshot(&child),
         lease: child.clone(),
     };
-    let node = serde_json::from_value(json!({"nodeId": "step-1", "kind": "opaqueLegacy", "adapter": "work_delegate", "config": {"task": "summarize the supplied sources"}, "effectClass": "nonIdempotentWrite"})).unwrap();
+    let node = serde_json::from_value(json!({"nodeId": "step-1", "kind": "agent", "prompt": "summarize the supplied sources", "effectClass": "nonIdempotentWrite"})).unwrap();
     let output = executor
         .execute(NodeExecutionRequest {
             execution_id: "delegate-child:step-1".into(), run_id: child.run().run_id.clone(), invoking_run_id: None,

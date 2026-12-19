@@ -277,9 +277,9 @@ impl ChildTool {
         let created = match (self.mode, req.task, req.steps, req.goal) {
             (WorkOrchestration::Delegate, Some(task), None, None) if !task.trim().is_empty() => {
                 create_explicit(linear_graph(vec![(
-                    NodeKind::OpaqueLegacy {
-                        adapter: "work_delegate".into(),
-                        config: json!({"task":task}),
+                    NodeKind::Agent {
+                        prompt: task,
+                        selection: Default::default(),
                     },
                     EffectClass::NonIdempotentWrite,
                     vec![],

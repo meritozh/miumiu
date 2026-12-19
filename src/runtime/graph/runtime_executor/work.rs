@@ -78,10 +78,7 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                 let value = finish_restricted_agent_response(response, output_schema.as_ref(), true)?;
                 bounded_output(value, EffectClass::Pure)
             }
-            NodeKind::OpaqueLegacy { adapter, config } if adapter == "work_delegate" => {
-                let task = config["task"]
-                    .as_str()
-                    .ok_or_else(|| reject(anyhow::anyhow!("missing delegate task")))?;
+            NodeKind::Agent { prompt: task, .. } => {
                 let config = AgentConfig {
                     execution: Some(self.lease.clone()),
                     feature_scope: self.lease.scope(),

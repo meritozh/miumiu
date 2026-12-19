@@ -4,6 +4,8 @@ use serde_json::Value;
 
 pub use miumiu_core::EffectClass;
 
+use crate::permission::CallSelection;
+
 pub const GRAPH_SCHEMA_VERSION: u32 = 2;
 
 fn graph_schema_version() -> u32 {
@@ -89,9 +91,12 @@ pub enum NodeKind {
     Approval {
         prompt: String,
     },
-    OpaqueLegacy {
-        adapter: String,
-        config: Value,
+    /// One agent call: the task, and how to run it. The instructions it runs
+    /// under are not part of the node; whoever executes it supplies them.
+    Agent {
+        prompt: String,
+        #[serde(default)]
+        selection: CallSelection,
     },
 }
 
@@ -550,6 +555,30 @@ mod tests {
         assert_eq!(value["nodes"][0]["effectClass"], "readOnly");
         assert_eq!(value["nodes"][0]["inputBindings"][0]["value"]["source"], "nodeOutput");
         assert_eq!(serde_json::from_value::<GraphDefinition>(value).unwrap(), definition);
+    }
+
+    /// An agent node is its task and its selection; a node that leaves the
+    /// selection out takes the default, and the untyped legacy kind is gone.
+    #[test]
+    fn an_agent_node_is_its_task_and_selection() {
+        let node: GraphNode = serde_json::from_value(serde_json::json!({
+            "nodeId": "worker", "kind": "agent", "prompt": "summarize", "effectClass": "nonIdempotentWrite"
+        }))
+        .unwrap();
+        assert_eq!(node.kind, NodeKind::Agent { prompt: "summarize".into(), selection: CallSelection::default() });
+        let value = serde_json::to_value(&node).unwrap();
+        assert_eq!((&value["kind"], &value["prompt"], &value["selection"]), (&serde_json::json!("agent"), &serde_json::json!("summarize"), &serde_json::json!({})));
+        assert_eq!(serde_json::from_value::<GraphNode>(value).unwrap(), node);
+
+        let planned: GraphNode = serde_json::from_value(serde_json::json!({
+            "nodeId": "worker", "kind": "agent", "prompt": "summarize", "selection": {"interactionMode": "plan"}
+        }))
+        .unwrap();
+        assert!(matches!(planned.kind, NodeKind::Agent { selection, .. } if selection.interaction_mode == Some(crate::permission::InteractionMode::Plan)));
+        assert!(serde_json::from_value::<GraphNode>(serde_json::json!({
+            "nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"prompt": "summarize"}
+        }))
+        .is_err());
     }
 }
 

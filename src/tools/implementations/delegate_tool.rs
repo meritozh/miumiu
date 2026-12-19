@@ -138,9 +138,9 @@ fn delegate_graph(label: &str, task: &str) -> GraphDefinition {
         terminal_node_ids: vec!["delegate".to_string()],
         nodes: vec![GraphNode {
             node_id: "delegate".to_string(),
-            kind: NodeKind::OpaqueLegacy {
-                adapter: "agent".to_string(),
-                config: json!({ "prompt": task }),
+            kind: NodeKind::Agent {
+                prompt: task.to_string(),
+                selection: Default::default(),
             },
             effect_class: EffectClass::NonIdempotentWrite,
             input_bindings: Vec::new(),

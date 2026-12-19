@@ -5,6 +5,7 @@ MiuMiu 支持通过**工作流图（Workflow Graph）**、**内置工具**、**S
 ## 工作流图
 
 - **图的来源**：`delegate` 工具派生的子 Agent 与持续工作（`Work`）的回合都以持久图运行。Work 规格选图编排（`orchestration` 含 `graph`）时，需要编译期的 `feature-work-graph` 与 profile 授予的 `orchestration/work-graph`（旧名 `orchestration/workflow`、`feature-workflow`）。持续工作的 goal 模式由 planner 按目标生成计划；执行失败或出现新证据时，planner 可对尚未完成的节点重新规划，已完成节点保留原执行身份与结果。每次计划提交前校验约束版本、来源有效性、工具权限与图结构合法性。
+- **agent 节点**：delegate 的子 Agent 与 Work 委派的一步都是图里的一个 `agent` 节点，节点只带任务与调用选择（harness、运行模式、交互模式、工作区），说明由执行它的一方给出。规划器不能产出 agent 节点；在它们改走统一的 agent 调用入口之前，选择只能留空，写了会在建图时被拒。
 - 动态工作流（用户自定义、可组合的工作流）之后会在 harness 的统一 agent 调用入口之上重新设计，见 `docs/plans/2026-12-roadmap.md`。
 - **运行控制与恢复边界**：
   - 支持查看与控制：`miumiu workflow graph inspect <run_id>`，以及 daemon 的 `cancel`、`suspend`、`resume`、`approval`、`effect` 路由。

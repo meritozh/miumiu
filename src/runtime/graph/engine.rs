@@ -681,7 +681,7 @@ impl GraphEngine {
             && failure.is_none()
             && matches!(
                 node_kind,
-                NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::OpaqueLegacy { .. }
+                NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::Agent { .. }
             )
         {
             let executions = self.store.list_node_executions(&result.run_id)?;
@@ -1462,7 +1462,7 @@ impl GraphEngine {
                 }
             }
             NodeKind::Approval { prompt } => DispatchResult::ApprovalRequired(prompt.clone()),
-            NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::OpaqueLegacy { .. } => {
+            NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::Agent { .. } => {
                 let request = NodeExecutionRequest {
                     execution_id: attempt.execution.execution_id.clone(),
                     run_id: attempt.run.run_id.clone(),
@@ -1649,7 +1649,7 @@ impl GraphEngine {
         let assess_evidence = self.failed_run_has_replan_budget(&run)?
             && matches!(
                 attempt.node.kind,
-                NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::OpaqueLegacy { .. }
+                NodeKind::Tool { .. } | NodeKind::RestrictedAgent { .. } | NodeKind::Agent { .. }
             );
         if assess_evidence {
             run.context.pending_evidence = Some(execution.execution_id.clone());

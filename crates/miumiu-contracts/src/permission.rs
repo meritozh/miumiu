@@ -1,5 +1,7 @@
 //! How far an attempt may act before it asks: its runtime mode, and whether it
 //! only reads (its interaction mode).
+use std::path::PathBuf;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// How far an attempt may act without asking, from asking before every
@@ -49,6 +51,28 @@ impl Default for EffectiveMode {
             requested: None,
             fallback: false,
         }
+    }
+}
+
+/// What one call asks for: chat input, Work specs, delegate and graph agent
+/// nodes. Each field left out takes the caller's default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallSelection {
+    /// The harness profile to run it on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_mode: Option<RuntimeMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interaction_mode: Option<InteractionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
+}
+
+impl CallSelection {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -125,6 +149,19 @@ mod tests {
         assert_eq!(serde_json::to_value([InteractionMode::Plan, InteractionMode::Default]).unwrap(), json!(["plan", "default"]));
         assert!(InteractionMode::Plan < InteractionMode::Default);
         assert!(serde_json::from_value::<RuntimeMode>(json!("full_access")).is_err());
+    }
+
+    /// A selection names only what it asks for, in camelCase; a key it does
+    /// not know is an error, not a default.
+    #[test]
+    fn a_call_selection_keeps_only_what_it_asks_for() {
+        assert_eq!(serde_json::to_value(CallSelection::default()).unwrap(), json!({}));
+        let asked = json!({"harness": "codex", "runtimeMode": "approval-required", "interactionMode": "plan", "workspace": "/w"});
+        let selection: CallSelection = serde_json::from_value(asked.clone()).unwrap();
+        assert_eq!(selection.interaction_mode, Some(InteractionMode::Plan));
+        assert!(!selection.is_default());
+        assert_eq!(serde_json::to_value(&selection).unwrap(), asked);
+        assert!(serde_json::from_value::<CallSelection>(json!({"runtime_mode": "auto"})).is_err());
     }
 
     #[test]

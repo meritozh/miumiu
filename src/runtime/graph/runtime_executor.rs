@@ -241,26 +241,13 @@ impl RuntimeGraphExecutor {
         })
     }
 
-    async fn execute_legacy(
+    /// Runs an agent node as a sub-agent turn of its own under the graph run,
+    /// with the worker features and this executor's instructions.
+    async fn execute_agent(
         &self,
         request: &NodeExecutionRequest,
-        adapter: &str,
-        config: &Value,
+        prompt: &str,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        if adapter != "agent" {
-            return Err(NodeExecutionFailure::permanent(
-                "invalid_legacy_adapter",
-                format!("unsupported legacy adapter '{adapter}'"),
-            ));
-        }
-        let prompt = config
-            .get("prompt")
-            .or_else(|| config.pointer("/step/prompt"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                NodeExecutionFailure::permanent("invalid_legacy_adapter", "agent adapter config is missing prompt")
-            })?
-            .to_string();
         let mut run_context = RunContext::external(
             &request.session_id,
             &request.execution_id,
@@ -287,7 +274,7 @@ impl RuntimeGraphExecutor {
             self.router.clone(),
             self.registry.clone(),
             config,
-            &prompt,
+            prompt,
             mode,
             Some(run_context),
             false,
@@ -341,9 +328,7 @@ impl RuntimeGraphExecutor {
                 "restricted_agent_tools_forbidden",
                 "restricted agent nodes cannot contain tools",
             )),
-            NodeKind::OpaqueLegacy { adapter, config } => {
-                self.execute_legacy(&request, adapter, config).await
-            }
+            NodeKind::Agent { prompt, .. } => self.execute_agent(&request, prompt).await,
             NodeKind::Guard { .. } | NodeKind::Approval { .. } => Err(NodeExecutionFailure::permanent(
                 "control_node_dispatched",
                 "graph control node was incorrectly dispatched to the leaf executor",
@@ -1128,7 +1113,7 @@ mod tests {
         // content: knowledge still matches, personal memories stay home.
         Fixture::routed(crate::features::standard_snapshot(), false, "anthropic").await.assert_leaf_recall(reason, true, false).await;
         Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
-            json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"}),
+            json!({"nodeId": "worker", "kind": "agent", "prompt": QUERY, "effectClass": "nonIdempotentWrite"}),
             false,
             false,
         ).await;
@@ -1138,7 +1123,7 @@ mod tests {
     async fn an_agent_node_that_fails_before_any_tool_is_not_effect_unknown() {
         let f = Fixture::new(crate::features::standard_snapshot(), false).await;
         f.model.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
-        let node = json!({"nodeId": "worker", "kind": "opaqueLegacy", "adapter": "agent", "config": {"kind": "agent", "prompt": QUERY}, "effectClass": "nonIdempotentWrite"});
+        let node = json!({"nodeId": "worker", "kind": "agent", "prompt": QUERY, "effectClass": "nonIdempotentWrite"});
         let invoking = f.invoking_turn("fail-session").await;
         let failure = f.executor().execute(NodeExecutionRequest {
             execution_id: "fail-run:node".into(), run_id: "fail-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "fail-session".into(), topic_id: None,
