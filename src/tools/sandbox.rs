@@ -1,44 +1,106 @@
 use crate::rooted_file;
+use crate::tools::confinement::{Access, Confinement, ProcessPolicy, Profile};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub use miumiu_contracts::workspace::SandboxLimits;
 
-/// Workspace jail. All file-tool paths must canonicalize to a descendant of
-/// `root`. Symlinks that escape the root are rejected, and so is any path under a
-/// protected directory (MiuMiu's data root and credential stores), even when it lies
-/// inside the workspace.
+/// Workspace jail and process confinement. All file-tool paths must canonicalize to a
+/// descendant of `root`. Symlinks that escape the root are rejected, and so is any path
+/// under a protected directory (MiuMiu's data root and credential stores), even when it
+/// lies inside the workspace. The same protected list, each entry with its
+/// `Protection`, makes the `sandbox-exec` profiles child processes run under.
 pub struct Sandbox {
     root: PathBuf,
     directory: std::fs::File,
     limits: SandboxLimits,
-    protected: Arc<[PathBuf]>,
+    policy: Arc<Policy>,
+}
+
+/// What a protected path holds, which decides what a confined process may do there.
+/// File tools refuse every protected path alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// The daemon's own data (`RuntimePaths::daemon_owned`): no confined process
+    /// reads or writes it, an external agent's neither.
+    DaemonOwned,
+    /// The owner's credentials: a shell neither reads nor writes them. An external
+    /// agent is not kept out of them: it reads its own login (`~/.codex`, `~/.gemini`).
+    Credential,
+    /// Credentials a shell may read but not write: `~/.ssh`, so SSH git works.
+    ShellReadable,
+}
+
+impl Protection {
+    /// What a shell or skill script is denied under such a path.
+    fn shell_denies(self) -> Option<Access> {
+        Some(match self {
+            Protection::DaemonOwned | Protection::Credential => Access::ReadWrite,
+            Protection::ShellReadable => Access::Write,
+        })
+    }
+
+    /// What an external agent process is denied there.
+    fn agent_denies(self) -> Option<Access> {
+        (self == Protection::DaemonOwned).then_some(Access::ReadWrite)
+    }
+}
+
+/// A path the sandbox protects, and what it holds.
+#[derive(Clone, Debug)]
+pub struct ProtectedPath {
+    pub path: PathBuf,
+    pub protection: Protection,
+}
+
+impl ProtectedPath {
+    pub fn new(path: impl Into<PathBuf>, protection: Protection) -> Self {
+        Self { path: path.into(), protection }
+    }
+}
+
+/// What every rebinding of one sandbox shares: its protected paths, canonical, and
+/// whether confined processes can run.
+#[derive(Debug)]
+struct Policy {
+    protected: Vec<ProtectedPath>,
+    processes: ProcessPolicy,
 }
 
 impl std::fmt::Debug for Sandbox {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sandbox").field("root", &self.root).field("protected", &self.protected).finish()
+        f.debug_struct("Sandbox").field("root", &self.root).field("policy", &self.policy).finish()
     }
 }
 
 impl Sandbox {
+    /// A sandbox that protects nothing and takes the system `sandbox-exec` to work,
+    /// for tests and workspace-free agents.
     pub fn new(root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
-        Self::with_policy(root, limits, Arc::from(Vec::new()))
+        Self::protecting(root, limits, &[], ProcessPolicy::default())
     }
 
     /// A sandbox that also refuses every path under `protected`, including paths that
-    /// do not exist yet.
-    pub fn protecting(root: PathBuf, limits: SandboxLimits, protected: &[PathBuf]) -> anyhow::Result<Arc<Self>> {
-        let protected = protected.iter().map(|path| canonical_projection(path)).collect::<Vec<_>>();
-        Self::with_policy(root, limits, Arc::from(protected))
+    /// do not exist yet, and confines processes as `processes` allows.
+    pub fn protecting(
+        root: PathBuf,
+        limits: SandboxLimits,
+        protected: &[ProtectedPath],
+        processes: ProcessPolicy,
+    ) -> anyhow::Result<Arc<Self>> {
+        let protected = protected
+            .iter()
+            .map(|entry| ProtectedPath::new(canonical_projection(&entry.path), entry.protection))
+            .collect();
+        Self::with_policy(root, limits, Arc::new(Policy { protected, processes }))
     }
 
-    /// The same policy (limits and protected paths) over another root.
+    /// The same policy (limits, protected paths, process confinement) over another root.
     pub fn rebind(&self, root: PathBuf, limits: SandboxLimits) -> anyhow::Result<Arc<Self>> {
-        Self::with_policy(root, limits, self.protected.clone())
+        Self::with_policy(root, limits, self.policy.clone())
     }
 
-    fn with_policy(root: PathBuf, limits: SandboxLimits, protected: Arc<[PathBuf]>) -> anyhow::Result<Arc<Self>> {
+    fn with_policy(root: PathBuf, limits: SandboxLimits, policy: Arc<Policy>) -> anyhow::Result<Arc<Self>> {
         let canonical = root.canonicalize().map_err(|e| {
             anyhow::anyhow!(
                 "workspace root {} cannot be canonicalized: {e}",
@@ -49,7 +111,7 @@ impl Sandbox {
             directory: std::fs::File::open(&canonical)?,
             root: canonical,
             limits,
-            protected,
+            policy,
         }))
     }
 
@@ -112,11 +174,88 @@ impl Sandbox {
                 self.root.display()
             );
         }
-        if self.protected.iter().any(|p| resolved.starts_with(p)) {
+        if self.policy.protected.iter().any(|p| resolved.starts_with(&p.path)) {
             anyhow::bail!("path {} is in a protected directory", resolved.display());
         }
         Ok(resolved)
     }
+}
+
+impl Sandbox {
+    /// Whether confined processes can run here: without a working `sandbox-exec`
+    /// every confinement below is refused.
+    pub fn confines_processes(&self) -> bool {
+        self.policy.processes.confines()
+    }
+
+    /// The confinement for a shell command: every protected path denied as its
+    /// `Protection` says for a shell. `opened` is a directory the shell reads and
+    /// writes even though it lies in a protected one (a coding Work's worktree in the
+    /// data root); a workspace outside every protected path needs no opening.
+    pub fn shell_confinement(&self, opened: Option<&Path>) -> anyhow::Result<Confinement> {
+        self.confinement(Protection::shell_denies, opened.map(|directory| (directory, Access::ReadWrite)))
+    }
+
+    /// The confinement for a skill script: a shell's, with the script's package
+    /// directory readable but not writable even though it lies in a protected one.
+    pub fn script_confinement(&self, package: &Path) -> anyhow::Result<Confinement> {
+        self.confinement(Protection::shell_denies, Some((package, Access::Read)))
+    }
+
+    /// The confinement for an external agent process (agy, Codex): only the daemon's
+    /// own data is denied, so it reads neither the API keys in `config.json` nor the
+    /// capabilities for the daemon's control API, while it reads its own login.
+    /// Nothing is opened.
+    pub fn agent_confinement(&self) -> anyhow::Result<Confinement> {
+        self.confinement(Protection::agent_denies, None)
+    }
+
+    // In order: deny each protected path, then open the directory if it lies in one,
+    // which re-denies the protected paths inside it.
+    fn confinement(
+        &self,
+        denies: fn(Protection) -> Option<Access>,
+        opened: Option<(&Path, Access)>,
+    ) -> anyhow::Result<Confinement> {
+        let launcher = self.policy.processes.launcher()?;
+        let denied: Vec<(&Path, Access)> = self
+            .policy
+            .protected
+            .iter()
+            .filter_map(|entry| Some((entry.path.as_path(), denies(entry.protection)?)))
+            .collect();
+        let mut profile = Profile::allowing_default();
+        for (path, access) in &denied {
+            profile.deny(*access, path)?;
+        }
+        if let Some((directory, access)) = opened {
+            let directory = directory.canonicalize().map_err(|e| {
+                anyhow::anyhow!("directory {} cannot be canonicalized: {e}", directory.display())
+            })?;
+            open(&mut profile, &denied, &directory, access)?;
+        }
+        Ok(profile.confine(launcher))
+    }
+}
+
+/// Opens the canonical `directory` when it lies in a denied path. Its ancestors in
+/// a denied path get their own metadata only, which `cd`, `realpath`, Git and Cargo
+/// need, so their other contents can still be neither listed nor stat'ed. A later
+/// rule wins, so each denied path inside the opened directory is denied again;
+/// otherwise opening a large directory would reopen it.
+fn open(profile: &mut Profile, denied: &[(&Path, Access)], directory: &Path, access: Access) -> anyhow::Result<()> {
+    if !denied.iter().any(|(path, _)| directory.starts_with(path)) {
+        return Ok(());
+    }
+    profile.allow(access, directory)?;
+    let hidden = |ancestor: &Path| denied.iter().any(|(path, access)| access.reads() && ancestor.starts_with(path));
+    for ancestor in directory.ancestors().skip(1).filter(|ancestor| hidden(ancestor)) {
+        profile.allow_metadata(ancestor)?;
+    }
+    for (path, access) in denied.iter().filter(|(path, _)| path.starts_with(directory) && *path != directory) {
+        profile.deny(*access, path)?;
+    }
+    Ok(())
 }
 
 /// Where `path` resolves once created: its nearest existing ancestor canonicalized
@@ -149,7 +288,7 @@ mod tests {
         let data = tmp.path().join(".miumiu");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("config.json"), b"{\"apiKey\":\"sk\"}").unwrap();
-        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[data.clone()]).unwrap();
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], ProcessPolicy::default()).unwrap();
         assert!(sb.jail("notes.txt").is_ok());
         assert!(sb.jail(".miumiu/config.json").unwrap_err().to_string().contains("protected"));
         assert!(sb.jail(".miumiu/new.txt").is_err());
@@ -166,7 +305,7 @@ mod tests {
         // missing protected path kept as given would never match the canonical jail path.
         let tmp = tempfile::tempdir().unwrap();
         let later = tmp.path().join("data/plugins");
-        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[later.clone()]).unwrap();
+        let sb = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[ProtectedPath::new(&later, Protection::Credential)], ProcessPolicy::default()).unwrap();
         std::fs::create_dir_all(&later).unwrap();
         std::fs::write(later.join("token"), b"secret").unwrap();
         assert!(sb.jail("data/plugins/token").unwrap_err().to_string().contains("protected"));
@@ -200,5 +339,184 @@ mod tests {
         let err = sb.jail(&candidate).unwrap_err();
         let _ = std::fs::remove_file(&outside);
         assert!(err.to_string().contains("escapes"));
+    }
+
+    /// Runs `script` with `/bin/sh -c` under `confinement` in `cwd`; true when it
+    /// exits 0. Paths in scripts are the tempdir's `/var/...` alias, which the
+    /// kernel resolves before it checks the canonical profile.
+    async fn sh(confinement: &Confinement, cwd: &Path, script: &str) -> (bool, String) {
+        let output = confinement
+            .command("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(cwd)
+            .output()
+            .await
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), text)
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn sandbox(root: &Path, protected: &[ProtectedPath]) -> Arc<Sandbox> {
+        Sandbox::protecting(root.to_path_buf(), SandboxLimits::default(), protected, ProcessPolicy::default()).unwrap()
+    }
+
+    /// A home with credentials, beside a data root, both under a tempdir.
+    fn owner_home(tmp: &Path) -> (PathBuf, Vec<ProtectedPath>) {
+        let home = tmp.join("home");
+        write(&home.join(".aws/credentials"), "aws-secret");
+        write(&home.join(".netrc"), "netrc-secret");
+        write(&home.join(".ssh/id_test"), "ssh-key");
+        write(&tmp.join("data/config.json"), "api-key");
+        let protected = vec![
+            ProtectedPath::new(tmp.join("data"), Protection::DaemonOwned),
+            ProtectedPath::new(home.join(".aws"), Protection::Credential),
+            ProtectedPath::new(home.join(".netrc"), Protection::Credential),
+            ProtectedPath::new(home.join(".ssh"), Protection::ShellReadable),
+        ];
+        (home, protected)
+    }
+
+    #[tokio::test]
+    async fn a_shell_in_the_home_reads_none_of_its_credentials_but_the_ssh_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, protected) = owner_home(tmp.path());
+        // The home itself is the workspace: it lies in no protected path, so nothing
+        // is opened and its credential directories stay denied.
+        let shell = sandbox(&home, &protected).shell_confinement(Some(&home)).unwrap();
+        assert!(!shell.profile().contains("(allow file-read* file-write*"), "{}", shell.profile());
+        let data = tmp.path().join("data/config.json");
+        for denied in [
+            "cat .aws/credentials".to_string(),
+            "cat .netrc".into(),
+            format!("cat {}", data.display()),
+            "echo stolen > .aws/new".into(),
+            "echo stolen >> .ssh/id_test".into(),
+            "touch .ssh/new_key".into(),
+            // Through a symlink in the workspace and in a grandchild process alike.
+            format!("ln -s {} link && cat link", data.display()),
+            "ln -s .aws/credentials aws && cat aws".into(),
+            "sh -c 'sh -c \"cat .aws/credentials\"'".into(),
+        ] {
+            let (ok, output) = sh(&shell, &home, &denied).await;
+            assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
+            assert!(!output.contains("secret") && !output.contains("api-key"), "{denied}: {output}");
+        }
+        assert_eq!(sh(&shell, &home, "cat .ssh/id_test").await, (true, "ssh-key".into()));
+        assert_eq!(sh(&shell, &home, "echo notes > notes.txt && cat notes.txt").await, (true, "notes\n".into()));
+        assert_eq!(std::fs::read_to_string(home.join(".ssh/id_test")).unwrap(), "ssh-key");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_opened_in_the_data_root_works_while_the_rest_of_it_stays_denied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, protected) = owner_home(tmp.path());
+        write(&tmp.path().join("data/work-environments/other/secret.txt"), "other-secret");
+        let repo = tmp.path().join("repo");
+        write(&repo.join("README"), "readme");
+        let git = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).current_dir(dir).status().unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["add", "README"]);
+        git(&repo, &["commit", "-qm", "base"]);
+        let worktree = tmp.path().join("data/work-environments/w1");
+        git(&repo, &["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()]);
+
+        let shell = sandbox(&home, &protected).shell_confinement(Some(&worktree)).unwrap();
+        let (ok, output) = sh(&shell, &worktree, "cd . && realpath . && git status --porcelain && echo change > new.txt && cat new.txt && git add new.txt && git status --porcelain").await;
+        assert!(ok, "{output}");
+        assert!(output.contains("change\nA  new.txt"), "{output}");
+        let credentials = format!("cat {}", home.join(".aws/credentials").display());
+        for denied in ["cat ../../config.json", "ls ..", "ls ../..", "cat ../other/secret.txt", "stat ../other", &credentials] {
+            let (ok, output) = sh(&shell, &worktree, denied).await;
+            assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_protected_path_inside_an_opened_directory_is_denied_again() {
+        // The opening comes after the denials, and a later rule wins: without the
+        // second denial the opened worktree would expose the credential inside it.
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("data/work-environments/w1");
+        write(&worktree.join("src/main.rs"), "fn main() {}");
+        write(&worktree.join(".secrets/token"), "token-secret");
+        write(&worktree.join(".ssh/id_test"), "ssh-key");
+        let protected = [
+            ProtectedPath::new(tmp.path().join("data"), Protection::DaemonOwned),
+            ProtectedPath::new(worktree.join(".secrets"), Protection::Credential),
+            ProtectedPath::new(worktree.join(".ssh"), Protection::ShellReadable),
+        ];
+        let shell = sandbox(tmp.path(), &protected).shell_confinement(Some(&worktree)).unwrap();
+        assert_eq!(sh(&shell, &worktree, "cat src/main.rs").await, (true, "fn main() {}".into()));
+        assert_eq!(sh(&shell, &worktree, "cat .ssh/id_test").await, (true, "ssh-key".into()));
+        for denied in ["cat .secrets/token", "echo x >> .ssh/id_test"] {
+            let (ok, output) = sh(&shell, &worktree, denied).await;
+            assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_script_runs_from_its_protected_package_and_writes_nothing_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let skills = tmp.path().join("skills");
+        let package = skills.join("demo");
+        write(&package.join("SKILL.md"), "demo skill");
+        write(&skills.join("other/SKILL.md"), "other skill");
+        let script = package.join("scripts/run.sh");
+        write(&script, "#!/bin/sh\ncat SKILL.md\n");
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let protected = [ProtectedPath::new(&skills, Protection::DaemonOwned)];
+        let confinement = sandbox(tmp.path(), &protected).script_confinement(&package).unwrap();
+        let output = confinement.command(&script).current_dir(&package).output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"demo skill");
+        for denied in ["touch written", "echo x >> SKILL.md", "cat ../other/SKILL.md"] {
+            let (ok, output) = sh(&confinement, &package, denied).await;
+            assert!(!ok && output.contains("Operation not permitted"), "{denied}: {output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_external_agent_is_kept_only_out_of_the_daemons_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, mut protected) = owner_home(tmp.path());
+        write(&home.join(".codex/auth.json"), "codex-login");
+        protected.push(ProtectedPath::new(home.join(".codex"), Protection::Credential));
+        let agent = sandbox(&home, &protected).agent_confinement().unwrap();
+        assert!(!agent.profile().contains("(allow file"), "{}", agent.profile());
+        let data = tmp.path().join("data/config.json");
+        let (ok, output) = sh(&agent, &home, &format!("cat {}", data.display())).await;
+        assert!(!ok && output.contains("Operation not permitted"), "{output}");
+        assert_eq!(sh(&agent, &home, "cat .codex/auth.json && cat .aws/credentials").await, (true, "codex-loginaws-secret".into()));
+    }
+
+    #[tokio::test]
+    async fn nothing_is_confined_without_a_working_launcher_or_with_an_unwritable_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = ProcessPolicy::probe(PathBuf::from("/nonexistent/sandbox-exec")).await;
+        let unconfined = Sandbox::protecting(tmp.path().to_path_buf(), SandboxLimits::default(), &[], missing).unwrap();
+        assert!(!unconfined.confines_processes());
+        let rebound = unconfined.rebind(tmp.path().to_path_buf(), SandboxLimits::default()).unwrap();
+        for refused in [rebound.shell_confinement(None), rebound.script_confinement(tmp.path()), rebound.agent_confinement()] {
+            assert_eq!(refused.unwrap_err().to_string(), "process confinement unavailable");
+        }
+
+        let quoted = tmp.path().join("we\"ird");
+        std::fs::create_dir(&quoted).unwrap();
+        let protecting = sandbox(tmp.path(), &[ProtectedPath::new(&quoted, Protection::Credential)]);
+        assert!(protecting.confines_processes());
+        let error = protecting.shell_confinement(None).unwrap_err();
+        assert!(error.to_string().contains("cannot go into a sandbox profile"), "{error}");
+        let opened = sandbox(tmp.path(), &[ProtectedPath::new(tmp.path(), Protection::DaemonOwned)]).shell_confinement(Some(&quoted)).unwrap_err();
+        assert!(opened.to_string().contains("cannot go into a sandbox profile"), "{opened}");
     }
 }

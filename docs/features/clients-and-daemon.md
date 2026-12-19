@@ -102,7 +102,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   }
   ```
 
-- 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`。shell 工具目前不受此限制，见 `docs/plans/2026-12-roadmap.md` 的 H2。
+- 无论工作区设在哪里，文件工具都拒绝读写数据目录中除 `workspace/` 外的全部内容（`config.json` 中的 API key、存储与 daemon 能力令牌、日志，以及 daemon 会执行的 agents、skills、hooks 与 catalog 定义），以及 `~/.codex`、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude` 与文件 `~/.claude.json`、`~/.netrc`。shell 工具目前不受此限制，见 [H 线设计](../plans/2026-12-h-line.md) §3.8（第 10 步）。
 
 ## 直接调用工具
 

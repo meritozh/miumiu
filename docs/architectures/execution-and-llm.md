@@ -50,7 +50,8 @@ AttemptCoordinator (`coordinator.rs`)
 
 ## 沙箱与安全执行边界（`src/tools/`, `src/rooted_file.rs`）
 
-- **文件系统沙箱（`src/tools/sandbox.rs`, `src/rooted_file.rs`）**：所有文件工具（`read`、`write`、`edit`、`glob`、`grep`）按当前焦点 `Topic`（或 `Work` 副本）冻结的根目录执行路径禁锢与资源限制，防止路径穿越与符号链接越界。
+- **文件系统沙箱（`src/tools/sandbox.rs`, `src/rooted_file.rs`）**：所有文件工具（`read`、`write`、`edit`、`glob`、`grep`）按当前焦点 `Topic`（或 `Work` 副本）冻结的根目录执行路径禁锢与资源限制，防止路径穿越与符号链接越界。无论根目录在哪里，受保护路径（组合根的 `protected_paths`）一律拒绝。列表的每一项带上它装的是什么（`Protection`）：daemon 自己的数据（`DaemonOwned`，即 `daemon_owned()`）；主人的凭据（`Credential`：`~/.codex`、`~/.aws`、`~/.gnupg`、`~/.config/gcloud`、`~/.gemini`、`~/.claude`，以及文件 `~/.claude.json`、`~/.netrc`）；shell 可读不可写的凭据（`ShellReadable`：`~/.ssh`，SSH 的 Git 要用）。文件工具对三者一视同仁，待遇只对受约束的进程有别。
+- **进程约束（`src/tools/confinement.rs`、`sandbox.rs`）**：子进程在 macOS `sandbox-exec` 下运行。`Sandbox` 用同一份受保护列表生成 profile，`confinement.rs` 管 SBPL 的写法、启动器与它的探测（`ProcessPolicy`）。生成顺序：先 `(allow default)`；按每项的待遇拒绝（shell 与 skill 脚本：`DaemonOwned`、`Credential` 拒绝读写，`ShellReadable` 只拒绝写；外部 agent 只拒绝 `DaemonOwned`：它要读自己的登录，例如 `~/.codex`、`~/.gemini`）；只有落在某个受保护路径里的目录才放行（编码 Work 的 worktree 可读写，skill 包目录只读），并给它在受保护路径里的祖先目录放行自身的元数据（`cd`、`realpath`、Git 与 Cargo 要用），受保护的兄弟目录仍不能列出、不能 `stat`；最后对落在放行目录里的受保护路径再拒绝一次，因为同一操作上后写的规则胜出，放行一个大目录会重新打开它里面的受保护路径。不在受保护路径里的工作区（包括 `~` 本身）不需要放行，由 `allow default` 覆盖，它里面的受保护路径照样拒绝。规则里写的都是规范路径：内核只按规范路径匹配，`/var/...` 这样经过符号链接的写法什么也拦不住；规则拦得住别名、符号链接与子进程。含 `"`、`\`、控制字符或不是 UTF-8 的路径不写进 profile，这次约束直接报错。没有能用的 `sandbox-exec` 时一律拒绝构造约束（「process confinement unavailable」），不退回不受约束的执行。shell、编码 Work 的 shell 与 skill 脚本在 H 线第 10 步之二接入，外部 agent（`Sandbox::agent_confinement`）在第 24、27 步接入。
 - **网络工具防护（`src/tools/implementations/search_tools.rs`）**：`web_fetch` 强制校验重定向目标并拦截私有/环回网络地址。
 - **进程与命令执行（`src/tools/process.rs`, `shell_tools.rs`）**：统一管理子进程超时、信号终止与输出截断。
 - **工具派发闭环（`src/tools/dispatch.rs`）**：先校验冻结快照的 `FeatureScopeId` 与 `feature_digest`，再按 `ToolEffectContract` 持久化调用意图与执行结果，确保崩溃后可根据副作用等级安全重试或挂起待核对。

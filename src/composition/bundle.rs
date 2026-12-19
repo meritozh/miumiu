@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +44,7 @@ use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
+use crate::tools::sandbox::{ProtectedPath, Protection};
 
 #[cfg(not(any(
     feature = "bundle-standard",
@@ -345,7 +346,8 @@ async fn start_services<B: Bundle>(
     let sandbox = crate::tools::sandbox::Sandbox::protecting(
         sandbox_root,
         crate::tools::sandbox::SandboxLimits::default(),
-        &protected_paths(paths),
+        &protected_paths(paths, dirs::home_dir().as_deref()),
+        crate::tools::confinement::ProcessPolicy::default(),
     )?;
     let tools = Arc::new(ToolRegistry::new());
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
@@ -786,11 +788,19 @@ fn start_memory_upkeep(
 }
 
 /// Paths no file tool may read or write, wherever the workspace is: everything the
-/// daemon owns in its data root and common credential stores in the user's home.
-fn protected_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
-    let mut protected = paths.daemon_owned();
-    if let Some(home) = dirs::home_dir() {
-        protected.extend([".codex", ".ssh", ".aws", ".gnupg", ".config/gcloud"].map(|dir| home.join(dir)));
+/// daemon owns in its data root and common credential stores in the owner's `home`.
+/// A shell is kept out of them too, except that it may read `~/.ssh` (SSH Git); an
+/// external agent only out of the daemon's own.
+fn protected_paths(paths: &RuntimePaths, home: Option<&Path>) -> Vec<ProtectedPath> {
+    let mut protected: Vec<_> = paths
+        .daemon_owned()
+        .into_iter()
+        .map(|path| ProtectedPath::new(path, Protection::DaemonOwned))
+        .collect();
+    if let Some(home) = home {
+        let credentials = [".codex", ".aws", ".gnupg", ".config/gcloud", ".gemini", ".claude", ".claude.json", ".netrc"];
+        protected.extend(credentials.map(|name| ProtectedPath::new(home.join(name), Protection::Credential)));
+        protected.push(ProtectedPath::new(home.join(".ssh"), Protection::ShellReadable));
     }
     protected
 }
@@ -1111,6 +1121,22 @@ mod tests {
         let original = ToolInvocationContext::new(local, &features);
         let allowed = frozen_tools.execute("echo", &input, &original).await;
         assert_eq!(allowed.output, input);
+    }
+
+    /// File tools refuse every protected path; a shell reads only `~/.ssh` of
+    /// them (SSH Git), and an external agent is kept only out of the daemon's own.
+    #[test]
+    fn of_the_protected_paths_a_shell_reads_only_the_ssh_keys() {
+        let paths = RuntimePaths::resolve("/owner/.miumiu");
+        let protected = protected_paths(&paths, Some(Path::new("/owner")));
+        let of = |protection| -> Vec<PathBuf> {
+            protected.iter().filter(|entry| entry.protection == protection).map(|entry| entry.path.clone()).collect()
+        };
+        assert_eq!(of(Protection::DaemonOwned), paths.daemon_owned());
+        let credentials = [".codex", ".aws", ".gnupg", ".config/gcloud", ".gemini", ".claude", ".claude.json", ".netrc"];
+        assert_eq!(of(Protection::Credential), credentials.map(|name| Path::new("/owner").join(name)));
+        assert_eq!(of(Protection::ShellReadable), [PathBuf::from("/owner/.ssh")]);
+        assert_eq!(protected_paths(&paths, None).len(), paths.daemon_owned().len());
     }
 
     #[test]

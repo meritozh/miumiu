@@ -793,7 +793,7 @@ async fn chat_sessions_with(
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
-    let sandbox = crate::tools::sandbox::Sandbox::protecting(workspace.clone(), Default::default(), &[]).unwrap();
+    let sandbox = crate::tools::sandbox::Sandbox::new(workspace.clone(), Default::default()).unwrap();
     let mut registered = crate::tools::implementations::file_tools::file_tools(sandbox.clone());
     #[cfg(feature = "feature-shell")]
     registered.push(crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()));
