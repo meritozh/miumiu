@@ -209,6 +209,13 @@ pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, co
     Gate::Ask
 }
 
+/// Whether an attempt at `mode` runs a command without asking. Only such an
+/// attempt may create a Work that holds its own shell: the grant is standing
+/// consent for that shell (O1), wider than an attempt that asks.
+pub(crate) fn runs_commands_unasked(mode: &EffectiveMode) -> bool {
+    builtin_gate(&ToolEffectContract::non_idempotent_write(), mode, Consent::default()) == Gate::Allow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +282,17 @@ mod tests {
         }
         assert_eq!(builtin_gate(&edit, &mode(Required, InteractionMode::Default), granted), Gate::Ask);
         assert_eq!(builtin_gate(&shell, &mode(Edits, InteractionMode::Plan), granted), Gate::Refuse);
+    }
+
+    /// Only a full-access attempt that may change things runs a command
+    /// without asking, and so only it may create a Work holding its shell.
+    #[test]
+    fn only_a_full_access_attempt_runs_commands_unasked() {
+        for runtime in RuntimeMode::ALL {
+            let free = runtime == RuntimeMode::FullAccess;
+            assert_eq!(runs_commands_unasked(&mode(runtime, InteractionMode::Default)), free, "{runtime:?}");
+            assert!(!runs_commands_unasked(&mode(runtime, InteractionMode::Plan)), "{runtime:?} in plan");
+        }
     }
 
     /// A request the owner accepted for the rest of the session runs without

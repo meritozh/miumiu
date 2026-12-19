@@ -137,6 +137,7 @@
 - H2 第 8 步之七，删除聊天的固定检出审阅：聊天的 `plan` 轮次不再要求 Git 检出、不再钉提交，内置驱动用牢笼里的 `read`、`glob`、`grep` 读指定目录现在的样子；`Agent::pinned_review_tools`、`pinned_checkout::snapshot`（只含 `list_files`、`read_file` 的快照）与 profile 可以点名这两个工具的特例删掉，交接给审阅驱动时也不再把工具强制成这两个。Work 的研究回合与外部审阅驱动照旧读固定提交；从审阅驱动交接给聊天里的内置驱动时，后继不钉提交，聊天的交接只在后继钉了提交时才比对，Work 回合的后继仍必须钉前任的提交（[H 线设计](2026-12-h-line.md) §3.7）。`for_controlled_work` 留到第 9 步。
 - H2 第 8 步之八，聊天里建的 Work 不比建它的那一轮宽：工具调用带上派发它的内置尝试的模式，`work_intake` 建 Work 时，尝试比 Work 的默认值 `auto-accept-edits` 严就冻结进规格（`plan` 的轮次建的 Work 为 `plan`，`approval-required` 的为 `approval-required`）。闸门让 `work_intake` 在 `plan` 与会询问的聊天轮次里可见、不询问之后，没有这条规则这样的轮次就能建出无人值守地改东西的 Work。第 8 步至此完成（[H 线设计](2026-12-h-line.md) §3.2）。
 - H2 第 8 步补正：Work 的活跃时间用完、回合租约停下时，宿主对进程外的驱动也记下停止（与截止时间相同），之后交来的回答判 `Cancelled`、回合没有报告。之五只取消了驱动的 `stop`，不理会 `stop` 的驱动给出的回答会照常结算成回合报告；补上的测试经 `run_work` 让一个外部驱动跑完 300 ms 的活跃时间（[H 线设计](2026-12-h-line.md) §3.2）。
+- H2 第 8 步评审后的修正之一：聊天里建的 Work 只有跑命令不询问的轮次（`full-access`）才能带 shell。O1 让授权含 `ExecuteShell` 的回合不问自己的 shell，冻结的模式管不住它，所以以前 `auto-accept-edits` 的聊天轮次（自己跑命令要问）能建出 shell 不问就跑的 Work；现在 `work_intake` 拒绝这样的创建，与后续修订改 shell 授权一样要经 Work 表单或 CLI（[H 线设计](2026-12-h-line.md) §3.2、§3.7）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

@@ -621,12 +621,14 @@ async fn chat_prefixes_reach_the_chat_request_but_not_history_or_a_work_round() 
 /// A Work created from a chat turn runs no wider than the attempt that
 /// created it: a plan turn's Work plans and an approval-required turn's
 /// asks, both frozen into the spec; a full-access turn's Work keeps its
-/// unattended default.
+/// unattended default. A Work's own shell then runs unasked (O1), so only an
+/// attempt that runs commands unasked may grant it: one that asks before
+/// them, at auto-accept-edits or approval-required, creates no such Work.
 #[tokio::test]
 async fn a_work_created_in_chat_runs_no_wider_than_the_turn_that_created_it() {
     use crate::harness::HarnessSelection;
     use crate::llm::{providers::mock::{MockModel, MockStreamEvent}, types::ChatContentPart};
-    use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
+    use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
     let f = Fixture::new();
     let (work, context, intake) = setup(&f);
     let dir = f.dir.path().canonicalize().unwrap();
@@ -647,7 +649,7 @@ async fn a_work_created_in_chat_runs_no_wider_than_the_turn_that_created_it() {
     let registry = Arc::new(ToolRegistry::new());
     let _front: Vec<_> = front_tools::tools(intake.clone()).into_iter().map(|t| registry.register_scoped(FeatureScopeId::GLOBAL, t).unwrap()).collect();
     let sessions = super::execution_tests::sessions(&f, &work, context.clone(), registry, super::execution_tests::ledger(&f), model).await;
-    sessions.attach_work_intake(intake);
+    sessions.attach_work_intake(intake.clone());
     let chat = sessions.try_create_session("front").await.unwrap();
     let mut created = Vec::new();
     for (goal, selection) in [
@@ -679,4 +681,21 @@ async fn a_work_created_in_chat_runs_no_wider_than_the_turn_that_created_it() {
         HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() },
         HarnessSelection::default(),
     ]);
+
+    // A coding Work holding its shell, from attempts at each runtime mode: the
+    // ones that ask before commands are refused for the shell; a full-access
+    // one passes that rule and fails only later, on the research features
+    // this turn holds, which grant no shell.
+    const REFUSED: &str = "change shell authorization or personal plans through the authorized Work form or CLI";
+    for runtime in RuntimeMode::ALL {
+        let h = human(&context, &format!("Fix the bug in `{}` and run its tests", dir.display())).await;
+        let mut item = creation(&f, "shell");
+        let IntakeAction::Create { spec, .. } = &mut item.action else { unreachable!() };
+        spec.directories.clear();
+        spec.coding = Some(CodingProject { repository: dir.clone(), base: "HEAD".into(), shell: true });
+        let attempt = EffectiveMode { runtime, interaction: InteractionMode::Default, requested: Some(runtime), fallback: false };
+        let error = intake.submit_from(h.turn.user_turn().unwrap(), IntakeProposal { items: vec![item] }, Some(attempt)).await.unwrap_err().to_string();
+        assert_eq!(error.contains(REFUSED), runtime != RuntimeMode::FullAccess, "{runtime:?}: {error}");
+    }
+    assert_eq!(total(&f), created.len());
 }

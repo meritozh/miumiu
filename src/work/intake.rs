@@ -21,6 +21,9 @@ const NS: &str = "runtime.work_front_intake_v1";
 pub(crate) const DIALOGUE_NS: &str = "runtime.work_dialogue_v2";
 const MAX_ITEMS: usize = 8;
 const MAX_REFERENCES: usize = 32;
+/// Why chat may not grant or change what only the owner's own Work form or
+/// CLI grants.
+const FORM_ONLY: &str = "change shell authorization or personal plans through the authorized Work form or CLI";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct PresentedWork {
@@ -201,7 +204,8 @@ impl WorkIntake {
 
     /// Accepts `proposal` for the human turn `handle`, from a harness attempt
     /// at `attempt_mode` if one made it. A Work it creates runs no wider than
-    /// that attempt.
+    /// that attempt, and holds its own shell only if that attempt ran
+    /// commands without asking.
     pub(crate) async fn submit_from(
         self: &Arc<Self>,
         handle: &UserTurnHandle,
@@ -262,6 +266,13 @@ impl WorkIntake {
                     );
                     let mut spec = spec.clone();
                     if let Some(bound) = &attempt_mode {
+                        // Its shell would run unasked (O1), so only a turn
+                        // that runs commands unasked may grant it.
+                        anyhow::ensure!(
+                            !spec.coding.as_ref().is_some_and(|c| c.shell)
+                                || crate::harness::permission::runs_commands_unasked(bound),
+                            FORM_ONLY
+                        );
                         spec.harness = within(bound);
                     }
                     // Natural source URLs name their origin, never all of the web.
@@ -302,7 +313,7 @@ impl WorkIntake {
                 };
                 if matches!(&request, IntakeRequest::Command(_,WorkCommandRequest{action:WorkUserAction::FollowUp{amendment:Some(a),..},..}) if a.shell.is_some() || a.personal_goal.is_some())
                 {
-                    anyhow::bail!("change shell authorization or personal plans through the authorized Work form or CLI");
+                    anyhow::bail!(FORM_ONLY);
                 }
                 resolved.push(self.runtime.normalize(request, handle.features())?);
             }
