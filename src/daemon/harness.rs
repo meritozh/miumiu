@@ -837,6 +837,95 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A model on the OpenAI Responses API (at `{url}/v1`) that runs
+    /// `printf ran > ran.txt` when it is offered the shell, and says it ran
+    /// once it reads the command's output. Any other request gets a plain
+    /// reply, so the daemon's other model calls cannot take the script's
+    /// steps.
+    #[cfg(feature = "feature-shell")]
+    async fn shell_running_model() -> (mockito::ServerGuard, mockito::Mock) {
+        let mut server = mockito::Server::new_async().await;
+        let answers = server
+            .mock("POST", "/v1/responses")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(|request| {
+                let body = request.utf8_lossy_body().unwrap_or_default();
+                let mut events = if body.contains("function_call_output") || !body.contains(r#""name":"shell""#) {
+                    vec![json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": "ran it"})]
+                } else {
+                    let command = json!({"command": "printf ran > ran.txt"}).to_string();
+                    vec![
+                        json!({"type": "response.output_item.added", "output_index": 0,
+                            "item": {"type": "function_call", "id": "fc_1", "call_id": "call-shell", "name": "shell", "arguments": ""}}),
+                        json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": command}),
+                    ]
+                };
+                events.push(json!({"type": "response.completed", "response": {"id": "resp", "status": "completed", "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}));
+                events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
+            })
+            .create_async()
+            .await;
+        (server, answers)
+    }
+
+    /// A turn of a session set to ask, sent to the daemon's own `/chat`: its
+    /// stream carries the shell's request, the owner answers it by id, the
+    /// stream carries the answer before the turn ends, and the command ran
+    /// only once accepted.
+    #[cfg(feature = "feature-shell")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_turn_asks_on_its_stream_and_runs_the_command_once_accepted() {
+        use crate::agent::types::AgentEvent;
+        use crate::daemon::client::{ChatResponse, ChatSubmission};
+        use miumiu_contracts::permission::RuntimeMode;
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _answers) = shell_running_model().await;
+        let runtime = crate::daemon::testing::standard_runtime_answered_at(&dir, &format!("{}/v1", model.url())).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let created: Value = client.post_json("/chat/new", &json!({})).await.unwrap();
+        let session = created["sessionId"].as_str().unwrap().to_owned();
+        let asking = SessionHarnessUpdate { runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)), ..Default::default() };
+        client.update_session_harness(&session, &asking).await.unwrap();
+
+        let ChatResponse::Stream { mut events, .. } = client.submit_chat(&session, &ChatSubmission::new("run it".into(), "run it".into())).await.unwrap() else {
+            panic!("expected a stream");
+        };
+        let ran = dir.path().join("ran.txt");
+        let (mut asked, mut answered, mut resolved) = (Vec::new(), Vec::new(), Vec::new());
+        let ended = tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(event) = events.recv().await {
+                match event.unwrap() {
+                    AgentEvent::ApprovalRequested { approval } => {
+                        assert!(!ran.exists(), "the command waits for the owner");
+                        answered.push(client.decide(&approval.id, ApprovalDecision::Accept).await.unwrap());
+                        asked.push(approval);
+                    }
+                    AgentEvent::ApprovalResolved { resolution } => resolved.push(resolution),
+                    AgentEvent::Done { .. } => return,
+                    AgentEvent::Error { message } => panic!("the turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            panic!("the stream ended before the turn");
+        })
+        .await;
+        assert!(ended.is_ok(), "the turn ends once its request is answered");
+
+        let [approval] = asked.as_slice() else { panic!("{asked:?}") };
+        assert_eq!((approval.session_id.as_str(), approval.root_session_id.as_str()), (session.as_str(), session.as_str()));
+        assert!(matches!(&approval.source, ApprovalSource::Attempt { kind: RequestKind::Command, work_id: None, .. }), "{approval:?}");
+        assert!(approval.description.starts_with("shell · "), "{}", approval.description);
+        assert_eq!(resolved, answered, "the stream carries the answer as the daemon replied it");
+        assert_eq!((resolved[0].id.as_str(), resolved[0].decision), (approval.id.as_str(), Some(ApprovalDecision::Accept)));
+        assert_eq!(std::fs::read_to_string(&ran).unwrap(), "ran");
+        assert!(client.approvals().await.unwrap().is_empty());
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// `POST /v1/sessions/{id}/harness` changes only the settings it names:
     /// modes keep the preferred profile, a preference keeps the modes, and
     /// `null` clears one. An unknown profile is refused and changes nothing.

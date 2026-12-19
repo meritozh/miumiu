@@ -2037,7 +2037,11 @@ async fn chat_handler(
     runtime.spawn_tracked(async move {
         let _permit = _permit;
         tracing::info!(request_id = %req_id, session_id = %sess_id, "starting turn execution");
-        let turn = session.run_queued(prepared, input, stop, wake);
+        // Boxed: the turn's state machine is large, and moved by value into
+        // the stream's futures it is copied across the worker's stack; a
+        // debug build running a tool call then outgrows tokio's 2 MiB
+        // worker stack.
+        let turn = Box::pin(session.run_queued(prepared, input, stop, wake));
         drive_chat_sse(turn, subscriber, tx, &req_id, &sess_id, Some(transport_context), preview_owner, Some(approvals)).await;
     }).await;
 
