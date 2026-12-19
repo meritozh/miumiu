@@ -156,9 +156,10 @@ impl AttemptScope {
         if driver.modes == DriverModes::PlanOnly {
             ensure!(plan, unenforced);
         }
+        // A reviewer reads the pinned checkout through its own list_files
+        // and read_file; a grant that names its tools must name those.
         if driver.workspace == WorkspaceNeed::PinnedCheckout {
             ensure!(allowed("list_files") && allowed("read_file"), "target exceeds tool grant");
-            self.tools = Some(["list_files".into(), "read_file".into()].into_iter().collect());
         }
         self.remaining_budget()?;
         Ok(())
@@ -192,10 +193,15 @@ impl AttemptScope {
         Ok(scope)
     }
 
+    /// A successor works in its predecessor's workspace on the same host. A
+    /// round's successor reads the commit its predecessor pinned; a chat
+    /// turn's successor pins that commit too, unless it pins none and reads
+    /// the workspace as it is now (the builtin in chat).
     pub(super) fn check_binding(prior: &AttemptRecord, target: &RoutingDecision, candidate: &Candidate) -> Result<()> {
         ensure!(target.host == prior.scope.host && target.workspace == prior.scope.workspace, "handoff workspace or host changed");
         if let Some(rev) = prior.scope.checkout_revision.as_deref() {
-            ensure!(candidate.checkout_revision.as_deref() == Some(rev), "handoff checkout revision changed");
+            let reads_now = prior.work.is_none() && candidate.checkout_revision.is_none();
+            ensure!(reads_now || candidate.checkout_revision.as_deref() == Some(rev), "handoff checkout revision changed");
         }
         Ok(())
     }
@@ -408,6 +414,10 @@ mod tests {
         moved.workspace = Some(PathBuf::from("/tmp/ws"));
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_ok());
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("def456"), None)).is_err());
+        assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, None, None)).is_ok(), "a chat successor that pins nothing reads the workspace as it is");
+        let mut round = prior.clone();
+        round.work = Some(miumiu_core::WorkBinding { work_id: Default::default(), cycle_no: 1, assignment_id: Default::default(), assignment_generation: 1 });
+        assert!(AttemptScope::check_binding(&round, &moved, &candidate("p", true, None, None)).is_err(), "a round's successor reads the pinned commit");
         moved.workspace = Some(PathBuf::from("/tmp/other"));
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_err());
         prior.scope.host = "remote".into();

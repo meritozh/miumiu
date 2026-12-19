@@ -192,74 +192,6 @@ fn valid_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-struct PinnedRead {
-    name: &'static str,
-    checkout: std::sync::Arc<Checkout>,
-}
-
-#[async_trait::async_trait]
-impl crate::tools::types::ToolHandler for PinnedRead {
-    async fn execute(
-        &self,
-        input: &Value,
-        context: &crate::tools::types::ToolInvocationContext,
-    ) -> Result<Value> {
-        ensure!(!context.stopped(), "read cancelled");
-        self.checkout.tool(self.name, input).await
-    }
-}
-
-pub(crate) async fn snapshot(
-    path: &Path,
-    revision: &str,
-    scope: crate::features::FeatureScopeId,
-    features: &crate::features::FeatureSnapshot,
-) -> Result<crate::tools::registry::ToolSetSnapshot> {
-    use crate::tools::types::{Tool, ToolEffectContract};
-    let checkout = std::sync::Arc::new(Checkout::open(path).await?);
-    ensure!(
-        checkout.commit == revision,
-        "checkout moved after admission"
-    );
-    let registry = crate::tools::registry::ToolRegistry::new();
-    let mut registrations = Vec::new();
-    for (name, description, properties, required) in [
-        (
-            "list_files",
-            "List regular files in the pinned revision. Use after to continue.",
-            json!({"prefix":{"type":"string"},"after":{"type":"string"}}),
-            json!([]),
-        ),
-        (
-            "read_file",
-            "Read a UTF-8 blob from the pinned revision. Continue at next_offset.",
-            json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":0}}),
-            json!(["path"]),
-        ),
-    ] {
-        let tool = Tool {
-            name: name.into(),
-            description: description.into(),
-            input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}),
-            output_schema: json!({"type":"object"}),
-            feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ)?,
-            effect: ToolEffectContract::read_only().with_concurrent_reads(),
-            distillable: false,
-            handler: std::sync::Arc::new(PinnedRead {
-                name,
-                checkout: checkout.clone(),
-            }),
-        };
-        registrations.push(registry.register_scoped(scope, tool)?);
-    }
-    let snapshot = registry.snapshot(scope, features);
-    ensure!(
-        snapshot.list_tools().len() == 2,
-        "pinned Git read access unavailable"
-    );
-    Ok(snapshot)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -347,18 +279,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn opens_only_a_checkout_root_at_the_admitted_revision() {
+    async fn opens_only_a_checkout_root_at_its_current_commit() {
         let (_dir, root, commit) = repository();
         assert!(Checkout::open(&root.join("src")).await.is_err());
-
-        let scope = crate::features::FeatureScopeId::GLOBAL;
-        let features = crate::features::standard_snapshot();
-        let tools = snapshot(&root, &commit, scope, &features).await.unwrap();
-        let mut names: Vec<_> = tools.list_tools().into_iter().map(|t| t.name).collect();
-        names.sort();
-        assert_eq!(names, ["list_files", "read_file"]);
+        assert_eq!(Checkout::open(&root).await.unwrap().commit, commit);
 
         git(&root, &["commit", "-qam", "moved"]);
-        assert!(snapshot(&root, &commit, scope, &features).await.is_err());
+        assert_ne!(Checkout::open(&root).await.unwrap().commit, commit);
     }
 }

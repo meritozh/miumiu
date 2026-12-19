@@ -161,20 +161,6 @@ impl Agent {
         &self.config.run_budget
     }
 
-    pub(crate) async fn pinned_review_tools(
-        &self,
-        path: &std::path::Path,
-        revision: &str,
-    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        crate::tools::pinned_checkout::snapshot(
-            path,
-            revision,
-            self.config.feature_scope,
-            &self.config.feature_snapshot,
-        )
-        .await
-    }
-
     fn workspace_sandbox(&self, root: std::path::PathBuf) -> anyhow::Result<Arc<crate::tools::sandbox::Sandbox>> {
         let limits = crate::tools::sandbox::SandboxLimits::default();
         match &self.config.workspace_policy {

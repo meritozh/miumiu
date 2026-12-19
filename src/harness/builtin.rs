@@ -112,7 +112,9 @@ impl HarnessDriver for BuiltinDriver {
                 }
             }
         };
-        let checkout_rev = plan.then(|| target.pinned_checkout.map(str::to_owned)).flatten();
+        // A Work round reads its checkout at the commit it was admitted on;
+        // a chat turn reads it as it is now.
+        let checkout_rev = (plan && target.is_work).then(|| target.pinned_checkout.map(str::to_owned)).flatten();
         let identity = json!([
             self.feature_digest,
             target.profile,
@@ -145,13 +147,13 @@ impl HarnessDriver for BuiltinDriver {
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
         let plan = grant.mode.interaction == InteractionMode::Plan;
         let consent = Consent { round_shell: req.round.as_ref().is_some_and(|r| r.owner.limits().standing_shell), session: false };
+        // Only a Work round's plan attempt is admitted on a pinned checkout.
         let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
         let tools = match (&req.round, pinned) {
             (Some(round), Some((path, revision))) => {
                 let reads = req.agent.execution_tools()?.for_controlled_work(true);
                 Some(round.owner.pinned_tools(reads, path, revision).await?)
             }
-            (None, Some((path, revision))) => Some(req.agent.pinned_review_tools(path, revision).await?),
             (Some(_), None) => {
                 // A Work round's graph leaves and delegated children run its
                 // tools past the gate, so a round that would ask before any
@@ -160,9 +162,10 @@ impl HarnessDriver for BuiltinDriver {
                 let asks = tools.list_tools().iter().any(|t| builtin_gate(&t.effect, &grant.mode, consent) == Gate::Ask);
                 (plan || asks).then(|| tools.for_controlled_work(plan))
             }
-            (None, None) => {
+            (None, _) => {
                 // A chat turn's tools work in the checkout it named, else in
-                // its topic's workspace; the gate decides what asks.
+                // its topic's workspace, as it is now; the gate decides what
+                // asks, and in plan the turn sees only reads.
                 let workspace = match req.selection.workspace {
                     Some(_) => decision.workspace.as_deref(),
                     None => req.chat_workspace_root.as_deref(),

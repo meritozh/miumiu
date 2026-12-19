@@ -134,6 +134,7 @@
 - H2 第 8 步之四，审批的过期：取代固定的 300 秒，聊天 15 分钟；Work 回合等到回合租约报告的剩余活跃时间用完（`ExecutionAuthority::active_left`，Work 的活跃时间预算判停也改读它），至多 24 小时；都不超过尝试的截止时间，过期等于拒绝（[H 线设计](2026-12-h-line.md) §3.4）。
 - H2 第 8 步之五，硬预算只算 token 与模型调用次数：截止时间（`agents.runBudget.maxDurationSecs`）与 Work 的活跃时间不再把外部驱动挡在路由之外，交接收窄也不再因它们拒绝。内置驱动照旧由执行循环守截止时间；其余驱动由宿主在截止时间过了时记下停止、取消它的 `stop`，之后交来的回答判 `Cancelled`；Work 的活跃时间照旧由回合租约停下任何驱动（[H 线设计](2026-12-h-line.md) §3.2）。
 - H2 第 8 步之六，模式的解析：`permission::resolve` 取代「不指定就是 `full-access`」。请求先取调用自己的，聊天再取会话设置；默认值按调用方与驱动定（聊天里内置 `full-access`、外部 `auto-accept-edits`，Work 回合一律 `auto-accept-edits`）；新的 config 键 `maxRuntimeMode`（默认 `full-access`）是界限，显式请求高于它就拒绝（`mode_refused`），默认值降到它；profile 上限照旧收窄。驱动跑不了时回退并记 `fallback`：审阅驱动把任何轮次放在 `plan`（有显式检出的非 `plan` 聊天轮次也准入，但回退的候选只在被选中时才跑，不按「eligible_profile」自动接手），内置驱动的 `auto` 回退到 `approval-required`，`mode_unsupported` 与保存 profile 时对上限的报错删掉。交接的后继按前任实际跑的模式显式收窄、两档都不得更宽。更窄的聊天检出改为要求 `plan` 或会询问命令的模式（以前要求只读或写审批）（[H 线设计](2026-12-h-line.md) §3.2）。
+- H2 第 8 步之七，删除聊天的固定检出审阅：聊天的 `plan` 轮次不再要求 Git 检出、不再钉提交，内置驱动用牢笼里的 `read`、`glob`、`grep` 读指定目录现在的样子；`Agent::pinned_review_tools`、`pinned_checkout::snapshot`（只含 `list_files`、`read_file` 的快照）与 profile 可以点名这两个工具的特例删掉，交接给审阅驱动时也不再把工具强制成这两个。Work 的研究回合与外部审阅驱动照旧读固定提交；从审阅驱动交接给聊天里的内置驱动时，后继不钉提交，聊天的交接只在后继钉了提交时才比对，Work 回合的后继仍必须钉前任的提交（[H 线设计](2026-12-h-line.md) §3.7）。第 8 步至此完成，`for_controlled_work` 留到第 9 步。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

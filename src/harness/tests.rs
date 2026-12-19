@@ -1323,9 +1323,10 @@ fn no_checkout(id: &str, version: &str, asks: Asks) -> serde_json::Value {
 }
 
 /// Routing admits each driver by the scope it can enforce and records every
-/// candidate it weighed: the builtin runs a chat turn on the chat route; the
-/// external reviewers need a read-only grant for an explicit Git checkout
-/// and no hard model budget, and are probed only once admitted.
+/// candidate it weighed: the builtin runs a chat turn on the chat route, and
+/// a plan turn on any directory it names; the external reviewers need an
+/// explicit Git checkout and no hard model budget, and are probed only once
+/// admitted.
 #[tokio::test]
 async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
@@ -1341,14 +1342,13 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     ]);
 
     // A read-only review of a directory that is no Git checkout: the builtin
-    // has no baseline to pin, and each reviewer's probe finds no checkout.
+    // reads it as it is now, and each reviewer's probe finds no checkout.
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = routed(dir.path(), false, &[]).candidates(&review).await;
-    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
+    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
     assert_eq!(decision.workspace, Some(root.join("review")));
     assert_eq!(recorded(&decision), [
-        excluded("builtin", CHAT_PLAN, "insufficient_isolation", no_baseline),
+        builtin_admitted(CHAT_PLAN, false, &root.join("review")),
         no_checkout("claude-code", "claude-agent-sdk/0.3.322", CHAT_PLAN),
         no_checkout("codex", "codex-app-server/0.167.2", CHAT_PLAN),
     ]);
@@ -1357,7 +1357,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let unenforceable = "this adapter cannot enforce hard model limits";
     let decision = routed(dir.path(), true, &[]).candidates(&review).await;
     assert_eq!(recorded(&decision), [
-        excluded("builtin", CHAT_PLAN, "insufficient_isolation", no_baseline),
+        builtin_admitted(CHAT_PLAN, false, &root.join("review")),
         excluded("claude-code", CHAT_PLAN, "budget_unenforceable", unenforceable),
         excluded("codex", CHAT_PLAN, "budget_unenforceable", unenforceable),
     ]);
@@ -1493,10 +1493,9 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
         excluded("codex", CHAT, "insufficient_isolation", review_only),
     ]);
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = harness.registry.evaluate(&review, chat_asks(false, Some(unsupported))).await;
     assert_eq!(recorded(&decision), [
-        excluded("builtin", CHAT_PLAN, "insufficient_isolation", no_baseline),
+        builtin_admitted(CHAT_PLAN, false, &root.join("review")),
         excluded("claude-code", CHAT_PLAN, "scope_unavailable", unsupported),
         excluded("codex", CHAT_PLAN, "scope_unavailable", unsupported),
     ]);
@@ -1697,13 +1696,9 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
     ]);
 
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let no_baseline = "the requested checkout has no verifiable Git baseline";
     let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&review).await;
-    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("declared-review"), "eligible_profile"));
-    assert_eq!(recorded(&decision)[1..], [
-        excluded_as("declared-local", local, CHAT_PLAN, "insufficient_isolation", no_baseline),
-        probed("declared-review", reviewer, CHAT_PLAN),
-    ]);
+    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
+    assert_eq!(recorded(&decision)[1..], [probed("declared-local", local, CHAT_PLAN), probed("declared-review", reviewer, CHAT_PLAN)]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
     let harness = routed_over(dir.path(), true, declared(), &[]);
@@ -2071,6 +2066,76 @@ async fn a_handoff_moves_a_turn_from_a_driver_outside_the_daemon_to_the_builtin(
     let sent = serde_json::to_string(&model.requests()).unwrap();
     assert!(sent.contains(REASON), "{sent}");
     assert_eq!(answered_in(&f, "handed").await.0, ["the builtin's review"]);
+}
+
+/// A reviewer pins the checkout it reads; the builtin that takes a chat turn
+/// over from it reads the checkout as it is now, so it pins no commit and
+/// the handoff does not ask it to. Its read finds the edited working copy.
+#[tokio::test]
+async fn a_builtin_taking_over_a_review_reads_the_checkout_as_it_is_now() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let script = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("read-it", "read", serde_json::json!({"path": super::fake::PAGE_PATH})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("read it"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = sessions_with_fake(&fake, model.clone()).await;
+    let (checkout, commit) = committed_checkout(&f);
+    std::fs::write(checkout.join(super::fake::PAGE_PATH), "edited text\n").unwrap();
+    let (agent, prepared) = fake_turn(&f, "taken-over", "review this change", Some(&checkout)).await;
+    let hand_off = async {
+        // The pump records the fake's acceptance on its own time; a handoff
+        // preflighted before that sees the run's cursor move.
+        let attempt = loop {
+            let attempt = attempt_in(&f, "taken-over");
+            if attempt.acknowledged {
+                break attempt;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let action = ControlAction::Handoff { profile_id: "builtin".into(), reason: "the owner moved the review".into() };
+        let receipt = f.harness.control(&attempt.key, &control(&attempt, "take-over", action)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    let turn = agent.run_test_prepared(prepared, vec![ChatContentPart::text("review this change")]);
+    while_paused(&fake, turn, hand_off).await.unwrap();
+
+    let last = attempt_in(&f, "taken-over");
+    let first = f.harness.ledger().attempt(last.previous.as_ref().unwrap()).unwrap().unwrap();
+    assert_eq!((first.decision.selected.as_deref(), first.scope.checkout_revision.as_deref()), (Some("fake"), Some(commit.as_str())));
+    assert_eq!((last.decision.selected.as_deref(), last.phase, last.scope.checkout_revision.as_deref()), (Some("builtin"), AttemptPhase::Settled, None));
+    assert_eq!(last.scope.mode.interaction, InteractionMode::Plan);
+    let read = serde_json::to_string(&model.requests()[1].messages).unwrap();
+    assert!(read.contains("edited text") && !read.contains("pinned text"), "{read}");
+}
+
+/// A plan chat turn on a directory it names reads it through the jail's own
+/// read tools, Git checkout or not.
+#[tokio::test]
+async fn a_plan_turn_reads_a_directory_it_names() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "what do the notes say?";
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("read-notes", "read", serde_json::json!({"path": "todo.txt"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("they say to water the plants"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let notes = f._dir.path().join("workspace/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("todo.txt"), "water the plants\n").unwrap();
+    let session = f.sessions.try_create_session("reading").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("notes".into()), ..Default::default() });
+    session.run_test_prepared(prepared, parts).await.unwrap();
+
+    let attempt = f.harness.ledger().current(&f.runs.list_runs(1).unwrap()[0].run_id).unwrap().unwrap();
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.phase, attempt.scope.checkout_revision.as_deref()), (Some("builtin"), AttemptPhase::Settled, None));
+    let read = serde_json::to_string(&model.requests()[1].messages).unwrap();
+    assert!(read.contains("water the plants"), "{read}");
 }
 
 /// Withdraws the owner's message `unrelated` of another session, which moves

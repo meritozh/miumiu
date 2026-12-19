@@ -102,11 +102,7 @@ impl AttemptCoordinator {
                 .tools
                 .snapshot(FeatureScopeId::GLOBAL, &components.features);
             ensure!(
-                names.len() <= 128
-                    && names.iter().all(|n| active.get(n).is_some()
-                        || profile.interaction_mode == InteractionMode::Plan
-                            && self.registry.read_feature
-                            && matches!(n.as_str(), "list_files" | "read_file")),
+                names.len() <= 128 && names.iter().all(|n| active.get(n).is_some()),
                 "profile references a tool outside the installed grant"
             );
         }
@@ -220,7 +216,7 @@ impl Admission<'_> {
         if pinned {
             return Ok(());
         }
-        if plan && selection.workspace.is_some() && a.pinned_checkout.is_none() {
+        if plan && req.is_work && selection.workspace.is_some() && a.pinned_checkout.is_none() {
             return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
         }
         // At full access nothing asks before a command, which may act
