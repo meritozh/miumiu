@@ -2107,7 +2107,7 @@ async fn replay_chat_receipt(
 
 /// Streams one chat turn: its own events, and the approvals that wait for
 /// the owner in its session (`approvals`, the session being their root)
-/// while it runs.
+/// while it runs. The notices queued when the turn ends are sent before it.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_chat_sse<F>(
     turn: F,
@@ -2133,6 +2133,23 @@ pub(super) async fn drive_chat_sse<F>(
 
         loop {
             tokio::select! {
+                // Approval notices go first: one queued when the turn ends
+                // (its own approval, answered just before) still reaches the
+                // client ahead of `done` or the error, after which it stops
+                // reading.
+                biased;
+                event = next_approval(&mut approvals), if approvals.is_some() => {
+                    match event {
+                        Ok(event) if event.root_session_id() == session_id => {
+                            forward_sse(&tx, &mut client_connected, approval_sse(event)).await;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(request_id, session_id, "chat stream missed {n} approval notices");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => approvals = None,
+                    }
+                }
                 outcome = &mut result, if !turn_completed => {
                     let result = outcome.expect("tracked turn completed");
                     turn_completed = true;
@@ -2147,18 +2164,6 @@ pub(super) async fn drive_chat_sse<F>(
                 }
                 _ = tokio::time::sleep(Duration::from_secs(SSE_HEARTBEAT_INTERVAL_SECS)), if client_connected => {
                     forward_sse(&tx, &mut client_connected, Event::default().data("")).await;
-                }
-                event = next_approval(&mut approvals), if approvals.is_some() => {
-                    match event {
-                        Ok(event) if event.root_session_id() == session_id => {
-                            forward_sse(&tx, &mut client_connected, approval_sse(event)).await;
-                        }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(request_id, session_id, "chat stream missed {n} approval notices");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => approvals = None,
-                    }
                 }
                 event = subscriber.recv(), if agent_events_open => {
                     match event {

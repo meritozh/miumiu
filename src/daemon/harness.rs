@@ -770,7 +770,8 @@ mod tests {
 
     /// A chat stream carries, while its turn runs, the requests that wait for
     /// the owner in its session and their answers, and none of another
-    /// session's; the client reads them as approval events.
+    /// session's; the client reads them as approval events. An answer given
+    /// just before the turn ends still arrives ahead of its end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chat_stream_carries_its_sessions_approvals_while_its_turn_runs() {
         use crate::agent::types::AgentEvent;
@@ -794,7 +795,6 @@ mod tests {
                     let control_revision = ledger.current(&key.run_id)?.unwrap().control_revision;
                     let action = ControlAction::Decide { approval_id: "call-here".into(), action_digest: "digest".into(), decision: ApprovalDecision::Accept };
                     ledger.control(&key, &ControlCommand { command_id: "accept".into(), control_revision, action })?;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
                     sender.send(AgentEvent::Done { stop_reason: crate::llm::types::StopReason::Stop, usage: Default::default() })?;
                     Ok(())
                 };
