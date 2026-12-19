@@ -25,6 +25,8 @@ pub(crate) struct Consent {
     /// The attempt's round grants its own project shell, which then runs
     /// without asking.
     pub round_shell: bool,
+    /// The owner accepted this very request for the rest of the session.
+    pub session: bool,
 }
 
 /// Whether a tool of `effect` runs at any mode without asking: it only
@@ -52,7 +54,7 @@ pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, co
     if never_asks(effect) || mode.runtime == RuntimeMode::FullAccess {
         return Gate::Allow;
     }
-    if consent.round_shell && is_project_shell(effect) {
+    if consent.round_shell && is_project_shell(effect) || consent.session {
         return Gate::Allow;
     }
     // The jail already keeps an edit's canonical path inside the workspace.
@@ -119,7 +121,7 @@ mod tests {
         let shell = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command) };
         let command = effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command);
         let edit = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::IdempotentWrite, ApprovalClass::WorkspaceEdit) };
-        let granted = Consent { round_shell: true };
+        let granted = Consent { round_shell: true, session: false };
         for runtime in [Required, Edits, Auto] {
             let at = mode(runtime, InteractionMode::Default);
             assert_eq!(builtin_gate(&shell, &at, granted), Gate::Allow, "{runtime:?}");
@@ -128,5 +130,19 @@ mod tests {
         }
         assert_eq!(builtin_gate(&edit, &mode(Required, InteractionMode::Default), granted), Gate::Ask);
         assert_eq!(builtin_gate(&shell, &mode(Edits, InteractionMode::Plan), granted), Gate::Refuse);
+    }
+
+    /// A request the owner accepted for the rest of the session runs without
+    /// asking at any mode but plan, which still refuses it.
+    #[test]
+    fn a_request_accepted_for_the_session_no_longer_asks() {
+        let accepted = Consent { session: true, ..Consent::default() };
+        for approval in [ApprovalClass::Command, ApprovalClass::WorkspaceEdit] {
+            let effect = effect(EffectClass::NonIdempotentWrite, approval);
+            let asking = mode(RuntimeMode::ApprovalRequired, InteractionMode::Default);
+            assert_eq!(builtin_gate(&effect, &asking, Consent::default()), Gate::Ask, "{approval:?}");
+            assert_eq!(builtin_gate(&effect, &asking, accepted), Gate::Allow, "{approval:?}");
+            assert_eq!(builtin_gate(&effect, &mode(RuntimeMode::FullAccess, InteractionMode::Plan), accepted), Gate::Refuse, "{approval:?}");
+        }
     }
 }

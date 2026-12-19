@@ -130,6 +130,7 @@
 - H2 第 7d 步，删除图里已无入口的约束（v5 之内）：图运行上下文的 `constraints`、`constraint_revision`、`constraint_sources`，交给规划器的上下文里的 `constraints`、`constraint_revision` 与图计划的 `constraint_revision` 删掉，规划提示词不再带约束；重规划时按约束版本丢弃提案的分支随之删除（版本没有写者，走不到），`ReplanDiscarded` 事件仍记被重启打断的证据检查。唯一的入口 `POST /graph/runs/{id}/constraints` 在 1a 已删；Work 自己的约束不受影响。第 7 步至此完成（[H 线设计](2026-12-h-line.md) §7.4）。
 - H2 第 8 步之一，内置驱动的闸门：`harness/permission.rs` 的 `builtin_gate` 按工具的审批类别与尝试的模式决定放行、询问还是拒绝，取代「`approval-required` 时每个写操作都问」；内置驱动加上 `auto-accept-edits`（编辑直接执行、命令询问），`child` 与 `internal` 的工具在任何模式下都不问。`plan` 的尝试只看得到不会询问的工具。聊天轮次在会询问的模式下照常用会话的工具快照（以前只有文件工具），由闸门决定问什么；Work 回合在 `plan` 与会询问的模式下仍用 `for_controlled_work`（[H 线设计](2026-12-h-line.md) §3.3）。
 - H2 第 8 步之二，Work 的长期同意（O1）：授权含 `ExecuteShell` 的 Work，回合在自己 worktree 里的 shell 不再询问（回合主人的 `limits` 报告 `standing_shell`，闸门按 Work 授权的分类认出这个 shell）。Work 回合藏不藏图叶子与委派子轮次改由闸门决定：闸门会对回合的某个工具询问时仍用 `for_controlled_work`，都放行时（`auto-accept-edits` 下的编码 Work）回合看到全部工具（[H 线设计](2026-12-h-line.md) §3.3、§3.7）。
+- H2 第 8 步之三，审批的另两个回答：`acceptForSession` 放行并在同一次提交里写下会话授权（`grant/{会话}/{对象}`，对象是工具名加实际输入的摘要），之后本会话同一对象不再询问、仍按固定的目标执行，清除会话时删掉；`cancel` 拒绝并停下提问的尝试。两者以前报「not supported yet」（[H 线设计](2026-12-h-line.md) §3.3、§3.4）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
 

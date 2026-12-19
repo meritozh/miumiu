@@ -208,19 +208,19 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
 }
 
 /// The owner answers an approval with a decision, and the attempt keeps the
-/// answer with what was asked. Until the ledger keeps session grants and
-/// cancels along with a denial, it takes only accept and decline; the two
-/// others are refused and change nothing.
+/// answer with what was asked. Accepting for the session also keeps the
+/// owner's consent to the subject for the session; cancelling declines and
+/// stops the attempt. Forgetting the session drops its consents.
 #[test]
-fn an_approval_takes_an_accept_or_a_decline() {
+fn an_approval_takes_each_decision() {
     let env = HarnessEnv::new();
     let ledger = AttemptLedger::new(env.state.clone(), None);
     let run = run_ctx("run-decide", "sess-decide");
     let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
     let a = ledger.accepted(&a.key, None).unwrap();
     let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
-    for id in ["ap-1", "ap-2"] {
-        let request = ApprovalRequest { id, digest: "dig", kind: RequestKind::Command, subject: "shell:abc", description: "run a command", expires_at_ms };
+    for (id, subject) in [("ap-1", "shell:abc"), ("ap-2", "shell:abc"), ("ap-3", "write:def"), ("ap-4", "shell:ghi")] {
+        let request = ApprovalRequest { id, digest: "dig", kind: RequestKind::Command, subject, description: "run a command", expires_at_ms };
         ledger.request_approval(&a.key, &request).unwrap();
     }
     let decide = |command: &str, id: &str, decision| {
@@ -229,11 +229,6 @@ fn an_approval_takes_an_accept_or_a_decline() {
         ledger.control(&a.key, &ControlCommand { command_id: command.into(), control_revision, action })
     };
     let approval = |id: &str| ledger.current(&run.run_id).unwrap().unwrap().approvals.into_iter().find(|g| g.approval_id == id).unwrap();
-    for (decision, name) in [(ApprovalDecision::AcceptForSession, "acceptForSession"), (ApprovalDecision::Cancel, "cancel")] {
-        let refused = decide(name, "ap-1", decision).unwrap_err().to_string();
-        assert_eq!(refused, format!("approval decision \"{name}\" is not supported yet"));
-    }
-    assert_eq!((approval("ap-1").phase, approval("ap-1").decision), (ApprovalPhase::Pending, None));
 
     assert_eq!(decide("decline", "ap-1", ApprovalDecision::Decline).unwrap().status, ControlStatus::Accepted);
     assert_eq!(decide("accept", "ap-2", ApprovalDecision::Accept).unwrap().status, ControlStatus::Accepted);
@@ -241,6 +236,24 @@ fn an_approval_takes_an_accept_or_a_decline() {
     assert_eq!((declined.phase, declined.decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Decline)));
     assert_eq!((accepted.phase, accepted.decision), (ApprovalPhase::Approved, Some(ApprovalDecision::Accept)));
     assert_eq!((accepted.kind, accepted.subject.as_str()), (RequestKind::Command, "shell:abc"));
+    assert!(!ledger.session_consents("sess-decide", "shell:abc").unwrap(), "a single accept is no consent for the session");
+
+    assert_eq!(decide("for-session", "ap-3", ApprovalDecision::AcceptForSession).unwrap().status, ControlStatus::Accepted);
+    let for_session = approval("ap-3");
+    assert_eq!((for_session.phase, for_session.decision), (ApprovalPhase::Approved, Some(ApprovalDecision::AcceptForSession)));
+    assert!(ledger.session_consents("sess-decide", "write:def").unwrap());
+    assert!(!ledger.session_consents("sess-decide", "shell:abc").unwrap() && !ledger.session_consents("another", "write:def").unwrap());
+
+    let receipt = decide("cancel", "ap-4", ApprovalDecision::Cancel).unwrap();
+    assert_eq!((receipt.status, receipt.phase), (ControlStatus::Accepted, AttemptPhase::Stopping));
+    let cancelled = approval("ap-4");
+    assert_eq!((cancelled.phase, cancelled.decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Cancel)));
+    let stopping = ledger.current(&run.run_id).unwrap().unwrap();
+    assert!(stopping.stop_requested);
+    assert_eq!(approval("ap-3").phase, ApprovalPhase::Invalidated, "a stopping attempt leaves no approval open");
+
+    ledger.forget_session("sess-decide").unwrap();
+    assert!(!ledger.session_consents("sess-decide", "write:def").unwrap(), "forgetting the session drops its consents");
 
     // On the wire a decision is one control; approve and deny are gone.
     let decided = serde_json::json!({"kind": "decide", "approval_id": "ap-1", "action_digest": "dig", "decision": "acceptForSession"});
@@ -978,6 +991,90 @@ async fn an_approval_required_turn_writes_once_the_owner_accepts() {
         (answered.phase, answered.decision, answered.kind, answered.subject.as_str()),
         (ApprovalPhase::Released, Some(ApprovalDecision::Accept), RequestKind::FileChange, pending.subject.as_str())
     );
+}
+
+/// The owner's acceptance for the session covers the same request in later
+/// turns of the session: the same command in the same workspace runs
+/// without asking, while the same command in another workspace is another
+/// subject and asks again.
+#[cfg(feature = "feature-shell")]
+#[tokio::test]
+async fn a_command_accepted_for_the_session_runs_again_without_asking() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "append to the log";
+    let append = || serde_json::json!({"command": "printf x >> log.txt"});
+    let turn = |id: &str| vec![
+        vec![MockStreamEvent::tool_call(id, "shell", append()), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("appended"), MockStreamEvent::final_response_with_default_usage()],
+    ];
+    let model = MockModel::from_stream_turns(["first", "again", "elsewhere"].into_iter().flat_map(turn));
+    let f = chat_sessions(Arc::new(model)).await;
+    let workspace = f._dir.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("sub")).unwrap();
+    let session = f.sessions.try_create_session("consenting").await.unwrap();
+    let run_turn = |selection: HarnessSelection| {
+        let parts = vec![ChatContentPart::text(ASKED)];
+        let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+        prepared.bind_harness(selection);
+        Box::pin(session.run_test_prepared(prepared, parts))
+    };
+    let asking = HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+    let within = std::time::Duration::from_secs(30);
+
+    let answer = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::AcceptForSession).await, ControlStatus::Accepted);
+        pending
+    };
+    let (first, accepted) = tokio::time::timeout(within, async { tokio::join!(run_turn(asking.clone()), answer) }).await.expect("the first command runs once accepted");
+    first.unwrap();
+    tokio::time::timeout(within, run_turn(asking.clone())).await.expect("the same command no longer waits").unwrap();
+    assert_eq!(std::fs::read_to_string(workspace.join("log.txt")).unwrap(), "xx");
+    let again = f.harness.ledger().current(&f.runs.list_runs(1).unwrap()[0].run_id).unwrap().unwrap();
+    assert!(again.approvals.is_empty(), "{:?}", again.approvals);
+
+    let elsewhere = HarnessSelection { workspace: Some("sub".into()), ..asking };
+    let decline = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::Decline).await, ControlStatus::Accepted);
+        pending
+    };
+    let (third, asked) = tokio::time::timeout(within, async { tokio::join!(run_turn(elsewhere), decline) }).await.expect("the command elsewhere asks again");
+    third.unwrap();
+    assert_ne!(asked.subject, accepted.subject);
+    assert!(!workspace.join("sub/log.txt").exists());
+}
+
+/// Cancelling an approval declines it and stops the turn that asked: the
+/// write never runs and the attempt ends cancelled.
+#[tokio::test]
+async fn cancelling_an_approval_stops_its_turn() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "write the note";
+    let write = serde_json::json!({"path": "note.txt", "content": "never"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("write-note", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("written"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let session = f.sessions.try_create_session("cancelling").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() });
+    let cancel = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::Cancel).await, ControlStatus::Accepted);
+        (attempt.key, pending)
+    };
+    let both = async { tokio::join!(Box::pin(session.run_test_prepared(prepared, parts)), cancel) };
+    let (turn, (key, pending)) = tokio::time::timeout(std::time::Duration::from_secs(30), both).await.expect("the cancel stops the turn");
+    assert!(turn.is_err(), "a cancelled turn ends in error");
+
+    assert!(!f._dir.path().join("workspace/note.txt").exists());
+    let attempt = f.harness.ledger().attempt(&key).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Cancelled);
+    let answered = attempt.approvals.iter().find(|a| a.approval_id == pending.approval_id).unwrap();
+    assert_eq!((answered.phase, answered.decision), (ApprovalPhase::Denied, Some(ApprovalDecision::Cancel)));
 }
 
 /// A builtin chat turn at auto-accept-edits writes in its workspace at once

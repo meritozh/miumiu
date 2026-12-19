@@ -121,10 +121,13 @@ impl NativeAttempt {
             Ok((identity(&effective)?, description, handler, subject))
         };
         let (digest, description, handler, subject) = capture()?;
-        if !ask {
+        // What the owner accepted for the rest of the session runs on its
+        // pinned target without asking again.
+        let consent = Consent { session: ask && self.ledger.session_consents(&record.session_id, &subject)?, ..self.consent };
+        if builtin_gate(&tool.effect, &self.grant.mode, consent) == Gate::Allow {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest))
                 .await?;
-            return Ok(None);
+            return Ok(handler);
         }
         let expires = chrono::Utc::now().timestamp_millis() + 300_000;
         let description = description

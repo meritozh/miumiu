@@ -144,7 +144,7 @@ impl HarnessDriver for BuiltinDriver {
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
         let plan = grant.mode.interaction == InteractionMode::Plan;
-        let consent = Consent { round_shell: req.round.as_ref().is_some_and(|r| r.owner.limits().standing_shell) };
+        let consent = Consent { round_shell: req.round.as_ref().is_some_and(|r| r.owner.limits().standing_shell), session: false };
         let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
         let tools = match (&req.round, pinned) {
             (Some(round), Some((path, revision))) => {

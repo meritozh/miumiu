@@ -118,7 +118,8 @@ impl AttemptLedger {
     /// Drops what the ledger keeps of a purged session's content: the answer
     /// texts of its attempts (a blob another session's attempt still names is
     /// kept, since blobs are shared by digest), the projections still to
-    /// replay into it, and its last-success pointer. Attempt records stay.
+    /// replay into it, its last-success pointer and what the owner accepted
+    /// for the rest of it. Attempt records stay.
     pub fn forget_session(&self, session: &str) -> Result<()> {
         let attempts: Vec<AttemptRecord> = self.index("attempt/")?;
         let (purged, kept): (Vec<_>, Vec<_>) = attempts.into_iter().partition(|a| a.session_id == session);
@@ -131,6 +132,15 @@ impl AttemptLedger {
             .collect();
         names.extend(purged.iter().map(|a| format!("projection/{}", a.key.attempt_id)));
         names.insert(format!("last_success/{}", hash(session)));
+        let mut after = None;
+        loop {
+            let page = self.state.scan_page_after(NS, &session_grants(session), after.as_deref(), 64, 256)?;
+            names.extend(page.entries.into_iter().map(|entry| String::from_utf8_lossy(&entry.key).into_owned()));
+            after = page.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
         let mut deletes = Vec::new();
         for name in names {
             if self.state.get(NS, &name)?.is_some() {

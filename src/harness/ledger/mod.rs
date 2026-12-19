@@ -420,6 +420,17 @@ impl AttemptRecord {
         Ok(())
     }
 
+    /// Asks the running attempt to stop: no handoff, and no approval left
+    /// open.
+    fn request_stop(&mut self) {
+        self.handoff = None;
+        if self.phase != AttemptPhase::NeedsReconciliation {
+            self.phase = AttemptPhase::Stopping;
+        }
+        self.stop_requested = true;
+        self.invalidate_approvals();
+    }
+
     fn invalidate_approvals(&mut self) {
         for approval in &mut self.approvals {
             if matches!(approval.phase, ApprovalPhase::Pending | ApprovalPhase::Approved) {
@@ -499,6 +510,24 @@ fn event_prefix(run: &str) -> String {
 }
 fn action_key(key: &AttemptKey, action_id: &str) -> String {
     format!("action/{}/{}", hash(&key.attempt_id), hash(action_id))
+}
+fn session_grants(session: &str) -> String {
+    format!("grant/{}/", hash(session))
+}
+/// Where the owner's consent to `subject` for the rest of `session` is kept.
+/// The session is the root of its chain of child sessions.
+fn session_grant(session: &str, subject: &str) -> String {
+    format!("{}{}", session_grants(session), hash(subject))
+}
+
+/// The owner accepted a request about `subject` for the rest of the session.
+#[derive(Serialize, Deserialize)]
+struct SessionGrant {
+    subject: String,
+    /// The attempt and approval the owner answered.
+    attempt: AttemptKey,
+    approval_id: String,
+    at_ms: i64,
 }
 
 struct Transaction<'a> {
@@ -990,6 +1019,12 @@ impl AttemptLedger {
         })
     }
 
+    /// Whether the owner accepted requests about `subject` for the rest of
+    /// `session`.
+    pub(crate) fn session_consents(&self, session: &str, subject: &str) -> Result<bool> {
+        Ok(self.state.get(NS, session_grant(session, subject))?.is_some())
+    }
+
     pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
         self.transaction(&key.run_id, None, |tx| {
             let a = tx.current_mut(key)?;
@@ -1075,12 +1110,7 @@ impl AttemptLedger {
                 if (a.phase.is_terminal() || a.phase == AttemptPhase::Stopping) && a.handoff.is_none() {
                     return Ok(ControlStatus::AlreadyResolved);
                 }
-                a.handoff = None;
-                if a.phase != AttemptPhase::NeedsReconciliation {
-                    a.phase = AttemptPhase::Stopping;
-                }
-                a.stop_requested = true;
-                a.invalidate_approvals();
+                a.request_stop();
             }
             ControlAction::Handoff { profile_id, reason } => {
                 bounded_id(profile_id)?;
@@ -1100,16 +1130,6 @@ impl AttemptLedger {
                 }
             }
             ControlAction::Decide { approval_id, action_digest, decision } => {
-                let phase = match decision {
-                    ApprovalDecision::Accept => ApprovalPhase::Approved,
-                    ApprovalDecision::Decline => ApprovalPhase::Denied,
-                    // Both need what this ledger does not keep yet: a grant
-                    // for the session, or the attempt's cancellation along
-                    // with the denial.
-                    ApprovalDecision::AcceptForSession | ApprovalDecision::Cancel => {
-                        bail!("approval decision {} is not supported yet", serde_json::to_value(decision)?)
-                    }
-                };
                 if a.phase != AttemptPhase::Running {
                     return Ok(ControlStatus::Blocked);
                 }
@@ -1122,8 +1142,22 @@ impl AttemptLedger {
                 if g.phase != ApprovalPhase::Pending {
                     return Ok(ControlStatus::AlreadyResolved);
                 }
-                g.phase = phase;
                 g.decision = Some(*decision);
+                g.phase = match decision {
+                    ApprovalDecision::Accept | ApprovalDecision::AcceptForSession => ApprovalPhase::Approved,
+                    ApprovalDecision::Decline | ApprovalDecision::Cancel => ApprovalPhase::Denied,
+                };
+                let subject = g.subject.clone();
+                match decision {
+                    ApprovalDecision::AcceptForSession => {
+                        let grant = SessionGrant { subject, attempt: key.clone(), approval_id: approval_id.clone(), at_ms: now() };
+                        let name = session_grant(&a.session_id, &grant.subject);
+                        let revision = self.state.get(NS, &name)?.map_or(0, |row| row.revision);
+                        tx.writes.push(put(name, &grant, revision)?);
+                    }
+                    ApprovalDecision::Cancel => a.request_stop(),
+                    ApprovalDecision::Accept | ApprovalDecision::Decline => {}
+                }
             }
             ControlAction::Reconcile { outcome, evidence, actor } => {
                 bounded_id(actor)?;
