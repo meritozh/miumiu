@@ -2461,6 +2461,42 @@ async fn an_answer_for_a_turn_undone_meanwhile_ends_its_run_failed() {
     assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Failed, Some(SHOWN.to_owned())));
 }
 
+/// A run given up again after a restart keeps the notice of the first time:
+/// the wrap-up of the first was cut off after its notice, and the next start
+/// gives the run up for another reason. The second notice is not written,
+/// so it cannot conflict with the first; the run record still fails with
+/// the last reason, the projection is acknowledged and the turn closes.
+#[tokio::test]
+async fn a_run_given_up_again_after_a_restart_keeps_its_first_notice() {
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("given-up-twice").await;
+    let run = attempt.key.run_id.clone();
+    put_back_run_record(&f, &run, record);
+    let writer = f.runs.get_run(&run).unwrap().unwrap().context().clone();
+    f.harness.ledger().plant_unprojectable_notice(&f.context, &writer, &attempt, "an earlier error").await.unwrap();
+    assert!(f.context.runtime.commit_session_undo("given-up-twice", &run).await.unwrap());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(turn_end_of(&f.context, "given-up-twice", &run).await, None);
+
+    restarted.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+    assert_eq!(turn_end_of(&f.context, "given-up-twice", &run).await, Some(TurnStatus::Failed));
+    let shown = "the answer could not be shown: original turn withdrawn";
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(shown.to_owned())));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    let mut notices = 0;
+    let mut cursor = 0;
+    loop {
+        let page = f.context.history("given-up-twice", cursor, 100).await.unwrap();
+        notices += page.entries.iter().filter(|h| h.history.as_ref().is_some_and(|h| h.event_id.ends_with(":unprojectable"))).count();
+        match page.next_sequence {
+            Some(next) => cursor = next,
+            None => break,
+        }
+    }
+    assert_eq!(notices, 1);
+}
+
 /// A round's attempt is its round's owner's to project: the walk after a
 /// restart still ends its turn with the attempt's outcome, and handed to the
 /// projection retry it is left alone, its projection pending for the owner

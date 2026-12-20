@@ -224,6 +224,28 @@ impl ContextCoordinator {
             .await
     }
 
+    /// [`Self::append`], unless a record was already appended under
+    /// `event_id`, whatever it held: for a note whose wording may differ
+    /// between tries (it quotes an error), the first one stands. Returns
+    /// whether it appended.
+    pub(crate) async fn append_first(
+        &self,
+        run: &RunContext,
+        event_id: String,
+        kind: HistoryKind,
+        payload: Value,
+    ) -> anyhow::Result<bool> {
+        let operation = operation_id(&event_id);
+        let recorded = self
+            .call(self.access(Some(run), Actor::System), move |store| store.operation_receipt(operation))
+            .await?;
+        if recorded.is_some() {
+            return Ok(false);
+        }
+        self.append(run, event_id, kind, payload).await?;
+        Ok(true)
+    }
+
     /// Appends a standalone notice that is a whole turn by itself.
     #[cfg(test)]
     pub(crate) async fn append_once(

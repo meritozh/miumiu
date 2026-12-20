@@ -353,8 +353,10 @@ impl AttemptLedger {
     /// fails before the acknowledgement: a crash in between leaves the
     /// projection pending, so the next start tries the attempt again, where
     /// acknowledging first would let its walk close the turn with the
-    /// attempt's own outcome. A turn that is no longer open takes neither the
-    /// notice nor a close.
+    /// attempt's own outcome. That start may give the run up for another
+    /// reason (the last error's text differs): the turn keeps the first
+    /// notice, and the run record takes the last reason. A turn that is no
+    /// longer open takes neither the notice nor a close.
     pub(crate) async fn abandon_projection(
         &self,
         runs: &RunEngine,
@@ -375,8 +377,7 @@ impl AttemptLedger {
             // The startup walk left the answer's message to this projection.
             ctx.interrupt_message(&run, &answer_message(key), "the answer could not be shown").await?;
             let notice = AgentEvent::Error { message: message.clone() };
-            let event_id = format!("{}:harness:{}:unprojectable", key.run_id, key.attempt_id);
-            ctx.append(&run, event_id, HistoryKind::Notice, serde_json::to_value(&notice)?).await?;
+            ctx.append_first(&run, unprojectable_notice(key), HistoryKind::Notice, serde_json::to_value(&notice)?).await?;
         }
         if record.is_some() {
             runs.project_harness_outcome(&key.run_id, RunStatus::Failed, terminal_ts(a), Some(&message)).await?;
@@ -446,6 +447,12 @@ fn answer_message(key: &AttemptKey) -> String {
     format!("{}:harness:{}:assistant", key.run_id, key.attempt_id)
 }
 
+/// The event id of the notice that the outcome of attempt `key` cannot be
+/// shown.
+fn unprojectable_notice(key: &AttemptKey) -> String {
+    format!("{}:harness:{}:unprojectable", key.run_id, key.attempt_id)
+}
+
 /// The records an answer projection of `a` cites: the attempt's sources and
 /// the record that opened its turn (`prior`).
 fn answer_sources(a: &AttemptRecord, prior: &ConversationTurnRecord) -> Vec<RecordPin> {
@@ -504,6 +511,15 @@ impl AttemptLedger {
     pub(crate) async fn plant_cut_off_answer(&self, ctx: &ContextCoordinator, run: &RunContext, a: &AttemptRecord, answer: &str) -> Result<()> {
         let prior = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("original turn is unavailable")?;
         write_answer_body(ctx, run, &answer_message(&a.key), answer, &answer_sources(a, &prior)).await
+    }
+
+    /// Writes the notice that the answer of the decided attempt `a` cannot be
+    /// shown, for `reason`, as a run given up whose wrap-up was cut off after
+    /// its notice leaves it.
+    pub(crate) async fn plant_unprojectable_notice(&self, ctx: &ContextCoordinator, run: &RunContext, a: &AttemptRecord, reason: &str) -> Result<()> {
+        let notice = AgentEvent::Error { message: format!("the answer could not be shown: {reason}") };
+        ctx.append(run, unprojectable_notice(&a.key), HistoryKind::Notice, serde_json::to_value(&notice)?).await?;
+        Ok(())
     }
 }
 
