@@ -772,12 +772,14 @@ impl AttemptCoordinator {
     }
 
     /// Projects the outcome of the decided attempt `key` and ends its turn
-    /// (`project_control`). A projection that fails goes to the projection
-    /// retry, which ends the turn later; the error still reaches the caller.
+    /// (`project_control`). One that fails goes to the projection retry,
+    /// which ends the turn later, whether it failed before the projection's
+    /// acknowledgement or at the close after it; the error still reaches the
+    /// caller.
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
         let projected = self.project_decided(key).await;
         if projected.is_err() {
-            self.retry_projection(key);
+            self.projections.hand(key);
         }
         projected
     }

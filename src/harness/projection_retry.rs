@@ -2,9 +2,10 @@
 //!
 //! A decided attempt's outcome reaches its run through a projection: the
 //! answer or terminal event into the turn, the status into the run record,
-//! then the turn closes. One that fails leaves the turn open (a startup walk
-//! leaves it open too), and the projection retry is its owner until the turn
-//! closes. It holds only what this process handed it, never scans for
+//! the acknowledgement, then the turn closes. One that fails leaves the turn
+//! open (a startup walk leaves it open too), and the projection retry is its
+//! owner until the turn closes, the close after the acknowledgement
+//! included. It holds only what this process handed it, never scans for
 //! pending projections: between `ledger.finish` and its acknowledgement a
 //! live call's projection is pending too, and is the call's own.
 use super::{
@@ -56,7 +57,7 @@ fn backoff(failed: u32) -> Duration {
 impl ProjectionRetry {
     /// Takes the projection of `key`, first tried `FIRST` from now; one
     /// already held keeps its place.
-    fn hand(&self, key: &AttemptKey) {
+    pub(super) fn hand(&self, key: &AttemptKey) {
         let mut due = self.due.lock().unwrap();
         due.entry(key.attempt_id.clone()).or_insert_with(|| Retry {
             key: key.clone(),
@@ -86,7 +87,8 @@ impl AttemptCoordinator {
     /// Hands the projection retry the outcome of the decided attempt `key`
     /// while the harness still owes its run that outcome; an attempt whose
     /// projection was acknowledged, that is not decided, or whose round's
-    /// owner projects it, stays out.
+    /// owner projects it, stays out. A live call closes its turn before it
+    /// acknowledges, so its acknowledged attempt has no turn left to close.
     pub(crate) fn retry_projection(&self, key: &AttemptKey) {
         match self.ledger().owed_projection(key) {
             Ok(None) => {}
@@ -159,19 +161,20 @@ impl AttemptCoordinator {
         }
     }
 
-    /// Projects the outcome of `key` and ends its turn, while the harness
-    /// still owes the run that outcome.
+    /// Projects the outcome of `key` and ends its turn, while its run is the
+    /// harness's to end; one already projected only has its turn closed.
     async fn project_owed(&self, key: &AttemptKey) -> Result<()> {
-        if self.ledger().owed_projection(key)?.is_none() {
+        if self.ledger().decided_for_harness(key)?.is_none() {
             return Ok(());
         }
         self.project_decided(key).await
     }
 
     /// Ends the run of `key` without its outcome, for `reason`, while the
-    /// harness still owes the run that outcome.
+    /// harness still owes the run that outcome; one whose run already ended
+    /// (this ended it, and only the close failed) only has its turn closed.
     async fn abandon_owed(&self, key: &AttemptKey, reason: &str) -> Result<()> {
-        let Some(attempt) = self.ledger().owed_projection(key)? else { return Ok(()) };
+        let Some(attempt) = self.ledger().owed_projection(key)? else { return self.project_owed(key).await };
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
         self.ledger().abandon_projection(&RunEngine::new(self.store.clone()), &context, &attempt, reason).await
     }

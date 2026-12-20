@@ -49,13 +49,19 @@ impl AttemptLedger {
     }
 
     /// The run's current attempt `key` while it is decided and the harness
-    /// still owes its run the outcome; `None` once that projection was
-    /// acknowledged, while the attempt is undecided, after a later attempt
-    /// took its run (its dispatch dropped this projection), or when a
-    /// round's owner takes the projection.
+    /// ends its run; `None` while it is undecided, after a later attempt
+    /// took its run, or when it is bound to a round, whose owner ends it.
+    pub(crate) fn decided_for_harness(&self, key: &AttemptKey) -> Result<Option<AttemptRecord>> {
+        Ok(self
+            .current(&key.run_id)?
+            .filter(|a| a.key == *key && a.phase.is_terminal() && a.handoff.is_none() && a.work.is_none()))
+    }
+
+    /// `decided_for_harness`, while the harness still owes the run its
+    /// outcome; `None` once that projection was acknowledged (a later
+    /// attempt's dispatch also drops it).
     pub(crate) fn owed_projection(&self, key: &AttemptKey) -> Result<Option<AttemptRecord>> {
-        let current = self.current(&key.run_id)?.filter(|a| a.key == *key && a.phase.is_terminal() && a.handoff.is_none());
-        let Some(attempt) = current else { return Ok(None) };
+        let Some(attempt) = self.decided_for_harness(key)? else { return Ok(None) };
         Ok(self.owes_projection(&attempt)?.then_some(attempt))
     }
 
@@ -335,6 +341,12 @@ impl AttemptLedger {
         ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")
     }
 
+    /// Brings the decided attempt `key`'s outcome into its run and ends the
+    /// run's turn: replays a projection still pending and hands a round's
+    /// attempt to its owner, then closes the turn. The close follows the
+    /// acknowledgement, so an attempt whose projection is already
+    /// acknowledged may still have its turn open (a close that failed after
+    /// it): that turn closes now too.
     pub(crate) async fn project_control(
         &self,
         runs: &RunEngine,
@@ -344,12 +356,11 @@ impl AttemptLedger {
     ) -> Result<()> {
         let current = self.current(&key.run_id)?.context("attempt missing")?;
         ensure!(current.key == *key && current.phase.is_terminal(), "attempt is not settled");
-        if self.state.get(NS, format!("projection/{}", key.attempt_id))?.is_none() {
-            return Ok(());
-        }
-        self.replay_one(runs, context, &current).await?;
-        if current.work.is_some() {
-            rounds.context("Work owner unavailable; projection remains pending")?.reconcile(self, &current).await?;
+        if self.state.get(NS, format!("projection/{}", key.attempt_id))?.is_some() {
+            self.replay_one(runs, context, &current).await?;
+            if current.work.is_some() {
+                rounds.context("Work owner unavailable; projection remains pending")?.reconcile(self, &current).await?;
+            }
         }
         context.close_ended_turn(&current.session_id, &key.run_id).await?;
         Ok(())

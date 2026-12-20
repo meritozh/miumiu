@@ -2468,6 +2468,55 @@ async fn the_projection_retry_leaves_a_rounds_attempt_to_its_owner() {
     assert_eq!(pending, [round_key]);
 }
 
+/// A decided attempt's turn closes after its projection is acknowledged, so
+/// a close that failed leaves the turn open with nothing left to project.
+/// The next projection of the attempt still ends the turn and tells the
+/// session's watchers, whether it is an observation the owner asks for or
+/// the projection retry the failure was handed to.
+#[tokio::test]
+async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
+    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
+    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
+    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let runs = crate::runtime::run::RunEngine::new(store.clone());
+    let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let features = crate::features::standard_snapshot();
+    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
+    harness.restore(&context, None).await.unwrap();
+    for (session, retried) in [("observed-again", false), ("closed-by-retry", true)] {
+        let chat = RunContext::chat(session, &features);
+        let started = runs.begin(chat.clone()).await.unwrap();
+        let record = crate::runtime::conversation::ConversationTurnRecord::new(session, &chat.run_id, RunKind::Chat, "answer me");
+        context.begin_turn(chat.clone(), vec![ChatContentPart::text("answer me")], record, None).await.unwrap();
+        let attempt = ledger.dispatch(&chat, None, decision_builtin(), scope_ws(None, true)).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        let attempt = ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+        drop(started);
+        // Projected and acknowledged; the close never came.
+        ledger.replay_one(&runs, &context, &attempt).await.unwrap();
+        assert!(ledger.pending_projections().unwrap().is_empty());
+        assert_eq!(turn_end_of(&context, session, &chat.run_id).await, None);
+        let mut watched = context.subscribe_presentations();
+
+        if retried {
+            harness.projections.hand(&attempt.key);
+            harness.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+        } else {
+            assert_eq!(harness.refresh_observation(&attempt.key).await.unwrap(), AttemptPhase::Settled);
+        }
+        assert_eq!(turn_end_of(&context, session, &chat.run_id).await, Some(TurnStatus::Completed), "{session}");
+        assert_eq!(told_completed(&mut watched, &chat.run_id), (ConversationStatus::Completed, None));
+    }
+}
+
 /// The owner hands a turn from a driver outside the daemon to the builtin:
 /// the driver's stop is cancelled, and the builtin answers in a second
 /// attempt whose model sees the handoff record and that starts from what the
