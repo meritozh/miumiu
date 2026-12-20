@@ -531,6 +531,19 @@ fn bounded_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// What the ledger keeps of a decided attempt's projection while it is still
+/// to be made, under `projection/{attempt id}`: the attempt, the cursor of
+/// its outcome event, and how many tries to make it failed so far, across
+/// starts (`AttemptLedger::projection_failed`). A row written before the
+/// count was kept is the pair `[key, cursor]` and reads as none failed.
+#[derive(Serialize, Deserialize)]
+struct PendingProjection {
+    key: AttemptKey,
+    cursor: u64,
+    #[serde(default)]
+    failed: u32,
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -1534,7 +1547,8 @@ impl AttemptLedger {
         };
         let event = tx.event(Some(key), "attempt_outcome", None, summary)?;
         if phase.is_terminal() {
-            tx.writes.push(put(format!("projection/{}", key.attempt_id), &(key, event.cursor), 0)?);
+            let pending = PendingProjection { key: key.clone(), cursor: event.cursor, failed: 0 };
+            tx.writes.push(put(format!("projection/{}", key.attempt_id), &pending, 0)?);
         }
         Ok(())
     }
@@ -1572,5 +1586,19 @@ impl AttemptLedger {
         let key = format!("blob/{}", pin.digest).into_bytes();
         self.state.apply(NS, vec![StateMutation::Delete { key, expected_revision: None }])?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pending projection written as the pair `[key, cursor]`, before the
+    /// ledger counted failed tries, still reads, with none failed.
+    #[test]
+    fn a_pending_projection_written_as_a_pair_still_reads() {
+        let key = AttemptKey { run_id: "run".into(), attempt_id: "attempt".into(), fence: 1 };
+        let read: PendingProjection = serde_json::from_value(json!([key, 7])).unwrap();
+        assert_eq!((read.key, read.cursor, read.failed), (key, 7, 0));
     }
 }

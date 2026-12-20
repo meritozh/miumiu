@@ -2385,11 +2385,11 @@ async fn interrupted_in(f: &ChatSessions, session: &str) -> usize {
     }
 }
 
-/// A projection that keeps failing is retried with a growing wait a bounded
-/// number of times, then given up: the answer's message a projection cut off
-/// before ends interrupted, a notice in the turn says the answer cannot be
-/// shown and why, the run record fails with it before the projection is
-/// acknowledged, and the turn closes failed.
+/// A projection that keeps failing is retried with a growing wait until 12
+/// tries failed, the start's replay included, then given up: the answer's
+/// message a projection cut off before ends interrupted, a notice in the
+/// turn says the answer cannot be shown and why, the run record fails with
+/// it before the projection is acknowledged, and the turn closes failed.
 #[tokio::test]
 async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
     use crate::runtime::conversation::ConversationStatus;
@@ -2405,12 +2405,13 @@ async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
     let restarted = restart(&f, vec![fake.clone()]).await;
     let mut watched = f.context.subscribe_presentations();
 
+    // The start's replay failed once; ten retries fail after it.
     let mut at = Instant::now();
-    for _ in 0..11 {
+    for _ in 0..10 {
         at += Duration::from_secs(11 * 60);
         restarted.retry_projections(at).await;
     }
-    assert_eq!(turn_end_of(&f.context, "given-up", &run).await, None, "eleven retries leave the turn open");
+    assert_eq!(turn_end_of(&f.context, "given-up", &run).await, None, "eleven failed tries leave the turn open");
     assert!(restarted.ledger().pending_projections().unwrap().iter().any(|a| a.key == attempt.key));
     at += Duration::from_secs(11 * 60);
     restarted.retry_projections(at).await;
@@ -2426,6 +2427,33 @@ async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
     // Given up, it is no longer the retry's: a later pass changes nothing.
     restarted.retry_projections(at + Duration::from_secs(3600)).await;
     assert_eq!(run_record(&f, &run).0, crate::runtime::run::RunStatus::Failed);
+}
+
+/// A projection's failed tries count across starts: one that fails at every
+/// start is given up once 12 tries failed in all, though no process lives
+/// through more than one retry of it.
+#[tokio::test]
+async fn a_projection_that_fails_at_every_start_is_still_given_up() {
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("restarted-often").await;
+    let run = attempt.key.run_id.clone();
+    put_back_run_record(&f, &run, record);
+    let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
+    f.harness.ledger().plant_lost_artifact(&answer).unwrap();
+    // Each start's replay fails once, and its one retry once more.
+    for _ in 0..5 {
+        let restarted = restart(&f, vec![fake.clone()]).await;
+        restarted.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+        assert_eq!(turn_end_of(&f.context, "restarted-often", &run).await, None);
+    }
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    restarted.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+
+    assert_eq!(turn_end_of(&f.context, "restarted-often", &run).await, Some(TurnStatus::Failed));
+    let shown = "the answer could not be shown: artifact content unavailable";
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(shown.to_owned())));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
 }
 
 /// An answer whose turn the owner undid while it was being made can never

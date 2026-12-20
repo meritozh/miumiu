@@ -18,12 +18,15 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-/// The wait before the first retry; each retry that fails doubles it, up to
-/// `LONGEST`. With `TRIES`, the last retry comes about 85 minutes after the
-/// first failure.
+/// The wait before the first retry in a process; each try that fails
+/// doubles it, up to `LONGEST`. With `TRIES`, the last retry of a process
+/// that lives through them all comes about 85 minutes after the first
+/// failure.
 const FIRST: Duration = Duration::from_secs(30);
 const LONGEST: Duration = Duration::from_secs(10 * 60);
-/// How many retries a projection gets before its run is ended without it.
+/// How many tries of a projection may fail before its run is ended without
+/// it: the ledger counts them across starts, each start's replay included
+/// (`AttemptLedger::projection_failed`).
 const TRIES: u32 = 12;
 
 /// The projections handed to the retry, by attempt id, and the signal that
@@ -42,14 +45,15 @@ struct Retry {
 
 /// Where the retry of one projection is.
 enum Stage {
-    /// Projecting the outcome, after this many retries that failed.
+    /// Projecting the outcome, after this many tries that failed (as the
+    /// ledger last counted them; none known yet when it was handed).
     Projecting { failed: u32 },
     /// Ending the run without its outcome, for this reason, after a try to
     /// do so that failed.
     Abandoning { reason: String },
 }
 
-/// The wait after `failed` retries that failed.
+/// The wait after `failed` tries that failed.
 fn backoff(failed: u32) -> Duration {
     FIRST.saturating_mul(1 << failed.min(16)).min(LONGEST)
 }
@@ -134,8 +138,8 @@ impl AttemptCoordinator {
     }
 
     /// Tries one projection, and returns its next retry while it is still
-    /// held. A projection that can never be made, or still fails after
-    /// `TRIES` retries, ends its run without the outcome.
+    /// held. A projection that can never be made, or whose `TRIES`th try
+    /// failed, ends its run without the outcome.
     async fn retry_once(&self, retry: Retry, now: Instant) -> Option<Retry> {
         let Retry { key, stage, .. } = retry;
         let reason = match stage {
@@ -143,12 +147,14 @@ impl AttemptCoordinator {
             Stage::Projecting { failed } => match self.project_owed(&key).await {
                 Ok(()) => return None,
                 Err(error) if error.downcast_ref::<TurnWithdrawn>().is_some() => format!("{error:#}"),
-                Err(error) if failed + 1 < TRIES => {
-                    let failed = failed + 1;
-                    tracing::warn!(attempt_id = %key.attempt_id, failed, error = %format!("{error:#}"), "harness projection failed; retrying");
-                    return Some(Retry { key, at: now + backoff(failed), stage: Stage::Projecting { failed } });
+                Err(error) => {
+                    let failed = self.note_failure(&key, failed);
+                    if failed < TRIES {
+                        tracing::warn!(attempt_id = %key.attempt_id, failed, error = %format!("{error:#}"), "harness projection failed; retrying");
+                        return Some(Retry { key, at: now + backoff(failed), stage: Stage::Projecting { failed } });
+                    }
+                    format!("{error:#}")
                 }
-                Err(error) => format!("{error:#}"),
             },
         };
         tracing::warn!(attempt_id = %key.attempt_id, %reason, "harness projection given up; ending its run without it");
@@ -157,6 +163,22 @@ impl AttemptCoordinator {
             Err(error) => {
                 tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not end the run of an unprojectable attempt; retrying");
                 Some(Retry { key, at: now + LONGEST, stage: Stage::Abandoning { reason } })
+            }
+        }
+    }
+
+    /// Notes a failed try of `key`'s projection, `failed` tries having
+    /// failed before as far as known, and returns how many have failed. The
+    /// ledger counts them across starts while the projection is pending;
+    /// once only the turn's close is left, or when the ledger cannot note
+    /// it, they count here.
+    fn note_failure(&self, key: &AttemptKey, failed: u32) -> u32 {
+        match self.ledger().projection_failed(key) {
+            Ok(Some(total)) => total,
+            Ok(None) => failed + 1,
+            Err(error) => {
+                tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not note a failed harness projection");
+                failed + 1
             }
         }
     }

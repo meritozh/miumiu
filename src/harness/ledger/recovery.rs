@@ -198,10 +198,10 @@ impl AttemptLedger {
     }
 
     pub fn pending_projections(&self) -> Result<Vec<AttemptRecord>> {
-        self.index::<(AttemptKey, u64)>("projection/")?
+        self.index::<PendingProjection>("projection/")?
             .into_iter()
-            .map(|(key, _)| {
-                let a = self.attempt(&key)?.context("projection attempt missing")?;
+            .map(|pending| {
+                let a = self.attempt(&pending.key)?.context("projection attempt missing")?;
                 ensure!(a.phase.is_terminal(), "nonterminal projection receipt");
                 Ok(a)
             })
@@ -214,19 +214,46 @@ impl AttemptLedger {
             "handoff pending"
         );
         let name = format!("projection/{}", key.attempt_id);
-        let Some(((expected, _cursor), revision)) = get::<(AttemptKey, u64)>(&self.state, &name)? else {
-            self.state.confirm_durable()?;
-            return Ok(());
-        };
-        ensure!(expected == *key, "wrong projection owner");
-        match self.state.apply(NS, vec![StateMutation::Delete { key: name.into_bytes(), expected_revision: Some(revision) }]) {
-            Ok(()) => Ok(()),
-            Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
+        // A conflict is another acknowledgement, or a failed try noted meanwhile.
+        for _ in 0..32 {
+            let Some((pending, revision)) = get::<PendingProjection>(&self.state, &name)? else {
                 self.state.confirm_durable()?;
-                Ok(())
+                return Ok(());
+            };
+            ensure!(pending.key == *key, "wrong projection owner");
+            let delete = StateMutation::Delete { key: name.clone().into_bytes(), expected_revision: Some(revision) };
+            match self.state.apply(NS, vec![delete]) {
+                Ok(()) => return Ok(()),
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => Err(error.into()),
         }
+        bail!("projection acknowledgement keeps conflicting")
+    }
+
+    /// Notes that a try to make the projection of the decided attempt `key`
+    /// failed, and returns how many tries of it failed in all, across starts:
+    /// the projection retry gives up after a bounded number, however often
+    /// the daemon restarts. `None` once nothing is to be projected any more
+    /// (acknowledged, or dropped by a later attempt's dispatch).
+    pub(crate) fn projection_failed(&self, key: &AttemptKey) -> Result<Option<u32>> {
+        let name = format!("projection/{}", key.attempt_id);
+        for _ in 0..32 {
+            let Some((mut pending, revision)) = get::<PendingProjection>(&self.state, &name)? else { return Ok(None) };
+            ensure!(pending.key == *key, "wrong projection owner");
+            pending.failed = pending.failed.saturating_add(1);
+            let noted = StateMutation::Put {
+                key: name.clone().into_bytes(),
+                value: serde_json::to_value(&pending)?,
+                expected_revision: Some(revision),
+            };
+            match self.state.apply(NS, vec![noted]) {
+                Ok(()) => return Ok(Some(pending.failed)),
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("noting a failed projection keeps conflicting")
     }
 
     /// Projects a decided attempt's outcome into its run's open turn, by the
@@ -389,6 +416,8 @@ impl AttemptLedger {
         Ok(())
     }
 
+    /// Startup: replays every pending projection but a handoff's. One that
+    /// fails stays pending, its failed try noted, for the projection retry.
     pub(crate) async fn replay_projections(&self, runs: &RunEngine, ctx: &ContextCoordinator) -> Result<()> {
         for a in self.pending_projections()? {
             if a.handoff.is_some() {
@@ -396,6 +425,11 @@ impl AttemptLedger {
             }
             if let Err(error) = self.replay_one(runs, ctx, &a).await {
                 tracing::warn!(attempt_id=%a.key.attempt_id, error=%error, "harness projection remains pending");
+                // Each start's try counts, so a projection that fails at every
+                // start is still given up, however short each process lives.
+                if let Err(error) = self.projection_failed(&a.key) {
+                    tracing::warn!(attempt_id=%a.key.attempt_id, %error, "could not note a failed harness projection");
+                }
             }
         }
         Ok(())
