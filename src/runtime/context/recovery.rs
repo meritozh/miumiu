@@ -441,12 +441,15 @@ impl ContextCoordinator {
     /// that no live owner will end (see `restart_end`). It walks only open
     /// turns, and for each reads only the history from the record that opened
     /// it and, for a turn it ends, its tool-call index. No writer of a turn
-    /// outlives a restart, so every open turn's unfinished assistant messages
-    /// close as interrupted, whoever ends the turn; a turn without a live
-    /// owner then closes, which first gives each call still without a result
-    /// an `EffectUnknown` one. Closed turns are not read. Returns how many
-    /// messages it closed and calls the closes settled.
+    /// outlives a restart but a projection the harness still owes, so every
+    /// open turn's unfinished assistant messages close as interrupted,
+    /// whoever ends the turn, except the answer message such a projection
+    /// writes: it finishes that one, or interrupts it when it gives up. A
+    /// turn without a live owner then closes, which first gives each call
+    /// still without a result an `EffectUnknown` one. Closed turns are not
+    /// read. Returns how many messages it closed and calls the closes settled.
     pub async fn recover_interrupted(&self, ledger: &crate::harness::ledger::AttemptLedger) -> anyhow::Result<usize> {
+        use crate::harness::ledger::RunAttempt;
         let (mut settled, mut closed) = (0, 0);
         let mut after: Option<TurnCursor> = None;
         loop {
@@ -457,8 +460,13 @@ impl ContextCoordinator {
                 })
                 .await?;
             for open in page.turns {
-                settled += self.interrupt_messages(&open).await?;
-                let Some((run, outcome)) = self.restart_end(ledger, &open)? else { continue };
+                let attempt = ledger.run_attempt(&open.run)?;
+                let projected = match &attempt {
+                    RunAttempt::Unprojected { answer } => answer.as_deref(),
+                    _ => None,
+                };
+                settled += self.interrupt_messages(&open, projected).await?;
+                let Some((run, outcome)) = self.restart_end(attempt, &open)? else { continue };
                 settled += self.unpaired_calls(&open).await?;
                 self.close_turn(&run, outcome, None).await?;
                 closed += 1;
@@ -495,9 +503,10 @@ impl ContextCoordinator {
     }
 
     /// Closes every assistant message an open turn started and never ended,
-    /// as interrupted: a close may follow, now or once its owner ends it.
-    /// Returns how many it closed.
-    async fn interrupt_messages(&self, open: &OpenTurn) -> anyhow::Result<usize> {
+    /// as interrupted, except `projected`, which a pending projection writes and
+    /// ends: a close may follow, now or once its owner ends it. Returns how
+    /// many it closed.
+    async fn interrupt_messages(&self, open: &OpenTurn, projected: Option<&str>) -> anyhow::Result<usize> {
         let mut started = BTreeMap::new();
         let mut cursor = open.opened_sequence.saturating_sub(1);
         loop {
@@ -524,7 +533,7 @@ impl ContextCoordinator {
         }
         let mut interrupted = 0;
         for (message_id, header) in started {
-            if !self.original_available(&header.pin).await? {
+            if projected == Some(message_id.as_str()) || !self.original_available(&header.pin).await? {
                 continue;
             }
             self.append(
@@ -537,6 +546,27 @@ impl ContextCoordinator {
             interrupted += 1;
         }
         Ok(interrupted)
+    }
+
+    /// Ends the assistant message `message_id` of `run`'s turn as
+    /// interrupted, for `reason`, when it started, never ended and is still
+    /// available: its writer gave up on it. Returns whether it ended it.
+    pub(crate) async fn interrupt_message(&self, run: &RunContext, message_id: &str, reason: &str) -> anyhow::Result<bool> {
+        let (session, id) = (run.session_id.clone(), message_id.to_owned());
+        let state = self
+            .call(self.access(None, Actor::System), move |store| store.message_state(&session, &id))
+            .await?;
+        if !state.is_some_and(|s| s.terminal.is_none() && !s.unavailable) {
+            return Ok(false);
+        }
+        self.append(
+            run,
+            format!("{message_id}:terminal"),
+            HistoryKind::AssistantTerminal { message_id: message_id.to_owned(), status: MessageStatus::Interrupted },
+            serde_json::json!({ "reason": reason }),
+        )
+        .await?;
+        Ok(true)
     }
 
     async fn original_available(&self, pin: &RecordPin) -> anyhow::Result<bool> {

@@ -22,8 +22,11 @@ pub(crate) enum RunAttempt {
     Undecided,
     /// Its current attempt is decided, but the harness still owes the run
     /// its outcome (`owed_projection`): the projection retry projects it and
-    /// ends the run's turn.
-    Unprojected,
+    /// ends the run's turn. `answer` is the assistant message an answer
+    /// projection writes into the turn (a builtin's terminal event writes
+    /// none): a projection cut off may have left it started, and only the
+    /// projection ends it, finished or, once given up, interrupted.
+    Unprojected { answer: Option<String> },
     /// Its current attempt ended with this outcome, at this time.
     Decided { status: RunStatus, error: Option<String>, ended_at_ts: u64 },
 }
@@ -39,7 +42,13 @@ impl AttemptLedger {
         Ok(match self.current(run_id)? {
             None => RunAttempt::None,
             Some(a) if !a.phase.is_terminal() || a.handoff.is_some() => RunAttempt::Undecided,
-            Some(a) if self.owes_projection(&a)? => RunAttempt::Unprojected,
+            Some(a) if self.owes_projection(&a)? => RunAttempt::Unprojected {
+                answer: a
+                    .report
+                    .as_ref()
+                    .is_some_and(|r| r.projection == Some(OutcomeProjection::Answer))
+                    .then(|| answer_message(&a.key)),
+            },
             Some(a) => RunAttempt::Decided {
                 status: run_status(a.phase)?,
                 error: a.report.as_ref().and_then(|r| r.error.clone()),
@@ -275,12 +284,7 @@ impl AttemptLedger {
             return Err(TurnWithdrawn.into());
         }
         let report = a.report.as_ref().context("terminal report missing")?;
-        let mut sources: Vec<RecordPin> = a.scope.sources.clone();
-        if let Some(pin) = prior.items.first().and_then(|item| item.source.clone()) {
-            if !sources.contains(&pin) {
-                sources.push(pin);
-            }
-        }
+        let sources = answer_sources(a, &prior);
         let prefix = format!("{}:harness:{}", key.run_id, key.attempt_id);
         let reply = if let Some(pin) = &report.artifact {
             ensure!(pin.key == *key, "report references a different attempt");
@@ -289,32 +293,8 @@ impl AttemptLedger {
             report.answer.clone()
         };
         if let Some(answer) = &reply {
-            let msg_id = format!("{prefix}:assistant");
-            ctx.append_with_sources(
-                run,
-                format!("{msg_id}:start"),
-                HistoryKind::AssistantStarted { message_id: msg_id.clone() },
-                serde_json::to_value(AgentEvent::TurnStart { turn: 1 })?,
-                sources.clone(),
-            )
-            .await?;
-            let (mut start, mut ordinal) = (0, 0);
-            while start < answer.len() {
-                let mut end = (start + 16 * 1024).min(answer.len());
-                while !answer.is_char_boundary(end) {
-                    end -= 1;
-                }
-                ctx.append_with_sources(
-                    run,
-                    format!("{msg_id}:fragment:{ordinal}"),
-                    HistoryKind::AssistantFragment { message_id: msg_id.clone(), ordinal },
-                    serde_json::to_value(AgentEvent::TextDelta { delta: answer[start..end].into() })?,
-                    sources.clone(),
-                )
-                .await?;
-                start = end;
-                ordinal += 1;
-            }
+            let msg_id = answer_message(key);
+            write_answer_body(ctx, run, &msg_id, answer, &sources).await?;
             ctx.append_with_sources(
                 run,
                 format!("{msg_id}:terminal"),
@@ -392,6 +372,8 @@ impl AttemptLedger {
                 None => RunContext::external(&a.session_id, &key.run_id, &crate::features::FeatureSnapshot::default()),
             };
             run.session_id = a.session_id.clone();
+            // The startup walk left the answer's message to this projection.
+            ctx.interrupt_message(&run, &answer_message(key), "the answer could not be shown").await?;
             let notice = AgentEvent::Error { message: message.clone() };
             let event_id = format!("{}:harness:{}:unprojectable", key.run_id, key.attempt_id);
             ctx.append(&run, event_id, HistoryKind::Notice, serde_json::to_value(&notice)?).await?;
@@ -455,6 +437,73 @@ impl AttemptLedger {
             self.ack_projection(key)?;
         }
         Ok(())
+    }
+}
+
+/// The assistant message the answer projection of attempt `key` writes into
+/// its run's turn.
+fn answer_message(key: &AttemptKey) -> String {
+    format!("{}:harness:{}:assistant", key.run_id, key.attempt_id)
+}
+
+/// The records an answer projection of `a` cites: the attempt's sources and
+/// the record that opened its turn (`prior`).
+fn answer_sources(a: &AttemptRecord, prior: &ConversationTurnRecord) -> Vec<RecordPin> {
+    let mut sources: Vec<RecordPin> = a.scope.sources.clone();
+    if let Some(pin) = prior.items.first().and_then(|item| item.source.clone()) {
+        if !sources.contains(&pin) {
+            sources.push(pin);
+        }
+    }
+    sources
+}
+
+/// Writes the answer message `msg_id` of `run`'s turn up to its terminal:
+/// its start, then `answer` in fragments of at most 16 KiB.
+async fn write_answer_body(
+    ctx: &ContextCoordinator,
+    run: &RunContext,
+    msg_id: &str,
+    answer: &str,
+    sources: &[RecordPin],
+) -> Result<()> {
+    ctx.append_with_sources(
+        run,
+        format!("{msg_id}:start"),
+        HistoryKind::AssistantStarted { message_id: msg_id.to_owned() },
+        serde_json::to_value(AgentEvent::TurnStart { turn: 1 })?,
+        sources.to_vec(),
+    )
+    .await?;
+    let (mut start, mut ordinal) = (0, 0);
+    while start < answer.len() {
+        let mut end = (start + 16 * 1024).min(answer.len());
+        while !answer.is_char_boundary(end) {
+            end -= 1;
+        }
+        ctx.append_with_sources(
+            run,
+            format!("{msg_id}:fragment:{ordinal}"),
+            HistoryKind::AssistantFragment { message_id: msg_id.to_owned(), ordinal },
+            serde_json::to_value(AgentEvent::TextDelta { delta: answer[start..end].into() })?,
+            sources.to_vec(),
+        )
+        .await?;
+        start = end;
+        ordinal += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+impl AttemptLedger {
+    /// Writes what the answer projection of the decided attempt `a` writes
+    /// into its run's turn before the answer's terminal, as a projection cut
+    /// off there leaves it: the message started, all of `answer` in it, and
+    /// no terminal.
+    pub(crate) async fn plant_cut_off_answer(&self, ctx: &ContextCoordinator, run: &RunContext, a: &AttemptRecord, answer: &str) -> Result<()> {
+        let prior = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("original turn is unavailable")?;
+        write_answer_body(ctx, run, &answer_message(&a.key), answer, &answer_sources(a, &prior)).await
     }
 }
 

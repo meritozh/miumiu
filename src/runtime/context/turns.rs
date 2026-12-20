@@ -307,8 +307,8 @@ impl ContextCoordinator {
         Ok(true)
     }
 
-    /// How a turn the previous process left open ends, or `None` while it has a
-    /// live owner.
+    /// How a turn the previous process left open ends, by what the ledger
+    /// decided about its run (`attempt`), or `None` while it has a live owner.
     ///
     /// After a restart nothing runs in memory, so a live owner is a harness
     /// attempt: one whose outcome is still undecided (it awaits reconciliation
@@ -322,13 +322,13 @@ impl ContextCoordinator {
     /// a graph agent node, a delegated Work child, a direct tool call).
     pub(super) fn restart_end(
         &self,
-        ledger: &crate::harness::ledger::AttemptLedger,
+        attempt: crate::harness::ledger::RunAttempt,
         open: &OpenTurn,
     ) -> anyhow::Result<Option<(RunContext, TurnOutcome)>> {
         use crate::harness::ledger::RunAttempt;
         let record: Option<RunRecord> = self.runtime.get_state("runtime.runs", open.run.as_bytes())?;
-        let (status, error, ended_at) = match ledger.run_attempt(&open.run)? {
-            RunAttempt::Undecided | RunAttempt::Unprojected => return Ok(None),
+        let (status, error, ended_at) = match attempt {
+            RunAttempt::Undecided | RunAttempt::Unprojected { .. } => return Ok(None),
             RunAttempt::Decided { status, error, ended_at_ts } => (status, error, Some(ended_at_ts)),
             RunAttempt::None => match &record {
                 Some(r) if r.status != RunStatus::Running => (r.status, r.error.clone(), r.completed_at_ts),

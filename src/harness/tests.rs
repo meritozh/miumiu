@@ -2344,10 +2344,52 @@ async fn a_projection_the_start_could_not_make_is_retried_into_its_turn() {
     assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Completed, None));
 }
 
+/// An answer whose projection was cut off after its message started is
+/// finished by the projection retry: the next start's walk, whose replay
+/// could not project it either, leaves that message running for the retry,
+/// and the whole answer then shows once, completed, in a turn closed
+/// completed.
+#[tokio::test]
+async fn an_answer_cut_off_mid_projection_is_finished_by_the_retry() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("cut-off").await;
+    let run = attempt.key.run_id.clone();
+    let writer = serde_json::from_value::<crate::runtime::run::RunRecord>(record.clone()).unwrap().context().clone();
+    f.harness.ledger().plant_cut_off_answer(&f.context, &writer, &attempt, "the recovered review").await.unwrap();
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(interrupted_in(&f, "cut-off").await, 0, "the walk leaves the answer's message to the retry");
+    put_back_run_record(&f, &run, record);
+
+    restarted.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+    assert_eq!(turn_end_of(&f.context, "cut-off", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "cut-off").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+}
+
+/// How many assistant messages in `session`'s history ended interrupted.
+async fn interrupted_in(f: &ChatSessions, session: &str) -> usize {
+    use mmdb::context::{HistoryKind, MessageStatus};
+    let (mut interrupted, mut cursor) = (0, 0);
+    loop {
+        let page = f.context.history(session, cursor, 100).await.unwrap();
+        interrupted += page.entries.iter().filter(|h| matches!(
+            h.history.as_ref().map(|h| &h.kind),
+            Some(HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. })
+        )).count();
+        match page.next_sequence {
+            Some(next) => cursor = next,
+            None => return interrupted,
+        }
+    }
+}
+
 /// A projection that keeps failing is retried with a growing wait a bounded
-/// number of times, then given up: a notice in the turn says the answer
-/// cannot be shown and why, the run record fails with it before the
-/// projection is acknowledged, and the turn closes failed.
+/// number of times, then given up: the answer's message a projection cut off
+/// before ends interrupted, a notice in the turn says the answer cannot be
+/// shown and why, the run record fails with it before the projection is
+/// acknowledged, and the turn closes failed.
 #[tokio::test]
 async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
     use crate::runtime::conversation::ConversationStatus;
@@ -2356,6 +2398,8 @@ async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
     let (fake, f, attempt, record) = unprojected_review("given-up").await;
     let run = attempt.key.run_id.clone();
     put_back_run_record(&f, &run, record);
+    let writer = f.runs.get_run(&run).unwrap().unwrap().context().clone();
+    f.harness.ledger().plant_cut_off_answer(&f.context, &writer, &attempt, "the recovered review").await.unwrap();
     let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
     f.harness.ledger().plant_lost_artifact(&answer).unwrap();
     let restarted = restart(&f, vec![fake.clone()]).await;
@@ -2373,6 +2417,7 @@ async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
 
     const SHOWN: &str = "the answer could not be shown: artifact content unavailable";
     assert_eq!(turn_end_of(&f.context, "given-up", &run).await, Some(TurnStatus::Failed));
+    assert_eq!(interrupted_in(&f, "given-up").await, 1, "the cut-off answer's message ends interrupted");
     let turn = f.context.runtime.get_conversation_turn("given-up", &run).await.unwrap().unwrap();
     assert_eq!((turn.status, turn.error.as_deref()), (ConversationStatus::Failed, Some(SHOWN)));
     assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(SHOWN.to_owned())));
