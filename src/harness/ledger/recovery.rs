@@ -20,21 +20,50 @@ pub(crate) enum RunAttempt {
     /// Its current attempt awaits reconciliation or a handoff; whoever resolves
     /// it projects the outcome and ends the run's turn.
     Undecided,
+    /// Its current attempt is decided, but the harness still owes the run
+    /// its outcome (`owed_projection`): the projection retry projects it and
+    /// ends the run's turn.
+    Unprojected,
     /// Its current attempt ended with this outcome, at this time.
     Decided { status: RunStatus, error: Option<String>, ended_at_ts: u64 },
 }
+
+/// The turn an outcome was to be projected into was withdrawn (undone): the
+/// outcome can never be shown there.
+#[derive(Debug, thiserror::Error)]
+#[error("original turn withdrawn")]
+pub(crate) struct TurnWithdrawn;
 
 impl AttemptLedger {
     pub(crate) fn run_attempt(&self, run_id: &str) -> Result<RunAttempt> {
         Ok(match self.current(run_id)? {
             None => RunAttempt::None,
             Some(a) if !a.phase.is_terminal() || a.handoff.is_some() => RunAttempt::Undecided,
+            Some(a) if self.owes_projection(&a)? => RunAttempt::Unprojected,
             Some(a) => RunAttempt::Decided {
                 status: run_status(a.phase)?,
                 error: a.report.as_ref().and_then(|r| r.error.clone()),
                 ended_at_ts: terminal_ts(&a),
             },
         })
+    }
+
+    /// The run's current attempt `key` while it is decided and the harness
+    /// still owes its run the outcome; `None` once that projection was
+    /// acknowledged, while the attempt is undecided, after a later attempt
+    /// took its run (its dispatch dropped this projection), or when a
+    /// round's owner takes the projection.
+    pub(crate) fn owed_projection(&self, key: &AttemptKey) -> Result<Option<AttemptRecord>> {
+        let current = self.current(&key.run_id)?.filter(|a| a.key == *key && a.phase.is_terminal() && a.handoff.is_none());
+        let Some(attempt) = current else { return Ok(None) };
+        Ok(self.owes_projection(&attempt)?.then_some(attempt))
+    }
+
+    /// Whether the decided attempt `a`'s projection is pending and the
+    /// harness's to make: a round's owner acknowledges its round's projections
+    /// itself (`replay_one` leaves them pending for it).
+    fn owes_projection(&self, a: &AttemptRecord) -> Result<bool> {
+        Ok(a.work.is_none() && self.state.get(NS, format!("projection/{}", a.key.attempt_id))?.is_some())
     }
 
     /// Legacy cleanup defers both uncertain attempts and terminal facts whose
@@ -236,7 +265,9 @@ impl AttemptLedger {
             "uncommitted attempt projection"
         );
         let prior = ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("original turn is unavailable")?;
-        ensure!(prior.disposition == ConversationDisposition::Visible, "original turn withdrawn");
+        if prior.disposition != ConversationDisposition::Visible {
+            return Err(TurnWithdrawn.into());
+        }
         let report = a.report.as_ref().context("terminal report missing")?;
         let mut sources: Vec<RecordPin> = a.scope.sources.clone();
         if let Some(pin) = prior.items.first().and_then(|item| item.source.clone()) {
@@ -324,6 +355,46 @@ impl AttemptLedger {
         Ok(())
     }
 
+    /// Ends the run of the decided attempt `a`, whose outcome can never be
+    /// projected into its turn, for `reason`: a notice in the turn says the
+    /// answer cannot be shown and why, the run record fails with that, the
+    /// projection is acknowledged, and the turn closes failed. The run record
+    /// fails before the acknowledgement: a crash in between leaves the
+    /// projection pending, so the next start tries the attempt again, where
+    /// acknowledging first would let its walk close the turn with the
+    /// attempt's own outcome. A turn that is no longer open takes neither the
+    /// notice nor a close.
+    pub(crate) async fn abandon_projection(
+        &self,
+        runs: &RunEngine,
+        ctx: &ContextCoordinator,
+        a: &AttemptRecord,
+        reason: &str,
+    ) -> Result<()> {
+        let key = &a.key;
+        let message = format!("the answer could not be shown: {reason}");
+        let record = runs.get_run(&key.run_id)?;
+        let open = matches!(ctx.turn_state(&a.session_id, &key.run_id).await?, Some(mmdb::context::TurnState::Open(_)));
+        if open {
+            let mut run = match &record {
+                Some(record) => record.context(),
+                None => RunContext::external(&a.session_id, &key.run_id, &crate::features::FeatureSnapshot::default()),
+            };
+            run.session_id = a.session_id.clone();
+            let notice = AgentEvent::Error { message: message.clone() };
+            let event_id = format!("{}:harness:{}:unprojectable", key.run_id, key.attempt_id);
+            ctx.append(&run, event_id, HistoryKind::Notice, serde_json::to_value(&notice)?).await?;
+        }
+        if record.is_some() {
+            runs.project_harness_outcome(&key.run_id, RunStatus::Failed, terminal_ts(a), Some(&message)).await?;
+        }
+        self.ack_projection(key)?;
+        if open {
+            ctx.close_ended_turn(&a.session_id, &key.run_id).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn replay_projections(&self, runs: &RunEngine, ctx: &ContextCoordinator) -> Result<()> {
         for a in self.pending_projections()? {
             if a.handoff.is_some() {
@@ -339,10 +410,14 @@ impl AttemptLedger {
     /// Projects a settled attempt into the run's history and records. It leaves
     /// the run's turn open: at startup, interrupted messages and calls are settled
     /// after the replay and the turn closes after them
-    /// (`ContextCoordinator::recover_interrupted`); a live reconciliation closes it
-    /// in [`Self::project_control`]. A turn that has already ended takes no more
-    /// records: a restart closed it with this attempt's decided outcome, so a
-    /// later replay projects only the run record.
+    /// (`ContextCoordinator::recover_interrupted`); a reconciliation, an
+    /// observation and the projection retry close it in
+    /// [`Self::project_control`]. A replay that fails leaves the projection
+    /// pending and the turn open for the projection retry, unless the attempt
+    /// is bound to a round, whose owner takes it. A turn that has already
+    /// ended takes no more records (a restart closed a round's turn with this
+    /// attempt's decided outcome, say), so a later replay projects only the
+    /// run record.
     pub(crate) async fn replay_one(
         &self,
         runs: &RunEngine,

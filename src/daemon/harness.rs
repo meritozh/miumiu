@@ -539,7 +539,7 @@ async fn control(
 /// why: the attempt no longer waits, or (for `settled`) it has no answer to
 /// keep. The control commits before its outcome is projected into the turn,
 /// so a projection that fails afterwards leaves the reconciliation recorded:
-/// the reply says so, and the projection stays pending for the next start.
+/// the reply says so, and the projection retry projects it later.
 async fn reconcile(
     State(runtime): State<Arc<Runtime>>,
     Json(ReconcileRequest { key, outcome, evidence }): Json<ReconcileRequest>,
@@ -571,7 +571,7 @@ async fn reconcile(
                 let Some(attempt) = recorded else {
                     return Err(fail(StatusCode::CONFLICT, &error.to_string()));
                 };
-                tracing::warn!(attempt_id = %key.attempt_id, %error, "reconciliation recorded; its projection remains pending");
+                tracing::warn!(attempt_id = %key.attempt_id, %error, "reconciliation recorded; its projection is retried");
                 return Ok(Json(json!({ "key": key, "phase": attempt.phase })));
             }
         };

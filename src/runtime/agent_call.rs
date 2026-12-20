@@ -100,16 +100,41 @@ impl SessionRuntime {
         if attempt.as_ref().is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some()) {
             anyhow::bail!("needs_reconciliation: {turn_id}");
         }
-        if execution.is_err()
-            && attempt.as_ref().is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Settled)
-        {
+        let ended = self
+            .end_call(session, run, agent_turn, execution, attempt.as_ref(), &mut execution_state)
+            .await;
+        if let Some(attempt) = &attempt {
+            // An outcome this call could not bring into its turn goes to the
+            // projection retry, which ends the turn; one it brought is no
+            // longer owed, and nothing is handed.
+            self.harness.retry_projection(&attempt.key);
+        }
+        ended
+    }
+
+    /// Ends the call once its attempt, if any, is decided: finalizes the run,
+    /// closes the turn with the run's outcome, acknowledges the attempt's
+    /// projection and tells the turn's watchers. A settled attempt whose turn
+    /// failed after it settled (its answer could not be projected, say) ends
+    /// nothing here.
+    async fn end_call(
+        &self,
+        session: &SessionAgent,
+        mut run: RunGuard,
+        agent_turn: &AgentTurn,
+        execution: anyhow::Result<()>,
+        attempt: Option<&crate::harness::ledger::AttemptRecord>,
+        execution_state: &mut TurnExecutionState,
+    ) -> anyhow::Result<()> {
+        let turn_id = run.context().run_id.clone();
+        if execution.is_err() && attempt.is_some_and(|a| a.phase == crate::harness::ledger::AttemptPhase::Settled) {
             return execution;
         }
         let execution_error = execution.err();
         let finalization = match execution_error.as_ref() {
             None => run.complete().await,
             Some(error) => {
-                run.fail(stop_cause(agent_turn, attempt.as_ref(), error), &error.to_string()).await
+                run.fail(stop_cause(agent_turn, attempt, error), &error.to_string()).await
             }
         };
         let durable_run = self
@@ -117,7 +142,7 @@ impl SessionRuntime {
             .get_run(&turn_id)?
             .ok_or_else(|| anyhow::anyhow!("terminal run '{turn_id}' is not durable"))?;
         let terminal_event = self
-            .commit_terminal_turn(session, &durable_run, &mut execution_state)
+            .commit_terminal_turn(session, &durable_run, execution_state)
             .await?;
         if let Some(attempt) = attempt {
             if finalization.is_ok() && attempt.work.is_none() {

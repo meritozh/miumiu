@@ -440,8 +440,9 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
         .await
         .unwrap();
     let closed_history = history(&coordinator, "closed-elsewhere").await.len();
-    // Two harness runs: one attempt awaits reconciliation of an effect in doubt
-    // (a live owner), the other settled but its outcome was never projected.
+    // Three harness runs: one attempt awaits reconciliation of an effect in
+    // doubt, one settled but its outcome was never projected (both have a
+    // live owner), and one settled and projected.
     let ledger = AttemptLedger::new(coordinator.state.clone(), None);
     let decision = crate::harness::RoutingDecision {
         policy_version: 1, host: "local".into(), advice: None, selected: Some("builtin".into()),
@@ -457,15 +458,23 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     ledger.accepted(&attempt.key, None).unwrap();
     ledger.action_started(&attempt.key, "act-1", "digest-1").unwrap();
     let decided = turn(&coordinator, "decided").await;
-    let attempt = ledger.dispatch(&decided.run, None, decision, scope("decided-ws")).unwrap();
+    // It was mid-answer when the process died.
+    decided.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();
+    decided.emit(AgentEvent::TextDelta { delta: "almost done".into() }).await.unwrap();
+    let attempt = ledger.dispatch(&decided.run, None, decision.clone(), scope("decided-ws")).unwrap();
     ledger.accepted(&attempt.key, None).unwrap();
     ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+    let projected = turn(&coordinator, "projected").await;
+    let projected_attempt = ledger.dispatch(&projected.run, None, decision, scope("projected-ws")).unwrap();
+    ledger.accepted(&projected_attempt.key, None).unwrap();
+    ledger.finish(&projected_attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+    ledger.ack_projection(&projected_attempt.key).unwrap();
     // The restart: the attempt with an effect in doubt needs reconciliation.
     ledger.recover().unwrap();
     assert!(ledger.pending_projections().unwrap().iter().any(|a| a.key == attempt.key));
 
-    // The crashed turn's message and call.
-    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 2);
+    // The crashed turn's message and call, and the unprojected turn's message.
+    assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 3);
     let ended = |session: &'static str, run: String| {
         let coordinator = coordinator.clone();
         async move {
@@ -478,7 +487,14 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     };
     assert_eq!(ended("crashed", crashed.run.run_id.clone()).await, Some(TurnStatus::Interrupted));
     assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
-    assert_eq!(ended("decided", decided.run.run_id.clone()).await, Some(TurnStatus::Completed));
+    // The projection retry projects the unprojected outcome and ends its turn.
+    assert_eq!(ended("decided", decided.run.run_id.clone()).await, None);
+    assert_eq!(ended("projected", projected.run.run_id.clone()).await, Some(TurnStatus::Completed));
+    // No writer of the open turn outlived the restart: its message ended interrupted.
+    assert!(history(&coordinator, "decided").await.iter().any(|h| matches!(
+        h.history.as_ref().unwrap().kind,
+        HistoryKind::AssistantTerminal { status: MessageStatus::Interrupted, .. }
+    )));
 
     // The unpaired call has an unknown outcome in history and the view.
     let (_, result) = coordinator
@@ -497,9 +513,11 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     assert_eq!(history(&coordinator, "closed-elsewhere").await.len(), closed_history);
     assert_eq!(recorded_outcome(&coordinator, "closed-elsewhere", "closed-call").await, None);
 
-    // A second walk has nothing left to end; the owned turn stays open for its reconciler.
+    // A second walk has nothing left to end or interrupt; the owned turn stays
+    // open for its reconciler, the unprojected one for the projection retry.
     assert_eq!(coordinator.recover_interrupted(&ledger).await.unwrap(), 0);
     assert_eq!(ended("owned", owned.run.run_id.clone()).await, None);
+    assert_eq!(ended("decided", decided.run.run_id.clone()).await, None);
 }
 
 #[tokio::test]

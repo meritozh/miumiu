@@ -898,7 +898,7 @@ async fn chat_sessions_with(
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router.clone(), tools, features, false);
-    harness.restore(&context, &runs, None).await.unwrap();
+    harness.restore(&context, None).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
@@ -924,18 +924,80 @@ async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -
     let workspace = f._dir.path().join("workspace");
     let features = crate::features::standard_snapshot();
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
-    harness.restore(&f.context, &f.runs, None).await.unwrap();
+    harness.restore(&f.context, None).await.unwrap();
     harness
 }
 
 /// How the turn of the one run in `session` ended, or `None` while it is open.
 async fn turn_end(f: &ChatSessions, session: &str) -> Option<mmdb::context::TurnStatus> {
     let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == session).expect("the session ran a turn");
-    match f.context.turn_state(session, &run.run_id).await.unwrap() {
+    turn_end_of(&f.context, session, &run.run_id).await
+}
+
+/// How the turn of `run` in `session` ended, or `None` while it is open.
+async fn turn_end_of(context: &crate::runtime::context::ContextCoordinator, session: &str, run: &str) -> Option<mmdb::context::TurnStatus> {
+    match context.turn_state(session, run).await.unwrap() {
         Some(mmdb::context::TurnState::Closed(summary)) => Some(summary.outcome.status),
         Some(mmdb::context::TurnState::Open(_)) => None,
-        None => panic!("{session} has no turn"),
+        None => panic!("{session} has no turn of {run}"),
     }
+}
+
+/// Where run records are kept.
+const RUN_RECORDS: &str = "runtime.runs";
+
+/// Takes the record of run `run_id` away, as a store that cannot read it
+/// would, and returns it for `put_back_run_record`.
+fn take_run_record(f: &ChatSessions, run_id: &str) -> serde_json::Value {
+    let state = f.context.runtime.shared_state();
+    let row = state.get(RUN_RECORDS, run_id).unwrap().expect("the run has a record");
+    state.apply(RUN_RECORDS, vec![mmdb::StateMutation::Delete { key: run_id.as_bytes().to_vec(), expected_revision: None }]).unwrap();
+    row.value
+}
+
+fn put_back_run_record(f: &ChatSessions, run_id: &str, record: serde_json::Value) {
+    f.context.runtime.shared_state().put(RUN_RECORDS, run_id, record).unwrap();
+}
+
+/// A review on the fake in `session` left for reconciliation, then a restart
+/// whose observation settles it on the fake's answer while the run's record
+/// cannot be read: the start cannot project the answer, so the attempt is
+/// settled, its projection pending and its turn open. Returns the fake, the
+/// sessions, the attempt and the run's record to put back.
+async fn unprojected_review(session: &str) -> (Arc<super::fake::FakeDriver>, ChatSessions, super::ledger::AttemptRecord, serde_json::Value) {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, session, "review this change").await.unwrap_err();
+    fake.observes(super::fake::Ending::Answer("the recovered review".into()));
+    let key = attempt_in(&f, session).key;
+    let record = take_run_record(&f, &key.run_id);
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let attempt = restarted.ledger().current(&key.run_id).unwrap().unwrap();
+    assert_eq!((attempt.key.clone(), attempt.phase), (key.clone(), AttemptPhase::Settled));
+    assert!(restarted.ledger().pending_projections().unwrap().iter().any(|a| a.key == key));
+    assert_eq!(turn_end_of(&f.context, session, &key.run_id).await, None);
+    (fake, f, attempt, record)
+}
+
+/// The `TurnCompleted` the session's watchers were told of `run`, with its
+/// status and error.
+fn told_completed(watched: &mut tokio::sync::broadcast::Receiver<crate::runtime::conversation::ConversationEvent>, run: &str) -> (crate::runtime::conversation::ConversationStatus, Option<String>) {
+    use crate::runtime::conversation::ConversationEvent;
+    loop {
+        match watched.try_recv().expect("the watchers were told the turn ended") {
+            ConversationEvent::TurnCompleted { run_id, status, error, .. } if run_id == run => return (status, error),
+            _ => {}
+        }
+    }
+}
+
+/// The run record of `run`, and its error.
+fn run_record(f: &ChatSessions, run: &str) -> (crate::runtime::run::RunStatus, Option<String>) {
+    let record = f.runs.get_run(run).unwrap().expect("the run has a record");
+    (record.status, record.error)
 }
 
 /// A native chat turn carries the personal memories only when the model it
@@ -2254,6 +2316,156 @@ async fn an_attempt_its_observation_decides_at_startup_ends_its_turn() {
     let run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.session_id == "observed").unwrap();
     assert_eq!(run.status, crate::runtime::run::RunStatus::Completed);
     assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+}
+
+/// A decided attempt whose outcome the start could not project keeps its
+/// turn open for the projection retry, and the next start's walk does not
+/// end it either. The retry waits its first wait, then projects the answer,
+/// closes the turn and the run completed, and tells the session's watchers.
+#[tokio::test]
+async fn a_projection_the_start_could_not_make_is_retried_into_its_turn() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("retried").await;
+    let run = attempt.key.run_id.clone();
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(turn_end_of(&f.context, "retried", &run).await, None);
+    put_back_run_record(&f, &run, record);
+    let mut watched = f.context.subscribe_presentations();
+
+    restarted.retry_projections(Instant::now()).await;
+    assert_eq!(turn_end_of(&f.context, "retried", &run).await, None, "the first retry waits");
+    restarted.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+    assert_eq!(turn_end_of(&f.context, "retried", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "retried").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Completed, None));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Completed, None));
+}
+
+/// A projection that keeps failing is retried with a growing wait a bounded
+/// number of times, then given up: a notice in the turn says the answer
+/// cannot be shown and why, the run record fails with it before the
+/// projection is acknowledged, and the turn closes failed.
+#[tokio::test]
+async fn a_projection_that_keeps_failing_ends_its_run_after_its_last_retry() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("given-up").await;
+    let run = attempt.key.run_id.clone();
+    put_back_run_record(&f, &run, record);
+    let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
+    f.harness.ledger().plant_lost_artifact(&answer).unwrap();
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let mut watched = f.context.subscribe_presentations();
+
+    let mut at = Instant::now();
+    for _ in 0..11 {
+        at += Duration::from_secs(11 * 60);
+        restarted.retry_projections(at).await;
+    }
+    assert_eq!(turn_end_of(&f.context, "given-up", &run).await, None, "eleven retries leave the turn open");
+    assert!(restarted.ledger().pending_projections().unwrap().iter().any(|a| a.key == attempt.key));
+    at += Duration::from_secs(11 * 60);
+    restarted.retry_projections(at).await;
+
+    const SHOWN: &str = "the answer could not be shown: artifact content unavailable";
+    assert_eq!(turn_end_of(&f.context, "given-up", &run).await, Some(TurnStatus::Failed));
+    let turn = f.context.runtime.get_conversation_turn("given-up", &run).await.unwrap().unwrap();
+    assert_eq!((turn.status, turn.error.as_deref()), (ConversationStatus::Failed, Some(SHOWN)));
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(SHOWN.to_owned())));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Failed, Some(SHOWN.to_owned())));
+    // Given up, it is no longer the retry's: a later pass changes nothing.
+    restarted.retry_projections(at + Duration::from_secs(3600)).await;
+    assert_eq!(run_record(&f, &run).0, crate::runtime::run::RunStatus::Failed);
+}
+
+/// An answer whose turn the owner undid while it was being made can never
+/// be shown there: the call hands its projection to the retry, which at its
+/// first try ends the run without it, failed, with a notice saying why.
+#[tokio::test]
+async fn an_answer_for_a_turn_undone_meanwhile_ends_its_run_failed() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let script = Script { steps: vec![Step::Accept, Step::Pause], ending: Ending::Answer("a review nobody waits for".into()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let undo = async {
+        let attempt = attempt_in(&f, "undone");
+        assert!(f.context.runtime.commit_session_undo("undone", &attempt.key.run_id).await.unwrap());
+    };
+    while_paused(&fake, ask_the_fake(&f, "undone", "review this change"), undo).await.unwrap_err();
+    let attempt = attempt_in(&f, "undone");
+    let run = attempt.key.run_id.clone();
+    assert_eq!(attempt.phase, AttemptPhase::Settled);
+    assert_eq!(turn_end_of(&f.context, "undone", &run).await, None);
+    let mut watched = f.context.subscribe_presentations();
+
+    f.harness.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+    const SHOWN: &str = "the answer could not be shown: original turn withdrawn";
+    assert_eq!(turn_end_of(&f.context, "undone", &run).await, Some(TurnStatus::Failed));
+    let (answers, status) = answered_in(&f, "undone").await;
+    assert_eq!((answers.len(), status), (0, ConversationStatus::Failed));
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(SHOWN.to_owned())));
+    assert!(f.harness.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Failed, Some(SHOWN.to_owned())));
+}
+
+/// A round's attempt is its round's owner's to project: the walk after a
+/// restart still ends its turn with the attempt's outcome, and handed to the
+/// projection retry it is left alone, its projection pending for the owner
+/// and its run untouched. A chat attempt decided beside it keeps its turn
+/// open for the retry, which projects it and ends the turn.
+#[tokio::test]
+async fn the_projection_retry_leaves_a_rounds_attempt_to_its_owner() {
+    use mmdb::context::{TurnMark, TurnStatus};
+    use tokio::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
+    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
+    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
+    let ledger = AttemptLedger::new(store.shared_state(), Some(Arc::new(FakeGuards::default())));
+    let runs = crate::runtime::run::RunEngine::new(store.clone());
+    let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let features = crate::features::standard_snapshot();
+    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
+    harness.restore(&context, None).await.unwrap();
+    let decide = |run: &RunContext| {
+        let attempt = ledger.dispatch(run, None, decision_builtin(), scope_ws(None, true)).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap().key
+    };
+    // A round's turn and a chat turn, each with a decided attempt not yet projected.
+    let round = round_run("round-run", round_binding());
+    let opening = TurnMark::Open { kind: crate::runtime::context::opening_kind(&round) };
+    context.append_marked(&round, opening, "round-run:open".into(), mmdb::context::HistoryKind::Notice, serde_json::Value::Null, Vec::new()).await.unwrap();
+    let round_key = decide(&round);
+    let chat = RunContext::chat("chat-beside", &features);
+    let started = runs.begin(chat.clone()).await.unwrap();
+    let record = crate::runtime::conversation::ConversationTurnRecord::new("chat-beside", &chat.run_id, RunKind::Chat, "answer me");
+    context.begin_turn(chat.clone(), vec![ChatContentPart::text("answer me")], record, None).await.unwrap();
+    let chat_key = decide(&chat);
+    drop(started);
+
+    context.recover_interrupted(&ledger).await.unwrap();
+    assert_eq!(turn_end_of(&context, &round.session_id, &round.run_id).await, Some(TurnStatus::Completed));
+    assert_eq!(turn_end_of(&context, "chat-beside", &chat.run_id).await, None);
+    harness.retry_projection(&round_key);
+    harness.retry_projection(&chat_key);
+    harness.retry_projections(Instant::now() + Duration::from_secs(31)).await;
+
+    assert_eq!(turn_end_of(&context, "chat-beside", &chat.run_id).await, Some(TurnStatus::Completed));
+    assert_eq!(runs.get_run(&chat.run_id).unwrap().unwrap().status, crate::runtime::run::RunStatus::Completed);
+    let pending: Vec<_> = ledger.pending_projections().unwrap().into_iter().map(|a| a.key).collect();
+    assert_eq!(pending, [round_key]);
 }
 
 /// The owner hands a turn from a driver outside the daemon to the builtin:

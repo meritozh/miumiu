@@ -131,7 +131,7 @@ where
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, drivers, f.dir.path().to_owned(), &crate::features::standard_snapshot(), false, miumiu_contracts::permission::RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);
-    harness.restore(&context, &runs, Some(rounds)).await.unwrap();
+    harness.restore(&context, Some(rounds)).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     crate::runtime::chat_runtime::SessionRuntime::new(

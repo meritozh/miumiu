@@ -1,7 +1,7 @@
 //! The dispatch commit is the last durable boundary before driver I/O. The run head
 //! serializes all facts for that run, while attempt state is persisted once under `attempt/{id}`.
 mod recovery;
-pub(crate) use recovery::{LiveTurn, RunAttempt};
+pub(crate) use recovery::{LiveTurn, RunAttempt, TurnWithdrawn};
 
 use super::{
     drivers::NativeBinding,
@@ -1563,6 +1563,14 @@ impl AttemptLedger {
             StateMutation::Delete { key: key.into_bytes(), expected_revision: None }
         };
         self.state.apply(NS, vec![mutation])?;
+        Ok(())
+    }
+
+    /// Loses the stored text of the artifact `pin`, as a store that lost it
+    /// would: reading it fails from now on.
+    pub(crate) fn plant_lost_artifact(&self, pin: &ArtifactRef) -> Result<()> {
+        let key = format!("blob/{}", pin.digest).into_bytes();
+        self.state.apply(NS, vec![StateMutation::Delete { key, expected_revision: None }])?;
         Ok(())
     }
 }

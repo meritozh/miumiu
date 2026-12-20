@@ -262,9 +262,14 @@ impl ContextCoordinator {
     /// Closes the turn of a run that has ended, with the status of its durable
     /// run record; a run without one (a graph agent node, a direct tool call)
     /// ended by interruption. A run still marked running, or whose harness
-    /// outcome is not yet projected, keeps its turn open. Returns whether it closed.
+    /// outcome is not yet projected, keeps its turn open. The session's
+    /// watchers learn that the turn ended (`TurnCompleted`): it ends outside
+    /// any live call of theirs, after a reconciliation, a recovery or a
+    /// retried projection. Returns whether it closed the turn now.
     pub(crate) async fn close_ended_turn(&self, session: &str, run_id: &str) -> anyhow::Result<bool> {
-        if crate::harness::ledger::AttemptLedger::preserve_run(&self.state, run_id)? {
+        if crate::harness::ledger::AttemptLedger::preserve_run(&self.state, run_id)?
+            || matches!(self.turn_state(session, run_id).await?, Some(TurnState::Closed(_)))
+        {
             return Ok(false);
         }
         let record: Option<RunRecord> = self.runtime.get_state("runtime.runs", run_id.as_bytes())?;
@@ -287,20 +292,34 @@ impl ContextCoordinator {
         // Its records already present the turn; the close adds only the outcome.
         self.close_turn(&run, turn_outcome(status, error.as_deref(), None, elapsed_ms)?, None)
             .await?;
+        let completed_at_ts = record
+            .as_ref()
+            .and_then(|r| r.completed_at_ts)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64);
+        let _ = self.presentations.send(ConversationEvent::TurnCompleted {
+            session_id: session.to_owned(),
+            run_id: run_id.to_owned(),
+            status,
+            completed_at_ts,
+            error,
+            usage: None,
+        });
         Ok(true)
     }
 
     /// How a turn the previous process left open ends, or `None` while it has a
     /// live owner.
     ///
-    /// After a restart nothing runs in memory, so the only live owner is a
-    /// harness attempt whose outcome is still undecided: it awaits
-    /// reconciliation or a handoff, and whoever decides it projects the outcome
-    /// and closes the turn. Every other open turn was cut off by the restart and
-    /// ends now: with its attempt's decided outcome (projected into the run
-    /// record or not), else its run record's terminal status, else Interrupted
-    /// (a run without a record: a graph agent node, a delegated Work child, a
-    /// direct tool call).
+    /// After a restart nothing runs in memory, so a live owner is a harness
+    /// attempt: one whose outcome is still undecided (it awaits reconciliation
+    /// or a handoff, and whoever decides it projects the outcome and closes
+    /// the turn), or a decided one whose outcome the startup replay could not
+    /// project (the projection retry, handed it by the harness's `restore`,
+    /// projects it and closes the turn). Every other open turn was cut off by
+    /// the restart and ends now: with its attempt's decided outcome (a round's
+    /// attempt whose projection its owner still has to take, too), else its
+    /// run record's terminal status, else Interrupted (a run without a record:
+    /// a graph agent node, a delegated Work child, a direct tool call).
     pub(super) fn restart_end(
         &self,
         ledger: &crate::harness::ledger::AttemptLedger,
@@ -309,7 +328,7 @@ impl ContextCoordinator {
         use crate::harness::ledger::RunAttempt;
         let record: Option<RunRecord> = self.runtime.get_state("runtime.runs", open.run.as_bytes())?;
         let (status, error, ended_at) = match ledger.run_attempt(&open.run)? {
-            RunAttempt::Undecided => return Ok(None),
+            RunAttempt::Undecided | RunAttempt::Unprojected => return Ok(None),
             RunAttempt::Decided { status, error, ended_at_ts } => (status, error, Some(ended_at_ts)),
             RunAttempt::None => match &record {
                 Some(r) if r.status != RunStatus::Running => (r.status, r.error.clone(), r.completed_at_ts),

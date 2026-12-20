@@ -439,11 +439,13 @@ impl ContextCoordinator {
 
     /// Startup: ends every conversation turn the previous process left open
     /// that no live owner will end (see `restart_end`). It walks only open
-    /// turns, and for each reads only its tool-call index and the history from
-    /// the record that opened it: it closes its unfinished assistant messages
-    /// as interrupted, and closes the turn, which first gives each call still
-    /// without a result an `EffectUnknown` one. Closed turns are not read.
-    /// Returns how many messages and calls it settled.
+    /// turns, and for each reads only the history from the record that opened
+    /// it and, for a turn it ends, its tool-call index. No writer of a turn
+    /// outlives a restart, so every open turn's unfinished assistant messages
+    /// close as interrupted, whoever ends the turn; a turn without a live
+    /// owner then closes, which first gives each call still without a result
+    /// an `EffectUnknown` one. Closed turns are not read. Returns how many
+    /// messages it closed and calls the closes settled.
     pub async fn recover_interrupted(&self, ledger: &crate::harness::ledger::AttemptLedger) -> anyhow::Result<usize> {
         let (mut settled, mut closed) = (0, 0);
         let mut after: Option<TurnCursor> = None;
@@ -455,8 +457,9 @@ impl ContextCoordinator {
                 })
                 .await?;
             for open in page.turns {
+                settled += self.interrupt_messages(&open).await?;
                 let Some((run, outcome)) = self.restart_end(ledger, &open)? else { continue };
-                settled += self.settle_interrupted_turn(&open).await?;
+                settled += self.unpaired_calls(&open).await?;
                 self.close_turn(&run, outcome, None).await?;
                 closed += 1;
             }
@@ -471,11 +474,9 @@ impl ContextCoordinator {
         Ok(settled)
     }
 
-    /// Brings an open turn's records to where its close can follow: every
-    /// assistant message it started has a terminal. Returns how many messages
-    /// it closed plus how many calls still wait for a result (the close
-    /// settles those).
-    async fn settle_interrupted_turn(&self, open: &OpenTurn) -> anyhow::Result<usize> {
+    /// How many calls of an open turn still wait for a result: its close
+    /// settles those.
+    async fn unpaired_calls(&self, open: &OpenTurn) -> anyhow::Result<usize> {
         let mut unpaired = 0;
         let mut after: Option<String> = None;
         loop {
@@ -488,9 +489,15 @@ impl ContextCoordinator {
             unpaired += page.calls.iter().filter(|call| call.result.is_none()).count();
             match page.next {
                 Some(next) => after = Some(next),
-                None => break,
+                None => return Ok(unpaired),
             }
         }
+    }
+
+    /// Closes every assistant message an open turn started and never ended,
+    /// as interrupted: a close may follow, now or once its owner ends it.
+    /// Returns how many it closed.
+    async fn interrupt_messages(&self, open: &OpenTurn) -> anyhow::Result<usize> {
         let mut started = BTreeMap::new();
         let mut cursor = open.opened_sequence.saturating_sub(1);
         loop {
@@ -529,7 +536,7 @@ impl ContextCoordinator {
             .await?;
             interrupted += 1;
         }
-        Ok(interrupted + unpaired)
+        Ok(interrupted)
     }
 
     async fn original_available(&self, pin: &RecordPin) -> anyhow::Result<bool> {

@@ -185,6 +185,7 @@ pub struct CompositionCleanup {
     #[cfg(feature = "feature-work")]
     work_driver: Option<Arc<crate::work::driver::WorkDriver>>,
     sweeper: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
+    projection_retry: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-memory")]
     memory_upkeep: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
 }
@@ -200,6 +201,7 @@ impl CompositionCleanup {
             #[cfg(feature = "feature-work")]
             work_driver: None,
             sweeper: None,
+            projection_retry: None,
             #[cfg(feature = "feature-memory")]
             memory_upkeep: None,
         }
@@ -219,6 +221,10 @@ impl CompositionCleanup {
         if let Some((stop, sweeper)) = self.sweeper.take() {
             stop.cancel();
             let _ = sweeper.await;
+        }
+        if let Some((stop, retry)) = self.projection_retry.take() {
+            stop.cancel();
+            let _ = retry.await;
         }
         #[cfg(feature = "feature-work")]
         if let Some(driver) = self.work_driver.take() {
@@ -505,7 +511,10 @@ async fn start_services<B: Bundle>(
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 
-    harness.restore(&context, &runs, None).await?;
+    harness.restore(&context, None).await?;
+    // From here on, the projections this process could not make are retried.
+    let stop_projecting = tokio_util::sync::CancellationToken::new();
+    cleanup.projection_retry = Some((stop_projecting.clone(), harness.spawn_projection_retry(stop_projecting)));
     let sessions = SessionRuntime::new(
         agents,
         SessionRuntimeDependencies {
@@ -1020,7 +1029,7 @@ async fn start_work(
         Some(FeatureId::new(ORCHESTRATION_WORK).expect("static feature")),
         |_| crate::work::front_tools::GUIDANCE.into(),
     )?;
-    harness.restore(context, runs.as_ref(), Some(runtime.clone())).await?;
+    harness.restore(context, Some(runtime.clone())).await?;
     let driver = crate::work::driver::WorkDriver::start_with_limits(
         config.work.max_active_work,
         graph_recovery,

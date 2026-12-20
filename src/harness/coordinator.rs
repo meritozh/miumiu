@@ -42,6 +42,9 @@ pub struct AttemptCoordinator {
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: std::sync::OnceLock<std::sync::Weak<ContextCoordinator>>,
     rounds: std::sync::OnceLock<std::sync::Weak<dyn Rounds>>,
+    /// The decided attempts whose outcome this process could not yet bring
+    /// into their turns.
+    pub(super) projections: super::projection_retry::ProjectionRetry,
     standing_orders: String,
 }
 
@@ -144,6 +147,7 @@ impl AttemptCoordinator {
             store,
             context: Default::default(),
             rounds: Default::default(),
+            projections: Default::default(),
             standing_orders: orders,
         })
     }
@@ -665,14 +669,11 @@ impl AttemptCoordinator {
     /// their owner: observes each attempt the previous process left
     /// undecided (a round's attempts wait for the call that binds their
     /// owner), and ends the turn of each one its observation decides as a
-    /// reconciliation would, in this same start. Then replays the
-    /// projections still pending.
-    pub(crate) async fn restore(
-        &self,
-        context: &Arc<ContextCoordinator>,
-        runs: &RunEngine,
-        rounds: Option<Arc<dyn Rounds>>,
-    ) -> Result<()> {
+    /// reconciliation would, in this same start. The call without the
+    /// rounds' owner then hands the projection retry every outcome the
+    /// startup replay could not project: the walk before it left their
+    /// turns open for the retry (a round's are its owner's to project).
+    pub(crate) async fn restore(&self, context: &Arc<ContextCoordinator>, rounds: Option<Arc<dyn Rounds>>) -> Result<()> {
         self.context.get_or_init(|| Arc::downgrade(context));
         if let Some(rounds) = &rounds {
             self.rounds.get_or_init(|| Arc::downgrade(rounds));
@@ -694,7 +695,12 @@ impl AttemptCoordinator {
                 }
             }
         }
-        self.ledger().replay_projections(runs, context).await
+        if rounds.is_none() {
+            for attempt in self.ledger().pending_projections()? {
+                self.retry_projection(&attempt.key);
+            }
+        }
+        Ok(())
     }
 
     /// Reinspect an acknowledged original operation without acquiring a new
@@ -765,7 +771,20 @@ impl AttemptCoordinator {
         Ok(())
     }
 
+    /// Projects the outcome of the decided attempt `key` and ends its turn
+    /// (`project_control`). A projection that fails goes to the projection
+    /// retry, which ends the turn later; the error still reaches the caller.
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
+        let projected = self.project_decided(key).await;
+        if projected.is_err() {
+            self.retry_projection(key);
+        }
+        projected
+    }
+
+    /// Projects the outcome of the decided attempt `key`, has its round's
+    /// owner settle the round, and ends its turn.
+    pub(super) async fn project_decided(&self, key: &AttemptKey) -> Result<()> {
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
         let rounds = self.rounds();
         self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, rounds.as_deref(), key).await
