@@ -4,7 +4,7 @@ members = ["crates/*"]
 
 [workspace.dependencies]
 nsh-core = "=0.8.1"
-nsh-base = "=0.8.1"
+nsh-base = "=0.10.1"
 nsh-bundler = "=0.8.1"
 nsh-engine = "=0.8.1"
 mmdb = { path = "crates/mmdb" }

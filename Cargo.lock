@@ -3184,9 +3184,9 @@ dependencies = [
  "mmdb",
  "mockito",
  "nix 0.32.0",
- "nsh-base",
+ "nsh-base 0.10.1",
  "nsh-bundler",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-engine",
  "nsh-platform-macos",
  "nsh-testing",
@@ -3253,7 +3253,7 @@ dependencies = [
  "futures",
  "libc",
  "miumiu-contracts",
- "nsh-core",
+ "nsh-core 0.8.1",
  "plugin-config",
  "reqwest 0.12.28",
  "serde",
@@ -3467,7 +3467,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.8.1",
  "ratex-font",
  "ratex-layout",
  "ratex-parser",
@@ -3488,6 +3488,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-base"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "265ec0e2f37cf71719f59a79d64e295cdf4e4adfbb34c2911d938d3713ee2059"
+dependencies = [
+ "chrono",
+ "html5ever",
+ "imara-diff",
+ "log",
+ "markdown",
+ "markup5ever_rcdom",
+ "nsh-core 0.10.1",
+ "regex",
+ "regex-cursor",
+ "regex-syntax",
+ "ropey",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "syntect",
+ "two-face",
+ "unicode-linebreak",
+ "unicode-segmentation",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
 name = "nsh-bundler"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3497,8 +3525,8 @@ dependencies = [
  "dunce",
  "imagesize",
  "log",
- "nsh-base",
- "nsh-core",
+ "nsh-base 0.8.1",
+ "nsh-core 0.8.1",
  "nsh-i18n",
  "nsh-js",
  "oxc",
@@ -3529,7 +3557,7 @@ dependencies = [
  "libc",
  "log",
  "naga",
- "nsh-macros",
+ "nsh-macros 0.8.1",
  "nsh-updater",
  "ordered-float",
  "percent-encoding",
@@ -3550,6 +3578,36 @@ dependencies = [
  "unicode-linebreak",
  "unicode-properties",
  "ureq",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1899531bfae6353441adb749ea2a1bb1029ee33cb54e84652b4591d70692af3"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.10.1",
+ "ordered-float",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "skrifa",
+ "taffy",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
  "url",
  "windows-sys 0.61.2",
  "wuff",
@@ -3580,7 +3638,7 @@ dependencies = [
  "env_filter",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-gpu",
  "nsh-js",
  "nsh-package",
@@ -3606,7 +3664,7 @@ version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2c3a5d6cfcf454d68d0c937aec805c2e99fa56da2497aa3c215d06ba6fa9f3a"
 dependencies = [
- "nsh-core",
+ "nsh-core 0.8.1",
  "serde_json",
  "wgpu",
 ]
@@ -3632,7 +3690,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-i18n",
  "percent-encoding",
  "quickjs-jit",
@@ -3653,6 +3711,20 @@ name = "nsh-macros"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17f709be388ca04b7ea856357b3ebbfb7f3970b655ed0793439a28be4b08553d"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa",
+ "syn 2.0.119",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-macros"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce2ae5d1cade993724f7a48b0e2c81dc9eae1a2942f172513948ce19a7d2e81"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -3688,7 +3760,7 @@ dependencies = [
  "dispatch2",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-engine",
  "objc2",
  "objc2-app-kit",
@@ -3714,8 +3786,8 @@ dependencies = [
  "dispatch2",
  "libc",
  "log",
- "nsh-base",
- "nsh-core",
+ "nsh-base 0.8.1",
+ "nsh-core 0.8.1",
  "nsh-engine",
  "nsh-platform-apple",
  "objc2",
@@ -3744,7 +3816,7 @@ dependencies = [
  "dunce",
  "log",
  "nsh-bundler",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-dev",
  "nsh-engine",
  "nsh-js",
@@ -5615,6 +5687,19 @@ dependencies = [
  "aho-corasick",
  "memchr",
  "regex-syntax",
+]
+
+[[package]]
+name = "regex-cursor"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0497c781d2f982ae8284d2932aee6a877e58a4541daa5e8fadc18cc75c23a61d"
+dependencies = [
+ "log",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "ropey",
 ]
 
 [[package]]
