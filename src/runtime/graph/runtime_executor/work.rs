@@ -3,6 +3,9 @@
 //! Each tool leaf passes the gate of the round's attempt first; a delegated
 //! step runs only tools that gate lets through unasked.
 use super::*;
+use crate::agent::core::Agent;
+use crate::agent::types::AgentConfig;
+use crate::runtime::conversation::ConversationStatus;
 use crate::harness::{
     native::{DispatchAttempt, NativeAttempt},
     permission::{builtin_gate, Gate},
@@ -133,7 +136,6 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                         lease: &self.lease,
                         sources: self.sources.clone(),
                     },
-                    None,
                     true,
                 )
                 .await
@@ -206,5 +208,151 @@ impl Drop for AdmittedLeaf {
                 tracing::warn!(action = %id, %error, "a dropped graph leaf left its intent open");
             }
         }
+    }
+}
+
+pub(crate) enum DurableTurnMode<'a> {
+    WorkChild {
+        context: &'a Arc<ContextCoordinator>,
+        lease: &'a ExecutionHandle,
+        sources: Vec<RecordPin>,
+    },
+}
+
+pub(crate) struct DurableTurnOutput {
+    pub text: Option<String>,
+    pub context_sources: Vec<RecordPin>,
+}
+
+pub(crate) enum DurableTurnError {
+    Preflight(anyhow::Error),
+    PostDispatch {
+        error: anyhow::Error,
+        dispatched_tools: bool,
+        projection: bool,
+    },
+}
+
+impl From<DurableTurnError> for anyhow::Error {
+    fn from(value: DurableTurnError) -> Self {
+        match value {
+            DurableTurnError::Preflight(e) | DurableTurnError::PostDispatch { error: e, .. } => e,
+        }
+    }
+}
+
+pub(crate) async fn run_durable_subagent_turn(
+    router: Arc<LlmRouter>,
+    registry: Arc<ToolRegistry>,
+    config: AgentConfig,
+    prompt: &str,
+    mode: DurableTurnMode<'_>,
+    require_nonempty: bool,
+) -> Result<DurableTurnOutput, DurableTurnError> {
+    let agent = Agent::new(router, registry, config);
+    let mut rx = agent.subscribe();
+    let mut delta_text = String::new();
+
+    let durable_setup = match mode {
+        DurableTurnMode::WorkChild { context, lease, sources } => {
+            let parts = vec![ChatContentPart::text(prompt)];
+            let turn = match context.begin_work_child(lease, prompt, sources).await {
+                Ok(turn) => turn,
+                Err(error) => {
+                    close_failed_turn(context, lease.run(), &error).await;
+                    return Err(DurableTurnError::Preflight(error));
+                }
+            };
+            (context, turn, lease.run().clone(), parts, Vec::new())
+        }
+    };
+
+    let context_sources;
+    {
+        let (context, turn, run, parts, prefixes) = durable_setup;
+        if let Err(error) = agent
+            .prompt_turn(crate::agent::core::TurnInput {
+                canonical_parts: parts,
+                ephemeral_prefixes: prefixes,
+                run_context: Some(run.clone()),
+                context: Some(turn.clone()),
+                ..Default::default()
+            })
+            .await
+        {
+            close_failed_turn(context, &run, &error).await;
+            return Err(DurableTurnError::PostDispatch {
+                error,
+                dispatched_tools: turn.has_dispatched_tools().await,
+                projection: false,
+            });
+        }
+        context_sources = turn.context_sources().await;
+        let (completed, terminal) = turn.projected_turn().await;
+        let usage = match terminal {
+            Some(crate::runtime::conversation::ConversationEvent::TurnCompleted { usage, .. }) => usage,
+            _ => None,
+        };
+        let recorded = async {
+            let outcome = crate::runtime::context::turn_outcome(
+                ConversationStatus::Completed,
+                None,
+                usage.as_ref(),
+                completed.elapsed_ms,
+            )?;
+            context.close_turn(&run, outcome, None).await
+        }
+        .await;
+        recorded.map_err(|error| DurableTurnError::PostDispatch {
+            error,
+            dispatched_tools: false,
+            projection: true,
+        })?;
+    }
+
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            AgentEvent::TextDelta { delta } => delta_text.push_str(&delta),
+            AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
+            _ => {}
+        }
+    }
+    let message_text = agent
+        .messages()
+        .await
+        .into_iter()
+        .rev()
+        .find(|m| m.role() == "assistant")
+        .map(|m| m.text_for_storage())
+        .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
+    if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+        return Err(DurableTurnError::PostDispatch {
+            error: anyhow::anyhow!("delegate finished without an answer"),
+            dispatched_tools: false,
+            projection: false,
+        });
+    }
+    Ok(DurableTurnOutput {
+        text: message_text,
+        context_sources,
+    })
+}
+
+/// Ends a child run's turn after its agent loop stopped with `error`. Reporting
+/// that error matters more than this write; if the write fails as well, startup
+/// recovery closes the turn as interrupted.
+async fn close_failed_turn(context: &ContextCoordinator, run: &RunContext, error: &anyhow::Error) {
+    let closed = async {
+        let outcome = crate::runtime::context::turn_outcome(
+            ConversationStatus::Failed,
+            Some(&error.to_string()),
+            None,
+            None,
+        )?;
+        context.close_turn(run, outcome, None).await
+    }
+    .await;
+    if let Err(close) = closed {
+        tracing::warn!(run_id = %run.run_id, error = %close, "child turn stays open until startup recovery");
     }
 }

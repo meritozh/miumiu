@@ -1322,6 +1322,7 @@ impl GraphEngine {
             completed_at_ts: None,
             error_code: None,
             error: None,
+            child: None,
         };
         let mut prior_effect_uncertain = false;
         let effect = if let Some(effect_key) = write_effect_key {
@@ -1387,6 +1388,13 @@ impl GraphEngine {
         } else {
             None
         };
+        // An agent node that dispatches makes one agent call, which both
+        // executors key by the execution's id under its graph run: the
+        // record names the call before it starts.
+        let mut execution = execution;
+        if preflight_failure.is_none() && matches!(node.kind, NodeKind::Agent { .. }) {
+            execution.child = Some(miumiu_contracts::harness::ChildCall::of(run_id, &execution_id));
+        }
 
         let mut run = stored.value;
         run.ready_node_ids.remove(0);

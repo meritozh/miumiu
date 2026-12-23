@@ -22,8 +22,9 @@ pub(crate) enum Caller {
     /// parent's mode as its bound: the builtin then runs at its parent's
     /// mode, any other driver at no more than auto-accept-edits.
     Chat,
-    /// A Work round, or an agent node of a graph no Work owns: nobody is
-    /// there, so every driver runs at auto-accept-edits.
+    /// A Work round: nobody is there, so every driver runs at
+    /// auto-accept-edits. (An agent node of a graph no Work owns is a child
+    /// call bounded by auto-accept-edits, which comes to the same.)
     Unattended,
 }
 

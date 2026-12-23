@@ -73,6 +73,18 @@ impl HarnessSelection {
     pub fn asks_plan(&self) -> bool {
         self.interaction_mode == Some(InteractionMode::Plan)
     }
+
+    /// What `call` asks for, as routing reads it: its harness is the
+    /// profile the call is fixed on; it discloses nothing beyond its task.
+    pub fn from_call(call: &crate::permission::CallSelection) -> Self {
+        Self {
+            fixed: call.harness.clone(),
+            runtime_mode: call.runtime_mode,
+            interaction_mode: call.interaction_mode,
+            workspace: call.workspace.clone(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A session's own harness settings; a topic follows its session.

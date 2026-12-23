@@ -294,8 +294,8 @@ impl<'a> GraphCtx<'a> {
                 if node.effect_class != EffectClass::NonIdempotentWrite {
                     v.err(format!("{base}.effectClass"), "Agent nodes must declare NonIdempotentWrite");
                 }
-                // Both executors still run the old delegated-turn path, which
-                // cannot honour a selection; refused rather than ignored.
+                // Work's executor still runs the old delegated-turn path,
+                // which cannot honour a selection; refused rather than ignored.
                 if !selection.is_default() {
                     v.err(format!("{base}.selection"), "Agent nodes cannot choose a harness, mode or workspace yet");
                 }

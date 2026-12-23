@@ -3,17 +3,20 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::agent::core::Agent;
-use crate::agent::types::{AgentConfig, AgentEvent, AgentRunBudget};
+use crate::agent::types::{AgentEvent, AgentRunBudget};
 use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
+use crate::harness::HarnessSelection;
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{
     AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, StopReason, TaskType,
 };
+use crate::runtime::agent_call::{
+    AgentCall, AgentCallOutcome, AgentCalls, CallNotStarted, CallParent, CallSession, CallStatus,
+    ChildRequest,
+};
 use crate::runtime::context::ContextCoordinator;
-use crate::runtime::conversation::{ConversationStatus, ConversationTurnRecord};
-use crate::runtime::execution::ExecutionHandle;
-use crate::runtime::run::{RunContext, RunKind};
+use crate::runtime::run::RunContext;
+use miumiu_contracts::permission::{CallSelection, EffectiveMode};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
     GraphToolInvocationContext, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
@@ -43,6 +46,8 @@ pub struct RuntimeGraphExecutor {
     /// The system prompt its agent nodes run under: they carry only their
     /// task, and the instructions belong to whoever runs them.
     agent_instructions: String,
+    /// How its agent nodes make their agent calls.
+    calls: AgentCalls,
 }
 
 impl RuntimeGraphExecutor {
@@ -52,6 +57,7 @@ impl RuntimeGraphExecutor {
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
         agent_instructions: String,
+        calls: AgentCalls,
     ) -> Self {
         let worker_feature_snapshot = Arc::new(
             feature_snapshot
@@ -72,6 +78,7 @@ impl RuntimeGraphExecutor {
             feature_snapshot,
             worker_feature_snapshot,
             agent_instructions,
+            calls,
         }
     }
 
@@ -159,70 +166,58 @@ impl RuntimeGraphExecutor {
         })
     }
 
-    /// Runs an agent node as a sub-agent turn of its own under the graph run,
-    /// with the worker features and this executor's instructions.
+    /// Runs an agent node as an agent call of its graph run, keyed by the
+    /// node's execution: in a child session of its own, with the worker
+    /// features and this executor's instructions, its task sourced from
+    /// `call`, the graph's record of the call. No attempt makes the call,
+    /// so it runs unattended: at auto-accept-edits at most.
     async fn execute_agent(
         &self,
         request: &NodeExecutionRequest,
         prompt: &str,
+        selection: &CallSelection,
+        call: Option<RecordPin>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let mut run_context = RunContext::external(
-            &request.session_id,
-            &request.execution_id,
-            &self.worker_feature_snapshot,
-        )
-        .with_topic(request.topic_id);
-        run_context.parent_run_id = Some(request.run_id.clone());
-        let recall_memory = self.worker_feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY);
-        let config = AgentConfig {
-            run_budget: AgentRunBudget {
+        let parent = CallParent {
+            run: graph_history_run(request, &self.worker_feature_snapshot),
+            attempt: None,
+            mode: EffectiveMode {
+                runtime: crate::harness::permission::UNATTENDED,
+                ..EffectiveMode::default()
+            },
+            features: self.worker_feature_snapshot.clone(),
+            workspace: None,
+            budget: AgentRunBudget {
                 max_duration: request.node.timeout_ms.map(std::time::Duration::from_millis),
                 ..Default::default()
             },
-            feature_scope: self.feature_scope,
-            feature_snapshot: self.worker_feature_snapshot.clone(),
-            system_prompt: self.agent_instructions.clone(),
-            ..Default::default()
+            stop: node_stop(),
         };
-        let mode = match &self.context {
-            Some(context) => DurableTurnMode::Turn { context, run: run_context.clone(), recall_memory },
-            None => DurableTurnMode::None,
+        let call = AgentCall {
+            session: CallSession::Child(ChildRequest {
+                key: request.execution_id.clone(),
+                parent,
+                instructions: self.agent_instructions.clone(),
+                sources: call.into_iter().collect(),
+            }),
+            selection: HarnessSelection::from_call(selection),
+            task: vec![ChatContentPart::text(prompt)],
+            round: None,
         };
-        let turn = run_durable_subagent_turn(
-            self.router.clone(),
-            self.registry.clone(),
-            config,
-            prompt,
-            mode,
-            Some(run_context),
-            false,
-        )
-        .await
-        .map_err(|error| match error {
-            DurableTurnError::Preflight(e) => NodeExecutionFailure::permanent("context_preflight", e.to_string()),
-            DurableTurnError::PostDispatch { projection: true, error, .. } => {
-                NodeExecutionFailure::permanent("context_projection", error.to_string())
-            }
-            // Only a dispatched tool can have had an effect; a turn that failed in the
-            // model before any tool ran (a provider error, a refusal) changed nothing.
-            DurableTurnError::PostDispatch { error, dispatched_tools: true, .. } => {
-                NodeExecutionFailure::effect_unknown("delegate_interrupted", error.to_string())
-            }
-            DurableTurnError::PostDispatch { error, .. } => {
-                NodeExecutionFailure::permanent("delegate_before_tools", error.to_string())
-            }
-        })?;
         Ok(NodeExecutionOutput {
-            context_sources: turn.context_sources,
-            output: json!({ "text": turn.text.unwrap_or_else(|| "(no output)".to_string()) }),
+            context_sources: Vec::new(),
+            output: child_node_output(self.calls.call(call).await)?,
             external_receipt_id: None,
         })
     }
 
+    /// Runs the leaf `request` dispatches; `call` is the graph's record of
+    /// it, which an agent node's call depends on.
     async fn execute_leaf(
         &self,
         request: NodeExecutionRequest,
         tools: &ToolSetSnapshot,
+        call: Option<RecordPin>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         match &request.node.kind {
             NodeKind::Tool { tool_name, tool_schema_hash } => {
@@ -246,7 +241,9 @@ impl RuntimeGraphExecutor {
                 "restricted_agent_tools_forbidden",
                 "restricted agent nodes cannot contain tools",
             )),
-            NodeKind::Agent { prompt, .. } => self.execute_agent(&request, prompt).await,
+            NodeKind::Agent { prompt, selection } => {
+                self.execute_agent(&request, prompt, selection, call).await
+            }
             NodeKind::Guard { .. } | NodeKind::Approval { .. } => Err(NodeExecutionFailure::permanent(
                 "control_node_dispatched",
                 "graph control node was incorrectly dispatched to the leaf executor",
@@ -365,6 +362,41 @@ pub(crate) fn leaf_output(result: ToolResult) -> Result<NodeExecutionOutput, Nod
     })
 }
 
+/// What an agent call's outcome makes of the agent node that made it: its
+/// answer when it completed. The call's own ledger knows what a child that
+/// ended did, so only a child in doubt, or a call whose end cannot be read,
+/// leaves its node's effect unknown; one that never began, or that ended
+/// without completing, failed with nothing in doubt.
+pub(crate) fn child_node_output(called: anyhow::Result<AgentCallOutcome>) -> Result<Value, NodeExecutionFailure> {
+    let outcome = match called {
+        Ok(outcome) => outcome,
+        Err(error) if error.is::<CallNotStarted>() => {
+            return Err(NodeExecutionFailure::permanent("child_not_started", format!("{error:#}")));
+        }
+        Err(error) => return Err(NodeExecutionFailure::effect_unknown("child_unknown", format!("{error:#}"))),
+    };
+    let ended = |how: &str| {
+        let why = outcome.text.as_deref().unwrap_or("no reason given");
+        format!("child run {} {how}: {why}", outcome.run)
+    };
+    match outcome.status {
+        CallStatus::Completed => Ok(json!({ "text": outcome.text.as_deref().unwrap_or("(no output)") })),
+        CallStatus::EffectUnknown => {
+            Err(NodeExecutionFailure::effect_unknown("child_effect_unknown", ended("needs reconciliation")))
+        }
+        CallStatus::Failed => Err(NodeExecutionFailure::permanent("child_failed", ended("failed"))),
+        CallStatus::Cancelled => Err(NodeExecutionFailure::permanent("child_cancelled", ended("was cancelled"))),
+        CallStatus::Interrupted => Err(NodeExecutionFailure::permanent("child_interrupted", ended("was interrupted"))),
+    }
+}
+
+/// The stop of the node execution running now, cancelled once the engine
+/// stops waiting for it (its graph was cancelled, or it timed out): an agent
+/// call the node makes stops with it.
+pub(crate) fn node_stop() -> tokio_util::sync::CancellationToken {
+    crate::runtime::blocking::Attempt::current().map(|attempt| attempt.stop).unwrap_or_default()
+}
+
 /// The identity under which a graph run's own history is written: the graph run,
 /// with the run that invoked it as its history parent, so its records continue
 /// that run's conversation turn.
@@ -430,21 +462,24 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
             effect_class: request.node.effect_class,
             ..ToolEffectContract::default()
         };
-        if let Some(context) = &self.context {
-            record_durable_tool_start(
-                context,
-                &run,
-                format!("{call_id}:leaf:call"),
-                &call_id,
-                &name,
-                &request.input,
-                effect,
-            )
-            .await
-            .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?;
-        }
+        let call = match &self.context {
+            Some(context) => Some(
+                record_durable_tool_start(
+                    context,
+                    &run,
+                    format!("{call_id}:leaf:call"),
+                    &call_id,
+                    &name,
+                    &request.input,
+                    effect,
+                )
+                .await
+                .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?,
+            ),
+            None => None,
+        };
         let tools = self.registry.snapshot(self.feature_scope, &self.feature_snapshot);
-        let result = self.execute_leaf(request.clone(), &tools).await;
+        let result = self.execute_leaf(request.clone(), &tools, call).await;
         if let Some(context) = &self.context {
             let (output, outcome, error) = match &result {
                 Ok(output) => (output.output.clone(), ToolOutcome::Succeeded, None),
@@ -505,218 +540,6 @@ pub(crate) fn finalize_tool_output(
     Ok(bounded)
 }
 
-pub(crate) enum DurableTurnMode<'a> {
-    None,
-    Turn {
-        context: &'a Arc<ContextCoordinator>,
-        run: RunContext,
-        recall_memory: bool,
-    },
-    WorkChild {
-        context: &'a Arc<ContextCoordinator>,
-        lease: &'a ExecutionHandle,
-        sources: Vec<RecordPin>,
-    },
-}
-
-pub(crate) struct DurableTurnOutput {
-    pub text: Option<String>,
-    pub context_sources: Vec<RecordPin>,
-}
-
-pub(crate) enum DurableTurnError {
-    Preflight(anyhow::Error),
-    PostDispatch {
-        error: anyhow::Error,
-        dispatched_tools: bool,
-        projection: bool,
-    },
-}
-
-impl From<DurableTurnError> for anyhow::Error {
-    fn from(value: DurableTurnError) -> Self {
-        match value {
-            DurableTurnError::Preflight(e) | DurableTurnError::PostDispatch { error: e, .. } => e,
-        }
-    }
-}
-
-pub(crate) async fn run_durable_subagent_turn(
-    router: Arc<LlmRouter>,
-    registry: Arc<ToolRegistry>,
-    config: AgentConfig,
-    prompt: &str,
-    mode: DurableTurnMode<'_>,
-    fallback_run: Option<RunContext>,
-    require_nonempty: bool,
-) -> Result<DurableTurnOutput, DurableTurnError> {
-    // Personal memories go only where the agent's own route may take session
-    // content; a durable turn runs no harness profile, so nothing pins its model.
-    let personal_trusted = router.agent_route_trusted(config.execution.is_some(), None);
-    let agent = Agent::new(router, registry, config);
-    let mut rx = agent.subscribe();
-    let mut context_sources = Vec::new();
-    let mut delta_text = String::new();
-
-    let durable_setup = match mode {
-        DurableTurnMode::None => {
-            let outcome = match fallback_run {
-                Some(run) => {
-                    agent
-                        .prompt_turn(crate::agent::core::TurnInput {
-                            canonical_parts: vec![ChatContentPart::text(prompt)],
-                            run_context: Some(run),
-                            ..Default::default()
-                        })
-                        .await
-                }
-                None => agent.prompt(prompt).await,
-            };
-            outcome.map_err(|error| DurableTurnError::PostDispatch {
-                error,
-                dispatched_tools: false,
-                projection: false,
-            })?;
-            None
-        }
-        DurableTurnMode::Turn { context, run, recall_memory } => {
-            let parts = vec![ChatContentPart::text(prompt)];
-            let begun = context
-                .begin_turn(
-                    run.clone(),
-                    parts.clone(),
-                    ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Subagent, prompt),
-                    None,
-                )
-                .await;
-            let turn = match begun {
-                Ok(turn) => turn,
-                Err(error) => {
-                    close_failed_turn(context, &run, &error).await;
-                    return Err(DurableTurnError::Preflight(error));
-                }
-            };
-            let prepared = async {
-                turn.add_context_sources(vec![turn.user.pin.clone()]).await?;
-                let mut prefixes = Vec::new();
-                if recall_memory {
-                    if let Some(memories) = context.memory_prefix(prompt, personal_trusted).await? {
-                        prefixes.push(ChatContentPart::text(memories));
-                    }
-                }
-                anyhow::Ok(prefixes)
-            }
-            .await;
-            let prefixes = match prepared {
-                Ok(prefixes) => prefixes,
-                Err(error) => {
-                    close_failed_turn(context, &run, &error).await;
-                    return Err(DurableTurnError::Preflight(error));
-                }
-            };
-            Some((context, turn, run, parts, prefixes))
-        }
-        DurableTurnMode::WorkChild { context, lease, sources } => {
-            let parts = vec![ChatContentPart::text(prompt)];
-            let turn = match context.begin_work_child(lease, prompt, sources).await {
-                Ok(turn) => turn,
-                Err(error) => {
-                    close_failed_turn(context, lease.run(), &error).await;
-                    return Err(DurableTurnError::Preflight(error));
-                }
-            };
-            Some((context, turn, lease.run().clone(), parts, Vec::new()))
-        }
-    };
-
-    if let Some((context, turn, run, parts, prefixes)) = durable_setup {
-        if let Err(error) = agent
-            .prompt_turn(crate::agent::core::TurnInput {
-                canonical_parts: parts,
-                ephemeral_prefixes: prefixes,
-                run_context: Some(run.clone()),
-                context: Some(turn.clone()),
-                ..Default::default()
-            })
-            .await
-        {
-            close_failed_turn(context, &run, &error).await;
-            return Err(DurableTurnError::PostDispatch {
-                error,
-                dispatched_tools: turn.has_dispatched_tools().await,
-                projection: false,
-            });
-        }
-        context_sources = turn.context_sources().await;
-        let (completed, terminal) = turn.projected_turn().await;
-        let usage = match terminal {
-            Some(crate::runtime::conversation::ConversationEvent::TurnCompleted { usage, .. }) => usage,
-            _ => None,
-        };
-        let recorded = async {
-            let outcome = crate::runtime::context::turn_outcome(
-                ConversationStatus::Completed,
-                None,
-                usage.as_ref(),
-                completed.elapsed_ms,
-            )?;
-            context.close_turn(&run, outcome, None).await
-        }
-        .await;
-        recorded.map_err(|error| DurableTurnError::PostDispatch {
-            error,
-            dispatched_tools: false,
-            projection: true,
-        })?;
-    }
-
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            AgentEvent::TextDelta { delta } => delta_text.push_str(&delta),
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
-            _ => {}
-        }
-    }
-    let message_text = agent
-        .messages()
-        .await
-        .into_iter()
-        .rev()
-        .find(|m| m.role() == "assistant")
-        .map(|m| m.text_for_storage())
-        .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
-    if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
-        return Err(DurableTurnError::PostDispatch {
-            error: anyhow::anyhow!("delegate finished without an answer"),
-            dispatched_tools: false,
-            projection: false,
-        });
-    }
-    Ok(DurableTurnOutput {
-        text: message_text,
-        context_sources,
-    })
-}
-
-/// Ends a child run's turn after its agent loop stopped with `error`. Reporting
-/// that error matters more than this write; if the write fails as well, startup
-/// recovery closes the turn as interrupted.
-async fn close_failed_turn(context: &ContextCoordinator, run: &RunContext, error: &anyhow::Error) {
-    let closed = async {
-        let outcome = crate::runtime::context::turn_outcome(
-            ConversationStatus::Failed,
-            Some(&error.to_string()),
-            None,
-            None,
-        )?;
-        context.close_turn(run, outcome, None).await
-    }
-    .await;
-    if let Err(close) = closed {
-        tracing::warn!(run_id = %run.run_id, error = %close, "child turn stays open until startup recovery");
-    }
-}
-
 pub(crate) async fn record_durable_tool_start(
     context: &ContextCoordinator,
     run: &RunContext,
@@ -725,7 +548,7 @@ pub(crate) async fn record_durable_tool_start(
     tool_name: &str,
     arguments: &Value,
     effect_contract: ToolEffectContract,
-) -> Result<(), (&'static str, anyhow::Error)> {
+) -> Result<RecordPin, (&'static str, anyhow::Error)> {
     let encoded = serde_json::to_value(AgentEvent::ToolStart {
         tool_call_id: call_id.to_owned(),
         tool_name: tool_name.to_owned(),
@@ -745,7 +568,7 @@ pub(crate) async fn record_durable_tool_start(
             encoded,
         )
         .await
-        .map(|_| ())
+        .map(|receipt| receipt.pin)
         .map_err(|e| ("context_write", e))
 }
 
@@ -982,11 +805,9 @@ mod tests {
     const PERSONAL: &str = "PERSONAL_MEMORY_ONLY_4417";
     const ANSWER: &str = "retained model original";
 
-    /// Records every model request and answers it; `fail_agent` rejects the streamed
-    /// (agent) requests only.
+    /// Records every model request and answers it.
     struct CapturingModel {
         requests: Mutex<Vec<Value>>,
-        fail_agent: std::sync::atomic::AtomicBool,
     }
 
     impl CapturingModel {
@@ -1010,11 +831,7 @@ mod tests {
         }
 
         async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
-            let model = self.answer(&request);
-            if self.fail_agent.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(ModelError::Http { status: 400, message: "bad request".into(), retry_after_ms: None });
-            }
-            model.stream(request).await
+            self.answer(&request).stream(request).await
         }
     }
 
@@ -1058,7 +875,7 @@ mod tests {
                     "capabilities": {"tools": true, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
                 })).unwrap()
             });
-            let capture = Arc::new(CapturingModel { requests: Mutex::new(Vec::new()), fail_agent: Default::default() });
+            let capture = Arc::new(CapturingModel { requests: Mutex::new(Vec::new()) });
             let connect = capture.clone();
             let provider: crate::llm::providers::ConnectModel = Arc::new(move |_: &RoutedModel, _: &str| Ok(connect.clone() as Arc<dyn ModelClient>));
             let router = Arc::new(LlmRouter::new(Arc::new(Registry::build(models.to_vec(), &config).unwrap()), [(ProviderId::OpenAi, provider)]));
@@ -1072,6 +889,7 @@ mod tests {
                 FeatureScopeId::GLOBAL,
                 self.features.clone(),
                 crate::tools::implementations::delegate_tool::sub_agent_instructions("test"),
+                AgentCalls::default(),
             )
                 .with_context(self.context.clone())
         }
@@ -1140,25 +958,6 @@ mod tests {
         // `general` leaves the chat provider for one nobody trusted with session
         // content: knowledge still matches, personal memories stay home.
         Fixture::routed(crate::features::standard_snapshot(), false, "anthropic").await.assert_leaf_recall(reason, true, false).await;
-        Fixture::new(crate::features::standard_snapshot(), false).await.assert_leaf_recall(
-            json!({"nodeId": "worker", "kind": "agent", "prompt": QUERY, "effectClass": "nonIdempotentWrite"}),
-            false,
-            false,
-        ).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_agent_node_that_fails_before_any_tool_is_not_effect_unknown() {
-        let f = Fixture::new(crate::features::standard_snapshot(), false).await;
-        f.model.fail_agent.store(true, std::sync::atomic::Ordering::SeqCst);
-        let node = json!({"nodeId": "worker", "kind": "agent", "prompt": QUERY, "effectClass": "nonIdempotentWrite"});
-        let invoking = f.invoking_turn("fail-session").await;
-        let failure = f.executor().execute(NodeExecutionRequest {
-            execution_id: "fail-run:node".into(), run_id: "fail-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "fail-session".into(), topic_id: None,
-            plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
-            input: json!({}), attempt: 1, idempotency_key: None,
-        }).await.unwrap_err();
-        assert_eq!((failure.code.as_str(), failure.effect_unknown, failure.effect_may_have_started), ("delegate_before_tools", false, false));
     }
 
     #[test]

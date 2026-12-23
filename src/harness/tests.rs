@@ -3320,6 +3320,91 @@ async fn ask_in(f: &ChatSessions, session: &str, asked: &str, selection: Harness
     (run, ended)
 }
 
+/// Runs a graph of one agent node, `prompt`, in the session `session`
+/// through `f`'s sessions, as a graph no Work owns runs; returns the run as
+/// it ended, its one node execution, and the graph's record of the node's
+/// call.
+async fn run_agent_node(f: &ChatSessions, session: &str, prompt: &str) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution, mmdb::context::RecordPin) {
+    use crate::runtime::graph::{GraphEngine, GraphRunRequest, GraphStore, RuntimeGraphExecutor};
+    let calls = crate::runtime::agent_call::AgentCalls::default();
+    calls.bind(&f.sessions);
+    let features = Arc::new(crate::features::standard_snapshot());
+    let executor = RuntimeGraphExecutor::new(f.tools.clone(), f.router.clone(), crate::features::FeatureScopeId::GLOBAL, features.clone(), "Answer the one task.".into(), calls)
+        .with_context(f.context.clone());
+    let store = GraphStore::new(f.context.runtime.clone());
+    let engine = GraphEngine::new(store.clone(), Arc::new(executor)).with_feature_snapshot(features.clone()).with_context(f.context.clone());
+    // The graph's records continue the turn of the run that invoked it.
+    let invoking = RunContext::chat(session, &features);
+    let open = mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Chat };
+    f.context.append_marked(&invoking, open, format!("{}:open", invoking.run_id), mmdb::context::HistoryKind::Notice, serde_json::json!({"task": "invoke"}), Vec::new()).await.unwrap();
+    let graph = serde_json::from_value(serde_json::json!({
+        "graphId": "one-agent", "entryNodeId": "worker", "terminalNodeIds": ["worker"],
+        "nodes": [{"nodeId": "worker", "kind": "agent", "prompt": prompt, "effectClass": "nonIdempotentWrite"}]
+    })).unwrap();
+    let mut request = GraphRunRequest::new(session, graph, serde_json::json!({}));
+    request.invoking_run_id = Some(invoking.run_id.clone());
+    let created = engine.create_run(request).await.unwrap();
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run_to_completion(&created.run_id)).await.expect("the graph ends").unwrap();
+    let mut executions = store.list_node_executions(&run.run_id).unwrap();
+    assert_eq!(executions.len(), 1);
+    let execution = executions.remove(0).value;
+    let call = f.context.history(session, 0, 100).await.unwrap().entries.into_iter()
+        .find_map(|h| match h.history.as_ref().map(|e| &e.kind) {
+            Some(mmdb::context::HistoryKind::ToolCall { call_id, .. }) if *call_id == execution.execution_id => Some(h.pin.clone()),
+            _ => None,
+        })
+        .expect("the graph recorded the node's call");
+    (run, execution, call)
+}
+
+/// An agent node of a graph no Work owns runs as an agent call of its graph
+/// run, keyed by its execution: in a child session under the graph's
+/// session, its task sourced from the graph's record of the call, under the
+/// executor's instructions. No attempt makes the call, so it runs
+/// unattended, the builtin at auto-accept-edits rather than its chat
+/// default. The node's execution names the call it made, and the node
+/// takes the child's answer.
+#[tokio::test]
+async fn a_graph_agent_node_runs_as_a_child_call_of_its_graph_run() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let (run, execution, call) = run_agent_node(&f, "graph-session", "answer it").await;
+
+    assert_eq!(run.status, GraphRunStatus::Completed);
+    assert_eq!((execution.status, execution.output), (NodeExecutionStatus::Succeeded, Some(serde_json::json!({"text": "the child's answer"}))));
+    let child = miumiu_contracts::harness::ChildCall::of(&run.run_id, &execution.execution_id);
+    assert_eq!(execution.child, Some(child.clone()), "the execution names the call it made");
+    let attempt = f.harness.ledger().current(&child.run).unwrap().expect("the call ran in its child run");
+    assert_eq!((attempt.phase, attempt.scope.mode.runtime, attempt.scope.parent), (AttemptPhase::Settled, RuntimeMode::AutoAcceptEdits, None));
+    let task = f.context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
+    assert_eq!(task.sources, vec![call]);
+    assert_eq!(f.context.runtime.root_session(&child.session), "graph-session");
+    let requests = model.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].system.as_deref().unwrap_or_default().contains("Answer the one task."), "{:?}", requests[0].system);
+    assert_eq!(f.sessions.session_count().await, 0, "a child session is no chat session");
+}
+
+/// An agent node whose child call failed fails with nothing in doubt: the
+/// child's ledger holds what it did, so its graph fails rather than waiting
+/// for the owner to say whether the node had an effect.
+#[tokio::test]
+async fn a_graph_agent_node_whose_child_failed_is_not_in_doubt() {
+    use crate::llm::providers::mock::MockModel;
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    // No scripted turn: the child's first model step fails.
+    let model = MockModel::from_stream_turns(Vec::<Vec<crate::llm::providers::mock::MockStreamEvent>>::new());
+    let f = chat_sessions(Arc::new(model)).await;
+    let (run, execution, _) = run_agent_node(&f, "failing-graph", "answer it").await;
+
+    assert_eq!(run.status, GraphRunStatus::Failed);
+    assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::Failed, Some("child_failed")));
+    let child = execution.child.expect("the execution names its call");
+    assert_eq!(f.harness.ledger().current(&child.run).unwrap().unwrap().phase, AttemptPhase::Failed);
+}
+
 /// A child that may write runs beside its parent that may write in the same
 /// workspace: the parent waits for the call, so the two never write at
 /// once. The child's attempt names its parent's.

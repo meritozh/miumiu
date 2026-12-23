@@ -430,6 +430,11 @@ pub struct NodeExecution {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The agent call an agent node's execution makes, keyed by its
+    /// execution id under its graph run; written as the execution starts,
+    /// so the graph finds the call it made after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child: Option<crate::harness::ChildCall>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

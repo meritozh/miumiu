@@ -628,6 +628,7 @@ mod tests {
             completed_at_ts: None,
             error_code: None,
             error: None,
+            child: None,
         };
         let receipt = EffectReceipt {
             schema_version: GRAPH_SCHEMA_VERSION,

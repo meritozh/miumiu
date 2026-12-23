@@ -618,6 +618,7 @@ mod tests {
             completed_at_ts: Some(2),
             error_code: Some("err".into()),
             error: Some("fail".into()),
+            child: None,
         };
         let current = PlanRevision {
             context_refs: Vec::new(),

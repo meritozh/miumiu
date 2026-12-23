@@ -395,6 +395,9 @@ async fn start_services<B: Bundle>(
 
     register_native_feature_tools(compiled, &sandbox, &context, &tools, cleanup)?;
 
+    // Agent calls, the delegate tool's and a graph's agent nodes', reach the
+    // session runtime once it is built below.
+    let agent_calls = crate::runtime::agent_call::AgentCalls::default();
     #[cfg(any(
         feature = "feature-work-graph",
         feature = "feature-delegate",
@@ -415,11 +418,12 @@ async fn start_services<B: Bundle>(
                 &tools,
                 &context,
                 &default_features,
-                // Non-Work graphs have one producer, the delegate tool, so
-                // their agent nodes run under its instructions.
+                // A non-Work graph's agent nodes are sub-agents as the
+                // delegate tool's are, under the same instructions.
                 crate::tools::implementations::delegate_tool::sub_agent_instructions(
                     &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
                 ),
+                agent_calls.clone(),
             )
             .await?,
         )
@@ -444,9 +448,6 @@ async fn start_services<B: Bundle>(
     #[cfg(not(feature = "feature-skills"))]
     let skills = Arc::new(Vec::new());
 
-    // Delegate calls reach the session runtime once it is built below.
-    #[cfg(feature = "feature-delegate")]
-    let agent_calls = crate::runtime::agent_call::AgentCalls::default();
     #[cfg(feature = "feature-delegate")]
     if compiled.contains(&ORCHESTRATION_DELEGATE) {
         let tool = crate::tools::implementations::delegate_tool::build_delegate_tool(
@@ -532,7 +533,6 @@ async fn start_services<B: Bundle>(
         },
         config.daemon.max_sessions,
     );
-    #[cfg(feature = "feature-delegate")]
     agent_calls.bind(&sessions);
     sessions.default_session().await?;
     cleanup.sessions = Some(sessions.clone());
@@ -866,6 +866,7 @@ async fn start_graph(
     coordinator: &Arc<ContextCoordinator>,
     features: &Arc<crate::features::FeatureSnapshot>,
     agent_instructions: String,
+    agent_calls: crate::runtime::agent_call::AgentCalls,
 ) -> anyhow::Result<Arc<GraphRuntimeServices>> {
     let executor = Arc::new(
         RuntimeGraphExecutor::new(
@@ -874,6 +875,7 @@ async fn start_graph(
             FeatureScopeId::GLOBAL,
             features.clone(),
             agent_instructions,
+            agent_calls,
         )
         .with_context(coordinator.clone()),
     );
