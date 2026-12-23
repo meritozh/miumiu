@@ -291,6 +291,7 @@ async fn snapshot_gates_nested_dispatch_and_context_grants() {
         call_id: "c1".into(),
         args: "{}".into(),
         abort: None,
+        control: None,
         run_context: Some(n_in.run),
         events: None,
         context: None,

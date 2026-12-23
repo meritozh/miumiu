@@ -290,6 +290,7 @@ fn accepted(dir: &Path, workspace: &Path, profile_rev: &str) -> AttemptRecord {
         model_calls: 0,
         model_tokens: Some(0),
         open_model_requests: 0,
+        child_spend: crate::harness::ledger::Spend::zero(),
     }
 }
 

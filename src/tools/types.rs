@@ -29,6 +29,11 @@ pub struct ToolInvocationContext {
     /// one: what an agent call the tool makes depends on.
     #[serde(skip)]
     pub(crate) call_record: Option<mmdb::context::RecordPin>,
+    /// The run control of the turn that made the call, when a turn did: an
+    /// agent call the tool makes may spend what it has left, and is charged
+    /// back to it.
+    #[serde(skip)]
+    pub(crate) run_control: Option<Arc<crate::llm::providers::agent_loop::AgentRunControl>>,
     #[serde(skip)]
     pub feature_scope: FeatureScopeId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +68,7 @@ impl ToolInvocationContext {
             execution: None,
             attempt: None,
             call_record: None,
+            run_control: None,
             user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
             run: None,

@@ -579,9 +579,44 @@ pub struct AgentTool {
 
 /// Optional run-level resource ceilings. `None` means that resource does not
 /// terminate the run; completion, cancellation, and stall detection still do.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgentRunBudget {
     pub max_model_iterations: Option<std::num::NonZeroUsize>,
     pub max_total_tokens: Option<std::num::NonZeroU64>,
     pub max_duration: Option<std::time::Duration>,
+}
+
+impl AgentRunBudget {
+    /// These ceilings, each no wider than `cap`'s: where only one of the
+    /// two sets a ceiling, that one holds.
+    pub fn within(&self, cap: &AgentRunBudget) -> Self {
+        fn least<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        Self {
+            max_model_iterations: least(self.max_model_iterations, cap.max_model_iterations),
+            max_total_tokens: least(self.max_total_tokens, cap.max_total_tokens),
+            max_duration: least(self.max_duration, cap.max_duration),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentRunBudget;
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::time::Duration;
+
+    /// Each ceiling is the tighter of the two, and one only a side sets holds.
+    #[test]
+    fn a_budget_within_a_cap_keeps_each_tighter_ceiling() {
+        let own = AgentRunBudget { max_model_iterations: NonZeroUsize::new(8), max_total_tokens: None, max_duration: Some(Duration::from_secs(5)) };
+        let cap = AgentRunBudget { max_model_iterations: NonZeroUsize::new(3), max_total_tokens: NonZeroU64::new(100), max_duration: Some(Duration::from_secs(60)) };
+        let within = AgentRunBudget { max_model_iterations: NonZeroUsize::new(3), max_total_tokens: NonZeroU64::new(100), max_duration: Some(Duration::from_secs(5)) };
+        assert_eq!(own.within(&cap), within);
+        assert_eq!(own.within(&AgentRunBudget::default()), own);
+    }
 }

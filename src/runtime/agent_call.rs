@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use crate::agent::core::AgentTurn;
 use crate::agent::prompt::PromptRequest;
+use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
+use crate::harness::ledger::Spend;
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
 use crate::runtime::conversation::{ConversationEvent, ConversationStatus, ConversationTurnRecord};
@@ -80,6 +82,9 @@ pub(crate) struct CallParent {
     pub features: Arc<FeatureSnapshot>,
     /// The workspace it runs in, which the child runs in too.
     pub workspace: Option<PathBuf>,
+    /// What the child may spend: what the parent has left of its limits.
+    /// The child runs within it and within the configured run budget.
+    pub budget: AgentRunBudget,
 }
 
 /// How an agent call ended.
@@ -92,6 +97,10 @@ pub(crate) struct AgentCallOutcome {
     /// A child call's answer when it completed, why it did not otherwise.
     /// An owned turn's answer is in its turn.
     pub text: Option<String>,
+    /// What a child call's run spent, its model calls and tokens, each
+    /// unknown where its attempts could not tell; zero for an owned turn,
+    /// whose caller reads its run instead.
+    pub spend: Spend,
 }
 
 /// How a call's run ended.
@@ -243,6 +252,7 @@ impl SessionRuntime {
             run: turn_id,
             status: CallStatus::Completed,
             text: None,
+            spend: Spend::zero(),
         })
     }
 
@@ -335,7 +345,7 @@ impl SessionRuntime {
             .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
             .collect();
         let features = Arc::new(parent.features.attenuate("child", &kept)?);
-        let agent = self.builder.build_child(&child.session, features.clone(), instructions);
+        let agent = self.builder.build_child(&child.session, features.clone(), instructions, &parent.budget);
         let session = self.session_agent(None, &child.session, Arc::new(agent), features.clone());
         let run = self
             .run_engine
@@ -386,7 +396,8 @@ impl SessionRuntime {
                 RunStatus::Running => anyhow::bail!("child call '{}' is still running", child.run),
             },
         };
-        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text })
+        let spend = ledger.run_spend(&child.run)?;
+        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend })
     }
 
     /// Ends the call once its attempt, if any, is decided: finalizes the run,

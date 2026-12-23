@@ -5,6 +5,7 @@
 //! cannot delegate in turn.
 
 use crate::features::{FeatureId, ORCHESTRATION_DELEGATE};
+use crate::harness::ledger::Spend;
 use crate::harness::HarnessSelection;
 use crate::llm::types::ChatContentPart;
 use crate::runtime::agent_call::{
@@ -55,16 +56,27 @@ impl ToolHandler for DelegateToolHandler {
         let attempt = context.attempt.as_ref().ok_or_else(|| not_called("as a tool call of a harness attempt"))?;
         let key = context.invocation_id.clone().ok_or_else(|| not_called("as a tool call with an id"))?;
         let record = context.call_record.clone().ok_or_else(|| not_called("in a turn that records its calls"))?;
+        let control = context.run_control.as_ref().ok_or_else(|| not_called("in a turn that keeps its limits"))?;
+        let budget = control
+            .child_budget()
+            .map_err(|stop| NoToolEffect::new(anyhow::anyhow!("delegate has nothing left to spend: {stop}")))?;
+        // What the child spent counts against its parent's limits from now
+        // on, in the turn and, for a successor, in the ledger.
+        let charge = |spend: Spend| {
+            control.charge_child(spend.calls, spend.tokens);
+            attempt.attempt.ledger.record_child_spend(&attempt.attempt.key, &key, spend)
+        };
         let parent = CallParent {
             run: attempt.turn.run.clone(),
             attempt: Some(attempt.attempt.key.clone()),
             mode: attempt.attempt.grant.mode,
             features: attempt.attempt.features.clone(),
             workspace: attempt.attempt.grant.workspace.clone(),
+            budget,
         };
         let call = AgentCall {
             session: CallSession::Child(ChildRequest {
-                key,
+                key: key.clone(),
                 parent,
                 instructions: self.instructions.clone(),
                 sources: vec![record],
@@ -81,8 +93,15 @@ impl ToolHandler for DelegateToolHandler {
         let outcome = match self.calls.call(call).await {
             Ok(outcome) => outcome,
             Err(error) if error.is::<CallNotStarted>() => return Err(NoToolEffect::new(error).into()),
-            Err(error) => return Err(error),
+            Err(error) => {
+                // The child may have run: what it spent is unknown.
+                return Err(match charge(Spend { calls: None, tokens: None }) {
+                    Ok(()) => error,
+                    Err(unrecorded) => error.context(format!("its unknown spend was not recorded: {unrecorded:#}")),
+                });
+            }
         };
+        charge(outcome.spend)?;
         // The child's ledger knows what a finished child did, so its parent's
         // call has a known result however it ended; only a child in doubt
         // leaves its parent's call in doubt.

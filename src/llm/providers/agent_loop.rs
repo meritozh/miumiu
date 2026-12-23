@@ -124,6 +124,27 @@ pub(crate) struct AgentRunControl {
     model_iterations: AtomicUsize,
     usage: Mutex<Option<TokenUsage>>,
     stop: Mutex<Option<ControlledStop>>,
+    /// What the agent calls of the turn's tools spent, charged back as each
+    /// returned.
+    children: Mutex<ChildSpend>,
+}
+
+/// What a turn's agent calls spent: their model calls and tokens, each
+/// `None` once a call's was unknown.
+#[derive(Debug, Clone, Copy)]
+struct ChildSpend {
+    calls: Option<u64>,
+    tokens: Option<u64>,
+}
+
+impl std::fmt::Debug for AgentRunControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRunControl")
+            .field("budget", &self.budget)
+            .field("model_iterations", &self.model_iterations())
+            .field("children", &self.children())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentRunControl {
@@ -135,6 +156,7 @@ impl AgentRunControl {
             model_iterations: AtomicUsize::new(0),
             usage: Mutex::new(None),
             stop: Mutex::new(None),
+            children: Mutex::new(ChildSpend { calls: Some(0), tokens: Some(0) }),
         }
     }
 
@@ -247,11 +269,75 @@ impl AgentRunControl {
     pub(crate) fn model_iterations(&self) -> usize {
         self.model_iterations.load(Ordering::SeqCst)
     }
-    fn charged_tokens(&self) -> u64 {
-        self.usage().total_tokens
+
+    /// Charges the turn with what one of its agent calls spent, `None` where
+    /// that is unknown: the turn's limits count the call's model calls and
+    /// tokens from now on, and an unknown count leaves the turn nothing of
+    /// the limit it bounds, so a turn under that limit stops at its next
+    /// model step.
+    pub(crate) fn charge_child(&self, calls: Option<u64>, tokens: Option<u64>) {
+        let mut spent = self.children.lock().unwrap_or_else(|error| error.into_inner());
+        spent.calls = spent.calls.zip(calls).and_then(|(a, b)| a.checked_add(b));
+        spent.tokens = spent.tokens.zip(tokens).and_then(|(a, b)| a.checked_add(b));
     }
+
+    /// What an agent call the turn's tools make may spend: what is left of
+    /// each of the turn's limits after its own model calls and the spend of
+    /// its earlier calls. A turn that stopped, or has nothing left of a
+    /// limit, leaves the call nothing: the stop that says why, since a call
+    /// given no ceiling would run unbounded.
+    pub(crate) fn child_budget(&self) -> std::result::Result<AgentRunBudget, ControlledStop> {
+        if let Some(stop) = self.stopped() {
+            return Err(stop);
+        }
+        let calls = self
+            .budget
+            .max_model_iterations
+            .map(|limit| {
+                std::num::NonZeroUsize::new(limit.get().saturating_sub(self.charged_calls()))
+                    .ok_or(ControlledStop::IterationLimit)
+            })
+            .transpose()?;
+        let tokens = self
+            .budget
+            .max_total_tokens
+            .map(|limit| {
+                std::num::NonZeroU64::new(limit.get().saturating_sub(self.charged_tokens()))
+                    .ok_or(ControlledStop::TokenBudget)
+            })
+            .transpose()?;
+        let duration = self
+            .deadline()
+            .map(|deadline| {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                (!left.is_zero()).then_some(left).ok_or(ControlledStop::Deadline)
+            })
+            .transpose()?;
+        Ok(AgentRunBudget {
+            max_model_iterations: calls,
+            max_total_tokens: tokens,
+            max_duration: duration,
+        })
+    }
+
+    fn children(&self) -> ChildSpend {
+        *self.children.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The tokens the turn's limit counts: its own and its agent calls'.
+    fn charged_tokens(&self) -> u64 {
+        let children = self.children().tokens.unwrap_or(u64::MAX);
+        self.usage().total_tokens.saturating_add(children)
+    }
+
+    /// The model calls the turn's limit counts: its own and its agent calls'.
     fn charged_calls(&self) -> usize {
-        self.model_iterations()
+        let children = self
+            .children()
+            .calls
+            .and_then(|calls| usize::try_from(calls).ok())
+            .unwrap_or(usize::MAX);
+        self.model_iterations().saturating_add(children)
     }
     pub(crate) fn output_bound(
         &self,
@@ -1758,6 +1844,48 @@ mod tests {
             deadline_control.before_completion(false),
             Err(ControlledStop::Deadline)
         );
+    }
+
+    /// An agent call may spend what its turn has left after its own model
+    /// calls and its earlier calls; once charged back, the call's spend
+    /// counts against the turn's limits, and an unknown count leaves the
+    /// turn nothing of the limit it bounds.
+    #[test]
+    fn a_child_spends_what_its_turn_has_left_and_is_charged_back() {
+        let control = AgentRunControl::new(AgentRunBudget {
+            max_model_iterations: std::num::NonZeroUsize::new(5),
+            max_total_tokens: std::num::NonZeroU64::new(1_000),
+            ..Default::default()
+        });
+        assert_eq!(control.before_completion(false), Ok(1));
+        control.record_usage(TokenUsage { total_tokens: 100, ..Default::default() });
+        let first = control.child_budget().unwrap();
+        assert_eq!(
+            (first.max_model_iterations.map(|n| n.get()), first.max_total_tokens.map(|n| n.get()), first.max_duration),
+            (Some(4), Some(900), None)
+        );
+
+        control.charge_child(Some(3), Some(400));
+        let second = control.child_budget().unwrap();
+        assert_eq!(
+            (second.max_model_iterations.map(|n| n.get()), second.max_total_tokens.map(|n| n.get())),
+            (Some(1), Some(500))
+        );
+        assert_eq!(control.before_completion(false), Ok(2));
+        assert_eq!(control.child_budget(), Err(ControlledStop::IterationLimit));
+        assert_eq!(control.before_completion(false), Err(ControlledStop::IterationLimit));
+
+        let unknown = AgentRunControl::new(AgentRunBudget {
+            max_total_tokens: std::num::NonZeroU64::new(1_000_000),
+            ..Default::default()
+        });
+        unknown.charge_child(Some(1), None);
+        assert_eq!(unknown.child_budget(), Err(ControlledStop::TokenBudget));
+        assert_eq!(unknown.before_completion(false), Err(ControlledStop::TokenBudget));
+        let unlimited = AgentRunControl::new(AgentRunBudget::default());
+        unlimited.charge_child(None, None);
+        assert_eq!(unlimited.child_budget(), Ok(AgentRunBudget::default()));
+        assert_eq!(unlimited.before_completion(false), Ok(1));
     }
 
     #[tokio::test]

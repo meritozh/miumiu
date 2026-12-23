@@ -3018,6 +3018,7 @@ fn child_call(f: &ChatSessions, parent: &RunContext, mode: EffectiveMode, key: &
                 mode,
                 features: Arc::new(crate::features::standard_snapshot()),
                 workspace: Some(f._dir.path().join("workspace")),
+                budget: Default::default(),
             },
             instructions: "Answer the one task.".into(),
             sources: Vec::new(),
@@ -3049,7 +3050,8 @@ async fn a_child_call_runs_once_in_a_session_of_its_own() {
     let first = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", HarnessSelection::default())).await.unwrap();
 
     let child = miumiu_contracts::harness::ChildCall::of(&parent.run_id, "call-1");
-    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()) };
+    let spend = super::ledger::Spend { calls: Some(1), tokens: Some(0) };
+    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()), spend };
     assert_eq!(first, answered);
     let requests = model.requests();
     assert_eq!((requests.len(), requests[0].system.as_deref()), (1, Some("Answer the one task.")));
@@ -3270,6 +3272,65 @@ async fn a_child_runs_what_its_root_session_accepted_without_asking() {
     assert_eq!(child.scope.mode.runtime, RuntimeMode::ApprovalRequired);
     assert!(child.approvals.is_empty(), "{:?}", child.approvals);
     assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("log.txt")).unwrap(), "xx");
+}
+
+/// A child call may spend what its parent turn has left of its limits:
+/// the parent's own model calls and tokens, and what its earlier children
+/// spent, are taken off. What a child spent is charged back to its parent
+/// when it returns, so a parent whose children used up its calls stops at
+/// its next model step; the ledger keeps the charge on the parent attempt.
+#[tokio::test]
+async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let tokens = MockStreamEvent::final_response_with_total_tokens;
+    let delegate = |id: &str, task: &str| vec![MockStreamEvent::tool_call(id, "delegate_now", serde_json::json!({"task": task})), tokens(1_000)];
+    let glob = |id: &str, pattern: &str| vec![MockStreamEvent::tool_call(id, "glob", serde_json::json!({"pattern": pattern})), tokens(100)];
+    let model = MockModel::from_stream_turns([
+        delegate("first-call", "answer at once"),
+        vec![MockStreamEvent::text("the first child's answer"), tokens(2_000)],
+        delegate("second-call", "look around"),
+        glob("look-1", "*"),
+        glob("look-2", "*.txt"),
+        glob("look-3", "*.md"),
+        vec![MockStreamEvent::text("never asked"), tokens(100)],
+        vec![MockStreamEvent::text("never asked either"), tokens(100)],
+    ]);
+    let budget = crate::agent::types::AgentRunBudget {
+        max_model_iterations: std::num::NonZeroUsize::new(6),
+        max_total_tokens: std::num::NonZeroU64::new(1_000_000),
+        ..Default::default()
+    };
+    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget).await;
+    let _delegate = delegate_now(&f);
+    let (parent_run, ended) = ask_in(&f, "spending", "spend it", HarnessSelection::default()).await;
+    let error = ended.unwrap_err();
+    assert!(format!("{error:#}").contains("model iteration budget exhausted"), "{error:#}");
+
+    // The parent asked twice and each child as much as it was left: the
+    // first was left 5 calls of 6 and 999,000 tokens, the second 3 calls
+    // (the parent's two, the first child's one) and 996,000 tokens, and
+    // ran out of calls.
+    let requests = model.requests();
+    assert_eq!(requests.len(), 6);
+    let first = last_tool_result(&requests[2]);
+    assert_eq!(first["result"]["status"].as_str(), Some("completed"), "{first}");
+    let ledger = f.harness.ledger();
+    let child = |returned: &serde_json::Value| ledger.current(returned["result"]["childRunId"].as_str().unwrap()).unwrap().unwrap();
+    let first_child = child(&first);
+    assert_eq!((first_child.scope.calls, first_child.scope.tokens), (Some(5), Some(999_000)));
+    let second_run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.kind == RunKind::Subagent && r.run_id != first_child.key.run_id).expect("the second child ran");
+    let second_child = ledger.current(&second_run.run_id).unwrap().unwrap();
+    assert_eq!((second_child.scope.calls, second_child.scope.tokens), (Some(3), Some(996_000)));
+    let stopped = second_child.report.as_ref().and_then(|r| r.error.as_deref());
+    assert_eq!(second_child.phase, AttemptPhase::Failed);
+    assert!(stopped.is_some_and(|e| e.contains("model iteration budget exhausted")), "{stopped:?}");
+
+    // The parent stopped at its next model step, its children's spend
+    // charged to it: three calls and the 300 tokens of the second, the one
+    // call and 2,000 tokens of the first.
+    let parent = ledger.current(&parent_run).unwrap().unwrap();
+    assert_eq!(parent.phase, AttemptPhase::Failed);
+    assert_eq!(parent.child_spend, super::ledger::Spend { calls: Some(4), tokens: Some(2_300) });
 }
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn

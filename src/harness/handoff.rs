@@ -209,16 +209,35 @@ impl AttemptScope {
 }
 
 impl AttemptLedger {
+    /// What the attempt `a` spent itself, the agent calls of its actions
+    /// included.
     fn handoff_spend(&self, a: &AttemptRecord) -> Spend {
-        if a.scope.unmetered {
+        let mut spend = if a.scope.unmetered {
             let report = a.report.as_ref();
-            return if report.is_some_and(|r| r.not_started) {
+            if report.is_some_and(|r| r.not_started) {
                 Spend::zero()
             } else {
                 Spend { calls: None, tokens: report.and_then(|r| r.usage.as_ref()).and_then(usage_tokens) }
-            };
-        }
-        Spend { calls: Some(a.model_calls), tokens: (a.open_model_requests == 0).then_some(a.model_tokens).flatten() }
+            }
+        } else {
+            Spend { calls: Some(a.model_calls), tokens: (a.open_model_requests == 0).then_some(a.model_tokens).flatten() }
+        };
+        spend.add(a.child_spend.calls, a.child_spend.tokens);
+        spend
+    }
+
+    /// What the attempts of the run `run` spent, the agent calls of their
+    /// actions included: what its current attempt inherited from those
+    /// before it (`prior`) and spent itself; nothing before it dispatched
+    /// one.
+    pub(crate) fn run_spend(&self, run: &str) -> Result<Spend> {
+        let Some(current) = self.current(run)? else {
+            return Ok(Spend::zero());
+        };
+        let mut spent = current.scope.prior;
+        let own = self.handoff_spend(&current);
+        spent.add(own.calls, own.tokens);
+        Ok(spent)
     }
 }
 

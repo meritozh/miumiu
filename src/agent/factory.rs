@@ -50,18 +50,27 @@ impl AgentFactory {
             self.tools.allocate_scope(),
             feature_snapshot,
             None,
+            self.run_budget.clone(),
         )
     }
 
     /// An agent for an agent call's child session: `features`, under the
-    /// call's `instructions` in place of the configured system prompt.
+    /// call's `instructions` in place of the configured system prompt, its
+    /// run budget the configured one within `cap`, what its parent has left.
     pub(crate) fn build_child(
         &self,
         session_id: &str,
         features: Arc<FeatureSnapshot>,
         instructions: String,
+        cap: &AgentRunBudget,
     ) -> Agent {
-        let mut agent = self.build_with_profile(session_id, features);
+        let mut agent = self.build_bound(
+            session_id,
+            self.tools.allocate_scope(),
+            features,
+            None,
+            self.run_budget.within(cap),
+        );
         agent.set_system_prompt(instructions);
         agent
     }
@@ -72,11 +81,13 @@ impl AgentFactory {
         scope: &crate::runtime::execution::ExecutionScope,
     ) -> Agent {
         let handle = scope.handle();
+        // The round's lease keeps its budget.
         let mut agent = self.build_bound(
             session_id,
             handle.scope(),
             handle.features().clone(),
             Some(handle),
+            AgentRunBudget::default(),
         );
         if let Some(prompt) = scope.prompt() {
             agent.set_system_prompt(prompt);
@@ -90,6 +101,7 @@ impl AgentFactory {
         feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
         execution: Option<crate::runtime::execution::ExecutionHandle>,
+        run_budget: AgentRunBudget,
     ) -> Agent {
         let prompt = self.prompts.render(
             &feature_snapshot,
@@ -103,11 +115,7 @@ impl AgentFactory {
             self.tools.clone(),
             AgentConfig {
                 system_prompt: prompt.system,
-                run_budget: if execution.is_some() {
-                    AgentRunBudget::default()
-                } else {
-                    self.run_budget.clone()
-                },
+                run_budget,
                 feature_scope,
                 feature_snapshot,
                 execution,

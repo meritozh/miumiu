@@ -49,7 +49,7 @@ impl AttemptPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spend {
     pub calls: Option<u64>,
     pub tokens: Option<u64>,
@@ -233,6 +233,10 @@ pub struct AttemptRecord {
     pub(crate) model_tokens: Option<u64>,
     #[serde(default)]
     pub(crate) open_model_requests: u64,
+    /// What the agent calls of its actions spent, charged as each returned
+    /// (`record_child_spend`).
+    #[serde(default = "Spend::zero")]
+    pub(crate) child_spend: Spend,
 }
 
 fn default_model_tokens() -> Option<u64> {
@@ -464,6 +468,9 @@ struct Action {
     /// runs: whoever finds the action in doubt finds the call's child.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     child: Option<ChildCall>,
+    /// What that call spent, once it returned and was charged to the attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child_spend: Option<Spend>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -998,6 +1005,7 @@ impl AttemptLedger {
                 model_calls: 0,
                 model_tokens: Some(0),
                 open_model_requests: 0,
+                child_spend: Spend::zero(),
             };
             tx.acquire_lease(&key, &scope)?;
             tx.attempt = Some((attempt.clone(), 0));
@@ -1446,6 +1454,30 @@ impl AttemptLedger {
         Ok(get::<Action>(&self.state, &action_key(key, id))?.and_then(|(action, _)| action.child))
     }
 
+    /// Charges the attempt `key` with `spend`, what the agent call of its
+    /// action `id` spent, once the call returned: the attempt's spend counts
+    /// it from now on, so a handoff's successor inherits it. The same charge
+    /// made again changes nothing.
+    pub fn record_child_spend(&self, key: &AttemptKey, id: &str, spend: Spend) -> Result<()> {
+        self.transaction(&key.run_id, None, |tx| {
+            let name = action_key(key, id);
+            let (mut action, revision) = get::<Action>(&self.state, &name)?.context("action was not dispatched")?;
+            ensure!(action.child.is_some(), "the action makes no agent call");
+            if let Some(charged) = action.child_spend {
+                ensure!(charged == spend, "child spend conflict");
+                return Ok(());
+            }
+            let a = tx.current_mut(key)?;
+            ensure!(!a.phase.is_terminal(), "attempt closed");
+            a.child_spend.add(spend.calls, spend.tokens);
+            action.child_spend = Some(spend);
+            tx.writes.push(put(name, &action, revision)?);
+            tx.save_attempt()?;
+            tx.event(Some(key), "child_spend", None, json!({ "id": id, "spend": spend }))?;
+            Ok(())
+        })
+    }
+
     fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
         let name = action_key(key, id);
         ensure!(tx.ledger.state.get(NS, &name)?.is_none(), "action already dispatched");
@@ -1456,7 +1488,7 @@ impl AttemptLedger {
         ensure!(a.phase == AttemptPhase::Running, "action admission closed");
         ensure!(a.pending_actions.len() < 256, "too many outstanding actions");
         a.pending_actions.push(id.into());
-        tx.writes.push(put(name, &Action { digest: digest.into(), result: None, child: child.cloned() }, 0)?);
+        tx.writes.push(put(name, &Action { digest: digest.into(), result: None, child: child.cloned(), child_spend: None }, 0)?);
         tx.save_attempt()?;
         tx.event(Some(key), "action_intent", None, json!({ "id": id, "digest": digest }))?;
         Ok(())

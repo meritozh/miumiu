@@ -21,6 +21,9 @@ pub struct ToolCallDispatch<'a> {
     pub call_id: String,
     pub args: String,
     pub abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// The run control of the turn that makes the call, whose limits an
+    /// agent call the tool makes spends from.
+    pub(crate) control: Option<Arc<crate::llm::providers::agent_loop::AgentRunControl>>,
     pub run_context: Option<RunContext>,
     pub events: Option<&'a broadcast::Sender<AgentEvent>>,
     pub context: Option<&'a Arc<ContextTurn>>,
@@ -102,6 +105,7 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
         call_id,
         args,
         abort,
+        control,
         run_context,
         events,
         context,
@@ -152,6 +156,7 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
             .with_execution(snapshot.execution().cloned())
             .with_invocation_id(call_id.clone());
     ctx.attempt_abort = abort;
+    ctx.run_control = control;
     ctx.call_record = call_record;
     ctx.user_turn = context.and_then(|c| c.user_turn()).cloned();
     if let Some(run) = run_context {
@@ -356,6 +361,7 @@ mod tests {
             call_id: "call-1".into(),
             args: args.into(),
             abort: None,
+            control: None,
             run_context,
             events,
             context: None,

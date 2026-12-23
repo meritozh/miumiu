@@ -151,6 +151,7 @@ async fn run_one(
             call_id: id.into(),
             args,
             abort: Some(params.aborted.clone()),
+            control: Some(params.control.clone()),
             run_context: params.run_context.clone(),
             events: Some(&params.events),
             context: params.context.as_ref(),
