@@ -235,6 +235,37 @@ fn a_child_attempt_works_beside_its_callers_leases_only() {
     assert_eq!(refused("sibling", called_by(&parent.key)), ("workspace_busy", child.key.clone()));
 }
 
+/// The effects a run's attempts completed add up across a handoff: the
+/// successor's and those of the attempt it took over from, whatever their
+/// receipts said; none before the run dispatched an attempt.
+#[test]
+fn a_runs_completed_effects_add_up_across_a_handoff() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let run = run_ctx("handed", "handed");
+    assert_eq!(ledger.run_completed_effects("handed").unwrap(), 0);
+    let effect = |key: &super::ledger::AttemptKey, id: &str, outcome: &str| {
+        ledger.action_started(key, id, &format!("digest-{id}"), None).unwrap();
+        ledger.action_finished(key, id, serde_json::json!({"outcome": outcome})).unwrap();
+    };
+    let first = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
+    let first = ledger.accepted(&first.key, None).unwrap();
+    effect(&first.key, "write", "succeeded");
+    let action = ControlAction::Handoff { profile_id: "builtin".into(), reason: "the owner moved it".into() };
+    let command = ControlCommand { command_id: "hand-over".into(), control_revision: first.control_revision, action };
+    // What the coordinator's preflight found: the run's cursor and the target profile's revision.
+    let preflight = (ledger.snapshot("handed").unwrap().unwrap().last_cursor, Some("revision-1".to_string()));
+    assert_eq!(ledger.control_preflight(&first.key, &command, Some(preflight)).unwrap().status, ControlStatus::Accepted);
+    ledger.finish(&first.key, AttemptPhase::Cancelled, AttemptReport::error("handed over")).unwrap();
+    let second = ledger.dispatch(&run, Some(&first.key), decision_builtin(), scope_ws(None, false)).unwrap();
+    let second = ledger.accepted(&second.key, None).unwrap();
+    effect(&second.key, "retry", "failed_no_effect");
+    ledger.finish(&second.key, AttemptPhase::Failed, AttemptReport::error("failed")).unwrap();
+
+    assert_eq!(ledger.current("handed").unwrap().unwrap().completed_effects, 1);
+    assert_eq!(ledger.run_completed_effects("handed").unwrap(), 2);
+}
+
 /// What an agent call spent is charged to the attempt whose action made
 /// it, once: the same charge made again changes nothing, another for the
 /// same action is refused, and an action that makes no call takes none.
@@ -3136,7 +3167,7 @@ async fn a_child_call_runs_once_in_a_session_of_its_own() {
 
     let child = miumiu_contracts::harness::ChildCall::of(&parent.run_id, "call-1");
     let spend = super::ledger::Spend { calls: Some(1), tokens: Some(0) };
-    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()), spend };
+    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()), spend, completed_effects: 0 };
     assert_eq!(first, answered);
     let requests = model.requests();
     assert_eq!((requests.len(), requests[0].system.as_deref()), (1, Some("Answer the one task.")));
@@ -3388,9 +3419,10 @@ async fn a_graph_agent_node_runs_as_a_child_call_of_its_graph_run() {
     assert_eq!(f.sessions.session_count().await, 0, "a child session is no chat session");
 }
 
-/// An agent node whose child call failed fails with nothing in doubt: the
-/// child's ledger holds what it did, so its graph fails rather than waiting
-/// for the owner to say whether the node had an effect.
+/// An agent node whose child call failed before it completed any effect
+/// fails with nothing in doubt: the child's ledger holds what it did, so
+/// its graph fails rather than waiting for the owner to say whether the
+/// node had an effect.
 #[tokio::test]
 async fn a_graph_agent_node_whose_child_failed_is_not_in_doubt() {
     use crate::llm::providers::mock::MockModel;
@@ -3404,6 +3436,39 @@ async fn a_graph_agent_node_whose_child_failed_is_not_in_doubt() {
     assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::Failed, Some("child_failed")));
     let child = execution.child.expect("the execution names its call");
     assert_eq!(f.harness.ledger().current(&child.run).unwrap().unwrap().phase, AttemptPhase::Failed);
+}
+
+/// An agent node whose child call completed an effect before it failed is
+/// in doubt: the child's write ran, but whether the node's task was done
+/// is the owner's to say, so the node's effect is unknown, its graph waits
+/// for the owner, and the graph's record of the call says so rather than
+/// that the call was rejected before it ran.
+#[tokio::test]
+async fn a_graph_agent_node_whose_child_failed_after_an_effect_is_in_doubt() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let write = serde_json::json!({"path": "half.txt", "content": "half done"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("child-write", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        // The child's next step answers nothing, so it fails.
+        vec![MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let (run, execution, _) = run_agent_node(&f, "half-done-graph", "write it down").await;
+
+    assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("half.txt")).unwrap(), "half done");
+    let child = execution.child.clone().expect("the execution names its call");
+    let attempt = f.harness.ledger().current(&child.run).unwrap().unwrap();
+    assert_eq!((attempt.phase, attempt.completed_effects), (AttemptPhase::Failed, 1));
+    assert_eq!(run.status, GraphRunStatus::EffectUnknown);
+    assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::EffectUnknown, Some("child_failed")));
+    let recorded = f.context.history("half-done-graph", 0, 100).await.unwrap().entries.into_iter()
+        .find_map(|h| match h.history.as_ref().map(|e| &e.kind) {
+            Some(mmdb::context::HistoryKind::ToolResult { call_id, outcome }) if *call_id == execution.execution_id => Some(*outcome),
+            _ => None,
+        })
+        .expect("the graph recorded how the node's call ended");
+    assert_eq!(recorded, mmdb::context::ToolOutcome::EffectUnknown);
 }
 
 /// A child that may write runs beside its parent that may write in the same

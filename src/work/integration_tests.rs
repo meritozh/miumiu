@@ -1403,6 +1403,42 @@ mod b1 {
         }
     }
 
+    /// A delegated step whose child completed an effect before it failed is
+    /// in doubt: its project edit ran unasked (auto-accept-edits), then its
+    /// next model step failed, so its node is effect-unknown and Work asks
+    /// the owner whether the step happened, rather than failing the step as
+    /// though nothing changed and leaving the round to delegate it again.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
+    #[tokio::test]
+    async fn a_delegated_step_that_failed_after_an_effect_is_in_doubt() {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::{GraphRunStatus, NodeExecutionStatus}, GraphStore};
+        let mut f = Fixture::new();
+        let delegate = json!({"request": {"task": "write changed into value.txt", "tools": ["project_write"]}});
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("hand-off", "delegate", delegate), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("write-it", "project_write", json!({"path": "value.txt", "content": "changed\n"})), MockStreamEvent::final_response_with_default_usage()],
+            // The child's next step answers nothing, so it fails.
+            vec![MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("the step is in doubt"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let round = graph_round(&mut f, Some(false), Default::default(), vec![], model).await;
+        let (worktree, input, ledger) = (round.worktree.clone().unwrap(), round.input.clone(), round.ledger.clone());
+        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the round ends");
+
+        assert_eq!(fs::read_to_string(worktree.join("value.txt")).unwrap(), "changed\n");
+        let binding = input.run.work.unwrap();
+        let store = GraphStore::new(f.runtime.clone());
+        let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
+        let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+        let child = ledger.current(&execution.child.clone().expect("the step made a call").run).unwrap().unwrap();
+        assert_eq!((child.phase, child.completed_effects), (AttemptPhase::Failed, 1));
+        assert_eq!((graph.status, execution.status, execution.error_code.as_deref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some("child_failed")));
+        assert_eq!(ledger.current(&input.run.run_id).unwrap().unwrap().phase, AttemptPhase::Settled);
+        runtime(&f).settle_round(&ledger, binding.work_id).unwrap();
+        assert!(f.view(binding.work_id).attention.is_some(), "Work asks the owner about the step");
+    }
+
     /// A step a round delegates holds the owner's standing consent to the
     /// Work's own shell (O1), as the round does: at approval-required the
     /// shell it runs in the worktree does not ask.

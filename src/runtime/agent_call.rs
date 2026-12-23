@@ -113,6 +113,11 @@ pub(crate) struct AgentCallOutcome {
     /// unknown where its attempts could not tell; zero for an owned turn,
     /// whose caller reads its run instead.
     pub spend: Spend,
+    /// How many effects a child call's attempts completed: each passed the
+    /// gate and ran to a receipt, however it ended. A child that ended
+    /// without completing may so have changed something. Zero for an owned
+    /// turn.
+    pub completed_effects: u64,
 }
 
 /// How a call's run ended.
@@ -271,6 +276,7 @@ impl SessionRuntime {
             status: CallStatus::Completed,
             text: None,
             spend: Spend::zero(),
+            completed_effects: 0,
         })
     }
 
@@ -406,7 +412,8 @@ impl SessionRuntime {
 
     /// How the child call `child` ended, from what it left: its attempt's
     /// phase, or its run's status when it dispatched none (its admission was
-    /// blocked, say). Errs while it still runs.
+    /// blocked, say), with what its run spent and the effects its attempts
+    /// completed. Errs while it still runs.
     fn child_outcome(&self, child: &ChildCall) -> anyhow::Result<AgentCallOutcome> {
         use crate::harness::ledger::AttemptPhase;
         let run = self
@@ -447,7 +454,8 @@ impl SessionRuntime {
             },
         };
         let spend = ledger.run_spend(&child.run)?;
-        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend })
+        let completed_effects = ledger.run_completed_effects(&child.run)?;
+        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects })
     }
 
     /// Ends the call once its attempt, if any, is decided: finalizes the run,

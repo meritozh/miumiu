@@ -364,10 +364,12 @@ pub(crate) fn leaf_output(result: ToolResult) -> Result<NodeExecutionOutput, Nod
 }
 
 /// What an agent call's outcome makes of the agent node that made it: its
-/// answer when it completed. The call's own ledger knows what a child that
-/// ended did, so only a child in doubt, or a call whose end cannot be read,
-/// leaves its node's effect unknown; one that never began, or that ended
-/// without completing, failed with nothing in doubt.
+/// answer when it completed. A child in doubt, or a call whose end cannot
+/// be read, leaves its node's effect unknown, and so does a child that
+/// ended without completing after it completed an effect: what it changed
+/// is in its own ledger, but whether the node's task was done is for
+/// whoever owns the graph to say. One that never began, or that ended
+/// without completing before any effect, failed with nothing in doubt.
 pub(crate) fn child_node_output(called: anyhow::Result<AgentCallOutcome>) -> Result<Value, NodeExecutionFailure> {
     let outcome = match called {
         Ok(outcome) => outcome,
@@ -380,14 +382,18 @@ pub(crate) fn child_node_output(called: anyhow::Result<AgentCallOutcome>) -> Res
         let why = outcome.text.as_deref().unwrap_or("no reason given");
         format!("child run {} {how}: {why}", outcome.run)
     };
+    let stopped = |code: &str, how: &str| match outcome.completed_effects {
+        0 => NodeExecutionFailure::permanent(code, ended(how)),
+        effects => NodeExecutionFailure::effect_unknown(code, ended(&format!("{how} after completing {effects} effect(s)"))),
+    };
     match outcome.status {
         CallStatus::Completed => Ok(json!({ "text": outcome.text.as_deref().unwrap_or("(no output)") })),
         CallStatus::EffectUnknown => {
             Err(NodeExecutionFailure::effect_unknown("child_effect_unknown", ended("needs reconciliation")))
         }
-        CallStatus::Failed => Err(NodeExecutionFailure::permanent("child_failed", ended("failed"))),
-        CallStatus::Cancelled => Err(NodeExecutionFailure::permanent("child_cancelled", ended("was cancelled"))),
-        CallStatus::Interrupted => Err(NodeExecutionFailure::permanent("child_interrupted", ended("was interrupted"))),
+        CallStatus::Failed => Err(stopped("child_failed", "failed")),
+        CallStatus::Cancelled => Err(stopped("child_cancelled", "was cancelled")),
+        CallStatus::Interrupted => Err(stopped("child_interrupted", "was interrupted")),
     }
 }
 

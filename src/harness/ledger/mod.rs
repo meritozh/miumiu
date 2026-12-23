@@ -936,6 +936,27 @@ impl AttemptLedger {
         Ok(record)
     }
 
+    /// How many effects the attempts of the run `run` completed (each
+    /// attempt's `completed_effects`): its current attempt's and those of
+    /// the attempts it took over from; none before it dispatched one.
+    pub(crate) fn run_completed_effects(&self, run: &str) -> Result<u64> {
+        let mut effects = 0u64;
+        let mut next = self.current(run)?;
+        while let Some(attempt) = next {
+            effects = effects.saturating_add(attempt.completed_effects);
+            next = match &attempt.previous {
+                Some(previous) => {
+                    // Each attempt takes over from one fenced before it, so
+                    // the walk ends.
+                    ensure!(previous.fence < attempt.key.fence, "attempt '{}' took over from a later one", attempt.key.attempt_id);
+                    Some(self.attempt(previous)?.with_context(|| format!("attempt '{}' of run '{run}' is missing", previous.attempt_id))?)
+                }
+                None => None,
+            };
+        }
+        Ok(effects)
+    }
+
     pub fn blocked(&self, run: &RunContext, decision: RoutingDecision) -> Result<()> {
         digest(&decision)?;
         self.transaction(&run.run_id, Some(run), |tx| {
