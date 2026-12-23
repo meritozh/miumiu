@@ -3019,6 +3019,7 @@ fn child_call(f: &ChatSessions, parent: &RunContext, mode: EffectiveMode, key: &
                 features: Arc::new(crate::features::standard_snapshot()),
                 workspace: Some(f._dir.path().join("workspace")),
                 budget: Default::default(),
+                stop: Default::default(),
             },
             instructions: "Answer the one task.".into(),
             sources: Vec::new(),
@@ -3331,6 +3332,86 @@ async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
     let parent = ledger.current(&parent_run).unwrap().unwrap();
     assert_eq!(parent.phase, AttemptPhase::Failed);
     assert_eq!(parent.child_spend, super::ledger::Spend { calls: Some(4), tokens: Some(2_300) });
+}
+
+/// A child call stops with its parent: once the parent attempt is
+/// cancelled, the child's turn is aborted and the host cancels the child's
+/// attempt, which reaches a driver outside the daemon as its stop. The child
+/// ends cancelled, its turn closed, and the parent gets that outcome for its
+/// call and ends cancelled too, with nothing of its call left in doubt.
+#[tokio::test]
+async fn a_child_call_stops_with_its_parent() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let held = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [held]));
+    let task = serde_json::json!({"task": "review it", "harness": "fake", "plan": true});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", task), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("never asked"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = sessions_with_fake(&fake, model.clone()).await;
+    let _delegate = delegate_now(&f);
+    let session = f.sessions.try_create_session("stopping").await.unwrap();
+    let parts = vec![ChatContentPart::text("have it reviewed")];
+    let prepared = session.prepare_turn_with_attachments("have it reviewed", parts.clone(), Vec::new());
+    let parent_run = prepared.run_context().run_id.clone();
+    let cancel_parent = async {
+        let parent = f.harness.ledger().current(&parent_run).unwrap().unwrap();
+        let receipt = f.harness.control(&parent.key, &control(&parent, "stop-the-parent", ControlAction::Cancel)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    while_paused(&fake, session.run_test_prepared(prepared, parts), cancel_parent).await.unwrap_err();
+
+    let child_run = f.runs.list_runs(16).unwrap().into_iter().find(|r| r.kind == RunKind::Subagent).expect("the child ran");
+    let child = f.harness.ledger().current(&child_run.run_id).unwrap().unwrap();
+    assert_eq!((child.decision.selected.as_deref(), child.phase), (Some("fake"), AttemptPhase::Cancelled));
+    assert!(child.stop_requested && fake.runs.lock().unwrap()[0].stopped, "the host stopped the child's driver");
+    assert_eq!(turn_end_of(&f.context, &child_run.session_id, &child_run.run_id).await, Some(mmdb::context::TurnStatus::Cancelled));
+    let parent = f.harness.ledger().current(&parent_run).unwrap().unwrap();
+    assert_eq!(parent.phase, AttemptPhase::Cancelled);
+    assert!(parent.pending_actions.is_empty(), "{:?}", parent.pending_actions);
+    assert_eq!(model.requests().len(), 1, "the parent asks nothing after its child stopped");
+}
+
+/// A child call whose caller stops waiting for it is cancelled: on a task
+/// of its own it still ends its run and turn, as cancelled, and its driver
+/// is stopped.
+#[tokio::test]
+async fn a_child_call_its_caller_stops_waiting_for_is_cancelled() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    let held = Script { steps: vec![Step::Accept, Step::Pause, Step::AwaitStop], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [held]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let parent = RunContext::chat("parent", &crate::features::standard_snapshot());
+    let mode = at(RuntimeMode::FullAccess, InteractionMode::Default);
+    let on_fake = HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    let call = Box::pin(f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake)));
+    tokio::select! {
+        _ = call => panic!("the call waits for the fake"),
+        () = fake.reached.notified() => {}
+    }
+    fake.resume.notify_one();
+
+    let child = miumiu_contracts::harness::ChildCall::of(&parent.run_id, "call-1");
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if f.runs.get_run(&child.run).unwrap().is_some() {
+                if let Some(status) = turn_end_of(&f.context, &child.session, &child.run).await {
+                    break status;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child ends once its caller stopped waiting");
+    assert_eq!(closed, mmdb::context::TurnStatus::Cancelled);
+    assert_eq!(f.runs.get_run(&child.run).unwrap().unwrap().status, crate::runtime::run::RunStatus::Cancelled);
+    assert_eq!(f.harness.ledger().current(&child.run).unwrap().unwrap().phase, AttemptPhase::Cancelled);
+    assert!(fake.runs.lock().unwrap()[0].stopped);
 }
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn

@@ -18,6 +18,7 @@ use crate::runtime::run::{RunContext, RunGuard, RunKind, RunPhase, RunRecord, Ru
 use miumiu_contracts::harness::{AttemptKey, ChildCall};
 use miumiu_contracts::permission::EffectiveMode;
 use mmdb::context::RecordPin;
+use tokio_util::sync::CancellationToken;
 
 /// One agent call: a task run as harness attempts in a session's turn.
 pub(crate) struct AgentCall<'a> {
@@ -85,6 +86,9 @@ pub(crate) struct CallParent {
     /// What the child may spend: what the parent has left of its limits.
     /// The child runs within it and within the configured run budget.
     pub budget: AgentRunBudget,
+    /// The parent's own stop, cancelled once the parent stops: the child
+    /// stops then too.
+    pub stop: CancellationToken,
 }
 
 /// How an agent call ended.
@@ -195,13 +199,16 @@ impl SessionRuntime {
         let AgentCall { session, selection, task, round } = call;
         let owned = match session {
             CallSession::Owned(owned) => owned,
-            CallSession::Child(request) => {
+            CallSession::Child(mut request) => {
                 anyhow::ensure!(round.is_none(), "a child call runs no Work round");
                 let runtime = self
                     .me()
                     .ok_or_else(|| CallNotStarted(anyhow::anyhow!("the session runtime has stopped")))?;
-                // On a task of its own, the child ends its run and turn even
-                // once its caller stops waiting for it.
+                // The child stops with its parent, and once its caller stops
+                // waiting for it; on a task of its own, it ends its run and
+                // turn even then.
+                request.parent.stop = request.parent.stop.child_token();
+                let _stop_unawaited = request.parent.stop.clone().drop_guard();
                 return tokio::spawn(runtime.run_child(request, selection, task)).await?;
             }
         };
@@ -279,6 +286,7 @@ impl SessionRuntime {
             // errs, so what this call did is unknown, not nothing.
             return self.child_outcome(&child);
         };
+        let stop = parent.stop.clone();
         let agent_turn = session.agent.new_turn();
         let initial_turn = ConversationTurnRecord::new(
             &child.session,
@@ -301,9 +309,20 @@ impl SessionRuntime {
             canonical_user_parts: task,
             initial_turn,
         };
-        let execution = self
-            .execute_turn(&session, &mut run, input, &agent_turn, &mut execution_state)
-            .await;
+        let execution = {
+            let mut turn = Box::pin(self.execute_turn(&session, &mut run, input, &agent_turn, &mut execution_state));
+            tokio::select! {
+                biased;
+                execution = &mut turn => execution,
+                () = stop.cancelled() => {
+                    // The parent stopped: the child's turn is aborted, so the
+                    // host cancels its attempt (`should_stop`) and the turn
+                    // ends as its attempt does.
+                    agent_turn.abort();
+                    turn.await
+                }
+            }
+        };
         let attempt = self.harness.ledger().current(&child.run)?;
         // An attempt in doubt keeps its run and turn open for whoever
         // reconciles it, as an owned turn's does.

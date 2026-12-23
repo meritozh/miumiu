@@ -27,6 +27,9 @@ pub(crate) struct NativeAttempt {
     /// The features its turn runs with: the most its tools, and the agent
     /// calls they make, may use.
     pub features: Arc<crate::features::FeatureSnapshot>,
+    /// Cancelled once the host stops the attempt: the agent calls its tools
+    /// make stop with it.
+    pub stop: tokio_util::sync::CancellationToken,
 }
 
 impl NativeAttempt {

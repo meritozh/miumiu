@@ -73,6 +73,7 @@ impl ToolHandler for DelegateToolHandler {
             features: attempt.attempt.features.clone(),
             workspace: attempt.attempt.grant.workspace.clone(),
             budget,
+            stop: attempt.attempt.stop.clone(),
         };
         let call = AgentCall {
             session: CallSession::Child(ChildRequest {
