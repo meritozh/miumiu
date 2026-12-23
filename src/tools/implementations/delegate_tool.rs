@@ -114,12 +114,7 @@ impl ToolHandler for DelegateToolHandler {
                 outcome.text.as_deref().unwrap_or("its effects are unknown")
             );
         }
-        Ok(json!({
-            "status": outcome.status,
-            "output": outcome.text.unwrap_or_else(|| "(no output)".into()),
-            "childSession": outcome.session,
-            "childRunId": outcome.run,
-        }))
+        Ok(outcome.returned())
     }
 }
 

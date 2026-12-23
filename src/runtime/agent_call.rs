@@ -120,6 +120,20 @@ pub(crate) struct AgentCallOutcome {
     pub completed_effects: u64,
 }
 
+impl AgentCallOutcome {
+    /// What the call a child call was made for gets back of it: how it
+    /// ended, its answer or why it has none, and where it ran (the
+    /// delegate tool's output).
+    pub(crate) fn returned(&self) -> serde_json::Value {
+        serde_json::json!({
+            "status": self.status,
+            "output": self.text.as_deref().unwrap_or("(no output)"),
+            "childSession": self.session,
+            "childRunId": self.run,
+        })
+    }
+}
+
 /// How a call's run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +151,63 @@ pub(crate) enum CallStatus {
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct CallNotStarted(#[source] anyhow::Error);
+
+/// What the stores keep of the child calls made: how each ended, read the
+/// same for a call made again and at startup, before the session runtime
+/// exists.
+pub(crate) struct CallRecords<'a> {
+    pub ledger: &'a crate::harness::ledger::AttemptLedger,
+    pub runs: &'a crate::runtime::run::RunEngine,
+}
+
+impl CallRecords<'_> {
+    /// How the child call `child` ended, from what it left: its attempt's
+    /// phase, or its run's status when it dispatched none (its admission
+    /// was blocked, say), with what its run spent and the effects its
+    /// attempts completed. Errs while it still runs.
+    pub(crate) fn outcome(&self, child: &ChildCall) -> anyhow::Result<AgentCallOutcome> {
+        use crate::harness::ledger::AttemptPhase;
+        let run = self
+            .runs
+            .get_run(&child.run)?
+            .ok_or_else(|| anyhow::anyhow!("child run '{}' has no record", child.run))?;
+        let attempt = self.ledger.current(&child.run)?;
+        let error = || {
+            attempt
+                .as_ref()
+                .and_then(|a| a.report.as_ref())
+                .and_then(|r| r.error.clone())
+                .or_else(|| run.error.clone())
+        };
+        let (status, text) = match &attempt {
+            Some(a) if a.phase == AttemptPhase::NeedsReconciliation || (a.phase.is_terminal() && a.handoff.is_some()) => {
+                (CallStatus::EffectUnknown, error())
+            }
+            Some(a) if a.phase == AttemptPhase::Settled => {
+                let answer = a
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.artifact.as_ref())
+                    .or_else(|| a.artifacts.iter().find(|pin| pin.id == "answer"));
+                (CallStatus::Completed, answer.map(|pin| self.ledger.read_artifact(pin)).transpose()?)
+            }
+            Some(a) if a.phase == AttemptPhase::Failed => (CallStatus::Failed, error()),
+            Some(a) if a.phase == AttemptPhase::Cancelled => (CallStatus::Cancelled, error()),
+            Some(a) if a.phase == AttemptPhase::Interrupted => (CallStatus::Interrupted, error()),
+            Some(_) => anyhow::bail!("child call '{}' is still running", child.run),
+            None => match run.status {
+                RunStatus::Completed => (CallStatus::Completed, None),
+                RunStatus::Failed => (CallStatus::Failed, error()),
+                RunStatus::Cancelled => (CallStatus::Cancelled, error()),
+                RunStatus::Interrupted => (CallStatus::Interrupted, error()),
+                RunStatus::Running => anyhow::bail!("child call '{}' is still running", child.run),
+            },
+        };
+        let spend = self.ledger.run_spend(&child.run)?;
+        let completed_effects = self.ledger.run_completed_effects(&child.run)?;
+        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects })
+    }
+}
 
 /// How a tool makes agent calls: through the session runtime, which is
 /// built after the tools are registered and bound here then.
@@ -410,52 +481,9 @@ impl SessionRuntime {
         Ok(run.map(|run| (session, run, step)))
     }
 
-    /// How the child call `child` ended, from what it left: its attempt's
-    /// phase, or its run's status when it dispatched none (its admission was
-    /// blocked, say), with what its run spent and the effects its attempts
-    /// completed. Errs while it still runs.
+    /// How the child call `child` ended (`CallRecords::outcome`).
     fn child_outcome(&self, child: &ChildCall) -> anyhow::Result<AgentCallOutcome> {
-        use crate::harness::ledger::AttemptPhase;
-        let run = self
-            .run_engine
-            .get_run(&child.run)?
-            .ok_or_else(|| anyhow::anyhow!("child run '{}' has no record", child.run))?;
-        let ledger = self.harness.ledger();
-        let attempt = ledger.current(&child.run)?;
-        let error = || {
-            attempt
-                .as_ref()
-                .and_then(|a| a.report.as_ref())
-                .and_then(|r| r.error.clone())
-                .or_else(|| run.error.clone())
-        };
-        let (status, text) = match &attempt {
-            Some(a) if a.phase == AttemptPhase::NeedsReconciliation || (a.phase.is_terminal() && a.handoff.is_some()) => {
-                (CallStatus::EffectUnknown, error())
-            }
-            Some(a) if a.phase == AttemptPhase::Settled => {
-                let answer = a
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.artifact.as_ref())
-                    .or_else(|| a.artifacts.iter().find(|pin| pin.id == "answer"));
-                (CallStatus::Completed, answer.map(|pin| ledger.read_artifact(pin)).transpose()?)
-            }
-            Some(a) if a.phase == AttemptPhase::Failed => (CallStatus::Failed, error()),
-            Some(a) if a.phase == AttemptPhase::Cancelled => (CallStatus::Cancelled, error()),
-            Some(a) if a.phase == AttemptPhase::Interrupted => (CallStatus::Interrupted, error()),
-            Some(_) => anyhow::bail!("child call '{}' is still running", child.run),
-            None => match run.status {
-                RunStatus::Completed => (CallStatus::Completed, None),
-                RunStatus::Failed => (CallStatus::Failed, error()),
-                RunStatus::Cancelled => (CallStatus::Cancelled, error()),
-                RunStatus::Interrupted => (CallStatus::Interrupted, error()),
-                RunStatus::Running => anyhow::bail!("child call '{}' is still running", child.run),
-            },
-        };
-        let spend = ledger.run_spend(&child.run)?;
-        let completed_effects = ledger.run_completed_effects(&child.run)?;
-        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects })
+        CallRecords { ledger: self.harness.ledger(), runs: &self.run_engine }.outcome(child)
     }
 
     /// Ends the call once its attempt, if any, is decided: finalizes the run,
