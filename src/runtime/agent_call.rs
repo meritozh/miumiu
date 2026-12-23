@@ -57,12 +57,24 @@ struct TurnExecutionState {
 
 struct TurnExecutionInput {
     selection: crate::harness::HarnessSelection,
-    human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
-    round: Option<RoundSpec>,
+    opening: Opening,
     model_parts: Vec<ChatContentPart>,
     canonical_user_parts: Vec<ChatContentPart>,
     initial_turn: ConversationTurnRecord,
-    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+}
+
+/// How a call's turn opens, which decides the workspace it runs in, the
+/// window it restores, the record that opens it and what its model sees
+/// ahead of the task.
+enum Opening {
+    /// A chat turn: in its topic's workspace and window, answering the human
+    /// input it was admitted on, with the chat prefixes and recalled memories.
+    Chat {
+        human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
+        route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+    },
+    /// A Work round, opened on its admitted input in the round's own window.
+    Round(RoundSpec),
 }
 
 impl SessionRuntime {
@@ -84,14 +96,16 @@ impl SessionRuntime {
             recorded_turn: Some(initial_turn.clone()),
             terminal_event: None,
         };
+        let opening = match round {
+            Some(round) => Opening::Round(round),
+            None => Opening::Chat { human_input, route_decision },
+        };
         let input = TurnExecutionInput {
             selection,
-            human_input,
-            round,
+            opening,
             model_parts: task,
             canonical_user_parts,
             initial_turn,
-            route_decision,
         };
         let execution = self
             .execute_turn(session, &mut run, input, agent_turn, &mut execution_state)
@@ -165,56 +179,53 @@ impl SessionRuntime {
         agent_turn: &AgentTurn,
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
-        let chat_workspace_root = if input.round.is_none() {
-            self.effective_workspace(&session.session_id, run.context().topic_id)?
-        } else {
-            None
+        let TurnExecutionInput { selection, opening, model_parts, canonical_user_parts, initial_turn } = input;
+        let chat_workspace_root = match &opening {
+            Opening::Chat { .. } => self.effective_workspace(&session.session_id, run.context().topic_id)?,
+            Opening::Round(_) => None,
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
-        let (history, epoch) = if input.round.is_some() {
-            self.context.restore_before_execution(run.context()).await?
-        } else if run.context().topic_id.is_some() {
-            self.context
-                .restore_turn_window_with_topic(run.context(), input.route_decision.as_ref())
-                .await?
-        } else {
-            self.context.restore_window_at_epoch(&session.session_id).await?
+        let (history, epoch) = match &opening {
+            Opening::Round(_) => self.context.restore_before_execution(run.context()).await?,
+            Opening::Chat { route_decision, .. } if run.context().topic_id.is_some() => {
+                self.context
+                    .restore_turn_window_with_topic(run.context(), route_decision.as_ref())
+                    .await?
+            }
+            Opening::Chat { .. } => self.context.restore_window_at_epoch(&session.session_id).await?,
         };
         session.agent.restore_model_window(history).await;
-        let round = match &input.round {
-            Some(round) => Some(crate::harness::round::Round {
-                owner: round.owner.as_ref(),
-                input: &round.input,
-                lease: session
+        let (round, context, human_input) = match &opening {
+            Opening::Round(spec) => {
+                let lease = session
                     .execution
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
-                    .handle(),
-            }),
-            None => None,
-        };
-        let context = if let Some(round) = &round {
-            self.context
-                .begin_execution(round.input, &round.lease, input.initial_turn, Some(session.conversation_tx.clone()))
-                .await?
-        } else {
-            let ctx = self
-                .context
-                .begin_turn(
-                    run.context().clone(),
-                    input.canonical_user_parts.clone(),
-                    input.initial_turn,
-                    Some(session.conversation_tx.clone()),
-                )
-                .await?;
-            ctx.set_route_decision(input.route_decision);
-            ctx
+                    .handle();
+                let context = self
+                    .context
+                    .begin_execution(&spec.input, &lease, initial_turn, Some(session.conversation_tx.clone()))
+                    .await?;
+                let round = crate::harness::round::Round { owner: spec.owner.as_ref(), input: &spec.input, lease };
+                (Some(round), context, None)
+            }
+            Opening::Chat { human_input, route_decision } => {
+                let context = self
+                    .context
+                    .begin_turn(
+                        run.context().clone(),
+                        canonical_user_parts.clone(),
+                        initial_turn,
+                        Some(session.conversation_tx.clone()),
+                    )
+                    .await?;
+                context.set_route_decision(route_decision.clone());
+                (None, context, human_input.as_ref())
+            }
         };
         context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
-        let _human_lease = input
-            .human_input
-            .as_ref()
+        let _human_lease = human_input
             .map(|receipt| {
                 context.authorize_user(
                     receipt,
@@ -228,19 +239,19 @@ impl SessionRuntime {
         run.complete_step()?;
 
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
-        let chat = round.is_none();
+        let chat = matches!(opening, Opening::Chat { .. });
         let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
         let result = self
             .harness
             .execute(crate::harness::TurnRequest {
-                selection: input.selection,
+                selection,
                 chat_workspace_root,
                 run: model_context,
                 turn: agent_turn,
                 agent: &session.agent,
                 context: context.clone(),
-                canonical: &input.canonical_user_parts,
-                model_parts: input.model_parts,
+                canonical: &canonical_user_parts,
+                model_parts,
                 prefixes,
                 recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
                 round,
