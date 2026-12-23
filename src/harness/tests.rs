@@ -3115,7 +3115,8 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn
 /// kept open for whoever reconciles it. After a restart the same call finds
-/// it so and does not run it again.
+/// it so and does not run it again. Once the owner reconciles it, its turn
+/// closes and the same call comes back as the owner recorded it.
 #[tokio::test]
 async fn a_child_call_in_doubt_stays_so_across_a_restart() {
     use super::driver::DriverOutcome;
@@ -3132,11 +3133,22 @@ async fn a_child_call_in_doubt_stays_so_across_a_restart() {
     assert!(doubt.text.as_deref().is_some_and(|text| text.contains("lost its process")), "{:?}", doubt.text);
     assert_eq!(turn_end_of(&f.context, &doubt.session, &doubt.run).await, None);
 
-    restart(&f, vec![fake.clone()]).await;
+    let harness = restart(&f, vec![fake.clone()]).await;
     assert_eq!(turn_end_of(&f.context, &doubt.session, &doubt.run).await, None, "the turn waits for reconciliation");
     let again = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake())).await.unwrap();
     assert_eq!(again, doubt);
     assert_eq!(fake.runs.lock().unwrap().len(), 1, "the call made again does not run again");
+
+    let waiting = harness.ledger().current(&doubt.run).unwrap().unwrap();
+    let reconcile = ControlCommand {
+        command_id: "reconcile-child".into(),
+        control_revision: waiting.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "nothing was written".into(), actor: "owner".into() },
+    };
+    assert_eq!(harness.control(&waiting.key, &reconcile).await.unwrap().status, ControlStatus::Accepted);
+    assert_eq!(turn_end_of(&f.context, &doubt.session, &doubt.run).await, Some(mmdb::context::TurnStatus::Failed));
+    let reconciled = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake())).await.unwrap();
+    assert_eq!((reconciled.session, reconciled.run, reconciled.status), (doubt.session, doubt.run, CallStatus::Failed));
 }
 
 /// Reports, from inside its call, the child its call's intent recorded.
