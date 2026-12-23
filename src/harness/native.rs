@@ -131,8 +131,10 @@ impl NativeAttempt {
         let (digest, description, handler, subject) = capture()?;
         let child = tool.handler.calls_child().then(|| ChildCall::of(&ctx.run.run_id, id));
         // What the owner accepted for the rest of the session runs on its
-        // pinned target without asking again.
-        let consent = Consent { session: ask && self.ledger.session_consents(&record.session_id, &subject)?, ..self.consent };
+        // pinned target without asking again; a child call asks under the
+        // session at the root of its chain.
+        let consented = ask && self.ledger.session_consents(&self.ledger.consent_session(&record)?, &subject)?;
+        let consent = Consent { session: consented, ..self.consent };
         if builtin_gate(&tool.effect, &self.grant.mode, consent) == Gate::Allow {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest, child.as_ref()))
                 .await?;

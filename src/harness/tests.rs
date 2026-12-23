@@ -235,6 +235,28 @@ fn a_child_attempt_works_beside_its_callers_leases_only() {
     assert_eq!(refused("sibling", called_by(&parent.key)), ("workspace_busy", child.key.clone()));
 }
 
+/// The owner's acceptance for the session of a request a child call's
+/// attempt made is kept under the session at the root of the call's chain,
+/// the session the owner answered in, not under the child's own session.
+#[test]
+fn a_childs_acceptance_for_the_session_is_kept_under_its_root_session() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let parent = ledger.dispatch(&run_ctx("root-run", "root"), None, decision_builtin(), scope_ws(None, false)).unwrap();
+    let scope = AttemptScope { parent: Some(parent.key.clone()), ..scope_ws(None, false) };
+    let child = ledger.dispatch(&run_ctx("child-run", "child"), None, decision_builtin(), scope).unwrap();
+    let child = ledger.accepted(&child.key, None).unwrap();
+    assert_eq!(ledger.consent_session(&child).unwrap(), "root");
+    let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
+    let request = ApprovalRequest { id: "ap-1", digest: "dig", kind: RequestKind::FileChange, subject: "write:abc", description: "write a file", expires_at_ms };
+    ledger.request_approval(&child.key, &request).unwrap();
+    let action = ControlAction::Decide { approval_id: "ap-1".into(), action_digest: "dig".into(), decision: ApprovalDecision::AcceptForSession };
+    let command = ControlCommand { command_id: "for-session".into(), control_revision: ledger.current("child-run").unwrap().unwrap().control_revision, action };
+    assert_eq!(ledger.control(&child.key, &command).unwrap().status, ControlStatus::Accepted);
+    assert!(ledger.session_consents("root", "write:abc").unwrap());
+    assert!(!ledger.session_consents("child", "write:abc").unwrap());
+}
+
 /// The owner answers an approval with a decision, and the attempt keeps the
 /// answer with what was asked. Accepting for the session also keeps the
 /// owner's consent to the subject for the session; cancelling declines and
@@ -3205,6 +3227,49 @@ async fn a_writing_child_runs_beside_its_writing_parent() {
     assert_eq!((parent.scope.mode.interaction, child.scope.mode.interaction), (InteractionMode::Default, InteractionMode::Default));
     assert_eq!((parent.phase, child.phase), (AttemptPhase::Settled, AttemptPhase::Settled));
     assert_eq!(child.scope.parent, Some(parent.key));
+}
+
+/// A child call asks under its root session's consents: once the owner
+/// accepted a command for the rest of the session, a child the session's
+/// next turn delegates, running at the parent's approval-required, runs the
+/// same command in the same workspace without asking.
+#[cfg(feature = "feature-shell")]
+#[tokio::test]
+async fn a_child_runs_what_its_root_session_accepted_without_asking() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let append = || serde_json::json!({"command": "printf x >> log.txt"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("first-append", "shell", append()), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("appended"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "append again"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("child-append", "shell", append()), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("appended again"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let _delegate = delegate_now(&f);
+    let session = f.sessions.try_create_session("consenting").await.unwrap();
+    let run_turn = |asked: &str| {
+        let parts = vec![ChatContentPart::text(asked)];
+        let mut prepared = session.prepare_turn_with_attachments(asked, parts.clone(), Vec::new());
+        prepared.bind_harness(HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() });
+        Box::pin(session.run_test_prepared(prepared, parts))
+    };
+    let within = std::time::Duration::from_secs(30);
+    let accept = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::AcceptForSession).await, ControlStatus::Accepted);
+    };
+    let (first, ()) = tokio::time::timeout(within, async { tokio::join!(run_turn("append to the log"), accept) }).await.expect("the command runs once accepted");
+    first.unwrap();
+    tokio::time::timeout(within, run_turn("have it appended again")).await.expect("the child's command does not wait").unwrap();
+
+    let returned = last_tool_result(&model.requests()[5]);
+    assert_eq!(returned["result"]["status"].as_str(), Some("completed"), "{returned}");
+    let child = f.harness.ledger().current(returned["result"]["childRunId"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(child.scope.mode.runtime, RuntimeMode::ApprovalRequired);
+    assert!(child.approvals.is_empty(), "{:?}", child.approvals);
+    assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("log.txt")).unwrap(), "xx");
 }
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn

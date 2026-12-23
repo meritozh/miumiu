@@ -1237,6 +1237,23 @@ impl AttemptLedger {
         Ok(self.state.get(NS, session_grant(session, subject))?.is_some())
     }
 
+    /// The session whose owner's consents `attempt`'s requests go under: the
+    /// session of the attempt at the top of its chain of agent calls, which
+    /// is the root of its chain of child sessions.
+    pub(crate) fn consent_session(&self, attempt: &AttemptRecord) -> Result<String> {
+        let mut session = attempt.session_id.clone();
+        let mut next = attempt.scope.parent.clone();
+        let mut depth = 0;
+        while let Some(key) = next {
+            ensure!(depth < MAX_CALL_DEPTH, "agent calls nest too deep");
+            let caller = self.attempt(&key)?.context("the attempt that made the call is missing")?;
+            session = caller.session_id;
+            next = caller.scope.parent;
+            depth += 1;
+        }
+        Ok(session)
+    }
+
     /// Releases the approved action `id` of `key`, recording its intent as
     /// `action_started` does.
     pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
@@ -1365,7 +1382,7 @@ impl AttemptLedger {
                 match decision {
                     ApprovalDecision::AcceptForSession => {
                         let grant = SessionGrant { subject, attempt: key.clone(), approval_id: approval_id.clone(), at_ms: now() };
-                        let name = session_grant(&a.session_id, &grant.subject);
+                        let name = session_grant(&self.consent_session(a)?, &grant.subject);
                         let revision = self.state.get(NS, &name)?.map_or(0, |row| row.revision);
                         tx.writes.push(put(name, &grant, revision)?);
                     }
