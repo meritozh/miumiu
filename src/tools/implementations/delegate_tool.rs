@@ -1,22 +1,38 @@
-//! "Delegate" tool: spawns a focused sub-agent to work on a subtask and
-//! returns its final output. The sub-agent runs as a durable child graph.
-//!
-//! Cancellation: when the calling turn stops, the child graph is cancelled; a graph
-//! parent also recursively cancels its child graph runs, and runtime shutdown cancels
-//! every live graph run.
+//! "Delegate" tool: hands one task to a focused sub-agent and returns its
+//! answer. The sub-agent runs as a child call (`run_agent_call`) of the
+//! attempt that called the tool: in a session of its own, made for the tool
+//! call, within the attempt's mode and features less delegation, so it
+//! cannot delegate in turn.
 
 use crate::features::{FeatureId, ORCHESTRATION_DELEGATE};
-use crate::runtime::graph::engine::{GraphEngine, GraphRunRequest};
-use crate::runtime::graph::model::{
-    EffectClass, GraphDefinition, GraphLimits, GraphNode, GraphRunStatus, NodeKind, RetryPolicy,
-    GRAPH_SCHEMA_VERSION,
+use crate::harness::HarnessSelection;
+use crate::llm::types::ChatContentPart;
+use crate::runtime::agent_call::{
+    AgentCall, AgentCalls, CallNotStarted, CallParent, CallSession, CallStatus, ChildRequest,
 };
-use crate::tools::types::{ApprovalClass, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{ApprovalClass, NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
-pub struct DelegateToolHandler {
-    pub graph_engine: Weak<GraphEngine>,
+struct DelegateToolHandler {
+    calls: AgentCalls,
+    /// The system prompt the sub-agent runs under.
+    instructions: String,
+}
+
+/// What the model asks of a delegate call.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DelegateInput {
+    task: String,
+    /// The harness profile to run the sub-agent on.
+    harness: Option<String>,
+    runtime_mode: Option<RuntimeMode>,
+    /// Have the sub-agent only read.
+    #[serde(default)]
+    plan: bool,
 }
 
 #[async_trait::async_trait]
@@ -26,94 +42,57 @@ impl ToolHandler for DelegateToolHandler {
         input: &Value,
         context: &ToolInvocationContext,
     ) -> anyhow::Result<Value> {
-        let task = input
-            .get("task")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if task.is_empty() {
-            anyhow::bail!("delegate requires a 'task' field");
+        let input = DelegateInput::deserialize(input).map_err(NoToolEffect::new)?;
+        if input.task.trim().is_empty() {
+            return Err(NoToolEffect::new(anyhow::anyhow!("delegate requires a 'task'")).into());
         }
-        let graph_engine = self
-            .graph_engine
-            .upgrade()
-            .ok_or_else(|| anyhow::anyhow!("assistant runtime is shutting down"))?;
-
-        let label = input
-            .get("label")
-            .and_then(|v| v.as_str())
-            .unwrap_or("delegate")
-            .to_string();
-
-        let graph = delegate_graph(&label, &task);
-        let session_id = context
-            .run
-            .as_ref()
-            .map(|run| run.session_id.clone())
-            .unwrap_or_else(|| format!("delegate:{}", uuid::Uuid::new_v4()));
-        let topic_id = context.run.as_ref().and_then(|run| run.topic_id);
-        // The child's history continues the turn this delegate call is recorded in.
-        // A graph leaf records under its graph run, which continues its own invoking
-        // run's turn; any other caller owns the turn it runs in.
-        let invoking_run_id = if context.graph.is_some() {
-            context.run.as_ref().and_then(|run| run.parent_run_id.clone())
-        } else {
-            context.run_id().map(str::to_owned)
+        let not_called = |what: &str| NoToolEffect::new(anyhow::anyhow!("delegate runs only {what}"));
+        let attempt = context.attempt.as_ref().ok_or_else(|| not_called("as a tool call of a harness attempt"))?;
+        let key = context.invocation_id.clone().ok_or_else(|| not_called("as a tool call with an id"))?;
+        let record = context.call_record.clone().ok_or_else(|| not_called("in a turn that records its calls"))?;
+        let parent = CallParent {
+            run: attempt.turn.run.clone(),
+            mode: attempt.attempt.grant.mode,
+            features: attempt.attempt.features.clone(),
+            workspace: attempt.attempt.grant.workspace.clone(),
         };
-        let request = GraphRunRequest {
-            context: Default::default(),
-            run_id: None,
-            session_id,
-            topic_id,
-            parent_run_id: if context.graph.is_some() {
-                Some(
-                    context
-                        .run_id()
-                        .ok_or_else(|| anyhow::anyhow!("graph delegate has no parent run id"))?
-                        .to_string(),
-                )
-            } else {
-                None
+        let call = AgentCall {
+            session: CallSession::Child(ChildRequest {
+                key,
+                parent,
+                instructions: self.instructions.clone(),
+                sources: vec![record],
+            }),
+            selection: HarnessSelection {
+                fixed: input.harness,
+                runtime_mode: input.runtime_mode,
+                interaction_mode: input.plan.then_some(InteractionMode::Plan),
+                ..Default::default()
             },
-            invoking_run_id,
-            graph,
-            inputs: json!({"task": task, "label": label}),
+            task: vec![ChatContentPart::text(input.task)],
+            round: None,
         };
-
-        let child = graph_engine.create_run(request).await?;
-        let child_run_id = child.run_id.clone();
-        let stopped = async {
-            while !context.stopped() {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
+        let outcome = match self.calls.call(call).await {
+            Ok(outcome) => outcome,
+            Err(error) if error.is::<CallNotStarted>() => return Err(NoToolEffect::new(error).into()),
+            Err(error) => return Err(error),
         };
-        let result = tokio::select! {
-            biased;
-            result = graph_engine.run_to_completion(&child_run_id) => result,
-            _ = stopped => graph_engine.cancel(&child_run_id).await,
-        };
-        match result {
-            Ok(run) if run.status == GraphRunStatus::Completed => {
-                let output = run
-                    .state
-                    .pointer("/nodes/delegate/text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("(no output)")
-                    .to_string();
-                Ok(json!({
-                    "status": "ok",
-                    "output": output,
-                    "childRunId": run.run_id,
-                }))
-            }
-            Ok(run) => {
-                let error = run
-                    .error
-                    .unwrap_or_else(|| format!("child graph stopped with status {:?}", run.status));
-                anyhow::bail!("delegated child run {} failed: {error}", run.run_id);
-            }
-            Err(error) => Err(error),
+        // The child's ledger knows what a finished child did, so its parent's
+        // call has a known result however it ended; only a child in doubt
+        // leaves its parent's call in doubt.
+        if outcome.status == CallStatus::EffectUnknown {
+            anyhow::bail!(
+                "delegated child run {} needs reconciliation: {}",
+                outcome.run,
+                outcome.text.as_deref().unwrap_or("its effects are unknown")
+            );
         }
+        Ok(json!({
+            "status": outcome.status,
+            "output": outcome.text.unwrap_or_else(|| "(no output)".into()),
+            "childSession": outcome.session,
+            "childRunId": outcome.run,
+        }))
     }
 }
 
@@ -126,45 +105,15 @@ pub fn sub_agent_instructions(system_prompt: &str) -> String {
     )
 }
 
-fn delegate_graph(label: &str, task: &str) -> GraphDefinition {
-    let limits = GraphLimits {
-        max_replans: 0,
-        ..GraphLimits::default()
-    };
-    GraphDefinition {
-        schema_version: GRAPH_SCHEMA_VERSION,
-        graph_id: format!("delegate:{label}"),
-        entry_node_id: "delegate".to_string(),
-        terminal_node_ids: vec!["delegate".to_string()],
-        nodes: vec![GraphNode {
-            node_id: "delegate".to_string(),
-            kind: NodeKind::Agent {
-                prompt: task.to_string(),
-                selection: Default::default(),
-            },
-            effect_class: EffectClass::NonIdempotentWrite,
-            input_bindings: Vec::new(),
-            output_pointer: None,
-            idempotency_key: None,
-            retry_policy: RetryPolicy::default(),
-            timeout_ms: None,
-        }],
-        edges: Vec::new(),
-        limits,
-    }
-}
-
-/// Build a complete `Tool` for the delegate tool.
-pub fn build_delegate_tool(graph_engine: Arc<GraphEngine>) -> Tool {
-    let handler = DelegateToolHandler {
-        graph_engine: Arc::downgrade(&graph_engine),
-    };
-
+/// The delegate tool: its calls run through `calls`, each sub-agent under
+/// `instructions`.
+pub fn build_delegate_tool(calls: AgentCalls, instructions: String) -> Tool {
     Tool {
         name: "delegate".into(),
-        description: "Spawn a focused sub-agent to work on a subtask. \
-            Use this for parallel research, code exploration, or when you \
-            need a second opinion. The sub-agent has access to the same tools."
+        description: "Hand one focused task to a sub-agent and get its answer. \
+            Use this for research, code exploration, or a second opinion. \
+            The sub-agent has your tools but cannot delegate, and runs \
+            within your mode."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -173,25 +122,36 @@ pub fn build_delegate_tool(graph_engine: Arc<GraphEngine>) -> Tool {
                     "type": "string",
                     "description": "The specific task for the sub-agent to perform"
                 },
-                "label": {
+                "harness": {
                     "type": "string",
-                    "description": "Short label for tracking (e.g. 'research', 'code-review')"
+                    "description": "The harness profile to run the sub-agent on; routing chooses when omitted"
+                },
+                "runtimeMode": {
+                    "type": "string",
+                    "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"],
+                    "description": "The runtime mode to run the sub-agent at, no wider than yours; when omitted, its harness's default within yours"
+                },
+                "plan": {
+                    "type": "boolean",
+                    "description": "Have the sub-agent only read"
                 }
             },
-            "required": ["task"]
+            "required": ["task"],
+            "additionalProperties": false
         }),
         output_schema: json!({
             "type": "object",
             "properties": {
-                "status": { "const": "ok" },
+                "status": { "enum": ["completed", "failed", "cancelled", "interrupted"] },
                 "output": { "type": "string" },
+                "childSession": { "type": "string" },
                 "childRunId": { "type": "string" }
             },
-            "required": ["status", "output", "childRunId"]
+            "required": ["status", "output", "childSession", "childRunId"]
         }),
         feature: FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid"),
         effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
         distillable: false,
-        handler: Arc::new(handler),
+        handler: Arc::new(DelegateToolHandler { calls, instructions }),
     }
 }

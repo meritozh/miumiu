@@ -60,7 +60,7 @@ pub struct SessionRuntime {
     /// Handed to the sessions it builds, so their turns reach `run_agent_call`.
     me: Weak<SessionRuntime>,
     pub(super) harness: Arc<crate::harness::AttemptCoordinator>,
-    builder: Arc<AgentFactory>,
+    pub(super) builder: Arc<AgentFactory>,
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: Arc<ContextCoordinator>,
     pub(super) topics: Arc<crate::runtime::topic::TopicRegistry>,
@@ -118,6 +118,11 @@ impl SessionRuntime {
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
             default_choice: Mutex::new(()),
         })
+    }
+
+    /// This runtime, for what outlives a borrow of it; none once it is gone.
+    pub(super) fn me(&self) -> Option<Arc<SessionRuntime>> {
+        self.me.upgrade()
     }
 
     #[cfg(feature = "feature-work")]
@@ -281,9 +286,9 @@ pub(crate) async fn run_work(
     }
 
     /// A session of this runtime: `execution` scopes a Work session, none is a
-    /// chat session. It reads everything it shares with other sessions through
-    /// this runtime.
-    fn session_agent(
+    /// chat session or a child call's. It reads everything it shares with
+    /// other sessions through this runtime.
+    pub(super) fn session_agent(
         &self,
         execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
         session_id: &str,
@@ -879,6 +884,7 @@ impl SessionAgent {
                 round: None,
             })
             .await
+            .map(drop)
     }
 }
 

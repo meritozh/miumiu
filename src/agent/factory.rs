@@ -53,6 +53,19 @@ impl AgentFactory {
         )
     }
 
+    /// An agent for an agent call's child session: `features`, under the
+    /// call's `instructions` in place of the configured system prompt.
+    pub(crate) fn build_child(
+        &self,
+        session_id: &str,
+        features: Arc<FeatureSnapshot>,
+        instructions: String,
+    ) -> Agent {
+        let mut agent = self.build_with_profile(session_id, features);
+        agent.set_system_prompt(instructions);
+        agent
+    }
+
     pub(crate) fn build_for_execution(
         &self,
         session_id: &str,

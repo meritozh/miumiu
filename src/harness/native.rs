@@ -23,6 +23,9 @@ pub(crate) struct NativeAttempt {
     /// The lease of the round the attempt runs for; none for a chat turn,
     /// whose owner answers in the chat.
     pub round: Option<ExecutionHandle>,
+    /// The features its turn runs with: the most its tools, and the agent
+    /// calls they make, may use.
+    pub features: Arc<crate::features::FeatureSnapshot>,
 }
 
 impl NativeAttempt {

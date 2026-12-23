@@ -67,6 +67,9 @@ pub(crate) struct TurnRequest<'a> {
     pub recall_memory: bool,
     /// The round this turn runs for its owning task; none for a chat turn.
     pub round: Option<Round<'a>>,
+    /// The mode of the attempt whose agent call this turn is; none for a
+    /// turn no attempt called. The turn's attempts run within it.
+    pub parent_mode: Option<miumiu_contracts::permission::EffectiveMode>,
 }
 
 /// One committed attempt, as the host runs and settles it: the turn it runs
@@ -210,6 +213,7 @@ impl AttemptCoordinator {
                     hard_model_budget: self.registry.hard_chat_budget,
                     external_exclusion: None,
                     recent_success: None,
+                    parent_mode: None,
                 },
             )
             .await
@@ -272,9 +276,10 @@ impl AttemptCoordinator {
             req.round.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
             "a Work round takes no chat prefixes or recalled memories"
         );
-        if req.round.is_none() {
+        if req.round.is_none() && req.parent_mode.is_none() {
             // A chat turn asks what its session asks, where it names nothing
-            // itself; a topic follows its session.
+            // itself; a topic follows its session. A child call asks only
+            // what its caller named, within its parent's mode.
             let session = self.session_harness(&req.run.session_id)?;
             let selection = &mut req.selection;
             selection.preference = selection.preference.take().or(session.preference);
@@ -323,6 +328,7 @@ impl AttemptCoordinator {
                         hard_model_budget: hard_budget,
                         external_exclusion: exclusion,
                         recent_success: recent_id,
+                        parent_mode: req.parent_mode.as_ref(),
                     },
                 )
                 .await;

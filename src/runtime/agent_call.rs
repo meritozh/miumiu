@@ -1,14 +1,21 @@
 //! The one way a turn reaches the harness: an agent call. A chat turn and a
-//! Work round run as calls in the session their caller owns; the call runs
-//! the turn's harness attempts and closes the turn.
+//! Work round run as calls in the session their caller owns; a child call
+//! (a tool's `delegate`) runs in a session of its own, made for the call.
+//! The call runs the turn's harness attempts and closes the turn.
+
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::agent::core::AgentTurn;
 use crate::agent::prompt::PromptRequest;
-use crate::features::KNOWLEDGE_MEMORY;
+use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
 use crate::runtime::conversation::{ConversationEvent, ConversationStatus, ConversationTurnRecord};
 use crate::runtime::run::{RunContext, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
+use miumiu_contracts::harness::ChildCall;
+use miumiu_contracts::permission::EffectiveMode;
+use mmdb::context::RecordPin;
 
 /// One agent call: a task run as harness attempts in a session's turn.
 pub(crate) struct AgentCall<'a> {
@@ -16,7 +23,7 @@ pub(crate) struct AgentCall<'a> {
     pub selection: crate::harness::HarnessSelection,
     /// What the model is asked.
     pub task: Vec<ChatContentPart>,
-    /// The Work round the call runs; none for a chat turn.
+    /// The Work round the call runs; none for a chat turn or a child call.
     pub round: Option<RoundSpec>,
 }
 
@@ -25,6 +32,9 @@ pub(crate) enum CallSession<'a> {
     /// A turn of a session its caller owns, a chat turn or a Work round, in
     /// the run the caller began there.
     Owned(OwnedTurn<'a>),
+    /// A session of the call's own, made for the call under the attempt
+    /// that makes it: a child call.
+    Child(ChildRequest),
 }
 
 /// What the caller that owns a session's turn set up before the call.
@@ -39,6 +49,83 @@ pub(crate) struct OwnedTurn<'a> {
     pub canonical_user_parts: Vec<ChatContentPart>,
     pub human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
     pub route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
+}
+
+/// A child call beyond its task: which call of which attempt it is, and how
+/// the child runs.
+pub(crate) struct ChildRequest {
+    /// The call's id under its parent's run, the same each time the same
+    /// call is made: a tool call's id. With the parent's run it names the
+    /// child (`ChildCall::of`).
+    pub key: String,
+    pub parent: CallParent,
+    /// The system prompt the child runs under.
+    pub instructions: String,
+    /// What the child's opening record depends on: the parent's record of
+    /// the call.
+    pub sources: Vec<RecordPin>,
+}
+
+/// The attempt that makes a child call, as far as the child depends on it.
+pub(crate) struct CallParent {
+    pub run: RunContext,
+    /// The mode it runs at, which the child runs within.
+    pub mode: EffectiveMode,
+    /// The features it runs with; the child gets them less delegation, so
+    /// it cannot delegate in turn.
+    pub features: Arc<FeatureSnapshot>,
+    /// The workspace it runs in, which the child runs in too.
+    pub workspace: Option<PathBuf>,
+}
+
+/// How an agent call ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentCallOutcome {
+    /// The session and run the call ran in.
+    pub session: String,
+    pub run: String,
+    pub status: CallStatus,
+    /// A child call's answer when it completed, why it did not otherwise.
+    /// An owned turn's answer is in its turn.
+    pub text: Option<String>,
+}
+
+/// How a call's run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CallStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The daemon stopped while it ran, before anything of it was in doubt.
+    Interrupted,
+    /// What it did is in doubt: its attempt waits for reconciliation.
+    EffectUnknown,
+}
+
+/// A child call that never began its run: nothing of it ran.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CallNotStarted(#[source] anyhow::Error);
+
+/// How a tool makes agent calls: through the session runtime, which is
+/// built after the tools are registered and bound here then.
+#[derive(Clone, Default)]
+pub struct AgentCalls(Arc<OnceLock<Weak<SessionRuntime>>>);
+
+impl AgentCalls {
+    pub fn bind(&self, runtime: &Arc<SessionRuntime>) {
+        let _ = self.0.set(Arc::downgrade(runtime));
+    }
+
+    pub(crate) async fn call(&self, call: AgentCall<'_>) -> anyhow::Result<AgentCallOutcome> {
+        let runtime = self
+            .0
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| CallNotStarted(anyhow::anyhow!("the session runtime has stopped")))?;
+        runtime.run_agent_call(call).await
+    }
 }
 
 /// A Work round's call: the round's admitted input and the owner the harness
@@ -75,13 +162,36 @@ enum Opening {
     },
     /// A Work round, opened on its admitted input in the round's own window.
     Round(RoundSpec),
+    /// A child call: in its parent's workspace and within its parent's mode,
+    /// in its own fresh session, its task sourced from `sources`.
+    Child { workspace: Option<PathBuf>, parent_mode: EffectiveMode, sources: Vec<RecordPin> },
 }
 
 impl SessionRuntime {
     /// Runs `call` as its session's turn, through `AttemptCoordinator::execute`
     /// (this is its only caller), then finalizes the run and closes the turn.
-    pub(crate) async fn run_agent_call(&self, call: AgentCall<'_>) -> anyhow::Result<()> {
-        let AgentCall { session: CallSession::Owned(owned), selection, task, round } = call;
+    ///
+    /// An owned turn's caller ends the input it admitted by how the turn
+    /// ended, so an owned turn that did not complete is an error, as is one
+    /// whose attempt waits for reconciliation. A child call's run is its own:
+    /// its outcome says how it ended, including in doubt, and it errs only
+    /// when it could not run (`CallNotStarted` when it never began) or its
+    /// outcome cannot be read. A child call already made for the same key
+    /// is not made again: its recorded outcome comes back.
+    pub(crate) async fn run_agent_call(&self, call: AgentCall<'_>) -> anyhow::Result<AgentCallOutcome> {
+        let AgentCall { session, selection, task, round } = call;
+        let owned = match session {
+            CallSession::Owned(owned) => owned,
+            CallSession::Child(request) => {
+                anyhow::ensure!(round.is_none(), "a child call runs no Work round");
+                let runtime = self
+                    .me()
+                    .ok_or_else(|| CallNotStarted(anyhow::anyhow!("the session runtime has stopped")))?;
+                // On a task of its own, the child ends its run and turn even
+                // once its caller stops waiting for it.
+                return tokio::spawn(runtime.run_child(request, selection, task)).await?;
+            }
+        };
         let OwnedTurn {
             session,
             mut run,
@@ -123,7 +233,146 @@ impl SessionRuntime {
             // longer owed, and nothing is handed.
             self.harness.retry_projection(&attempt.key);
         }
-        ended
+        ended?;
+        Ok(AgentCallOutcome {
+            session: session.session_id.clone(),
+            run: turn_id,
+            status: CallStatus::Completed,
+            text: None,
+        })
+    }
+
+    /// Makes the child call `request` asks for, in its child session under
+    /// its parent, unless the call was made already.
+    async fn run_child(
+        self: Arc<Self>,
+        request: ChildRequest,
+        selection: crate::harness::HarnessSelection,
+        task: Vec<ChatContentPart>,
+    ) -> anyhow::Result<AgentCallOutcome> {
+        let ChildRequest { key, parent, instructions, sources } = request;
+        let child = ChildCall::of(&parent.run.run_id, &key);
+        if self.run_engine.get_run(&child.run)?.is_some() {
+            return self.child_outcome(&child);
+        }
+        let (session, mut run) = self
+            .begin_child(&parent, &key, instructions)
+            .await
+            .map_err(CallNotStarted)?;
+        let agent_turn = session.agent.new_turn();
+        let initial_turn = ConversationTurnRecord::new(
+            &child.session,
+            &child.run,
+            RunKind::Subagent,
+            crate::llm::types::content_parts_text(&task),
+        );
+        let mut execution_state = TurnExecutionState {
+            recorded_turn: Some(initial_turn.clone()),
+            terminal_event: None,
+        };
+        let input = TurnExecutionInput {
+            selection,
+            opening: Opening::Child { workspace: parent.workspace, parent_mode: parent.mode, sources },
+            model_parts: task.clone(),
+            canonical_user_parts: task,
+            initial_turn,
+        };
+        let execution = self
+            .execute_turn(&session, &mut run, input, &agent_turn, &mut execution_state)
+            .await;
+        let attempt = self.harness.ledger().current(&child.run)?;
+        // An attempt in doubt keeps its run and turn open for whoever
+        // reconciles it, as an owned turn's does.
+        let ended = match &attempt {
+            Some(a) if !a.phase.is_terminal() || a.handoff.is_some() => Ok(()),
+            _ => {
+                let ended = self
+                    .end_call(&session, run, &agent_turn, execution, attempt.as_ref(), &mut execution_state)
+                    .await;
+                if let Some(attempt) = &attempt {
+                    self.harness.retry_projection(&attempt.key);
+                }
+                ended
+            }
+        };
+        // The child's own failure is its outcome; an error that kept its end
+        // from being recorded matters only when the outcome cannot be read.
+        self.child_outcome(&child).map_err(|unread| match ended {
+            Err(error) => error.context(format!("the end of child call '{}' is unknown: {unread}", child.run)),
+            Ok(()) => unread,
+        })
+    }
+
+    /// The child session of the call `key` of `parent`, holding a fresh
+    /// agent with `parent`'s features less delegation, and the call's run
+    /// begun there.
+    async fn begin_child(
+        &self,
+        parent: &CallParent,
+        key: &str,
+        instructions: String,
+    ) -> anyhow::Result<(SessionAgent, RunGuard)> {
+        let child = self.store.child_session(&parent.run.session_id, &parent.run.run_id, key)?;
+        let kept: Vec<&str> = parent
+            .features
+            .grants
+            .keys()
+            .map(|feature| feature.as_str())
+            .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
+            .collect();
+        let features = Arc::new(parent.features.attenuate("child", &kept)?);
+        let agent = self.builder.build_child(&child.session, features.clone(), instructions);
+        let session = self.session_agent(None, &child.session, Arc::new(agent), features.clone());
+        let run = self
+            .run_engine
+            .begin_child(parent.run.in_child_session(&child.session, &child.run, &features))
+            .await?;
+        Ok((session, run))
+    }
+
+    /// How the child call `child` ended, from what it left: its attempt's
+    /// phase, or its run's status when it dispatched none (its admission was
+    /// blocked, say). Errs while it still runs.
+    fn child_outcome(&self, child: &ChildCall) -> anyhow::Result<AgentCallOutcome> {
+        use crate::harness::ledger::AttemptPhase;
+        let run = self
+            .run_engine
+            .get_run(&child.run)?
+            .ok_or_else(|| anyhow::anyhow!("child run '{}' has no record", child.run))?;
+        let ledger = self.harness.ledger();
+        let attempt = ledger.current(&child.run)?;
+        let error = || {
+            attempt
+                .as_ref()
+                .and_then(|a| a.report.as_ref())
+                .and_then(|r| r.error.clone())
+                .or_else(|| run.error.clone())
+        };
+        let (status, text) = match &attempt {
+            Some(a) if a.phase == AttemptPhase::NeedsReconciliation || (a.phase.is_terminal() && a.handoff.is_some()) => {
+                (CallStatus::EffectUnknown, error())
+            }
+            Some(a) if a.phase == AttemptPhase::Settled => {
+                let answer = a
+                    .report
+                    .as_ref()
+                    .and_then(|r| r.artifact.as_ref())
+                    .or_else(|| a.artifacts.iter().find(|pin| pin.id == "answer"));
+                (CallStatus::Completed, answer.map(|pin| ledger.read_artifact(pin)).transpose()?)
+            }
+            Some(a) if a.phase == AttemptPhase::Failed => (CallStatus::Failed, error()),
+            Some(a) if a.phase == AttemptPhase::Cancelled => (CallStatus::Cancelled, error()),
+            Some(a) if a.phase == AttemptPhase::Interrupted => (CallStatus::Interrupted, error()),
+            Some(_) => anyhow::bail!("child call '{}' is still running", child.run),
+            None => match run.status {
+                RunStatus::Completed => (CallStatus::Completed, None),
+                RunStatus::Failed => (CallStatus::Failed, error()),
+                RunStatus::Cancelled => (CallStatus::Cancelled, error()),
+                RunStatus::Interrupted => (CallStatus::Interrupted, error()),
+                RunStatus::Running => anyhow::bail!("child call '{}' is still running", child.run),
+            },
+        };
+        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text })
     }
 
     /// Ends the call once its attempt, if any, is decided: finalizes the run,
@@ -183,6 +432,7 @@ impl SessionRuntime {
         let chat_workspace_root = match &opening {
             Opening::Chat { .. } => self.effective_workspace(&session.session_id, run.context().topic_id)?,
             Opening::Round(_) => None,
+            Opening::Child { workspace, .. } => workspace.clone(),
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
@@ -193,7 +443,9 @@ impl SessionRuntime {
                     .restore_turn_window_with_topic(run.context(), route_decision.as_ref())
                     .await?
             }
-            Opening::Chat { .. } => self.context.restore_window_at_epoch(&session.session_id).await?,
+            Opening::Chat { .. } | Opening::Child { .. } => {
+                self.context.restore_window_at_epoch(&session.session_id).await?
+            }
         };
         session.agent.restore_model_window(history).await;
         let (round, context, human_input) = match &opening {
@@ -223,6 +475,13 @@ impl SessionRuntime {
                 context.set_route_decision(route_decision.clone());
                 (None, context, human_input.as_ref())
             }
+            Opening::Child { sources, .. } => {
+                let context = self
+                    .context
+                    .begin_child_turn(run.context().clone(), canonical_user_parts.clone(), initial_turn, sources.clone())
+                    .await?;
+                (None, context, None)
+            }
         };
         context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
         let _human_lease = human_input
@@ -240,6 +499,10 @@ impl SessionRuntime {
 
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
         let chat = matches!(opening, Opening::Chat { .. });
+        let parent_mode = match &opening {
+            Opening::Child { parent_mode, .. } => Some(*parent_mode),
+            Opening::Chat { .. } | Opening::Round(_) => None,
+        };
         let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
         let result = self
             .harness
@@ -255,6 +518,7 @@ impl SessionRuntime {
                 prefixes,
                 recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
                 round,
+                parent_mode,
             })
             .await;
         let (turn, terminal) = context.projected_turn().await;
@@ -277,7 +541,7 @@ impl SessionRuntime {
             }
         }
         run.begin_step(RunPhase::Commit)?;
-        if self.store.work_session_owner(&session.session_id)?.is_none() {
+        if self.store.is_chat_session(&session.session_id)? {
             self.store.record_chat_activity(&session.session_id).await?;
         }
         run.complete_step()?;

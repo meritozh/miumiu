@@ -90,6 +90,48 @@ impl RunEngine {
         })
     }
 
+    /// Begins the run of an agent call in its child session. A child run's id
+    /// follows from its call, so it is begun once: the same call made again
+    /// finds the run already begun and is refused.
+    pub async fn begin_child(&self, context: RunContext) -> anyhow::Result<RunGuard> {
+        anyhow::ensure!(
+            context.work.is_none() && context.kind == RunKind::Subagent,
+            "a child run is a subagent run outside any Work"
+        );
+        let child = self
+            .store
+            .child_of(&context.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session '{}' is no child session", context.session_id))?;
+        anyhow::ensure!(
+            context.parent_run_id.as_deref() == Some(child.parent_run.as_str()),
+            "a child run runs under the run that made its call"
+        );
+        let record = initial_record(&context);
+        let begun = self.state().apply(
+            NS_RUNS,
+            vec![mmdb::StateMutation::Put {
+                key: record.run_id.as_bytes().to_vec(),
+                value: serde_json::to_value(&record)?,
+                expected_revision: Some(0),
+            }],
+        );
+        match begun {
+            Ok(()) => {}
+            Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
+                anyhow::bail!("child run '{}' has already begun", record.run_id)
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(RunGuard {
+            engine: self.clone(),
+            context,
+            record,
+            active_step: None,
+            next_step_id: 1,
+            finalized: false,
+        })
+    }
+
     pub fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRecord>> {
         self.get_state(NS_RUNS, run_id.as_bytes())
     }

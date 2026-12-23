@@ -153,6 +153,9 @@ pub(super) struct Requirements<'a> {
     pub hard_model_budget: bool,
     pub external_exclusion: Option<&'a str>,
     pub recent_success: Option<&'a str>,
+    /// The mode of the attempt whose agent call this is: a child call runs
+    /// within it, as within `maxRuntimeMode`.
+    pub parent_mode: Option<&'a EffectiveMode>,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +279,10 @@ impl HarnessRouter {
             (true, Some(path)) => crate::tools::pinned_checkout::Checkout::open(path).await.ok().map(|t| t.commit),
             _ => None,
         };
+        let bound = match req.parent_mode {
+            Some(parent) => Bound::ceiling(self.ceiling).under(parent),
+            None => Bound::ceiling(self.ceiling),
+        };
         let mut candidates = Vec::new();
         for id in self.drivers.routed().chain(profiles.keys().map(String::as_str)) {
             if fixed.is_some_and(|f| f != id) {
@@ -286,7 +293,7 @@ impl HarnessRouter {
             let traits = driver.traits();
             let caller = if req.is_work { Caller::Unattended } else { Caller::Chat };
             let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
-            let resolved = resolve(caller, asked, Bound::ceiling(self.ceiling), profile, traits);
+            let resolved = resolve(caller, asked, bound, profile, traits);
             let mode = match &resolved {
                 Ok(mode) => *mode,
                 Err(Refused { asked, .. }) => *asked,

@@ -444,13 +444,16 @@ async fn start_services<B: Bundle>(
     #[cfg(not(feature = "feature-skills"))]
     let skills = Arc::new(Vec::new());
 
+    // Delegate calls reach the session runtime once it is built below.
+    #[cfg(feature = "feature-delegate")]
+    let agent_calls = crate::runtime::agent_call::AgentCalls::default();
     #[cfg(feature = "feature-delegate")]
     if compiled.contains(&ORCHESTRATION_DELEGATE) {
-        let graph_services = graph
-            .as_deref()
-            .expect("graph runtime must be started for delegate feature");
         let tool = crate::tools::implementations::delegate_tool::build_delegate_tool(
-            graph_services.engine.clone(),
+            agent_calls.clone(),
+            crate::tools::implementations::delegate_tool::sub_agent_instructions(
+                &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
+            ),
         );
         debug_assert_eq!(
             tool.feature,
@@ -529,6 +532,8 @@ async fn start_services<B: Bundle>(
         },
         config.daemon.max_sessions,
     );
+    #[cfg(feature = "feature-delegate")]
+    agent_calls.bind(&sessions);
     sessions.default_session().await?;
     cleanup.sessions = Some(sessions.clone());
 

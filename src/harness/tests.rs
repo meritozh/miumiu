@@ -747,6 +747,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
                 hard_model_budget: false,
                 external_exclusion: None,
                 recent_success: None,
+                parent_mode: None,
             },
         )
         .await;
@@ -824,6 +825,8 @@ struct ChatSessions {
     /// The workspace's file tools (and shell, where compiled), registered
     /// as the daemon registers them.
     _tools: Vec<crate::tools::registry::ToolRegistration>,
+    /// Where a test registers a tool of its own.
+    tools: Arc<crate::tools::registry::ToolRegistry>,
     context: Arc<crate::runtime::context::ContextCoordinator>,
     harness: Arc<super::AttemptCoordinator>,
     runs: Arc<crate::runtime::run::RunEngine>,
@@ -897,7 +900,7 @@ async fn chat_sessions_with(
     let drivers = test_drivers(&ledger, router.clone(), others, &[]);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
-    harness.configure(router.clone(), tools, features, false);
+    harness.configure(router.clone(), tools.clone(), features, false);
     harness.restore(&context, None).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
@@ -909,7 +912,7 @@ async fn chat_sessions_with(
         },
         4,
     );
-    ChatSessions { _dir: dir, _tools: registered, context, harness, runs, topics, sessions, router }
+    ChatSessions { _dir: dir, _tools: registered, tools, context, harness, runs, topics, sessions, router }
 }
 
 /// The daemon starting again over `f`'s stores, with `others` beside the
@@ -1470,6 +1473,7 @@ fn chat_asks(hard: bool, exclusion: Option<&str>) -> super::routing::Requirement
         hard_model_budget: hard,
         external_exclusion: exclusion,
         recent_success: None,
+        parent_mode: None,
     }
 }
 
@@ -1484,6 +1488,7 @@ fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion:
         hard_model_budget: hard,
         external_exclusion: exclusion,
         recent_success: None,
+        parent_mode: None,
     }
 }
 
@@ -2947,4 +2952,187 @@ async fn a_builtin_attempt_runs_on_when_a_source_elsewhere_is_withdrawn() {
     let attempt = attempt_in(&f, "steady");
     assert_eq!((attempt.decision.selected.as_deref(), attempt.phase), (Some("builtin"), AttemptPhase::Settled));
     assert_eq!(answered_in(&f, "steady").await.0, ["the builtin's answer"]);
+}
+
+/// A child call of an attempt at `mode` in the chat session `parent`, with
+/// the key `key`, asking `selection`: the test's parent run made no attempt,
+/// so it holds no lease the child would wait for.
+fn child_call(f: &ChatSessions, parent: &RunContext, mode: EffectiveMode, key: &str, selection: HarnessSelection) -> crate::runtime::agent_call::AgentCall<'static> {
+    use crate::runtime::agent_call::{AgentCall, CallParent, CallSession, ChildRequest};
+    AgentCall {
+        session: CallSession::Child(ChildRequest {
+            key: key.into(),
+            parent: CallParent {
+                run: parent.clone(),
+                mode,
+                features: Arc::new(crate::features::standard_snapshot()),
+                workspace: Some(f._dir.path().join("workspace")),
+            },
+            instructions: "Answer the one task.".into(),
+            sources: Vec::new(),
+        }),
+        selection,
+        task: vec![ChatContentPart::text("look it up")],
+        round: None,
+    }
+}
+
+fn at(runtime: RuntimeMode, interaction: InteractionMode) -> EffectiveMode {
+    EffectiveMode { runtime, interaction, requested: None, fallback: false }
+}
+
+/// A child call runs in a session of its own, named by its parent's run and
+/// its key: under its instructions, as a subagent run under its parent's run
+/// whose turn closes when it ends. The session is not listed, cannot be
+/// opened as a chat and takes no place in the pool, and its approvals go to
+/// its parent's session. Made again with the same key, the call comes back
+/// with what the first one left, without asking the model again.
+#[tokio::test]
+async fn a_child_call_runs_once_in_a_session_of_its_own() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::agent_call::{AgentCallOutcome, CallStatus};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let parent = RunContext::chat("parent", &crate::features::standard_snapshot());
+    let mode = at(RuntimeMode::FullAccess, InteractionMode::Default);
+    let first = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", HarnessSelection::default())).await.unwrap();
+
+    let child = miumiu_contracts::harness::ChildCall::of(&parent.run_id, "call-1");
+    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()) };
+    assert_eq!(first, answered);
+    let requests = model.requests();
+    assert_eq!((requests.len(), requests[0].system.as_deref()), (1, Some("Answer the one task.")));
+    let record = f.runs.get_run(&child.run).unwrap().unwrap();
+    assert_eq!((record.session_id.as_str(), record.parent_run_id.as_deref(), record.kind), (child.session.as_str(), Some(parent.run_id.as_str()), RunKind::Subagent));
+    assert_eq!(turn_end_of(&f.context, &child.session, &child.run).await, Some(mmdb::context::TurnStatus::Completed));
+    let store = &f.context.runtime;
+    assert!(store.list_chat_sessions(16).await.unwrap().iter().all(|s| s.session_id != child.session));
+    assert!(f.sessions.open_session(&child.session).await.unwrap().is_none());
+    assert_eq!(f.sessions.session_count().await, 0);
+    assert_eq!(store.root_session(&child.session), "parent");
+
+    let again = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", HarnessSelection::default())).await.unwrap();
+    assert_eq!(again, answered);
+    assert_eq!(model.requests().len(), 1, "the call made again does not run again");
+}
+
+/// A child call runs within its parent's mode: one that asks for a wider
+/// mode is refused before it runs, and one that asks for none runs at its
+/// parent's mode, not at the builtin's full-access default.
+#[tokio::test]
+async fn a_child_call_runs_within_its_parents_mode() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::agent_call::CallStatus;
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("within"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let parent = RunContext::chat("careful", &crate::features::standard_snapshot());
+    let mode = at(RuntimeMode::ApprovalRequired, InteractionMode::Default);
+
+    let wider = HarnessSelection { fixed: Some("builtin".into()), runtime_mode: Some(RuntimeMode::FullAccess), ..Default::default() };
+    let refused = f.sessions.run_agent_call(child_call(&f, &parent, mode, "wider", wider)).await.unwrap();
+    assert_eq!(refused.status, CallStatus::Failed);
+    assert!(refused.text.as_deref().is_some_and(|text| text.contains("mode_refused")), "{:?}", refused.text);
+    assert!(model.requests().is_empty(), "a refused child never reaches the model");
+
+    let lowered = f.sessions.run_agent_call(child_call(&f, &parent, mode, "default", HarnessSelection::default())).await.unwrap();
+    assert_eq!((lowered.status, lowered.text.as_deref()), (CallStatus::Completed, Some("within")));
+    let attempt = f.harness.ledger().current(&lowered.run).unwrap().unwrap();
+    assert_eq!(attempt.scope.mode, at(RuntimeMode::ApprovalRequired, InteractionMode::Default));
+}
+
+/// A chat turn's `delegate` makes a child call for its tool call: the child
+/// runs in plan as its parent does, its task sourced from the parent's
+/// record of the call, its own tool calls checked against that record, and
+/// the parent gets the child's answer with the child's ids. Chat attempts
+/// still hide `delegate` (H-line step 20), so the test registers the same
+/// tool under another name. The parent runs in plan, so parent and child
+/// share the workspace; a child that may write waits for its parent's lease
+/// until step 16 lets an attempt's own children through.
+#[tokio::test]
+async fn a_delegate_call_runs_its_task_as_a_child_call() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    const ASKED: &str = "find out for me";
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "look it up"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("look", "glob", serde_json::json!({"pattern": "*"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let calls = crate::runtime::agent_call::AgentCalls::default();
+    calls.bind(&f.sessions);
+    let mut delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(calls, "Answer the one task.".into());
+    delegate.name = "delegate_now".into();
+    let _delegate = f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, delegate).unwrap();
+    let session = f.sessions.try_create_session("delegating").await.unwrap();
+    let parts = vec![ChatContentPart::text(ASKED)];
+    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
+    prepared.bind_harness(HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() });
+    let parent_run = prepared.run_context().run_id.clone();
+    tokio::time::timeout(std::time::Duration::from_secs(30), Box::pin(session.run_test_prepared(prepared, parts)))
+        .await
+        .expect("the turn ends")
+        .unwrap();
+
+    // The attempt's own id for the call keys the child.
+    let (call, key) = f.context.history("delegating", 0, 100).await.unwrap().entries.into_iter()
+        .find_map(|h| match h.history.as_ref().map(|e| &e.kind) {
+            Some(mmdb::context::HistoryKind::ToolCall { call_id, .. }) => Some((h.pin.clone(), call_id.clone())),
+            _ => None,
+        })
+        .expect("the parent recorded its call");
+    let child = miumiu_contracts::harness::ChildCall::of(&parent_run, &key);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    use miumiu_contracts::model::{ModelMessage, ToolResultContent, UserContent};
+    let tool_result = |request: &miumiu_contracts::model::ModelRequest| request.messages.iter().find_map(|m| match m {
+        ModelMessage::User { content } => content.iter().find_map(|c| match c {
+            UserContent::ToolResult { content, .. } => match content.first() {
+                Some(ToolResultContent::Text { text }) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        }),
+        _ => None,
+    });
+    let globbed: serde_json::Value = serde_json::from_str(&tool_result(&requests[2]).expect("the child got its tool's result")).unwrap();
+    assert!(globbed.get("error").is_none(), "the child's read ran: {globbed}");
+    let returned: serde_json::Value = serde_json::from_str(&tool_result(&requests[3]).expect("the parent got the tool's result")).unwrap();
+    assert_eq!(
+        returned["result"],
+        serde_json::json!({"status": "completed", "output": "the child's answer", "childSession": child.session, "childRunId": child.run})
+    );
+    // The child read only, as its parent did, and saw no delegate tool.
+    let attempt = f.harness.ledger().current(&child.run).unwrap().unwrap();
+    assert_eq!(attempt.scope.mode.interaction, InteractionMode::Plan);
+    assert!(requests[1].tools.iter().all(|t| t.name != "delegate_now"), "a child cannot delegate");
+    let task = f.context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
+    assert_eq!(task.sources, vec![call]);
+    assert_eq!(f.sessions.session_count().await, 1);
+}
+
+/// A child call whose attempt is left in doubt comes back in doubt, its turn
+/// kept open for whoever reconciles it. After a restart the same call finds
+/// it so and does not run it again.
+#[tokio::test]
+async fn a_child_call_in_doubt_stays_so_across_a_restart() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::runtime::agent_call::CallStatus;
+    let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let parent = RunContext::chat("parent", &crate::features::standard_snapshot());
+    let mode = at(RuntimeMode::FullAccess, InteractionMode::Default);
+    let on_fake = || HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    let doubt = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake())).await.unwrap();
+    assert_eq!(doubt.status, CallStatus::EffectUnknown);
+    assert!(doubt.text.as_deref().is_some_and(|text| text.contains("lost its process")), "{:?}", doubt.text);
+    assert_eq!(turn_end_of(&f.context, &doubt.session, &doubt.run).await, None);
+
+    restart(&f, vec![fake.clone()]).await;
+    assert_eq!(turn_end_of(&f.context, &doubt.session, &doubt.run).await, None, "the turn waits for reconciliation");
+    let again = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake())).await.unwrap();
+    assert_eq!(again, doubt);
+    assert_eq!(fake.runs.lock().unwrap().len(), 1, "the call made again does not run again");
 }

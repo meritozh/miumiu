@@ -108,6 +108,26 @@ impl RunContext {
         )
     }
 
+    /// The run `run_id` of an agent call this run makes in the call's own
+    /// session: a subagent run under this one, on no topic and outside any
+    /// Work.
+    pub fn in_child_session(
+        &self,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        features: &FeatureSnapshot,
+    ) -> Self {
+        Self::build(
+            run_id.into(),
+            session_id.into(),
+            None,
+            Some(self.run_id.clone()),
+            RunKind::Subagent,
+            features,
+            None,
+        )
+    }
+
     pub fn with_topic(&self, topic_id: Option<TopicId>) -> Self {
         let mut context = self.clone();
         context.topic_id = topic_id;

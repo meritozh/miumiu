@@ -295,6 +295,9 @@ impl AttemptCoordinator {
                         hard_model_budget: grant.hard(),
                         external_exclusion: grant.external_exclusion.as_deref(),
                         recent_success: None,
+                        // A successor runs no wider than its predecessor
+                        // (`narrow`), which ran within any parent's mode.
+                        parent_mode: None,
                     },
                 )
                 .await;

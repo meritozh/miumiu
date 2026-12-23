@@ -891,6 +891,39 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     assert!(working::load_snapshot(&coordinator.database, &coordinator.state, &access, None).is_err());
 }
 
+/// A child call's turn opens only in a child session and only for the run
+/// of the call the session was made for: as an agent turn whose task is
+/// sourced from the parent's record of the call, with those sources guarding
+/// the turn. A chat turn cannot open there, nor a child turn in a chat
+/// session.
+#[tokio::test]
+async fn a_child_turn_opens_only_in_its_child_session() {
+    let (_tmp, coordinator) = coordinator();
+    let features = standard_snapshot();
+    let parent = turn(&coordinator, "parent").await;
+    let task = vec![ChatContentPart::text("look it up")];
+    let record = |run: &RunContext| ConversationTurnRecord::new(&run.session_id, &run.run_id, RunKind::Subagent, "look it up");
+    let sources = vec![parent.user.pin.clone()];
+
+    let in_chat = parent.run.in_child_session("parent", "stray", &features);
+    assert!(coordinator.begin_child_turn(in_chat.clone(), task.clone(), record(&in_chat), sources.clone()).await.is_err());
+    let child = coordinator.runtime.child_session("parent", &parent.run.run_id, "call-1").unwrap();
+    let elsewhere = RunContext::chat("parent", &features).in_child_session(&child.session, &child.run, &features);
+    assert!(coordinator.begin_child_turn(elsewhere.clone(), task.clone(), record(&elsewhere), sources.clone()).await.is_err());
+
+    let run = parent.run.in_child_session(&child.session, &child.run, &features);
+    let opened = coordinator.begin_child_turn(run.clone(), task, record(&run), sources.clone()).await.unwrap();
+    match coordinator.turn_state(&child.session, &child.run).await.unwrap() {
+        Some(TurnState::Open(open)) => assert_eq!((open.kind, open.parent_run.as_deref()), (TurnKind::Agent, Some(parent.run.run_id.as_str()))),
+        other => panic!("the child turn should be open, got {other:?}"),
+    }
+    assert_eq!(history(&coordinator, &child.session).await[0].sources, sources);
+    assert!(opened.context_sources().await.contains(&parent.user.pin));
+    let chat = RunContext::chat(&child.session, &features);
+    let chat_record = ConversationTurnRecord::new(&child.session, &chat.run_id, RunKind::Chat, "hello");
+    assert!(coordinator.begin_turn(chat, vec![ChatContentPart::text("hello")], chat_record, None).await.is_err());
+}
+
 #[tokio::test]
 async fn two_runs_hold_open_turns_in_one_session() {
     let (_tmp, coordinator) = coordinator();

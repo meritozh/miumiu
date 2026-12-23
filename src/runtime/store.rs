@@ -68,7 +68,25 @@ pub struct RuntimeStore {
 pub(crate) enum InternalSessionPurpose {
     WorkContent { work_id: miumiu_core::WorkId },
     WorkIntake,
+    /// The session of one agent call: a child session.
+    Child(ChildOf),
 }
+
+/// The agent call a child session runs: the call `call_key` of the run
+/// `parent_run`, which runs in `parent_session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChildOf {
+    pub parent_session: String,
+    pub parent_run: String,
+    pub call_key: String,
+}
+
+/// The child sessions of each session, keyed `{parent}/{child}`.
+const NS_CHILD_SESSIONS: &str = "runtime.child_sessions_v1";
+
+/// How deep a chain of child sessions goes at most; a child call cannot
+/// delegate, so a chain is one deep today.
+const MAX_CHILD_DEPTH: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
@@ -131,10 +149,83 @@ impl RuntimeStore {
     }
 
     /// The session the owner answers `session_id`'s requests in: the top of
-    /// its chain of child sessions. Until child sessions exist (H-line step
-    /// 15) every session is its own root.
+    /// its chain of child sessions, the session itself when it is no child.
+    /// A link that cannot be read ends the chain there, so the request is
+    /// still shown, in the session it was read up to.
     pub(crate) fn root_session(&self, session_id: &str) -> String {
-        session_id.to_owned()
+        let mut session = session_id.to_owned();
+        for _ in 0..MAX_CHILD_DEPTH {
+            match self.child_of(&session) {
+                Ok(Some(child)) => session = child.parent_session,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%session, %error, "the parent of a child session could not be read");
+                    break;
+                }
+            }
+        }
+        session
+    }
+
+    /// The agent call `session_id` runs, when it is a child session.
+    pub(crate) fn child_of(&self, session_id: &str) -> anyhow::Result<Option<ChildOf>> {
+        Ok(self
+            .state
+            .get(NS_WORK_SESSIONS, session_id)?
+            .map(|e| serde_json::from_value::<Option<SessionOwner>>(e.value))
+            .transpose()?
+            .flatten()
+            .and_then(|owner| match owner {
+                SessionOwner::Internal(InternalSessionPurpose::Child(child)) => Some(child),
+                SessionOwner::Work(_) | SessionOwner::Internal(_) => None,
+            }))
+    }
+
+    /// The child session of the call `call_key` of `parent_run`, which runs in
+    /// `parent_session`: its owner row and its entry under the parent, written
+    /// together. Its ids follow from the call (`ChildCall::of`), so the same
+    /// call finds the same session; one that already has another owner is
+    /// refused.
+    pub(crate) fn child_session(
+        &self,
+        parent_session: &str,
+        parent_run: &str,
+        call_key: &str,
+    ) -> anyhow::Result<miumiu_contracts::harness::ChildCall> {
+        let child = miumiu_contracts::harness::ChildCall::of(parent_run, call_key);
+        let owner = serde_json::to_value(InternalSessionPurpose::Child(ChildOf {
+            parent_session: parent_session.into(),
+            parent_run: parent_run.into(),
+            call_key: call_key.into(),
+        }))?;
+        let owned = |entry: Option<mmdb::StateEntry>| -> anyhow::Result<bool> {
+            match entry {
+                Some(entry) if entry.value == owner => Ok(true),
+                Some(_) => anyhow::bail!("session {} already has another owner", child.session),
+                None => Ok(false),
+            }
+        };
+        if owned(self.state.get(NS_WORK_SESSIONS, &child.session)?)? {
+            return Ok(child);
+        }
+        let put = |namespace: &str, key: String, value: Value| {
+            NamespacedStateMutation::new(
+                namespace,
+                StateMutation::Put { key: key.into_bytes(), value, expected_revision: Some(0) },
+            )
+        };
+        let writes = vec![
+            put(NS_WORK_SESSIONS, child.session.clone(), owner.clone()),
+            put(NS_CHILD_SESSIONS, format!("{parent_session}/{}", child.session), Value::String(parent_session.into())),
+        ];
+        match self.state.apply_namespaced(writes) {
+            Ok(()) => self.state.confirm_durable()?,
+            Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
+                anyhow::ensure!(owned(self.state.get(NS_WORK_SESSIONS, &child.session)?)?, "session ownership changed");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(child)
     }
 
     pub(crate) fn is_chat_session(&self, session_id: &str) -> anyhow::Result<bool> {

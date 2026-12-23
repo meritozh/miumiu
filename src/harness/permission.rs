@@ -40,6 +40,12 @@ impl Bound {
     pub(crate) fn ceiling(runtime: RuntimeMode) -> Self {
         Self { runtime, interaction: InteractionMode::Default }
     }
+
+    /// This bound for a child call of an attempt at `parent`: no wider than
+    /// the parent's mode in either.
+    pub(crate) fn under(self, parent: &EffectiveMode) -> Self {
+        Self { runtime: self.runtime.min(parent.runtime), interaction: self.interaction.min(parent.interaction) }
+    }
 }
 
 /// What a call asked for, from the first source that names each mode: the

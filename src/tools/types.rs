@@ -25,6 +25,10 @@ pub struct ToolInvocationContext {
     /// The harness attempt that dispatched the call, if one did.
     #[serde(skip)]
     pub(crate) attempt: Option<crate::harness::native::DispatchAttempt>,
+    /// The call's own record in its turn's history, when the turn keeps
+    /// one: what an agent call the tool makes depends on.
+    #[serde(skip)]
+    pub(crate) call_record: Option<mmdb::context::RecordPin>,
     #[serde(skip)]
     pub feature_scope: FeatureScopeId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,6 +62,7 @@ impl ToolInvocationContext {
             attempt_abort: None,
             execution: None,
             attempt: None,
+            call_record: None,
             user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
             run: None,

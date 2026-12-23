@@ -178,6 +178,7 @@ impl HarnessDriver for BuiltinDriver {
             consent,
             round: req.round.as_ref().map(|r| r.lease.clone()),
             profile: selected.profile.clone(),
+            features: req.agent.features().clone(),
         };
         let local = req.turn.attempt_turn();
         let previous_items = req.context.projected_turn().await.0.items.len();

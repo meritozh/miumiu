@@ -114,7 +114,7 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
         .cloned()
         .unwrap_or_else(|_| serde_json::Value::String(args.clone()));
 
-    emit_event(
+    let call_record = emit_event(
         context,
         events,
         &mut result_gate,
@@ -152,6 +152,7 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
             .with_execution(snapshot.execution().cloned())
             .with_invocation_id(call_id.clone());
     ctx.attempt_abort = abort;
+    ctx.call_record = call_record;
     ctx.user_turn = context.and_then(|c| c.user_turn()).cloned();
     if let Some(run) = run_context {
         ctx = ctx.with_run(run);

@@ -154,6 +154,11 @@ impl Agent {
         self.config.feature_scope
     }
 
+    /// The features its turns run with.
+    pub(crate) fn features(&self) -> &Arc<crate::features::FeatureSnapshot> {
+        &self.config.feature_snapshot
+    }
+
     pub fn registry(&self) -> Arc<ToolRegistry> {
         self.registry.clone()
     }

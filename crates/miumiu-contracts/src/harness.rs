@@ -213,6 +213,26 @@ pub struct AttemptKey {
     pub fence: u64,
 }
 
+/// The child session and run of an agent call: the call `call_key` (a tool
+/// call's id, say) of the run `parent_run`. Both ids follow from that pair
+/// alone, so the parent records them before the call starts, and the same
+/// call made again finds the same child.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChildCall {
+    pub session: String,
+    pub run: String,
+}
+
+impl ChildCall {
+    pub fn of(parent_run: &str, call_key: &str) -> Self {
+        let id = |prefix: &str| {
+            let digest = blake3::hash(&serde_json::to_vec(&(prefix, parent_run, call_key)).expect("strings serialize"));
+            format!("{prefix}-{}", &digest.to_hex()[..32])
+        };
+        Self { session: id("child"), run: id("child-run") }
+    }
+}
+
 /// What the owner attests became of an attempt that waits for reconciliation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -292,6 +312,21 @@ mod tests {
         let runtime = DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::FullAccess, RuntimeMode::ApprovalRequired]));
         assert_eq!(serde_json::to_value(runtime).unwrap(), json!({"runtime": ["approval-required", "full-access"]}));
         assert_eq!(serde_json::from_value::<DriverModes>(json!({"runtime": ["full-access", "approval-required"]})).unwrap(), runtime);
+    }
+
+    /// A child call's ids follow from its parent run and key alone: the same
+    /// pair names the same child, another key or another parent another one,
+    /// and the session and run of one call never share an id.
+    #[test]
+    fn a_child_call_is_named_by_its_parent_run_and_key() {
+        let child = ChildCall::of("run-1", "call-1");
+        assert_eq!(child, ChildCall::of("run-1", "call-1"));
+        assert_ne!(child, ChildCall::of("run-1", "call-2"));
+        assert_ne!(child, ChildCall::of("run-2", "call-1"));
+        // The pair is encoded whole, so its parts cannot trade characters.
+        assert_ne!(ChildCall::of("run-1c", "all-1"), ChildCall::of("run-1", "call-1"));
+        assert!(child.session.starts_with("child-") && child.run.starts_with("child-run-"));
+        assert_ne!(child.session.trim_start_matches("child-"), child.run.trim_start_matches("child-run-"));
     }
 
     /// A reconciliation names the attempt, one of three terminal outcomes and

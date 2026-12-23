@@ -390,6 +390,48 @@ impl ContextCoordinator {
             .await
     }
 
+    /// Opens the turn of an agent call in its child session: the task, as the
+    /// first record of the call's run, sourced from what the call depends on
+    /// (the parent's record of the call). The turn's effects are checked
+    /// against the same sources. Only a child session takes it, and only for
+    /// the run of the call it was made for: a chat session's turns open with
+    /// `begin_turn`, which claims the session for chat.
+    pub(crate) async fn begin_child_turn(
+        self: &Arc<Self>,
+        run: RunContext,
+        task: Vec<ChatContentPart>,
+        turn: ConversationTurnRecord,
+        sources: Vec<RecordPin>,
+    ) -> anyhow::Result<Arc<ContextTurn>> {
+        let child = self
+            .runtime
+            .child_of(&run.session_id)?
+            .ok_or_else(|| anyhow::anyhow!("session '{}' is no child session", run.session_id))?;
+        anyhow::ensure!(
+            run.kind == crate::runtime::run::RunKind::Subagent
+                && run.work.is_none()
+                && run.parent_run_id.as_deref() == Some(child.parent_run.as_str()),
+            "a child turn is the subagent run of the call its session was made for"
+        );
+        let parts = self.snapshot_parts(task).await?;
+        let payload = serde_json::to_value(UserHistory {
+            parts: parts.clone(),
+            turn: turn.clone(),
+        })?;
+        let receipt = self
+            .append_marked(
+                &run,
+                TurnMark::Open { kind: TurnKind::Agent },
+                format!("{}:task", run.run_id),
+                HistoryKind::UserMessage,
+                payload,
+                sources.clone(),
+            )
+            .await?;
+        self.finish_init_turn(run, receipt, turn, None, parts, None, Vec::new(), sources)
+            .await
+    }
+
     /// A delegated prompt is a sourced execution notice in the existing work
     /// session. It cannot create a human turn or acknowledge the root input.
     pub(crate) async fn begin_work_child(
