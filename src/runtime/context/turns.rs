@@ -268,7 +268,7 @@ impl ContextCoordinator {
     /// Gives the call `call_id` of the open turn of `run` in `session` the
     /// result its caller learned after the fact (`write_call_result`): one
     /// a call already has stays. Errs when the turn records no such call.
-    pub(crate) async fn end_call(
+    pub(crate) async fn record_call_result(
         &self,
         session: &str,
         run: &str,

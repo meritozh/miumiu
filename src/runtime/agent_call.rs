@@ -256,7 +256,7 @@ impl CallRecords<'_> {
                 self.ledger.record_child_spend(&attempt.key, &end.action, end.spend)?;
             }
             let (result, error) = (end.result.clone(), end.error.clone());
-            context.end_call(&attempt.session_id, &attempt.key.run_id, &end.action, end.outcome, result, error).await?;
+            context.record_call_result(&attempt.session_id, &attempt.key.run_id, &end.action, end.outcome, result, error).await?;
         }
         let reconcile = ControlAction::Reconcile {
             outcome: AttemptPhase::Interrupted,
