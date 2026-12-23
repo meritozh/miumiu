@@ -63,11 +63,36 @@ mod tests {
     use super::*;
     use crate::daemon::testing::{standard_runtime, TestServer};
     use crate::runtime::conversation::{ConversationStatus, ConversationTurnRecord};
-    use crate::runtime::run::{RunContext, RunKind};
+    use crate::runtime::run::{RunContext, RunEngine, RunKind};
+    use miumiu_contracts::harness::ChildCall;
     use miumiu_contracts::memory::{MemoryClass, NewMemoryRequest};
     use miumiu_contracts::session::PurgeBlocker;
-    use mmdb::context::{MemoryBody, MemoryInput, MemoryOrigin, TurnState};
+    use mmdb::context::{MemoryBody, MemoryInput, MemoryOrigin, SessionState, TurnState};
     use std::time::Duration;
+
+    /// The child session of the call `key` made in `parent`'s turn, with
+    /// the call's run begun and its turn left open, as a call in doubt
+    /// leaves them.
+    async fn child_call_left_open(runtime: &Runtime, parent: &RunContext, key: &str) -> (ChildCall, RunContext) {
+        let child = runtime.store.child_session(&parent.session_id, &parent.run_id, key).unwrap();
+        let run = parent.in_child_session(&child.session, &child.run, &Default::default());
+        drop(RunEngine::new(runtime.store.clone()).begin_child(run.clone()).await.unwrap().expect("the child's run begins"));
+        let opened = ConversationTurnRecord::new(&child.session, &child.run, RunKind::Subagent, "look it up");
+        let task = vec![crate::llm::types::ChatContentPart::text("look it up")];
+        runtime.context.begin_child_turn(run.clone(), task, opened, Vec::new()).await.unwrap();
+        (child, run)
+    }
+
+    async fn close(runtime: &Runtime, run: &RunContext) {
+        let failed = crate::runtime::context::turn_outcome(ConversationStatus::Failed, Some("nothing was written"), None, None).unwrap();
+        runtime.context.close_turn(run, failed, None).await.unwrap();
+    }
+
+    /// Purges `session` alone in mmdb, as a purge cut short after it leaves it.
+    async fn purge_alone(runtime: &Runtime, session: &str) {
+        let session = session.to_owned();
+        runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.purge_session(&session)).await.unwrap();
+    }
 
     async fn until_swept(runtime: &Runtime) {
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -151,6 +176,118 @@ mod tests {
         let (session, chat_run) = ("purge-me".to_owned(), run.run_id.clone());
         let state = runtime.context.call(runtime.context.access(None, mmdb::Actor::System), move |store| store.turn(&session, &chat_run)).await.unwrap();
         assert!(matches!(state, Some(TurnState::Closed(summary)) if summary.outcome.error.is_none()));
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A session's child sessions (the agent calls made in its turns) end
+    /// with it. A call's turn left open, as a call in doubt leaves it, keeps
+    /// the session from being purged (and stops a purge past the guard
+    /// before the session ends); once it is closed the purge ends the
+    /// children first, then the session, and their copies here go too. A
+    /// purge cut short after a child ended leaves the session as it was, so
+    /// the same confirmation purges it and its other children.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_purge_waits_for_the_sessions_child_calls_and_ends_them_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let parent = RunContext::chat("parent", runtime.feature_snapshot());
+        runtime.context.append_once(&parent, "delegated".into(), mmdb::context::HistoryKind::Notice, json!({"said": "delegate it"})).await.unwrap();
+        let (cut_short, cut_short_run) = child_call_left_open(&runtime, &parent, "call-1").await;
+        let (left, left_run) = child_call_left_open(&runtime, &parent, "call-2").await;
+        let active = |session: &str| {
+            let (runtime, session) = (runtime.clone(), session.to_owned());
+            async move { runtime.context.session_state(&session).await.unwrap() == SessionState::Active }
+        };
+
+        // mmdb ends no session with a turn open, and the children end
+        // first: past the guard, the purge stops at a child and ends nothing.
+        assert!(runtime.context.purge_session("parent").await.is_err());
+        for session in ["parent", cut_short.session.as_str(), left.session.as_str()] {
+            assert!(active(session).await, "{session} stays");
+        }
+
+        let open = client.purge_preview("parent").await.unwrap();
+        let blockers = [PurgeBlocker::OpenTurn { run_id: cut_short.run.clone() }, PurgeBlocker::OpenTurn { run_id: left.run.clone() }];
+        assert_eq!(open.blockers.len(), 2);
+        assert!(blockers.iter().all(|blocker| open.blockers.contains(blocker)), "{:?}", open.blockers);
+        let refused = client.purge_session("parent", &open.digest).await.unwrap_err().to_string();
+        assert!(refused.contains("409") && refused.contains("cannot be purged"), "{refused}");
+        for session in ["parent", cut_short.session.as_str(), left.session.as_str()] {
+            assert!(active(session).await, "{session} stays");
+        }
+
+        close(&runtime, &cut_short_run).await;
+        close(&runtime, &left_run).await;
+        let preview = client.purge_preview("parent").await.unwrap();
+        assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
+        purge_alone(&runtime, &cut_short.session).await;
+        let again = client.purge_preview("parent").await.unwrap();
+        assert_eq!((again.digest.as_str(), again.blockers.len()), (preview.digest.as_str(), 0), "the session is as it was");
+
+        let runs = RunEngine::new(runtime.store.clone());
+        assert!(runs.get_run(&left.run).unwrap().is_some());
+        client.purge_session("parent", &preview.digest).await.unwrap();
+        for session in ["parent", cut_short.session.as_str(), left.session.as_str()] {
+            assert!(runtime.context.is_purged(session).await.unwrap(), "{session} is purged");
+        }
+        for run in [&cut_short.run, &left.run] {
+            assert!(runs.get_run(run).unwrap().is_none(), "the child's run record goes with it");
+        }
+        until_swept(&runtime).await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A session's child sessions keep it from expiring while a call's turn
+    /// is open, and expire with it, first (an open child turn stops the
+    /// expiry before the session ends): not while the session has moved
+    /// since it was distilled, and a child a purge cut short ended stays
+    /// purged. Purged later, the expired session takes its children along.
+    #[cfg(feature = "feature-memory")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expiry_waits_for_the_sessions_child_calls_and_ends_them_first() {
+        use crate::runtime::session_purge::Expiry;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let parent = RunContext::chat("parent", runtime.feature_snapshot());
+        runtime.context.append_once(&parent, "delegated".into(), mmdb::context::HistoryKind::Notice, json!({"said": "delegate it"})).await.unwrap();
+        let (child, child_run) = child_call_left_open(&runtime, &parent, "call-1").await;
+        let (purged, purged_run) = child_call_left_open(&runtime, &parent, "call-2").await;
+        let state = |session: &str| {
+            let (runtime, session) = (runtime.clone(), session.to_owned());
+            async move { runtime.context.session_state(&session).await.unwrap() }
+        };
+        let expirer = runtime.session_expirer();
+        // The children end first: past the guard, the expiry stops at a
+        // child whose turn is open and ends nothing.
+        assert!(runtime.context.expire_session("parent", None).await.is_err());
+        for session in ["parent", child.session.as_str(), purged.session.as_str()] {
+            assert_eq!(state(session).await, SessionState::Active, "{session} stays");
+        }
+        close(&runtime, &purged_run).await;
+
+        let blocked = expirer.expire("parent", None).await.unwrap();
+        assert_eq!(blocked, Expiry::Blocked(vec![PurgeBlocker::OpenTurn { run_id: child.run.clone() }]));
+        assert_eq!((state("parent").await, state(&child.session).await), (SessionState::Active, SessionState::Active));
+
+        close(&runtime, &child_run).await;
+        assert_eq!(expirer.expire("parent", Some(0)).await.unwrap(), Expiry::Moved);
+        assert_eq!(state(&child.session).await, SessionState::Active, "a child of a session that moved stays");
+
+        purge_alone(&runtime, &purged.session).await;
+        assert_eq!(expirer.expire("parent", None).await.unwrap(), Expiry::Expired);
+        assert!(matches!(state("parent").await, SessionState::Expired { .. }));
+        assert!(matches!(state(&child.session).await, SessionState::Expired { .. }));
+        assert!(matches!(state(&purged.session).await, SessionState::Purged { .. }));
+
+        let preview = server.client.purge_preview("parent").await.unwrap();
+        server.client.purge_session("parent", &preview.digest).await.unwrap();
+        assert!(matches!(state(&child.session).await, SessionState::Purged { .. }));
+        until_swept(&runtime).await;
+        drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 

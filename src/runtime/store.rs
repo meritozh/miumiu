@@ -228,6 +228,37 @@ impl RuntimeStore {
         Ok(child)
     }
 
+    /// The child sessions under `session` at any depth (up to
+    /// [`MAX_CHILD_DEPTH`] levels), the deepest first: the order they end in,
+    /// before `session` itself.
+    pub(crate) fn child_sessions_under(&self, session: &str) -> anyhow::Result<Vec<String>> {
+        let mut levels = vec![vec![session.to_owned()]];
+        for _ in 0..MAX_CHILD_DEPTH {
+            let mut next = Vec::new();
+            for parent in levels.last().into_iter().flatten() {
+                next.extend(self.child_sessions(parent)?);
+            }
+            if next.is_empty() {
+                break;
+            }
+            levels.push(next);
+        }
+        Ok(levels.into_iter().skip(1).rev().flatten().collect())
+    }
+
+    /// The sessions registered directly under `parent`. A key is
+    /// `{parent}/{child}` and session ids may hold `/`, so a row counts only
+    /// when its value names `parent` too.
+    fn child_sessions(&self, parent: &str) -> anyhow::Result<Vec<String>> {
+        let prefix = format!("{parent}/");
+        self.state
+            .scan_prefix(NS_CHILD_SESSIONS, prefix.as_bytes(), usize::MAX)?
+            .into_iter()
+            .filter(|entry| entry.value.as_str() == Some(parent))
+            .map(|entry| Ok(String::from_utf8(entry.key[prefix.len()..].to_vec())?))
+            .collect()
+    }
+
     pub(crate) fn is_chat_session(&self, session_id: &str) -> anyhow::Result<bool> {
         Ok(self.state.get(NS_WORK_SESSIONS, session_id)?.is_none_or(|e| e.value.is_null()))
     }
@@ -986,6 +1017,20 @@ mod tests {
 
         assert!(store.delete_project(&created.id).await.unwrap() && store.list_projects().await.unwrap().is_empty());
         assert_eq!(store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap().project_id, None);
+    }
+
+    /// The child sessions under a session come at any depth, the deepest
+    /// first; a session whose id extends another's with `/` keeps its own.
+    #[test]
+    fn the_child_sessions_under_a_session_come_deepest_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path().join("runtime")).unwrap();
+        let child = store.child_session("a", "run-a", "call-1").unwrap();
+        let grandchild = store.child_session(&child.session, "run-child", "call-1").unwrap();
+        let beside = store.child_session("a/b", "run-ab", "call-1").unwrap();
+        assert_eq!(store.child_sessions_under("a").unwrap(), [grandchild.session.clone(), child.session]);
+        assert_eq!(store.child_sessions_under("a/b").unwrap(), [beside.session]);
+        assert!(store.child_sessions_under(&grandchild.session).unwrap().is_empty());
     }
 
     #[tokio::test]

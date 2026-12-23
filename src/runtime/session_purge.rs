@@ -48,8 +48,10 @@ fn confirmation_digest(session: &str, position: u64, memories: &[MemoryView]) ->
 
 /// What keeps a chat session from ending, by purge or by expiry: a turn
 /// still open in it, a Work it authorized that has not ended, and a workflow
-/// run in it still going. The default session may end too: the next request
-/// for it gets a fresh one.
+/// run in it still going; the same in each of its child sessions, which end
+/// with it (a child call's turn stays open while its attempt is in doubt,
+/// and mmdb ends no session with a turn open). The default session may end
+/// too: the next request for it gets a fresh one.
 pub(crate) struct SessionEndGuard {
     context: Arc<ContextCoordinator>,
     store: Arc<RuntimeStore>,
@@ -71,7 +73,16 @@ impl SessionEndGuard {
         }
     }
 
+    /// The session's blockers, then its child sessions'.
     pub(crate) async fn blockers(&self, session: &str) -> anyhow::Result<Vec<PurgeBlocker>> {
+        let mut blockers = self.blockers_in(session).await?;
+        for child in self.store.child_sessions_under(session)? {
+            blockers.extend(self.blockers_in(&child).await?);
+        }
+        Ok(blockers)
+    }
+
+    async fn blockers_in(&self, session: &str) -> anyhow::Result<Vec<PurgeBlocker>> {
         let mut blockers: Vec<PurgeBlocker> = self
             .context
             .open_runs(session)
@@ -104,9 +115,9 @@ pub(crate) enum Expiry {
 }
 
 /// Expires idle chat sessions (M3 §5): it keeps the title and preview the
-/// session list shows, ends the session in mmdb, wakes the sweep of its
-/// originals and tells clients the session list changed. The memories taken
-/// from it stay.
+/// session list shows, ends the session and its child sessions in mmdb,
+/// wakes the sweep of their originals and tells clients the session list
+/// changed. The memories taken from them stay.
 #[cfg(feature = "feature-memory")]
 pub(crate) struct SessionExpirer {
     guard: SessionEndGuard,
@@ -290,9 +301,10 @@ impl Runtime {
         })
     }
 
-    /// Purges a chat session whose preview `digest` still holds: mmdb makes
-    /// its records and memories unavailable, its copies here are deleted, the
-    /// live session is dropped and the sweep of its payloads starts.
+    /// Purges a chat session whose preview `digest` still holds, with its
+    /// child sessions: mmdb makes their records and memories unavailable,
+    /// their copies here are deleted, the live session is dropped and the
+    /// sweep of their payloads starts.
     pub async fn purge_session(&self, session: &str, digest: &str) -> anyhow::Result<SessionPurgeReceipt> {
         let live = self.get_session(session).await;
         let _history = match &live {
@@ -306,12 +318,15 @@ impl Runtime {
         if preview.digest != digest {
             return Err(PurgeRefusal::PreviewChanged.into());
         }
-        self.context.purge_session(session).await?;
+        // Its child sessions are purged first, then it.
+        let purged = self.context.purge_session(session).await?;
         // The live session goes first: nothing new is admitted into it after this.
         drop(_history);
         self.drop_session(session).await;
         // Should this fail, the sweeper deletes the copies before it sweeps.
-        self.session_sweeper.copies.forget(session)?;
+        for ended in &purged {
+            self.session_sweeper.copies.forget(ended)?;
+        }
         self.session_sweeper.wake();
         Ok(SessionPurgeReceipt { session_id: session.to_owned(), memories_erased: preview.memories.len() })
     }

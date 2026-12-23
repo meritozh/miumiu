@@ -1,5 +1,6 @@
 //! Ending a chat session in mmdb: what purging it would erase, the purge
-//! itself, and the bounded sweeps that delete its payloads afterwards.
+//! itself (its child sessions end with it, first), and the bounded sweeps
+//! that delete its payloads afterwards.
 use super::*;
 use miumiu_contracts::memory as wire;
 
@@ -62,14 +63,19 @@ impl ContextCoordinator {
         .await
     }
 
-    /// Expires a session in mmdb: its originals become unreadable at once and
-    /// a sweep of its payloads is due; its records, sources and the memories
-    /// taken from it stay. With `covered`, only while the session's position
-    /// is still that one (nothing was written since it was distilled).
-    /// Whether it expired; refused with `TurnStillOpen` while a turn is open.
+    /// Expires a session in mmdb, after its child sessions that are still
+    /// active (the deepest first, so an expiry cut short leaves the session
+    /// active to expire again): their originals become unreadable at once and
+    /// a sweep of their payloads is due; their records, sources and the
+    /// memories taken from them stay. A child that has ended already (purged
+    /// by a purge cut short) stays as it is. With `covered`, only while the
+    /// session's position is still that one (nothing was written since it was
+    /// distilled), checked before any child expires. Whether it expired;
+    /// refused with `TurnStillOpen` while a turn is open in it or in a child.
     #[cfg(feature = "feature-memory")]
     pub(crate) async fn expire_session(&self, session: &str, covered: Option<u64>) -> anyhow::Result<bool> {
-        let owned = session.to_owned();
+        let children = self.runtime.child_sessions_under(session)?;
+        let (owned, ending) = (session.to_owned(), children.clone());
         let expired = self
             .call(self.access(None, Actor::System), move |store| {
                 if let Some(position) = covered {
@@ -77,22 +83,41 @@ impl ContextCoordinator {
                         return Ok(false);
                     }
                 }
+                for child in &ending {
+                    if store.session_state(child)? == SessionState::Active {
+                        store.expire_session(child)?;
+                    }
+                }
                 store.expire_session(&owned).map(|_| true)
             })
             .await?;
-        self.session_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+        self.forget_cached(children.iter().map(String::as_str).chain([session]));
         Ok(expired)
     }
 
-    /// Purges a session in mmdb: its records and every memory taken from it
-    /// become unavailable at once, and a sweep of its payloads is due.
-    /// Refused with `TurnStillOpen` while a turn is open in it.
-    pub(crate) async fn purge_session(&self, session: &str) -> anyhow::Result<()> {
-        let owned = session.to_owned();
-        self.call(self.access(None, Actor::System), move |store| store.purge_session(&owned))
-            .await?;
-        self.session_cache.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
-        Ok(())
+    /// Purges a session in mmdb, after its child sessions (the deepest first,
+    /// so a purge cut short leaves the session there to purge again): their
+    /// records and every memory taken from them become unavailable at once,
+    /// and a sweep of their payloads is due. Purging a child again does
+    /// nothing. The sessions purged, the session last; refused with
+    /// `TurnStillOpen` while a turn is open in it or in a child.
+    pub(crate) async fn purge_session(&self, session: &str) -> anyhow::Result<Vec<String>> {
+        let mut ending = self.runtime.child_sessions_under(session)?;
+        ending.push(session.to_owned());
+        let purging = ending.clone();
+        self.call(self.access(None, Actor::System), move |store| {
+            purging.iter().try_for_each(|ended| store.purge_session(ended).map(drop))
+        })
+        .await?;
+        self.forget_cached(ending.iter().map(String::as_str));
+        Ok(ending)
+    }
+
+    fn forget_cached<'a>(&self, sessions: impl IntoIterator<Item = &'a str>) {
+        let mut cache = self.session_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for session in sessions {
+            cache.remove(session);
+        }
     }
 
     /// Ended sessions whose payloads are not all deleted yet, and whether each

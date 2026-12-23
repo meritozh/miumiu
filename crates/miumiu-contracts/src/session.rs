@@ -614,11 +614,13 @@ pub struct SessionFork {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PurgeBlocker {
-    /// A turn is still running in the session.
+    /// A turn is still open in the session, or in a child session of it (an
+    /// agent call made in one of its turns; `run_id` is the call's run).
     OpenTurn { run_id: String },
-    /// An unfinished Work this session authorized.
+    /// An unfinished Work this session (or a child session of it) authorized.
     Work { work_id: String },
-    /// An unfinished workflow graph run of this session.
+    /// An unfinished workflow graph run of this session (or of a child
+    /// session of it).
     GraphRun { run_id: String },
 }
 
