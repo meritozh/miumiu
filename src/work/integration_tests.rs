@@ -1277,6 +1277,94 @@ mod b1 {
         }
     }
 
+    /// A Work graph's edit step that waited for its owner's approval when
+    /// the daemon stopped never passed the gate of its round's attempt, so
+    /// the round's attempt recorded no intent for it: at the next start the
+    /// step ends as having made no effect and its graph fails, rather than
+    /// waiting for the owner to say whether a step that never ran happened.
+    /// The round's attempt still awaits its owner for the `work_graph` call
+    /// itself, as any round cut off inside a call does. A step whose intent
+    /// the attempt did record (as the gate records it before the edit runs)
+    /// stays in doubt. Either way, once the owner reconciles the round's
+    /// attempt, Work settles the round needing recovery for unknown effects
+    /// (the call has no result) and asks nothing a resume could clear: a
+    /// known limit, the same with the step in doubt as without.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_graph_step_waiting_for_approval_at_a_restart_made_no_effect() {
+        use crate::harness::ledger::{ApprovalPhase, AttemptPhase};
+        use crate::runtime::graph::{model::{EffectReceiptStatus, GraphRunStatus, NodeExecutionStatus}, GraphEngine, GraphStore, RuntimeGraphExecutor};
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        for passed_gate in [false, true] {
+            let mut f = Fixture::new();
+            let GraphRound { worktree, input, ledger, sessions, start } = graph_round(&mut f, Some(false), ask.clone(), vec![], graph_turns(&["project_write"], edit.clone())).await;
+            let mut round = Box::pin(sessions.run_work(start));
+            let (attempt, pending) = loop {
+                tokio::select! {
+                    _ = &mut round => panic!("the round waits for its owner"),
+                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                let Some(attempt) = ledger.current(&input.run.run_id).unwrap() else { continue };
+                if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
+                    break (attempt, pending);
+                }
+            };
+            if passed_gate {
+                ledger.action_started(&attempt.key, &pending.approval_id, &pending.action_digest, None).unwrap();
+            }
+            // The daemon stops: the round's future goes, and with it the
+            // task that drives its graph.
+            drop(round);
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let (ledger, runs) = (super::execution_tests::ledger(&f), RunEngine::new(f.runtime.clone()));
+            let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+            crate::composition::bundle::recover_executions(&ledger, &runs, &context).await.unwrap();
+            let store = GraphStore::new(f.runtime.clone());
+            let executor = RuntimeGraphExecutor::new(
+                Arc::new(ToolRegistry::new()), super::execution_tests::router(MockModel::default()), crate::features::FeatureScopeId::GLOBAL,
+                Arc::new(crate::features::standard_snapshot()), String::new(), Default::default(),
+            );
+            let calls = crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs };
+            GraphEngine::new(store.clone(), Arc::new(executor)).recover_incomplete(&calls).await.unwrap();
+
+            let binding = input.run.work.unwrap();
+            let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
+            let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+            assert_eq!(format!("leaf/{}", execution.execution_id), pending.approval_id);
+            let receipt = store.list_effects(&graph.run_id).unwrap().remove(0).value.status;
+            let expected = if passed_gate {
+                (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, EffectReceiptStatus::Unknown)
+            } else {
+                (GraphRunStatus::Failed, NodeExecutionStatus::Failed, EffectReceiptStatus::NotCommitted)
+            };
+            assert_eq!((graph.status, execution.status, receipt), expected, "passed_gate: {passed_gate}");
+            if !passed_gate {
+                assert_eq!(execution.error_code.as_deref(), Some("leaf_not_admitted"));
+            }
+            assert_eq!(fs::read_to_string(worktree.unwrap().join("value.txt")).unwrap(), "source\n");
+            let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+            assert_eq!(round.phase, AttemptPhase::NeedsReconciliation, "the round's work_graph call awaits its owner");
+            assert!(round.pending_actions.iter().any(|id| !id.starts_with("leaf/")), "{:?}", round.pending_actions);
+            let asked = round.approvals.iter().find(|a| a.approval_id == pending.approval_id).unwrap();
+            assert_eq!(asked.phase, ApprovalPhase::Invalidated);
+
+            let reconcile = crate::harness::ledger::ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the round stopped".into(), actor: "owner".into() };
+            let command = crate::harness::ledger::ControlCommand { command_id: "reconcile-round".into(), control_revision: round.control_revision, action: reconcile };
+            ledger.control(&round.key, &command).unwrap();
+            let decided = ledger.current(&input.run.run_id).unwrap().unwrap();
+            runtime(&f).reconcile_attempt(&ledger, &decided).await.unwrap();
+            let settled = f.view(binding.work_id);
+            assert_eq!((settled.phase, settled.attention, settled.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "passed_gate: {passed_gate}");
+            assert!(settled.recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", settled.recovery);
+        }
+    }
+
     /// Runs `round`, whose delegated step's child call asks its owner, while
     /// the owner answers that first approval with `decision`; returns the
     /// approval as the child's attempt ended with it, and that attempt.
@@ -1527,8 +1615,8 @@ mod b1 {
     /// it, but answering Work does not reconcile the child's own attempt, so
     /// the next round is refused (`workspace_busy`, naming the child) until
     /// the owner reconciles the child too; then it runs. (A known limit of
-    /// H-line step 18; Work's answer and the child's attempt are tied
-    /// together no sooner than step 19.)
+    /// H-line step 18; step 19's restart pass leaves it, and whether Work's
+    /// answer reconciles the child's attempt is left to step 20.)
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
     #[tokio::test]
     async fn a_delegated_step_in_doubt_holds_its_checkout_until_reconciled() {

@@ -397,6 +397,13 @@ pub(crate) fn child_node_output(called: anyhow::Result<AgentCallOutcome>) -> Res
     }
 }
 
+/// The id of the action a Work graph's tool leaf runs as on the round
+/// attempt whose gate it passes: its approval, intent and receipt go under
+/// it, and a restart looks its intent up by it.
+pub(crate) fn leaf_action(execution_id: &str) -> String {
+    format!("leaf/{execution_id}")
+}
+
 /// The stop of the node execution running now, cancelled once the engine
 /// stops waiting for it (its graph was cancelled, or it timed out): an agent
 /// call the node makes stops with it.

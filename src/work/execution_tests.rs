@@ -803,7 +803,9 @@ async fn child_graph_creation_replay_and_plan_revision() {
     let mut conflict = owner.clone();
     conflict.request_digest = "different".into();
     assert!(engine.clone().with_work(conflict, gchild).create_run(greq).await.is_err());
-    assert!(engine.resume("child-run").await.is_err() && engine.cancel("child-run").await.is_err() && engine.recover_incomplete().await.unwrap().resumable_run_ids.is_empty());
+    let (calls_ledger, runs) = (ledger(&f2), crate::runtime::run::RunEngine::new(f2.runtime.clone()));
+    let calls = crate::runtime::agent_call::CallRecords { ledger: &calls_ledger, runs: &runs };
+    assert!(engine.resume("child-run").await.is_err() && engine.cancel("child-run").await.is_err() && engine.recover_incomplete(&calls).await.unwrap().resumable_run_ids.is_empty());
 
     struct Planner { inputs: std::sync::Mutex<Vec<PlannerContext>>, graph: GraphDefinition, replacement: GraphDefinition }
     #[async_trait::async_trait]

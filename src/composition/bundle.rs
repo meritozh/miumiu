@@ -424,6 +424,7 @@ async fn start_services<B: Bundle>(
                     &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
                 ),
                 agent_calls.clone(),
+                &crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs },
             )
             .await?,
         )
@@ -871,6 +872,7 @@ async fn start_graph(
     features: &Arc<crate::features::FeatureSnapshot>,
     agent_instructions: String,
     agent_calls: crate::runtime::agent_call::AgentCalls,
+    calls: &crate::runtime::agent_call::CallRecords<'_>,
 ) -> anyhow::Result<Arc<GraphRuntimeServices>> {
     let executor = Arc::new(
         RuntimeGraphExecutor::new(
@@ -888,7 +890,8 @@ async fn start_graph(
             .with_feature_snapshot(features.clone())
             .with_context(coordinator.clone()),
     );
-    let recovery = engine.recover_incomplete().await?;
+    // Its runs' agent calls were recovered with the attempts before it.
+    let recovery = engine.recover_incomplete(calls).await?;
     #[cfg(not(feature = "feature-work-graph"))]
     let _ = recovery;
     Ok(Arc::new(GraphRuntimeServices {

@@ -1468,6 +1468,12 @@ impl AttemptLedger {
         self.transaction(&key.run_id, None, |tx| Self::start_action(tx, key, id, digest, child))
     }
 
+    /// Whether the attempt `key` recorded the intent of its action `id`:
+    /// the effect passed its gate and may have run.
+    pub(crate) fn action_intended(&self, key: &AttemptKey, id: &str) -> Result<bool> {
+        Ok(self.state.get(NS, &action_key(key, id))?.is_some())
+    }
+
     /// The agent call the action `id` of `key` makes, as its intent recorded
     /// it; none for an action that makes none or was never started.
     pub fn action_child(&self, key: &AttemptKey, id: &str) -> Result<Option<ChildCall>> {

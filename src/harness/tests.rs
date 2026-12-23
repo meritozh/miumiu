@@ -3937,6 +3937,111 @@ async fn a_turn_whose_child_is_in_doubt_follows_the_childs_reconciliation() {
     assert_eq!(turn_end_of(&f.context, "in-doubt", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
 }
 
+/// A graph executor whose every node starts and never returns: it tells the
+/// test it got there and parks, as a node the daemon stopped under does.
+struct ParkedNode(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl crate::runtime::graph::GraphNodeExecutor for ParkedNode {
+    async fn execute(
+        &self,
+        _: crate::runtime::graph::executor::NodeExecutionRequest,
+    ) -> Result<crate::runtime::graph::NodeExecutionOutput, crate::runtime::graph::NodeExecutionFailure> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A graph of one agent node in `session`, no Work's, cut off by the daemon
+/// stopping while the node ran: its execution names the child call it was
+/// about to make, and the process that drove it is gone (its future is
+/// leaked). Returns the graph's run, the node's execution id and its child.
+async fn cut_off_agent_node(f: &ChatSessions, session: &str) -> (crate::runtime::graph::GraphRun, String, miumiu_contracts::harness::ChildCall) {
+    use crate::runtime::graph::{GraphEngine, GraphRunRequest, GraphStore};
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let store = GraphStore::new(f.context.runtime.clone());
+    let engine = GraphEngine::new(store.clone(), Arc::new(ParkedNode(reached.clone())));
+    let graph = serde_json::from_value(serde_json::json!({
+        "graphId": "one-agent", "entryNodeId": "worker", "terminalNodeIds": ["worker"],
+        "nodes": [{"nodeId": "worker", "kind": "agent", "prompt": "answer it", "effectClass": "nonIdempotentWrite"}]
+    })).unwrap();
+    let created = engine.create_run(GraphRunRequest::new(session, graph, serde_json::json!({}))).await.unwrap();
+    let mut driven = Box::pin(engine.run_to_completion(&created.run_id));
+    tokio::select! {
+        _ = &mut driven => panic!("the node parks"),
+        () = reached.notified() => {}
+    }
+    std::mem::forget(driven);
+    let execution = store.list_node_executions(&created.run_id).unwrap().remove(0).value;
+    let child = execution.child.clone().expect("the running node names its call");
+    (created, execution.execution_id, child)
+}
+
+/// The graph run `run` and its one node execution after the daemon started
+/// again over `f`'s stores: the executions the last process left recovered
+/// as the composition root recovers them, then the graph's.
+async fn recover_graph(f: &ChatSessions, run: &str) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution) {
+    use crate::runtime::graph::{GraphEngine, GraphStore};
+    let harness = restart(f, Vec::new()).await;
+    let store = GraphStore::new(f.context.runtime.clone());
+    let engine = GraphEngine::new(store.clone(), Arc::new(ParkedNode(Default::default())));
+    let calls = crate::runtime::agent_call::CallRecords { ledger: harness.ledger(), runs: &f.runs };
+    engine.recover_incomplete(&calls).await.unwrap();
+    let run = store.get_run(run).unwrap().unwrap().value;
+    let execution = store.list_node_executions(&run.run_id).unwrap().remove(0).value;
+    (run, execution)
+}
+
+/// An agent node cut off by a restart while its child call ran ends, at the
+/// next start, as the child's end makes it: a child that completed gives
+/// the node its answer and the graph completes, rather than waiting for the
+/// owner to say whether the node had an effect.
+#[tokio::test]
+async fn an_agent_node_whose_child_completed_across_a_restart_takes_its_answer() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let (graph, execution_id, child) = cut_off_agent_node(&f, "graph-session").await;
+    let parent = RunContext::external("graph-session", &graph.run_id, &crate::features::standard_snapshot());
+    let call = child_call(&f, &parent, at(RuntimeMode::AutoAcceptEdits, InteractionMode::Default), &execution_id, HarnessSelection::default());
+    let ended = f.sessions.run_agent_call(call).await.unwrap();
+    assert_eq!(ended.run, child.run, "the test makes the call the node names");
+
+    let (run, execution) = recover_graph(&f, &graph.run_id).await;
+    assert_eq!(run.status, GraphRunStatus::Completed);
+    assert_eq!((execution.status, execution.output), (NodeExecutionStatus::Succeeded, Some(serde_json::json!({"text": "the child's answer"}))));
+}
+
+/// An agent node cut off by a restart before its child call began ended
+/// with nothing done: the node fails as one whose call never started, and
+/// its graph fails, rather than waiting for the owner; a node whose child
+/// is in doubt still waits (effect unknown).
+#[tokio::test]
+async fn an_agent_node_whose_child_never_began_fails_at_restart_and_one_in_doubt_waits() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let (never, _, child) = cut_off_agent_node(&f, "never-began").await;
+    assert!(f.runs.get_run(&child.run).unwrap().is_none(), "the child never began");
+    let (doubted, execution_id, _) = cut_off_agent_node(&f, "in-doubt").await;
+    let parent = RunContext::external("in-doubt", &doubted.run_id, &crate::features::standard_snapshot());
+    let on_fake = HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    let call = child_call(&f, &parent, at(RuntimeMode::AutoAcceptEdits, InteractionMode::Default), &execution_id, on_fake);
+    assert_eq!(f.sessions.run_agent_call(call).await.unwrap().status, crate::runtime::agent_call::CallStatus::EffectUnknown);
+
+    let (run, execution) = recover_graph(&f, &never.run_id).await;
+    assert_eq!(run.status, GraphRunStatus::Failed);
+    assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::Failed, Some("child_not_started")));
+    let store = crate::runtime::graph::GraphStore::new(f.context.runtime.clone());
+    let waiting = store.get_run(&doubted.run_id).unwrap().unwrap().value;
+    let execution = store.list_node_executions(&doubted.run_id).unwrap().remove(0).value;
+    assert_eq!((waiting.status, execution.status), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown));
+}
+
 /// Reports, from inside its call, the child its call's intent recorded.
 struct ChildProbe;
 

@@ -158,9 +158,9 @@ pub(crate) struct CallNotStarted(#[source] anyhow::Error);
 /// What the stores keep of the child calls made: how each ended, read the
 /// same for a call made again and at startup, before the session runtime
 /// exists.
-pub(crate) struct CallRecords<'a> {
-    pub ledger: &'a AttemptLedger,
-    pub runs: &'a RunEngine,
+pub struct CallRecords<'a> {
+    pub(crate) ledger: &'a AttemptLedger,
+    pub(crate) runs: &'a RunEngine,
 }
 
 impl CallRecords<'_> {
@@ -281,6 +281,18 @@ pub(crate) enum CallAtRestart {
     /// What it did is in doubt: its attempt awaits reconciliation or a
     /// handoff.
     InDoubt,
+}
+
+impl CallAtRestart {
+    /// The call as its caller would have got it back, once it is in doubt
+    /// no more: its outcome, or `CallNotStarted` when it never ran.
+    pub(crate) fn called(self) -> Option<anyhow::Result<AgentCallOutcome>> {
+        match self {
+            Self::NeverRan => Some(Err(CallNotStarted(anyhow::anyhow!("the agent call never began before the daemon restarted")).into())),
+            Self::Ended(outcome) => Some(Ok(outcome)),
+            Self::InDoubt => None,
+        }
+    }
 }
 
 /// What an action that made a child call learns of it after a restart, once

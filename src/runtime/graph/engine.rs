@@ -26,9 +26,13 @@ use super::model::{
 use super::planner::{
     GraphPlanner, InitialPlanRequest, PlannerObservation, ReplanRequest, ToolContract,
 };
-use super::runtime_executor::{post_dispatch_failure, validate_tool_output_schema, MAX_NODE_OUTPUT_BYTES};
+use super::runtime_executor::{
+    bounded_output, child_node_output, leaf_action, post_dispatch_failure, validate_tool_output_schema,
+    MAX_NODE_OUTPUT_BYTES,
+};
 use super::validator::validate_graph;
 use crate::features::FeatureSnapshot;
+use crate::runtime::agent_call::CallRecords;
 
 mod context_changes;
 mod work_recovery;
@@ -1062,7 +1066,13 @@ impl GraphEngine {
         Ok(result)
     }
 
-    pub async fn recover_incomplete(&self) -> anyhow::Result<GraphRecoveryReport> {
+    /// Startup recovery of the runs the last process left mid-flight. A
+    /// running node that cannot have changed anything runs again; a
+    /// running write is in doubt, unless the stores tell what became of
+    /// the effect it started through the harness (`calls`, the second
+    /// pass of H-line §4.7, `recovered_end`): then it ends as its executor
+    /// would have returned it.
+    pub async fn recover_incomplete(&self, calls: &CallRecords<'_>) -> anyhow::Result<GraphRecoveryReport> {
         let mut report = GraphRecoveryReport::default();
         let mut statuses = HashMap::new();
         for stored in self.store.list_runs(usize::MAX)? {
@@ -1121,9 +1131,20 @@ impl GraphEngine {
                 || (stored.value.work_owner.is_some()
                     && execution.value.effect_class == EffectClass::IdempotentWrite)
             {
-                self.mark_recovery_effect_unknown(stored, execution)?;
-                statuses.insert(run_id, GraphRunStatus::EffectUnknown);
-                report.effect_unknown += 1;
+                let end = self.recovered_end(&stored.value, &execution.value, calls).unwrap_or_else(|error| {
+                    tracing::warn!(%run_id, execution_id = %execution.value.execution_id, %error, "a restart cannot tell what a running write did");
+                    None
+                });
+                let recovered = match end {
+                    Some(end) => self.finish_recovered(stored, execution, end)?,
+                    None => self.mark_recovery_effect_unknown(stored, execution)?,
+                };
+                match recovered.status {
+                    GraphRunStatus::EffectUnknown => report.effect_unknown += 1,
+                    GraphRunStatus::Planned | GraphRunStatus::Running => report.resumable_run_ids.push(run_id.clone()),
+                    _ => {}
+                }
+                statuses.insert(run_id, recovered.status);
             } else {
                 self.requeue_interrupted(stored, execution)?;
                 statuses.insert(run_id.clone(), GraphRunStatus::Running);
@@ -1908,6 +1929,62 @@ impl GraphEngine {
         Ok(Some((execution, receipt)))
     }
 
+    /// What a restart can tell of the effect the running write `execution`
+    /// of `run` started through the harness, as its executor would have
+    /// returned it: an agent node's by how its child call ended (none while
+    /// that is in doubt); a Work graph's tool leaf as making none when the
+    /// round attempt its owner records never recorded the leaf's intent,
+    /// so the gate never let it through (it waited for the owner's
+    /// approval, say). Anything else stays in doubt.
+    fn recovered_end(
+        &self,
+        run: &GraphRun,
+        execution: &NodeExecution,
+        calls: &CallRecords<'_>,
+    ) -> anyhow::Result<Option<Result<NodeExecutionOutput, NodeExecutionFailure>>> {
+        if let Some(child) = &execution.child {
+            let Some(called) = calls.at_restart(child)?.called() else { return Ok(None) };
+            return Ok(Some(child_node_output(called).and_then(|value| bounded_output(value, execution.effect_class))));
+        }
+        let Some(owner) = &run.work_owner else { return Ok(None) };
+        let plan = self.active_plan(run)?;
+        if !matches!(graph_node(&plan.value.graph, &execution.node_id)?.kind, NodeKind::Tool { .. }) {
+            return Ok(None);
+        }
+        let round = &owner.round.attempt;
+        if calls.ledger.attempt(round)?.is_none() || calls.ledger.action_intended(round, &leaf_action(&execution.execution_id))? {
+            return Ok(None);
+        }
+        Ok(Some(Err(NodeExecutionFailure::permanent(
+            "leaf_not_admitted",
+            "the process restarted before the step passed its round's gate, so it made no effect",
+        ))))
+    }
+
+    /// Ends the running `node` of `stored` with `end`, as a dispatch that
+    /// returned it would have. A restart does not know whether an earlier
+    /// attempt of the node left its effect in doubt, so a node tried
+    /// before counts as though one did.
+    fn finish_recovered(
+        &self,
+        stored: Stored<GraphRun>,
+        node: Stored<NodeExecution>,
+        end: Result<NodeExecutionOutput, NodeExecutionFailure>,
+    ) -> anyhow::Result<GraphRun> {
+        let plan = self.active_plan(&stored.value)?;
+        let attempt = StartedAttempt {
+            run: stored.value.clone(),
+            node: graph_node(&plan.value.graph, &node.value.node_id)?.clone(),
+            prior_effect_uncertain: node.value.attempt > 1,
+            execution: node.value,
+            idempotency_key: None,
+        };
+        match end {
+            Ok(output) => self.finish_success(stored, &attempt, output, None, false),
+            Err(failure) => self.finish_failure(stored, &attempt, failure),
+        }
+    }
+
     fn mark_recovery_effect_unknown(
         &self,
         stored: Stored<GraphRun>,
@@ -2457,6 +2534,15 @@ mod tests {
         GraphEngine::new(GraphStore::new(runtime), executor)
     }
 
+    /// Recovers `engine`'s runs as a start does, over the stores they
+    /// share; none of its runs made an agent call through the harness.
+    async fn recover(engine: &GraphEngine) -> anyhow::Result<GraphRecoveryReport> {
+        let runtime = engine.store().runtime().clone();
+        let ledger = crate::harness::ledger::AttemptLedger::new(runtime.shared_state(), None);
+        let runs = crate::runtime::run::RunEngine::new(runtime);
+        engine.recover_incomplete(&CallRecords { ledger: &ledger, runs: &runs }).await
+    }
+
     async fn start_attempt(engine: &GraphEngine, run_id: &str) -> StartedAttempt {
         let lock = engine.run_lock(run_id);
         let _guard = lock.lock().await;
@@ -2626,7 +2712,7 @@ mod tests {
         let (_tmp2, e2) = setup(Arc::new(MockExecutor::new([])));
         let run = e2.create_run(GraphRunRequest::new("thread", graph(vec![w], vec![]), json!({}))).await.unwrap();
         start_attempt(&e2, &run.run_id).await;
-        assert_eq!(e2.recover_incomplete().await.unwrap().resumable_run_ids, vec![run.run_id.clone()]);
+        assert_eq!(recover(&e2).await.unwrap().resumable_run_ids, vec![run.run_id.clone()]);
         let after = e2.cancel(&run.run_id).await.unwrap();
         assert_eq!(after.status, GraphRunStatus::EffectUnknown);
         assert_eq!(e2.store().list_effects(&run.run_id).unwrap()[0].value.status, EffectReceiptStatus::Unknown);
@@ -2714,12 +2800,12 @@ mod tests {
         let (_tmp2, e2) = setup(Arc::new(MockExecutor::new([Ok(output(json!({"ok": true})))])));
         let safe = e2.create_run(GraphRunRequest::new("thread", graph(vec![tool_node("read", EffectClass::ReadOnly)], vec![]), json!({}))).await.unwrap();
         start_attempt(&e2, &safe.run_id).await;
-        assert_eq!(e2.recover_incomplete().await.unwrap().resumed, 1);
+        assert_eq!(recover(&e2).await.unwrap().resumed, 1);
         assert_eq!(e2.run_to_completion(&safe.run_id).await.unwrap().status, GraphRunStatus::Completed);
 
         let write = e2.create_run(GraphRunRequest::new("thread", graph(vec![tool_node("write", EffectClass::NonIdempotentWrite)], vec![]), json!({}))).await.unwrap();
         start_attempt(&e2, &write.run_id).await;
-        assert_eq!(e2.recover_incomplete().await.unwrap().effect_unknown, 1);
+        assert_eq!(recover(&e2).await.unwrap().effect_unknown, 1);
         assert_eq!(e2.store().get_run(&write.run_id).unwrap().unwrap().value.status, GraphRunStatus::EffectUnknown);
     }
 
@@ -2739,7 +2825,7 @@ mod tests {
         c2req.parent_run_id = Some(wparent.run_id.clone());
         let c2 = engine.create_run(c2req).await.unwrap();
         start_attempt(&engine, &wparent.run_id).await;
-        let rep = engine.recover_incomplete().await.unwrap();
+        let rep = recover(&engine).await.unwrap();
         assert_eq!((rep.effect_unknown, rep.resumed), (1, 0));
         assert_eq!(engine.store().get_run(&c2.run_id).unwrap().unwrap().value.status, GraphRunStatus::Cancelled);
     }
@@ -2835,7 +2921,7 @@ mod tests {
         checking.context.pending_evidence = Some("only-execution".into());
         let events = append_events(&mut checking, vec![EventSpec::run(RunEventKind::ReplanStarted, json!({}))]).unwrap();
         engine.store().commit_run_events(CasWrite::update(checking, stored.revision), events).unwrap();
-        let report = engine.recover_incomplete().await.unwrap();
+        let report = recover(&engine).await.unwrap();
         assert!(report.resumable_run_ids.contains(&run.run_id));
         let recovered = engine.store().get_run(&run.run_id).unwrap().unwrap().value;
         assert_eq!((recovered.status, recovered.context.pending_evidence.as_deref()), (GraphRunStatus::Running, Some("only-execution")));
@@ -2862,7 +2948,7 @@ mod tests {
             request.invoking_run_id = Some(invoking.run_id);
             runs.push(engine.create_run(request).await.unwrap().run_id);
         }
-        let report = engine.recover_incomplete().await.unwrap();
+        let report = recover(&engine).await.unwrap();
         assert_eq!(report.resumable_run_ids, vec![runs[0].clone()]);
         assert_eq!(engine.store().get_run(&runs[1]).unwrap().unwrap().value.status, GraphRunStatus::Cancelled);
     }

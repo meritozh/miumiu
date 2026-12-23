@@ -57,6 +57,11 @@ impl GraphStore {
         Arc::ptr_eq(&self.runtime, runtime)
     }
 
+    #[cfg(test)]
+    pub(crate) fn runtime(&self) -> &Arc<RuntimeStore> {
+        &self.runtime
+    }
+
     pub(crate) fn insert_run(
         &self,
         run: GraphRun,

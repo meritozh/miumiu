@@ -163,7 +163,7 @@ impl AdmittedLeaf {
             at.attempt.before_read(&at.turn).await?;
             return Ok(Self { handler: None, open: None });
         }
-        let id = format!("leaf/{}", req.execution_id);
+        let id = leaf_action(&req.execution_id);
         let handler = at.attempt.before_effect(&at.turn, &id, tool, &req.input).await?;
         Ok(Self { handler, open: Some((at.attempt.clone(), id)) })
     }
