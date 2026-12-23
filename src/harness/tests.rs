@@ -135,8 +135,8 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
         )
         .unwrap();
     assert_eq!(rec.status, ControlStatus::Accepted);
-    ledger.release_approval(&a1.key, "ap-1", "dig-1").unwrap();
-    assert!(ledger.release_approval(&a1.key, "ap-1", "dig-1").is_err());
+    ledger.release_approval(&a1.key, "ap-1", "dig-1", None).unwrap();
+    assert!(ledger.release_approval(&a1.key, "ap-1", "dig-1", None).is_err());
 
     let ext = AttemptReport { projection: Some(OutcomeProjection::Answer), ..Default::default() };
     let recon = ledger.finish(&a1.key, AttemptPhase::Settled, ext).unwrap();
@@ -163,8 +163,8 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     let run3 = run_ctx("run-3", "sess-3");
     let a3 = ledger.dispatch(&run3, None, decision_builtin(), scope_ws(Some(&ws2), true)).unwrap();
     let a3 = ledger.accepted(&a3.key, None).unwrap();
-    ledger.action_started(&a3.key, "act-1", "d-1").unwrap();
-    assert!(ledger.action_started(&a3.key, "act-1", "d-1").is_err());
+    ledger.action_started(&a3.key, "act-1", "d-1", None).unwrap();
+    assert!(ledger.action_started(&a3.key, "act-1", "d-1", None).is_err());
     let pin = ledger.artifact(&a3.key, "answer", "final answer").unwrap();
     let a3 = ledger
         .finish(
@@ -199,7 +199,7 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     let run6 = run_ctx("run-6", "sess-6");
     let a6 = ledger.dispatch(&run6, None, decision_builtin(), scope_ws(Some(ws3.path()), false)).unwrap();
     let a6 = ledger.accepted(&a6.key, None).unwrap();
-    ledger.action_started(&a6.key, "act-6", "d-6").unwrap();
+    ledger.action_started(&a6.key, "act-6", "d-6", None).unwrap();
     let recovered = ledger.recover().unwrap();
     assert!(recovered.iter().any(|r| r.key == a4.key && r.phase == AttemptPhase::Interrupted));
     assert!(recovered.iter().any(|r| r.key == a6.key && r.phase == AttemptPhase::NeedsReconciliation));
@@ -458,7 +458,7 @@ fn round_guards_refuse_a_revoked_round_and_settle_usage_with_the_outcome() {
     guards.revoke(true);
     for refused in [
         ledger.model_intent(&a.key, "model-1", serde_json::json!({}), vec![]),
-        ledger.action_started(&a.key, "act-1", "digest-1"),
+        ledger.action_started(&a.key, "act-1", "digest-1", None),
         ledger.dispatch(&round_run("round-2", binding), None, decision_builtin(), scope_ws(None, true)).map(drop),
     ] {
         assert!(refused.unwrap_err().to_string().contains("no longer authorizes"));
@@ -553,7 +553,7 @@ async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
     // Its attempt ended with an effect in doubt, then a reconciliation decided it.
     let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
     ledger.accepted(&a.key, None).unwrap();
-    ledger.action_started(&a.key, "act-1", "digest-1").unwrap();
+    ledger.action_started(&a.key, "act-1", "digest-1", None).unwrap();
     let a = ledger.finish(&a.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
     assert_eq!(a.phase, AttemptPhase::NeedsReconciliation);
     let receipt = ledger
@@ -3106,6 +3106,8 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
     let attempt = f.harness.ledger().current(&child.run).unwrap().unwrap();
     assert_eq!(attempt.scope.mode.interaction, InteractionMode::Plan);
     assert!(requests[1].tools.iter().all(|t| t.name != "delegate_now"), "a child cannot delegate");
+    let parent_attempt = f.harness.ledger().current(&parent_run).unwrap().unwrap();
+    assert_eq!(f.harness.ledger().action_child(&parent_attempt.key, &key).unwrap(), Some(child.clone()), "the parent's call records its child");
     let task = f.context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
     assert_eq!(task.sources, vec![call]);
     assert_eq!(f.sessions.session_count().await, 1);
@@ -3135,4 +3137,75 @@ async fn a_child_call_in_doubt_stays_so_across_a_restart() {
     let again = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", on_fake())).await.unwrap();
     assert_eq!(again, doubt);
     assert_eq!(fake.runs.lock().unwrap().len(), 1, "the call made again does not run again");
+}
+
+/// Reports, from inside its call, the child its call's intent recorded.
+struct ChildProbe;
+
+#[async_trait::async_trait]
+impl crate::tools::types::ToolHandler for ChildProbe {
+    fn calls_child(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _: &serde_json::Value, context: &crate::tools::types::ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+        let attempt = &context.attempt.as_ref().expect("an attempt dispatched the call").attempt;
+        let id = context.invocation_id.as_deref().expect("the call has an id");
+        Ok(serde_json::to_value(attempt.ledger.action_child(&attempt.key, id)?)?)
+    }
+}
+
+/// An action that makes an agent call records the call's child, named by
+/// its run and the call's id, with the action's intent, so the record is
+/// there before the tool runs. An action that makes none records none.
+#[tokio::test]
+async fn an_action_records_the_child_it_calls_before_it_runs() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::tools::types::{ApprovalClass, ToolEffectContract};
+    let write = serde_json::json!({"path": "note.txt", "content": "noted"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("probe", "child_probe", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("note", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let probe = crate::tools::types::Tool {
+        name: "child_probe".into(),
+        description: "reports the child its call recorded".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+        output_schema: serde_json::json!({}),
+        feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
+        effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
+        distillable: false,
+        handler: Arc::new(ChildProbe),
+    };
+    let _probe = f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, probe).unwrap();
+    let session = f.sessions.try_create_session("probing").await.unwrap();
+    let prepared = session.prepare_turn_with_attachments("call it", vec![ChatContentPart::text("call it")], Vec::new());
+    let run = prepared.run_context().run_id.clone();
+    Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text("call it")])).await.unwrap();
+
+    let calls: Vec<String> = f.context.history("probing", 0, 100).await.unwrap().entries.into_iter()
+        .filter_map(|h| match h.history.map(|e| e.kind) {
+            Some(mmdb::context::HistoryKind::ToolCall { call_id, .. }) => Some(call_id),
+            _ => None,
+        })
+        .collect();
+    let [probed, noted] = calls.as_slice() else { panic!("two calls, got {calls:?}") };
+    use miumiu_contracts::model::{ModelMessage, ToolResultContent, UserContent};
+    let seen = model.requests()[1].messages.iter().rev().find_map(|m| match m {
+        ModelMessage::User { content } => content.iter().find_map(|c| match c {
+            UserContent::ToolResult { content, .. } => match content.first() {
+                Some(ToolResultContent::Text { text }) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        }),
+        _ => None,
+    });
+    let seen: serde_json::Value = serde_json::from_str(&seen.expect("the probe's result reached the model")).unwrap();
+    assert_eq!(seen["result"], serde_json::to_value(miumiu_contracts::harness::ChildCall::of(&run, probed)).unwrap());
+    let attempt = f.harness.ledger().current(&run).unwrap().unwrap();
+    assert_eq!(f.harness.ledger().action_child(&attempt.key, noted).unwrap(), None, "a write makes no agent call");
+    assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("note.txt")).unwrap(), "noted");
 }

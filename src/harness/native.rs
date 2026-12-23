@@ -7,6 +7,7 @@ use crate::runtime::{context::ContextTurn, execution::ExecutionHandle};
 use crate::tools::registry::ToolSetSnapshot;
 use crate::tools::types::{ApprovalClass, Tool, ToolHandler, ToolOutcome};
 use anyhow::{bail, ensure, Context, Result};
+use miumiu_contracts::harness::ChildCall;
 use miumiu_contracts::permission::RequestKind;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -128,11 +129,12 @@ impl NativeAttempt {
             Ok((identity(&effective)?, description, handler, subject))
         };
         let (digest, description, handler, subject) = capture()?;
+        let child = tool.handler.calls_child().then(|| ChildCall::of(&ctx.run.run_id, id));
         // What the owner accepted for the rest of the session runs on its
         // pinned target without asking again.
         let consent = Consent { session: ask && self.ledger.session_consents(&record.session_id, &subject)?, ..self.consent };
         if builtin_gate(&tool.effect, &self.grant.mode, consent) == Gate::Allow {
-            self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest))
+            self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest, child.as_ref()))
                 .await?;
             return Ok(handler);
         }
@@ -193,7 +195,7 @@ impl NativeAttempt {
                         anyhow::bail!("approved tool target changed");
                     }
                     let release = self
-                        .with_sources(ctx, || self.ledger.release_approval(&self.key, id, &digest))
+                        .with_sources(ctx, || self.ledger.release_approval(&self.key, id, &digest, child.as_ref()))
                         .await;
                     if let Err(error) = release {
                         self.ledger

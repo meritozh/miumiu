@@ -1235,7 +1235,7 @@ mod tests {
         doubt.run_id = "run-in-doubt".into();
         let attempt = ledger.dispatch(&doubt, None, builtin_decision(), AttemptScope::default()).unwrap();
         ledger.accepted(&attempt.key, None).unwrap();
-        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        ledger.action_started(&attempt.key, "call-write", "digest", None).unwrap();
         let key = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap().key;
 
         // The owner's next message is the latest turn now, refused while the session waits.
@@ -1288,7 +1288,7 @@ mod tests {
         let attempt = ledger.dispatch(&run, None, builtin_decision(), AttemptScope::default()).unwrap();
         let attempt = ledger.accepted(&attempt.key, None).unwrap();
         // A write in flight leaves its outcome in doubt.
-        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        ledger.action_started(&attempt.key, "call-write", "digest", None).unwrap();
         let waiting = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap();
         assert_eq!(waiting.phase, AttemptPhase::NeedsReconciliation);
         let key = waiting.key.clone();
@@ -1324,7 +1324,7 @@ mod tests {
         orphan.run_id = "run-unrecorded".into();
         let attempt = ledger.dispatch(&orphan, None, builtin_decision(), AttemptScope::default()).unwrap();
         ledger.accepted(&attempt.key, None).unwrap();
-        ledger.action_started(&attempt.key, "call-write", "digest").unwrap();
+        ledger.action_started(&attempt.key, "call-write", "digest", None).unwrap();
         let unrecorded = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap().key;
         let request: ReconcileRequest =
             serde_json::from_value(json!({ "key": unrecorded, "outcome": "failed", "evidence": "nothing was written" })).unwrap();

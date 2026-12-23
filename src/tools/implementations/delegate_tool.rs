@@ -37,6 +37,11 @@ struct DelegateInput {
 
 #[async_trait::async_trait]
 impl ToolHandler for DelegateToolHandler {
+    /// Its child is keyed by the call's id, as `execute` keys it.
+    fn calls_child(&self) -> bool {
+        true
+    }
+
     async fn execute(
         &self,
         input: &Value,

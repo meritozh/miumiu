@@ -456,7 +456,7 @@ async fn startup_walks_only_open_turns_and_ends_those_without_a_live_owner() {
     let owned = turn(&coordinator, "owned").await;
     let attempt = ledger.dispatch(&owned.run, None, decision.clone(), scope("owned-ws")).unwrap();
     ledger.accepted(&attempt.key, None).unwrap();
-    ledger.action_started(&attempt.key, "act-1", "digest-1").unwrap();
+    ledger.action_started(&attempt.key, "act-1", "digest-1", None).unwrap();
     let decided = turn(&coordinator, "decided").await;
     // It was mid-answer when the process died.
     decided.emit(AgentEvent::TurnStart { turn: 0 }).await.unwrap();

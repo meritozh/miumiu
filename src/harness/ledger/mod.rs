@@ -21,6 +21,7 @@ use std::{
 };
 
 pub use miumiu_contracts::harness::AttemptKey;
+use miumiu_contracts::harness::ChildCall;
 
 const NS: &str = "runtime.harness_attempts_v1";
 const VERSION: u32 = 1;
@@ -449,6 +450,10 @@ pub(super) struct Lease {
 struct Action {
     digest: String,
     result: Option<Value>,
+    /// The agent call the action makes, recorded with its intent, before it
+    /// runs: whoever finds the action in doubt finds the call's child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<ChildCall>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1195,7 +1200,9 @@ impl AttemptLedger {
         Ok(self.state.get(NS, session_grant(session, subject))?.is_some())
     }
 
-    pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+    /// Releases the approved action `id` of `key`, recording its intent as
+    /// `action_started` does.
+    pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
         self.transaction(&key.run_id, None, |tx| {
             let a = tx.current_mut(key)?;
             let approval = a.approvals.iter_mut().find(|g| g.approval_id == id).context("unknown approval")?;
@@ -1204,7 +1211,7 @@ impl AttemptLedger {
                 "approval expired or unavailable"
             );
             approval.phase = ApprovalPhase::Released;
-            Self::start_action(tx, key, id, digest)
+            Self::start_action(tx, key, id, digest, child)
         })
     }
 
@@ -1371,13 +1378,21 @@ impl AttemptLedger {
         Ok(ControlStatus::Accepted)
     }
 
-    pub fn action_started(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+    /// Records the intent of the action `id` of `key`, an effect about to
+    /// run, and `child`, the agent call it makes, if any.
+    pub fn action_started(&self, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
         bounded_id(id)?;
         bounded_id(digest)?;
-        self.transaction(&key.run_id, None, |tx| Self::start_action(tx, key, id, digest))
+        self.transaction(&key.run_id, None, |tx| Self::start_action(tx, key, id, digest, child))
     }
 
-    fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str) -> Result<()> {
+    /// The agent call the action `id` of `key` makes, as its intent recorded
+    /// it; none for an action that makes none or was never started.
+    pub fn action_child(&self, key: &AttemptKey, id: &str) -> Result<Option<ChildCall>> {
+        Ok(get::<Action>(&self.state, &action_key(key, id))?.and_then(|(action, _)| action.child))
+    }
+
+    fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
         let name = action_key(key, id);
         ensure!(tx.ledger.state.get(NS, &name)?.is_none(), "action already dispatched");
         if let Some(binding) = tx.current(key)?.work {
@@ -1387,7 +1402,7 @@ impl AttemptLedger {
         ensure!(a.phase == AttemptPhase::Running, "action admission closed");
         ensure!(a.pending_actions.len() < 256, "too many outstanding actions");
         a.pending_actions.push(id.into());
-        tx.writes.push(put(name, &Action { digest: digest.into(), result: None }, 0)?);
+        tx.writes.push(put(name, &Action { digest: digest.into(), result: None, child: child.cloned() }, 0)?);
         tx.save_attempt()?;
         tx.event(Some(key), "action_intent", None, json!({ "id": id, "digest": digest }))?;
         Ok(())

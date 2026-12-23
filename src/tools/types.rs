@@ -185,6 +185,13 @@ pub trait ToolHandler: Send + Sync {
         false
     }
 
+    /// Whether a call of this tool makes one agent call keyed by the call's
+    /// id under its run (`ChildCall::of`). The attempt that dispatches the
+    /// call records that child with the call's intent, before the tool runs.
+    fn calls_child(&self) -> bool {
+        false
+    }
+
     /// Arguments that identify an external effect. Implementations normalize
     /// the same defaults as execution and omit execution-only controls.
     fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
