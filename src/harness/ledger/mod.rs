@@ -27,6 +27,8 @@ const NS: &str = "runtime.harness_attempts_v1";
 const VERSION: u32 = 1;
 const MAX_FACT_BYTES: usize = 2 * 1024 * 1024;
 const LEASE_GATE: &str = "meta/lease_revision";
+/// The most a reconciliation's evidence may say.
+pub(crate) const MAX_EVIDENCE_BYTES: usize = 8192;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1415,7 +1417,10 @@ impl AttemptLedger {
             }
             ControlAction::Reconcile { outcome, evidence, actor } => {
                 bounded_id(actor)?;
-                ensure!(!evidence.trim().is_empty() && evidence.len() <= 8192, "missing or oversized reconciliation evidence");
+                ensure!(
+                    !evidence.trim().is_empty() && evidence.len() <= MAX_EVIDENCE_BYTES,
+                    "missing or oversized reconciliation evidence"
+                );
                 ensure!(outcome.is_terminal(), "reconciliation must attest a terminal outcome");
                 if a.phase != AttemptPhase::NeedsReconciliation {
                     return Ok(ControlStatus::Blocked);
@@ -1467,6 +1472,13 @@ impl AttemptLedger {
     /// it; none for an action that makes none or was never started.
     pub fn action_child(&self, key: &AttemptKey, id: &str) -> Result<Option<ChildCall>> {
         Ok(get::<Action>(&self.state, &action_key(key, id))?.and_then(|(action, _)| action.child))
+    }
+
+    /// What the action `id` of `key` was charged for its agent call
+    /// (`record_child_spend`); none before its call returned, or for an
+    /// action that makes no call.
+    pub(crate) fn child_charge(&self, key: &AttemptKey, id: &str) -> Result<Option<Spend>> {
+        Ok(get::<Action>(&self.state, &action_key(key, id))?.and_then(|(action, _)| action.child_spend))
     }
 
     /// Charges the attempt `key` with `spend`, what the agent call of its

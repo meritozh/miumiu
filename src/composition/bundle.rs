@@ -616,9 +616,11 @@ async fn start_services<B: Bundle>(
 
 /// Startup recovery of the executions the previous process left, before the
 /// harness is built, in order: the ledger decides what it can about the
-/// attempts left open (recover), projects decided outcomes into history and
-/// run records (replay), the run records still running become interrupted,
-/// and then the open-turn walk ends every turn without a live owner. The
+/// attempts left open (recover), the attempts left in doubt only by agent
+/// calls that ended or never ran are reconciled from those calls (the
+/// second pass), decided outcomes are projected into history and run
+/// records (replay), the run records still running become interrupted, and
+/// then the open-turn walk ends every turn without a live owner. The
 /// harness's `restore`, graph recovery (start_graph) and Work recovery run
 /// later and read the turns this leaves.
 pub(crate) async fn recover_executions(
@@ -627,14 +629,16 @@ pub(crate) async fn recover_executions(
     context: &ContextCoordinator,
 ) -> anyhow::Result<()> {
     ledger.recover()?;
+    let reconciled = crate::runtime::agent_call::reconcile_parents_of_ended_calls(ledger, runs, context).await?;
     ledger.replay_projections(runs, context).await?;
     let recovery = runs.recover_incomplete().await?;
     let native_recovery = context.recover_interrupted(ledger).await?;
-    if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 {
+    if recovery.runs > 0 || recovery.steps > 0 || native_recovery > 0 || reconciled > 0 {
         tracing::warn!(
             runs = recovery.runs,
             steps = recovery.steps,
             native_operations = native_recovery,
+            reconciled_from_calls = reconciled,
             "recovered incomplete executions"
         );
     }

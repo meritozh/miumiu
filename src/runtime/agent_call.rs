@@ -11,11 +11,14 @@ use crate::agent::core::AgentTurn;
 use crate::agent::prompt::PromptRequest;
 use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
-use crate::harness::ledger::Spend;
+use crate::harness::ledger::{
+    AttemptLedger, AttemptPhase, AttemptRecord, ControlAction, ControlCommand, ControlStatus, Spend,
+};
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
+use crate::runtime::context::ContextCoordinator;
 use crate::runtime::conversation::{ConversationEvent, ConversationStatus, ConversationTurnRecord};
-use crate::runtime::run::{RunContext, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
+use crate::runtime::run::{RunContext, RunEngine, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
 use miumiu_contracts::harness::{AttemptKey, ChildCall};
 use miumiu_contracts::permission::EffectiveMode;
 use mmdb::context::RecordPin;
@@ -156,8 +159,8 @@ pub(crate) struct CallNotStarted(#[source] anyhow::Error);
 /// same for a call made again and at startup, before the session runtime
 /// exists.
 pub(crate) struct CallRecords<'a> {
-    pub ledger: &'a crate::harness::ledger::AttemptLedger,
-    pub runs: &'a crate::runtime::run::RunEngine,
+    pub ledger: &'a AttemptLedger,
+    pub runs: &'a RunEngine,
 }
 
 impl CallRecords<'_> {
@@ -166,7 +169,6 @@ impl CallRecords<'_> {
     /// was blocked, say), with what its run spent and the effects its
     /// attempts completed. Errs while it still runs.
     pub(crate) fn outcome(&self, child: &ChildCall) -> anyhow::Result<AgentCallOutcome> {
-        use crate::harness::ledger::AttemptPhase;
         let run = self
             .runs
             .get_run(&child.run)?
@@ -207,6 +209,169 @@ impl CallRecords<'_> {
         let completed_effects = self.ledger.run_completed_effects(&child.run)?;
         Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects })
     }
+
+    /// What a restart finds of the child call `child` once the ledger
+    /// decided alone what it could of the attempts the last process left:
+    /// a run with no attempt never ran, nor did one whose only attempt is
+    /// decided as never started (a decided attempt taken over from another
+    /// ran, through its predecessor); one decided otherwise ended as it
+    /// did; any other is in doubt (an attempt outside the daemon left in
+    /// reconciliation stays so even when it never got past dispatch: its
+    /// driver may have begun).
+    pub(crate) fn at_restart(&self, child: &ChildCall) -> anyhow::Result<CallAtRestart> {
+        let Some(attempt) = self.ledger.current(&child.run)? else {
+            return Ok(CallAtRestart::NeverRan);
+        };
+        if !attempt.phase.is_terminal() || attempt.handoff.is_some() {
+            return Ok(CallAtRestart::InDoubt);
+        }
+        if attempt.previous.is_none() && attempt.report.as_ref().is_some_and(|r| r.not_started) {
+            return Ok(CallAtRestart::NeverRan);
+        }
+        Ok(CallAtRestart::Ended(self.outcome(child)?))
+    }
+
+    /// How each action `attempt` awaits was ended by its agent call, when
+    /// every one of them made a call that is in doubt no more; none while
+    /// one makes no call or its call is in doubt.
+    fn ended_calls(&self, attempt: &AttemptRecord) -> anyhow::Result<Option<Vec<CallEnd>>> {
+        if attempt.handoff.is_some() || attempt.pending_actions.is_empty() {
+            return Ok(None);
+        }
+        let mut ends = Vec::with_capacity(attempt.pending_actions.len());
+        for action in &attempt.pending_actions {
+            let Some(child) = self.ledger.action_child(&attempt.key, action)? else { return Ok(None) };
+            let Some(end) = CallEnd::of(action, &child, self.at_restart(&child)?) else { return Ok(None) };
+            ends.push(end);
+        }
+        Ok(Some(ends))
+    }
+
+    /// Reconciles `attempt` from how its calls ended
+    /// (`reconcile_parents_of_ended_calls`); whether it did.
+    async fn reconcile_parent(&self, context: &ContextCoordinator, attempt: &AttemptRecord) -> anyhow::Result<bool> {
+        let Some(ends) = self.ended_calls(attempt)? else { return Ok(false) };
+        for end in &ends {
+            if self.ledger.child_charge(&attempt.key, &end.action)?.is_none() {
+                self.ledger.record_child_spend(&attempt.key, &end.action, end.spend)?;
+            }
+            let (result, error) = (end.result.clone(), end.error.clone());
+            context.end_call(&attempt.session_id, &attempt.key.run_id, &end.action, end.outcome, result, error).await?;
+        }
+        let reconcile = ControlAction::Reconcile {
+            outcome: AttemptPhase::Interrupted,
+            evidence: CallEnd::evidence(&ends),
+            actor: "recovery".into(),
+        };
+        let command = ControlCommand {
+            command_id: format!("recovery-{}", attempt.key.attempt_id),
+            control_revision: attempt.control_revision,
+            action: reconcile,
+        };
+        Ok(self.ledger.control(&attempt.key, &command)?.status == ControlStatus::Accepted)
+    }
+}
+
+/// What a restart finds of a child call (`CallRecords::at_restart`).
+pub(crate) enum CallAtRestart {
+    /// It did nothing.
+    NeverRan,
+    /// Its attempt is decided, with nothing of it in doubt.
+    Ended(AgentCallOutcome),
+    /// What it did is in doubt: its attempt awaits reconciliation or a
+    /// handoff.
+    InDoubt,
+}
+
+/// What an action that made a child call learns of it after a restart, once
+/// the call is in doubt no more: what the call spent, the result the
+/// action's turn records for it, and how the reconciliation names its end.
+struct CallEnd {
+    action: String,
+    spend: Spend,
+    outcome: crate::tools::types::ToolOutcome,
+    result: String,
+    error: Option<String>,
+    evidence: String,
+}
+
+impl CallEnd {
+    /// How the action `action`, which made the call `child`, ends by what a
+    /// restart found of the call: with no effect when the call never ran,
+    /// with what the call returns to its caller once it ended; none while
+    /// it is in doubt.
+    fn of(action: &str, child: &ChildCall, found: CallAtRestart) -> Option<Self> {
+        use crate::tools::types::ToolOutcome;
+        match found {
+            CallAtRestart::InDoubt => None,
+            CallAtRestart::NeverRan => Some(Self {
+                action: action.into(),
+                spend: Spend::zero(),
+                outcome: ToolOutcome::FailedNoEffect,
+                result: serde_json::Value::Null.to_string(),
+                error: Some("the agent call never began before the daemon restarted, so it had no effect".into()),
+                evidence: format!("{action}: child run {} never ran", child.run),
+            }),
+            CallAtRestart::Ended(outcome) => {
+                let returned = outcome.returned();
+                Some(Self {
+                    action: action.into(),
+                    spend: outcome.spend,
+                    outcome: ToolOutcome::Succeeded,
+                    evidence: format!("{action}: child run {} ended {}", outcome.run, returned["status"].as_str().unwrap_or("?")),
+                    result: returned.to_string(),
+                    error: None,
+                })
+            }
+        }
+    }
+
+    /// The reconciliation's evidence: how each call ended, cut to what the
+    /// ledger keeps of evidence.
+    fn evidence(ends: &[Self]) -> String {
+        let lines: Vec<&str> = ends.iter().map(|end| end.evidence.as_str()).collect();
+        let mut evidence = format!("its agent calls are in doubt no more after a restart: {}", lines.join("; "));
+        let mut end = evidence.len().min(crate::harness::ledger::MAX_EVIDENCE_BYTES);
+        while !evidence.is_char_boundary(end) {
+            end -= 1;
+        }
+        evidence.truncate(end);
+        evidence
+    }
+}
+
+/// The startup's second pass (H-line §4.7), after the ledger decided what
+/// it could alone and before the decided outcomes are replayed: an attempt
+/// left in doubt only by the agent calls its actions made is in doubt no
+/// more once each of those calls ended or never ran. Each call is charged
+/// to the attempt with what it spent, its end becomes its action's result
+/// in the attempt's turn, and the attempt ends Interrupted, reconciled by
+/// `recovery` on that evidence; the replay and the open-turn walk then
+/// close its turn. The results go into the turn before the ledger decides:
+/// decided first, a start cut off in between would leave the walk to stamp
+/// the calls EffectUnknown. An attempt one of whose calls is still in
+/// doubt, or that awaits any other action, waits for the owner as before,
+/// and so does one this pass fails to settle: the error is logged and the
+/// start goes on. Returns how many attempts it reconciled.
+pub(crate) async fn reconcile_parents_of_ended_calls(
+    ledger: &AttemptLedger,
+    runs: &RunEngine,
+    context: &ContextCoordinator,
+) -> anyhow::Result<usize> {
+    let records = CallRecords { ledger, runs };
+    let mut reconciled = 0;
+    for attempt in ledger.awaiting_reconciliation()? {
+        match records.reconcile_parent(context, &attempt).await {
+            Ok(true) => reconciled += 1,
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                attempt_id = %attempt.key.attempt_id,
+                %error,
+                "an attempt whose agent calls are in doubt no more still awaits reconciliation"
+            ),
+        }
+    }
+    Ok(reconciled)
 }
 
 /// How a tool makes agent calls: through the session runtime, which is

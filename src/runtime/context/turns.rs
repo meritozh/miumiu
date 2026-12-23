@@ -130,6 +130,22 @@ fn settle_unpaired_calls(database: &Database, session: &str, run: &str) -> anyho
 }
 
 fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<()> {
+    let unknown = crate::tools::types::ToolOutcome::EffectUnknown;
+    write_call_result(database, call, unknown, String::new(), Some(UNPAIRED_CALL.into()))
+}
+
+/// Writes the result of `call`: `outcome`, with `result` and `error` in its
+/// `ToolEnd`, as live dispatch writes one, under the call's own provenance
+/// so it continues the same turn. A call whose original is unavailable, or
+/// at the dependency depth limit, gets a content-free result that pairs
+/// with it by identity alone.
+fn write_call_result(
+    database: &Database,
+    call: &RecordHeader,
+    outcome: crate::tools::types::ToolOutcome,
+    result: String,
+    error: Option<String>,
+) -> anyhow::Result<()> {
     let Some(HistoryEntry {
         kind: HistoryKind::ToolCall { call_id, tool_name, .. },
         session,
@@ -147,13 +163,13 @@ fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<()> {
     access.parent_run = call.provenance.parent_run.clone();
     let store = database.context(access)?;
     let event_id = format!("{writer}:tool:{call_id}:result");
-    let result = |event_id: &str| HistoryInput {
+    let record = |event_id: &str| HistoryInput {
         sources: Vec::new(),
         session: session.clone(),
         topic_id: topic_id.clone(),
         event_id: event_id.to_owned(),
         scope: call.scope.clone(),
-        kind: HistoryKind::ToolResult { call_id: call_id.clone(), outcome: ToolOutcome::EffectUnknown },
+        kind: HistoryKind::ToolResult { call_id: call_id.clone(), outcome: super::recovery::history_outcome(outcome) },
         turn: TurnMark::Continue,
         media_type: "application/json".into(),
         occurred_at_ms: chrono::Utc::now().timestamp_millis(),
@@ -162,16 +178,16 @@ fn settle_call(database: &Database, call: &RecordHeader) -> anyhow::Result<()> {
     let ended = serde_json::to_vec(&crate::agent::types::AgentEvent::ToolEnd {
         tool_name: tool_name.clone(),
         tool_call_id: call_id.clone(),
-        result: String::new(),
-        success: false,
-        outcome: crate::tools::types::ToolOutcome::EffectUnknown,
-        error: Some(UNPAIRED_CALL.into()),
+        result,
+        success: outcome == crate::tools::types::ToolOutcome::Succeeded,
+        outcome,
+        error,
     })?;
-    match store.append_history(operation_id(&event_id), result(&event_id), ended.as_slice()) {
+    match store.append_history(operation_id(&event_id), record(&event_id), ended.as_slice()) {
         Ok(_) => {}
         Err(ContextError::Unavailable(_) | ContextError::BudgetExceeded) => {
             let event_id = format!("{event_id}:unknown");
-            store.append_history(operation_id(&event_id), result(&event_id), std::io::empty())?;
+            store.append_history(operation_id(&event_id), record(&event_id), std::io::empty())?;
         }
         Err(error) => return Err(error.into()),
     }
@@ -247,6 +263,36 @@ impl ContextCoordinator {
         self.call(access, move |store| store.append_history(operation, input, bytes.as_slice()))
             .await?;
         Ok(())
+    }
+
+    /// Gives the call `call_id` of the open turn of `run` in `session` the
+    /// result its caller learned after the fact (`write_call_result`): one
+    /// a call already has stays. Errs when the turn records no such call.
+    pub(crate) async fn end_call(
+        &self,
+        session: &str,
+        run: &str,
+        call_id: &str,
+        outcome: crate::tools::types::ToolOutcome,
+        result: String,
+        error: Option<String>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.write.lock().await;
+        let (session, run, call_id) = (session.to_owned(), run.to_owned(), call_id.to_owned());
+        let database = self.database.clone();
+        self.blocking
+            .run(move || -> anyhow::Result<()> {
+                let reader = database.context(ContextAccess::new(OWNER, Actor::System))?;
+                let call = turn_calls(&reader, &session, &run)?
+                    .into_iter()
+                    .find(|call| call.call_id == call_id)
+                    .ok_or_else(|| anyhow::anyhow!("the turn of run '{run}' records no call '{call_id}'"))?;
+                if call.result.is_some() {
+                    return Ok(());
+                }
+                write_call_result(&database, &call.call, outcome, result, error)
+            })
+            .await?
     }
 
     /// Settles the unpaired calls of an open turn before its close is written:

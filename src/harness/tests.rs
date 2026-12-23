@@ -3752,6 +3752,191 @@ async fn a_child_call_in_doubt_stays_so_across_a_restart() {
     assert_eq!((reconciled.session, reconciled.run, reconciled.status), (doubt.session, doubt.run, CallStatus::Failed));
 }
 
+/// A tool whose call makes an agent call keyed by the call's id but never
+/// returns: it tells the test it got there and parks, as a call the daemon
+/// stopped under does. The test makes the call's child itself, or leaves
+/// it unmade.
+struct ParkedCall(Arc<tokio::sync::Notify>);
+
+#[async_trait::async_trait]
+impl crate::tools::types::ToolHandler for ParkedCall {
+    fn calls_child(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _: &serde_json::Value, _: &crate::tools::types::ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// A chat turn in a new session `session` whose model calls `parked_call`,
+/// cut off by the daemon stopping while that call waited for its agent
+/// call: the turn's attempt recorded the call's intent and the child it
+/// names, and the process that ran the turn is gone (its future is leaked,
+/// so nothing of it runs or cleans up again). `f`'s model answers the
+/// parent's first request with that call. Returns the turn's run, its
+/// attempt, the call's id and its child, with the tool's registration.
+async fn cut_off_while_calling(
+    f: &ChatSessions,
+    session: &str,
+) -> (RunContext, super::ledger::AttemptKey, String, miumiu_contracts::harness::ChildCall, crate::tools::registry::ToolRegistration) {
+    use crate::tools::types::{ApprovalClass, Tool, ToolEffectContract};
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let tool = Tool {
+        name: "parked_call".into(),
+        description: "makes an agent call and waits for it".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+        output_schema: serde_json::json!({}),
+        feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
+        effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
+        distillable: false,
+        handler: Arc::new(ParkedCall(reached.clone())),
+    };
+    let registration = f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap();
+    let session = f.sessions.try_create_session(session).await.unwrap();
+    let parts = vec![ChatContentPart::text("have it looked up")];
+    let prepared = session.prepare_turn_with_attachments("have it looked up", parts.clone(), Vec::new());
+    let run_id = prepared.run_context().run_id.clone();
+    let mut turn = Box::pin(session.run_test_prepared(prepared, parts));
+    tokio::select! {
+        _ = &mut turn => panic!("the call parks"),
+        () = reached.notified() => {}
+    }
+    std::mem::forget(turn);
+
+    let attempt = f.harness.ledger().current(&run_id).unwrap().unwrap();
+    let [call] = attempt.pending_actions.as_slice() else { panic!("one call in flight, got {:?}", attempt.pending_actions) };
+    let child = f.harness.ledger().action_child(&attempt.key, call).unwrap().expect("the call names its child");
+    let run = f.runs.get_run(&run_id).unwrap().unwrap().context();
+    (run, attempt.key, call.clone(), child, registration)
+}
+
+/// Makes the child call `key` of `parent`'s attempt `attempt` as the call
+/// that names it would have, on `selection`.
+async fn make_the_child(f: &ChatSessions, parent: &RunContext, attempt: &super::ledger::AttemptKey, key: &str, selection: HarnessSelection) -> crate::runtime::agent_call::AgentCallOutcome {
+    let mut call = child_call(f, parent, at(RuntimeMode::FullAccess, InteractionMode::Default), key, selection);
+    if let crate::runtime::agent_call::CallSession::Child(request) = &mut call.session {
+        request.parent.attempt = Some(attempt.clone());
+    }
+    f.sessions.run_agent_call(call).await.unwrap()
+}
+
+/// The result the turn of the call `call_id` in `session` records for it:
+/// its outcome and the `ToolEnd` it was written with.
+async fn recorded_result(f: &ChatSessions, session: &str, call_id: &str) -> (mmdb::context::ToolOutcome, serde_json::Value) {
+    use mmdb::context::HistoryKind;
+    let header = f.context.history(session, 0, 100).await.unwrap().entries.into_iter()
+        .find(|h| matches!(h.history.as_ref().map(|e| &e.kind), Some(HistoryKind::ToolResult { call_id: id, .. }) if id == call_id))
+        .expect("the turn records the call's result");
+    let Some(HistoryKind::ToolResult { outcome, .. }) = header.history.as_ref().map(|e| e.kind.clone()) else { unreachable!() };
+    (outcome, f.context.read_json(&header).await.unwrap())
+}
+
+/// A turn cut off while its call waited for an agent call that ended in the
+/// meantime is in doubt no more after a restart: the startup's second pass
+/// writes what the call returns (the child's answer, with its ids) as the
+/// call's result in the turn, charges the child's spend to the parent, and
+/// ends the parent attempt interrupted, reconciled by `recovery` on how the
+/// child ended; the turn closes, nothing waits for the owner.
+#[tokio::test]
+async fn a_turn_cut_off_while_its_child_ran_takes_the_childs_answer_at_restart() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::agent_call::CallStatus;
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let (parent, key, call, child, _tool) = cut_off_while_calling(&f, "cut-off").await;
+    let ended = make_the_child(&f, &parent, &key, &call, HarnessSelection::default()).await;
+    assert_eq!((ended.status, ended.run.as_str()), (CallStatus::Completed, child.run.as_str()));
+
+    let harness = restart(&f, Vec::new()).await;
+    let attempt = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!((attempt.key.clone(), attempt.phase), (key, AttemptPhase::Interrupted));
+    assert!(attempt.pending_actions.is_empty(), "{:?}", attempt.pending_actions);
+    let note = attempt.report.as_ref().and_then(|r| r.reconciliation.clone()).expect("a reconciliation decided it");
+    assert_eq!((note.actor.as_str(), note.resolved_actions), ("recovery", vec![call.clone()]));
+    assert!(note.evidence.contains(&child.run) && note.evidence.contains("completed"), "{}", note.evidence);
+    assert_eq!(attempt.child_spend, ended.spend, "the child's spend is charged to its parent");
+    let (outcome, recorded) = recorded_result(&f, "cut-off", &call).await;
+    assert_eq!(outcome, mmdb::context::ToolOutcome::Succeeded);
+    let returned: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
+    assert_eq!(returned, serde_json::json!({"status": "completed", "output": "the child's answer", "childSession": child.session, "childRunId": child.run}));
+    assert_eq!(turn_end_of(&f.context, "cut-off", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
+    assert!(harness.ledger().awaiting_reconciliation().unwrap().is_empty(), "nothing waits for the owner");
+}
+
+/// A turn cut off after its call recorded the intent of an agent call that
+/// never began (its child run has no ledger head) is in doubt no more after
+/// a restart: the call had no effect, its result in the turn says so, and
+/// the parent attempt ends interrupted, reconciled by `recovery`.
+#[tokio::test]
+async fn a_turn_cut_off_before_its_child_began_ends_with_no_effect_at_restart() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let (parent, _, call, child, _tool) = cut_off_while_calling(&f, "never-began").await;
+    assert!(f.runs.get_run(&child.run).unwrap().is_none(), "the child never began");
+
+    let harness = restart(&f, Vec::new()).await;
+    let attempt = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Interrupted);
+    let note = attempt.report.as_ref().and_then(|r| r.reconciliation.clone()).expect("a reconciliation decided it");
+    assert_eq!(note.actor, "recovery");
+    assert!(note.evidence.contains("never ran"), "{}", note.evidence);
+    assert_eq!(attempt.child_spend, super::ledger::Spend::zero());
+    let (outcome, recorded) = recorded_result(&f, "never-began", &call).await;
+    assert_eq!(outcome, mmdb::context::ToolOutcome::FailedNoEffect);
+    assert!(recorded["error"].as_str().is_some_and(|e| e.contains("never began")), "{recorded}");
+    assert_eq!(turn_end_of(&f.context, "never-began", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
+}
+
+/// A turn cut off while its child is in doubt stays in doubt after a
+/// restart, its turn open for the owner. Once the owner reconciles the
+/// child, the next start takes the child's end for the parent as it would
+/// one that ended by itself.
+#[tokio::test]
+async fn a_turn_whose_child_is_in_doubt_follows_the_childs_reconciliation() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::agent_call::CallStatus;
+    let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = sessions_with_fake(&fake, model).await;
+    let (parent, key, call, child, _tool) = cut_off_while_calling(&f, "in-doubt").await;
+    let on_fake = HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    assert_eq!(make_the_child(&f, &parent, &key, &call, on_fake).await.status, CallStatus::EffectUnknown);
+
+    let harness = restart(&f, vec![fake.clone()]).await;
+    let waiting = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!(waiting.phase, AttemptPhase::NeedsReconciliation, "the parent waits while its child is in doubt");
+    assert_eq!(waiting.pending_actions, vec![call.clone()]);
+    assert_eq!(turn_end_of(&f.context, "in-doubt", &parent.run_id).await, None);
+
+    let doubted = harness.ledger().current(&child.run).unwrap().unwrap();
+    let reconcile = ControlCommand {
+        command_id: "reconcile-child".into(),
+        control_revision: doubted.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "nothing was looked up".into(), actor: "owner".into() },
+    };
+    assert_eq!(harness.control(&doubted.key, &reconcile).await.unwrap().status, ControlStatus::Accepted);
+    assert_eq!(harness.ledger().current(&parent.run_id).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "the owner's word on the child is not taken for the parent");
+
+    let harness = restart(&f, vec![fake.clone()]).await;
+    let attempt = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Interrupted);
+    let note = attempt.report.as_ref().and_then(|r| r.reconciliation.clone()).unwrap();
+    assert!(note.actor == "recovery" && note.evidence.contains("failed"), "{note:?}");
+    let (_, recorded) = recorded_result(&f, "in-doubt", &call).await;
+    let returned: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
+    assert_eq!((returned["status"].as_str(), returned["childRunId"].as_str()), (Some("failed"), Some(child.run.as_str())));
+    assert_eq!(turn_end_of(&f.context, "in-doubt", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
+}
+
 /// Reports, from inside its call, the child its call's intent recorded.
 struct ChildProbe;
 
