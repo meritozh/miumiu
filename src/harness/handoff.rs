@@ -71,6 +71,7 @@ impl AttemptScope {
     ) -> Result<()> {
         self.run = Some(req.run.clone());
         self.parent = req.parent.as_ref().and_then(|p| p.attempt.clone());
+        self.root_session = req.parent.as_ref().map(|p| p.root_session.clone());
         self.restart = RestartPolicy {
             in_process: driver.in_process,
             observable: driver.observable,

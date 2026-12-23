@@ -105,6 +105,10 @@ pub struct AttemptScope {
     /// The attempt whose agent call the attempt runs for, if any: it waits
     /// for the call, so the attempt works beside its workspace lease.
     pub parent: Option<AttemptKey>,
+    /// The session at the top of the attempt's chain of child sessions,
+    /// where the owner answers its requests; none when the attempt runs in
+    /// no child session. Read it through `AttemptRecord::root_session`.
+    pub root_session: Option<String>,
     /// The mode the attempt runs at; a successor runs at no wider one.
     pub mode: EffectiveMode,
     pub restart: RestartPolicy,
@@ -490,6 +494,13 @@ pub struct AttemptLedger {
 }
 
 impl AttemptRecord {
+    /// The session the owner answers the attempt's requests in, which keeps
+    /// what the owner accepts there for the rest of the session: the root of
+    /// a child call's chain of sessions, the attempt's own session otherwise.
+    pub(crate) fn root_session(&self) -> &str {
+        self.scope.root_session.as_deref().unwrap_or(&self.session_id)
+    }
+
     fn note_effect(&mut self, id: &str, outcome: &str) -> Result<()> {
         self.completed_effects = self
             .completed_effects
@@ -1245,23 +1256,6 @@ impl AttemptLedger {
         Ok(self.state.get(NS, session_grant(session, subject))?.is_some())
     }
 
-    /// The session whose owner's consents `attempt`'s requests go under: the
-    /// session of the attempt at the top of its chain of agent calls, which
-    /// is the root of its chain of child sessions.
-    pub(crate) fn consent_session(&self, attempt: &AttemptRecord) -> Result<String> {
-        let mut session = attempt.session_id.clone();
-        let mut next = attempt.scope.parent.clone();
-        let mut depth = 0;
-        while let Some(key) = next {
-            ensure!(depth < MAX_CALL_DEPTH, "agent calls nest too deep");
-            let caller = self.attempt(&key)?.context("the attempt that made the call is missing")?;
-            session = caller.session_id;
-            next = caller.scope.parent;
-            depth += 1;
-        }
-        Ok(session)
-    }
-
     /// Releases the approved action `id` of `key`, recording its intent as
     /// `action_started` does.
     pub fn release_approval(&self, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
@@ -1390,7 +1384,7 @@ impl AttemptLedger {
                 match decision {
                     ApprovalDecision::AcceptForSession => {
                         let grant = SessionGrant { subject, attempt: key.clone(), approval_id: approval_id.clone(), at_ms: now() };
-                        let name = session_grant(&self.consent_session(a)?, &grant.subject);
+                        let name = session_grant(a.root_session(), &grant.subject);
                         let revision = self.state.get(NS, &name)?.map_or(0, |row| row.revision);
                         tx.writes.push(put(name, &grant, revision)?);
                     }

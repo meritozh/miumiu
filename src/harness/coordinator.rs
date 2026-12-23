@@ -80,6 +80,10 @@ pub(crate) struct TurnParent {
     /// The parent attempt, which waits for the call, so the turn's attempts
     /// work beside its lease; none when no attempt made the call.
     pub attempt: Option<AttemptKey>,
+    /// The session at the top of the turn's chain of child sessions: the
+    /// owner answers the turn's requests there, so what the owner accepts
+    /// for the session there covers the turn's attempts.
+    pub root_session: String,
 }
 
 /// One committed attempt, as the host runs and settles it: the turn it runs

@@ -298,11 +298,14 @@ impl SessionRuntime {
             recorded_turn: Some(initial_turn.clone()),
             terminal_event: None,
         };
+        // The root the owner sees the child's requests in, as the approvals
+        // view finds it.
+        let root_session = self.store.root_session(&child.session);
         let input = TurnExecutionInput {
             selection,
             opening: Opening::Child {
                 workspace: parent.workspace,
-                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt },
+                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session },
                 sources,
             },
             model_parts: task.clone(),

@@ -266,17 +266,18 @@ fn a_childs_spend_is_charged_to_its_parents_action_once() {
 }
 
 /// The owner's acceptance for the session of a request a child call's
-/// attempt made is kept under the session at the root of the call's chain,
-/// the session the owner answered in, not under the child's own session.
+/// attempt made is kept under the root session its scope names, the session
+/// the owner answered in, not under the child's own session; an attempt in
+/// no child session keeps it under its own.
 #[test]
 fn a_childs_acceptance_for_the_session_is_kept_under_its_root_session() {
     let env = HarnessEnv::new();
     let ledger = AttemptLedger::new(env.state.clone(), None);
     let parent = ledger.dispatch(&run_ctx("root-run", "root"), None, decision_builtin(), scope_ws(None, false)).unwrap();
-    let scope = AttemptScope { parent: Some(parent.key.clone()), ..scope_ws(None, false) };
+    assert_eq!(parent.root_session(), "root");
+    let scope = AttemptScope { root_session: Some("root".into()), ..scope_ws(None, false) };
     let child = ledger.dispatch(&run_ctx("child-run", "child"), None, decision_builtin(), scope).unwrap();
     let child = ledger.accepted(&child.key, None).unwrap();
-    assert_eq!(ledger.consent_session(&child).unwrap(), "root");
     let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
     let request = ApprovalRequest { id: "ap-1", digest: "dig", kind: RequestKind::FileChange, subject: "write:abc", description: "write a file", expires_at_ms };
     ledger.request_approval(&child.key, &request).unwrap();
@@ -3098,6 +3099,40 @@ async fn a_child_call_runs_once_in_a_session_of_its_own() {
     let again = f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", HarnessSelection::default())).await.unwrap();
     assert_eq!(again, answered);
     assert_eq!(model.requests().len(), 1, "the call made again does not run again");
+}
+
+/// What the owner accepts for the session on a child call's request is kept
+/// under the root session the request was shown in, also for a call no
+/// attempt makes: its attempt carries the root its session hangs under,
+/// not a chain of parent attempts it lacks.
+#[tokio::test]
+async fn a_child_keeps_its_acceptance_for_the_session_under_its_root_session() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::agent_call::CallStatus;
+    let write = serde_json::json!({"path": "child.txt", "content": "from the child"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("child-write", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("written"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let parent = RunContext::chat("parent", &crate::features::standard_snapshot());
+    let mode = at(RuntimeMode::ApprovalRequired, InteractionMode::Default);
+    let call = Box::pin(f.sessions.run_agent_call(child_call(&f, &parent, mode, "call-1", HarnessSelection::default())));
+    let accept = async {
+        let (attempt, pending) = pending_approval(&f).await;
+        assert_eq!(decide(&f, &attempt, &pending, ApprovalDecision::AcceptForSession).await, ControlStatus::Accepted);
+        pending.subject
+    };
+    let within = std::time::Duration::from_secs(30);
+    let (outcome, subject) = tokio::time::timeout(within, async { tokio::join!(call, accept) }).await.expect("the child writes once accepted");
+    let outcome = outcome.unwrap();
+
+    assert_eq!((outcome.status, outcome.text.as_deref()), (CallStatus::Completed, Some("written")));
+    let ledger = f.harness.ledger();
+    let child = ledger.current(&outcome.run).unwrap().unwrap();
+    assert_eq!((child.scope.parent.as_ref(), child.root_session()), (None, "parent"));
+    assert!(ledger.session_consents("parent", &subject).unwrap());
+    assert!(!ledger.session_consents(&outcome.session, &subject).unwrap());
 }
 
 /// A child call runs within its parent's mode: one that asks for a wider

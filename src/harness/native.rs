@@ -136,7 +136,7 @@ impl NativeAttempt {
         // What the owner accepted for the rest of the session runs on its
         // pinned target without asking again; a child call asks under the
         // session at the root of its chain.
-        let consented = ask && self.ledger.session_consents(&self.ledger.consent_session(&record)?, &subject)?;
+        let consented = ask && self.ledger.session_consents(record.root_session(), &subject)?;
         let consent = Consent { session: consented, ..self.consent };
         if builtin_gate(&tool.effect, &self.grant.mode, consent) == Gate::Allow {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest, child.as_ref()))
