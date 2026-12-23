@@ -19,7 +19,7 @@ pub(crate) use builtin::BuiltinDriver;
 pub use coordinator::AttemptCoordinator;
 pub(crate) use driver::{Drivers, HarnessDriver};
 pub(crate) use drivers::{ClaudeSdkDriver, CodexDriver, CodexInstall};
-pub(crate) use coordinator::TurnRequest;
+pub(crate) use coordinator::{TurnParent, TurnRequest};
 pub use routing::{Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision};
 
 #[cfg(test)]

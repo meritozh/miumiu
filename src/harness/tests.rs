@@ -207,6 +207,34 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
 }
 
+/// An attempt works beside the leases of the attempts whose agent calls it
+/// runs for, up the chain: each waits for its call. Every other lease in
+/// the workspace still refuses it: another session's, and a sibling call
+/// of the same parent left in doubt.
+#[test]
+fn a_child_attempt_works_beside_its_callers_leases_only() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ws = env.ws("shared");
+    let writes = || scope_ws(Some(&ws), false);
+    let called_by = |parent: &super::ledger::AttemptKey| AttemptScope { parent: Some(parent.clone()), ..writes() };
+    let refused = |run: &str, scope: AttemptScope| {
+        let error = ledger.dispatch(&run_ctx(run, run), None, decision_builtin(), scope).unwrap_err();
+        let conflict = error.downcast_ref::<LeaseConflict>().expect("a lease refuses it");
+        (conflict.reason, conflict.owner.clone())
+    };
+
+    let parent = ledger.dispatch(&run_ctx("parent", "parent"), None, decision_builtin(), writes()).unwrap();
+    assert_eq!(refused("elsewhere", writes()), ("workspace_busy", parent.key.clone()));
+    let child = ledger.dispatch(&run_ctx("child", "child"), None, decision_builtin(), called_by(&parent.key)).unwrap();
+    let grandchild = ledger.dispatch(&run_ctx("grandchild", "grandchild"), None, decision_builtin(), called_by(&child.key)).unwrap();
+    ledger.finish(&grandchild.key, AttemptPhase::Failed, AttemptReport::error("done")).unwrap();
+
+    let doubt = ledger.finish(&child.key, AttemptPhase::NeedsReconciliation, AttemptReport::error("lost")).unwrap();
+    assert_eq!(doubt.phase, AttemptPhase::NeedsReconciliation);
+    assert_eq!(refused("sibling", called_by(&parent.key)), ("workspace_busy", child.key.clone()));
+}
+
 /// The owner answers an approval with a decision, and the attempt keeps the
 /// answer with what was asked. Accepting for the session also keeps the
 /// owner's consent to the subject for the session; cancelling declines and
@@ -2964,6 +2992,7 @@ fn child_call(f: &ChatSessions, parent: &RunContext, mode: EffectiveMode, key: &
             key: key.into(),
             parent: CallParent {
                 run: parent.clone(),
+                attempt: None,
                 mode,
                 features: Arc::new(crate::features::standard_snapshot()),
                 workspace: Some(f._dir.path().join("workspace")),
@@ -3045,9 +3074,7 @@ async fn a_child_call_runs_within_its_parents_mode() {
 /// record of the call, its own tool calls checked against that record, and
 /// the parent gets the child's answer with the child's ids. Chat attempts
 /// still hide `delegate` (H-line step 20), so the test registers the same
-/// tool under another name. The parent runs in plan, so parent and child
-/// share the workspace; a child that may write waits for its parent's lease
-/// until step 16 lets an attempt's own children through.
+/// tool under another name (`delegate_now`).
 #[tokio::test]
 async fn a_delegate_call_runs_its_task_as_a_child_call() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
@@ -3059,11 +3086,7 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
         vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let f = chat_sessions(Arc::new(model.clone())).await;
-    let calls = crate::runtime::agent_call::AgentCalls::default();
-    calls.bind(&f.sessions);
-    let mut delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(calls, "Answer the one task.".into());
-    delegate.name = "delegate_now".into();
-    let _delegate = f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, delegate).unwrap();
+    let _delegate = delegate_now(&f);
     let session = f.sessions.try_create_session("delegating").await.unwrap();
     let parts = vec![ChatContentPart::text(ASKED)];
     let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
@@ -3111,6 +3134,77 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
     let task = f.context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
     assert_eq!(task.sources, vec![call]);
     assert_eq!(f.sessions.session_count().await, 1);
+}
+
+/// The `delegate` tool under the name `delegate_now`, which chat attempts
+/// do not hide (they hide `delegate` until H-line step 20), its children
+/// running under the instructions "Answer the one task.".
+fn delegate_now(f: &ChatSessions) -> crate::tools::registry::ToolRegistration {
+    let calls = crate::runtime::agent_call::AgentCalls::default();
+    calls.bind(&f.sessions);
+    let mut delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(calls, "Answer the one task.".into());
+    delegate.name = "delegate_now".into();
+    f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, delegate).unwrap()
+}
+
+/// The result of the last tool call `request` shows its model, as the JSON
+/// the turn recorded.
+fn last_tool_result(request: &miumiu_contracts::model::ModelRequest) -> serde_json::Value {
+    use miumiu_contracts::model::{ModelMessage, ToolResultContent, UserContent};
+    let text = request.messages.iter().rev().find_map(|m| match m {
+        ModelMessage::User { content } => content.iter().rev().find_map(|c| match c {
+            UserContent::ToolResult { content, .. } => match content.first() {
+                Some(ToolResultContent::Text { text }) => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        }),
+        _ => None,
+    });
+    serde_json::from_str(&text.expect("the request shows a tool's result")).unwrap()
+}
+
+/// Asks `asked` in a new chat session `session` under `selection`, giving
+/// the turn 30 seconds; returns the turn's run id with how it ended.
+async fn ask_in(f: &ChatSessions, session: &str, asked: &str, selection: HarnessSelection) -> (String, anyhow::Result<()>) {
+    let session = f.sessions.try_create_session(session).await.unwrap();
+    let parts = vec![ChatContentPart::text(asked)];
+    let mut prepared = session.prepare_turn_with_attachments(asked, parts.clone(), Vec::new());
+    prepared.bind_harness(selection);
+    let run = prepared.run_context().run_id.clone();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(30), Box::pin(session.run_test_prepared(prepared, parts)))
+        .await
+        .expect("the turn ends");
+    (run, ended)
+}
+
+/// A child that may write runs beside its parent that may write in the same
+/// workspace: the parent waits for the call, so the two never write at
+/// once. The child's attempt names its parent's.
+#[tokio::test]
+async fn a_writing_child_runs_beside_its_writing_parent() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let write = serde_json::json!({"path": "child.txt", "content": "from the child"});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "write it down"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("child-write", "write", write), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("written"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let _delegate = delegate_now(&f);
+    let (parent_run, ended) = ask_in(&f, "writing", "have it written", HarnessSelection::default()).await;
+    ended.unwrap();
+
+    let returned = last_tool_result(&model.requests()[3]);
+    assert_eq!((returned["result"]["status"].as_str(), returned["result"]["output"].as_str()), (Some("completed"), Some("written")), "{returned}");
+    assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("child.txt")).unwrap(), "from the child");
+    let parent = f.harness.ledger().current(&parent_run).unwrap().unwrap();
+    let child_run = returned["result"]["childRunId"].as_str().unwrap();
+    let child = f.harness.ledger().current(child_run).unwrap().unwrap();
+    assert_eq!((parent.scope.mode.interaction, child.scope.mode.interaction), (InteractionMode::Default, InteractionMode::Default));
+    assert_eq!((parent.phase, child.phase), (AttemptPhase::Settled, AttemptPhase::Settled));
+    assert_eq!(child.scope.parent, Some(parent.key));
 }
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn

@@ -57,6 +57,7 @@ impl ToolHandler for DelegateToolHandler {
         let record = context.call_record.clone().ok_or_else(|| not_called("in a turn that records its calls"))?;
         let parent = CallParent {
             run: attempt.turn.run.clone(),
+            attempt: Some(attempt.attempt.key.clone()),
             mode: attempt.attempt.grant.mode,
             features: attempt.attempt.features.clone(),
             workspace: attempt.attempt.grant.workspace.clone(),

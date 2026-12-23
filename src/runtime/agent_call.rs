@@ -13,7 +13,7 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
 use crate::runtime::conversation::{ConversationEvent, ConversationStatus, ConversationTurnRecord};
 use crate::runtime::run::{RunContext, RunGuard, RunKind, RunPhase, RunRecord, RunStatus};
-use miumiu_contracts::harness::ChildCall;
+use miumiu_contracts::harness::{AttemptKey, ChildCall};
 use miumiu_contracts::permission::EffectiveMode;
 use mmdb::context::RecordPin;
 
@@ -69,6 +69,10 @@ pub(crate) struct ChildRequest {
 /// The attempt that makes a child call, as far as the child depends on it.
 pub(crate) struct CallParent {
     pub run: RunContext,
+    /// The attempt itself, which waits for the call, so the child's
+    /// attempts work beside its workspace lease; none when no attempt makes
+    /// the call.
+    pub attempt: Option<AttemptKey>,
     /// The mode it runs at, which the child runs within.
     pub mode: EffectiveMode,
     /// The features it runs with; the child gets them less delegation, so
@@ -164,7 +168,7 @@ enum Opening {
     Round(RoundSpec),
     /// A child call: in its parent's workspace and within its parent's mode,
     /// in its own fresh session, its task sourced from `sources`.
-    Child { workspace: Option<PathBuf>, parent_mode: EffectiveMode, sources: Vec<RecordPin> },
+    Child { workspace: Option<PathBuf>, parent: crate::harness::TurnParent, sources: Vec<RecordPin> },
 }
 
 impl SessionRuntime {
@@ -278,7 +282,11 @@ impl SessionRuntime {
         };
         let input = TurnExecutionInput {
             selection,
-            opening: Opening::Child { workspace: parent.workspace, parent_mode: parent.mode, sources },
+            opening: Opening::Child {
+                workspace: parent.workspace,
+                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt },
+                sources,
+            },
             model_parts: task.clone(),
             canonical_user_parts: task,
             initial_turn,
@@ -505,8 +513,8 @@ impl SessionRuntime {
 
         let model_context = run.begin_step(RunPhase::AgentLoop)?;
         let chat = matches!(opening, Opening::Chat { .. });
-        let parent_mode = match &opening {
-            Opening::Child { parent_mode, .. } => Some(*parent_mode),
+        let parent = match &opening {
+            Opening::Child { parent, .. } => Some(parent.clone()),
             Opening::Chat { .. } | Opening::Round(_) => None,
         };
         let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
@@ -524,7 +532,7 @@ impl SessionRuntime {
                 prefixes,
                 recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
                 round,
-                parent_mode,
+                parent,
             })
             .await;
         let (turn, terminal) = context.projected_turn().await;

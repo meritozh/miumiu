@@ -70,6 +70,7 @@ impl AttemptScope {
         standing_orders_digest: Option<String>,
     ) -> Result<()> {
         self.run = Some(req.run.clone());
+        self.parent = req.parent.as_ref().and_then(|p| p.attempt.clone());
         self.restart = RestartPolicy {
             in_process: driver.in_process,
             observable: driver.observable,

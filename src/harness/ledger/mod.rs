@@ -102,6 +102,9 @@ pub enum AttemptEffects {
 #[serde(default)]
 pub struct AttemptScope {
     pub run: Option<RunContext>,
+    /// The attempt whose agent call the attempt runs for, if any: it waits
+    /// for the call, so the attempt works beside its workspace lease.
+    pub parent: Option<AttemptKey>,
     /// The mode the attempt runs at; a successor runs at no wider one.
     pub mode: EffectiveMode,
     pub restart: RestartPolicy,
@@ -444,7 +447,14 @@ pub(super) struct Lease {
     /// attempt that only reads.
     shares_workspace: bool,
     workspace: Option<PathBuf>,
+    /// The attempt whose agent call the attempt runs for (`AttemptScope::parent`).
+    #[serde(default)]
+    parent: Option<AttemptKey>,
 }
+
+/// How many attempts a chain of agent calls may nest, as `RuntimeStore`
+/// bounds its chain of child sessions.
+const MAX_CALL_DEPTH: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 struct Action {
@@ -670,6 +680,11 @@ impl Transaction<'_> {
         Ok(())
     }
 
+    /// Takes the session and workspace lease of the attempt `key`, which
+    /// runs in `scope`. A lease of another attempt in the same session, or
+    /// of one that may write where it works, refuses it; the leases of the
+    /// attempts whose agent calls it runs for do not: each waits for the
+    /// call, so the two never work at once.
     fn acquire_lease(&mut self, key: &AttemptKey, scope: &AttemptScope) -> Result<()> {
         let next = Lease {
             key: key.clone(),
@@ -684,7 +699,9 @@ impl Transaction<'_> {
                     Ok(path)
                 })
                 .transpose()?,
+            parent: scope.parent.clone(),
         };
+        let callers = self.ledger.leased_callers(next.parent.as_ref())?;
         let revision = self.ledger.state.get(NS, LEASE_GATE)?.map_or(0, |r| r.revision);
         let mut after = None;
         loop {
@@ -698,6 +715,9 @@ impl Transaction<'_> {
                         NS,
                         StateMutation::Delete { key: item.key, expected_revision: Some(item.revision) },
                     ));
+                    continue;
+                }
+                if callers.contains(&active.key) {
                     continue;
                 }
                 let reason = if active.session_id == next.session_id {
@@ -775,6 +795,24 @@ impl AttemptLedger {
 
     fn guards(&self) -> Result<&dyn RoundGuards> {
         self.guards.as_deref().context("Work owner unavailable")
+    }
+
+    /// The attempts up the chain of agent calls from `parent` that still
+    /// hold their leases: `parent`, the attempt whose call it runs for, and
+    /// so on, up to the first that runs for none or holds no lease.
+    fn leased_callers(&self, parent: Option<&AttemptKey>) -> Result<Vec<AttemptKey>> {
+        let mut callers = Vec::new();
+        let mut next = parent.cloned();
+        while let Some(key) = next {
+            ensure!(callers.len() < MAX_CALL_DEPTH, "agent calls nest too deep");
+            let Some((lease, _)) = get::<Lease>(&self.state, &format!("open/{}", key.attempt_id))? else {
+                break;
+            };
+            ensure!(lease.key == key, "open attempt index conflict");
+            next = lease.parent;
+            callers.push(key);
+        }
+        Ok(callers)
     }
 
     pub(crate) fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
