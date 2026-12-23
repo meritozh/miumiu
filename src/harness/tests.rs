@@ -235,6 +235,36 @@ fn a_child_attempt_works_beside_its_callers_leases_only() {
     assert_eq!(refused("sibling", called_by(&parent.key)), ("workspace_busy", child.key.clone()));
 }
 
+/// What an agent call spent is charged to the attempt whose action made
+/// it, once: the same charge made again changes nothing, another for the
+/// same action is refused, and an action that makes no call takes none.
+/// The run's spend counts the charges with the attempt's own; an unknown
+/// charge leaves its count unknown.
+#[test]
+fn a_childs_spend_is_charged_to_its_parents_action_once() {
+    use super::ledger::Spend;
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    // As a turn's first attempt inherits: nothing spent before it.
+    let scope = AttemptScope { prior: Spend::zero(), ..scope_ws(None, false) };
+    let a = ledger.dispatch(&run_ctx("charged", "charged"), None, decision_builtin(), scope).unwrap();
+    let a = ledger.accepted(&a.key, None).unwrap();
+    for (id, child) in [("call-1", true), ("call-2", true), ("write-1", false)] {
+        let call = child.then(|| miumiu_contracts::harness::ChildCall::of("charged", id));
+        ledger.action_started(&a.key, id, "digest", call.as_ref()).unwrap();
+    }
+    let spend = Spend { calls: Some(3), tokens: Some(400) };
+    ledger.record_child_spend(&a.key, "call-1", spend).unwrap();
+    ledger.record_child_spend(&a.key, "call-1", spend).unwrap();
+    assert!(ledger.record_child_spend(&a.key, "call-1", Spend { calls: Some(1), tokens: Some(1) }).is_err());
+    assert!(ledger.record_child_spend(&a.key, "write-1", spend).is_err());
+    assert_eq!(ledger.current("charged").unwrap().unwrap().child_spend, spend);
+    assert_eq!(ledger.run_spend("charged").unwrap(), spend);
+
+    ledger.record_child_spend(&a.key, "call-2", Spend { calls: Some(1), tokens: None }).unwrap();
+    assert_eq!(ledger.run_spend("charged").unwrap(), Spend { calls: Some(4), tokens: None });
+}
+
 /// The owner's acceptance for the session of a request a child call's
 /// attempt made is kept under the session at the root of the call's chain,
 /// the session the owner answered in, not under the child's own session.
