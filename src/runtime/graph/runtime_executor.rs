@@ -192,6 +192,7 @@ impl RuntimeGraphExecutor {
                 ..Default::default()
             },
             stop: node_stop(),
+            round: None,
         };
         let call = AgentCall {
             session: CallSession::Child(ChildRequest {

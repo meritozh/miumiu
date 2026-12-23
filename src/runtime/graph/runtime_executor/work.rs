@@ -1,28 +1,27 @@
 //! Executes graph leaves with the tool instances and live lease captured by
 //! the owning worker. No global registry fallback or implicit memory recall.
 //! Each tool leaf passes the gate of the round's attempt first; a delegated
-//! step runs only tools that gate lets through unasked.
+//! step is an agent call under the round's attempt, which passes the gate
+//! of its own attempt.
 use super::*;
-use crate::agent::core::Agent;
-use crate::agent::types::AgentConfig;
-use crate::runtime::conversation::ConversationStatus;
-use crate::harness::{
-    native::{DispatchAttempt, NativeAttempt},
-    permission::{builtin_gate, Gate},
-};
+use crate::harness::{native::{DispatchAttempt, NativeAttempt}, round::RoundStep};
 use crate::runtime::execution::{ExecutionHandle, ModelCallKind};
-use crate::runtime::graph::{binding::stable_hash, model::GraphNode};
+use crate::runtime::graph::{binding::stable_hash, model::{GraphNode, RoundAttempt}};
 
 pub(crate) struct WorkNodeExecutor {
-    pub context: Arc<crate::runtime::context::ContextCoordinator>,
+    /// What a delegated step depends on: the round's guard sources.
     pub sources: Vec<mmdb::context::RecordPin>,
-    pub registry: Arc<ToolRegistry>,
     pub router: Arc<LlmRouter>,
     pub tools: ToolSetSnapshot,
     pub lease: ExecutionHandle,
     /// The attempt of the round whose tool call drives the graph: a leaf's
     /// approval, intent and receipt go on it.
     pub attempt: DispatchAttempt,
+    /// The round attempt the graph's owner records as driving it, with the
+    /// narrowest mode its rounds ran at: a delegated step is its child call.
+    pub round: RoundAttempt,
+    /// How a delegated step makes its agent call.
+    pub calls: AgentCalls,
 }
 
 #[async_trait]
@@ -97,63 +96,39 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                 let value = finish_restricted_agent_response(response, output_schema.as_ref(), true)?;
                 bounded_output(value, EffectClass::Pure)
             }
-            NodeKind::Agent { prompt: task, .. } => {
-                // The delegated step runs its lease's tools, which the round
-                // may not see, in a turn of its own, past no gate and with
-                // nobody to ask, so it may hold only tools the round's mode
-                // runs unasked.
-                let at = &self.attempt.attempt;
-                if let Some(tool) = self
-                    .registry
-                    .execution_snapshot(&self.lease)
-                    .list_tools()
-                    .into_iter()
-                    .find(|t| builtin_gate(&t.effect, &at.grant.mode, at.consent) != Gate::Allow)
-                {
-                    return Err(reject(anyhow::anyhow!(
-                        "a delegated step cannot ask its owner, and this round asks before {}; run it as a work_graph step",
-                        tool.name
-                    )));
+            NodeKind::Agent { prompt: task, selection } => {
+                if selection.workspace.is_some() {
+                    return Err(NodeExecutionFailure::permanent(
+                        "work_step_workspace",
+                        "a delegated Work step runs in its Work's checkout and cannot name a workspace",
+                    ));
                 }
-                let config = AgentConfig {
-                    execution: Some(self.lease.clone()),
-                    feature_scope: self.lease.scope(),
-                    feature_snapshot: self.lease.features().clone(),
-                    system_prompt: "Complete this single delegated step with only the granted tools. Return your result and exact evidence references to the parent worker.".into(),
-                    run_budget: AgentRunBudget {
+                let at = &self.attempt.attempt;
+                let parent = CallParent {
+                    run: self.lease.run().clone(),
+                    attempt: Some(self.round.attempt.clone()),
+                    mode: self.round.mode,
+                    features: self.lease.features().clone(),
+                    workspace: at.grant.workspace.clone(),
+                    budget: AgentRunBudget {
                         max_model_iterations: std::num::NonZeroUsize::new(8),
                         ..Default::default()
                     },
-                    ..Default::default()
+                    stop: node_stop(),
+                    round: Some(RoundStep { lease: self.lease.clone(), standing_shell: at.consent.round_shell }),
                 };
-                let turn = run_durable_subagent_turn(
-                    self.router.clone(),
-                    self.registry.clone(),
-                    config,
-                    task,
-                    DurableTurnMode::WorkChild {
-                        context: &self.context,
-                        lease: &self.lease,
+                let call = AgentCall {
+                    session: CallSession::Child(ChildRequest {
+                        key: req.execution_id.clone(),
+                        parent,
+                        instructions: "Complete this single delegated step with only the granted tools. Return your result and exact evidence references to the parent worker.".into(),
                         sources: self.sources.clone(),
-                    },
-                    true,
-                )
-                .await
-                .map_err(|error| match error {
-                    DurableTurnError::Preflight(e) => reject(e),
-                    DurableTurnError::PostDispatch { error, projection: true, .. } => {
-                        NodeExecutionFailure::effect_unknown("child_projection", error.to_string())
-                    }
-                    DurableTurnError::PostDispatch { error, dispatched_tools: true, .. } => {
-                        NodeExecutionFailure::effect_unknown("delegate_interrupted", error.to_string())
-                    }
-                    DurableTurnError::PostDispatch { error, .. } => {
-                        NodeExecutionFailure::permanent("delegate_before_tools", error.to_string())
-                    }
-                })?;
-                let mut result = bounded_output(json!({ "text": turn.text.unwrap_or_default() }), req.node.effect_class)?;
-                result.context_sources = turn.context_sources;
-                Ok(result)
+                    }),
+                    selection: HarnessSelection::from_call(selection),
+                    task: vec![ChatContentPart::text(task)],
+                    round: None,
+                };
+                bounded_output(child_node_output(self.calls.call(call).await)?, req.node.effect_class)
             }
             _ => Err(reject(anyhow::anyhow!("node has no work-scoped execution adapter"))),
         }
@@ -208,151 +183,5 @@ impl Drop for AdmittedLeaf {
                 tracing::warn!(action = %id, %error, "a dropped graph leaf left its intent open");
             }
         }
-    }
-}
-
-pub(crate) enum DurableTurnMode<'a> {
-    WorkChild {
-        context: &'a Arc<ContextCoordinator>,
-        lease: &'a ExecutionHandle,
-        sources: Vec<RecordPin>,
-    },
-}
-
-pub(crate) struct DurableTurnOutput {
-    pub text: Option<String>,
-    pub context_sources: Vec<RecordPin>,
-}
-
-pub(crate) enum DurableTurnError {
-    Preflight(anyhow::Error),
-    PostDispatch {
-        error: anyhow::Error,
-        dispatched_tools: bool,
-        projection: bool,
-    },
-}
-
-impl From<DurableTurnError> for anyhow::Error {
-    fn from(value: DurableTurnError) -> Self {
-        match value {
-            DurableTurnError::Preflight(e) | DurableTurnError::PostDispatch { error: e, .. } => e,
-        }
-    }
-}
-
-pub(crate) async fn run_durable_subagent_turn(
-    router: Arc<LlmRouter>,
-    registry: Arc<ToolRegistry>,
-    config: AgentConfig,
-    prompt: &str,
-    mode: DurableTurnMode<'_>,
-    require_nonempty: bool,
-) -> Result<DurableTurnOutput, DurableTurnError> {
-    let agent = Agent::new(router, registry, config);
-    let mut rx = agent.subscribe();
-    let mut delta_text = String::new();
-
-    let durable_setup = match mode {
-        DurableTurnMode::WorkChild { context, lease, sources } => {
-            let parts = vec![ChatContentPart::text(prompt)];
-            let turn = match context.begin_work_child(lease, prompt, sources).await {
-                Ok(turn) => turn,
-                Err(error) => {
-                    close_failed_turn(context, lease.run(), &error).await;
-                    return Err(DurableTurnError::Preflight(error));
-                }
-            };
-            (context, turn, lease.run().clone(), parts, Vec::new())
-        }
-    };
-
-    let context_sources;
-    {
-        let (context, turn, run, parts, prefixes) = durable_setup;
-        if let Err(error) = agent
-            .prompt_turn(crate::agent::core::TurnInput {
-                canonical_parts: parts,
-                ephemeral_prefixes: prefixes,
-                run_context: Some(run.clone()),
-                context: Some(turn.clone()),
-                ..Default::default()
-            })
-            .await
-        {
-            close_failed_turn(context, &run, &error).await;
-            return Err(DurableTurnError::PostDispatch {
-                error,
-                dispatched_tools: turn.has_dispatched_tools().await,
-                projection: false,
-            });
-        }
-        context_sources = turn.context_sources().await;
-        let (completed, terminal) = turn.projected_turn().await;
-        let usage = match terminal {
-            Some(crate::runtime::conversation::ConversationEvent::TurnCompleted { usage, .. }) => usage,
-            _ => None,
-        };
-        let recorded = async {
-            let outcome = crate::runtime::context::turn_outcome(
-                ConversationStatus::Completed,
-                None,
-                usage.as_ref(),
-                completed.elapsed_ms,
-            )?;
-            context.close_turn(&run, outcome, None).await
-        }
-        .await;
-        recorded.map_err(|error| DurableTurnError::PostDispatch {
-            error,
-            dispatched_tools: false,
-            projection: true,
-        })?;
-    }
-
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            AgentEvent::TextDelta { delta } => delta_text.push_str(&delta),
-            AgentEvent::Done { .. } | AgentEvent::Error { .. } => break,
-            _ => {}
-        }
-    }
-    let message_text = agent
-        .messages()
-        .await
-        .into_iter()
-        .rev()
-        .find(|m| m.role() == "assistant")
-        .map(|m| m.text_for_storage())
-        .or_else(|| (!delta_text.is_empty()).then_some(delta_text));
-    if require_nonempty && message_text.as_deref().is_none_or(|t| t.trim().is_empty()) {
-        return Err(DurableTurnError::PostDispatch {
-            error: anyhow::anyhow!("delegate finished without an answer"),
-            dispatched_tools: false,
-            projection: false,
-        });
-    }
-    Ok(DurableTurnOutput {
-        text: message_text,
-        context_sources,
-    })
-}
-
-/// Ends a child run's turn after its agent loop stopped with `error`. Reporting
-/// that error matters more than this write; if the write fails as well, startup
-/// recovery closes the turn as interrupted.
-async fn close_failed_turn(context: &ContextCoordinator, run: &RunContext, error: &anyhow::Error) {
-    let closed = async {
-        let outcome = crate::runtime::context::turn_outcome(
-            ConversationStatus::Failed,
-            Some(&error.to_string()),
-            None,
-            None,
-        )?;
-        context.close_turn(run, outcome, None).await
-    }
-    .await;
-    if let Err(close) = closed {
-        tracing::warn!(run_id = %run.run_id, error = %close, "child turn stays open until startup recovery");
     }
 }

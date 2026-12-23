@@ -75,6 +75,13 @@ where
 }
 /// The attempt ledger a test shares between the harness and Work, with Work's
 /// round guards, as the composition root builds it.
+/// A round attempt of the run `run` that drives a Work graph a test makes
+/// by hand.
+fn round_attempt(run: &str) -> crate::runtime::graph::model::RoundAttempt {
+    let attempt = miumiu_contracts::harness::AttemptKey { run_id: run.into(), attempt_id: format!("{run}-attempt"), fence: 1 };
+    crate::runtime::graph::model::RoundAttempt { attempt, mode: Default::default() }
+}
+
 pub(super) fn ledger(f: &Fixture) -> crate::harness::ledger::AttemptLedger {
     crate::harness::ledger::AttemptLedger::new(f.runtime.shared_state(), Some(Arc::new(crate::work::WorkGuards)))
 }
@@ -134,11 +141,17 @@ where
     harness.restore(&context, Some(rounds)).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
-    crate::runtime::chat_runtime::SessionRuntime::new(
+    let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
         builder,
         crate::runtime::chat_runtime::SessionRuntimeDependencies { harness, store: f.runtime.clone(), context, topics, topic_router, run_engine: runs, prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()) },
         4,
-    )
+    );
+    // A delegated step's agent call runs through these sessions, as the
+    // composition root binds it.
+    if let Some(services) = work.graph_services.get() {
+        services.calls.bind(&sessions);
+    }
+    sessions
 }
 
 #[test]
@@ -677,15 +690,19 @@ async fn child_lease_shares_limits_and_revocation() {
     assert!(!tools.execute("project_read", &json!({}), &call).await.success && calls.load(Ordering::SeqCst) == 1);
 }
 
-/// A round that calls Work's `delegate` tool runs the task as a child graph:
-/// the child's step is a turn in the Work session under the child lease, the
-/// model gets the task under Work's delegation instructions, and the round
-/// gets the turn's text back once the child completes.
+/// A round that calls Work's `delegate` tool runs the task as a child graph
+/// whose one agent node is a child call of the round's attempt: the call
+/// runs in a child session under the Work session, keyed by the node's
+/// execution, which names it; it runs within the round's mode and beside
+/// its lease, its task sourced from the round's guard sources, under
+/// Work's delegation instructions. Its model call goes through the Work's
+/// lease, so the Work counts it. The graph's owner records the round
+/// attempt that drives it, and the round gets the child's answer back.
 #[cfg(feature = "feature-delegate")]
 #[tokio::test]
 async fn a_round_delegates_a_task_through_a_child_graph() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
-    use crate::runtime::graph::{model::GraphRunStatus, GraphStore};
+    use crate::runtime::graph::{model::{GraphRunStatus, RoundAttempt}, GraphStore};
     let mut f = Fixture::new();
     // Work offers its orchestration tools only on a host that grants them.
     let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
@@ -701,7 +718,7 @@ async fn a_round_delegates_a_task_through_a_child_graph() {
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let registry = Arc::new(ToolRegistry::new());
     let work = f.work_runtime();
-    work.install_graph_services(context.clone(), registry.clone(), router(model.clone()));
+    work.install_graph_services(router(model.clone()), Default::default());
     let mut user = f.user("delegate one task");
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
@@ -711,13 +728,15 @@ async fn a_round_delegates_a_task_through_a_child_graph() {
     let grants = crate::work::tools::assemble(&work, &input, &f.view(id).spec.definition).unwrap();
     assert!(grants.iter().any(|g| g.tool.name == "delegate"));
     let start = claim(&f, &registry, input.clone(), grants);
-    let sessions = sessions(&f, &work, context, registry, ledger(&f), model.clone()).await;
+    let ledger = ledger(&f);
+    let sessions = sessions(&f, &work, context.clone(), registry, ledger.clone(), model.clone()).await;
     tokio::time::timeout(std::time::Duration::from_secs(30), sessions.run_work(start))
         .await
         .expect("the delegated child completes without a decision")
         .unwrap();
 
     let requests = model.requests();
+    assert_eq!(requests.len(), 3);
     let delegated = requests
         .iter()
         .find(|r| r.system.as_deref().unwrap_or_default().contains("Complete this single delegated step with only the granted tools."))
@@ -727,9 +746,22 @@ async fn a_round_delegates_a_task_through_a_child_graph() {
     let children = store.work_children(id, input.run.work.unwrap().cycle_no).unwrap();
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].status, GraphRunStatus::Completed);
-    assert_eq!(children[0].work_owner.as_ref().map(|o| o.mode), Some(WorkOrchestration::Delegate));
-    let answered = Some(json!({"text": "delegated answer"}));
-    assert!(store.list_node_executions(&children[0].run_id).unwrap().iter().any(|e| e.value.output == answered));
+    let executions = store.list_node_executions(&children[0].run_id).unwrap();
+    let execution = &executions.iter().find(|e| e.value.output == Some(json!({"text": "delegated answer"}))).expect("the node took the child's answer").value;
+    let child = miumiu_contracts::harness::ChildCall::of(&children[0].run_id, &execution.execution_id);
+    assert_eq!(execution.child, Some(child.clone()), "the execution names the call it made");
+
+    let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+    let owner = children[0].work_owner.as_ref().unwrap();
+    assert_eq!(owner.mode, WorkOrchestration::Delegate);
+    assert_eq!(owner.round, RoundAttempt { attempt: round.key.clone(), mode: round.scope.mode }, "the owner records the round attempt that drove the graph");
+    let attempt = ledger.current(&child.run).unwrap().expect("the child ran in its child run");
+    assert_eq!(attempt.phase, crate::harness::ledger::AttemptPhase::Settled);
+    assert_eq!((attempt.scope.parent.as_ref(), attempt.scope.mode.runtime), (Some(&round.key), round.scope.mode.runtime));
+    assert_eq!(f.runtime.root_session(&child.session), input.run.session_id, "the owner answers it in the Work session");
+    let task = context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
+    assert_eq!(task.sources, input.guard_sources());
+    assert_eq!(f.view(id).usage.model_calls, 3, "the child's model call goes through the Work's lease");
     assert!(serde_json::to_string(&requests.last().unwrap().messages).unwrap().contains("delegated answer"));
 }
 
@@ -753,6 +785,7 @@ async fn child_graph_creation_replay_and_plan_revision() {
         invocation_id: "call-a".into(), tools: BTreeSet::new(), mode: WorkOrchestration::Graph,
         spec_revision: input.spec_revision, control_revision: input.control_revision,
         environment_id: input.environment_id.clone(), request_digest: "initial".into(),
+        round: round_attempt(&input.run.run_id),
     };
     struct NoDispatch;
     #[async_trait::async_trait]
@@ -808,6 +841,7 @@ async fn child_graph_creation_replay_and_plan_revision() {
         invocation_id: "review".into(), request_digest: "review".into(), binding: r_input.run.work.unwrap(), root_run_id: r_input.run.run_id.clone(),
         tool_roles: Some(Default::default()), tools: BTreeSet::new(), mode: WorkOrchestration::Graph,
         spec_revision: r_input.spec_revision, control_revision: r_input.control_revision, environment_id: r_input.environment_id.clone(),
+        round: round_attempt(&r_input.run.run_id),
     };
     let graph = |leaf: &str| serde_json::from_value::<GraphDefinition>(json!({"graphId":"g","entryNodeId":"prefix","terminalNodeIds":[leaf],"nodes":[{"nodeId":"prefix","kind":"restrictedAgent","prompt":"check","effectClass":"pure","outputSchema":{"type":"object"}},{"nodeId":leaf,"kind":"restrictedAgent","prompt":"compare","effectClass":"pure","outputSchema":{"type":"object"}}],"edges":[{"edgeId":"next","fromNodeId":"prefix","toNodeId":leaf}]})).unwrap();
     let planner = Arc::new(Planner { inputs: Default::default(), graph: graph("bad"), replacement: graph("fixed") });

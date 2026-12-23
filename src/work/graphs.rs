@@ -11,7 +11,7 @@ use crate::{
             GraphEngine, GraphRunRequest, GraphStore, LlmGraphPlanner, ToolContract,
         },
     },
-    tools::{registry::ToolRegistry, types::*},
+    tools::types::*,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,16 +19,15 @@ use std::{collections::BTreeSet, sync::Arc};
 
 pub(super) struct GraphServices {
     pub(super) tasks: tokio_util::task::TaskTracker,
-    context: Arc<crate::runtime::context::ContextCoordinator>,
-    registry: Arc<ToolRegistry>,
     router: Arc<LlmRouter>,
+    /// How a delegated step makes its agent call.
+    pub(super) calls: crate::runtime::agent_call::AgentCalls,
 }
 impl WorkRuntime {
     pub(crate) fn install_graph_services(
         &self,
-        context: Arc<crate::runtime::context::ContextCoordinator>,
-        registry: Arc<ToolRegistry>,
         router: Arc<LlmRouter>,
+        calls: crate::runtime::agent_call::AgentCalls,
     ) {
         let tasks = tokio_util::task::TaskTracker::new();
         // close only affects the wait predicate. The work driver stops admission
@@ -36,12 +35,7 @@ impl WorkRuntime {
         tasks.close();
         assert!(
             self.graph_services
-                .set(GraphServices {
-                    tasks,
-                    context,
-                    registry,
-                    router,
-                })
+                .set(GraphServices { tasks, router, calls })
                 .is_ok(),
             "duplicate graph services"
         );
@@ -182,12 +176,17 @@ impl ChildRequest {
 }
 
 impl ChildTool {
+    /// Opens the graph `id` under a lease for `tools`, driven by the round
+    /// attempt `round` (the owner records it): its leaves pass the gate of
+    /// the attempt that dispatched `ctx`, and its delegated steps are child
+    /// calls under `round`.
     fn open_child(
         &self,
         id: &str,
         tools: &BTreeSet<String>,
         root: &ExecutionHandle,
         ctx: &ToolInvocationContext,
+        round: RoundAttempt,
     ) -> anyhow::Result<(ExecutionHandle, GraphEngine, Vec<ToolContract>)> {
         let child = root.child(id, tools).map_err(NoToolEffect::new)?;
         let snapshot = ctx
@@ -195,9 +194,7 @@ impl ChildTool {
             .ok_or_else(|| anyhow::anyhow!("missing parent tool instances"))?
             .for_child(child.clone())?;
         let contracts = tool_set_contracts(&snapshot)?;
-        let attempt = ctx.attempt.clone().ok_or_else(|| {
-            NoToolEffect::new(anyhow::anyhow!("a Work graph runs only in its round's attempt"))
-        })?;
+        let attempt = driving_attempt(ctx)?;
         let services = self
             .runtime
             .graph_services
@@ -210,13 +207,13 @@ impl ChildTool {
         let engine = GraphEngine::new(
             GraphStore::new(self.runtime.runtime.clone()),
             Arc::new(WorkNodeExecutor {
-                context: services.context.clone(),
                 sources: self.input.guard_sources(),
-                registry: services.registry.clone(),
                 router: services.router.clone(),
                 tools: snapshot,
                 lease: child.clone(),
                 attempt,
+                round,
+                calls: services.calls.clone(),
             }),
         )
         .with_feature_snapshot(child.features().clone())
@@ -245,7 +242,9 @@ impl ChildTool {
             "wg-{}",
             super::runtime::digest(&(&self.input.run.run_id, invocation))?
         );
-        let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx)?;
+        let at = driving_attempt(ctx)?;
+        let round = RoundAttempt { attempt: at.attempt.key.clone(), mode: at.attempt.grant.mode };
+        let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx, round.clone())?;
         let owner = WorkGraphOwner {
             tool_roles: Some(
                 req.tools
@@ -262,11 +261,12 @@ impl ChildTool {
             control_revision: self.input.control_revision,
             environment_id: self.input.environment_id.clone(),
             request_digest: super::runtime::digest(&(self.mode, raw))?,
+            round,
         };
         let engine = engine.with_work(owner.clone(), child);
         if let Some(found) = engine.store().get_run(&id)? {
             anyhow::ensure!(
-                found.value.work_owner.as_ref() == Some(&owner),
+                found.value.work_owner.as_ref().is_some_and(|found| found.same_graph(&owner)),
                 "conflicting parent invocation"
             );
             // A replay observes the original execution; it cannot obtain a second driver.
@@ -344,7 +344,12 @@ impl ChildTool {
                 && owner.mode == self.mode,
             "child no longer matches active work, specification or environment"
         );
-        let (child, engine, _) = self.open_child(id, &owner.tools, root, ctx)?;
+        // The resuming round's attempt drives the graph on, at no wider a
+        // mode than the rounds before it; a node's start records it.
+        let at = driving_attempt(ctx)?;
+        let round = owner.round.continued_by(at.attempt.key.clone(), at.attempt.grant.mode);
+        let owner = &WorkGraphOwner { round: round.clone(), ..owner.clone() };
+        let (child, engine, _) = self.open_child(id, &owner.tools, root, ctx, round)?;
         let roles = owner
             .tool_roles
             .as_ref()
@@ -395,6 +400,14 @@ impl ChildTool {
         self.result(&run, invocation)
     }
 }
+/// The round attempt whose tool call drives a Work graph, which `ctx` the
+/// call was dispatched with carries; a graph runs only under one.
+fn driving_attempt(ctx: &ToolInvocationContext) -> anyhow::Result<crate::harness::native::DispatchAttempt> {
+    ctx.attempt
+        .clone()
+        .ok_or_else(|| NoToolEffect::new(anyhow::anyhow!("a Work graph runs only in its round's attempt")).into())
+}
+
 #[async_trait::async_trait]
 impl ToolHandler for ChildTool {
     async fn execute(&self, input: &Value, ctx: &ToolInvocationContext) -> anyhow::Result<Value> {

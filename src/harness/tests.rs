@@ -3103,6 +3103,7 @@ fn child_call(f: &ChatSessions, parent: &RunContext, mode: EffectiveMode, key: &
                 workspace: Some(f._dir.path().join("workspace")),
                 budget: Default::default(),
                 stop: Default::default(),
+                round: None,
             },
             instructions: "Answer the one task.".into(),
             sources: Vec::new(),

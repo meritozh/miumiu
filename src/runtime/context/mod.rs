@@ -432,56 +432,6 @@ impl ContextCoordinator {
             .await
     }
 
-    /// A delegated prompt is a sourced execution notice in the existing work
-    /// session. It cannot create a human turn or acknowledge the root input.
-    pub(crate) async fn begin_work_child(
-        self: &Arc<Self>,
-        execution: &crate::runtime::execution::ExecutionHandle,
-        prompt: &str,
-        sources: Vec<RecordPin>,
-    ) -> anyhow::Result<Arc<ContextTurn>> {
-        use crate::runtime::conversation::{ConversationItemContent, NoticeLevel};
-        let run = execution.run();
-        execution.validate_run(run)?;
-        anyhow::ensure!(
-            run.kind == crate::runtime::run::RunKind::Subagent && run.work.is_some(),
-            "child work lease required"
-        );
-        let mut turn = ConversationTurnRecord::new(&run.session_id, &run.run_id, run.kind, prompt);
-        turn.topic_id = run.topic_id;
-        turn.items[0].content = ConversationItemContent::Notice {
-            level: NoticeLevel::Info,
-            text: prompt.into(),
-        };
-        let payload = serde_json::json!({
-            "delegated_task": prompt,
-            "rootRun": run.parent_run_id,
-            "work": run.work
-        });
-        let receipt = self
-            .append_marked(
-                run,
-                TurnMark::Open { kind: opening_kind(run) },
-                format!("{}:delegate-input", run.run_id),
-                HistoryKind::Notice,
-                payload,
-                sources.clone(),
-            )
-            .await?;
-        let goal = Some(receipt.pin.clone());
-        self.finish_init_turn(
-            run.clone(),
-            receipt,
-            turn,
-            None,
-            vec![ChatContentPart::text(prompt)],
-            goal,
-            sources.clone(),
-            sources,
-        )
-        .await
-    }
-
     pub(crate) async fn begin_execution(
         self: &Arc<Self>,
         input: &crate::runtime::execution::ExecutionInput,

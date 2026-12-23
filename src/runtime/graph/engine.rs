@@ -165,10 +165,13 @@ impl GraphEngine {
         &self.store
     }
 
+    /// Whether this engine may drive `run`: one no Work owns, or the Work
+    /// graph this engine's owner and live lease are for, whichever round
+    /// attempt drove it before.
     fn check_owner(&self, run: &GraphRun) -> anyhow::Result<()> {
         match (&self.work, &run.work_owner) {
             (None, None) => Ok(()),
-            (Some((owner, lease)), Some(found)) if owner == found => lease.validate_run(lease.run()),
+            (Some((owner, lease)), Some(found)) if owner.same_graph(found) => lease.validate_run(lease.run()),
             _ => anyhow::bail!("work-owned graph requires its owning work driver"),
         }
     }
@@ -1397,6 +1400,11 @@ impl GraphEngine {
         }
 
         let mut run = stored.value;
+        if let Some((owner, _)) = &self.work {
+            // The round attempt that starts the node is the one it runs
+            // under: the record names it with the node.
+            run.work_owner = Some(owner.clone());
+        }
         run.ready_node_ids.remove(0);
         run.running_node_id = Some(node_id);
         run.status = GraphRunStatus::Running;

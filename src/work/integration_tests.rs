@@ -1132,7 +1132,6 @@ mod b1 {
         ledger: crate::harness::ledger::AttemptLedger,
         sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
         start: crate::work::execution::WorkExecutionStart,
-        registry: Arc<ToolRegistry>,
     }
 
     #[cfg(feature = "feature-work-graph")]
@@ -1153,7 +1152,7 @@ mod b1 {
         let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
         let registry = Arc::new(ToolRegistry::new());
         // A Work gets its orchestration only from a host with graph services.
-        rt.install_graph_services(context.clone(), registry.clone(), super::execution_tests::router(model.clone()));
+        rt.install_graph_services(super::execution_tests::router(model.clone()), Default::default());
         let mut request = create_request(f);
         if let Some(shell) = coding {
             request.spec.directories.clear();
@@ -1172,7 +1171,7 @@ mod b1 {
         let start = super::execution_tests::claim(f, &registry, input.clone(), grants);
         let ledger = super::execution_tests::ledger(f);
         let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
-        GraphRound { worktree: env.map(|env| env.directory.clone()), input, ledger, sessions, start, registry }
+        GraphRound { worktree: env.map(|env| env.directory.clone()), input, ledger, sessions, start }
     }
 
     /// The model turns of a round that runs `steps` as a Work graph and then
@@ -1278,90 +1277,236 @@ mod b1 {
         }
     }
 
-    /// A step Work delegates runs the round's tools in a turn of its own,
-    /// which nobody gates, so a round at approval-required does not run a
-    /// delegated step that holds its project edit: the node fails before
-    /// the child's model is asked, and the edit never runs.
+    /// Runs `round`, whose delegated step's child call asks its owner, while
+    /// the owner answers that first approval with `decision`; returns the
+    /// approval as the child's attempt ended with it, and that attempt.
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
-    #[tokio::test]
-    async fn a_delegated_step_holds_only_tools_its_round_runs_unasked() {
-        use crate::runtime::graph::model::GraphRunStatus;
-        use miumiu_contracts::permission::RuntimeMode;
-        let mut f = Fixture::new();
-        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
-        let delegate = json!({"request": {"task": "write changed into value.txt", "tools": ["project_write"]}});
-        let model = MockModel::from_stream_turns([
-            vec![MockStreamEvent::tool_call("hand-off", "delegate", delegate), MockStreamEvent::final_response_with_default_usage()],
-            vec![MockStreamEvent::text("the step was refused"), MockStreamEvent::final_response_with_default_usage()],
-        ]);
-        let round = graph_round(&mut f, Some(false), ask, vec![], model.clone()).await;
-        let (worktree, input, ledger) = (round.worktree.clone().unwrap(), round.input.clone(), round.ledger.clone());
-        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the round goes on without the owner");
-
-        assert_eq!(child_status(&f, &input), GraphRunStatus::Failed);
-        assert_eq!(fs::read_to_string(worktree.join("value.txt")).unwrap(), "source\n");
-        let delegated = model.requests().iter().any(|r| r.system.as_deref().unwrap_or_default().contains("Complete this single delegated step"));
-        assert!(!delegated, "the child's model is never asked");
-        let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
-        assert!(attempt.approvals.is_empty() && attempt.pending_actions.is_empty(), "{:?} {:?}", attempt.approvals, attempt.pending_actions);
+    async fn decide_for_child(f: &Fixture, round: GraphRound, decision: miumiu_contracts::permission::ApprovalDecision) -> (crate::harness::ledger::Approval, crate::harness::ledger::AttemptRecord) {
+        use crate::harness::ledger::{ControlAction, ControlCommand};
+        let GraphRound { input, ledger, sessions, start, .. } = round;
+        let answer = async {
+            let pending = loop {
+                if let Some(pending) = ledger.pending_approvals().unwrap().into_iter().next() {
+                    break pending;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            assert_ne!(pending.key.run_id, input.run.run_id, "the child asks at its own attempt, not the round's");
+            assert_eq!(f.runtime.root_session(&pending.session_id), input.run.session_id, "the owner answers it in the Work session");
+            let attempt = ledger.current(&pending.key.run_id).unwrap().unwrap();
+            let action = ControlAction::Decide { approval_id: pending.approval.approval_id.clone(), action_digest: pending.approval.action_digest.clone(), decision };
+            let command = ControlCommand { command_id: "answer-step".into(), control_revision: attempt.control_revision, action };
+            sessions.harness().control(&pending.key, &command).await.unwrap();
+            (pending.key, pending.approval.approval_id)
+        };
+        let both = async { tokio::join!(Box::pin(sessions.run_work(start)), answer) };
+        let (_, (child, asked)) = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the round goes on once its owner answers");
+        let round_attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
+        assert!(round_attempt.approvals.is_empty(), "{:?}", round_attempt.approvals);
+        let attempt = ledger.current(&child.run_id).unwrap().unwrap();
+        assert_eq!(attempt.scope.parent.as_ref(), Some(&round_attempt.key));
+        let approval = attempt.approvals.iter().find(|a| a.approval_id == asked).unwrap().clone();
+        (approval, attempt)
     }
 
-    /// Stands in for the chat's delegate, which a Work round never runs.
+    /// A step a round delegates is a child call of the round's attempt,
+    /// within its mode: at approval-required its project edit asks the
+    /// owner at the child's own attempt, which the owner answers in the
+    /// Work session. Declined, the edit never runs; accepted, it runs. The
+    /// child goes on either way and the step completes with its answer.
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
-    struct ChatDelegate;
-    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
-    #[async_trait::async_trait]
-    impl crate::tools::types::ToolHandler for ChatDelegate {
-        async fn execute(&self, _: &serde_json::Value, _: &crate::tools::types::ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
-            anyhow::bail!("the chat's delegate does not run in a Work round")
+    #[tokio::test]
+    async fn a_delegated_step_asks_its_owner_at_its_own_attempt() {
+        use crate::harness::ledger::{ApprovalPhase, AttemptPhase};
+        use crate::runtime::graph::model::GraphRunStatus;
+        use miumiu_contracts::permission::{ApprovalDecision, RequestKind, RuntimeMode};
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let delegate = json!({"request": {"task": "write changed into value.txt", "tools": ["project_write"]}});
+        for (decision, phase, content) in [
+            (ApprovalDecision::Decline, ApprovalPhase::Denied, "source\n"),
+            (ApprovalDecision::Accept, ApprovalPhase::Released, "changed\n"),
+        ] {
+            let model = MockModel::from_stream_turns([
+                vec![MockStreamEvent::tool_call("hand-off", "delegate", delegate.clone()), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::tool_call("write-it", "project_write", json!({"path": "value.txt", "content": "changed\n"})), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::text("the step is done"), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::text("delegated"), MockStreamEvent::final_response_with_default_usage()],
+            ]);
+            let mut f = Fixture::new();
+            let round = graph_round(&mut f, Some(false), ask.clone(), vec![], model.clone()).await;
+            let (worktree, input) = (round.worktree.clone().unwrap(), round.input.clone());
+            let (approval, attempt) = decide_for_child(&f, round, decision).await;
+
+            assert!(approval.subject.starts_with("project_write:"), "{approval:?}");
+            assert_eq!((approval.kind, approval.phase), (RequestKind::FileChange, phase), "{decision:?}");
+            assert_eq!(fs::read_to_string(worktree.join("value.txt")).unwrap(), content, "{decision:?}");
+            assert_eq!((attempt.phase, attempt.scope.mode.runtime), (AttemptPhase::Settled, RuntimeMode::ApprovalRequired), "{decision:?}");
+            assert!(attempt.pending_actions.is_empty(), "{:?}", attempt.pending_actions);
+            assert_eq!(child_status(&f, &input), GraphRunStatus::Completed, "{decision:?}");
+            let delegated = model.requests().iter().filter(|r| r.system.as_deref().unwrap_or_default().contains("Complete this single delegated step")).count();
+            assert_eq!(delegated, 2, "the child's model is asked again with the edit's result");
         }
     }
 
-    /// A step a round delegates runs the tools of its lease, which the round
-    /// may not see: under a profile whose tool list leaves one out, the round
-    /// does not see its project edit, yet a step it delegates may hold it.
-    /// So the step is refused for what its lease holds, not for what the
-    /// round saw: at approval-required the edit never runs and the node
-    /// fails before the child's model is asked.
-    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
+    /// A step a round delegates holds the owner's standing consent to the
+    /// Work's own shell (O1), as the round does: at approval-required the
+    /// shell it runs in the worktree does not ask.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
     #[tokio::test]
-    async fn a_delegated_step_is_judged_by_the_tools_its_lease_holds() {
-        use crate::runtime::graph::model::GraphRunStatus;
-        use crate::tools::types::{Tool, ToolEffectContract};
+    async fn a_delegated_step_runs_its_works_shell_unasked() {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::GraphRunStatus, GraphStore};
         use miumiu_contracts::permission::RuntimeMode;
         let mut f = Fixture::new();
-        let ask = miumiu_contracts::harness::HarnessSelection { fixed: Some("narrow".into()), runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
-        let delegate = json!({"request": {"task": "write changed into value.txt", "tools": ["project_write"]}});
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
         let model = MockModel::from_stream_turns([
-            vec![MockStreamEvent::tool_call("hand-off", "delegate", delegate), MockStreamEvent::final_response_with_default_usage()],
-            vec![MockStreamEvent::tool_call("write-it", "project_write", json!({"path": "value.txt", "content": "changed\n"})), MockStreamEvent::final_response_with_default_usage()],
-            vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
-            vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "record that it ran", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("run-it", "shell", json!({"command": "printf ran > ran.txt"})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("it ran"), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("delegated"), MockStreamEvent::final_response_with_default_usage()],
         ]);
-        let round = graph_round(&mut f, Some(false), ask, vec![], model.clone()).await;
-        // A profile names only tools the host installs; the chat's delegate
-        // shares the name of Work's, so the profile keeps Work's delegate and
-        // leaves its project edit out.
-        let placeholder = Tool {
-            name: "delegate".into(),
-            description: "the chat's delegate".into(),
-            input_schema: json!({"type": "object"}),
-            output_schema: json!({}),
-            feature: crate::features::FeatureId::new(crate::features::ORCHESTRATION_DELEGATE).unwrap(),
-            effect: ToolEffectContract::non_idempotent_write(),
-            distillable: false,
-            handler: Arc::new(ChatDelegate),
-        };
-        let _installed = round.registry.register_scoped(crate::features::FeatureScopeId::GLOBAL, placeholder).unwrap();
-        round.sessions.harness().save_profile(serde_json::from_value(json!({"id": "narrow", "revision": 0, "tools": ["delegate"]})).unwrap()).unwrap();
+        let round = graph_round(&mut f, Some(true), ask, vec![], model).await;
         let (worktree, input, ledger) = (round.worktree.clone().unwrap(), round.input.clone(), round.ledger.clone());
-        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the round goes on without the owner");
+        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the shell runs without waiting for the owner");
 
-        let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
-        assert_eq!(attempt.scope.tools, Some(["delegate".to_string()].into()), "the round sees only delegate");
-        assert_eq!(fs::read_to_string(worktree.join("value.txt")).unwrap(), "source\n", "the edit never runs");
-        assert_eq!(child_status(&f, &input), GraphRunStatus::Failed);
-        let delegated = model.requests().iter().any(|r| r.system.as_deref().unwrap_or_default().contains("Complete this single delegated step"));
-        assert!(!delegated, "the child's model is never asked");
+        assert_eq!(fs::read_to_string(worktree.join("ran.txt")).unwrap(), "ran");
+        assert_eq!(child_status(&f, &input), GraphRunStatus::Completed);
+        let binding = input.run.work.unwrap();
+        let store = GraphStore::new(f.runtime.clone());
+        let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
+        let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+        let child = ledger.current(&execution.child.expect("the step made a call").run).unwrap().unwrap();
+        assert_eq!((child.phase, child.scope.mode.runtime), (AttemptPhase::Settled, RuntimeMode::ApprovalRequired));
+        assert!(child.approvals.is_empty(), "{:?}", child.approvals);
+    }
+
+    /// A Work graph a round leaves waiting goes on in a later round that
+    /// resumes it (`resume_child`), under that round's attempt: its owner
+    /// records the attempt that drove the step it ran next, at no wider a
+    /// mode than the rounds before, while naming the round that made it.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_work_graph_resumed_in_a_later_round_runs_under_that_rounds_attempt() {
+        use crate::runtime::graph::{model::{GraphRunStatus, RoundAttempt}, GraphStore};
+        let mut f = Fixture::new();
+        let steps = json!([{"approval": "go on?"}, {"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let round = graph_round(&mut f, Some(false), Default::default(), vec![], graph_turns(&["project_write"], steps)).await;
+        let (worktree, first, ledger) = (round.worktree.clone().unwrap(), round.input.clone(), round.ledger.clone());
+        let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the first round ends");
+        let binding = first.run.work.unwrap();
+        let store = GraphStore::new(f.runtime.clone());
+        let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
+        assert_eq!(graph.status, GraphRunStatus::Suspended, "the graph waits for the owner's approval");
+        let first_attempt = ledger.current(&first.run.run_id).unwrap().unwrap();
+
+        // The round settles asking the owner about the step; the owner
+        // approves it, and a later round resumes the graph.
+        let rt = runtime(&f);
+        let id = binding.work_id;
+        rt.settle_round(&ledger, id).unwrap();
+        let waiting = f.view(id).attention.expect("the round asks the owner about the step");
+        let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: waiting - 1, limit: 1 }).unwrap() else { panic!() };
+        let answer = WorkUserAction::Answer { attention: asked.items[0].id, expected_attention_revision: asked.items[0].revision };
+        rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "批准".into(), action: answer }).unwrap();
+        let second = super::execution_tests::reserve(&f, id);
+        let grants = crate::work::tools::assemble(&rt, &second, &f.view(id).spec.definition).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let start = super::execution_tests::claim(&f, &registry, second.clone(), grants);
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("resume-it", "work_graph", json!({"request": {"resume_child": graph.run_id}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("resumed the graph"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let sessions = super::execution_tests::sessions(&f, &rt, context, registry, ledger.clone(), model).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the second round ends");
+
+        assert_eq!(fs::read_to_string(worktree.join("value.txt")).unwrap(), "changed\n");
+        let resumed = store.get_run(&graph.run_id).unwrap().unwrap().value;
+        assert_eq!(resumed.status, GraphRunStatus::Completed);
+        let second_attempt = ledger.current(&second.run.run_id).unwrap().unwrap();
+        assert_ne!(first_attempt.key, second_attempt.key);
+        let owner = resumed.work_owner.unwrap();
+        assert_eq!(owner.round, RoundAttempt { attempt: second_attempt.key, mode: second_attempt.scope.mode });
+        assert_eq!(owner.root_run_id, first.run.run_id, "the graph still names the round that made it");
+    }
+
+    /// A delegated step left in doubt (its shell timed out) holds its
+    /// Work's checkout until the owner reconciles it, as any attempt in
+    /// doubt does: its node is effect-unknown and Work asks the owner about
+    /// it, but answering Work does not reconcile the child's own attempt, so
+    /// the next round is refused (`workspace_busy`, naming the child) until
+    /// the owner reconciles the child too; then it runs. (A known limit of
+    /// H-line step 18; Work's answer and the child's attempt are tied
+    /// together no sooner than step 19.)
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_delegated_step_in_doubt_holds_its_checkout_until_reconciled() {
+        use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand};
+        use crate::runtime::graph::{model::{GraphRunStatus, NodeExecutionStatus}, GraphStore};
+        for reconcile_first in [false, true] {
+            let mut f = Fixture::new();
+            let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+            let environments = sandbox.root().join(".test-work-environments");
+            f.work = WorkRuntime::with_options(f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(), sandbox, environments, Some(crate::features::standard_snapshot())).unwrap();
+            let rt = runtime(&f);
+            let model = MockModel::from_stream_turns([
+                vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "wait it out", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": "sleep 5", "timeoutSecs": 1})), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::text("the step is in doubt"), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::text("the next round"), MockStreamEvent::final_response_with_default_usage()],
+            ]);
+            let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+            let registry = Arc::new(ToolRegistry::new());
+            rt.install_graph_services(super::execution_tests::router(model.clone()), Default::default());
+            let mut request = create_request(&f);
+            request.spec.directories.clear();
+            request.spec.coding = Some(CodingProject { repository: repo(&f), base: "HEAD".into(), shell: true });
+            let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
+            let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
+            let env = rt.prepare_environment(id, &project).unwrap();
+            f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+            let runs = crate::runtime::run::RunEngine::new(f.runtime.clone());
+            let claim = |input: &crate::runtime::execution::ExecutionInput| {
+                let grants = crate::work::tools::assemble(&rt, input, &f.view(id).spec.definition).unwrap();
+                f.work.claim_execution(&runs, &registry, input.clone(), grants, Some(&env)).unwrap().unwrap()
+            };
+            let first = super::execution_tests::reserve(&f, id);
+            let start = claim(&first);
+            let ledger = super::execution_tests::ledger(&f);
+            let sessions = super::execution_tests::sessions(&f, &rt, context, registry.clone(), ledger.clone(), model).await;
+            tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the first round ends").unwrap();
+
+            let binding = first.run.work.unwrap();
+            let store = GraphStore::new(f.runtime.clone());
+            let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
+            let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+            assert_eq!((graph.status, execution.status, execution.error_code.as_deref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some("child_effect_unknown")));
+            let child = ledger.current(&execution.child.unwrap().run).unwrap().unwrap();
+            assert_eq!((child.phase, child.scope.workspace.as_deref()), (AttemptPhase::NeedsReconciliation, Some(env.directory.canonicalize().unwrap().as_path())));
+            assert_eq!(ledger.current(&first.run.run_id).unwrap().unwrap().phase, AttemptPhase::Settled);
+            // The round settles asking the owner about the step, who answers.
+            rt.settle_round(&ledger, id).unwrap();
+            let waiting = f.view(id).attention.expect("Work asks the owner about the step");
+            let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: waiting - 1, limit: 1 }).unwrap() else { panic!() };
+            let answer = WorkUserAction::Answer { attention: asked.items[0].id, expected_attention_revision: asked.items[0].revision };
+            rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "确认未发生".into(), action: answer }).unwrap();
+            if reconcile_first {
+                let action = ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the wait changed nothing".into(), actor: "owner".into() };
+                let command = ControlCommand { command_id: "reconcile-step".into(), control_revision: child.control_revision, action };
+                sessions.harness().control(&child.key, &command).await.unwrap();
+            }
+
+            let second = super::execution_tests::reserve(&f, id);
+            let start = claim(&second);
+            let ended = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the next round ends");
+            if reconcile_first {
+                ended.unwrap();
+                assert_eq!(ledger.current(&second.run.run_id).unwrap().unwrap().phase, AttemptPhase::Settled);
+            } else {
+                let refused = ended.unwrap_err().to_string();
+                assert!(refused.contains("workspace_busy") && refused.contains(&child.key.run_id), "{refused}");
+                assert!(ledger.current(&second.run.run_id).unwrap().is_none(), "the next round dispatched no attempt");
+            }
+        }
     }
 }

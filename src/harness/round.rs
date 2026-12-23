@@ -25,6 +25,17 @@ pub(crate) struct Round<'a> {
     pub lease: ExecutionHandle,
 }
 
+/// What an agent call that one of a round's graph nodes makes takes from
+/// the round: the lease it runs under, and the owner's standing consent to
+/// the round's own shell (O1), which the call holds too. The call routes
+/// as its round does, in the round's root with unmetered drivers left out,
+/// and its approvals wait as long as the lease may stay active.
+#[derive(Clone)]
+pub(crate) struct RoundStep {
+    pub lease: ExecutionHandle,
+    pub standing_shell: bool,
+}
+
 /// What a round allows every attempt it runs, fixed when the round was
 /// admitted.
 #[derive(Debug, Clone, PartialEq)]

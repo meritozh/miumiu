@@ -289,15 +289,10 @@ impl<'a> GraphCtx<'a> {
                 v.nonempty(format!("{base}.prompt"), prompt, "approval prompt");
                 check_pure_control(v, node, &base, "Approval");
             }
-            NodeKind::Agent { prompt, selection } => {
+            NodeKind::Agent { prompt, .. } => {
                 v.nonempty(format!("{base}.prompt"), prompt, "agent prompt");
                 if node.effect_class != EffectClass::NonIdempotentWrite {
                     v.err(format!("{base}.effectClass"), "Agent nodes must declare NonIdempotentWrite");
-                }
-                // Work's executor still runs the old delegated-turn path,
-                // which cannot honour a selection; refused rather than ignored.
-                if !selection.is_default() {
-                    v.err(format!("{base}.selection"), "Agent nodes cannot choose a harness, mode or workspace yet");
                 }
             }
         }
@@ -564,7 +559,9 @@ mod tests {
             interaction_mode: Some(miumiu_contracts::permission::InteractionMode::Plan),
             ..Default::default()
         };
+        // Both executors run the node as an agent call, which takes its
+        // selection.
         agent.nodes[0].kind = NodeKind::Agent { prompt: "work".into(), selection };
-        assert!(has_err(&validate_graph(&agent).unwrap_err(), "selection"));
+        validate_graph(&agent).unwrap();
     }
 }

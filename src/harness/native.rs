@@ -21,8 +21,9 @@ pub(crate) struct NativeAttempt {
     pub tools: Option<ToolSetSnapshot>,
     /// What the owner consented to beyond the attempt's mode.
     pub consent: Consent,
-    /// The lease of the round the attempt runs for; none for a chat turn,
-    /// whose owner answers in the chat.
+    /// The lease of the round the attempt runs for, or of the round whose
+    /// graph step it runs; none for a chat turn, whose owner answers in the
+    /// chat, or for another child call.
     pub round: Option<ExecutionHandle>,
     /// The features its turn runs with: the most its tools, and the agent
     /// calls they make, may use.

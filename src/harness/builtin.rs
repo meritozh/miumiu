@@ -145,7 +145,14 @@ impl HarnessDriver for BuiltinDriver {
             .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        let consent = Consent { round_shell: req.round.as_ref().is_some_and(|r| r.owner.limits().standing_shell), session: false };
+        // A step of a Work round's graph holds what its round does.
+        let step = req.parent.as_ref().and_then(|p| p.round.as_ref());
+        let round_shell = match (&req.round, step) {
+            (Some(round), _) => round.owner.limits().standing_shell,
+            (None, Some(step)) => step.standing_shell,
+            (None, None) => false,
+        };
+        let consent = Consent { round_shell, session: false };
         // Only a Work round's plan attempt is admitted on a pinned checkout.
         let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
         let tools = match (&req.round, pinned) {
@@ -155,8 +162,10 @@ impl HarnessDriver for BuiltinDriver {
             }
             // A Work round sees its whole grant, as its loop takes it: the
             // gate decides what asks, for the round's own calls and its
-            // graph's tool leaves alike.
+            // graph's tool leaves alike. A step of its graph sees what its
+            // lease grants, as its loop takes it too.
             (Some(_), None) => None,
+            (None, _) if step.is_some() => None,
             (None, _) => {
                 // A chat turn's tools work in the checkout it named, else in
                 // its topic's workspace, as it is now; the gate decides what
@@ -176,7 +185,7 @@ impl HarnessDriver for BuiltinDriver {
             ledger: self.ledger.clone(),
             tools,
             consent,
-            round: req.round.as_ref().map(|r| r.lease.clone()),
+            round: req.round.as_ref().map(|r| r.lease.clone()).or_else(|| step.map(|s| s.lease.clone())),
             profile: selected.profile.clone(),
             features: req.agent.features().clone(),
             stop: turn.stop.clone(),

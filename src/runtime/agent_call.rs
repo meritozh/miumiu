@@ -1,7 +1,8 @@
 //! The one way a turn reaches the harness: an agent call. A chat turn and a
 //! Work round run as calls in the session their caller owns; a child call
-//! (a tool's `delegate`) runs in a session of its own, made for the call.
-//! The call runs the turn's harness attempts and closes the turn.
+//! (a tool's `delegate`, a graph's agent node) runs in a session of its
+//! own, made for the call. The call runs the turn's harness attempts and
+//! closes the turn.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -79,7 +80,8 @@ pub(crate) struct CallParent {
     /// The mode it runs at, which the child runs within.
     pub mode: EffectiveMode,
     /// The features it runs with; the child gets them less delegation, so
-    /// it cannot delegate in turn.
+    /// it cannot delegate in turn. A Work step runs with its lease's
+    /// instead (see `round`).
     pub features: Arc<FeatureSnapshot>,
     /// The workspace it runs in, which the child runs in too.
     pub workspace: Option<PathBuf>,
@@ -90,6 +92,11 @@ pub(crate) struct CallParent {
     /// The parent's own stop, cancelled once the parent stops: the child
     /// stops then too.
     pub stop: CancellationToken,
+    /// The round the call runs a graph node of, holding the graph's lease:
+    /// the child runs under that lease re-identified for its own run
+    /// (`ExecutionHandle::for_node_call`), so its model calls and tools
+    /// are its Work's. None for a call that runs no Work graph's node.
+    pub round: Option<crate::harness::round::RoundStep>,
 }
 
 /// How an agent call ended.
@@ -210,7 +217,10 @@ impl SessionRuntime {
                 // turn even then.
                 request.parent.stop = request.parent.stop.child_token();
                 let _stop_unawaited = request.parent.stop.clone().drop_guard();
-                return tokio::spawn(runtime.run_child(request, selection, task)).await?;
+                // A Work step's child still counts as its round's work, so
+                // the round's quiescence waits for it.
+                let child = crate::runtime::blocking::inherit_round(runtime.run_child(request, selection, task));
+                return tokio::spawn(child).await?;
             }
         };
         let OwnedTurn {
@@ -277,7 +287,7 @@ impl SessionRuntime {
         if self.run_engine.get_run(&child.run)?.is_some() {
             return self.child_outcome(&child);
         }
-        let Some((session, mut run)) = self
+        let Some((session, mut run, step)) = self
             .begin_child(&parent, &key, instructions)
             .await
             .map_err(CallNotStarted)?
@@ -306,7 +316,7 @@ impl SessionRuntime {
             selection,
             opening: Opening::Child {
                 workspace: parent.workspace,
-                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session },
+                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session, round: step },
                 sources,
             },
             model_parts: task.clone(),
@@ -351,30 +361,47 @@ impl SessionRuntime {
     }
 
     /// The child session of the call `key` of `parent`, holding a fresh
-    /// agent with `parent`'s features less delegation, and the call's run
-    /// begun there; `None` when another call began that run first.
+    /// agent with `parent`'s features less delegation (a Work step's: its
+    /// lease's, under that lease re-identified for the call's run), and the
+    /// call's run begun there, with the round step the call runs under when
+    /// it is a Work graph's node; `None` when another call began that run
+    /// first.
     async fn begin_child(
         &self,
         parent: &CallParent,
         key: &str,
         instructions: String,
-    ) -> anyhow::Result<Option<(SessionAgent, RunGuard)>> {
+    ) -> anyhow::Result<Option<(SessionAgent, RunGuard, Option<crate::harness::round::RoundStep>)>> {
         let child = self.store.child_session(&parent.run.session_id, &parent.run.run_id, key)?;
-        let kept: Vec<&str> = parent
-            .features
-            .grants
-            .keys()
-            .map(|feature| feature.as_str())
-            .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
-            .collect();
-        let features = Arc::new(parent.features.attenuate("child", &kept)?);
-        let agent = self.builder.build_child(&child.session, features.clone(), instructions, &parent.budget);
+        let features = match &parent.round {
+            // A Work step runs with its lease's features, as an agent loop
+            // under a lease must; the lease grants no tool that delegates.
+            Some(round) => round.lease.features().clone(),
+            None => {
+                let kept: Vec<&str> = parent
+                    .features
+                    .grants
+                    .keys()
+                    .map(|feature| feature.as_str())
+                    .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
+                    .collect();
+                Arc::new(parent.features.attenuate("child", &kept)?)
+            }
+        };
+        let context = parent.run.in_child_session(&child.session, &child.run, &features);
+        let step = parent
+            .round
+            .as_ref()
+            .map(|round| -> anyhow::Result<_> {
+                let lease = round.lease.for_node_call(context.clone())?;
+                Ok(crate::harness::round::RoundStep { lease, standing_shell: round.standing_shell })
+            })
+            .transpose()?;
+        let lease = step.as_ref().map(|step| step.lease.clone());
+        let agent = self.builder.build_child(&child.session, features.clone(), instructions, &parent.budget, lease);
         let session = self.session_agent(None, &child.session, Arc::new(agent), features.clone());
-        let run = self
-            .run_engine
-            .begin_child(parent.run.in_child_session(&child.session, &child.run, &features))
-            .await?;
-        Ok(run.map(|run| (session, run)))
+        let run = self.run_engine.begin_child(context).await?;
+        Ok(run.map(|run| (session, run, step)))
     }
 
     /// How the child call `child` ended, from what it left: its attempt's

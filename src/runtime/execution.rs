@@ -294,6 +294,25 @@ impl ExecutionHandle {
             revoked: inner.revoked.clone(),
         })))
     }
+    /// The lease an agent call one of this graph's nodes makes runs under:
+    /// this graph lease's grant, tools and commands, its root and its
+    /// recorded child, under the call's own `run` in the call's child
+    /// session. The call's model calls and tools so go through the Work's
+    /// authority as the graph's do. Only a graph lease derives one, and only
+    /// for a subagent run under the graph's own.
+    pub(crate) fn for_node_call(&self, run: RunContext) -> anyhow::Result<Self> {
+        self.validate_run(self.run())?;
+        anyhow::ensure!(
+            self.run().kind == RunKind::Subagent
+                && self.run().work.is_some()
+                && run.kind == RunKind::Subagent
+                && run.parent_run_id.as_deref() == Some(self.run().run_id.as_str()),
+            "a node call runs under the lease of its graph"
+        );
+        let mut inner = (*self.0).clone();
+        inner.run = run;
+        Ok(Self(Arc::new(inner)))
+    }
     pub(crate) fn create_child(
         &self,
         store: &crate::runtime::graph::GraphStore,

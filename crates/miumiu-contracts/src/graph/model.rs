@@ -341,6 +341,54 @@ pub struct WorkGraphOwner {
     pub control_revision: u64,
     pub environment_id: Option<String>,
     pub request_digest: String,
+    /// The round attempt that drives the graph: the one whose tool call
+    /// created it, then the one whose call resumed it. Its agent nodes'
+    /// calls run under it; a node's start records it, so after a restart
+    /// the graph knows which attempt drove the node.
+    pub round: RoundAttempt,
+}
+
+impl WorkGraphOwner {
+    /// Whether `other` owns the same graph: the same Work, invocation and
+    /// grant, whichever round attempt drives it now.
+    pub fn same_graph(&self, other: &Self) -> bool {
+        Self { round: other.round.clone(), ..self.clone() } == *other
+    }
+}
+
+/// A round attempt as a Work graph's agent nodes depend on it: their calls
+/// run under the attempt, within its mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoundAttempt {
+    pub attempt: crate::harness::AttemptKey,
+    pub mode: crate::permission::EffectiveMode,
+}
+
+impl RoundAttempt {
+    /// This record once the attempt `attempt` of a later round, at `mode`,
+    /// drives the graph on: the graph's calls go under the new attempt, at
+    /// no wider a mode than any round that drove the graph ran at.
+    pub fn continued_by(&self, attempt: crate::harness::AttemptKey, mode: crate::permission::EffectiveMode) -> Self {
+        let within = |a: &crate::permission::EffectiveMode, b: &crate::permission::EffectiveMode| {
+            a.runtime <= b.runtime && a.interaction <= b.interaction
+        };
+        let mode = if within(&mode, &self.mode) {
+            mode
+        } else if within(&self.mode, &mode) {
+            self.mode
+        } else {
+            // Each is narrower on one axis: the narrower of each, which no
+            // attempt asked for or fell back to.
+            crate::permission::EffectiveMode {
+                runtime: mode.runtime.min(self.mode.runtime),
+                interaction: mode.interaction.min(self.mode.interaction),
+                requested: None,
+                fallback: false,
+            }
+        };
+        Self { attempt, mode }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -517,6 +565,35 @@ pub struct RunEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graph resumed in a later round goes under the new round's attempt,
+    /// at the narrower of the two modes on each axis; the owner of the graph
+    /// is the same whichever attempt drives it.
+    #[test]
+    fn a_resumed_work_graph_takes_the_new_attempt_at_the_narrower_mode() {
+        use crate::harness::AttemptKey;
+        use crate::permission::{EffectiveMode, InteractionMode::*, RuntimeMode::*};
+        let key = |run: &str| AttemptKey { run_id: run.into(), attempt_id: format!("{run}-a"), fence: 1 };
+        let mode = |runtime, interaction, requested| EffectiveMode { runtime, interaction, requested, fallback: false };
+        let first = RoundAttempt { attempt: key("round-1"), mode: mode(FullAccess, Default, Some(FullAccess)) };
+
+        let narrower = first.continued_by(key("round-2"), mode(ApprovalRequired, Default, Some(ApprovalRequired)));
+        assert_eq!(narrower, RoundAttempt { attempt: key("round-2"), mode: mode(ApprovalRequired, Default, Some(ApprovalRequired)) });
+        let wider = narrower.continued_by(key("round-3"), mode(FullAccess, Default, None));
+        assert_eq!(wider, RoundAttempt { attempt: key("round-3"), mode: mode(ApprovalRequired, Default, Some(ApprovalRequired)) });
+        let crossed = wider.continued_by(key("round-4"), mode(FullAccess, Plan, None));
+        assert_eq!(crossed.mode, mode(ApprovalRequired, Plan, None));
+
+        let owner = WorkGraphOwner {
+            tool_roles: None, tools: std::collections::BTreeSet::new(), mode: miumiu_core::work::WorkOrchestration::Delegate,
+            binding: miumiu_core::WorkBinding { work_id: miumiu_core::WorkId::new(), cycle_no: 1, assignment_id: miumiu_core::AssignmentId::new(), assignment_generation: 1 },
+            root_run_id: "round-1".into(), invocation_id: "call".into(), spec_revision: 1, control_revision: 1,
+            environment_id: None, request_digest: "d".into(), round: first,
+        };
+        let resumed = WorkGraphOwner { round: crossed, ..owner.clone() };
+        assert!(owner.same_graph(&resumed) && resumed.same_graph(&owner) && owner != resumed);
+        assert!(!owner.same_graph(&WorkGraphOwner { invocation_id: "another".into(), ..resumed }));
+    }
 
     #[test]
     fn graph_definition_and_node_json_round_trip() {

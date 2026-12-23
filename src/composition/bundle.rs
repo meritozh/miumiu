@@ -1023,7 +1023,10 @@ async fn start_work(
     )?;
     let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
     sessions.attach_work_intake(intake.clone());
-    runtime.install_graph_services(context.clone(), tools.clone(), router.clone());
+    // A delegated step's agent call reaches the session runtime, built by now.
+    let calls = crate::runtime::agent_call::AgentCalls::default();
+    calls.bind(sessions);
+    runtime.install_graph_services(router.clone(), calls);
     for tool in crate::work::front_tools::tools(intake.clone()) {
         cleanup
             .tool_registrations

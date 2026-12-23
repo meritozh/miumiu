@@ -148,6 +148,8 @@ pub(super) struct HarnessRouter {
 pub(super) struct Requirements<'a> {
     pub work_root: Option<&'a Path>,
     pub chat_workspace_root: Option<&'a Path>,
+    /// Whether the call runs under a Work's lease: a Work round, or a step
+    /// of its graph. It works in `work_root`, which may be none.
     pub is_work: bool,
     pub needs_work_mutation: bool,
     pub hard_model_budget: bool,
@@ -291,7 +293,9 @@ impl HarnessRouter {
             let profile = profiles.get(id);
             let driver = self.drivers.for_profile(id);
             let traits = driver.traits();
-            let caller = if req.is_work { Caller::Unattended } else { Caller::Chat };
+            // A child call takes the chat defaults under its parent's mode,
+            // a Work step as any other.
+            let caller = if req.is_work && req.parent_mode.is_none() { Caller::Unattended } else { Caller::Chat };
             let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
             let resolved = resolve(caller, asked, bound, profile, traits);
             let mode = match &resolved {

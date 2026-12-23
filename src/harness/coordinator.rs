@@ -84,6 +84,9 @@ pub(crate) struct TurnParent {
     /// owner answers the turn's requests there, so what the owner accepts
     /// for the session there covers the turn's attempts.
     pub root_session: String,
+    /// The round the call runs a graph node of, when it is a Work step;
+    /// none for any other call.
+    pub round: Option<super::round::RoundStep>,
 }
 
 /// One committed attempt, as the host runs and settles it: the turn it runs
@@ -310,7 +313,12 @@ impl AttemptCoordinator {
                 round.lease.validate_run(&req.run)?;
             }
             let limits = req.round.as_ref().map(|r| r.owner.limits());
+            // A Work step runs as its round does: in the round's root, and
+            // only on a driver its Work's lease meters.
+            let step = req.parent.as_ref().and_then(|p| p.round.as_ref());
             let exclusion = limits.and_then(|l| l.external_exclusion).or_else(|| {
+                step.map(|_| "a Work step runs under its Work's lease")
+            }).or_else(|| {
                 req.canonical
                     .iter()
                     .any(|p| !matches!(p, ChatContentPart::Text { .. }))
@@ -335,9 +343,12 @@ impl AttemptCoordinator {
                 .evaluate(
                     &req.selection,
                     Requirements {
-                        work_root: limits.and_then(|l| l.root.as_deref()),
+                        work_root: match step {
+                            Some(_) => req.chat_workspace_root.as_deref(),
+                            None => limits.and_then(|l| l.root.as_deref()),
+                        },
                         chat_workspace_root: req.chat_workspace_root.as_deref(),
-                        is_work: req.round.is_some(),
+                        is_work: req.round.is_some() || step.is_some(),
                         needs_work_mutation: limits.is_some_and(|l| l.mutation),
                         hard_model_budget: hard_budget,
                         external_exclusion: exclusion,
@@ -346,7 +357,8 @@ impl AttemptCoordinator {
                     },
                 )
                 .await;
-            self.registry.advise(&req.run.run_id, &mut decision, req.round.as_ref().map(|r| &r.lease), hard_budget).await?;
+            let lease = req.round.as_ref().map(|r| &r.lease).or_else(|| step.map(|s| &s.lease));
+            self.registry.advise(&req.run.run_id, &mut decision, lease, hard_budget).await?;
             let Some(id) = decision.selected.as_deref() else {
                 self.ledger.blocked(&req.run, decision.clone())?;
                 anyhow::bail!("harness admission blocked: {}", decision.reason);

@@ -57,20 +57,23 @@ impl AgentFactory {
     /// An agent for an agent call's child session: `features`, under the
     /// call's `instructions` in place of the configured system prompt, its
     /// run budget the configured one within `cap`, what its parent has left.
+    /// A call one of a Work graph's nodes makes runs under `lease`, the
+    /// graph's lease re-identified for the call: its tools and model calls
+    /// are the Work's, and the Work's authority keeps its budget, so only
+    /// `cap` bounds it beyond that.
     pub(crate) fn build_child(
         &self,
         session_id: &str,
         features: Arc<FeatureSnapshot>,
         instructions: String,
         cap: &AgentRunBudget,
+        lease: Option<crate::runtime::execution::ExecutionHandle>,
     ) -> Agent {
-        let mut agent = self.build_bound(
-            session_id,
-            self.tools.allocate_scope(),
-            features,
-            None,
-            self.run_budget.within(cap),
-        );
+        let (scope, budget) = match &lease {
+            Some(lease) => (lease.scope(), cap.clone()),
+            None => (self.tools.allocate_scope(), self.run_budget.within(cap)),
+        };
+        let mut agent = self.build_bound(session_id, scope, features, lease, budget);
         agent.set_system_prompt(instructions);
         agent
     }
