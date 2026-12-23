@@ -160,14 +160,29 @@ impl AttemptLedger {
     }
 
     /// Drops what the ledger keeps of a purged session's content: the answer
-    /// texts of its attempts (a blob another session's attempt still names is
-    /// kept, since blobs are shared by digest), the projections still to
-    /// replay into it, its last-success pointer and what the owner accepted
-    /// for the rest of it. Attempt records stay.
+    /// texts of its attempts, the projections still to replay into it, its
+    /// last-success pointer and what the owner accepted for the rest of it.
+    /// Attempt records stay; the session is marked forgotten
+    /// (`forgotten/{hash}`). Blobs are shared by digest: one that an attempt
+    /// of a session not yet forgotten names is kept until that session is
+    /// forgotten too, whichever goes first. The mark is committed before the
+    /// answers are judged, so of two sessions forgotten at once, the one
+    /// judged last sees the other's mark and deletes the blob they share.
+    /// Repeating it finishes a forget cut short, then does nothing.
     pub fn forget_session(&self, session: &str) -> Result<()> {
+        let mark = format!("forgotten/{}", hash(session));
+        if self.state.get(NS, &mark)?.is_none() {
+            let put = StateMutation::Put { key: mark.into_bytes(), value: json!(session), expected_revision: None };
+            self.state.apply(NS, vec![put])?;
+        }
+        let forgotten: BTreeSet<String> = self.index("forgotten/")?.into_iter().collect();
         let attempts: Vec<AttemptRecord> = self.index("attempt/")?;
-        let (purged, kept): (Vec<_>, Vec<_>) = attempts.into_iter().partition(|a| a.session_id == session);
-        let still_named: BTreeSet<&str> = kept.iter().flat_map(|a| a.artifacts.iter().map(|f| f.digest.as_str())).collect();
+        let still_named: BTreeSet<&str> = attempts
+            .iter()
+            .filter(|a| !forgotten.contains(&a.session_id))
+            .flat_map(|a| a.artifacts.iter().map(|f| f.digest.as_str()))
+            .collect();
+        let purged: Vec<&AttemptRecord> = attempts.iter().filter(|a| a.session_id == session).collect();
         let mut names: BTreeSet<String> = purged
             .iter()
             .flat_map(|a| a.artifacts.iter())

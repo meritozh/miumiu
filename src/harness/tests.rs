@@ -1,7 +1,7 @@
 use super::drivers::NativeBinding;
 use super::inbox::{self, Claim, Delivery, InputKind, StepBatch};
 use super::ledger::{
-    ApprovalPhase, ApprovalRequest, AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
+    ApprovalPhase, ApprovalRequest, ArtifactRef, AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict, OutcomeProjection,
 };
 use super::round::{RoundGuards, RoundOwner, Rounds};
@@ -865,28 +865,44 @@ async fn external_package_discloses_standing_orders_only_when_granted_and_never_
     }
 }
 
-/// Purging a session drops its answers from the ledger, except a blob another
-/// session's attempt still names, and its projections still to replay.
+/// A settled attempt of `session` in run `run` that committed `answers`:
+/// the first as its answer, the rest as evidence.
+fn settled(ledger: &AttemptLedger, run: &str, session: &str, answers: &[&str]) -> Vec<ArtifactRef> {
+    let attempt = ledger.dispatch(&run_ctx(run, session), None, decision_builtin(), scope_ws(None, false)).unwrap();
+    ledger.accepted(&attempt.key, None).unwrap();
+    let artifacts = answers
+        .iter()
+        .enumerate()
+        .map(|(i, text)| ledger.artifact(&attempt.key, if i == 0 { "answer" } else { "evidence" }, text).unwrap())
+        .collect();
+    ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+    artifacts
+}
+
+/// Whether the text `pin` names is gone from the ledger; its attempt's
+/// record stays.
+fn answer_gone(ledger: &AttemptLedger, pin: &ArtifactRef) -> bool {
+    match ledger.read_artifact(pin) {
+        Ok(_) => false,
+        Err(error) if error.to_string().contains("artifact content unavailable") => true,
+        Err(error) => panic!("{error:#}"),
+    }
+}
+
+/// Purging a session drops its answers from the ledger, except a blob a
+/// session not purged still names, and its projections still to replay.
+/// Once that session is purged too, the blob they shared goes.
 #[test]
 fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs() {
     let env = HarnessEnv::new();
     let ledger = AttemptLedger::new(env.state.clone(), None);
-    let settle = |run: &str, session: &str, answers: &[&str]| {
-        let attempt = ledger.dispatch(&run_ctx(run, session), None, decision_builtin(), scope_ws(None, false)).unwrap();
-        ledger.accepted(&attempt.key, None).unwrap();
-        let artifacts: Vec<_> = answers.iter().enumerate()
-            .map(|(i, text)| ledger.artifact(&attempt.key, if i == 0 { "answer" } else { "evidence" }, text).unwrap())
-            .collect();
-        ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
-        artifacts
-    };
-    let purged = settle("run-purged", "purged", &["only the purged session said this"]);
-    let shared = settle("run-purged-2", "purged", &["both sessions answered this"]);
-    let kept = settle("run-kept", "kept", &["both sessions answered this"]);
+    let purged = settled(&ledger, "run-purged", "purged", &["only the purged session said this"]);
+    let shared = settled(&ledger, "run-purged-2", "purged", &["both sessions answered this"]);
+    let kept = settled(&ledger, "run-kept", "kept", &["both sessions answered this"]);
     assert_eq!(ledger.pending_projections().unwrap().len(), 3);
 
     ledger.forget_session("purged").unwrap();
-    assert!(ledger.read_artifact(&purged[0]).is_err(), "the purged session's own answer is gone");
+    assert!(answer_gone(&ledger, &purged[0]), "the purged session's own answer is gone");
     assert_eq!(ledger.read_artifact(&kept[0]).unwrap(), "both sessions answered this");
     assert_eq!(shared[0].digest, kept[0].digest);
     let pending: Vec<_> = ledger.pending_projections().unwrap().into_iter().map(|a| a.session_id).collect();
@@ -894,6 +910,42 @@ fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs()
     assert!(ledger.recent_success("purged").unwrap().is_none());
     // Forgetting again changes nothing.
     ledger.forget_session("purged").unwrap();
+    assert_eq!(ledger.read_artifact(&kept[0]).unwrap(), "both sessions answered this");
+
+    // The attempt record of the session forgotten first still names the
+    // blob; it no longer keeps it.
+    ledger.forget_session("kept").unwrap();
+    assert!(answer_gone(&ledger, &kept[0]) && answer_gone(&ledger, &shared[0]));
+}
+
+/// A parent and its child sessions that answered alike lose that answer
+/// once the last of them is forgotten, in whichever order: every one
+/// forgotten before keeps it only for those still to go.
+#[test]
+fn an_answer_sessions_shared_goes_with_the_last_of_them() {
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    const SAID: &str = "No matches found.";
+    let parent = settled(&ledger, "run-parent", "parent", &[SAID]);
+    let first = settled(&ledger, "run-call-1", "parent/call-1", &[SAID]);
+    let second = settled(&ledger, "run-call-2", "parent/call-2", &[SAID]);
+
+    ledger.forget_session("parent/call-1").unwrap();
+    assert_eq!(ledger.read_artifact(&first[0]).unwrap(), SAID);
+    ledger.forget_session("parent/call-2").unwrap();
+    assert_eq!(ledger.read_artifact(&parent[0]).unwrap(), SAID);
+    ledger.forget_session("parent").unwrap();
+    for pin in [&parent[0], &first[0], &second[0]] {
+        assert!(answer_gone(&ledger, pin));
+    }
+
+    // The parent forgotten first, its child after.
+    let other = settled(&ledger, "run-other", "other", &["the child said it too"]);
+    let other_child = settled(&ledger, "run-other-call", "other/call-1", &["the child said it too"]);
+    ledger.forget_session("other").unwrap();
+    assert_eq!(ledger.read_artifact(&other_child[0]).unwrap(), "the child said it too");
+    ledger.forget_session("other/call-1").unwrap();
+    assert!(answer_gone(&ledger, &other[0]) && answer_gone(&ledger, &other_child[0]));
 }
 
 const PERSONAL: &str = "the owner lives in Lyon";

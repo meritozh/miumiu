@@ -62,6 +62,8 @@ async fn purge(
 mod tests {
     use super::*;
     use crate::daemon::testing::{standard_runtime, TestServer};
+    use crate::harness::ledger::{ArtifactRef, AttemptPhase, AttemptReport, AttemptScope};
+    use crate::harness::RoutingDecision;
     use crate::runtime::conversation::{ConversationStatus, ConversationTurnRecord};
     use crate::runtime::run::{RunContext, RunEngine, RunKind};
     use miumiu_contracts::harness::ChildCall;
@@ -86,6 +88,45 @@ mod tests {
     async fn close(runtime: &Runtime, run: &RunContext) {
         let failed = crate::runtime::context::turn_outcome(ConversationStatus::Failed, Some("nothing was written"), None, None).unwrap();
         runtime.context.close_turn(run, failed, None).await.unwrap();
+    }
+
+    /// The chat session `session` with one child call, each with a settled
+    /// attempt (its result projected) whose answer is `said`: the answers'
+    /// pins, the parent's first.
+    async fn answered_alike(runtime: &Runtime, session: &str, said: &str) -> [ArtifactRef; 2] {
+        let parent = RunContext::chat(session, runtime.feature_snapshot());
+        let delegated = format!("delegated-{session}");
+        runtime.context.append_once(&parent, delegated, mmdb::context::HistoryKind::Notice, json!({"said": "delegate it"})).await.unwrap();
+        let (_, child_run) = child_call_left_open(runtime, &parent, "call-1").await;
+        close(runtime, &child_run).await;
+        let ledger = runtime.harness().ledger();
+        let builtin = RoutingDecision {
+            policy_version: 1,
+            host: "local".into(),
+            advice: None,
+            selected: Some("builtin".into()),
+            reason: "builtin_default".into(),
+            candidates: vec![],
+            workspace: None,
+            profile_rev: None,
+        };
+        [&parent, &child_run].map(|run| {
+            let attempt = ledger.dispatch(run, None, builtin.clone(), AttemptScope::default()).unwrap();
+            ledger.accepted(&attempt.key, None).unwrap();
+            let pin = ledger.artifact(&attempt.key, "answer", said).unwrap();
+            ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+            ledger.ack_projection(&attempt.key).unwrap();
+            pin
+        })
+    }
+
+    /// Whether the text `pin` names is gone from the ledger.
+    fn answer_gone(runtime: &Runtime, pin: &ArtifactRef) -> bool {
+        match runtime.harness().ledger().read_artifact(pin) {
+            Ok(_) => false,
+            Err(error) if error.to_string().contains("artifact content unavailable") => true,
+            Err(error) => panic!("{error:#}"),
+        }
     }
 
     /// Purges `session` alone in mmdb, as a purge cut short after it leaves it.
@@ -236,6 +277,34 @@ mod tests {
             assert!(runs.get_run(run).unwrap().is_none(), "the child's run record goes with it");
         }
         until_swept(&runtime).await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The ledger keeps an answer once, by its text, so a session and its
+    /// child call that answered alike share it. Their purge deletes it, also
+    /// when the purge is cut short after mmdb and the sweeper forgets their
+    /// copies one session after the other; settled attempts keep no session
+    /// from being purged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_purge_deletes_an_answer_the_session_and_its_child_call_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let purged = answered_alike(&runtime, "parent", "No matches found.").await;
+        let swept = answered_alike(&runtime, "other", "Nothing to report.").await;
+
+        let preview = server.client.purge_preview("parent").await.unwrap();
+        assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
+        server.client.purge_session("parent", &preview.digest).await.unwrap();
+        assert!(purged.iter().all(|pin| answer_gone(&runtime, pin)), "the purge deletes the answer they shared");
+        assert!(!swept.iter().any(|pin| answer_gone(&runtime, pin)), "another session's answer stays");
+
+        // Cut short after mmdb: the sweeper forgets the copies.
+        runtime.context.purge_session("other").await.unwrap();
+        runtime.session_sweeper.wake();
+        until_swept(&runtime).await;
+        assert!(swept.iter().all(|pin| answer_gone(&runtime, pin)), "the sweeper deletes the answer they shared");
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
