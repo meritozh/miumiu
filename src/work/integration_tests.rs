@@ -1348,6 +1348,61 @@ mod b1 {
         }
     }
 
+    /// A step a round delegates stops with the round's attempt, as a
+    /// delegate's child stops with its parent. While the child waits for
+    /// the owner to answer its project edit, the owner cancels the round's
+    /// attempt, or pauses the Work, whose lease then stops the attempt: the
+    /// child's attempt is cancelled and its request withdrawn, the edit
+    /// never runs, the step fails, and the round ends cancelled with
+    /// nothing left open, without waiting for the request to expire.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate"))]
+    #[tokio::test]
+    async fn a_delegated_step_stops_with_its_rounds_attempt() {
+        use crate::harness::ledger::{ApprovalPhase, AttemptPhase, ControlAction, ControlCommand};
+        use crate::runtime::graph::model::GraphRunStatus;
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let delegate = json!({"request": {"task": "write changed into value.txt", "tools": ["project_write"]}});
+        for pause_work in [false, true] {
+            let model = MockModel::from_stream_turns([
+                vec![MockStreamEvent::tool_call("hand-off", "delegate", delegate.clone()), MockStreamEvent::final_response_with_default_usage()],
+                vec![MockStreamEvent::tool_call("write-it", "project_write", json!({"path": "value.txt", "content": "changed\n"})), MockStreamEvent::final_response_with_default_usage()],
+            ]);
+            let mut f = Fixture::new();
+            let GraphRound { worktree, input, ledger, sessions, start } = graph_round(&mut f, Some(false), ask.clone(), vec![], model).await;
+            let stop = async {
+                let pending = loop {
+                    if let Some(pending) = ledger.pending_approvals().unwrap().into_iter().next() {
+                        break pending;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                if pause_work {
+                    f.command(input.run.work.unwrap().work_id, WorkUserAction::Pause).unwrap();
+                } else {
+                    let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+                    let command = ControlCommand { command_id: "stop-the-round".into(), control_revision: round.control_revision, action: ControlAction::Cancel };
+                    sessions.harness().control(&round.key, &command).await.unwrap();
+                }
+                pending
+            };
+            let both = async { tokio::join!(Box::pin(sessions.run_work(start)), stop) };
+            let (_, pending) = tokio::time::timeout(Duration::from_secs(30), both).await.expect("the round ends once it stops");
+
+            let child = ledger.current(&pending.key.run_id).unwrap().unwrap();
+            assert_eq!(child.phase, AttemptPhase::Cancelled, "pause_work: {pause_work}");
+            let asked = child.approvals.iter().find(|a| a.approval_id == pending.approval.approval_id).unwrap();
+            assert_eq!(asked.phase, ApprovalPhase::Invalidated, "pause_work: {pause_work}");
+            assert!(child.pending_actions.is_empty(), "{:?}", child.pending_actions);
+            assert_eq!(fs::read_to_string(worktree.unwrap().join("value.txt")).unwrap(), "source\n", "pause_work: {pause_work}");
+            assert_eq!(child_status(&f, &input), GraphRunStatus::Failed, "pause_work: {pause_work}");
+            let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+            assert_eq!(child.scope.parent.as_ref(), Some(&round.key));
+            assert_eq!(round.phase, AttemptPhase::Cancelled, "pause_work: {pause_work}");
+            assert!(round.pending_actions.is_empty(), "{:?}", round.pending_actions);
+        }
+    }
+
     /// A step a round delegates holds the owner's standing consent to the
     /// Work's own shell (O1), as the round does: at approval-required the
     /// shell it runs in the worktree does not ask.

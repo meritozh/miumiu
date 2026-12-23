@@ -15,7 +15,8 @@ pub(crate) struct WorkNodeExecutor {
     pub tools: ToolSetSnapshot,
     pub lease: ExecutionHandle,
     /// The attempt of the round whose tool call drives the graph: a leaf's
-    /// approval, intent and receipt go on it.
+    /// approval, intent and receipt go on it, and a delegated step stops
+    /// with it.
     pub attempt: DispatchAttempt,
     /// The round attempt the graph's owner records as driving it, with the
     /// narrowest mode its rounds ran at: a delegated step is its child call.
@@ -114,7 +115,13 @@ impl GraphNodeExecutor for WorkNodeExecutor {
                         max_model_iterations: std::num::NonZeroUsize::new(8),
                         ..Default::default()
                     },
-                    stop: node_stop(),
+                    // The child stops with the round's attempt, as a
+                    // delegate's does with its parent: once the owner cancels
+                    // the attempt or its Work's lease stops it. The round
+                    // waits for its tool call, so nothing drops this call
+                    // then; the engine drops it once its graph is cancelled
+                    // or the node times out, and the call stops on that too.
+                    stop: at.stop.clone(),
                     round: Some(RoundStep { lease: self.lease.clone(), standing_shell: at.consent.round_shell }),
                 };
                 let call = AgentCall {
