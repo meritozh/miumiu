@@ -57,9 +57,9 @@ impl ToolHandler for DelegateToolHandler {
         let key = context.invocation_id.clone().ok_or_else(|| not_called("as a tool call with an id"))?;
         let record = context.call_record.clone().ok_or_else(|| not_called("in a turn that records its calls"))?;
         let control = context.run_control.as_ref().ok_or_else(|| not_called("in a turn that keeps its limits"))?;
-        let budget = control
-            .child_budget()
-            .map_err(|stop| NoToolEffect::new(anyhow::anyhow!("delegate has nothing left to spend: {stop}")))?;
+        let budget = control.child_budget().map_err(|stop| {
+            NoToolEffect::new(anyhow::anyhow!("delegate has no budget left for a sub-agent ({stop}); answer with what you have"))
+        })?;
         // What the child spent counts against its parent's limits from now
         // on, in the turn and, for a successor, in the ledger.
         let charge = |spend: Spend| {

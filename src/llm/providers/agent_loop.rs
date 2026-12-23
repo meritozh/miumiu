@@ -283,9 +283,11 @@ impl AgentRunControl {
 
     /// What an agent call the turn's tools make may spend: what is left of
     /// each of the turn's limits after its own model calls and the spend of
-    /// its earlier calls. A turn that stopped, or has nothing left of a
-    /// limit, leaves the call nothing: the stop that says why, since a call
-    /// given no ceiling would run unbounded.
+    /// its earlier calls, less the one model call the turn keeps for the
+    /// response that brings the call's result to the owner. A turn that
+    /// stopped, or has nothing left of a limit to give, leaves the call
+    /// nothing: the stop that says why, since a call given no ceiling would
+    /// run unbounded.
     pub(crate) fn child_budget(&self) -> std::result::Result<AgentRunBudget, ControlledStop> {
         if let Some(stop) = self.stopped() {
             return Err(stop);
@@ -294,8 +296,8 @@ impl AgentRunControl {
             .budget
             .max_model_iterations
             .map(|limit| {
-                std::num::NonZeroUsize::new(limit.get().saturating_sub(self.charged_calls()))
-                    .ok_or(ControlledStop::IterationLimit)
+                let left = limit.get().saturating_sub(self.charged_calls());
+                std::num::NonZeroUsize::new(left.saturating_sub(1)).ok_or(ControlledStop::IterationLimit)
             })
             .transpose()?;
         let tokens = self
@@ -1847,9 +1849,10 @@ mod tests {
     }
 
     /// An agent call may spend what its turn has left after its own model
-    /// calls and its earlier calls; once charged back, the call's spend
-    /// counts against the turn's limits, and an unknown count leaves the
-    /// turn nothing of the limit it bounds.
+    /// calls and its earlier calls, less the one call the turn keeps for its
+    /// closing response; once charged back, the call's spend counts against
+    /// the turn's limits, and an unknown count leaves the turn nothing of
+    /// the limit it bounds.
     #[test]
     fn a_child_spends_what_its_turn_has_left_and_is_charged_back() {
         let control = AgentRunControl::new(AgentRunBudget {
@@ -1862,17 +1865,20 @@ mod tests {
         let first = control.child_budget().unwrap();
         assert_eq!(
             (first.max_model_iterations.map(|n| n.get()), first.max_total_tokens.map(|n| n.get()), first.max_duration),
-            (Some(4), Some(900), None)
+            (Some(3), Some(900), None)
         );
 
-        control.charge_child(Some(3), Some(400));
+        control.charge_child(Some(2), Some(400));
         let second = control.child_budget().unwrap();
         assert_eq!(
             (second.max_model_iterations.map(|n| n.get()), second.max_total_tokens.map(|n| n.get())),
             (Some(1), Some(500))
         );
+        // The turn's last call is its own: no call gets it, and the turn
+        // still makes it.
         assert_eq!(control.before_completion(false), Ok(2));
         assert_eq!(control.child_budget(), Err(ControlledStop::IterationLimit));
+        assert_eq!(control.before_completion(false), Ok(3));
         assert_eq!(control.before_completion(false), Err(ControlledStop::IterationLimit));
 
         let unknown = AgentRunControl::new(AgentRunBudget {

@@ -45,5 +45,5 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
 
 - Agent 运行默认由任务完成驱动，无硬性轮次、token 或时长上限。
 - 内置执行循环在同一窗口累计执行 32 个模型步后主动请求检查点，由宿主持久化进度并在同一 `Run` 内继续推进。
-- 可通过 `agents.runBudget`（`maxModelIterations`、`maxTotalTokens`、`maxDurationSecs`，省略维度即不限制）配置硬预算，触达后保留已完成工具结果，并以类型化终止原因（`iteration_limit`、`token_budget`、`deadline`）结束未完成轮次。`delegate` 派出的子 Agent 只能用发起它的轮次剩下的额度（扣掉轮次自己与先前子 Agent 用掉的调用次数、token 与时间，再与 `agents.runBudget` 取小），返回后它用掉的计回发起它的轮次；额度已经用完时 `delegate` 不派出子 Agent。
+- 可通过 `agents.runBudget`（`maxModelIterations`、`maxTotalTokens`、`maxDurationSecs`，省略维度即不限制）配置硬预算，触达后保留已完成工具结果，并以类型化终止原因（`iteration_limit`、`token_budget`、`deadline`）结束未完成轮次。`delegate` 派出的子 Agent 只能用发起它的轮次剩下的额度（扣掉轮次自己与先前子 Agent 用掉的调用次数、token 与时间，再与 `agents.runBudget` 取小），调用次数另留一次给发起它的轮次作答，所以子 Agent 用完了它的额度，轮次仍能交回结果；返回后它用掉的计回发起它的轮次；没有可给的额度时 `delegate` 不派出子 Agent。token 与时间不留：子 Agent 用光了它们，发起它的轮次在下一步停下。
 - 协作式取消与重复相同工具调用检测作为独立安全机制持续生效。

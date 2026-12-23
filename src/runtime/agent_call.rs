@@ -83,8 +83,9 @@ pub(crate) struct CallParent {
     pub features: Arc<FeatureSnapshot>,
     /// The workspace it runs in, which the child runs in too.
     pub workspace: Option<PathBuf>,
-    /// What the child may spend: what the parent has left of its limits.
-    /// The child runs within it and within the configured run budget.
+    /// What the child may spend: what the parent has left of its limits,
+    /// less the model call it keeps for its closing response. The child runs
+    /// within it and within the configured run budget.
     pub budget: AgentRunBudget,
     /// The parent's own stop, cancelled once the parent stops: the child
     /// stops then too.
