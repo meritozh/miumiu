@@ -91,9 +91,11 @@ impl RunEngine {
     }
 
     /// Begins the run of an agent call in its child session. A child run's id
-    /// follows from its call, so it is begun once: the same call made again
-    /// finds the run already begun and is refused.
-    pub async fn begin_child(&self, context: RunContext) -> anyhow::Result<RunGuard> {
+    /// follows from its call, so it is begun once: the same call made again,
+    /// or made by another caller at the same time, finds the run already
+    /// begun and gets `None`, its record left as the call that began it
+    /// keeps it.
+    pub async fn begin_child(&self, context: RunContext) -> anyhow::Result<Option<RunGuard>> {
         anyhow::ensure!(
             context.work.is_none() && context.kind == RunKind::Subagent,
             "a child run is a subagent run outside any Work"
@@ -117,19 +119,17 @@ impl RunEngine {
         );
         match begun {
             Ok(()) => {}
-            Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
-                anyhow::bail!("child run '{}' has already begun", record.run_id)
-            }
+            Err(mmdb::core::Error::StateRevisionConflict { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        Ok(RunGuard {
+        Ok(Some(RunGuard {
             engine: self.clone(),
             context,
             record,
             active_step: None,
             next_step_id: 1,
             finalized: false,
-        })
+        }))
     }
 
     pub fn get_run(&self, run_id: &str) -> anyhow::Result<Option<RunRecord>> {
@@ -499,6 +499,23 @@ mod tests {
         assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
         assert_ne!(child.run_id, parent.run_id);
         assert_eq!(child.profile_id, "worker");
+    }
+
+    /// A child run is begun once: begun again, by the same call made again or
+    /// by another caller that lost the race to begin it, it is `None`, and the
+    /// record stays as the call that began it keeps it.
+    #[tokio::test]
+    async fn a_child_run_is_begun_once() {
+        let (_tmp, store, engine) = setup();
+        let features = FeatureSnapshot::default();
+        let parent = RunContext::chat("parent", &features);
+        let child = store.child_session("parent", &parent.run_id, "call-1").unwrap();
+        let context = parent.in_child_session(&child.session, &child.run, &features);
+
+        let mut first = engine.begin_child(context.clone()).await.unwrap().expect("the first begins the run");
+        first.complete().await.unwrap();
+        assert!(engine.begin_child(context).await.unwrap().is_none(), "the run has begun");
+        assert_eq!(engine.get_run(&child.run).unwrap().unwrap().status, RunStatus::Completed, "left as its call ended it");
     }
 
     #[tokio::test]

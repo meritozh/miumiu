@@ -255,10 +255,16 @@ impl SessionRuntime {
         if self.run_engine.get_run(&child.run)?.is_some() {
             return self.child_outcome(&child);
         }
-        let (session, mut run) = self
+        let Some((session, mut run)) = self
             .begin_child(&parent, &key, instructions)
             .await
-            .map_err(CallNotStarted)?;
+            .map_err(CallNotStarted)?
+        else {
+            // Another call with the same key began the run since the check
+            // above: the run is that call's, and while it runs its outcome
+            // errs, so what this call did is unknown, not nothing.
+            return self.child_outcome(&child);
+        };
         let agent_turn = session.agent.new_turn();
         let initial_turn = ConversationTurnRecord::new(
             &child.session,
@@ -305,13 +311,13 @@ impl SessionRuntime {
 
     /// The child session of the call `key` of `parent`, holding a fresh
     /// agent with `parent`'s features less delegation, and the call's run
-    /// begun there.
+    /// begun there; `None` when another call began that run first.
     async fn begin_child(
         &self,
         parent: &CallParent,
         key: &str,
         instructions: String,
-    ) -> anyhow::Result<(SessionAgent, RunGuard)> {
+    ) -> anyhow::Result<Option<(SessionAgent, RunGuard)>> {
         let child = self.store.child_session(&parent.run.session_id, &parent.run.run_id, key)?;
         let kept: Vec<&str> = parent
             .features
@@ -327,7 +333,7 @@ impl SessionRuntime {
             .run_engine
             .begin_child(parent.run.in_child_session(&child.session, &child.run, &features))
             .await?;
-        Ok((session, run))
+        Ok(run.map(|run| (session, run)))
     }
 
     /// How the child call `child` ended, from what it left: its attempt's
