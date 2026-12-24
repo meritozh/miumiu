@@ -17,7 +17,7 @@ AttemptCoordinator (`coordinator.rs`)
   |-- Ledger (`ledger/`): persist Attempt, fence, control revision, artifact versions, cursor
   `-- Dispatch to `HarnessDriver` (`driver.rs`, registry `Drivers` built in the composition root)
         |-- BuiltinDriver (`builtin.rs`: builtin loop `BoundTurn` + frozen `ToolSetSnapshot`; runs every custom profile)
-        |-- CodexDriver (`drivers/codex.rs`: app-server stdio 0.167.2 + Git checkout broker)
+        |-- CodexDriver (`drivers/codex/`: app-server stdio 0.167.2 + Git checkout broker)
         `-- ClaudeSdkDriver (`drivers/claude.rs`: Node SDK 0.3.322 stdio + Git checkout broker)
 ```
 
