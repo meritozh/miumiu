@@ -2315,6 +2315,44 @@ async fn an_answer_from_a_driver_outside_the_daemon_is_projected_into_its_turn()
     assert!(runs[0].prompt.contains("review this change") && !runs[0].stopped, "{}", runs[0].prompt);
 }
 
+/// A fork shows the answer a driver outside the daemon gave, in order, as the
+/// source shows it. The projection writes the answer's text only into the
+/// message's fragments (here several), and its terminal is not a model
+/// draft, so the session view reads the text from the fragments alone; the
+/// model window reads it from the terminal, once.
+#[tokio::test]
+async fn a_fork_shows_the_answer_a_driver_outside_the_daemon_gave() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::runtime::conversation::{ConversationItemContent, ConversationStatus};
+    let answer: String = (0..4000).map(|line| format!("line {line}\n")).collect();
+    assert!(answer.len() > 2 * 16 * 1024, "the answer spans several fragments");
+    let script = Script { steps: vec![Step::Accept], ending: Ending::Answer(answer.clone()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "answered", "review this change").await.unwrap();
+    assert_eq!(answered_in(&f, "answered").await, (vec![answer.clone()], ConversationStatus::Completed));
+
+    let forked = f.context.runtime.fork_session("answered", None, None).await.unwrap();
+    let turns = f.context.conversation(&forked.session_id).await.unwrap();
+    let [turn] = turns.as_slice() else { panic!("one copied turn: {turns:?}") };
+    let texts: Vec<&str> = turn
+        .items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ConversationItemContent::AssistantMessage { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts == [answer.as_str()] && turn.status == ConversationStatus::Completed,
+        "the fork shows {:?} bytes of answer text, status {:?}",
+        texts.iter().map(|text| text.len()).collect::<Vec<_>>(),
+        turn.status
+    );
+    let window = serde_json::to_string(&f.context.restore_window(&forked.session_id).await.unwrap()).unwrap();
+    assert_eq!(window.matches("line 3999").count(), 1, "{window}");
+}
+
 /// A driver that never started its turn fails the attempt as not started and
 /// frees its leases.
 #[tokio::test]

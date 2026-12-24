@@ -681,6 +681,8 @@ impl ContextCoordinator {
         let by_turn = self.fork_records(source_session, &run_map).await?;
         let mut msg_map = HashMap::<String, String>::new();
         let mut msg_counter = 0usize;
+        // The next fragment ordinal of each copied message, by its new id.
+        let mut next_fragment = HashMap::<String, u64>::new();
         // Each copied turn opens with its first copied record and closes, with
         // its source's outcome, before the next one opens.
         for (old_run, records) in &by_turn {
@@ -766,6 +768,17 @@ impl ContextCoordinator {
                     HistoryKind::AssistantStarted { message_id } => HistoryKind::AssistantStarted {
                         message_id: next_mid(&mut msg_map, &mut msg_counter, &new_run, message_id),
                     },
+                    // The text of a message that is not a model draft (an
+                    // answer projected from a harness attempt) is only in its
+                    // fragments. A fragment joins its copied message in order;
+                    // one whose message's start was not copied has none to join.
+                    HistoryKind::AssistantFragment { message_id, .. } => {
+                        let Some(new_mid) = msg_map.get(message_id).cloned() else { continue };
+                        let ordinal = next_fragment.entry(new_mid.clone()).or_default();
+                        let kind = HistoryKind::AssistantFragment { message_id: new_mid, ordinal: *ordinal };
+                        *ordinal += 1;
+                        kind
+                    }
                     HistoryKind::AssistantTerminal { message_id, status } => {
                         let new_mid = next_mid(&mut msg_map, &mut msg_counter, &new_run, message_id);
                         if let Some(ids) = payload.get_mut("tool_receipt_ids").and_then(Value::as_array_mut) {
@@ -794,7 +807,6 @@ impl ContextCoordinator {
                         HistoryKind::ToolResult { call_id: new_call_id, outcome: *outcome }
                     }
                     HistoryKind::AssistantMessage => HistoryKind::AssistantMessage,
-                    HistoryKind::AssistantFragment { .. } => continue,
                 };
 
                 let mut run_ctx = RunContext::chat(target_session, &crate::features::FeatureSnapshot::default())
@@ -861,9 +873,7 @@ impl ContextCoordinator {
                 let Some(history) = &header.history else { continue };
                 // A content-free result copies nothing: the copied turn's close
                 // settles its call again, or the call was not copied at all.
-                if matches!(history.kind, HistoryKind::AssistantFragment { .. })
-                    || (matches!(history.kind, HistoryKind::ToolResult { .. }) && header.payload.bytes == 0)
-                {
+                if matches!(history.kind, HistoryKind::ToolResult { .. }) && header.payload.bytes == 0 {
                     continue;
                 }
                 let Some(run) = header.provenance.run.as_deref().filter(|run| runs.contains_key(*run)) else {
