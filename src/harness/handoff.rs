@@ -3,7 +3,7 @@
 use super::{
     disclosure::Package,
     driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
-    ledger::{usage_tokens, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptScope, ControlCommand, RestartPolicy, Spend},
+    ledger::{usage_tokens, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, AttemptScope, ControlCommand, RestartPolicy, Spend},
     round::RoundMeter,
     routing::{ask_within, Requirements},
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
@@ -215,7 +215,7 @@ impl AttemptLedger {
     fn handoff_spend(&self, a: &AttemptRecord) -> Spend {
         let mut spend = if a.scope.unmetered {
             let report = a.report.as_ref();
-            if report.is_some_and(|r| r.not_started) {
+            if report.is_some_and(AttemptReport::never_started) {
                 Spend::zero()
             } else {
                 Spend { calls: None, tokens: report.and_then(|r| r.usage.as_ref()).and_then(usage_tokens) }

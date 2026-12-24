@@ -184,6 +184,16 @@ impl AttemptReport {
         Self { error: Some(msg.into()), ..Default::default() }
     }
 
+    /// Whether the attempt is known never to have begun: marked
+    /// `not_started`, and decided since by no reconciliation. A restart
+    /// marks an attempt outside the daemon that never got past dispatch
+    /// and leaves it awaiting reconciliation, since its driver may have
+    /// begun; whoever reconciles it attests only how it ended, so the
+    /// mark, which stays in the report, no longer counts.
+    pub(crate) fn never_started(&self) -> bool {
+        self.not_started && self.reconciliation.is_none()
+    }
+
     pub(crate) fn external_error(
         msg: impl Into<String>,
         observed: bool,

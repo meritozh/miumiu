@@ -12,7 +12,7 @@ use crate::agent::prompt::PromptRequest;
 use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
 use crate::harness::ledger::{
-    AttemptLedger, AttemptPhase, AttemptRecord, ControlAction, ControlCommand, ControlStatus, Spend,
+    AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, ControlAction, ControlCommand, ControlStatus, Spend,
 };
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
@@ -213,11 +213,13 @@ impl CallRecords<'_> {
     /// What a restart finds of the child call `child` once the ledger
     /// decided alone what it could of the attempts the last process left:
     /// a run with no attempt never ran, nor did one whose only attempt is
-    /// decided as never started (a decided attempt taken over from another
-    /// ran, through its predecessor); one decided otherwise ended as it
-    /// did; any other is in doubt (an attempt outside the daemon left in
-    /// reconciliation stays so even when it never got past dispatch: its
-    /// driver may have begun).
+    /// decided and known never to have started
+    /// (`AttemptReport::never_started`; a decided attempt taken over from
+    /// another ran, through its predecessor); one decided otherwise ended
+    /// as it did; any other is in doubt. An attempt outside the daemon left
+    /// in reconciliation stays in doubt even when it never got past
+    /// dispatch, since its driver may have begun; once its owner reconciles
+    /// it, it ended as the owner says.
     pub(crate) fn at_restart(&self, child: &ChildCall) -> anyhow::Result<CallAtRestart> {
         let Some(attempt) = self.ledger.current(&child.run)? else {
             return Ok(CallAtRestart::NeverRan);
@@ -225,7 +227,7 @@ impl CallRecords<'_> {
         if !attempt.phase.is_terminal() || attempt.handoff.is_some() {
             return Ok(CallAtRestart::InDoubt);
         }
-        if attempt.previous.is_none() && attempt.report.as_ref().is_some_and(|r| r.not_started) {
+        if attempt.previous.is_none() && attempt.report.as_ref().is_some_and(AttemptReport::never_started) {
             return Ok(CallAtRestart::NeverRan);
         }
         Ok(CallAtRestart::Ended(self.outcome(child)?))

@@ -3812,14 +3812,20 @@ async fn cut_off_while_calling(
     (run, attempt.key, call.clone(), child, registration)
 }
 
-/// Makes the child call `key` of `parent`'s attempt `attempt` as the call
-/// that names it would have, on `selection`.
-async fn make_the_child(f: &ChatSessions, parent: &RunContext, attempt: &super::ledger::AttemptKey, key: &str, selection: HarnessSelection) -> crate::runtime::agent_call::AgentCallOutcome {
+/// The child call `key` of `parent`'s attempt `attempt` as the call that
+/// names it would make it, on `selection`.
+fn the_child(f: &ChatSessions, parent: &RunContext, attempt: &super::ledger::AttemptKey, key: &str, selection: HarnessSelection) -> crate::runtime::agent_call::AgentCall<'static> {
     let mut call = child_call(f, parent, at(RuntimeMode::FullAccess, InteractionMode::Default), key, selection);
     if let crate::runtime::agent_call::CallSession::Child(request) = &mut call.session {
         request.parent.attempt = Some(attempt.clone());
     }
-    f.sessions.run_agent_call(call).await.unwrap()
+    call
+}
+
+/// Makes the child call `key` of `parent`'s attempt `attempt` as the call
+/// that names it would have, on `selection`.
+async fn make_the_child(f: &ChatSessions, parent: &RunContext, attempt: &super::ledger::AttemptKey, key: &str, selection: HarnessSelection) -> crate::runtime::agent_call::AgentCallOutcome {
+    f.sessions.run_agent_call(the_child(f, parent, attempt, key, selection)).await.unwrap()
 }
 
 /// The result the turn of the call `call_id` in `session` records for it:
@@ -3935,6 +3941,55 @@ async fn a_turn_whose_child_is_in_doubt_follows_the_childs_reconciliation() {
     let returned: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
     assert_eq!((returned["status"].as_str(), returned["childRunId"].as_str()), (Some("failed"), Some(child.run.as_str())));
     assert_eq!(turn_end_of(&f.context, "in-doubt", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
+}
+
+/// A turn cut off while its child, sent outside the daemon, was not yet
+/// acknowledged by its driver: the restart leaves the child in doubt (its
+/// driver may have begun) and the parent waits. Once the owner reconciles
+/// the child as failed, the next start ends the parent by that failure, as
+/// the same call made again reads it, not as a call that never ran, and
+/// charges what the child spent as unknown rather than as nothing.
+#[tokio::test]
+async fn a_turn_whose_unacknowledged_child_the_owner_reconciled_takes_that_end() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let unacknowledged = Script { steps: vec![Step::Pause], ending: Ending::Outcome(DriverOutcome::Cancelled) };
+    let fake = Arc::new(FakeDriver::new("fake", [unacknowledged]));
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = sessions_with_fake(&fake, model).await;
+    let (parent, key, call, child, _tool) = cut_off_while_calling(&f, "unacknowledged").await;
+    let on_fake = HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    let mut made = Box::pin(f.sessions.run_agent_call(the_child(&f, &parent, &key, &call, on_fake)));
+    tokio::select! {
+        _ = &mut made => panic!("the call waits for the fake"),
+        () = fake.reached.notified() => {}
+    }
+    // The daemon stops: nothing of the call runs or cleans up again.
+    std::mem::forget(made);
+    assert_eq!(f.harness.ledger().current(&child.run).unwrap().unwrap().phase, AttemptPhase::Dispatching);
+
+    let harness = restart(&f, vec![fake.clone()]).await;
+    let doubted = harness.ledger().current(&child.run).unwrap().unwrap();
+    assert!(doubted.phase == AttemptPhase::NeedsReconciliation && doubted.report.as_ref().is_some_and(|r| r.not_started), "{doubted:?}");
+    assert_eq!(harness.ledger().current(&parent.run_id).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "the parent waits while its child is in doubt");
+    let reconcile = ControlCommand {
+        command_id: "reconcile-child".into(),
+        control_revision: doubted.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "it edited files, then crashed".into(), actor: "owner".into() },
+    };
+    assert_eq!(harness.control(&doubted.key, &reconcile).await.unwrap().status, ControlStatus::Accepted);
+
+    let harness = restart(&f, vec![fake.clone()]).await;
+    let attempt = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Interrupted);
+    let note = attempt.report.as_ref().and_then(|r| r.reconciliation.clone()).unwrap();
+    assert!(note.evidence.contains("ended failed") && !note.evidence.contains("never ran"), "{}", note.evidence);
+    assert_eq!(attempt.child_spend, super::ledger::Spend { calls: None, tokens: None }, "what the child spent is unknown");
+    let (outcome, recorded) = recorded_result(&f, "unacknowledged", &call).await;
+    assert_eq!(outcome, mmdb::context::ToolOutcome::Succeeded);
+    let returned: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
+    assert_eq!((returned["status"].as_str(), returned["childRunId"].as_str()), (Some("failed"), Some(child.run.as_str())));
 }
 
 /// A graph executor whose every node starts and never returns: it tells the
