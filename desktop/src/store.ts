@@ -18,6 +18,7 @@ import type {
   ApprovalView,
   ArtifactRef,
   AttachmentRef,
+  AttemptKey,
   ChatSessionSummary,
   ChatStreamEvent,
   DistillationState,
@@ -599,15 +600,14 @@ export async function changeSessionHarness(update: SessionHarnessUpdate): Promis
 }
 
 /**
- * Records how the open session's turn that waits for reconciliation ended, with what the owner
- * checked; the session's view is read again either way. The daemon refuses `settled` for a turn
- * that left no answer to keep.
+ * Records how `key`, an attempt of the open session that waits for reconciliation, ended, with
+ * what the owner checked of it; the session's view is read again either way. The daemon refuses
+ * an attempt that no longer waits, and `settled` for one that left no answer to keep.
  */
-export async function reconcileLatestAttempt(outcome: ReconcileOutcome, evidence: string): Promise<void> {
+export async function reconcileAttempt(key: AttemptKey, outcome: ReconcileOutcome, evidence: string): Promise<void> {
   const sid = activeSessionId();
-  const key = awaitingReconciliation();
   const checked = evidence.trim();
-  if (!sid || !key || !checked || reconciling()) return;
+  if (!sid || !checked || reconciling()) return;
   reconciling.set(true);
   try {
     await bridge.reconcileAttempt({ key, outcome, evidence: checked });

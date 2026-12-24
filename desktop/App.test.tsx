@@ -25,8 +25,11 @@ interface StubOptions {
   approvals?: Record<string, unknown>[];
   /** The session's own harness settings (`SessionHarness`); unset by default. */
   harnessSettings?: Record<string, unknown>;
-  /** The attempt the session waits on to be reconciled (`AttemptKey`); none by default. */
-  awaitingReconciliation?: Record<string, unknown>;
+  /**
+   * The attempts the session waits on to be reconciled (`AttemptKey`s), in the order its view
+   * names them, one at a time: a child call's ahead of its parent's; none by default.
+   */
+  awaitingReconciliation?: Record<string, unknown>[];
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -69,7 +72,7 @@ function createNativeStubs(opts: StubOptions) {
     ...(opts.harnessSettings ?? {}),
   };
   const harnessUpdates: Record<string, unknown>[] = [];
-  let awaitingReconciliation: Record<string, unknown> | null = opts.awaitingReconciliation ?? null;
+  let awaitingReconciliation: Record<string, unknown>[] = [...(opts.awaitingReconciliation ?? [])];
   const reconciliations: Record<string, unknown>[] = [];
   const candidateSelections: Record<string, unknown>[] = [];
   // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
@@ -251,12 +254,12 @@ function createNativeStubs(opts: StubOptions) {
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/harness$/.test(path)) {
       // The latest turn is a later message, refused while an attempt waits to be reconciled.
-      const latest = awaitingReconciliation ? { run_id: "run-later", phase: "blocked" } : null;
+      const latest = awaitingReconciliation.length > 0 ? { run_id: "run-later", phase: "blocked" } : null;
       return JSON.stringify({
         settings: harnessSettings,
         latest,
         queued_request: null,
-        awaiting_reconciliation: awaitingReconciliation,
+        awaiting_reconciliation: awaitingReconciliation[0] ?? null,
       });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
@@ -360,13 +363,18 @@ function createNativeStubs(opts: StubOptions) {
           return JSON.stringify(harnessSettings);
         },
         "MiuMiuNative.reconcileAttempt": (requestJson: string) => {
-          const request = JSON.parse(requestJson) as { key: unknown; outcome: string; evidence: string };
+          const request = JSON.parse(requestJson) as { key: Record<string, unknown>; outcome: string; evidence: string };
           reconciliations.push(request);
-          // As the daemon refuses it: this turn left no answer to keep.
+          // As the daemon refuses them: an attempt the view no longer names, and `settled` for
+          // a turn that left no answer to keep.
+          const named = awaitingReconciliation[0];
+          if (!named || ["run_id", "attempt_id", "fence"].some((part) => named[part] !== request.key[part])) {
+            throw new Error("HTTP 404: the attempt no longer waits for reconciliation");
+          }
           if (request.outcome === "settled") {
             throw new Error("HTTP 409: the attempt has no answer to keep, so it cannot be reconciled as settled");
           }
-          awaitingReconciliation = null;
+          awaitingReconciliation = awaitingReconciliation.slice(1);
           return JSON.stringify({ key: request.key, phase: request.outcome });
         },
         "MiuMiuNative.harnessCandidates": (selectionJson: string) => {
@@ -1040,7 +1048,7 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
   const key = { run_id: "run-doubt", attempt_id: "a-1", fence: 1 };
   const { stubs, app } = await openApp({
     needsSetup: false,
-    awaitingReconciliation: key,
+    awaitingReconciliation: [key],
   });
   await app.waitFor("id:reconcile-card");
   expect(app.texts()).toContain("How did this turn end?");
@@ -1060,6 +1068,28 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
   ]);
 });
 
+test("the card for the next attempt waiting starts without what was written for the one before", async () => {
+  // A delegated child's attempt waits ahead of the turn that delegated it: once the owner
+  // reconciles the child, the view names the turn, and the card is about the turn alone.
+  const child = { run_id: "child-run-1", attempt_id: "a-child", fence: 1 };
+  const parent = { run_id: "run-parent", attempt_id: "a-parent", fence: 1 };
+  const { stubs, app } = await openApp({ needsSetup: false, awaitingReconciliation: [child, parent] });
+  await app.waitFor("id:reconcile-card");
+  await app.type("id:reconcile-evidence-input", "The sub-agent wrote nothing");
+  await app.press("id:reconcile-failed");
+
+  await app.waitUntil(() => stubs.getReconciliations().length === 1 && app.value("id:reconcile-evidence-input") === "");
+  expect(app.shows("id:reconcile-card")).toBe(true);
+  expect(app.enabled("id:reconcile-failed")).toBe(false);
+  await app.type("id:reconcile-evidence-input", "The turn changed nothing either");
+  await app.press("id:reconcile-failed");
+  await app.waitFor("id:reconcile-card", { state: "gone" });
+  expect(stubs.getReconciliations()).toEqual([
+    { key: child, outcome: "failed", evidence: "The sub-agent wrote nothing" },
+    { key: parent, outcome: "failed", evidence: "The turn changed nothing either" },
+  ]);
+});
+
 test("a session that waits on no attempt shows no reconciliation card", async () => {
   const { app } = await openApp({ needsSetup: false });
   await app.waitFor("id:mode-picker-btn");
@@ -1070,7 +1100,7 @@ test("on a Chinese system the reconciliation card is in Chinese", async () => {
   const { app } = await openApp({
     needsSetup: false,
     locale: "zh-CN",
-    awaitingReconciliation: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 },
+    awaitingReconciliation: [{ run_id: "run-doubt", attempt_id: "a-1", fence: 1 }],
   });
   await app.waitFor("id:reconcile-card");
   for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {

@@ -110,6 +110,11 @@ export function sameSettings(a: SessionHarness | null | undefined, b: SessionHar
   );
 }
 
+/** One string per attempt (`AttemptKey`'s three parts): two readings of the same key give the same. */
+export function attemptId(key: AttemptKey): string {
+  return `${key.run_id}/${key.attempt_id}/${key.fence}`;
+}
+
 /** The session's attempt that waits for the owner to say how it ended, whichever turn is latest. */
 export function waitingForReconciliation(view: SessionHarnessView | null): AttemptKey | null {
   const key = view?.awaiting_reconciliation;
