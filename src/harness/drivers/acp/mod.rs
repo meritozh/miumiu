@@ -114,12 +114,11 @@ impl AcpDriver {
 
     /// Whether an attempt at `mode` can run in `workspace`, and what it runs
     /// with. The entry must map the attempt's mode to a session mode of the
-    /// agent. A Work round's attempt does not run here yet: its answer
-    /// settles against the commit routing pinned, which this driver does
-    /// not read.
+    /// agent. A Work round's attempt runs only in plan: the agent reads the
+    /// round's checkout, and the answer settles at the commit routing pinned.
     fn ready(&self, workspace: Option<&Path>, is_work: bool, mode: &EffectiveMode) -> Result<Ready<'_>> {
-        ensure!(!is_work, "an ACP agent does not run Work yet");
         let row = ModeRow::of(mode);
+        ensure!(!is_work || row == ModeRow::Plan, "an ACP agent runs a Work round only in plan");
         ensure!(session_mode(&self.config.modes, row).is_some(), "acpAgents.{} maps no session mode to {}", self.id, row_name(row));
         let workspace = workspace.context("an ACP agent needs a workspace directory")?;
         let workspace = workspace.canonicalize().with_context(|| format!("the workspace {} cannot be resolved", workspace.display()))?;
@@ -172,15 +171,21 @@ impl HarnessDriver for AcpDriver {
     }
 
     /// Resolves nothing but files: the version is what the executable said
-    /// at its last attempt's `initialize`, until it changes.
+    /// at its last attempt's `initialize`, until it changes. A Work round's
+    /// candidate records the commit routing pinned, which its answer
+    /// settles against.
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
         let probed = self.ready(target.workspace, target.is_work, &target.mode).and_then(|ready| {
+            let checkout_rev = match target.is_work {
+                true => Some(target.pinned_checkout.context("an ACP agent runs a Work round only on a Git checkout the round names")?.to_owned()),
+                false => None,
+            };
             let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
             let version = self.introduction(&stamp).unwrap_or_else(|| "not started yet".into());
-            anyhow::Ok((self.revision(&ready.workspace), version))
+            anyhow::Ok((self.revision(&ready.workspace), version, checkout_rev))
         });
         match probed {
-            Ok((profile_rev, version)) => Probe { available: true, reason: None, version, profile_rev, checkout_rev: None, model: None },
+            Ok((profile_rev, version, checkout_rev)) => Probe { available: true, reason: None, version, profile_rev, checkout_rev, model: None },
             Err(error) => Probe { available: false, reason: Some(format!("{error:#}")), version: "unknown".into(), profile_rev: String::new(), checkout_rev: None, model: None },
         }
     }

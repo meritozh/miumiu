@@ -537,7 +537,11 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     assert_eq!(rig.probe().await.version, "not started yet");
 
     let work = rig.probe_in(&rig.workspace(), true).await;
-    assert_eq!((work.available, work.reason.as_deref()), (false, Some("an ACP agent does not run Work yet")));
+    assert_eq!((work.available, work.reason.as_deref()), (false, Some("an ACP agent runs a Work round only on a Git checkout the round names")));
+    let pinned = ProbeTarget { profile: None, workspace: Some(&rig.workspace()), is_work: true, mode: planned(), pinned_checkout: Some("abc123") };
+    assert_eq!(rig.driver.probe(&pinned).await.checkout_rev.as_deref(), Some("abc123"));
+    let free = ProbeTarget { mode: at(RuntimeMode::AutoAcceptEdits), ..pinned };
+    assert_eq!(rig.driver.probe(&free).await.reason.as_deref(), Some("an ACP agent runs a Work round only in plan"));
 
     let data = rig.workspace().join("data");
     std::fs::create_dir_all(&data).unwrap();

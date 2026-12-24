@@ -279,8 +279,11 @@ impl HarnessRouter {
                 };
             }
         };
+        // A driver outside the daemon reads a Work round's checkout in plan,
+        // at the commit pinned here.
         let probe_git = selection.workspace.is_some()
             && (selection.asks_plan()
+                || req.is_work && req.external_exclusion.is_none()
                 || profiles.iter().any(|(id, p)| {
                     p.interaction_mode == InteractionMode::Plan && fixed.is_none_or(|f| f == id)
                 }));
