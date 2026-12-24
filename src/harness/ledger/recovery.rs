@@ -125,18 +125,24 @@ impl AttemptLedger {
         Ok(active.into_iter().filter(|a| !a.phase.is_terminal()).collect())
     }
 
-    /// Startup reconciliation of attempts the previous daemon left open.
+    /// Startup reconciliation of attempts the previous daemon left open, by
+    /// the restart policy each was dispatched with.
     ///
     /// An attempt that ran inside the daemon (`RestartPolicy::in_process`) has
     /// nothing of it still running after a restart: unless a tool effect intent has
     /// no receipt (`pending_actions`), it ends `Interrupted` and releases its session
-    /// and workspace leases. Attempts outside the daemon and in-process attempts
-    /// with an unresolved effect need reconciliation.
+    /// and workspace leases. An attempt outside the daemon whose driver can
+    /// tell what became of it (`observable`) awaits reconciliation, and
+    /// `restore` asks its driver. One whose driver cannot tell ends
+    /// `Interrupted` if it ran in plan (`ReadOnly`), and otherwise awaits
+    /// reconciliation: what it changed is known only to the owner.
     pub fn recover(&self) -> Result<Vec<AttemptRecord>> {
         self.unresolved()?
             .into_iter()
             .map(|a| {
-                let effect_in_doubt = !a.scope.restart.in_process || !a.pending_actions.is_empty();
+                let policy = a.scope.restart;
+                let effect_in_doubt = !a.pending_actions.is_empty()
+                    || !policy.in_process && (policy.observable || policy.effects == AttemptEffects::MayWrite);
                 if effect_in_doubt && a.phase == AttemptPhase::NeedsReconciliation {
                     return Ok(a);
                 }

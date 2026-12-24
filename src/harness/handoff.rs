@@ -319,6 +319,7 @@ impl AttemptCoordinator {
                         // A successor runs no wider than its predecessor
                         // (`narrow`), which ran within any parent's mode.
                         parent_mode: None,
+                        outside_writes: attempt.work.is_none() && self.registry.write_feature,
                     },
                 )
                 .await;

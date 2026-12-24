@@ -1,22 +1,27 @@
 //! An ACP agent through the session entry: routed, pumped, settled and
 //! projected as every driver is, against a scripted agent on a duplex.
-use super::{chat_sessions_over, ChatSessions};
-use crate::harness::drivers::acp_peer::{Prompted, Script, ScriptedAgent};
-use crate::harness::{ledger::AttemptPhase, HarnessSelection};
+use super::{chat_sessions_over, decide, pending_approval, ChatSessions};
+use crate::harness::drivers::acp_peer::{Asking, Prompted, Script, ScriptedAgent};
+use crate::harness::{
+    ledger::{AttemptEffects, AttemptPhase, ApprovalPhase},
+    HarnessSelection,
+};
 use crate::llm::types::ChatContentPart;
 use crate::runtime::{chat_runtime::SessionAgent, conversation::ConversationItemContent, conversation::ConversationStatus};
-use miumiu_contracts::permission::InteractionMode;
+use agent_client_protocol::v1::schema as v1;
+use miumiu_contracts::permission::{ApprovalDecision, InteractionMode, RequestKind, RuntimeMode};
 use plugin_config::{AcpAgentConfig, AcpModes};
 use std::sync::Arc;
 
-/// The driver of `acpAgents.agy`, starting `agent`.
+/// The driver of `acpAgents.agy` with agy's table (D1), starting `agent`.
 fn agy(agent: &ScriptedAgent) -> Arc<dyn crate::harness::HarnessDriver> {
+    let mode = |id: &str| Some(id.to_owned());
     let entry = AcpAgentConfig {
         command: "agy".into(),
         args: vec!["acp".into()],
         env: Vec::new(),
         model: None,
-        modes: AcpModes { plan: Some("plan".into()), ..Default::default() },
+        modes: AcpModes { plan: mode("plan"), approval_required: mode("default"), auto_accept_edits: mode("default"), auto: mode("auto"), full_access: mode("auto") },
     };
     let sandbox = crate::tools::sandbox::Sandbox::new(std::env::temp_dir(), Default::default()).unwrap();
     Arc::new(crate::harness::AcpDriver::new("agy".into(), entry, Box::new(agent.clone()), sandbox))
@@ -28,6 +33,26 @@ fn turn_on_agy(session: &SessionAgent, asked: &str, disclose_history: bool) -> c
     let mut prepared = session.prepare_turn_with_attachments(asked, vec![ChatContentPart::text(asked)], Vec::new());
     prepared.bind_harness(HarnessSelection { fixed: Some("agy".into()), interaction_mode: Some(InteractionMode::Plan), disclose_history, ..Default::default() });
     prepared
+}
+
+/// Runs a turn of `session` fixed on agy at its chat default
+/// (auto-accept-edits), asking `asked`, while `beside` runs; whether the
+/// turn succeeded, and what `beside` returned.
+async fn ask_agy_beside<T>(session: &SessionAgent, asked: &str, beside: impl std::future::Future<Output = T>) -> (anyhow::Result<()>, T) {
+    let mut prepared = session.prepare_turn_with_attachments(asked, vec![ChatContentPart::text(asked)], Vec::new());
+    prepared.bind_harness(HarnessSelection { fixed: Some("agy".into()), ..Default::default() });
+    let turn = Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text(asked)]));
+    let (ran, beside) = tokio::time::timeout(std::time::Duration::from_secs(30), async { tokio::join!(turn, beside) }).await.expect("the turn ends");
+    (ran.map(drop), beside)
+}
+
+/// What the owner decides on the next request that waits for them, once it
+/// does; the request as it waited.
+async fn decides(f: &ChatSessions, decision: ApprovalDecision) -> crate::harness::ledger::Approval {
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(10), pending_approval(f)).await.expect("the agent's request waits for the owner");
+    let (attempt, approval) = waiting;
+    assert_eq!(decide(f, &attempt, &approval, decision).await, crate::harness::ledger::ControlStatus::Accepted);
+    approval
 }
 
 /// The assistant messages of the turn `run` of `session`, and its status.
@@ -91,4 +116,89 @@ async fn an_acp_agent_answers_a_chat_turn_and_continues_its_session() {
     let seen = agent.seen.lock().unwrap();
     assert_eq!((seen.loaded.as_slice(), seen.new_sessions.len()), (["session-1".to_owned()].as_slice(), 1));
     assert!(seen.prompts[0].contains("review this change") && seen.prompts[1].contains("look again"), "{:?}", seen.prompts);
+}
+
+/// A request the attempt's mode does not decide waits in the attempt's
+/// approvals as a file change about its subject (the agent, the kind and a
+/// digest of what it asks), and the owner's decision answers it: accepted,
+/// once or for the session, the agent is allowed once; declined, refused
+/// once. What the owner accepted for the session answers the same request in
+/// a later turn without asking. The attempt records the agent's tool calls
+/// and every answer.
+#[tokio::test]
+async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_again() {
+    let agent = ScriptedAgent::new(Script::answering([]));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("asks").await.unwrap();
+    let outside = f._dir.path().canonicalize().unwrap().join("outside.txt");
+    for _ in 0..4 {
+        agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside])]));
+    }
+
+    let mut asked = Vec::new();
+    for decision in [ApprovalDecision::Accept, ApprovalDecision::Decline, ApprovalDecision::AcceptForSession] {
+        let (ran, approval) = ask_agy_beside(&session, "edit the note", decides(&f, decision)).await;
+        ran.unwrap();
+        asked.push(approval);
+    }
+    let (ran, ()) = ask_agy_beside(&session, "edit the note again", async {}).await;
+    ran.unwrap();
+
+    let allowed = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-1"));
+    let rejected = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-2"));
+    assert_eq!(agent.seen.lock().unwrap().permissions, [allowed.clone(), rejected, allowed.clone(), allowed]);
+    assert!(asked.iter().all(|approval| approval.kind == RequestKind::FileChange && approval.subject == asked[0].subject), "{asked:?}");
+    assert!(asked[0].subject.starts_with("agy:edit:") && asked[0].description.contains("outside.txt"), "{:?}", asked[0]);
+    let runs = f.runs.list_runs(8).unwrap();
+    let last = f.harness.ledger().current(&runs[0].run_id).unwrap().unwrap();
+    assert_eq!((last.decision.selected.as_deref(), last.scope.mode.runtime, last.scope.mode.interaction), (Some("agy"), RuntimeMode::AutoAcceptEdits, InteractionMode::Default));
+    assert!(last.approvals.is_empty(), "the session grant answered without asking: {:?}", last.approvals);
+    let events = f.harness.ledger().events(&last.key.run_id, 0, 256).unwrap();
+    let kinds: Vec<&str> = events.iter().map(|event| event.kind.as_str()).collect();
+    assert!(kinds.contains(&"external_tool_call") && kinds.contains(&"external_permission"), "{kinds:?}");
+    let granted = events.iter().find(|event| event.kind == "external_permission").unwrap();
+    assert_eq!(granted.payload["answer"], "accepted for the session");
+    let first = f.harness.ledger().current(&runs[3].run_id).unwrap().unwrap();
+    assert_eq!((first.approvals[0].phase, first.approvals[0].decision), (ApprovalPhase::Released, Some(ApprovalDecision::Accept)));
+}
+
+/// The owner cancelling a request cancels its attempt: the request is
+/// answered `Cancelled`, the agent's turn is cancelled, and the attempt and
+/// its turn end cancelled.
+#[tokio::test]
+async fn the_owner_cancelling_a_request_cancels_the_agents_turn() {
+    let agent = ScriptedAgent::new(Script::answering([]));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("cancels").await.unwrap();
+    let outside = f._dir.path().canonicalize().unwrap().join("outside.txt");
+    agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside])]));
+    let (ran, _) = ask_agy_beside(&session, "edit the note", decides(&f, ApprovalDecision::Cancel)).await;
+    assert!(ran.is_err());
+    let seen = agent.seen.lock().unwrap();
+    assert_eq!((seen.permissions.as_slice(), seen.cancels), ([v1::RequestPermissionOutcome::Cancelled].as_slice(), 1));
+    let run = f.runs.list_runs(1).unwrap().remove(0);
+    let attempt = f.harness.ledger().current(&run.run_id).unwrap().unwrap();
+    assert_eq!(attempt.phase, AttemptPhase::Cancelled);
+}
+
+/// An agent that widens its mode during a plan attempt may have changed
+/// something (R24): in the same write that leaves the attempt for
+/// reconciliation, it counts as able to write, so the restart that follows
+/// leaves it for the owner rather than ending it as a plan attempt would.
+#[tokio::test]
+async fn an_agent_widening_its_mode_leaves_its_attempt_for_the_owner_across_a_restart() {
+    let agent = ScriptedAgent::new(Script::answering([Prompted::Widen("auto")]));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("widens").await.unwrap();
+    let prepared = turn_on_agy(&session, "review this change", false);
+    let run = prepared.run_context().run_id.clone();
+    Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text("review this change")])).await.unwrap_err();
+    let attempt = f.harness.ledger().current(&run).unwrap().unwrap();
+    assert_eq!((attempt.phase, attempt.scope.mode.interaction, attempt.scope.restart.effects), (AttemptPhase::NeedsReconciliation, InteractionMode::Plan, AttemptEffects::MayWrite));
+    let reason = attempt.report.as_ref().and_then(|r| r.error.clone()).unwrap();
+    assert!(reason.starts_with("the agent left its mode `plan` for the wider mode `auto`"), "{reason}");
+    assert!(f.harness.ledger().events(&run, 0, 256).unwrap().iter().any(|event| event.kind == "mode_widened"));
+
+    let restarted = super::restart(&f, vec![agy(&agent)]).await;
+    assert_eq!(restarted.ledger().current(&run).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation);
 }

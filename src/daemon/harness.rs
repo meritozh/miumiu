@@ -691,6 +691,18 @@ fn public_event(event: AttemptEvent) -> Value {
                 .and_then(|v| serde_json::from_value::<crate::tools::types::ToolOutcome>(v.clone()).ok())
         })),
         "action_intent" => Some(json!({ "id": p.get("id"), "digest": p.get("digest") })),
+        // What an agent outside the daemon did and was answered: its tool
+        // calls, its context size (shown, never charged), the requests it
+        // answered by itself or a session grant answered, an approval handed
+        // over, and a widened mode.
+        "external_tool_call" => Some(json!({
+            "id": p.get("id"), "kind": p.get("kind"), "title": p.get("title"),
+            "status": p.get("status"), "locations": p.get("locations")
+        })),
+        "context_usage" => Some(json!({ "used": p.get("used"), "size": p.get("size") })),
+        "external_permission" => Some(json!({ "id": p.get("id"), "description": p.get("description"), "answer": p.get("answer") })),
+        "approval_handed_over" => Some(json!({ "approval_id": p.get("approval_id") })),
+        "mode_widened" => Some(json!({ "reason": p.get("reason") })),
         _ => None,
     };
     json!({

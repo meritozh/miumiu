@@ -3,9 +3,10 @@
 use super::{
     disclosure::Package,
     draft::DraftWriter,
-    driver::{DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver},
+    driver::{AskedApproval, DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver, Verdict},
     drivers::NativeBinding,
     ledger::*,
+    permission::{approval_expiry, Asker, Reach},
     round::{OwnerReport, Round, RoundOwner, Rounds},
     routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
@@ -98,6 +99,16 @@ struct Committed<'a> {
     key: &'a AttemptKey,
     package: &'a Package,
     input: DriverInputKind,
+    /// The mode it was dispatched at.
+    mode: miumiu_contracts::permission::EffectiveMode,
+}
+
+/// A request a driver put to the owner that waits for an answer.
+struct Asked {
+    id: String,
+    digest: String,
+    expires_at_ms: i64,
+    answer: tokio::sync::oneshot::Sender<Verdict>,
 }
 
 impl Committed<'_> {
@@ -159,6 +170,7 @@ impl AttemptCoordinator {
                 drivers,
                 workspace,
                 read_feature: features.contains_feature_id(crate::features::WORKSPACE_READ),
+                write_feature: features.contains_feature_id(crate::features::WORKSPACE_WRITE),
                 hard_chat_budget: budget,
                 ceiling,
             },
@@ -231,6 +243,7 @@ impl AttemptCoordinator {
                     external_exclusion: None,
                     recent_success: None,
                     parent_mode: None,
+                    outside_writes: self.registry.write_feature,
                 },
             )
             .await
@@ -338,6 +351,7 @@ impl AttemptCoordinator {
                 || inherited.as_ref().is_some_and(|g| g.hard())
                 || agent_budget.max_total_tokens.is_some()
                 || agent_budget.max_model_iterations.is_some();
+            let is_work = req.round.is_some() || step.is_some();
             let mut decision = self
                 .registry
                 .evaluate(
@@ -348,12 +362,13 @@ impl AttemptCoordinator {
                             None => limits.and_then(|l| l.root.as_deref()),
                         },
                         chat_workspace_root: req.chat_workspace_root.as_deref(),
-                        is_work: req.round.is_some() || step.is_some(),
+                        is_work,
                         needs_work_mutation: limits.is_some_and(|l| l.mutation),
                         hard_model_budget: hard_budget,
                         external_exclusion: exclusion,
                         recent_success: recent_id,
                         parent_mode: req.parent.as_ref().map(|p| &p.mode),
+                        outside_writes: !is_work && Reach::of(req.agent.features()).write,
                     },
                 )
                 .await;
@@ -449,7 +464,7 @@ impl AttemptCoordinator {
                     AttemptReport { not_started: true, ..AttemptReport::error("cancelled before dispatch") },
                 )
             } else {
-                let at = Committed { req: &req, decision: &decision, key, package: &package, input: traits.input };
+                let at = Committed { req: &req, decision: &decision, key, package: &package, input: traits.input, mode: attempt.scope.mode };
                 Box::pin(self.run_attempt(&at, driver, resume)).await
             };
             let record = match execution {
@@ -508,7 +523,7 @@ impl AttemptCoordinator {
         let stop_requested = || self.should_stop(at.req, at.key);
         let input = match at.input {
             DriverInputKind::SessionWindow => DriverInput::Local { request: at.req, stop_requested: &stop_requested },
-            DriverInputKind::DisclosedText => DriverInput::Disclosed { package: at.package, resume },
+            DriverInputKind::DisclosedText => DriverInput::Disclosed { package: at.package, resume, reach: Reach::of(at.req.agent.features()) },
         };
         let ended = self.pump(at, driver, input).await?;
         let (phase, report) = self.settle(at, ended).await?;
@@ -517,22 +532,23 @@ impl AttemptCoordinator {
 
     /// Runs `driver` on the attempt and takes in what it reports until it
     /// returns, checking on every ledger notification and every 100 ms
-    /// whether to stop it. A report the host could not take in, or a check
-    /// that failed, stops the driver and fails the attempt whatever the
-    /// driver then says.
+    /// whether to stop it and whether the owner answered what it asked. A
+    /// report the host could not take in, or a check that failed, stops the
+    /// driver and fails the attempt whatever the driver then says.
     async fn pump(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, input: DriverInput<'_>) -> Result<Ended> {
         let stop = CancellationToken::new();
         let (events, mut rx) = mpsc::channel(32);
-        let task = driver.run(DriverTurn { key: at.key, decision: at.decision, input, stop: stop.clone(), events });
+        let task = driver.run(DriverTurn { key: at.key, decision: at.decision, input, stop: stop.clone(), events, mode: at.mode });
         tokio::pin!(task);
         let mut draft = self.drafts.open(at.key);
         let (mut usage, mut outcome, mut events_open, mut ingress_error) = (None, None, true, None);
+        let mut asked = Vec::new();
         let mut clock = tokio::time::interval(Duration::from_millis(100));
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while outcome.is_none() || events_open {
             let taken = tokio::select! {
                 event = rx.recv(), if events_open => match event {
-                    Some(event) => self.take_in(at, event, &stop, &mut draft, &mut usage),
+                    Some(event) => self.take_in(at, event, &stop, &mut draft, &mut usage, &mut asked),
                     None => {
                         events_open = false;
                         Ok(())
@@ -542,7 +558,10 @@ impl AttemptCoordinator {
                     outcome = Some(result);
                     Ok(())
                 }
-                _ = watch_tick(&self.ledger, &mut clock), if outcome.is_none() => self.check(at, &stop, &mut draft).await,
+                _ = watch_tick(&self.ledger, &mut clock), if outcome.is_none() => match self.answer_asked(at, &mut asked) {
+                    Ok(()) => self.check(at, &stop, &mut draft).await,
+                    Err(error) => Err(error),
+                },
             };
             if let Err(error) = taken {
                 stop.cancel();
@@ -557,7 +576,9 @@ impl AttemptCoordinator {
 
     /// Takes in one report of the running driver: records its acceptance,
     /// keeps a page of evidence before the driver may read it, adds to the
-    /// draft while the attempt is not stopping, and keeps the latest usage.
+    /// draft while the attempt is not stopping, keeps the latest usage,
+    /// records its tool calls, context size and the requests it answered,
+    /// puts what it asks to the owner, and records a widened mode.
     fn take_in(
         &self,
         at: &Committed<'_>,
@@ -565,6 +586,7 @@ impl AttemptCoordinator {
         stop: &CancellationToken,
         draft: &mut DraftWriter<'_>,
         usage: &mut Option<TokenUsage>,
+        asked: &mut Vec<Asked>,
     ) -> Result<()> {
         match event {
             DriverEvent::Accepted { binding } => self.ledger.accepted(at.key, Some(binding)).map(drop),
@@ -591,7 +613,97 @@ impl AttemptCoordinator {
                 *usage = Some(TokenUsage { input_tokens, output_tokens, total_tokens: input_tokens.saturating_add(output_tokens), ..Default::default() });
                 Ok(())
             }
+            DriverEvent::Activity { call } => {
+                let source = format!("tool/{}", blake3::hash(call.id.as_bytes()).to_hex());
+                self.ledger.record_event(at.key, &source, "external_tool_call", serde_json::to_value(&call)?).map(drop)
+            }
+            DriverEvent::ContextUsage { used, size } => {
+                self.ledger.record_event(at.key, "context", "context_usage", json!({ "used": used, "size": size })).map(drop)
+            }
+            DriverEvent::Decided { id, description, allowed } => {
+                let source = format!("permission/{}", blake3::hash(id.as_bytes()).to_hex());
+                let payload = json!({ "id": id, "description": description, "answer": if allowed { "allowed" } else { "refused" } });
+                self.ledger.record_event(at.key, &source, "external_permission", payload).map(drop)
+            }
+            DriverEvent::Approval { request, answer } => self.ask_owner(at, request, answer, asked),
+            DriverEvent::Widened { reason } => self.ledger.widened(at.key, &reason),
         }
+    }
+
+    /// Puts what a driver asks to the owner: what the owner accepted for the
+    /// rest of the session is allowed at once, without asking; otherwise the
+    /// request waits in the attempt's approvals until the owner decides, it
+    /// expires, or the attempt stops (`answer_asked`). An attempt that no
+    /// longer runs has its driver's request cancelled.
+    fn ask_owner(&self, at: &Committed<'_>, request: AskedApproval, answer: tokio::sync::oneshot::Sender<Verdict>, asked: &mut Vec<Asked>) -> Result<()> {
+        let record = self.ledger.current(&at.key.run_id)?.context("attempt missing")?;
+        if record.key != *at.key || record.phase != AttemptPhase::Running {
+            let _ = answer.send(Verdict::Cancel);
+            return Ok(());
+        }
+        if self.ledger.session_consents(record.root_session(), &request.subject)? {
+            let payload = json!({ "id": request.id, "description": request.description, "answer": "accepted for the session" });
+            self.ledger.record_event(at.key, &format!("permission/{}", request.id), "external_permission", payload)?;
+            let _ = answer.send(Verdict::Allow);
+            return Ok(());
+        }
+        let asker = match &at.req.round {
+            None => Asker::Chat,
+            Some(round) => Asker::Round {
+                active_left_ms: round.lease.active_left().map(|left| i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
+            },
+        };
+        let expires_at_ms = approval_expiry(chrono::Utc::now().timestamp_millis(), record.scope.deadline_ms, asker);
+        let approval = ApprovalRequest {
+            id: &request.id,
+            digest: &request.digest,
+            kind: request.kind,
+            subject: &request.subject,
+            description: &request.description,
+            expires_at_ms,
+        };
+        if let Err(error) = self.ledger.request_approval(at.key, &approval) {
+            // The attempt stopped meanwhile: nobody is left to ask.
+            let running = self.ledger.current(&at.key.run_id)?.is_some_and(|a| a.key == *at.key && a.phase == AttemptPhase::Running);
+            if running {
+                return Err(error);
+            }
+            let _ = answer.send(Verdict::Cancel);
+            return Ok(());
+        }
+        asked.push(Asked { id: request.id, digest: request.digest, expires_at_ms, answer });
+        Ok(())
+    }
+
+    /// Answers each request a driver put to the owner that no longer waits:
+    /// accepted, it is handed over and allowed once; declined, refused once;
+    /// cancelled by the owner, or left behind by an attempt that stopped or
+    /// moved on, cancelled. One left unanswered past its expiry is declined.
+    fn answer_asked(&self, at: &Committed<'_>, asked: &mut Vec<Asked>) -> Result<()> {
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let record = self.ledger.current(&at.key.run_id)?.filter(|a| a.key == *at.key);
+        let now = chrono::Utc::now().timestamp_millis();
+        for waiting in std::mem::take(asked) {
+            let approval = record.as_ref().and_then(|a| a.approvals.iter().find(|g| g.approval_id == waiting.id));
+            let verdict = match approval.map(|g| (g.phase, g.decision)) {
+                Some((ApprovalPhase::Pending, _)) if now >= waiting.expires_at_ms => {
+                    self.ledger.invalidate_approval(at.key, &waiting.id, &waiting.digest, "expired")?;
+                    Verdict::Reject
+                }
+                Some((ApprovalPhase::Pending, _)) => {
+                    asked.push(waiting);
+                    continue;
+                }
+                Some((ApprovalPhase::Approved, _)) if self.ledger.hand_over_approval(at.key, &waiting.id, &waiting.digest)? => Verdict::Allow,
+                Some((ApprovalPhase::Denied, Some(miumiu_contracts::permission::ApprovalDecision::Cancel))) => Verdict::Cancel,
+                Some((ApprovalPhase::Denied, _)) => Verdict::Reject,
+                _ => Verdict::Cancel,
+            };
+            let _ = waiting.answer.send(verdict);
+        }
+        Ok(())
     }
 
     /// Cancels `stop` once the host wants the attempt stopped, or once the

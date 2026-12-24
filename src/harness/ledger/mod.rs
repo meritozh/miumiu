@@ -1304,6 +1304,52 @@ impl AttemptLedger {
         })
     }
 
+    /// Hands the approved request `id` of `key` to the driver that asked,
+    /// which acts on it outside the daemon: the approval is released with no
+    /// intent recorded, since the host sees no receipt of what the driver
+    /// does with it (its restart policy covers that). False, with nothing
+    /// changed, once the attempt no longer runs or the approval is no longer
+    /// approved and unexpired.
+    pub(crate) fn hand_over_approval(&self, key: &AttemptKey, id: &str, digest: &str) -> Result<bool> {
+        self.transaction(&key.run_id, None, |tx| {
+            let Ok(a) = tx.current_mut(key) else { return Ok(false) };
+            if a.phase != AttemptPhase::Running {
+                return Ok(false);
+            }
+            let Some(approval) = a.approvals.iter_mut().find(|g| g.approval_id == id) else { return Ok(false) };
+            if approval.phase != ApprovalPhase::Approved || approval.action_digest != digest || now() >= approval.expires_at_ms {
+                return Ok(false);
+            }
+            approval.phase = ApprovalPhase::Released;
+            tx.save_attempt()?;
+            tx.event(Some(key), "approval_handed_over", None, json!({ "approval_id": id }))?;
+            Ok(true)
+        })
+    }
+
+    /// The driver of the running attempt `key` saw its native session leave
+    /// the attempt's mode for a wider one (review R24): the attempt may have
+    /// changed what its mode forbids. In one write it awaits reconciliation
+    /// and counts as able to write, so a restart before its driver returns
+    /// leaves it for the owner too. Its driver cancels the native turn and
+    /// reports the attempt awaiting reconciliation; an attempt already
+    /// decided or awaiting reconciliation is left as it is.
+    pub(crate) fn widened(&self, key: &AttemptKey, reason: &str) -> Result<()> {
+        ensure!(!reason.trim().is_empty() && reason.len() <= 4096, "invalid widening reason");
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            if a.phase.is_terminal() || a.phase == AttemptPhase::NeedsReconciliation {
+                return Ok(());
+            }
+            a.scope.restart.effects = AttemptEffects::MayWrite;
+            a.stop_requested = true;
+            a.handoff = None;
+            tx.event(Some(key), "mode_widened", None, json!({ "reason": reason }))?;
+            Self::transition_finish(tx, key, AttemptPhase::NeedsReconciliation, AttemptReport::error(reason))?;
+            tx.save_attempt()
+        })
+    }
+
     pub fn control(&self, key: &AttemptKey, command: &ControlCommand) -> Result<ControlReceipt> {
         self.control_preflight(key, command, None)
     }

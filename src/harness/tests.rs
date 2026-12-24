@@ -207,6 +207,36 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     assert!(ledger.dispatch(&run_ctx("run-5", "sess-4"), None, decision_builtin(), scope_ws(Some(&ws2), false)).is_ok());
 }
 
+/// After a restart, an attempt outside the daemon whose driver cannot tell
+/// what became of it (an ACP agent's) ends interrupted if it ran in plan,
+/// having changed nothing, and otherwise awaits the owner, however far it
+/// got; one whose driver can tell awaits that driver's observation (§5.8).
+#[test]
+fn a_restart_ends_an_unobservable_attempt_by_what_it_may_have_changed() {
+    use super::ledger::{AttemptEffects, RestartPolicy};
+    let env = HarnessEnv::new();
+    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let dispatched = |run: &str, observable: bool, effects: AttemptEffects, accepted: bool| {
+        let restart = RestartPolicy { in_process: false, observable, effects };
+        let scope = AttemptScope { restart, ..scope_ws(Some(&env.ws(run)), effects == AttemptEffects::ReadOnly) };
+        let attempt = ledger.dispatch(&run_ctx(run, run), None, decision_builtin(), scope).unwrap();
+        if accepted {
+            ledger.accepted(&attempt.key, Some(native_binding(run))).unwrap();
+        }
+        attempt.key
+    };
+    let read_only = dispatched("read-only", false, AttemptEffects::ReadOnly, true);
+    let unaccepted = dispatched("unaccepted", false, AttemptEffects::ReadOnly, false);
+    let may_write = dispatched("may-write", false, AttemptEffects::MayWrite, true);
+    let observable = dispatched("observable", true, AttemptEffects::ReadOnly, true);
+    let recovered = ledger.recover().unwrap();
+    let phase = |key: &super::ledger::AttemptKey| recovered.iter().find(|r| r.key == *key).map(|r| r.phase);
+    assert_eq!(phase(&read_only), Some(AttemptPhase::Interrupted));
+    assert_eq!(phase(&unaccepted), Some(AttemptPhase::Interrupted));
+    assert_eq!(phase(&may_write), Some(AttemptPhase::NeedsReconciliation));
+    assert_eq!(phase(&observable), Some(AttemptPhase::NeedsReconciliation));
+}
+
 /// An attempt works beside the leases of the attempts whose agent calls it
 /// runs for, up the chain: each waits for its call. Every other lease in
 /// the workspace still refuses it: another session's, and a sibling call
@@ -867,6 +897,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
                 external_exclusion: None,
                 recent_success: None,
                 parent_mode: None,
+                outside_writes: true,
             },
         )
         .await;
@@ -1645,6 +1676,7 @@ fn chat_asks(hard: bool, exclusion: Option<&str>) -> super::routing::Requirement
         external_exclusion: exclusion,
         recent_success: None,
         parent_mode: None,
+        outside_writes: true,
     }
 }
 
@@ -1660,6 +1692,7 @@ fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion:
         external_exclusion: exclusion,
         recent_success: None,
         parent_mode: None,
+        outside_writes: false,
     }
 }
 
@@ -2212,8 +2245,9 @@ async fn routing_reads_each_declared_trait_on_its_own() {
 /// The registry refuses a driver, the builtin, an enabled or a disabled one,
 /// whose traits disagree on where it runs: in the daemon but given only
 /// disclosed text or continuing a native thread; outside it but given the
-/// session window, metered by the daemon or running beyond plan; or reading
-/// a pinned checkout beyond plan.
+/// session window or metered by the daemon; or reading a pinned checkout
+/// beyond plan. A driver outside the daemon may run beyond plan (an ACP
+/// agent asks the host for what its mode does not allow).
 #[test]
 fn the_registry_refuses_a_driver_whose_traits_disagree() {
     use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
@@ -2225,7 +2259,6 @@ fn the_registry_refuses_a_driver_whose_traits_disagree() {
         (DriverTraits { resumes_native_thread: true, ..local }, "harness driver odd runs in the daemon, so it has no native thread to resume"),
         (DriverTraits { input: DriverInputKind::SessionWindow, ..remote }, "harness driver odd must read the session window exactly when it runs in the daemon"),
         (DriverTraits { meters_model_calls: true, ..remote }, "harness driver odd runs outside the daemon, so no daemon meter sees its model calls"),
-        (DriverTraits { modes: local.modes, ..remote }, "harness driver odd runs outside the daemon, where the host cannot gate its writes, so it runs only in plan"),
         (DriverTraits { workspace: WorkspaceNeed::PinnedCheckout, ..local }, "harness driver odd reads a pinned checkout, so it runs only in plan"),
     ];
     for (traits, reason) in contradictions {
@@ -2234,6 +2267,8 @@ fn the_registry_refuses_a_driver_whose_traits_disagree() {
         assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &["odd".into()])), reason);
     }
     assert!(super::Drivers::new(driver("builtin", local), [driver("reviewer", remote)], &[]).is_ok());
+    let asking = DriverTraits { modes: local.modes, workspace: WorkspaceNeed::Optional, ..remote };
+    assert!(super::Drivers::new(driver("builtin", local), [driver("agent", asking)], &[]).is_ok());
 }
 
 /// A chat session whose turns may run on `fake`, beside the builtin answering

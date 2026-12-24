@@ -1,8 +1,10 @@
 //! Agents run over the Agent Client Protocol (ACP), one confined process per
-//! attempt: each `acpAgents` entry registers a driver of its id. Until the
-//! host decides what an agent may do and asks the owner about the rest (step
-//! 25), an attempt runs only in the agent's plan mode, and every permission
-//! the agent asks for is refused.
+//! attempt: each `acpAgents` entry registers a driver of its id. An attempt
+//! runs in the agent's session mode that the entry's table maps the
+//! attempt's mode to (D1), and every permission the agent asks for is
+//! answered by `permission::acp_disposition` at that mode: allowed once,
+//! refused once, or put to the owner.
+mod calls;
 mod process;
 mod session;
 #[cfg(test)]
@@ -16,20 +18,23 @@ use super::{hash, NativeBinding, Stamp};
 use crate::harness::{
     driver::{DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::AttemptRecord,
+    permission::ModeRow,
     RoutingDecision,
 };
 use crate::tools::{confinement::Confinement, sandbox::Sandbox};
 use agent_client_protocol::ByteStreams;
 use anyhow::{ensure, Context, Result};
-use plugin_config::AcpAgentConfig;
+use miumiu_contracts::permission::{EffectiveMode, RuntimeMode, RuntimeModes};
+use plugin_config::{AcpAgentConfig, AcpModes};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 /// Outside the daemon and unmetered, given the disclosed text in a workspace
-/// directory, held to plan, able to continue its session, and not observable
-/// after a restart: its turn lives only in the agent's own store.
+/// directory, able to continue its session, and not observable after a
+/// restart: its turn lives only in the agent's own store. It runs the modes
+/// its entry maps (`modes`).
 const TRAITS: DriverTraits = DriverTraits {
     in_process: false,
     observable: false,
@@ -40,7 +45,7 @@ const TRAITS: DriverTraits = DriverTraits {
     modes: DriverModes::PlanOnly,
 };
 /// What names how the driver binds an attempt, in its profile revision.
-const PROTOCOL_REV: &str = "acp-v1-plan";
+const PROTOCOL_REV: &str = "acp-v1";
 /// The longest prompt disclosed to an agent, as to every external driver.
 const PROMPT_LIMIT: usize = 512 * 1024;
 /// How much of the agent's stderr a failure's reason quotes: the end of it.
@@ -75,6 +80,7 @@ pub(crate) trait Stop: Send {
 pub(crate) struct AcpDriver {
     id: String,
     config: AcpAgentConfig,
+    traits: DriverTraits,
     launcher: Box<dyn Launch>,
     sandbox: Arc<Sandbox>,
     /// The name and version the agent's executable last gave at
@@ -86,7 +92,6 @@ pub(crate) struct AcpDriver {
 /// What an attempt in a workspace needs, found without starting the agent.
 struct Ready<'a> {
     workspace: PathBuf,
-    plan: &'a str,
     executable: &'a Path,
 }
 
@@ -103,21 +108,25 @@ impl AcpDriver {
     /// The driver of the entry `acpAgents.<id>`, starting its agent through
     /// `launcher`, confined and kept out of protected directories by `sandbox`.
     pub(crate) fn new(id: String, config: AcpAgentConfig, launcher: Box<dyn Launch>, sandbox: Arc<Sandbox>) -> Self {
-        Self { id, config, launcher, sandbox, introduced: Mutex::new(None) }
+        let traits = DriverTraits { modes: driver_modes(&config.modes), ..TRAITS };
+        Self { id, config, traits, launcher, sandbox, introduced: Mutex::new(None) }
     }
 
-    /// Whether an attempt can run in `workspace`, and what it runs with. A Work
-    /// round's attempt does not run here yet: its answer settles against the
-    /// commit routing pinned, which this driver does not read.
-    fn ready(&self, workspace: Option<&Path>, is_work: bool) -> Result<Ready<'_>> {
+    /// Whether an attempt at `mode` can run in `workspace`, and what it runs
+    /// with. The entry must map the attempt's mode to a session mode of the
+    /// agent. A Work round's attempt does not run here yet: its answer
+    /// settles against the commit routing pinned, which this driver does
+    /// not read.
+    fn ready(&self, workspace: Option<&Path>, is_work: bool, mode: &EffectiveMode) -> Result<Ready<'_>> {
         ensure!(!is_work, "an ACP agent does not run Work yet");
-        let plan = self.config.modes.plan.as_deref().with_context(|| format!("acpAgents.{} maps no session mode to plan", self.id))?;
+        let row = ModeRow::of(mode);
+        ensure!(session_mode(&self.config.modes, row).is_some(), "acpAgents.{} maps no session mode to {}", self.id, row_name(row));
         let workspace = workspace.context("an ACP agent needs a workspace directory")?;
         let workspace = workspace.canonicalize().with_context(|| format!("the workspace {} cannot be resolved", workspace.display()))?;
         ensure!(!self.sandbox.protects(&workspace), "the workspace {} is in a protected directory", workspace.display());
         ensure!(self.sandbox.confines_processes(), "process confinement unavailable");
         let executable = self.launcher.executable().map_err(|reason| anyhow::anyhow!("{reason}"))?;
-        Ok(Ready { workspace, plan, executable })
+        Ok(Ready { workspace, executable })
     }
 
     /// The revision an attempt in `workspace` is bound to: the driver's id,
@@ -139,10 +148,10 @@ impl AcpDriver {
         *self.introduced.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, introduced));
     }
 
-    /// What `run` needs before it starts the agent for `decision`, or why it
-    /// cannot.
-    fn prepare(&self, decision: &RoutingDecision, prompt: &str) -> Result<Prepared<'_>> {
-        let ready = self.ready(decision.workspace.as_deref(), false)?;
+    /// What `run` needs before it starts the agent for `decision` at `mode`,
+    /// or why it cannot.
+    fn prepare(&self, decision: &RoutingDecision, prompt: &str, mode: &EffectiveMode) -> Result<Prepared<'_>> {
+        let ready = self.ready(decision.workspace.as_deref(), false, mode)?;
         let revision = self.revision(&ready.workspace);
         ensure!(decision.profile_rev.as_deref() == Some(revision.as_str()), "the agent's entry or workspace changed since routing");
         ensure!(prompt.len() <= PROMPT_LIMIT, "external prompt exceeds disclosure limit");
@@ -159,13 +168,13 @@ impl HarnessDriver for AcpDriver {
     }
 
     fn traits(&self) -> &DriverTraits {
-        &TRAITS
+        &self.traits
     }
 
     /// Resolves nothing but files: the version is what the executable said
     /// at its last attempt's `initialize`, until it changes.
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
-        let probed = self.ready(target.workspace, target.is_work).and_then(|ready| {
+        let probed = self.ready(target.workspace, target.is_work, &target.mode).and_then(|ready| {
             let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
             let version = self.introduction(&stamp).unwrap_or_else(|| "not started yet".into());
             anyhow::Ok((self.revision(&ready.workspace), version))
@@ -177,10 +186,10 @@ impl HarnessDriver for AcpDriver {
     }
 
     async fn run(&self, turn: DriverTurn<'_>) -> Result<DriverOutcome> {
-        let DriverInput::Disclosed { package, resume } = turn.input else {
+        let DriverInput::Disclosed { package, resume, reach } = turn.input else {
             return Ok(DriverOutcome::NotStarted { reason: "an ACP agent takes only disclosed text".into() });
         };
-        let Prepared { ready, revision, stamp, confinement } = match self.prepare(turn.decision, &package.prompt) {
+        let Prepared { ready, revision, stamp, confinement } = match self.prepare(turn.decision, &package.prompt, &turn.mode) {
             Ok(prepared) => prepared,
             Err(error) => return Ok(DriverOutcome::NotStarted { reason: format!("{error:#}") }),
         };
@@ -196,9 +205,16 @@ impl HarnessDriver for AcpDriver {
             profile_rev: revision.clone(),
             storage_id: String::new(),
         };
+        let sandbox = self.sandbox.clone();
+        let protects = move |path: &Path| sandbox.protects(path);
+        let roots = [ready.workspace.clone()];
         let attempt = session::Attempt {
+            agent: &self.id,
             cwd: &ready.workspace,
-            plan: ready.plan,
+            modes: &self.config.modes,
+            mode: turn.mode,
+            reach,
+            jail: crate::harness::permission::Jail { roots: &roots, protects: &protects },
             model: self.config.model.as_deref(),
             resume: resume.as_deref(),
             prompt: &package.prompt,
@@ -215,6 +231,43 @@ impl HarnessDriver for AcpDriver {
     /// Never asked: an ACP agent is not observable.
     async fn observe(&self, _attempt: &AttemptRecord) -> Option<DriverOutcome> {
         None
+    }
+}
+
+/// The modes an entry runs: the runtime modes its table maps, or plan alone
+/// when it maps none.
+fn driver_modes(modes: &AcpModes) -> DriverModes {
+    let mapped: Vec<RuntimeMode> = RuntimeMode::ALL.into_iter().filter(|runtime| session_mode(modes, ModeRow::Runtime(*runtime)).is_some()).collect();
+    match mapped.is_empty() {
+        true => DriverModes::PlanOnly,
+        false => DriverModes::Runtime(RuntimeModes::of(&mapped)),
+    }
+}
+
+/// The agent's session mode the entry maps `row` to.
+pub(super) fn session_mode(modes: &AcpModes, row: ModeRow) -> Option<&str> {
+    match row {
+        ModeRow::Plan => modes.plan.as_deref(),
+        ModeRow::Runtime(RuntimeMode::ApprovalRequired) => modes.approval_required.as_deref(),
+        ModeRow::Runtime(RuntimeMode::AutoAcceptEdits) => modes.auto_accept_edits.as_deref(),
+        ModeRow::Runtime(RuntimeMode::Auto) => modes.auto.as_deref(),
+        ModeRow::Runtime(RuntimeMode::FullAccess) => modes.full_access.as_deref(),
+    }
+}
+
+/// The narrowest of MiuMiu's rows the entry maps to the agent's session
+/// mode `id`; none for a mode the table does not know.
+pub(super) fn narrowest_row(modes: &AcpModes, id: &str) -> Option<ModeRow> {
+    std::iter::once(ModeRow::Plan)
+        .chain(RuntimeMode::ALL.into_iter().map(ModeRow::Runtime))
+        .find(|row| session_mode(modes, *row) == Some(id))
+}
+
+/// How the config names `row`.
+fn row_name(row: ModeRow) -> String {
+    match row {
+        ModeRow::Plan => "plan".into(),
+        ModeRow::Runtime(runtime) => serde_json::to_value(runtime).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
     }
 }
 

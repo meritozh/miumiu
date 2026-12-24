@@ -8,10 +8,14 @@ use super::{
     HarnessProfile, ModelBinding, RoutingDecision,
 };
 use anyhow::{ensure, Result};
-use miumiu_contracts::{harness::NativeBinding, permission::EffectiveMode};
+use miumiu_contracts::{
+    harness::NativeBinding,
+    permission::{EffectiveMode, RequestKind},
+};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -28,8 +32,9 @@ pub(crate) use miumiu_contracts::harness::{DriverInputKind, DriverModes, DriverT
 /// `in_process` whether a failed dispatch had an effect and whether a
 /// restart left the attempt running, so traits that disagree would misjudge
 /// either without a word. A driver that reads a pinned checkout never
-/// writes, and the host cannot gate the writes of a process it does not
-/// run, so either runs only in plan.
+/// writes, so it runs only in plan. A driver outside the daemon that runs
+/// other modes asks the host for what its mode does not allow by itself
+/// (`DriverEvent::Approval`).
 fn check(id: &str, traits: &DriverTraits) -> Result<()> {
     ensure!(
         traits.in_process == (traits.input == DriverInputKind::SessionWindow),
@@ -43,13 +48,8 @@ fn check(id: &str, traits: &DriverTraits) -> Result<()> {
         traits.in_process || !traits.meters_model_calls,
         "harness driver {id} runs outside the daemon, so no daemon meter sees its model calls"
     );
-    let plan_only = traits.modes == DriverModes::PlanOnly;
     ensure!(
-        traits.in_process || plan_only,
-        "harness driver {id} runs outside the daemon, where the host cannot gate its writes, so it runs only in plan"
-    );
-    ensure!(
-        traits.workspace != WorkspaceNeed::PinnedCheckout || plan_only,
+        traits.workspace != WorkspaceNeed::PinnedCheckout || traits.modes == DriverModes::PlanOnly,
         "harness driver {id} reads a pinned checkout, so it runs only in plan"
     );
     Ok(())
@@ -91,6 +91,8 @@ pub(crate) struct DriverTurn<'a> {
     pub stop: CancellationToken,
     /// Where the driver reports what it does while it runs.
     pub events: mpsc::Sender<DriverEvent>,
+    /// The mode the attempt runs at.
+    pub mode: EffectiveMode,
 }
 
 /// What a driver is given of the turn, by its `input` trait.
@@ -103,10 +105,12 @@ pub(crate) enum DriverInput<'a> {
         request: &'a TurnRequest<'a>,
         stop_requested: &'a (dyn Fn() -> Result<bool> + Send + Sync),
     },
-    /// The disclosed package and the native thread to continue.
+    /// The disclosed package, the native thread to continue, and what the
+    /// call's features let the driver do beyond reading.
     Disclosed {
         package: &'a Package,
         resume: Option<NativeBinding>,
+        reach: super::permission::Reach,
     },
 }
 
@@ -130,6 +134,60 @@ pub(crate) enum DriverEvent {
         text: String,
         ack: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
     },
+    /// A tool call of the native turn, as it stands now: the host records
+    /// it on the attempt; the session's history keeps only MiuMiu's own
+    /// conversation.
+    Activity { call: ToolActivity },
+    /// How full the native session's context window is. Shown, never
+    /// charged: no token was spent by it.
+    ContextUsage { used: u64, size: u64 },
+    /// The driver answered a request for permission by itself, as the
+    /// attempt's mode decides; the host records the answer.
+    Decided { id: String, description: String, allowed: bool },
+    /// The driver asks the owner to decide a request the attempt's mode
+    /// does not decide by itself. The host answers at once what the owner
+    /// already accepted for the session, and otherwise once the owner
+    /// decides, the request expires, or the attempt stops.
+    Approval { request: AskedApproval, answer: tokio::sync::oneshot::Sender<Verdict> },
+    /// The native session left the attempt's mode for a wider one, so the
+    /// attempt may have changed what its mode forbids (review R24): from now
+    /// on it awaits reconciliation, and the driver cancels its turn.
+    Widened { reason: String },
+}
+
+/// A tool call of a native turn, merged from every report of it so far.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ToolActivity {
+    /// The tool call's id in the native session.
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub locations: Vec<PathBuf>,
+}
+
+/// What a driver asks the owner to decide: the request `id` (unique within
+/// the attempt), the digest of the exact operation it releases, what it is
+/// about across the session (`subject`, which a session grant matches), and
+/// how the owner sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AskedApproval {
+    pub id: String,
+    pub digest: String,
+    pub kind: RequestKind,
+    pub subject: String,
+    pub description: String,
+}
+
+/// How the host answers a driver's request for the owner's decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Accepted, once or for the session: allow it once.
+    Allow,
+    /// Declined, or expired unanswered: refuse it once.
+    Reject,
+    /// The owner cancelled the attempt, or it stopped or moved on.
+    Cancel,
 }
 
 /// How an attempt ended, as its driver tells it.

@@ -140,6 +140,8 @@ pub(super) struct HarnessRouter {
     pub drivers: Drivers,
     pub workspace: PathBuf,
     pub read_feature: bool,
+    /// Whether the bundle grants workspace writes at all.
+    pub write_feature: bool,
     pub hard_chat_budget: bool,
     /// The widest runtime mode any attempt runs at (`maxRuntimeMode`).
     pub ceiling: RuntimeMode,
@@ -158,6 +160,11 @@ pub(super) struct Requirements<'a> {
     /// The mode of the attempt whose agent call this is: a child call runs
     /// within it, as within `maxRuntimeMode`.
     pub parent_mode: Option<&'a EffectiveMode>,
+    /// Whether the call grants a driver outside the daemon anything to
+    /// change: its features hold workspace writes and it runs under no
+    /// Work's lease (a research round only reads; a coding round runs on no
+    /// such driver). Without it such a driver runs in plan.
+    pub outside_writes: bool,
 }
 
 #[derive(Deserialize)]
@@ -297,7 +304,7 @@ impl HarnessRouter {
             // a Work step as any other.
             let caller = if req.is_work && req.parent_mode.is_none() { Caller::Unattended } else { Caller::Chat };
             let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
-            let resolved = resolve(caller, asked, bound, profile, traits);
+            let resolved = resolve(caller, asked, bound, profile, traits, req.outside_writes);
             let mode = match &resolved {
                 Ok(mode) => *mode,
                 Err(Refused { asked, .. }) => *asked,

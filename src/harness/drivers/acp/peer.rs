@@ -23,16 +23,51 @@ pub(crate) enum Modes {
     None,
 }
 
+/// One request for permission the agent makes.
+#[derive(Clone)]
+pub(crate) struct Asking {
+    /// The tool call it reports before it asks, if any.
+    pub announce: Option<v1::ToolCall>,
+    /// What the request says of the tool call.
+    pub request: v1::ToolCallUpdate,
+    /// The options it offers, in order.
+    pub options: Vec<v1::PermissionOptionKind>,
+    /// Whether, answered `Cancelled`, it waits for the client to cancel its
+    /// turn and ends it cancelled, as the protocol has it; otherwise it goes
+    /// on as if refused.
+    pub cancelled_ends_turn: bool,
+}
+
+impl Asking {
+    /// A request about the tool call `id` of `kind` on `paths`, offering
+    /// every option, reported in full in the request itself.
+    pub(crate) fn about(id: &str, kind: v1::ToolKind, paths: &[&std::path::Path]) -> Self {
+        let locations = paths.iter().map(|path| v1::ToolCallLocation::new(path.to_path_buf())).collect::<Vec<_>>();
+        let fields = v1::ToolCallUpdateFields::new().kind(kind).title(format!("{kind:?} {id}")).locations(locations);
+        Self { announce: None, request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option(), cancelled_ends_turn: true }
+    }
+}
+
+/// Every kind of option, the standing ones first.
+pub(crate) fn every_option() -> Vec<v1::PermissionOptionKind> {
+    use v1::PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
+    vec![AllowAlways, AllowOnce, RejectOnce, RejectAlways]
+}
+
 /// What the agent does with one prompt.
 #[derive(Clone)]
 pub(crate) enum Prompted {
     /// Streams each chunk as the answer's text, then ends its turn so.
     Answer { chunks: Vec<&'static str>, stop: v1::StopReason },
-    /// Asks permission for an edit, offering `options` in order, then answers "asked".
-    AskPermission { options: Vec<v1::PermissionOptionKind> },
-    /// Reports it left plan for `mode`, the way it offers its modes, then
+    /// Makes each request in turn, waiting for each answer, then answers
+    /// "asked". A request answered `Cancelled` may end its turn cancelled
+    /// once the client cancels it (`Asking::cancelled_ends_turn`).
+    Ask(Vec<Asking>),
+    /// Sends each update, then answers "reported".
+    Report(Vec<v1::SessionUpdate>),
+    /// Reports the session in `mode`, the way it offers its modes, then
     /// ends its turn once cancelled.
-    LeavePlan(&'static str),
+    Widen(&'static str),
     /// Streams `chunk`, then ends its turn once cancelled.
     UntilCancelled { chunk: &'static str },
     /// Streams `chunk`, waits until the test notifies `release`, then ends
@@ -110,6 +145,11 @@ impl ScriptedAgent {
     /// The file the agent starts from; replacing it installs another agent.
     pub(crate) fn file(&self) -> &Path {
         &self.file
+    }
+
+    /// Plays `prompted` after the prompts it has left.
+    pub(crate) fn then(&self, prompted: Prompted) {
+        self.script.lock().unwrap().prompts.push_back(prompted);
     }
 
 }
@@ -313,18 +353,34 @@ impl Connection {
                 }
                 responder.respond(v1::PromptResponse::new(stop))
             }
-            Prompted::AskPermission { options } => {
-                let (asking, seen) = (cx.clone(), self.seen.clone());
+            Prompted::Ask(requests) => {
+                let (asking, peer) = (cx.clone(), self.clone());
                 cx.spawn(async move {
-                    let offered = options.iter().enumerate().map(|(at, kind)| v1::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), *kind)).collect();
-                    let edit = v1::ToolCallUpdate::new("edit-1", v1::ToolCallUpdateFields::new().kind(v1::ToolKind::Edit).title("edit a file".to_owned()));
-                    let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), edit, offered)).block_task().await?;
-                    seen.lock().unwrap().permissions.push(answered.outcome);
+                    for request in requests {
+                        if let Some(call) = request.announce {
+                            asking.send_notification(v1::SessionNotification::new(session.clone(), v1::SessionUpdate::ToolCall(call)))?;
+                        }
+                        let offered = request.options.iter().enumerate().map(|(at, kind)| v1::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), *kind)).collect();
+                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request.request, offered)).block_task().await?;
+                        let cancelled = answered.outcome == v1::RequestPermissionOutcome::Cancelled;
+                        peer.seen.lock().unwrap().permissions.push(answered.outcome);
+                        if cancelled && request.cancelled_ends_turn {
+                            peer.cancelled.notified().await;
+                            return responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled));
+                        }
+                    }
                     asking.send_notification(chunk(&session, "asked"))?;
                     responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
                 })
             }
-            Prompted::LeavePlan(mode) => {
+            Prompted::Report(updates) => {
+                for update in updates {
+                    cx.send_notification(v1::SessionNotification::new(session.clone(), update))?;
+                }
+                cx.send_notification(chunk(&session, "reported"))?;
+                responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
+            }
+            Prompted::Widen(mode) => {
                 cx.send_notification(self.leaving(&session, mode))?;
                 cx.spawn(once_cancelled(responder))
             }

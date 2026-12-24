@@ -240,8 +240,10 @@ async fn dispatch(codex: &CodexDriver, workspace: &Path, profile_rev: &str) -> D
     };
     let package = Package { prompt: "Review the checkout.".into(), sources: vec![], epoch: 0 };
     let (events, _host) = tokio::sync::mpsc::channel(8);
-    let input = DriverInput::Disclosed { package: &package, resume: None };
-    let turn = DriverTurn { key: &key, decision: &decision, input, stop: CancellationToken::new(), events };
+    let reach = crate::harness::permission::Reach { write: false, shell: false, web: false };
+    let input = DriverInput::Disclosed { package: &package, resume: None, reach };
+    let mode = miumiu_contracts::permission::EffectiveMode { interaction: miumiu_contracts::permission::InteractionMode::Plan, ..Default::default() };
+    let turn = DriverTurn { key: &key, decision: &decision, input, stop: CancellationToken::new(), events, mode };
     codex.run(turn).await.unwrap()
 }
 

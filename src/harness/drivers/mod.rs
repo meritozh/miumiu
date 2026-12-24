@@ -411,7 +411,7 @@ async fn probe(reviewer: &impl Reviewer, target: &ProbeTarget<'_>) -> Probe {
 }
 
 async fn run(reviewer: &impl Reviewer, turn: DriverTurn<'_>) -> DriverOutcome {
-    let DriverInput::Disclosed { package, resume } = turn.input else {
+    let DriverInput::Disclosed { package, resume, .. } = turn.input else {
         return DriverOutcome::NotStarted {
             reason: "a pinned-checkout reviewer takes only disclosed text".into(),
         };
