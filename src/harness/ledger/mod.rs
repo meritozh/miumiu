@@ -189,7 +189,9 @@ impl AttemptReport {
     /// marks an attempt outside the daemon that never got past dispatch
     /// and leaves it awaiting reconciliation, since its driver may have
     /// begun; whoever reconciles it attests only how it ended, so the
-    /// mark, which stays in the report, no longer counts.
+    /// mark, which stays in the report, no longer counts. One outside the
+    /// daemon that a restart ends by itself (an unobservable plan attempt)
+    /// is not marked: its process may have begun.
     pub(crate) fn never_started(&self) -> bool {
         self.not_started && self.reconciliation.is_none()
     }

@@ -151,13 +151,19 @@ impl AttemptLedger {
                 } else {
                     (AttemptPhase::Interrupted, "interrupted by daemon restart")
                 };
+                // Cut off in dispatch, an attempt in the daemon never began,
+                // and one left for the owner says so until reconciled; one
+                // outside the daemon ended here may have begun all the same
+                // (its process may have taken the prompt), so it is not
+                // marked: what it spent stays unknown.
+                let not_started = a.phase == AttemptPhase::Dispatching && (policy.in_process || effect_in_doubt);
                 self.finish(
                     &a.key,
                     phase,
                     AttemptReport {
                         error: Some(error.into()),
                         previous_phase: Some(a.phase),
-                        not_started: a.phase == AttemptPhase::Dispatching,
+                        not_started,
                         ..Default::default()
                     },
                 )

@@ -211,6 +211,7 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
 /// what became of it (an ACP agent's) ends interrupted if it ran in plan,
 /// having changed nothing, and otherwise awaits the owner, however far it
 /// got; one whose driver can tell awaits that driver's observation (§5.8).
+/// One cut off in dispatch is not marked as never begun.
 #[test]
 fn a_restart_ends_an_unobservable_attempt_by_what_it_may_have_changed() {
     use super::ledger::{AttemptEffects, RestartPolicy};
@@ -233,6 +234,9 @@ fn a_restart_ends_an_unobservable_attempt_by_what_it_may_have_changed() {
     let phase = |key: &super::ledger::AttemptKey| recovered.iter().find(|r| r.key == *key).map(|r| r.phase);
     assert_eq!(phase(&read_only), Some(AttemptPhase::Interrupted));
     assert_eq!(phase(&unaccepted), Some(AttemptPhase::Interrupted));
+    // Its process may have taken the prompt, so it is not taken as never begun.
+    let cut_off = recovered.iter().find(|r| r.key == unaccepted).and_then(|r| r.report.clone()).unwrap();
+    assert!(!cut_off.not_started && !cut_off.never_started(), "{cut_off:?}");
     assert_eq!(phase(&may_write), Some(AttemptPhase::NeedsReconciliation));
     assert_eq!(phase(&observable), Some(AttemptPhase::NeedsReconciliation));
 }
