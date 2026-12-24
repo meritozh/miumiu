@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::agent::types::{AgentEvent, AgentRunBudget};
+use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureScopeId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use crate::harness::HarnessSelection;
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
@@ -14,7 +14,8 @@ use crate::runtime::agent_call::{
     AgentCall, AgentCallOutcome, AgentCalls, CallNotStarted, CallParent, CallSession, CallStatus,
     ChildRequest,
 };
-use crate::runtime::context::ContextCoordinator;
+use crate::runtime::context::{turn_outcome, ContextCoordinator};
+use crate::runtime::conversation::ConversationStatus;
 use crate::runtime::run::RunContext;
 use miumiu_contracts::permission::{CallSelection, EffectiveMode};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
@@ -22,7 +23,7 @@ use crate::tools::types::{
     GraphToolInvocationContext, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext,
     ToolOutcome, ToolResult,
 };
-use mmdb::context::{HistoryKind, RecordPin, ToolOutcome as SavedToolOutcome};
+use mmdb::context::{HistoryKind, RecordPin};
 
 use super::executor::{
     GraphNodeExecutor, NodeExecutionFailure, NodeExecutionOutput, NodeExecutionRequest,
@@ -96,7 +97,7 @@ impl RuntimeGraphExecutor {
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let input_text = serde_json::to_string(input)
             .map_err(|error| NodeExecutionFailure::permanent("invalid_input", error.to_string()))?;
-        let run = graph_history_run(request, &self.feature_snapshot);
+        let run = node_turn_run(request, &self.feature_snapshot);
         let task_type = TaskType::General;
         let memories = match self
             .context
@@ -179,7 +180,7 @@ impl RuntimeGraphExecutor {
         call: Option<RecordPin>,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
         let parent = CallParent {
-            run: graph_history_run(request, &self.worker_feature_snapshot),
+            run: graph_run(request, &self.worker_feature_snapshot),
             attempt: None,
             mode: EffectiveMode {
                 runtime: crate::harness::permission::UNATTENDED,
@@ -311,7 +312,7 @@ impl ToolLeaf {
         let run = execution
             .as_ref()
             .map(|e| e.run().clone())
-            .unwrap_or_else(|| graph_history_run(request, features));
+            .unwrap_or_else(|| node_turn_run(request, features));
         let context = ToolInvocationContext::new(feature_scope, features)
             .with_run(run)
             .with_execution(execution)
@@ -411,14 +412,108 @@ pub(crate) fn node_stop() -> tokio_util::sync::CancellationToken {
     crate::runtime::blocking::Attempt::current().map(|attempt| attempt.stop).unwrap_or_default()
 }
 
-/// The identity under which a graph run's own history is written: the graph run,
-/// with the run that invoked it as its history parent, so its records continue
-/// that run's conversation turn.
-fn graph_history_run(request: &NodeExecutionRequest, features: &FeatureSnapshot) -> RunContext {
-    let mut run = RunContext::external(&request.session_id, &request.run_id, features)
+/// The graph run `request` belongs to, as a run: the parent of the agent
+/// calls its agent nodes make.
+fn graph_run(request: &NodeExecutionRequest, features: &FeatureSnapshot) -> RunContext {
+    RunContext::external(&request.session_id, &request.run_id, features).with_topic(request.topic_id)
+}
+
+/// The run a node execution's own records are written under: the execution
+/// itself, under its graph run. Each execution is a turn of its own in its
+/// graph's session (`NodeTurn`), so a restart that cuts one off ends only
+/// that turn, and the graph resumes in new ones.
+fn node_turn_run(request: &NodeExecutionRequest, features: &FeatureSnapshot) -> RunContext {
+    let mut run = RunContext::external(&request.session_id, &request.execution_id, features)
         .with_topic(request.topic_id);
-    run.parent_run_id = request.invoking_run_id.clone();
+    run.parent_run_id = Some(request.run_id.clone());
     run
+}
+
+/// Why a node execution's turn ended without its result.
+const NODE_STOPPED: &str = "the graph node stopped before its result was recorded";
+
+/// A node execution's turn in its graph's session, open from the node's
+/// call to its result (`ContextCoordinator::begin_node_turn`). An execution
+/// that stops before it records its result (its graph was cancelled, it
+/// timed out, or the write failed) closes its turn as interrupted once
+/// dropped, which settles its call's effect as unknown; should that close
+/// fail too, the startup sweep closes the turn.
+struct NodeTurn {
+    context: Arc<ContextCoordinator>,
+    run: RunContext,
+    /// The turn's record of the node's call, which an agent node's call
+    /// depends on.
+    call: RecordPin,
+    open: bool,
+}
+
+impl NodeTurn {
+    /// Opens the turn of the execution `request` with its call to `name`.
+    async fn open(
+        context: Arc<ContextCoordinator>,
+        run: RunContext,
+        request: &NodeExecutionRequest,
+        name: &str,
+    ) -> anyhow::Result<Self> {
+        let effect = ToolEffectContract {
+            effect_class: request.node.effect_class,
+            ..ToolEffectContract::default()
+        };
+        let call = context.begin_node_turn(&run, name, &request.input, effect).await?;
+        Ok(Self { context, run, call, open: true })
+    }
+
+    /// Records the node's result and closes the turn with it.
+    async fn close(
+        mut self,
+        name: &str,
+        result: &Result<NodeExecutionOutput, NodeExecutionFailure>,
+    ) -> anyhow::Result<()> {
+        let recorded = match result {
+            Ok(output) => ToolResult {
+                context_sources: output.context_sources.clone(),
+                success: true,
+                output: output.output.clone(),
+                outcome: ToolOutcome::Succeeded,
+                error: None,
+            },
+            Err(error) => ToolResult {
+                context_sources: Vec::new(),
+                success: false,
+                output: Value::Null,
+                outcome: if error.effect_unknown {
+                    ToolOutcome::EffectUnknown
+                } else if error.effect_may_have_started {
+                    ToolOutcome::FailedNoEffect
+                } else {
+                    ToolOutcome::RejectedBeforeDispatch
+                },
+                error: Some(error.to_string()),
+            },
+        };
+        self.context.end_node_turn(&self.run, name, &recorded).await?;
+        self.open = false;
+        Ok(())
+    }
+}
+
+impl Drop for NodeTurn {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let (context, run) = (self.context.clone(), self.run.clone());
+        handle.spawn(async move {
+            let closed = async {
+                let outcome = turn_outcome(ConversationStatus::Interrupted, Some(NODE_STOPPED), None, None)?;
+                context.close_turn(&run, outcome, None).await
+            };
+            if let Err(error) = closed.await {
+                tracing::warn!(run_id = %run.run_id, %error, "a stopped graph node's turn stays open until the next start closes it");
+            }
+        });
+    }
 }
 
 pub(crate) fn tool_set_contracts(snapshot: &ToolSetSnapshot) -> anyhow::Result<Vec<ToolContract>> {
@@ -466,63 +561,24 @@ impl GraphNodeExecutor for RuntimeGraphExecutor {
         &self,
         request: NodeExecutionRequest,
     ) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
-        let run = graph_history_run(&request, &self.feature_snapshot);
-        let call_id = request.execution_id.clone();
         let name = match &request.node.kind {
             NodeKind::Tool { tool_name, .. } => tool_name.clone(),
             _ => format!("graph:{}", request.node.node_id),
         };
-        let effect = ToolEffectContract {
-            effect_class: request.node.effect_class,
-            ..ToolEffectContract::default()
-        };
-        let call = match &self.context {
+        let turn = match &self.context {
             Some(context) => Some(
-                record_durable_tool_start(
-                    context,
-                    &run,
-                    format!("{call_id}:leaf:call"),
-                    &call_id,
-                    &name,
-                    &request.input,
-                    effect,
-                )
-                .await
-                .map_err(|(code, error)| NodeExecutionFailure::permanent(code, error.to_string()))?,
+                NodeTurn::open(context.clone(), node_turn_run(&request, &self.feature_snapshot), &request, &name)
+                    .await
+                    .map_err(|error| NodeExecutionFailure::permanent("context_write", error.to_string()))?,
             ),
             None => None,
         };
         let tools = self.registry.snapshot(self.feature_scope, &self.feature_snapshot);
-        let result = self.execute_leaf(request.clone(), &tools, call).await;
-        if let Some(context) = &self.context {
-            let (output, outcome, error) = match &result {
-                Ok(output) => (output.output.clone(), ToolOutcome::Succeeded, None),
-                Err(error) => (
-                    Value::Null,
-                    if error.effect_unknown {
-                        ToolOutcome::EffectUnknown
-                    } else if error.effect_may_have_started {
-                        ToolOutcome::FailedNoEffect
-                    } else {
-                        ToolOutcome::RejectedBeforeDispatch
-                    },
-                    Some(error.to_string()),
-                ),
-            };
-            record_durable_tool_end(
-                context,
-                &run,
-                format!("{call_id}:leaf:result"),
-                &call_id,
-                &name,
-                output.to_string(),
-                outcome == ToolOutcome::Succeeded,
-                outcome,
-                error,
-                result.as_ref().map(|o| o.context_sources.clone()).unwrap_or_default(),
-            )
-            .await
-            .map_err(|(code, error)| post_dispatch_failure(request.node.effect_class, code, error))?;
+        let result = self.execute_leaf(request.clone(), &tools, turn.as_ref().map(|turn| turn.call.clone())).await;
+        if let Some(turn) = turn {
+            turn.close(&name, &result)
+                .await
+                .map_err(|error| post_dispatch_failure(request.node.effect_class, "context_write", error))?;
         }
         let output = result?;
         match &request.node.kind {
@@ -552,82 +608,6 @@ pub(crate) fn finalize_tool_output(
     bounded.context_sources = output.context_sources;
     bounded.external_receipt_id = output.external_receipt_id;
     Ok(bounded)
-}
-
-pub(crate) async fn record_durable_tool_start(
-    context: &ContextCoordinator,
-    run: &RunContext,
-    idempotency_key: String,
-    call_id: &str,
-    tool_name: &str,
-    arguments: &Value,
-    effect_contract: ToolEffectContract,
-) -> Result<RecordPin, (&'static str, anyhow::Error)> {
-    let encoded = serde_json::to_value(AgentEvent::ToolStart {
-        tool_call_id: call_id.to_owned(),
-        tool_name: tool_name.to_owned(),
-        arguments: arguments.clone(),
-        effect_contract,
-    })
-    .map_err(|e| ("context_encode", e.into()))?;
-    context
-        .append(
-            run,
-            idempotency_key,
-            HistoryKind::ToolCall {
-                message_id: None,
-                call_id: call_id.to_owned(),
-                tool_name: tool_name.to_owned(),
-            },
-            encoded,
-        )
-        .await
-        .map(|receipt| receipt.pin)
-        .map_err(|e| ("context_write", e))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn record_durable_tool_end(
-    context: &ContextCoordinator,
-    run: &RunContext,
-    idempotency_key: String,
-    call_id: &str,
-    tool_name: &str,
-    result_str: String,
-    success: bool,
-    outcome: ToolOutcome,
-    error: Option<String>,
-    sources: Vec<RecordPin>,
-) -> Result<(), (&'static str, anyhow::Error)> {
-    let history_outcome = match outcome {
-        ToolOutcome::Succeeded => SavedToolOutcome::Succeeded,
-        ToolOutcome::EffectUnknown => SavedToolOutcome::EffectUnknown,
-        ToolOutcome::FailedNoEffect => SavedToolOutcome::FailedNoEffect,
-        ToolOutcome::RejectedBeforeDispatch => SavedToolOutcome::RejectedBeforeDispatch,
-    };
-    let encoded = serde_json::to_value(AgentEvent::ToolEnd {
-        tool_call_id: call_id.to_owned(),
-        tool_name: tool_name.to_owned(),
-        result: result_str,
-        success,
-        outcome,
-        error,
-    })
-    .map_err(|e| ("context_encode", e.into()))?;
-    context
-        .append_with_sources(
-            run,
-            idempotency_key,
-            HistoryKind::ToolResult {
-                call_id: call_id.to_owned(),
-                outcome: history_outcome,
-            },
-            encoded,
-            sources,
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| ("context_write", e))
 }
 
 fn finish_restricted_agent_response(
@@ -908,8 +888,8 @@ mod tests {
                 .with_context(self.context.clone())
         }
 
-        /// Opens a chat turn for a graph to continue, as a delegate call would.
-        async fn invoking_turn(&self, session: &str) -> RunContext {
+        /// Opens a chat turn in `session`, for whatever uses a node's output.
+        async fn chat_turn(&self, session: &str) -> RunContext {
             let run = RunContext::chat(session, &self.features);
             self.context
                 .append_marked(&run, mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Chat }, format!("{}:open", run.run_id), HistoryKind::Notice, json!({"task": "invoke"}), Vec::new())
@@ -921,9 +901,8 @@ mod tests {
         /// Runs one leaf and checks which memories its model request carried,
         /// and that neither reached history or the leaf's sources.
         async fn assert_leaf_recall(&self, node: Value, knowledge: bool, personal: bool) {
-            let invoking = self.invoking_turn("recall-session").await;
             let output = self.executor().execute(NodeExecutionRequest {
-                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: Some(invoking.run_id), session_id: "recall-session".into(), topic_id: None,
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: None, session_id: "recall-session".into(), topic_id: None,
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -947,14 +926,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_context_read_follows_source_purge() {
         let f = Fixture::new(crate::features::standard_snapshot(), true).await;
-        let run = f.invoking_turn("graph-read-purge").await;
+        let run = f.chat_turn("graph-read-purge").await;
         let text = "private-graph-copy-完整原文;".repeat(512);
         let elsewhere = RunContext::chat("graph-read-source", &f.features);
         let source = f.context.append_once(&elsewhere, "seed".into(), HistoryKind::Notice, json!({"text": text})).await.unwrap().pin;
         let input = json!({"request":{"command": "read", "pin": source, "offset": 0, "limit": 4096}});
         let node = json!({"nodeId": "read", "kind": "tool", "toolName": "context", "effectClass": "readOnly"});
         let out = f.executor().execute(NodeExecutionRequest {
-            execution_id: format!("{}:read", run.run_id), run_id: "read-graph".into(), invoking_run_id: Some(run.run_id.clone()), session_id: run.session_id.clone(), topic_id: run.topic_id,
+            execution_id: "read-graph:read".into(), run_id: "read-graph".into(), invoking_run_id: None, session_id: run.session_id.clone(), topic_id: run.topic_id,
             plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
             input, attempt: 1, idempotency_key: None,
         }).await.unwrap();

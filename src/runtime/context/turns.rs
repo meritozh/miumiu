@@ -306,7 +306,7 @@ impl ContextCoordinator {
     }
 
     /// Closes the turn of a run that has ended, with the status of its durable
-    /// run record; a run without one (a graph agent node, a direct tool call)
+    /// run record; a run without one (a graph node's execution, a direct tool call)
     /// ended by interruption. A run still marked running, or whose harness
     /// outcome is not yet projected, keeps its turn open. The session's
     /// watchers learn that the turn ended (`TurnCompleted`): it ends outside
@@ -365,7 +365,7 @@ impl ContextCoordinator {
     /// the restart and ends now: with its attempt's decided outcome (a round's
     /// attempt whose projection its owner still has to take, too), else its
     /// run record's terminal status, else Interrupted (a run without a record:
-    /// a graph agent node, a delegated Work child, a direct tool call).
+    /// a graph node's execution, a direct tool call).
     pub(super) fn restart_end(
         &self,
         attempt: crate::harness::ledger::RunAttempt,

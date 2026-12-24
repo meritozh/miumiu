@@ -3350,30 +3350,49 @@ async fn ask_in(f: &ChatSessions, session: &str, asked: &str, selection: Harness
     (run, ended)
 }
 
-/// Runs a graph of one agent node, `prompt`, in the session `session`
-/// through `f`'s sessions, as a graph no Work owns runs; returns the run as
-/// it ended, its one node execution, and the graph's record of the node's
-/// call.
-async fn run_agent_node(f: &ChatSessions, session: &str, prompt: &str) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution, mmdb::context::RecordPin) {
-    use crate::runtime::graph::{GraphEngine, GraphRunRequest, GraphStore, RuntimeGraphExecutor};
+/// A graph engine over `f`'s stores that runs graphs no Work owns as the
+/// daemon does: its executor records each node's execution in the graph's
+/// session and makes its agent nodes' calls through `f`'s sessions, under
+/// the instructions "Answer the one task.". Returns it with its store.
+fn graph_engine(f: &ChatSessions) -> (crate::runtime::graph::GraphEngine, crate::runtime::graph::GraphStore) {
+    use crate::runtime::graph::{GraphEngine, GraphStore, RuntimeGraphExecutor};
     let calls = crate::runtime::agent_call::AgentCalls::default();
     calls.bind(&f.sessions);
     let features = Arc::new(crate::features::standard_snapshot());
     let executor = RuntimeGraphExecutor::new(f.tools.clone(), f.router.clone(), crate::features::FeatureScopeId::GLOBAL, features.clone(), "Answer the one task.".into(), calls)
         .with_context(f.context.clone());
     let store = GraphStore::new(f.context.runtime.clone());
-    let engine = GraphEngine::new(store.clone(), Arc::new(executor)).with_feature_snapshot(features.clone()).with_context(f.context.clone());
-    // The graph's records continue the turn of the run that invoked it.
-    let invoking = RunContext::chat(session, &features);
-    let open = mmdb::context::TurnMark::Open { kind: mmdb::context::TurnKind::Chat };
-    f.context.append_marked(&invoking, open, format!("{}:open", invoking.run_id), mmdb::context::HistoryKind::Notice, serde_json::json!({"task": "invoke"}), Vec::new()).await.unwrap();
+    let engine = GraphEngine::new(store.clone(), Arc::new(executor)).with_feature_snapshot(features).with_context(f.context.clone());
+    (engine, store)
+}
+
+/// How the turn of the node execution `execution` in `session` ended. Each
+/// execution of a graph no Work owns is a turn of its own, of a tool's kind,
+/// under its graph run; panics while it is open.
+async fn node_turn_end(f: &ChatSessions, session: &str, execution: &crate::runtime::graph::model::NodeExecution) -> mmdb::context::TurnStatus {
+    match f.context.turn_state(session, &execution.execution_id).await.unwrap() {
+        Some(mmdb::context::TurnState::Closed(turn)) => {
+            assert_eq!((turn.kind, turn.parent_run.as_deref()), (mmdb::context::TurnKind::Tool, Some(execution.run_id.as_str())));
+            turn.outcome.status
+        }
+        _ => panic!("the turn of {} has not closed", execution.execution_id),
+    }
+}
+
+/// Runs a graph of one agent node, `prompt`, in the session `session`
+/// through `f`'s sessions, as a graph no Work owns runs; returns the run as
+/// it ended, its one node execution, and the graph's record of the node's
+/// call. The node's execution was a turn of its own in the session, opened
+/// by its call and closed with its result, and nothing else opened one.
+async fn run_agent_node(f: &ChatSessions, session: &str, prompt: &str) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution, mmdb::context::RecordPin) {
+    use crate::runtime::graph::model::NodeExecutionStatus;
+    use crate::runtime::graph::GraphRunRequest;
+    let (engine, store) = graph_engine(f);
     let graph = serde_json::from_value(serde_json::json!({
         "graphId": "one-agent", "entryNodeId": "worker", "terminalNodeIds": ["worker"],
         "nodes": [{"nodeId": "worker", "kind": "agent", "prompt": prompt, "effectClass": "nonIdempotentWrite"}]
     })).unwrap();
-    let mut request = GraphRunRequest::new(session, graph, serde_json::json!({}));
-    request.invoking_run_id = Some(invoking.run_id.clone());
-    let created = engine.create_run(request).await.unwrap();
+    let created = engine.create_run(GraphRunRequest::new(session, graph, serde_json::json!({}))).await.unwrap();
     let run = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run_to_completion(&created.run_id)).await.expect("the graph ends").unwrap();
     let mut executions = store.list_node_executions(&run.run_id).unwrap();
     assert_eq!(executions.len(), 1);
@@ -3384,6 +3403,9 @@ async fn run_agent_node(f: &ChatSessions, session: &str, prompt: &str) -> (crate
             _ => None,
         })
         .expect("the graph recorded the node's call");
+    let ended = if execution.status == NodeExecutionStatus::Succeeded { mmdb::context::TurnStatus::Completed } else { mmdb::context::TurnStatus::Failed };
+    assert_eq!(node_turn_end(f, session, &execution).await, ended);
+    assert_eq!(f.context.open_runs(session).await.unwrap(), Vec::<String>::new(), "no turn stays open in the graph's session");
     (run, execution, call)
 }
 
@@ -4093,6 +4115,126 @@ async fn an_agent_node_whose_child_never_began_fails_at_restart_and_one_in_doubt
     let waiting = store.get_run(&doubted.run_id).unwrap().unwrap().value;
     let execution = store.list_node_executions(&doubted.run_id).unwrap().remove(0).value;
     assert_eq!((waiting.status, execution.status), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown));
+}
+
+/// A read-only tool whose calls park while `parking` is set, telling the
+/// test they got there, as a read the daemon stopped under or one its node
+/// timed out on does; once it is cleared, calls answer at once.
+struct ParkedRead {
+    reached: Arc<tokio::sync::Notify>,
+    parking: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::tools::types::ToolHandler for ParkedRead {
+    async fn execute(&self, _: &serde_json::Value, _: &crate::tools::types::ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+        if self.parking.load(std::sync::atomic::Ordering::SeqCst) {
+            self.reached.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(serde_json::json!({"read": true}))
+    }
+}
+
+/// Registers `parked_read` on `f`'s tools; returns its registration, what
+/// a parked call notifies, and the switch that parks its calls (set).
+fn register_parked_read(f: &ChatSessions) -> (crate::tools::registry::ToolRegistration, Arc<tokio::sync::Notify>, Arc<std::sync::atomic::AtomicBool>) {
+    use crate::tools::types::{Tool, ToolEffectContract};
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let parking = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let tool = Tool {
+        name: "parked_read".into(),
+        description: "reads, or parks while told to".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+        output_schema: serde_json::json!({}),
+        feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
+        effect: ToolEffectContract::read_only(),
+        distillable: false,
+        handler: Arc::new(ParkedRead { reached: reached.clone(), parking: parking.clone() }),
+    };
+    (f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap(), reached, parking)
+}
+
+/// A graph of one read-only tool node calling `parked_read`, with the
+/// node's timeout `timeout_ms` when given.
+fn one_read(timeout_ms: Option<u64>) -> crate::runtime::graph::model::GraphDefinition {
+    let mut node = serde_json::json!({"nodeId": "read", "kind": "tool", "toolName": "parked_read", "effectClass": "readOnly"});
+    if let Some(ms) = timeout_ms {
+        node["timeoutMs"] = ms.into();
+    }
+    serde_json::from_value(serde_json::json!({"graphId": "one-read", "entryNodeId": "read", "terminalNodeIds": ["read"], "nodes": [node]})).unwrap()
+}
+
+/// A graph no Work owns, cut off by the daemon stopping while its node ran,
+/// resumes in turns of its own: the startup sweep closes the cut-off node's
+/// turn as interrupted with its call's effect unknown, nothing cancels the
+/// graph, and its node runs again in a turn of its own, which closes with
+/// the node. No turn is left open in the graph's session.
+#[tokio::test]
+async fn a_graph_cut_off_by_a_restart_resumes_its_node_in_a_turn_of_its_own() {
+    use crate::runtime::graph::model::GraphRunStatus;
+    use crate::runtime::graph::GraphRunRequest;
+    let f = chat_sessions(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()))).await;
+    let (_read, reached, parking) = register_parked_read(&f);
+    let (engine, store) = graph_engine(&f);
+    let created = engine.create_run(GraphRunRequest::new("reading", one_read(None), serde_json::json!({}))).await.unwrap();
+    let mut driven = Box::pin(engine.run_to_completion(&created.run_id));
+    tokio::select! {
+        _ = &mut driven => panic!("the read parks"),
+        () = reached.notified() => {}
+    }
+    // The daemon stops: nothing of the process that drove the graph runs again.
+    std::mem::forget(driven);
+    let cut = store.list_node_executions(&created.run_id).unwrap().remove(0).value;
+    assert_eq!(turn_end_of(&f.context, "reading", &cut.execution_id).await, None, "the node's turn is open while it runs");
+    parking.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let harness = restart(&f, Vec::new()).await;
+    let (engine, store) = graph_engine(&f);
+    let calls = crate::runtime::agent_call::CallRecords { ledger: harness.ledger(), runs: &f.runs };
+    let recovered = engine.recover_incomplete(&calls).await.unwrap();
+    assert_eq!(recovered.resumable_run_ids, vec![created.run_id.clone()], "nothing cancels the graph");
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run_to_completion(&created.run_id)).await.expect("the graph ends").unwrap();
+
+    assert_eq!(run.status, GraphRunStatus::Completed);
+    let mut executions: Vec<_> = store.list_node_executions(&run.run_id).unwrap().into_iter().map(|e| e.value).collect();
+    executions.sort_by_key(|e| e.attempt);
+    assert_eq!(executions.len(), 2);
+    assert_eq!(node_turn_end(&f, "reading", &executions[0]).await, mmdb::context::TurnStatus::Interrupted);
+    assert_eq!(recorded_result(&f, "reading", &executions[0].execution_id).await.0, mmdb::context::ToolOutcome::EffectUnknown);
+    assert_eq!(node_turn_end(&f, "reading", &executions[1]).await, mmdb::context::TurnStatus::Completed);
+    assert_eq!(recorded_result(&f, "reading", &executions[1].execution_id).await.0, mmdb::context::ToolOutcome::Succeeded);
+    assert_eq!(f.context.open_runs("reading").await.unwrap(), Vec::<String>::new());
+}
+
+/// A node the engine stops waiting for (here it timed out) closes its turn
+/// on its own once dropped: interrupted, its call's effect unknown, so the
+/// graph's session holds no turn open until a restart.
+#[tokio::test]
+async fn a_graph_node_that_timed_out_closes_its_turn() {
+    use crate::runtime::graph::model::GraphRunStatus;
+    use crate::runtime::graph::GraphRunRequest;
+    let f = chat_sessions(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()))).await;
+    let (_read, _, _) = register_parked_read(&f);
+    let (engine, store) = graph_engine(&f);
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run(GraphRunRequest::new("stalled", one_read(Some(100)), serde_json::json!({}))))
+        .await
+        .expect("the graph ends")
+        .unwrap();
+    assert_eq!(run.status, GraphRunStatus::Failed);
+    let execution = store.list_node_executions(&run.run_id).unwrap().remove(0).value;
+    assert_eq!(execution.error_code.as_deref(), Some("timeout"));
+
+    // The node's turn closes on a task of its own once the node is dropped.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while turn_end_of(&f.context, "stalled", &execution.execution_id).await.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    });
+    closed.await.expect("the dropped node closes its turn");
+    assert_eq!(node_turn_end(&f, "stalled", &execution).await, mmdb::context::TurnStatus::Interrupted);
+    assert_eq!(recorded_result(&f, "stalled", &execution.execution_id).await.0, mmdb::context::ToolOutcome::EffectUnknown);
+    assert_eq!(f.context.open_runs("stalled").await.unwrap(), Vec::<String>::new());
 }
 
 /// Reports, from inside its call, the child its call's intent recorded.
