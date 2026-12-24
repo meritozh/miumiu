@@ -29,6 +29,7 @@ use std::{
 pub use miumiu_contracts::harness::{
     Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision, BUILTIN,
 };
+use miumiu_contracts::harness::is_profile_id;
 
 const PROFILE_NS: &str = "runtime.harness_profiles_v1";
 
@@ -82,13 +83,7 @@ pub(super) fn dispatch_guard(
 impl AttemptCoordinator {
     fn validate_profile(&self, profile: &HarnessProfile) -> Result<()> {
         ensure!(
-            !profile.id.is_empty()
-                && profile.id.len() <= 64
-                && profile
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !self.registry.drivers.reserves(&profile.id),
+            is_profile_id(&profile.id) && !self.registry.drivers.reserves(&profile.id),
             "invalid custom profile id"
         );
         let components = self

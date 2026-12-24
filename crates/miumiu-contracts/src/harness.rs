@@ -48,6 +48,15 @@ pub struct HarnessProfile {
 
 pub const BUILTIN: &str = "builtin";
 
+/// Whether `id` takes the form every harness id takes, a saved profile's,
+/// an `acpAgents` entry's and a built-in driver's alike: 1 to 64 lowercase
+/// ASCII letters, digits or '-'.
+pub fn is_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessSelection {
@@ -320,6 +329,18 @@ mod tests {
         let nothing: SessionHarnessUpdate = serde_json::from_value(json!({})).unwrap();
         assert_eq!(nothing.apply(settings.clone()), settings);
         assert!(serde_json::from_value::<SessionHarnessUpdate>(json!({"profile": "codex"})).is_err());
+    }
+
+    /// A harness id is 1 to 64 lowercase letters, digits or '-'; the
+    /// built-in drivers' ids take that form too.
+    #[test]
+    fn a_harness_id_is_lowercase_letters_digits_and_dashes() {
+        for id in [BUILTIN, "codex", "claude-code", "agy", "my-2nd-agent", &"a".repeat(64)] {
+            assert!(is_profile_id(id), "{id}");
+        }
+        for id in ["", "Codex", "my_agent", "my agent", "agent/1", "ägent", &"a".repeat(65)] {
+            assert!(!is_profile_id(id), "{id}");
+        }
     }
 
     #[test]

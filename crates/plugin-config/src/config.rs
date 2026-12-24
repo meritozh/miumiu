@@ -500,10 +500,7 @@ fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
 fn validate_acp_agents(agents: &BTreeMap<String, AcpAgentConfig>) -> Result<(), ConfigError> {
     let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("acpAgents.{id}: {reason}")));
     for (id, agent) in agents {
-        if id.is_empty()
-            || id.len() > 64
-            || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        if !miumiu_contracts::harness::is_profile_id(id) {
             return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
         }
         if agent.command.trim().is_empty() || agent.command.contains('\0') {
