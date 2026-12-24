@@ -902,7 +902,7 @@ mod tests {
         /// and that neither reached history or the leaf's sources.
         async fn assert_leaf_recall(&self, node: Value, knowledge: bool, personal: bool) {
             let output = self.executor().execute(NodeExecutionRequest {
-                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), invoking_run_id: None, session_id: "recall-session".into(), topic_id: None,
+                execution_id: "recall-run:node".into(), run_id: "recall-run".into(), session_id: "recall-session".into(), topic_id: None,
                 plan_revision: 1, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
                 input: json!({}), attempt: 1, idempotency_key: None,
             }).await.unwrap();
@@ -933,7 +933,7 @@ mod tests {
         let input = json!({"request":{"command": "read", "pin": source, "offset": 0, "limit": 4096}});
         let node = json!({"nodeId": "read", "kind": "tool", "toolName": "context", "effectClass": "readOnly"});
         let out = f.executor().execute(NodeExecutionRequest {
-            execution_id: "read-graph:read".into(), run_id: "read-graph".into(), invoking_run_id: None, session_id: run.session_id.clone(), topic_id: run.topic_id,
+            execution_id: "read-graph:read".into(), run_id: "read-graph".into(), session_id: run.session_id.clone(), topic_id: run.topic_id,
             plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
             input, attempt: 1, idempotency_key: None,
         }).await.unwrap();

@@ -8,9 +8,6 @@ use super::model::GraphNode;
 pub struct NodeExecutionRequest {
     pub execution_id: String,
     pub run_id: String,
-    /// The run whose conversation turn this graph's history continues
-    /// ([`super::model::GraphRun::invoking_run_id`]).
-    pub invoking_run_id: Option<String>,
     pub session_id: String,
     pub topic_id: Option<miumiu_core::TopicId>,
     pub plan_revision: u32,

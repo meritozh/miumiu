@@ -530,7 +530,6 @@ mod tests {
             feature_digest: miumiu_core::FeatureSnapshot::default().digest,
             tool_snapshot_digest: blake3::hash(b"[]").to_hex().to_string(),
             parent_run_id: None,
-            invoking_run_id: None,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: json!({"prompt": "hi"}),

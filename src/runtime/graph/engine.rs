@@ -48,8 +48,6 @@ pub struct GraphRunRequest {
     pub session_id: String,
     pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
-    /// See [`GraphRun::invoking_run_id`].
-    pub invoking_run_id: Option<String>,
     pub graph: GraphDefinition,
     pub inputs: Value,
 }
@@ -65,7 +63,6 @@ impl GraphRunRequest {
             session_id: session_id.into(),
             topic_id: None,
             parent_run_id: None,
-            invoking_run_id: None,
             graph,
             inputs,
         }
@@ -288,7 +285,6 @@ impl GraphEngine {
             feature_digest: features.digest,
             tool_snapshot_digest: tool_snapshot_digest(contracts),
             parent_run_id: request.parent_run_id,
-            invoking_run_id: request.invoking_run_id,
             active_plan_revision: 1,
             status: GraphRunStatus::Planned,
             inputs: request.inputs,
@@ -1166,7 +1162,7 @@ impl GraphEngine {
                     Some(GraphRunStatus::Planned | GraphRunStatus::Running)
                 )
             });
-            if orphan || self.invoking_turn_ended(&stored.value).await? {
+            if orphan {
                 let _ = self.cancel(&run_id).await;
                 continue;
             }
@@ -1175,18 +1171,6 @@ impl GraphEngine {
         report.resumable_run_ids = final_resumable;
         report.resumed = report.resumable_run_ids.len();
         Ok(report)
-    }
-
-    /// A graph's history continues its invoking run's turn. Once that turn has
-    /// closed, the graph has nowhere to record its work and must not resume.
-    async fn invoking_turn_ended(&self, run: &GraphRun) -> anyhow::Result<bool> {
-        let (Some(context), Some(invoking)) = (&self.context, run.invoking_run_id.as_deref()) else {
-            return Ok(false);
-        };
-        Ok(!matches!(
-            context.turn_state(&run.session_id, invoking).await?,
-            Some(mmdb::context::TurnState::Open(_))
-        ))
     }
 
     async fn try_replan(
@@ -1502,7 +1486,6 @@ impl GraphEngine {
                 let request = NodeExecutionRequest {
                     execution_id: attempt.execution.execution_id.clone(),
                     run_id: attempt.run.run_id.clone(),
-                    invoking_run_id: attempt.run.invoking_run_id.clone(),
                     session_id: attempt.run.session_id.clone(),
                     topic_id: attempt.run.topic_id,
                     plan_revision: attempt.run.active_plan_revision,
@@ -2346,8 +2329,7 @@ fn context_run(run: &GraphRun) -> crate::runtime::run::RunContext {
         run_id: run.run_id.clone(),
         session_id: run.session_id.clone(),
         topic_id: run.topic_id,
-        // History lineage follows the invoking run, not the parent graph.
-        parent_run_id: run.invoking_run_id.clone(),
+        parent_run_id: None,
         step_id: 0,
         profile_id: run.profile_id.clone(),
         profile_revision: run.profile_revision,
@@ -2925,32 +2907,6 @@ mod tests {
         assert!(report.resumable_run_ids.contains(&run.run_id));
         let recovered = engine.store().get_run(&run.run_id).unwrap().unwrap().value;
         assert_eq!((recovered.status, recovered.context.pending_evidence.as_deref()), (GraphRunStatus::Running, Some("only-execution")));
-    }
-
-    #[tokio::test]
-    async fn recovery_cancels_a_graph_whose_invoking_turn_has_closed() {
-        use mmdb::context::{HistoryKind, TurnKind, TurnMark, TurnOutcome, TurnStatus};
-        let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(mmdb::Database::create(temp.path().join("ctx")).unwrap());
-        let rt = Arc::new(crate::runtime::store::RuntimeStore::open(temp.path().join("rt")).unwrap());
-        let ctx = crate::runtime::context::ContextCoordinator::new(db, rt.clone()).unwrap();
-        let engine = GraphEngine::new(GraphStore::new(rt), Arc::new(MockExecutor::new([]))).with_context(ctx.clone());
-        let mut runs = Vec::new();
-        for closed in [false, true] {
-            let invoking = crate::runtime::run::RunContext::chat("p", &FeatureSnapshot::default());
-            ctx.append_marked(&invoking, TurnMark::Open { kind: TurnKind::Chat }, format!("{}:open", invoking.run_id), HistoryKind::Notice, json!({}), Vec::new())
-                .await
-                .unwrap();
-            if closed {
-                ctx.close_turn(&invoking, TurnOutcome::new(TurnStatus::Interrupted), None).await.unwrap();
-            }
-            let mut request = GraphRunRequest::new("p", graph(vec![tool_node("read", EffectClass::ReadOnly)], vec![]), json!({}));
-            request.invoking_run_id = Some(invoking.run_id);
-            runs.push(engine.create_run(request).await.unwrap().run_id);
-        }
-        let report = recover(&engine).await.unwrap();
-        assert_eq!(report.resumable_run_ids, vec![runs[0].clone()]);
-        assert_eq!(engine.store().get_run(&runs[1]).unwrap().unwrap().value.status, GraphRunStatus::Cancelled);
     }
 
     #[tokio::test]
