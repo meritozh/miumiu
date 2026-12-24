@@ -26,7 +26,7 @@ function text(obj: Record<string, unknown> | null, key: string): string | null {
 function argumentSummary(args: unknown): string {
   const obj = asRecord(args);
   if (!obj) return "";
-  for (const key of ["path", "command", "pattern", "query", "url"]) {
+  for (const key of ["path", "command", "pattern", "query", "url", "task"]) {
     const value = text(obj, key);
     if (value) return value;
   }

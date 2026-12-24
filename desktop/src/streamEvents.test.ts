@@ -30,9 +30,11 @@ const end = (id: string, success: boolean, error: string | null) => ({
 test("tool rows follow the daemon's tool_start and tool_end payloads", () => {
   let rows = toolStarted([], start("call-1", "read", { path: "src/main.rs" }));
   rows = toolStarted(rows, start("call-2", "shell", { command: "cargo test" }));
+  rows = toolStarted(rows, start("call-3", "delegate", { task: "look it up", plan: true }));
   expect(rows.map((r) => [r.id, r.name, r.summary, r.done])).toEqual([
     ["call-1", "read", "src/main.rs", false],
     ["call-2", "shell", "cargo test", false],
+    ["call-3", "delegate", "look it up", false],
   ]);
 
   rows = toolEnded(rows, end("call-2", false, "exit status 101"));
@@ -40,6 +42,7 @@ test("tool rows follow the daemon's tool_start and tool_end payloads", () => {
   expect(rows.map((r) => [r.id, r.done, r.failed, r.summary])).toEqual([
     ["call-1", true, false, "src/main.rs"],
     ["call-2", true, true, "exit status 101"],
+    ["call-3", false, false, "look it up"],
   ]);
 });
 

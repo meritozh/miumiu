@@ -1108,6 +1108,19 @@ mod tests {
         let child_session = returned["childSession"].as_str().unwrap();
         assert_ne!(child_session, session);
         assert_eq!(runtime.store.root_session(child_session), session, "the sub-agent ran under the turn's session");
+        // The turn's records are all written once its stream ends.
+        let drained = tokio::time::timeout(Duration::from_secs(15), async { while events.recv().await.is_some() {} }).await;
+        assert!(drained.is_ok(), "the stream ends after the turn");
+        let page: Value = client.get_json(&format!("/v1/sessions/{session}"), &[]).await.unwrap();
+        let rows: Vec<&str> = page["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|turn| turn["items"].as_array().into_iter().flatten())
+            .filter(|item| item["content"]["tool_name"] == "delegate")
+            .filter_map(|item| item["content"]["summary"].as_str())
+            .collect();
+        assert_eq!(rows, ["Delegated look it up"], "the session's row names the task the turn delegated");
         let bodies = bodies.lock().unwrap();
         assert!(bodies.iter().any(|body| offers_delegate(body) && body.contains(asked)), "the chat turn is offered delegate");
         let child = bodies

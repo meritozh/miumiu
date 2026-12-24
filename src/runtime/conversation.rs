@@ -555,7 +555,7 @@ pub fn tool_summary(
         "shell" => format!("Ran {}", truncate(&value_text(arguments, "command", "command"), 96)),
         "web_search" => format!("Searched the web for {}", truncate(&value_text(arguments, "query", "query"), 80)),
         "web_fetch" => format!("Read {}", truncate(&value_text(arguments, "url", "page"), 96)),
-        "delegate" => format!("Delegated {}", truncate(&value_text(arguments, "label", "task"), 64)),
+        "delegate" => format!("Delegated {}", truncate(&value_text(arguments, "task", "a task"), 64)),
         _ => format!("Used {tool_name}"),
     };
     if !success {
@@ -728,5 +728,17 @@ mod tests {
         let events = interrupted.interrupt("cancelled");
         assert!(matches!(events.last(), Some(ConversationEvent::TurnCompleted { status: ConversationStatus::Interrupted, .. })));
         assert_eq!(interrupted.turn().items[1].status, ConversationStatus::Interrupted);
+    }
+
+    #[test]
+    fn delegate_summary_names_the_task() {
+        let summary = |arguments: Value| tool_summary("delegate", &arguments, None, true, None);
+        assert_eq!(summary(serde_json::json!({"task": "look it up", "plan": true})), (ToolCategory::Delegate, "Delegated look it up".to_string()));
+        let long = "x".repeat(70);
+        assert_eq!(summary(serde_json::json!({"task": long})).1, format!("Delegated {}...", "x".repeat(64)));
+        assert_eq!(summary(serde_json::json!({"task": " "})).1, "Delegated a task");
+        let result = serde_json::json!({"status": "completed", "output": "done", "childSession": "c", "childRunId": "r"});
+        let (_, ended) = tool_summary("delegate", &serde_json::json!({"task": "look it up"}), Some(&result), true, None);
+        assert_eq!(ended, "Delegated look it up");
     }
 }
