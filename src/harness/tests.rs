@@ -2091,6 +2091,33 @@ async fn routing_holds_an_agent_outside_the_daemon_to_what_the_call_reaches() {
     assert_eq!(picked(&decision), (Some("declared-agent".into()), ran(RuntimeMode::AutoAcceptEdits, true)));
 }
 
+/// On a chat checkout narrower than the session's root, an agent outside
+/// the daemon runs only where it asks before commands: at auto and full
+/// access its commands may act outside the checkout unasked, so it is
+/// excluded; at auto-accept-edits it is admitted, and so is auto on the
+/// root itself.
+#[tokio::test]
+async fn an_agent_outside_the_daemon_runs_a_narrower_checkout_only_below_auto() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })], &[]);
+    let narrower = HarnessSelection { fixed: Some("declared-agent".into()), workspace: Some("review".into()), ..Default::default() };
+    let at = |selection: &HarnessSelection, runtime| HarnessSelection { runtime_mode: Some(runtime), ..selection.clone() };
+    let admitted = |decision: &RoutingDecision| {
+        let candidate = decision.candidates.iter().find(|c| c.profile_id == "declared-agent").unwrap();
+        (candidate.available, candidate.detail.clone())
+    };
+    let unapproved = "a narrower chat checkout requires plan or a mode that asks before commands";
+    for runtime in [RuntimeMode::Auto, RuntimeMode::FullAccess] {
+        let decision = harness.registry.evaluate(&at(&narrower, runtime), chat_asks(false, None)).await;
+        assert_eq!((decision.selected.as_deref(), admitted(&decision)), (None, (false, Some(unapproved.into()))), "{runtime:?}");
+    }
+    let decision = harness.registry.evaluate(&at(&narrower, RuntimeMode::AutoAcceptEdits), chat_asks(false, None)).await;
+    assert_eq!((decision.selected.as_deref(), admitted(&decision)), (Some("declared-agent"), (true, None)));
+    let root = HarnessSelection { workspace: Some(".".into()), ..narrower };
+    let decision = harness.registry.evaluate(&at(&root, RuntimeMode::Auto), chat_asks(false, None)).await;
+    assert_eq!((decision.selected.as_deref(), admitted(&decision)), (Some("declared-agent"), (true, None)));
+}
+
 /// The harness advisor keeps routing's pick or names a candidate routing
 /// could pick unchosen: a reviewer that would only plan a turn that asked to
 /// change things is not offered, and naming it keeps the turn on the

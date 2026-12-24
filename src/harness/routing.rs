@@ -2,7 +2,7 @@
 use super::{
     builtin::resolve_model,
     driver::{DriverInputKind, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
-    permission::{resolve, Asked, Bound, Caller, Reach, Refused},
+    permission::{acts_unasked, resolve, Asked, Bound, Caller, Reach, Refused},
     AttemptCoordinator,
 };
 use crate::{
@@ -242,9 +242,10 @@ impl Admission<'_> {
         if plan && req.is_work && selection.workspace.is_some() && a.pinned_checkout.is_none() {
             return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
         }
-        // At full access nothing asks before a command, which may act
-        // outside the narrower checkout.
-        if !plan && a.mode.runtime == RuntimeMode::FullAccess && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
+        // Where nothing asks before a command, the command may act outside
+        // the narrower checkout: at full access, and on an agent outside the
+        // daemon at auto too.
+        if acts_unasked(traits, &a.mode) && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
             return Err(("insufficient_isolation", "a narrower chat checkout requires plan or a mode that asks before commands"));
         }
         Ok(())
