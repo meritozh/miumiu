@@ -32,7 +32,7 @@
 
 ## 会话与消息操作
 
-- **幂等提交与附件**：`POST /chat` 接受稳定 `messageId`、分离的 `canonical` 与 `model` 输入、可选 `topicId` / `replyToItemId` 以及校验后的本地附件（单个上限 `32 MiB`）。首次受理流式返回 SSE；相同 `messageId` 与载荷重试返回原始 `Run` 与回执 JSON，载荷变更返回冲突。
+- **幂等提交与附件**：`POST /chat` 接受稳定 `messageId`、分离的 `canonical` 与 `model` 输入、可选 `topicId` / `replyToItemId` 以及校验后的本地附件（单个上限 `32 MiB`）。首次受理流式返回 SSE；相同 `messageId` 与载荷重试返回原始 `Run` 与回执 JSON，载荷变更返回冲突。所有会话合起来同时最多跑 20 轮：在队列里等（等上一轮结束、等你核对）的消息不算在内，20 轮都在跑时轮到的消息等其中一轮结束再开始，等的时候照样可以撤回；`/chat` 不再因此返回 503。
 - **取消、编辑与分叉**：
   - `POST /chat/{session_id}/cancel` 显式取消匹配中的活跃请求（仅断开 SSE 不会取消运行）。
   - `POST /v1/sessions/{session_id}/history` 支持 `TruncateFrom` 编辑并重提历史消息。

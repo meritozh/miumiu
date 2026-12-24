@@ -280,13 +280,13 @@ pub(crate) enum Claim {
     Start(HumanInputReceipt),
 }
 
-/// Starts `input` as its session's next turn once it heads the queue and no
-/// turn is open in the session (`turn_open`, which the caller reads under the
-/// session's lock): a session holds one open turn at a time, and a turn that
-/// waits for reconciliation or for its answer's projection holds it after
-/// its call returned. Until then the input waits; one withdrawn or delivered
-/// meanwhile reads so either way.
-pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope, turn_open: bool) -> Result<Claim> {
+/// Starts `input` as its session's next turn once it heads the queue and its
+/// caller may start a turn there now (`may_start`, which the caller decides
+/// under the session's lock: a session holds one open turn at a time, and a
+/// turn that waits for reconciliation or for its answer's projection holds
+/// it after its call returned). Until then the input waits; one withdrawn or
+/// delivered meanwhile reads so either way.
+pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope, may_start: bool) -> Result<Claim> {
     let r = &input.receipt;
     cas_session(&state, &r.session_id, "input turn claim changed repeatedly", |q, q_rev| {
         let (mut row, rev) = read(&state, &r.session_id, &r.message_id)?.context("input lost")?;
@@ -299,7 +299,7 @@ pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope, turn_ope
         let Some(pos) = q.queue.iter().position(|p| p.kind != InputKind::Inject) else {
             return Ok((Some(Claim::Wait), vec![]));
         };
-        if q.queue[pos].message_id != r.message_id || turn_open {
+        if q.queue[pos].message_id != r.message_id || !may_start {
             return Ok((Some(Claim::Wait), vec![]));
         }
         row.receipt.delivery = Delivery::Turn { run_id: row.admission.run.run_id.clone() };

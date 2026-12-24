@@ -718,7 +718,7 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
         default_sel.clone(),
     )
     .unwrap();
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm_inj.record, false).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm_inj.record, true).unwrap(), Claim::Wait));
 
     let r1 = receipt("r1", "s1", "m1", "req-1", "hello");
     let r2 = receipt("r2", "s1", "m2", "req-2", "second");
@@ -730,17 +730,18 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(inbox::replay(&env.state, "s1", "m1", "wrong-digest").is_err());
 
     let adm2 = inbox::enqueue(HumanMessageOrigin::for_test(), &env.state, InputKind::Followup, r2, p2.clone(), p2, default_sel).unwrap();
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Wait));
 
-    // The head waits while a turn is open in its session, and stays pending;
-    // a withdrawal still reads as one.
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, true).unwrap(), Claim::Wait));
+    // The head waits while its caller may not start a turn (one is open in
+    // its session, or no turn slot is free), and stays pending; a withdrawal
+    // still reads as one.
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, false).unwrap(), Claim::Wait));
     assert_eq!(inbox::receipt(&env.state, "s1", "m1").unwrap().unwrap().delivery, Delivery::Pending);
     assert!(inbox::withdraw(&env.state, "s1", "req-1").unwrap());
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, true).unwrap(), Claim::Withdrawn));
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Wait));
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Start(_)));
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Delivered));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, false).unwrap(), Claim::Withdrawn));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Start(_)));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Delivered));
     assert!(!inbox::withdraw(&env.state, "s1", "req-2").unwrap());
 
     let batch = StepBatch::select(&env.state, "s1", None, 1).unwrap();
@@ -827,7 +828,7 @@ fn cross_topic_steer_is_demoted_to_followup_while_same_topic_steer_injects() {
 
     // After the active turn finishes, the demoted cross-topic steer is claimed as a standalone turn.
     assert!(matches!(
-        inbox::claim_turn(env.state.clone(), &adm_cross.record, false).unwrap(),
+        inbox::claim_turn(env.state.clone(), &adm_cross.record, true).unwrap(),
         Claim::Start(_)
     ));
 }
@@ -2473,6 +2474,63 @@ async fn a_queued_message_waits_for_a_turn_left_for_reconciliation() {
     let answered = f.context.runtime.get_conversation_turn("held", &next_run).await.unwrap().unwrap();
     assert!(answered.items.iter().any(|item| matches!(&item.content,
         crate::runtime::conversation::ConversationItemContent::AssistantMessage { text } if text == "the next answer")));
+}
+
+/// The sessions' queues run a bounded number of turns at once: an input
+/// that could start while every turn slot runs a turn waits, unclaimed and
+/// with no run, and its withdrawal still ends it at once; the next input
+/// takes a slot once one comes free. An input waiting for its session's
+/// lock (a turn of the session runs) gives its slot back meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_waits_for_a_turn_slot() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use std::time::Duration;
+    let fake = Arc::new(super::fake::FakeDriver::new("fake", []));
+    let answer = vec![MockStreamEvent::text("a slot came free"), MockStreamEvent::final_response_with_total_tokens(10)];
+    let f = sessions_with_fake(&fake, MockModel::from_stream_turns([answer])).await;
+    let session = f.sessions.try_create_session("crowded").await.unwrap();
+    let state = f.context.runtime.shared_state();
+    let start = |input: inbox::InputEnvelope| {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let prepared = session.restore_queued(&input);
+            let change = session.subscribe_queue();
+            Box::pin(session.run_queued(prepared, input, tokio_util::sync::CancellationToken::new(), change)).await
+        })
+    };
+    let slots = f.sessions.turn_slots.clone();
+    let all = slots.available_permits();
+    let every_slot = slots.clone().acquire_many_owned(all as u32).await.unwrap();
+
+    let withdrawn = start(queued_message(&f, "crowded", "gone", "never mind"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!withdrawn.is_finished(), "the message waits for a slot");
+    assert_eq!(session.cancel_input_request("req-gone").unwrap(), "withdrawn");
+    let ended = tokio::time::timeout(Duration::from_secs(5), withdrawn).await.expect("the withdrawal ends the wait at once");
+    assert!(ended.unwrap().unwrap_err().to_string().contains("cancelled"));
+
+    let next = queued_message(&f, "crowded", "next", "and now?");
+    let next_run = next.admission.run.run_id.clone();
+    let waiting = start(next);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the message waits for a slot");
+    assert_eq!(inbox::receipt(&state, "crowded", "msg-next").unwrap().unwrap().delivery, Delivery::Pending);
+    assert!(f.runs.get_run(&next_run).unwrap().is_none(), "no run starts without a slot");
+
+    // Slots come free while another holds the session's lock.
+    let held = session.lock_operation().await;
+    drop(every_slot);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished() && f.runs.get_run(&next_run).unwrap().is_none(), "the message waits for the session's lock");
+    assert_eq!(slots.available_permits(), all, "a message waiting for its session's lock holds no slot");
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("a freed slot and lock start the waiting message")
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_end_of(&f.context, "crowded", &next_run).await, Some(mmdb::context::TurnStatus::Completed));
+    assert_eq!(slots.available_permits(), all, "the turn gave its slot back");
 }
 
 /// Stopping an attempt cancels its driver's stop, and the attempt ends as

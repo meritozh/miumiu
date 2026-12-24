@@ -1973,10 +1973,6 @@ async fn chat_handler(
             return ApiError(StatusCode::CONFLICT, json!({ "code": "idempotency_conflict", "error": error.to_string() })).into_response();
         }
     }
-    let Ok(_permit) = runtime.sse_permits.clone().try_acquire_owned() else {
-        tracing::warn!(session_id = %session_id, request_id = %request_id, "SSE connection limit reached — rejecting with 503");
-        return ApiError(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "too many concurrent connections — please retry later" })).into_response();
-    };
     let decision = match session
         .route_inbound_topic(&display_text, body.topic_id, body.reply_to_item_id.clone())
         .await
@@ -2031,7 +2027,6 @@ async fn chat_handler(
         if kind == InputKind::Steer && admitted.fresh {
             let wake = session.subscribe_queue();
             runtime.spawn_tracked(async move {
-                let _permit = _permit;
                 if let Err(e) = session.run_queued(prepared, input, stop, wake).await {
                     tracing::warn!(error = %e, "queued steering turn stopped");
                 }
@@ -2050,7 +2045,6 @@ async fn chat_handler(
     let (req_id, sess_id) = (request_id.clone(), session_id.clone());
 
     runtime.spawn_tracked(async move {
-        let _permit = _permit;
         tracing::info!(request_id = %req_id, session_id = %sess_id, "starting turn execution");
         // Boxed: the turn's state machine is large, and moved by value into
         // the stream's futures it is copied across the worker's stack; a
@@ -3263,6 +3257,44 @@ mod tests {
                 other => panic!("expected the tool's turn to be closed, got {other:?}"),
             }
         }
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// Messages that wait in a held session's queue take none of the turns
+    /// the daemon runs at once: with more of them waiting than turns may run,
+    /// a message to another session is still admitted and starts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn messages_waiting_behind_a_held_turn_leave_other_sessions_their_turns() {
+        use crate::tools::types::ToolEffectContract;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::daemon::testing::standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        runtime.try_create_session("held").await.unwrap();
+        runtime.try_create_session("free").await.unwrap();
+        let held = RunContext::external("held", "held-op", runtime.feature_snapshot());
+        let turn = runtime.context.begin_direct_tool(&held, "read", &json!({}), ToolEffectContract::read_only()).await.unwrap();
+        let submit = |session: &'static str, message: String| {
+            let client = server.client.clone();
+            async move {
+                let submission = ChatSubmission { message_id: message, ..ChatSubmission::new("and now?".into(), "and now?".into()) };
+                client.admit_chat(session, &submission).await
+            }
+        };
+        for n in 0..=runtime.session_runtime.turn_slots.available_permits() {
+            submit("held", format!("held-{n}")).await.unwrap();
+        }
+        let admitted = submit("free", "free-1".into()).await.expect("another session's message is admitted");
+        let run = admitted["request"]["run"]["runId"].as_str().unwrap().to_owned();
+        let runs = crate::runtime::run::RunEngine::new(runtime.store.clone());
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            while runs.get_run(&run).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(started.await.is_ok(), "another session's message starts while the held session's messages wait");
+        assert_eq!(runtime.context.open_runs("held").await.unwrap(), ["held-op"], "the held session's messages still wait");
+        turn.abandon();
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

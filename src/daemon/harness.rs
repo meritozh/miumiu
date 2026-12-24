@@ -1390,7 +1390,7 @@ mod tests {
         let input = inbox::enqueue(crate::daemon::HumanMessageOrigin::for_test(), &state, InputKind::Followup, admission, parts.clone(), parts.clone(), Default::default())
             .unwrap()
             .record;
-        assert!(matches!(inbox::claim_turn(state.clone(), &input, false).unwrap(), inbox::Claim::Start(_)));
+        assert!(matches!(inbox::claim_turn(state.clone(), &input, true).unwrap(), inbox::Claim::Start(_)));
         inbox::entered_run(&state, &session, "msg-held").unwrap();
         let mut run = crate::runtime::run::RunEngine::new(runtime.store.clone()).begin(held.clone()).await.unwrap();
         let record = crate::runtime::conversation::ConversationTurnRecord::new(&session, &held.run_id, RunKind::Chat, "change the file");

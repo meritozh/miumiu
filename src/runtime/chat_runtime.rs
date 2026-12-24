@@ -55,6 +55,8 @@ pub struct SessionAgent {
 /// Where the id of the daemon's default chat session is kept.
 const NS_DEFAULT_SESSION: &str = "runtime.default_session_v1";
 const CURRENT_DEFAULT_SESSION: &str = "current";
+/// How many turns the sessions' queues run at once, across all sessions.
+const MAX_RUNNING_TURNS: usize = 20;
 
 pub struct SessionRuntime {
     /// Handed to the sessions it builds, so their turns reach `run_agent_call`.
@@ -73,6 +75,10 @@ pub struct SessionRuntime {
     sessions: crate::runtime::session_pool::SessionPool,
     /// Held while the default session is chosen, so one fresh id replaces an ended one.
     default_choice: Mutex<()>,
+    /// One per turn a session's queue runs (`MAX_RUNNING_TURNS`): taken
+    /// before the queue claims its input, given back once the turn ends. An
+    /// input still waiting in its queue holds none.
+    pub(crate) turn_slots: Arc<tokio::sync::Semaphore>,
 }
 
 pub(crate) struct SessionRuntimeDependencies {
@@ -117,6 +123,7 @@ impl SessionRuntime {
             work_intake: Arc::new(std::sync::OnceLock::new()),
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
             default_choice: Mutex::new(()),
+            turn_slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_TURNS)),
         })
     }
 
@@ -678,34 +685,32 @@ impl SessionAgent {
         stop: tokio_util::sync::CancellationToken,
         mut change: tokio::sync::watch::Receiver<u64>,
     ) -> anyhow::Result<()> {
-        use crate::harness::inbox::{self, Claim, Delivery};
+        use crate::harness::inbox::{self, Claim};
         // Held from the wait to the release, so a claimed input is always cleared or released.
         let runtime = self.runtime()?;
         let (session, message) = (input.receipt.session_id.clone(), input.receipt.message_id.clone());
+        // The runtime's turn slot, taken once the session has no open turn and
+        // before the input is claimed: a claimed input runs at once, and one
+        // that waits gives its slot back.
+        let mut slot = None;
         loop {
-            let guard = tokio::select! {
-                biased;
-                _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
-                guard = self.prompt_lock.lock() => guard,
-                // A withdrawal must not wait for whoever holds the session lock.
-                status = change.changed() => {
-                    status?;
-                    let receipt = inbox::receipt(&runtime.store.shared_state(), &session, &message)?;
-                    if receipt.is_some_and(|r| r.delivery == Delivery::Withdrawn) {
-                        anyhow::bail!("cancelled before queued input started");
-                    }
-                    continue;
-                }
+            let Some(guard) = self.lock_for_claim(&runtime, &stop, &mut change, (&session, &message), &mut slot).await? else {
+                continue;
             };
             // Subscribed before the session's turns are read: a turn that ends
             // after the read, off this lock (a reconciliation or a retried
             // projection closes it), wakes the wait below.
             let mut turn_ends = runtime.context.subscribe_presentations();
             let turn_open = !runtime.context.open_runs(&session).await?.is_empty();
+            if turn_open {
+                slot = None;
+            } else if slot.is_none() {
+                slot = runtime.turn_slots.clone().try_acquire_owned().ok();
+            }
             let state = runtime.store.shared_state();
             let claim = {
                 let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-                let claim = inbox::claim_turn(state, &input, turn_open)?;
+                let claim = inbox::claim_turn(state, &input, slot.is_some())?;
                 if matches!(claim, Claim::Start(_)) {
                     *active = Some(ActiveTurn {
                         request_id: prepared.request_id.clone(),
@@ -716,6 +721,7 @@ impl SessionAgent {
             };
             match claim {
                 Claim::Start(human) => {
+                    let _slot = slot.take();
                     prepared.bind_human_input(human);
                     self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
                     let result = self.run_prepared_locked(&runtime, prepared, input.model, guard).await;
@@ -735,11 +741,47 @@ impl SessionAgent {
                 Claim::Wait => {}
             }
             drop(guard);
+            if !turn_open && slot.is_none() {
+                slot = await_slot(&runtime, &stop, &mut change, &session, &message).await?;
+                continue;
+            }
+            slot = None;
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
                 status = change.changed() => status?,
                 () = turn_ended(&mut turn_ends, &session) => {}
+            }
+        }
+    }
+
+    /// The session's lock for its queued input (`session`, `message`), or `None` once the
+    /// session's queue changed first (the input reads its session again).
+    /// Whoever holds the lock runs a turn of the session, so an input that has
+    /// to wait for it gives its turn slot back first. Its withdrawal, or the
+    /// daemon's stop, ends the wait: a withdrawal must not wait for whoever
+    /// holds the lock.
+    async fn lock_for_claim(
+        &self,
+        runtime: &SessionRuntime,
+        stop: &tokio_util::sync::CancellationToken,
+        change: &mut tokio::sync::watch::Receiver<u64>,
+        (session, message): (&str, &str),
+        slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> anyhow::Result<Option<tokio::sync::MutexGuard<'_, ()>>> {
+        anyhow::ensure!(!stop.is_cancelled(), "daemon stopped before input claim");
+        if let Ok(guard) = self.prompt_lock.try_lock() {
+            return Ok(Some(guard));
+        }
+        *slot = None;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
+            guard = self.prompt_lock.lock() => Ok(Some(guard)),
+            status = change.changed() => {
+                status?;
+                ensure_not_withdrawn(runtime, session, message)?;
+                Ok(None)
             }
         }
     }
@@ -891,6 +933,41 @@ impl SessionAgent {
             })
             .await
             .map(drop)
+    }
+}
+
+/// Errs once the queued input `message` of `session` has been withdrawn.
+fn ensure_not_withdrawn(runtime: &SessionRuntime, session: &str, message: &str) -> anyhow::Result<()> {
+    use crate::harness::inbox::{self, Delivery};
+    let receipt = inbox::receipt(&runtime.store.shared_state(), session, message)?;
+    anyhow::ensure!(
+        !receipt.is_some_and(|r| r.delivery == Delivery::Withdrawn),
+        "cancelled before queued input started"
+    );
+    Ok(())
+}
+
+/// Waits, off the session's lock, for one of the runtime's turn slots, which
+/// all run turns now: `Some` once one comes free, `None` once the session's
+/// queue changes; either way the input `message` reads its session again,
+/// and one delivered or withdrawn meanwhile reads so there. Its withdrawal,
+/// or the daemon's stop, ends the wait.
+async fn await_slot(
+    runtime: &SessionRuntime,
+    stop: &tokio_util::sync::CancellationToken,
+    change: &mut tokio::sync::watch::Receiver<u64>,
+    session: &str,
+    message: &str,
+) -> anyhow::Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
+        status = change.changed() => {
+            status?;
+            ensure_not_withdrawn(runtime, session, message)?;
+            Ok(None)
+        }
+        freed = runtime.turn_slots.clone().acquire_owned() => Ok(Some(freed?)),
     }
 }
 
@@ -1066,7 +1143,6 @@ pub struct Runtime {
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
     queue_recovered: tokio::sync::OnceCell<()>,
     pub(crate) queue_stop: tokio_util::sync::CancellationToken,
-    pub(crate) sse_permits: Arc<tokio::sync::Semaphore>,
     distill_enabled: bool,
     control_events: crate::runtime::control_events::ControlEvents,
 }
@@ -1231,7 +1307,6 @@ impl Runtime {
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             queue_recovered: Default::default(),
             queue_stop: tokio_util::sync::CancellationToken::new(),
-            sse_permits: Arc::new(tokio::sync::Semaphore::new(20)),
             control_events,
             distill_enabled,
         };
