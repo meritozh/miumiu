@@ -133,7 +133,8 @@ impl AttemptLedger {
     /// no receipt (`pending_actions`), it ends `Interrupted` and releases its session
     /// and workspace leases. An attempt outside the daemon whose driver can
     /// tell what became of it (`observable`) awaits reconciliation, and
-    /// `restore` asks its driver. One whose driver cannot tell ends
+    /// `restore` asks its driver; what the driver cannot tell ends as below
+    /// (`AttemptCoordinator::observe`). One whose driver cannot tell ends
     /// `Interrupted` if it ran in plan (`ReadOnly`), and otherwise awaits
     /// reconciliation: what it changed is known only to the owner.
     pub fn recover(&self) -> Result<Vec<AttemptRecord>> {

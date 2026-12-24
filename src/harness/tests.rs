@@ -2769,6 +2769,44 @@ async fn an_attempt_its_observation_decides_at_startup_ends_its_turn() {
     assert!(restarted.ledger().pending_projections().unwrap().is_empty());
 }
 
+/// At startup, an attempt outside the daemon whose driver can no longer tell
+/// what became of it ends by the restart policy it was dispatched with
+/// (§5.8, R11): one that ran in plan changed nothing, so it ends interrupted
+/// and its turn closes in that same start; one at a mode that may write
+/// stays for the owner to reconcile, its turn open. Asking to observe it
+/// again leaves it so.
+#[tokio::test]
+async fn an_unobservable_attempt_ends_by_its_restart_policy() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use super::ledger::AttemptEffects;
+    let lost = || Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
+
+    let fake = Arc::new(FakeDriver::new("fake", [lost()]).writes());
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "planned", "review this change").await.unwrap_err();
+    assert_eq!(attempt_in(&f, "planned").scope.restart.effects, AttemptEffects::ReadOnly);
+    restart(&f, vec![fake.clone()]).await;
+    let planned = attempt_in(&f, "planned");
+    assert_eq!(planned.phase, AttemptPhase::Interrupted);
+    assert_eq!(planned.report.as_ref().and_then(|r| r.error.as_deref()), Some("its outcome can no longer be observed; it ran in plan"));
+    assert_eq!(turn_end(&f, "planned").await, Some(mmdb::context::TurnStatus::Interrupted));
+
+    let fake = Arc::new(FakeDriver::new("fake", [lost()]).writes());
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    let session = f.sessions.try_create_session("writing").await.unwrap();
+    let mut prepared = session.prepare_turn_with_attachments("change it", vec![ChatContentPart::text("change it")], Vec::new());
+    prepared.bind_harness(HarnessSelection { fixed: Some("fake".into()), ..Default::default() });
+    Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text("change it")])).await.unwrap_err();
+    assert_eq!(attempt_in(&f, "writing").scope.restart.effects, AttemptEffects::MayWrite);
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let writing = attempt_in(&f, "writing");
+    assert_eq!(writing.phase, AttemptPhase::NeedsReconciliation);
+    assert_eq!(turn_end(&f, "writing").await, None);
+    assert_eq!(restarted.refresh_observation(&writing.key).await.unwrap(), AttemptPhase::NeedsReconciliation);
+    assert_eq!(turn_end(&f, "writing").await, None);
+}
+
 /// A decided attempt whose outcome the start could not project keeps its
 /// turn open for the projection retry, and the next start's walk does not
 /// end it either. The retry waits its first wait, then projects the answer,
@@ -4018,15 +4056,16 @@ async fn a_child_call_its_caller_stops_waiting_for_is_cancelled() {
 
 /// A child call whose attempt is left in doubt comes back in doubt, its turn
 /// kept open for whoever reconciles it. After a restart the same call finds
-/// it so and does not run it again. Once the owner reconciles it, its turn
-/// closes and the same call comes back as the owner recorded it.
+/// it so and does not run it again (its driver may write, so it cannot be
+/// taken as unchanged). Once the owner reconciles it, its turn closes and
+/// the same call comes back as the owner recorded it.
 #[tokio::test]
 async fn a_child_call_in_doubt_stays_so_across_a_restart() {
     use super::driver::DriverOutcome;
     use super::fake::{Ending, FakeDriver, Script, Step};
     use crate::runtime::agent_call::CallStatus;
     let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
-    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let fake = Arc::new(FakeDriver::new("fake", [lost]).writes());
     let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
     let parent = RunContext::chat("parent", &crate::features::standard_snapshot());
     let mode = at(RuntimeMode::FullAccess, InteractionMode::Default);
@@ -4201,8 +4240,8 @@ async fn a_turn_cut_off_before_its_child_began_ends_with_no_effect_at_restart() 
     assert_eq!(turn_end_of(&f.context, "never-began", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
 }
 
-/// A turn cut off while its child is in doubt stays in doubt after a
-/// restart, its turn open for the owner. Once the owner reconciles the
+/// A turn cut off while its child, on a driver that may write, is in doubt
+/// stays in doubt after a restart, its turn open for the owner. Once the owner reconciles the
 /// child, the next start takes the child's end for the parent as it would
 /// one that ended by itself.
 #[tokio::test]
@@ -4212,7 +4251,7 @@ async fn a_turn_whose_child_is_in_doubt_follows_the_childs_reconciliation() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     use crate::runtime::agent_call::CallStatus;
     let lost = Script { steps: vec![Step::Accept], ending: Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() }) };
-    let fake = Arc::new(FakeDriver::new("fake", [lost]));
+    let fake = Arc::new(FakeDriver::new("fake", [lost]).writes());
     let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
     let f = sessions_with_fake(&fake, model).await;
     let (parent, key, call, child, _tool) = cut_off_while_calling(&f, "in-doubt").await;
@@ -4245,9 +4284,9 @@ async fn a_turn_whose_child_is_in_doubt_follows_the_childs_reconciliation() {
     assert_eq!(turn_end_of(&f.context, "in-doubt", &parent.run_id).await, Some(mmdb::context::TurnStatus::Interrupted));
 }
 
-/// A turn cut off while its child, sent outside the daemon, was not yet
-/// acknowledged by its driver: the restart leaves the child in doubt (its
-/// driver may have begun) and the parent waits. Once the owner reconciles
+/// A turn cut off while its child, sent outside the daemon to a driver that
+/// may write, was not yet acknowledged by it: the restart leaves the child in
+/// doubt (its driver may have begun) and the parent waits. Once the owner reconciles
 /// the child as failed, the next start ends the parent by that failure, as
 /// the same call made again reads it, not as a call that never ran, and
 /// charges what the child spent as unknown rather than as nothing.
@@ -4257,7 +4296,7 @@ async fn a_turn_whose_unacknowledged_child_the_owner_reconciled_takes_that_end()
     use super::fake::{Ending, FakeDriver, Script, Step};
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     let unacknowledged = Script { steps: vec![Step::Pause], ending: Ending::Outcome(DriverOutcome::Cancelled) };
-    let fake = Arc::new(FakeDriver::new("fake", [unacknowledged]));
+    let fake = Arc::new(FakeDriver::new("fake", [unacknowledged]).writes());
     let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
     let f = sessions_with_fake(&fake, model).await;
     let (parent, key, call, child, _tool) = cut_off_while_calling(&f, "unacknowledged").await;

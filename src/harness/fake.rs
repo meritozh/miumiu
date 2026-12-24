@@ -7,11 +7,13 @@ use super::{
     RoutingDecision,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
 use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::Notify;
 
 /// Outside the daemon, given the disclosed text, with or without a workspace:
-/// admitted to any turn in plan, observable after a restart.
+/// admitted to any turn in plan, observable after a restart. A fake that
+/// `writes` runs every runtime mode too.
 pub(crate) const TRAITS: DriverTraits = DriverTraits {
     in_process: false,
     observable: true,
@@ -67,6 +69,7 @@ pub(crate) struct Ran {
 
 pub(crate) struct FakeDriver {
     id: &'static str,
+    traits: DriverTraits,
     scripts: Mutex<VecDeque<Script>>,
     observed: Mutex<Option<Ending>>,
     pub reached: Notify,
@@ -79,12 +82,21 @@ impl FakeDriver {
     pub(crate) fn new(id: &'static str, scripts: impl IntoIterator<Item = Script>) -> Self {
         Self {
             id,
+            traits: TRAITS,
             scripts: Mutex::new(scripts.into_iter().collect()),
             observed: Mutex::new(None),
             reached: Notify::new(),
             resume: Notify::new(),
             runs: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same fake, running every runtime mode as well as plan, so an
+    /// attempt on it may have changed things (`AttemptEffects::MayWrite`)
+    /// outside plan.
+    pub(crate) fn writes(mut self) -> Self {
+        self.traits.modes = DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL));
+        self
     }
 
     /// Runs `script` after the scripts it was given.
@@ -116,7 +128,7 @@ impl HarnessDriver for FakeDriver {
     }
 
     fn traits(&self) -> &DriverTraits {
-        &TRAITS
+        &self.traits
     }
 
     /// Available on any candidate; it reads whatever commit the host pinned.

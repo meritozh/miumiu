@@ -862,16 +862,11 @@ impl AttemptCoordinator {
     async fn observe(&self, record: &AttemptRecord) -> Result<()> {
         let driver = record.decision.selected.as_deref().map(|id| self.registry.drivers.for_profile(id));
         let Some(driver) = driver.filter(|d| d.traits().observable) else { return Ok(()) };
-        let Some(binding) = record.native.clone() else { return Ok(()) };
+        let Some(binding) = record.native.clone() else { return self.unobserved(record) };
         let workspace = record.scope.workspace.clone().context("missing workspace scope")?;
         let observed = driver.observe(record).await;
         let (phase, report) = match observed {
-            None => {
-                if record.phase != AttemptPhase::NeedsReconciliation {
-                    self.ledger().finish(&record.key, AttemptPhase::NeedsReconciliation, AttemptReport::error("original execution can no longer be observed"))?;
-                }
-                return Ok(());
-            }
+            None | Some(DriverOutcome::NeedsReconciliation { .. }) => return self.unobserved(record),
             Some(DriverOutcome::Finished { phase, report }) => (phase, report),
             Some(DriverOutcome::Answered { text, binding: recovered }) => {
                 ensure!(recovered == binding, "recovered result changed native binding");
@@ -895,7 +890,6 @@ impl AttemptCoordinator {
             Some(DriverOutcome::Cancelled) => {
                 (AttemptPhase::Cancelled, AttemptReport::external_error("driver confirmed cancellation", true, None))
             }
-            Some(DriverOutcome::NeedsReconciliation { .. }) => return Ok(()),
         };
         if phase == AttemptPhase::Settled {
             let context = self.context.get().and_then(std::sync::Weak::upgrade).context("restored context unavailable")?;
@@ -909,6 +903,26 @@ impl AttemptCoordinator {
             }
         }
         self.ledger().finish(&record.key, phase, report)?;
+        Ok(())
+    }
+
+    /// Ends an attempt whose driver can no longer tell what became of it, as
+    /// its restart policy has it (§5.8, R11): one that ran in plan changed
+    /// nothing and ends `Interrupted`; one that may have written awaits the
+    /// owner's reconciliation.
+    fn unobserved(&self, record: &AttemptRecord) -> Result<()> {
+        match record.scope.restart.effects {
+            AttemptEffects::ReadOnly => {
+                // The phase it had when the daemon stopped, as recovery noted it.
+                let previous_phase = record.report.as_ref().and_then(|r| r.previous_phase).or(Some(record.phase));
+                let report = AttemptReport { previous_phase, ..AttemptReport::error("its outcome can no longer be observed; it ran in plan") };
+                self.ledger().finish(&record.key, AttemptPhase::Interrupted, report)?;
+            }
+            AttemptEffects::MayWrite if record.phase != AttemptPhase::NeedsReconciliation => {
+                self.ledger().finish(&record.key, AttemptPhase::NeedsReconciliation, AttemptReport::error("original execution can no longer be observed"))?;
+            }
+            AttemptEffects::MayWrite => {}
+        }
         Ok(())
     }
 
