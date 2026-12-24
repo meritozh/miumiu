@@ -1,3 +1,5 @@
+mod protocol;
+
 use super::{
     process::{command, Connection, SETUP_TIMEOUT},
     *,
