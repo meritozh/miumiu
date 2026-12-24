@@ -901,7 +901,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
                 external_exclusion: None,
                 recent_success: None,
                 parent_mode: None,
-                outside_writes: true,
+                reach: EVERY_REACH,
             },
         )
         .await;
@@ -1635,6 +1635,8 @@ struct Asks {
     plan: bool,
     work: bool,
 }
+/// A call whose features let a driver outside the daemon do everything.
+const EVERY_REACH: super::permission::Reach = super::permission::Reach { write: true, shell: true, web: true };
 const CHAT: Asks = Asks { plan: false, work: false };
 const CHAT_PLAN: Asks = Asks { plan: true, work: false };
 const ROUND: Asks = Asks { plan: false, work: true };
@@ -1680,7 +1682,7 @@ fn chat_asks(hard: bool, exclusion: Option<&str>) -> super::routing::Requirement
         external_exclusion: exclusion,
         recent_success: None,
         parent_mode: None,
-        outside_writes: true,
+        reach: EVERY_REACH,
     }
 }
 
@@ -1696,7 +1698,7 @@ fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion:
         external_exclusion: exclusion,
         recent_success: None,
         parent_mode: None,
-        outside_writes: false,
+        reach: EVERY_REACH,
     }
 }
 
@@ -2053,6 +2055,40 @@ async fn a_reviewer_runs_a_writable_turn_only_when_chosen() {
     let decision = harness.registry.evaluate(&plan, recently()).await;
     assert_eq!(recorded(&decision)[1]["mode"], serde_json::to_value(mode_for(&reviewer, CHAT_PLAN)).unwrap());
     assert_eq!(picked(&decision), picks(Some("declared-review"), "recent_success"));
+}
+
+/// An agent outside the daemon that runs every runtime mode and asks the
+/// host before what its mode does not allow, as an ACP agent does.
+const OUTSIDE_AGENT: super::driver::DriverTraits = super::driver::DriverTraits {
+    in_process: false,
+    observable: false,
+    meters_model_calls: false,
+    input: super::driver::DriverInputKind::DisclosedText,
+    workspace: super::driver::WorkspaceNeed::Optional,
+    resumes_native_thread: true,
+    modes: super::driver::DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)),
+};
+
+/// A turn fixed on an agent outside the daemon at auto runs there when the
+/// call's features reach everything; when they grant no commands and no
+/// network (the minimal bundle), the agent, which at auto would run them
+/// without asking, runs at auto-accept-edits with the fallback recorded,
+/// still picked because the turn fixed it.
+#[tokio::test]
+async fn routing_holds_an_agent_outside_the_daemon_to_what_the_call_reaches() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })], &[]);
+    let auto = HarnessSelection { fixed: Some("declared-agent".into()), runtime_mode: Some(RuntimeMode::Auto), ..Default::default() };
+    let picked = |decision: &RoutingDecision| {
+        let candidate = decision.candidates.iter().find(|c| c.profile_id == "declared-agent").unwrap();
+        (decision.selected.clone(), candidate.mode)
+    };
+    let ran = |runtime, fallback| EffectiveMode { runtime, interaction: InteractionMode::Default, requested: Some(RuntimeMode::Auto), fallback };
+    let decision = harness.registry.evaluate(&auto, chat_asks(false, None)).await;
+    assert_eq!(picked(&decision), (Some("declared-agent".into()), ran(RuntimeMode::Auto, false)));
+    let minimal = super::routing::Requirements { reach: super::permission::Reach { write: true, shell: false, web: false }, ..chat_asks(false, None) };
+    let decision = harness.registry.evaluate(&auto, minimal).await;
+    assert_eq!(picked(&decision), (Some("declared-agent".into()), ran(RuntimeMode::AutoAcceptEdits, true)));
 }
 
 /// The harness advisor keeps routing's pick or names a candidate routing

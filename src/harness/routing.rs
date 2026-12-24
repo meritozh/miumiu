@@ -2,7 +2,7 @@
 use super::{
     builtin::resolve_model,
     driver::{DriverInputKind, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
-    permission::{resolve, Asked, Bound, Caller, Refused},
+    permission::{resolve, Asked, Bound, Caller, Reach, Refused},
     AttemptCoordinator,
 };
 use crate::{
@@ -140,8 +140,9 @@ pub(super) struct HarnessRouter {
     pub drivers: Drivers,
     pub workspace: PathBuf,
     pub read_feature: bool,
-    /// Whether the bundle grants workspace writes at all.
-    pub write_feature: bool,
+    /// What the bundle's features let a driver outside the daemon do beyond
+    /// reading.
+    pub reach: Reach,
     pub hard_chat_budget: bool,
     /// The widest runtime mode any attempt runs at (`maxRuntimeMode`).
     pub ceiling: RuntimeMode,
@@ -160,11 +161,11 @@ pub(super) struct Requirements<'a> {
     /// The mode of the attempt whose agent call this is: a child call runs
     /// within it, as within `maxRuntimeMode`.
     pub parent_mode: Option<&'a EffectiveMode>,
-    /// Whether the call grants a driver outside the daemon anything to
-    /// change: its features hold workspace writes and it runs under no
-    /// Work's lease (a research round only reads; a coding round runs on no
-    /// such driver). Without it such a driver runs in plan.
-    pub outside_writes: bool,
+    /// What the call's features let a driver outside the daemon do beyond
+    /// reading. Under a Work's lease such a driver changes nothing (a
+    /// research round only reads; a coding round runs on no such driver),
+    /// so it runs in plan there.
+    pub reach: Reach,
 }
 
 #[derive(Deserialize)]
@@ -291,6 +292,7 @@ impl HarnessRouter {
             (true, Some(path)) => crate::tools::pinned_checkout::Checkout::open(path).await.ok().map(|t| t.commit),
             _ => None,
         };
+        let outside = Reach { write: req.reach.write && !req.is_work, ..req.reach };
         let bound = match req.parent_mode {
             Some(parent) => Bound::ceiling(self.ceiling).under(parent),
             None => Bound::ceiling(self.ceiling),
@@ -307,7 +309,7 @@ impl HarnessRouter {
             // a Work step as any other.
             let caller = if req.is_work && req.parent_mode.is_none() { Caller::Unattended } else { Caller::Chat };
             let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
-            let resolved = resolve(caller, asked, bound, profile, traits, req.outside_writes);
+            let resolved = resolve(caller, asked, bound, profile, traits, outside);
             let mode = match &resolved {
                 Ok(mode) => *mode,
                 Err(Refused { asked, .. }) => *asked,

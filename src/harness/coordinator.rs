@@ -170,7 +170,7 @@ impl AttemptCoordinator {
                 drivers,
                 workspace,
                 read_feature: features.contains_feature_id(crate::features::WORKSPACE_READ),
-                write_feature: features.contains_feature_id(crate::features::WORKSPACE_WRITE),
+                reach: Reach::of(features),
                 hard_chat_budget: budget,
                 ceiling,
             },
@@ -243,7 +243,7 @@ impl AttemptCoordinator {
                     external_exclusion: None,
                     recent_success: None,
                     parent_mode: None,
-                    outside_writes: self.registry.write_feature,
+                    reach: self.registry.reach,
                 },
             )
             .await
@@ -368,7 +368,7 @@ impl AttemptCoordinator {
                         external_exclusion: exclusion,
                         recent_success: recent_id,
                         parent_mode: req.parent.as_ref().map(|p| &p.mode),
-                        outside_writes: !is_work && Reach::of(req.agent.features()).write,
+                        reach: Reach::of(req.agent.features()),
                     },
                 )
                 .await;
