@@ -486,6 +486,36 @@ fn notifications_tolerate_what_codex_may_add() {
         ThreadItem::Unknown
     );
 
+    // A file-change item names the changes its approval request does not.
+    let file_change = json!({"type": "fileChange", "id": "item-2", "status": "inProgress", "changes": [
+        {"path": format!("{PROJECT}/new.rs"), "kind": {"type": "add"}, "diff": "fn main() {}\n"},
+        {"path": format!("{PROJECT}/old.rs"), "kind": {"type": "delete"}, "diff": ""},
+        {"path": format!("{PROJECT}/a.rs"), "kind": {"type": "update", "move_path": null}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+        {"path": format!("{PROJECT}/b.rs"), "kind": {"type": "update", "move_path": format!("{PROJECT}/c.rs")}, "diff": ""},
+    ]});
+    let started = json!({"threadId": THREAD, "turnId": TURN, "startedAtMs": 1, "item": file_change.clone()});
+    received("v2/ItemStartedNotification", &started);
+    let change = |path: &str, kind| FileUpdateChange { path: format!("{PROJECT}/{path}"), kind };
+    let changes = ThreadItem::FileChange {
+        id: "item-2".into(),
+        changes: vec![
+            change("new.rs", PatchChangeKind::Add),
+            change("old.rs", PatchChangeKind::Delete),
+            change("a.rs", PatchChangeKind::Update { move_path: None }),
+            change("b.rs", PatchChangeKind::Update { move_path: Some(format!("{PROJECT}/c.rs")) }),
+        ],
+    };
+    let Notification::ItemStarted(got) = notify("item/started", started) else { panic!() };
+    assert_eq!((got.thread_id.as_str(), got.turn_id.as_str(), &got.item), (THREAD, TURN, &changes));
+    assert_eq!(completed_item(file_change), changes);
+    let chmod = json!({"type": "fileChange", "id": "item-3", "status": "completed", "changes": [
+        {"path": "x.sh", "kind": {"type": "chmod", "mode": 755}, "diff": ""},
+    ]});
+    let unknown = FileUpdateChange { path: "x.sh".into(), kind: PatchChangeKind::Unknown };
+    assert_eq!(completed_item(chmod), ThreadItem::FileChange { id: "item-3".into(), changes: vec![unknown] });
+    let bare = notify("item/started", json!({"threadId": THREAD, "turnId": TURN, "item": {"type": "fileChange", "id": "item-4", "status": "inProgress"}}));
+    assert!(matches!(&bare, Notification::Malformed { method, reason } if method == "item/started" && reason.contains("changes")), "{bare:?}");
+
     let commentary = json!({"type": "agentMessage", "id": "msg-1", "text": "Looking.", "phase": "commentary"});
     let turn = json!({
         "id": TURN, "status": "completed", "items": [commentary, final_answer], "error": null, "itemsView": "full",

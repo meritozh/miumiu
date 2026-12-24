@@ -227,8 +227,9 @@ pub(crate) enum NetworkProtocol {
     Unknown,
 }
 
-/// Codex asks before applying the changes of a `fileChange` item, which its
-/// `item/started` notification described.
+/// Codex asks before applying the changes of a `fileChange` item. The
+/// request names only the item; the item and its changes came before it, in
+/// `item/started` (`Notification::ItemStarted`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileChangeApproval {
@@ -323,6 +324,9 @@ pub(crate) struct LegacyCommandApproval {
 pub(crate) enum Notification {
     /// `item/agentMessage/delta`: more text of an agent message.
     AgentMessageDelta(AgentMessageDelta),
+    /// `item/started`. A `fileChange` item names the changes that its
+    /// approval request, which follows, does not.
+    ItemStarted(ItemStarted),
     /// `item/completed`.
     ItemCompleted(ItemCompleted),
     /// `turn/completed`: the turn reached its terminal status.
@@ -341,6 +345,7 @@ impl Notification {
     fn decode(method: String, value: Value) -> Self {
         let decoded = match method.as_str() {
             "item/agentMessage/delta" => params(value).map(Self::AgentMessageDelta),
+            "item/started" => params(value).map(Self::ItemStarted),
             "item/completed" => params(value).map(Self::ItemCompleted),
             "turn/completed" => params(value).map(Self::TurnCompleted),
             "thread/tokenUsage/updated" => params(value).map(Self::TokenUsage),
@@ -358,6 +363,14 @@ pub(crate) struct AgentMessageDelta {
     pub turn_id: String,
     pub item_id: String,
     pub delta: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ItemStarted {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub item: ThreadItem,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -467,7 +480,8 @@ pub(crate) enum TurnStatus {
     Unknown,
 }
 
-/// An item of a turn. Only the user's message and the agent's text are read.
+/// An item of a turn. Only the user's message, the agent's text and the
+/// changes to files are read.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum ThreadItem {
@@ -485,6 +499,8 @@ pub(crate) enum ThreadItem {
         #[serde(default)]
         phase: Option<MessagePhase>,
     },
+    /// Changes to files, by path; their diffs are not read.
+    FileChange { id: String, changes: Vec<FileUpdateChange> },
     #[serde(other)]
     Unknown,
 }
@@ -496,6 +512,30 @@ pub(crate) enum MessagePhase {
     Commentary,
     PartialAnswer,
     FinalAnswer,
+    #[serde(other)]
+    Unknown,
+}
+
+/// A file a `fileChange` item changes.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct FileUpdateChange {
+    pub path: String,
+    pub kind: PatchChangeKind,
+}
+
+/// What a change does to its file.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum PatchChangeKind {
+    Add,
+    Delete,
+    /// Edits the file, and moves it to `move_path` (snake_case on the wire)
+    /// when that is set.
+    Update {
+        #[serde(default)]
+        move_path: Option<String>,
+    },
+    /// No consent for the session covers it.
     #[serde(other)]
     Unknown,
 }
