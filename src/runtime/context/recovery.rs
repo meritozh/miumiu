@@ -678,26 +678,18 @@ impl ContextCoordinator {
             .collect();
         let source_by_run: HashMap<&str, &ConversationTurnRecord> =
             slice.iter().map(|t| (t.run_id.as_str(), *t)).collect();
-        // Each copied turn opens with its first copied record and closes, with its
-        // source's outcome, after the copy.
-        let mut opened: Vec<(RunContext, &ConversationTurnRecord)> = Vec::new();
-        let view = self.session_view(source_session).await?;
+        let by_turn = self.fork_records(source_session, &run_map).await?;
         let mut msg_map = HashMap::<String, String>::new();
         let mut msg_counter = 0usize;
-        let mut cursor = view.after;
-        loop {
-            let page = self.history(source_session, cursor, 100).await?;
-            for header in page.entries {
+        // Each copied turn opens with its first copied record and closes, with
+        // its source's outcome, before the next one opens.
+        for (old_run, records) in &by_turn {
+            let old_run = old_run.as_str();
+            let source_turn = source_by_run[old_run];
+            let mut opened: Option<RunContext> = None;
+            for header in records {
                 let Some(history) = &header.history else { continue };
-                // A content-free result copies nothing: the copied turn's close
-                // settles its call again, or the call was not copied at all.
-                if matches!(history.kind, HistoryKind::AssistantFragment { .. })
-                    || (matches!(history.kind, HistoryKind::ToolResult { .. }) && header.payload.bytes == 0)
-                {
-                    continue;
-                }
-                let Some(old_run) = header.provenance.run.as_deref() else { continue };
-                let Some(new_run) = run_map.get(old_run).cloned() else { continue };
+                let new_run = run_map[old_run].clone();
                 let header_old_topic = history
                     .topic_id
                     .as_deref()
@@ -706,7 +698,7 @@ impl ContextCoordinator {
                     .and_then(|old| topic_plan.map_topic(Some(old)))
                     .or_else(|| run_topic_map.get(old_run).copied().flatten())
                     .or(topic_plan.fallback_topic_id);
-                let mut payload = match self.event_value(&header).await {
+                let mut payload = match self.event_value(header).await {
                     Ok(Some(value)) => value,
                     Ok(None) => match &history.kind {
                         HistoryKind::ToolResult { call_id, outcome } => serde_json::json!({
@@ -805,7 +797,6 @@ impl ContextCoordinator {
                     HistoryKind::AssistantFragment { .. } => continue,
                 };
 
-                let source_turn = source_by_run[old_run];
                 let mut run_ctx = RunContext::chat(target_session, &crate::features::FeatureSnapshot::default())
                     .with_topic(forked_topic_id);
                 run_ctx.run_id = new_run;
@@ -816,10 +807,9 @@ impl ContextCoordinator {
                     .as_ref()
                     .and_then(|parent| run_map.get(parent))
                     .cloned();
-                let mark = if opened.iter().any(|(run, _)| run.run_id == run_ctx.run_id) {
+                let mark = if opened.is_some() {
                     TurnMark::Continue
                 } else {
-                    opened.push((run_ctx.clone(), source_turn));
                     TurnMark::Open {
                         kind: match &history.turn {
                             TurnMark::Open { kind } | TurnMark::Once { kind, .. } => *kind,
@@ -830,15 +820,17 @@ impl ContextCoordinator {
                 let event_id = format!("fork:{fork_tag}:{target_session}:{}", history.sequence);
                 self.append_marked(&run_ctx, mark, event_id, new_kind, payload, Vec::new())
                     .await?;
+                opened.get_or_insert(run_ctx);
             }
-            match page.next_sequence {
-                Some(next) => cursor = next,
-                None => break,
+            if let Some(run) = &opened {
+                let outcome = super::turn_outcome(
+                    source_turn.status,
+                    source_turn.error.as_deref(),
+                    None,
+                    source_turn.elapsed_ms,
+                )?;
+                self.close_turn(run, outcome, None).await?;
             }
-        }
-        for (run, source) in &opened {
-            let outcome = super::turn_outcome(source.status, source.error.as_deref(), None, source.elapsed_ms)?;
-            self.close_turn(run, outcome, None).await?;
         }
         let forked_turns = self.conversation(target_session).await?;
         for turn in &forked_turns {
@@ -848,5 +840,45 @@ impl ContextCoordinator {
             }
         }
         Ok(forked_turns)
+    }
+
+    /// The records a fork copies, grouped by the visible turn whose run wrote
+    /// them: groups in the order their first record comes, each in history
+    /// order. A turn's records stay together where others came between them
+    /// in the source (a receipt presented mid-turn, a step input recovered
+    /// after its turn closed), so the fork copies one whole turn at a time.
+    async fn fork_records(
+        &self,
+        session: &str,
+        runs: &HashMap<String, String>,
+    ) -> anyhow::Result<Vec<(String, Vec<RecordHeader>)>> {
+        let mut groups: Vec<(String, Vec<RecordHeader>)> = Vec::new();
+        let mut slot = HashMap::<String, usize>::new();
+        let mut cursor = self.session_view(session).await?.after;
+        loop {
+            let page = self.history(session, cursor, 100).await?;
+            for header in page.entries {
+                let Some(history) = &header.history else { continue };
+                // A content-free result copies nothing: the copied turn's close
+                // settles its call again, or the call was not copied at all.
+                if matches!(history.kind, HistoryKind::AssistantFragment { .. })
+                    || (matches!(history.kind, HistoryKind::ToolResult { .. }) && header.payload.bytes == 0)
+                {
+                    continue;
+                }
+                let Some(run) = header.provenance.run.as_deref().filter(|run| runs.contains_key(*run)) else {
+                    continue;
+                };
+                let index = *slot.entry(run.to_owned()).or_insert_with(|| {
+                    groups.push((run.to_owned(), Vec::new()));
+                    groups.len() - 1
+                });
+                groups[index].1.push(header);
+            }
+            match page.next_sequence {
+                Some(next) => cursor = next,
+                None => return Ok(groups),
+            }
+        }
     }
 }

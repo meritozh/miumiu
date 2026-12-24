@@ -1371,6 +1371,7 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
             other => panic!("forked turn {} is not closed: {other:?}", turn.run_id),
         }
     }
+    assert_copied_one_turn_at_a_time(&coordinator, &forked.session_id, &forked_turns).await;
     let first_item_id = &forked_turns[0].items[0].item_id;
     assert_eq!(
         topics.lookup_item_topic(&forked.session_id, first_item_id).unwrap(),
@@ -1394,6 +1395,134 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         rendered.contains("ROTATION_INTERVAL_HOURS=12"),
         "copied tool call and tool result must survive topic-filtered restoration after fork"
     );
+}
+
+/// Every copied turn is closed, and closed before the next one opened: no two
+/// were ever open at once in the fork.
+async fn assert_copied_one_turn_at_a_time(
+    coordinator: &Arc<ContextCoordinator>,
+    session: &str,
+    turns: &[ConversationTurnRecord],
+) {
+    let mut spans = Vec::new();
+    for turn in turns {
+        match coordinator.turn_state(session, &turn.run_id).await.unwrap() {
+            Some(TurnState::Closed(summary)) => spans.push((summary.opened_sequence, summary.closed_sequence)),
+            other => panic!("copied turn {} is not closed: {other:?}", turn.run_id),
+        }
+    }
+    spans.sort();
+    for pair in spans.windows(2) {
+        assert!(pair[0].1 < pair[1].0, "copied turns overlap: {spans:?}");
+    }
+}
+
+/// The model's text answer in a turn, recorded as the agent loop records it.
+async fn answer(turn: &ContextTurn, step: usize, text: &str) {
+    turn.start_model_draft(step, format!("{}:answer", turn.run.run_id)).await.unwrap();
+    turn.stream_draft(AgentEvent::TextDelta { delta: text.into() }).await.unwrap();
+    turn.finish_model(&ModelMessage::assistant(text)).await.unwrap();
+}
+
+/// A fork copies one whole turn at a time, also where the source wrote other
+/// records between a turn's own: a receipt presented while a turn's call ran,
+/// and a step input recovered after its turn closed and a later turn ran.
+/// Neither is a turn that waits for another to close.
+#[tokio::test]
+async fn a_fork_copies_each_turn_whole_before_opening_the_next() {
+    use crate::harness::inbox::{Delivery, InputKind, InputReceipt, Projection};
+    use crate::runtime::conversation::NoticeLevel;
+    use crate::tools::types::ToolOutcome as CallOutcome;
+    let (_tmp, coordinator) = coordinator();
+    coordinator
+        .runtime
+        .create_session_metadata("interleaved", "chat", Some("Interleaved".into()), None)
+        .await
+        .unwrap();
+    let first = turn(&coordinator, "interleaved").await;
+    let call_id = format!("{}:1:c1", first.run.run_id);
+    first.emit(AgentEvent::TurnStart { turn: 1 }).await.unwrap();
+    first
+        .emit(AgentEvent::ToolStart {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            arguments: json!({"path": "notes.md"}),
+            effect_contract: ToolEffectContract::read_only(),
+        })
+        .await
+        .unwrap();
+    let mut receipt = ConversationTurnRecord::new("interleaved", "receipt-1", RunKind::Task, "");
+    receipt.status = ConversationStatus::Completed;
+    receipt.items[0].content =
+        ConversationItemContent::Notice { level: NoticeLevel::Info, text: "WORK ACCEPTED".into() };
+    coordinator.present_receipt(&receipt, Vec::new()).await.unwrap();
+    first
+        .emit(AgentEvent::ToolEnd {
+            tool_call_id: call_id.clone(),
+            tool_name: "read_file".into(),
+            success: true,
+            outcome: CallOutcome::Succeeded,
+            result: "NOTES BODY".into(),
+            error: None,
+        })
+        .await
+        .unwrap();
+    first
+        .finish_model_with_calls(
+            &ModelMessage::Assistant {
+                id: None,
+                content: vec![AssistantContent::ToolCall(miumiu_contracts::model::ModelToolCall {
+                    id: "c1".into(),
+                    call_id: Some("c1".into()),
+                    name: "read_file".into(),
+                    arguments: json!({"path": "notes.md"}),
+                })],
+            },
+            std::slice::from_ref(&call_id),
+            None,
+        )
+        .await
+        .unwrap();
+    answer(&first, 2, "first answer").await;
+    close_completed(&first).await;
+    let second = turn(&coordinator, "interleaved").await;
+    answer(&second, 1, "second answer").await;
+    close_completed(&second).await;
+    let steer = InputReceipt {
+        session_id: "interleaved".into(),
+        message_id: "m-1".into(),
+        request_id: "r-1".into(),
+        sequence: 7,
+        kind: InputKind::Steer,
+        delivery: Delivery::Step { run_id: first.run.run_id.clone(), step: 1 },
+        topic_id: None,
+    };
+    let projection = Projection::new(&first.run, &steer, &[ChatContentPart::text("LATE STEER TEXT")]);
+    coordinator.write_step_input(&projection).await.unwrap();
+
+    let forked = coordinator.runtime.fork_session("interleaved", None, None).await.unwrap();
+    let turns = coordinator.conversation(&forked.session_id).await.unwrap();
+    let shown: Vec<String> = turns.iter().map(|turn| serde_json::to_string(turn).unwrap()).collect();
+    assert_eq!(shown.len(), 3, "{shown:?}");
+    assert!(shown[0].contains("first answer") && shown[0].contains("LATE STEER TEXT"), "{}", shown[0]);
+    assert!(shown[1].contains("WORK ACCEPTED"), "{}", shown[1]);
+    assert!(shown[2].contains("second answer"), "{}", shown[2]);
+    assert!(turns.iter().all(|turn| turn.status == ConversationStatus::Completed));
+    assert_copied_one_turn_at_a_time(&coordinator, &forked.session_id, &turns).await;
+    // The copied call keeps its own result: its turn was still open when the
+    // result was copied, so its close had nothing left to settle.
+    let (session, copied_run) = (forked.session_id.clone(), turns[0].run_id.clone());
+    let calls = coordinator
+        .call(coordinator.access(None, Actor::System), move |store| store.turn_calls(&session, &copied_run, None, 10))
+        .await
+        .unwrap();
+    assert!(matches!(
+        calls.calls.as_slice(),
+        [call] if call.result.as_ref().is_some_and(|result| result.payload.bytes > 0
+            && matches!(result.history.as_ref().unwrap().kind, HistoryKind::ToolResult { outcome: ToolOutcome::Succeeded, .. }))
+    ));
+    let window = serde_json::to_string(&coordinator.restore_window(&forked.session_id).await.unwrap()).unwrap();
+    assert!(window.contains("NOTES BODY") && window.contains("LATE STEER TEXT"), "{window}");
 }
 
 #[tokio::test]
