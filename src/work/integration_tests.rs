@@ -1642,6 +1642,100 @@ mod b1 {
         assert!(f.view(binding.work_id).attention.is_some(), "Work asks the owner about the step");
     }
 
+    /// An agent node that asks for plan and declares it only reads has no
+    /// effect receipt, as any read node, yet its child completed an effect
+    /// before it failed, so the node is in doubt and Work asks the owner
+    /// about it. The owner's answer closes the node and fails the graph,
+    /// with no receipt to settle, rather than being refused as no longer
+    /// matching the attempt. No producer writes such a node yet (`delegate`
+    /// declares a write), so a fixture tool makes the graph under the
+    /// round's lease, and the round resumes it.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn the_owner_settles_a_read_only_agent_node_left_in_doubt() {
+        use crate::runtime::agent_call::{AgentCallOutcome, CallStatus};
+        use crate::runtime::execution::{ExecutionInput, ExecutionTool};
+        use crate::runtime::graph::{executor::*, model::*, runtime_executor::child_node_output, GraphEngine, GraphRunRequest, GraphStore};
+        use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+        /// A node's child call that failed after it completed one effect.
+        struct FailedAfterAnEffect;
+        #[async_trait::async_trait]
+        impl GraphNodeExecutor for FailedAfterAnEffect {
+            async fn execute(&self, request: NodeExecutionRequest) -> Result<NodeExecutionOutput, NodeExecutionFailure> {
+                let outcome = AgentCallOutcome {
+                    session: request.session_id.clone(), run: format!("{}-call", request.execution_id), status: CallStatus::Failed,
+                    text: Some("its next step failed".into()), spend: Default::default(), completed_effects: 1, refused: None,
+                };
+                child_node_output(Ok(outcome)).map(|output| NodeExecutionOutput { output, ..Default::default() })
+            }
+        }
+        /// Makes the Work graph `reading-step` of one such node under the
+        /// lease of the round that calls it, and runs it.
+        struct MakeTheStep {
+            store: GraphStore,
+            input: Arc<std::sync::OnceLock<ExecutionInput>>,
+        }
+        #[async_trait::async_trait]
+        impl ToolHandler for MakeTheStep {
+            async fn execute(&self, _: &serde_json::Value, ctx: &ToolInvocationContext) -> anyhow::Result<serde_json::Value> {
+                let input = self.input.get().expect("the round's input");
+                let at = ctx.attempt.as_ref().expect("the round's attempt");
+                let owner = WorkGraphOwner {
+                    tool_roles: Some(Default::default()), binding: input.run.work.unwrap(), root_run_id: input.run.run_id.clone(),
+                    invocation_id: ctx.invocation_id.clone().unwrap(), tools: Default::default(), mode: crate::work::WorkOrchestration::Graph,
+                    spec_revision: input.spec_revision, control_revision: input.control_revision, environment_id: input.environment_id.clone(),
+                    request_digest: "the step".into(), round: RoundAttempt { attempt: at.attempt.key.clone(), mode: at.attempt.grant.mode },
+                };
+                let lease = ctx.execution.as_ref().expect("the round's lease").child("reading-step", &Default::default())?;
+                let engine = GraphEngine::new(self.store.clone(), Arc::new(FailedAfterAnEffect)).with_work(owner, lease);
+                let node = json!({"nodeId": "read", "kind": "agent", "prompt": "look it up", "effectClass": "readOnly", "selection": {"interactionMode": "plan"}});
+                let graph = serde_json::from_value(json!({"graphId": "reading", "entryNodeId": "read", "terminalNodeIds": ["read"], "nodes": [node]}))?;
+                let mut request = GraphRunRequest::new(&input.run.session_id, graph, json!({}));
+                request.run_id = Some("reading-step".into());
+                engine.create_run(request).await?;
+                let run = engine.drive_work("reading-step").await?;
+                Ok(json!({"status": run.status}))
+            }
+        }
+        let mut f = Fixture::new();
+        let store = GraphStore::new(f.runtime.clone());
+        let input = Arc::new(std::sync::OnceLock::new());
+        let make = Tool {
+            name: "make_reading_step".into(), description: "make the reading step".into(), input_schema: json!({"type": "object"}),
+            output_schema: json!({}), feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).unwrap(),
+            effect: ToolEffectContract::read_only(), distillable: false,
+            handler: Arc::new(MakeTheStep { store: store.clone(), input: input.clone() }),
+        };
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("make-it", "make_reading_step", json!({})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("resume-it", "work_graph", json!({"request": {"resume_child": "reading-step"}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("the step is in doubt"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let GraphRound { input: round, ledger, sessions, start, .. } = graph_round(&mut f, None, Default::default(), vec![ExecutionTool::read_only(make).unwrap()], model).await;
+        input.set(round.clone()).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the round ends");
+
+        let execution = store.list_node_executions("reading-step").unwrap().remove(0).value;
+        let waiting = store.get_run("reading-step").unwrap().unwrap().value;
+        assert_eq!((waiting.status, execution.status, execution.error_code.as_deref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some("child_failed")));
+        assert_eq!(execution.effect_key, None, "a read node has no effect key");
+        assert!(store.list_effects("reading-step").unwrap().is_empty(), "a read node has no receipt");
+        // The round resumed the graph and settles asking the owner about the
+        // step, who answers that it did not happen.
+        let (rt, id) = (runtime(&f), round.run.work.unwrap().work_id);
+        rt.settle_round(&ledger, id).unwrap();
+        let asking = f.view(id).attention.expect("Work asks the owner about the step");
+        let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: asking - 1, limit: 1 }).unwrap() else { panic!() };
+        let answer = WorkUserAction::Answer { attention: asked.items[0].id, expected_attention_revision: asked.items[0].revision };
+        rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "确认未发生".into(), action: answer }).unwrap();
+
+        let closed = store.get_run("reading-step").unwrap().unwrap().value;
+        let execution = store.list_node_executions("reading-step").unwrap().remove(0).value;
+        assert_eq!((closed.status, execution.status, execution.error_code.as_deref()), (GraphRunStatus::Failed, NodeExecutionStatus::Interrupted, Some("operator_reconciled")));
+        assert!(store.list_effects("reading-step").unwrap().is_empty());
+        assert_eq!(f.view(id).attention, None, "the owner's answer settled the question");
+    }
+
     /// A step a round delegates holds the owner's standing consent to the
     /// Work's own shell (O1), as the round does: at approval-required the
     /// shell it runs in the worktree does not ask.

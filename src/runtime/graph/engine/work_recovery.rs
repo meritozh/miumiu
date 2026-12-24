@@ -75,6 +75,7 @@ pub(crate) fn retire_parked_work_child(
 /// Prepare a human observation for the same CAS batch as the work command.
 /// An observed effect alone cannot supply a missing node result. Close the
 /// interrupted attempt and leave any further execution to an explicit round.
+/// The observation settles the attempt's effect receipt, when it has one.
 pub(crate) fn reconcile_work_child(
     store: &GraphStore,
     work: miumiu_core::WorkId,
@@ -117,29 +118,35 @@ pub(crate) fn reconcile_work_child(
         "invalid attempt status"
     );
     let now = now_u64();
-    let key = node
-        .value
-        .effect_key
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("missing effect key"))?;
-    let mut receipt = store
-        .get_effect(&run.run_id, key)?
-        .ok_or_else(|| anyhow::anyhow!("missing effect receipt"))?;
-    anyhow::ensure!(
-        receipt.value.status == EffectReceiptStatus::Unknown,
-        "effect already settled"
-    );
-    receipt.value.status = match observation {
-        ChildEffectObservation::Occurred => EffectReceiptStatus::Committed,
-        ChildEffectObservation::Absent => EffectReceiptStatus::NotCommitted,
-        ChildEffectObservation::Partial => EffectReceiptStatus::PartiallyCommitted,
+    // A write keeps a receipt under its effect key. A read node keeps none,
+    // though it can be in doubt: an agent node held to plan may declare that
+    // it only reads, and its child call may still have completed an effect,
+    // which the child's own ledger holds. Then there is nothing to settle.
+    let mut receipt = match node.value.effect_key.as_deref() {
+        Some(key) => Some(
+            store
+                .get_effect(&run.run_id, key)?
+                .ok_or_else(|| anyhow::anyhow!("missing effect receipt"))?,
+        ),
+        None => {
+            anyhow::ensure!(!node.value.effect_class.is_write(), "missing effect key");
+            None
+        }
     };
-    receipt.value.external_receipt_id = Some(source.record.id.to_string());
-    receipt.value.committed_at_ts = if matches!(observation, ChildEffectObservation::Occurred) {
-        Some(now)
-    } else {
-        None
-    };
+    if let Some(receipt) = receipt.as_mut() {
+        anyhow::ensure!(
+            receipt.value.status == EffectReceiptStatus::Unknown,
+            "effect already settled"
+        );
+        receipt.value.status = match observation {
+            ChildEffectObservation::Occurred => EffectReceiptStatus::Committed,
+            ChildEffectObservation::Absent => EffectReceiptStatus::NotCommitted,
+            ChildEffectObservation::Partial => EffectReceiptStatus::PartiallyCommitted,
+        };
+        receipt.value.external_receipt_id = Some(source.record.id.to_string());
+        receipt.value.committed_at_ts =
+            matches!(observation, ChildEffectObservation::Occurred).then_some(now);
+    }
     node.value.status = NodeExecutionStatus::Interrupted;
     node.value.error_code = Some("operator_reconciled".into());
     node.value.completed_at_ts = Some(now);
@@ -167,7 +174,9 @@ pub(crate) fn reconcile_work_child(
     let mutations = store.checkpoint_mutations(
         &CasWrite::update(run, stored.revision),
         &CasWrite::update(node.value, node.revision),
-        Some(&CasWrite::update(receipt.value, receipt.revision)),
+        receipt
+            .map(|receipt| CasWrite::update(receipt.value, receipt.revision))
+            .as_ref(),
         &events,
     )?;
     Ok(mutations
