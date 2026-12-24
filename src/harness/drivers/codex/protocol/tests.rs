@@ -410,8 +410,11 @@ fn a_command_approval_says_what_it_is_about() {
     let stdin = approval(with(json!({"kind": "writeStdin", "approvalId": "stdin-1"})));
     assert_eq!(stdin, CommandApproval { kind: CommandApprovalKind::WriteStdin, approval_id: Some("stdin-1".into()), ..run.clone() });
     let host = NetworkApprovalContext { host: "registry.npmjs.org".into(), protocol: NetworkProtocol::Https };
-    let network = approval(with(json!({"kind": "command", "networkApprovalContext": {"host": "registry.npmjs.org", "protocol": "https"}})));
-    assert_eq!(network, CommandApproval { network_approval_context: Some(host), ..run.clone() });
+    // Asking for a host, Codex leaves out the command and its directory.
+    let mut asks_host = with(json!({"kind": "command", "networkApprovalContext": {"host": "registry.npmjs.org", "protocol": "https"}}));
+    asks_host.as_object_mut().unwrap().retain(|key, _| key != "command" && key != "cwd");
+    let network = approval(asks_host);
+    assert_eq!(network, CommandApproval { command: None, cwd: None, network_approval_context: Some(host), ..run.clone() });
     for (wire, read) in [("http", NetworkProtocol::Http), ("socks5Tcp", NetworkProtocol::Socks5Tcp), ("socks5Udp", NetworkProtocol::Socks5Udp)] {
         let context = approval(with(json!({"networkApprovalContext": {"host": "proxy.example", "protocol": wire}}))).network_approval_context;
         assert_eq!(context.map(|c| c.protocol), Some(read), "{wire}");

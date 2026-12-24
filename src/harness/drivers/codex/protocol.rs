@@ -162,18 +162,20 @@ impl ServerRequest {
 }
 
 /// Codex asks before running a command, before sending input to one it
-/// runs, or before letting a sandboxed one out of its sandbox (to reach a
-/// host, an escalation). The command and its directory do not tell these
-/// apart; `kind` and `network_approval_context` do, so a consent to running
-/// `npm install` need not cover its stdin or the hosts it reaches.
+/// runs, before letting a sandboxed one reach a host, or before running it
+/// again outside its sandbox. The command and its directory do not tell
+/// these apart: `kind` marks input, `network_approval_context` a host (Codex
+/// then leaves out the command and its directory), and `approval_id` any
+/// approval after the item's first, that retry among them.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommandApproval {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
-    /// Tells apart several approvals of one item (a sandbox retry, each
-    /// subcommand, input to it); null for the first.
+    /// Null for the item's first approval; set for each later one (a retry
+    /// outside the sandbox, a subcommand, input to it), which nothing else
+    /// on the wire marks, so no consent for the session covers it.
     #[serde(default)]
     pub approval_id: Option<String>,
     /// What is under review; a Codex that does not say asks to run the
