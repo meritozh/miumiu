@@ -65,8 +65,13 @@ impl TryFrom<String> for DesktopLanguage {
 pub struct AppConfig {
     #[serde(default)]
     pub harness_advisor: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disabled_harnesses: Vec<String>,
+    /// Codex over `codex app-server` (`codexAppServer`): the Codex driver
+    /// runs only where this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_app_server: Option<CodexAppServerConfig>,
+    /// The Claude reviewer (`claudeCode`).
+    #[serde(default, skip_serializing_if = "ClaudeCodeConfig::is_default")]
+    pub claude_code: ClaudeCodeConfig,
     /// The widest runtime mode any harness attempt runs at. A turn that asks
     /// for a wider one is refused; one that asks for none is lowered to it.
     #[serde(default = "widest_runtime_mode", skip_serializing_if = "is_widest_runtime_mode")]
@@ -76,8 +81,7 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shell_env: Vec<String>,
     /// Agents run over the Agent Client Protocol, by the id of the harness
-    /// driver each registers. `disabledHarnesses` never names one: removing
-    /// the entry turns the agent off.
+    /// driver each registers; removing the entry turns the agent off.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub acp_agents: BTreeMap<String, AcpAgentConfig>,
     #[serde(default, rename = "shadowPlannerEnabled")]
@@ -111,6 +115,38 @@ pub struct AppConfig {
 
 fn widest_runtime_mode() -> RuntimeMode {
     RuntimeMode::FullAccess
+}
+
+/// How the daemon starts Codex's app-server (`codexAppServer`). Present,
+/// even empty, it turns the Codex driver on; Codex then runs in the owner's
+/// `~/.codex`, or wherever `CODEX_HOME` points.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct CodexAppServerConfig {
+    /// The `codex` executable: an absolute path, or a name looked up as an
+    /// ACP agent's command is; none is `codex`.
+    pub command: Option<String>,
+}
+
+/// The Claude reviewer (`claudeCode`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ClaudeCodeConfig {
+    /// Whether the Claude reviewer runs, where its SDK, Node.js and API key
+    /// are found; false turns it off.
+    pub enabled: bool,
+}
+
+impl Default for ClaudeCodeConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl ClaudeCodeConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// One agent the daemon runs over the Agent Client Protocol (`acpAgents.<id>`).
@@ -426,6 +462,30 @@ fn is_variable_name(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// `disabledHarnesses` is no longer read: each external driver has its own
+/// switch. A list that names any harness is refused, saying what replaces
+/// it; an empty one, which turned nothing off, loads with a warning.
+fn read_disabled_harnesses(disabled: Option<&[String]>) -> Result<Option<String>, ConfigError> {
+    match disabled {
+        None => Ok(None),
+        Some([]) => Ok(Some("disabledHarnesses is no longer read and turns nothing off; remove it from config.json".into())),
+        Some(named) => Err(ConfigError::Validation(format!(
+            "disabledHarnesses ({}) was removed: Codex runs only where codexAppServer is set, so leave it out to keep Codex off; \
+             set claudeCode.enabled to false to turn Claude Code off; remove an acpAgents entry to turn that agent off",
+            named.join(", ")
+        ))),
+    }
+}
+
+fn validate_codex_app_server(codex: Option<&CodexAppServerConfig>) -> Result<(), ConfigError> {
+    match codex.and_then(|codex| codex.command.as_deref()) {
+        Some(command) if command.trim().is_empty() || command.contains('\0') => {
+            Err(ConfigError::Validation("codexAppServer.command must name an executable".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
     match names.iter().find(|name| !is_variable_name(name)) {
         Some(name) => Err(ConfigError::Validation(format!(
@@ -436,10 +496,8 @@ fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
 }
 
 /// Each id names a harness profile, so it takes a custom profile's form; the
-/// harness refuses one that a built-in driver already holds. Nothing in
-/// `disabledHarnesses` may name one: an ACP agent is turned off by removing
-/// its entry, and a listed id would read as off while the agent still ran.
-fn validate_acp_agents(agents: &BTreeMap<String, AcpAgentConfig>, disabled: &[String]) -> Result<(), ConfigError> {
+/// harness refuses one that a built-in driver already holds.
+fn validate_acp_agents(agents: &BTreeMap<String, AcpAgentConfig>) -> Result<(), ConfigError> {
     let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("acpAgents.{id}: {reason}")));
     for (id, agent) in agents {
         if id.is_empty()
@@ -447,9 +505,6 @@ fn validate_acp_agents(agents: &BTreeMap<String, AcpAgentConfig>, disabled: &[St
             || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         {
             return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
-        }
-        if disabled.contains(id) {
-            return invalid(id, "disabledHarnesses does not apply to ACP agents; remove the acpAgents entry to turn it off");
         }
         if agent.command.trim().is_empty() || agent.command.contains('\0') {
             return invalid(id, "command must name an executable");
@@ -585,7 +640,8 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
     };
     let cfg = AppConfig {
         harness_advisor: false,
-        disabled_harnesses: Vec::new(),
+        codex_app_server: None,
+        claude_code: ClaudeCodeConfig::default(),
         max_runtime_mode: widest_runtime_mode(),
         shell_env: Vec::new(),
         acp_agents: BTreeMap::new(),
@@ -660,7 +716,10 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
 #[serde(default, rename_all = "camelCase")]
 struct RawAppConfig {
     harness_advisor: bool,
-    disabled_harnesses: Vec<String>,
+    /// Read only to refuse it, or warn about an empty one.
+    disabled_harnesses: Option<Vec<String>>,
+    codex_app_server: Option<CodexAppServerConfig>,
+    claude_code: ClaudeCodeConfig,
     max_runtime_mode: Option<RuntimeMode>,
     shell_env: Vec<String>,
     acp_agents: BTreeMap<String, AcpAgentConfig>,
@@ -756,7 +815,7 @@ pub fn load_config_for_profile(
     };
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
-    let read_warnings = read_older_profile_features(&mut parsed)?;
+    let mut read_warnings = read_older_profile_features(&mut parsed)?;
     let raw_cfg: RawAppConfig = serde_json::from_value(parsed).map_err(|e| ConfigError::InvalidJson {
         path: paths.config.clone(),
         reason: e.to_string(),
@@ -770,7 +829,9 @@ pub fn load_config_for_profile(
     validate_daemon_config(&raw_cfg.daemon, true)?;
     validate_mcp_config(&raw_cfg.mcp)?;
     validate_shell_env(&raw_cfg.shell_env)?;
-    validate_acp_agents(&raw_cfg.acp_agents, &raw_cfg.disabled_harnesses)?;
+    validate_acp_agents(&raw_cfg.acp_agents)?;
+    validate_codex_app_server(raw_cfg.codex_app_server.as_ref())?;
+    read_warnings.extend(read_disabled_harnesses(raw_cfg.disabled_harnesses.as_deref())?);
     if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
     }
@@ -821,7 +882,8 @@ pub fn load_config_for_profile(
 
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
         harness_advisor: raw_cfg.harness_advisor,
-        disabled_harnesses: raw_cfg.disabled_harnesses,
+        codex_app_server: raw_cfg.codex_app_server,
+        claude_code: raw_cfg.claude_code,
         max_runtime_mode: raw_cfg.max_runtime_mode.unwrap_or_else(widest_runtime_mode),
         shell_env: raw_cfg.shell_env,
         acp_agents: raw_cfg.acp_agents,
@@ -1155,9 +1217,8 @@ mod tests {
 
     /// `acpAgents` registers an agent per id, with the session mode it runs
     /// each of MiuMiu's modes at; the stub has none. An id that is no profile
-    /// id, an entry `disabledHarnesses` also names, a missing command, an env
-    /// entry that is no variable name, a table that maps no mode or an
-    /// unknown field are refused.
+    /// id, a missing command, an env entry that is no variable name, a table
+    /// that maps no mode or an unknown field are refused.
     #[test]
     fn load_config_reads_the_acp_agents() {
         let dir = tempfile::tempdir().unwrap();
@@ -1187,15 +1248,14 @@ mod tests {
             entry.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
             entry
         };
-        for (agents, disabled, expected) in [
-            (serde_json::json!({ "Agy": entry(serde_json::json!({})) }), serde_json::json!([]), "acpAgents.Agy: the id"),
-            (serde_json::json!({ "agy": entry(serde_json::json!({})) }), serde_json::json!(["agy"]), "acpAgents.agy: disabledHarnesses"),
-            (serde_json::json!({ "agy": entry(serde_json::json!({ "command": " " })) }), serde_json::json!([]), "acpAgents.agy: command"),
-            (serde_json::json!({ "agy": entry(serde_json::json!({ "env": ["A=B"] })) }), serde_json::json!([]), "acpAgents.agy: env entry"),
-            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": {} })) }), serde_json::json!([]), "acpAgents.agy: modes maps none"),
-            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "plan": "" } })) }), serde_json::json!([]), "acpAgents.agy: a session mode id"),
+        for (agents, expected) in [
+            (serde_json::json!({ "Agy": entry(serde_json::json!({})) }), "acpAgents.Agy: the id"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "command": " " })) }), "acpAgents.agy: command"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "env": ["A=B"] })) }), "acpAgents.agy: env entry"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": {} })) }), "acpAgents.agy: modes maps none"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "plan": "" } })) }), "acpAgents.agy: a session mode id"),
         ] {
-            let config = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": agents, "disabledHarnesses": disabled });
+            let config = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": agents });
             let error = load(config).unwrap_err();
             assert!(matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)), "{expected}: {error}");
         }
@@ -1206,6 +1266,49 @@ mod tests {
         ] {
             let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": agents })).unwrap_err();
             assert!(matches!(&error, ConfigError::InvalidJson { .. }), "{error}");
+        }
+    }
+
+    /// Codex runs only where `codexAppServer` is set, with `codex` or the
+    /// command it names; Claude Code runs unless `claudeCode.enabled` is
+    /// false; neither is in the stub. `disabledHarnesses` is no longer read:
+    /// a list naming a harness is refused with what replaces it, an empty
+    /// one loads with a warning.
+    #[test]
+    fn load_config_reads_the_external_driver_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let load = |patch: serde_json::Value| {
+            let mut config = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") });
+            config.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            load_config(&paths)
+        };
+        let loaded = |patch: serde_json::Value| match load(patch).unwrap() {
+            LoadConfigResult::Ok(cfg) => cfg,
+            LoadConfigResult::StubWritten { .. } => panic!("expected Ok"),
+        };
+        let stub = stub_config_json(&crate::compiled_default_profile());
+        assert!(stub.get("codexAppServer").is_none() && stub.get("claudeCode").is_none() && stub.get("disabledHarnesses").is_none(), "{stub}");
+
+        let unset = loaded(serde_json::json!({}));
+        assert_eq!((unset.codex_app_server.clone(), unset.claude_code.enabled), (None, true));
+        assert!(unset.read_warnings.is_empty(), "{:?}", unset.read_warnings);
+        let on = loaded(serde_json::json!({ "codexAppServer": {}, "claudeCode": { "enabled": false } }));
+        assert_eq!((on.codex_app_server.clone(), on.claude_code.enabled), (Some(CodexAppServerConfig { command: None }), false));
+        assert_eq!(serde_json::to_value(&*on).unwrap()["codexAppServer"], serde_json::json!({ "command": null }));
+        let named = loaded(serde_json::json!({ "codexAppServer": { "command": "/opt/codex/bin/codex" } }));
+        assert_eq!(named.codex_app_server.and_then(|codex| codex.command).as_deref(), Some("/opt/codex/bin/codex"));
+
+        let empty = loaded(serde_json::json!({ "disabledHarnesses": [] }));
+        assert_eq!(empty.read_warnings, ["disabledHarnesses is no longer read and turns nothing off; remove it from config.json"]);
+        let error = load(serde_json::json!({ "disabledHarnesses": ["codex", "claude-code"] })).unwrap_err();
+        let ConfigError::Validation(message) = error else { panic!("{error}") };
+        assert!(message.starts_with("disabledHarnesses (codex, claude-code) was removed"), "{message}");
+        assert!(message.contains("codexAppServer") && message.contains("claudeCode.enabled to false") && message.contains("acpAgents"), "{message}");
+
+        for refused in [serde_json::json!({ "codexAppServer": { "command": " " } }), serde_json::json!({ "codexAppServer": { "cmd": "codex" } }), serde_json::json!({ "claudeCode": { "enabled": "no" } })] {
+            assert!(load(refused.clone()).is_err(), "{refused}");
         }
     }
 
