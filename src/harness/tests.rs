@@ -1599,14 +1599,22 @@ fn routed_with(
     harness
 }
 
-/// `routed_over` the compiled external reviewers, their native state under
-/// `dir/state`.
+/// The compiled external drivers: Codex, whose executable is missing, so its
+/// probe never starts the owner's Codex, and the Claude reviewer, its native
+/// state under `state`.
+fn external_drivers(dir: &Path, state: std::path::PathBuf) -> Vec<Arc<dyn super::HarnessDriver>> {
+    let missing = dir.join("no-codex").display().to_string();
+    let codex = super::ConfinedAgent::new(&missing, Vec::new(), &[], Vec::new(), None);
+    let sandbox = crate::tools::sandbox::Sandbox::new(dir.to_owned(), Default::default()).unwrap();
+    vec![Arc::new(super::CodexDriver::new(Box::new(codex), sandbox)), Arc::new(super::ClaudeSdkDriver::new(state))]
+}
+
+/// `routed_over` the compiled external drivers, the Claude reviewer's native
+/// state under `dir/state`.
 fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
-        vec![Arc::new(super::CodexDriver::new(state.clone(), super::CodexInstall::host())), Arc::new(super::ClaudeSdkDriver::new(state))];
-    routed_over(dir, budget, reviewers, disabled)
+    routed_over(dir, budget, external_drivers(dir, state), disabled)
 }
 
 /// Each candidate as the decision records it, without the time it was probed.
@@ -1623,7 +1631,8 @@ fn recorded(decision: &RoutingDecision) -> Vec<serde_json::Value> {
 fn traits_of(id: &str) -> super::driver::DriverTraits {
     match id {
         "builtin" => super::builtin::TRAITS,
-        "codex" | "claude-code" => super::drivers::PINNED_REVIEW,
+        "codex" => super::drivers::CODEX_TRAITS,
+        "claude-code" => super::drivers::PINNED_REVIEW,
         _ => panic!("{id} is no built-in driver"),
     }
 }
@@ -1645,11 +1654,11 @@ const ROUND_PLAN: Asks = Asks { plan: true, work: true };
 /// The mode a candidate of a driver of `traits` records for a turn that
 /// `asks`: in a chat the builtin's default is full access, any other
 /// driver's and every driver's in a round auto-accept-edits; a driver that
-/// only plans runs the turn in plan and records the fallback when the turn
-/// did not ask for it.
+/// only plans, and in a round any driver outside the daemon, runs the turn
+/// in plan and records the fallback when the turn did not ask for it.
 fn mode_for(traits: &super::driver::DriverTraits, asks: Asks) -> EffectiveMode {
     let runtime = if traits.in_process && !asks.work { RuntimeMode::FullAccess } else { RuntimeMode::AutoAcceptEdits };
-    let plan_only = traits.modes == super::driver::DriverModes::PlanOnly;
+    let plan_only = traits.modes == super::driver::DriverModes::PlanOnly || !traits.in_process && asks.work;
     let interaction = if asks.plan || plan_only { InteractionMode::Plan } else { InteractionMode::Default };
     EffectiveMode { runtime, interaction, requested: None, fallback: plan_only && !asks.plan }
 }
@@ -1731,11 +1740,23 @@ fn no_checkout(id: &str, version: &str, asks: Asks) -> serde_json::Value {
     })
 }
 
+/// Codex's candidate for a turn that `asks`, once admitted: the stand-in's
+/// executable under `dir` is missing, so its probe starts no Codex.
+fn codex_missing(dir: &Path, asks: Asks) -> serde_json::Value {
+    let traits = traits_of("codex");
+    serde_json::json!({
+        "driver": "codex", "traits": traits, "mode": mode_for(&traits, asks),
+        "checkout_revision": null, "model": null, "profile": null, "profile_id": "codex",
+        "version": "unknown", "profile_rev": "",
+        "available": false, "reason": "unavailable", "detail": format!("{} is not an executable file", dir.join("no-codex").display()),
+    })
+}
+
 /// Routing admits each driver by the scope it can enforce and records every
 /// candidate it weighed: the builtin runs a chat turn on the chat route, and
-/// a plan turn on any directory it names; the external reviewers need an
-/// explicit Git checkout and no hard model budget, and are probed only once
-/// admitted.
+/// a plan turn on any directory it names; the Claude reviewer needs an
+/// explicit Git checkout, Codex any workspace, neither a hard model budget,
+/// and each is probed only once admitted.
 #[tokio::test]
 async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
@@ -1747,11 +1768,11 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     assert_eq!(recorded(&chat), [
         builtin_admitted(CHAT, false, &root),
         excluded("claude-code", CHAT, "insufficient_isolation", review_only),
-        excluded("codex", CHAT, "insufficient_isolation", review_only),
+        codex_missing(dir.path(), CHAT),
     ]);
 
     // A read-only review of a directory that is no Git checkout: the builtin
-    // reads it as it is now, and each reviewer's probe finds no checkout.
+    // reads it as it is now, and the reviewer's probe finds no checkout.
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let decision = routed(dir.path(), false, &[]).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
@@ -1759,7 +1780,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
         no_checkout("claude-code", "claude-agent-sdk/0.3.322", CHAT_PLAN),
-        no_checkout("codex", "codex-app-server/0.167.2", CHAT_PLAN),
+        codex_missing(dir.path(), CHAT_PLAN),
     ]);
 
     // Under a hard model budget no reviewer is admitted, so none is probed.
@@ -1856,7 +1877,7 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND_PLAN, false, &root),
         no_checkout("claude-code", "claude-agent-sdk/0.3.322", ROUND_PLAN),
-        no_checkout("codex", "codex-app-server/0.167.2", ROUND_PLAN),
+        codex_missing(dir.path(), ROUND_PLAN),
     ]);
 
     let rootless = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
@@ -1867,11 +1888,12 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
 }
 
 /// A chat turn's own scope decides the rest, in order: a workspace that does
-/// not resolve keeps every driver out; a reviewer needs an explicit
-/// checkout even for a read-only turn; a writable turn on a narrower
-/// checkout needs a mode that asks before commands; a non-text input keeps only the reviewers
-/// out, and only once they would otherwise be probed, after a hard budget;
-/// and a bundle without workspace reads admits no read-only turn.
+/// not resolve keeps every driver out; the reviewer needs an explicit
+/// checkout even for a read-only turn; Codex needs a call that grants a
+/// shell; a writable turn on a narrower checkout needs a mode that asks
+/// before commands; a non-text input keeps only the external drivers out,
+/// and only once they would otherwise be probed, after a hard budget; and a
+/// bundle without workspace reads admits no read-only turn.
 #[tokio::test]
 async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
@@ -1891,8 +1913,15 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root),
         excluded("claude-code", CHAT_PLAN, "insufficient_isolation", review_only),
-        excluded("codex", CHAT_PLAN, "insufficient_isolation", review_only),
+        codex_missing(dir.path(), CHAT_PLAN),
     ]);
+
+    // Codex runs the commands it trusts without asking, which nothing can
+    // refuse, so a call that grants no shell keeps it out unprobed.
+    let no_shell = super::routing::Requirements { reach: super::permission::Reach { shell: false, ..EVERY_REACH }, ..chat_asks(false, None) };
+    let decision = harness.registry.evaluate(&HarnessSelection::default(), no_shell).await;
+    let unrefusable = "this driver runs commands without asking, so the call must grant process/shell";
+    assert_eq!(recorded(&decision)[2], excluded("codex", CHAT, "scope_unavailable", unrefusable));
 
     // A writable turn on a narrower checkout: at full access nothing asks
     // before a command that may act outside it, so the builtin needs a mode
@@ -1905,7 +1934,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), [
         excluded("builtin", CHAT, "insufficient_isolation", unapproved),
         no_checkout("claude-code", "claude-agent-sdk/0.3.322", CHAT),
-        no_checkout("codex", "codex-app-server/0.167.2", CHAT),
+        codex_missing(dir.path(), CHAT),
     ]);
     let approved = HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..narrower.clone() };
     let decision = harness.registry.evaluate(&approved, chat_asks(false, None)).await;
@@ -1919,7 +1948,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT, false, &root),
         excluded("claude-code", CHAT, "insufficient_isolation", review_only),
-        excluded("codex", CHAT, "insufficient_isolation", review_only),
+        excluded("codex", CHAT, "scope_unavailable", unsupported),
     ]);
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let decision = harness.registry.evaluate(&review, chat_asks(false, Some(unsupported))).await;
@@ -1940,8 +1969,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let state = dir.path().join("state");
-    let reviewers: Vec<Arc<dyn super::HarnessDriver>> =
-        vec![Arc::new(super::CodexDriver::new(state.clone(), super::CodexInstall::host())), Arc::new(super::ClaudeSdkDriver::new(state))];
+    let reviewers = external_drivers(dir.path(), state);
     let drivers = test_drivers(&ledger, capture_router(model), reviewers, &[]);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, RuntimeMode::FullAccess, String::new());
     let no_reads = "this bundle has no workspace read grant";
@@ -2067,6 +2095,7 @@ const OUTSIDE_AGENT: super::driver::DriverTraits = super::driver::DriverTraits {
     workspace: super::driver::WorkspaceNeed::Optional,
     resumes_native_thread: true,
     modes: super::driver::DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)),
+    needs_shell: false,
 };
 
 /// A turn fixed on an agent outside the daemon at auto runs there when the
@@ -2209,6 +2238,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
         workspace: WorkspaceNeed::PinnedCheckout,
         resumes_native_thread: true,
         modes: DriverModes::PlanOnly,
+        needs_shell: false,
     };
     let local = DriverTraits {
         in_process: true,
@@ -2218,6 +2248,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: false,
         modes: super::builtin::TRAITS.modes,
+        needs_shell: false,
     };
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
         vec![Arc::new(DeclaredDriver { id: "declared-local", traits: local }), Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })]
@@ -2270,6 +2301,7 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: false,
         modes: super::builtin::TRAITS.modes,
+        needs_shell: false,
     };
     let open_review = DriverTraits {
         in_process: false,
@@ -2279,6 +2311,7 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         workspace: WorkspaceNeed::Optional,
         resumes_native_thread: true,
         modes: DriverModes::PlanOnly,
+        needs_shell: false,
     };
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> {
         vec![Arc::new(DeclaredDriver { id: "declared-open-review", traits: open_review }), Arc::new(DeclaredDriver { id: "declared-unmetered", traits: unmetered })]

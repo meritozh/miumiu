@@ -22,6 +22,7 @@ pub(crate) const TRAITS: DriverTraits = DriverTraits {
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: true,
     modes: DriverModes::PlanOnly,
+    needs_shell: false,
 };
 
 /// What one attempt on the fake does, in order, and how it ends.

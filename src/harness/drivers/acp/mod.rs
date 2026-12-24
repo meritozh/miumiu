@@ -43,6 +43,7 @@ const TRAITS: DriverTraits = DriverTraits {
     workspace: WorkspaceNeed::Optional,
     resumes_native_thread: true,
     modes: DriverModes::PlanOnly,
+    needs_shell: false,
 };
 /// What names how the driver binds an attempt, in its profile revision.
 const PROTOCOL_REV: &str = "acp-v1";

@@ -37,6 +37,7 @@ pub(super) const TRAITS: DriverTraits = DriverTraits {
         RuntimeMode::AutoAcceptEdits,
         RuntimeMode::FullAccess,
     ])),
+    needs_shell: false,
 };
 
 /// The profile revision a candidate records before any probe admitted it.

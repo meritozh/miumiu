@@ -147,6 +147,10 @@ pub struct DriverTraits {
     pub resumes_native_thread: bool,
     /// The modes it runs attempts at.
     pub modes: DriverModes,
+    /// Runs commands it trusts without asking at every mode but plan, so it
+    /// runs only for a call whose features grant `process/shell` (Codex).
+    #[serde(default)]
+    pub needs_shell: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

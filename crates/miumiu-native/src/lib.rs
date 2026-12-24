@@ -736,6 +736,7 @@ pub(crate) mod tests {
                 workspace: WorkspaceNeed::Optional,
                 resumes_native_thread: false,
                 modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::FullAccess])),
+                needs_shell: false,
             },
             mode: EffectiveMode {
                 runtime: RuntimeMode::ApprovalRequired,

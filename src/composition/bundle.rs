@@ -475,6 +475,14 @@ async fn start_services<B: Bundle>(
     let state_dir = PathBuf::from(&paths.state_dir);
     let daemon_environment: Vec<_> = std::env::vars_os().collect();
     let home = dirs::home_dir();
+    // Codex runs in the owner's ~/.codex (O3), or wherever CODEX_HOME says.
+    let codex = crate::harness::ConfinedAgent::new(
+        "codex",
+        vec!["app-server".into(), "--stdio".into()],
+        &["CODEX_HOME".into()],
+        daemon_environment.clone(),
+        home.as_deref(),
+    );
     let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
         let launcher = crate::harness::ConfinedAgent::new(&agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
         Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
@@ -486,8 +494,7 @@ async fn start_services<B: Bundle>(
             agents.default_features(),
         )),
         [
-            Arc::new(crate::harness::CodexDriver::new(state_dir.clone(), crate::harness::CodexInstall::host()))
-                as Arc<dyn crate::harness::HarnessDriver>,
+            Arc::new(crate::harness::CodexDriver::new(Box::new(codex), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>,
             Arc::new(crate::harness::ClaudeSdkDriver::new(state_dir)),
         ]
         .into_iter()

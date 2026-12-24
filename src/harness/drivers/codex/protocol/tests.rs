@@ -78,7 +78,7 @@ fn tighten(node: &mut Value, defined: &Value, reading: Reading) {
     }
 }
 
-fn sent(name: &str, value: &Value) {
+pub(in crate::harness::drivers::codex) fn sent(name: &str, value: &Value) {
     let errors = violations(name, value, Reading::Sent);
     assert!(errors.is_empty(), "{name} does not take {value}: {errors:?}");
 }
@@ -175,11 +175,11 @@ fn what_the_driver_requests_is_stable_protocol() {
     }
 
     sent("v2/TurnInterruptParams", &params_of(&TurnInterrupt { thread_id: THREAD.into(), turn_id: TURN.into() }));
-    sent("v2/ThreadReadParams", &params_of(&ThreadRead { thread_id: THREAD.into(), include_turns: true }));
-    for cursor in [None, Some("page-2".to_owned())] {
-        sent("v2/ThreadTurnsListParams", &params_of(&ThreadTurnsList { thread_id: THREAD.into(), cursor }));
+    for (cursor, limit, items_view) in [(None, None, None), (Some("page-2".to_owned()), Some(8), None), (Some("page-2".to_owned()), Some(2), Some(ItemsView::Full))] {
+        sent("v2/ThreadTurnsListParams", &params_of(&ThreadTurnsList { thread_id: THREAD.into(), cursor, limit, items_view }));
     }
-    sent("v2/ThreadDeleteParams", &params_of(&ThreadDelete { thread_id: THREAD.into() }));
+    let full = params_of(&ThreadTurnsList { thread_id: THREAD.into(), cursor: None, limit: Some(1), items_view: Some(ItemsView::Full) });
+    assert_eq!(full, json!({"threadId": THREAD, "limit": 1, "itemsView": "full"}));
 }
 
 /// The check above would pass anything if it did not bite: the 0.167.2
@@ -605,7 +605,7 @@ fn a_real_app_server_transcript_decodes() {
     // `environments` and more come even though the client is stable.
     assert!(answered(2, 2).get("runtimeWorkspaceRoots").is_some());
     let started = response::<ThreadStart>(answered(2, 2)).unwrap();
-    assert_eq!(started.thread, Thread { id: THREAD.into(), turns: vec![] });
+    assert_eq!(started.thread, Thread { id: THREAD.into() });
 
     let granular = refused(3, 3);
     assert_eq!(granular.code, -32600);
@@ -638,8 +638,8 @@ fn a_real_app_server_transcript_decodes() {
     assert_eq!((done.thread_id.as_str(), &done.turn), (THREAD, &failed));
 
     let with_message = |items_view| Turn { items: vec![user_message.clone()], items_view, ..failed.clone() };
-    let read = response::<ThreadRead>(answered(11, 5)).unwrap();
-    assert_eq!(read.thread, Thread { id: THREAD.into(), turns: vec![with_message(ItemsView::Full)] });
+    let turns: Vec<Turn> = serde_json::from_value(answered(11, 5)["thread"]["turns"].clone()).unwrap();
+    assert_eq!(turns, [with_message(ItemsView::Full)]);
     let page = response::<ThreadTurnsList>(answered(12, 6)).unwrap();
     assert_eq!(page, TurnPage { data: vec![with_message(ItemsView::Summary)], next_cursor: None });
 

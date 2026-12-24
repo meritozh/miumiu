@@ -14,8 +14,6 @@
 //! enums read an unknown value as `Unknown`, an unknown method is `Other` or
 //! `Unsupported`, and the params of a known method that do not fit are
 //! `Malformed` with the reason, so such a request can still be answered.
-#![cfg_attr(not(test), expect(dead_code, reason = "the Codex driver speaks it from step 27"))]
-
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, de::IgnoredAny, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -194,7 +192,7 @@ pub(crate) struct CommandApproval {
 }
 
 /// What a command approval is about.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum CommandApprovalKind {
     /// Running the command.
@@ -217,7 +215,7 @@ pub(crate) struct NetworkApprovalContext {
     pub protocol: NetworkProtocol,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum NetworkProtocol {
     Http,
@@ -430,13 +428,11 @@ pub(crate) struct TurnError {
     pub message: String,
 }
 
-/// A thread as `thread/start`, `thread/resume` and `thread/read` report it.
+/// A thread as `thread/start` and `thread/resume` report it; only its id is
+/// read.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct Thread {
     pub id: String,
-    /// Filled only by `thread/read` with `includeTurns`.
-    #[serde(default)]
-    pub turns: Vec<Turn>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -455,8 +451,9 @@ pub(crate) struct Turn {
     pub error: Option<TurnError>,
 }
 
-/// How many of a turn's items Codex put in its `items`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+/// How many of a turn's items Codex put in its `items`, and how many the
+/// client asks `thread/turns/list` for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ItemsView {
     /// None: `turn/start`'s receipt, `turn/started` and `turn/completed`.
@@ -722,36 +719,25 @@ impl Call for ThreadResume {
     type Response = ThreadReply;
 }
 
-/// `thread/read`; with `include_turns` the thread's turns and their items.
-/// Codex notes in a `deprecationNotice` that reading the turns of a thread
-/// this way is deprecated; `thread/turns/list` pages them.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadRead {
-    pub thread_id: String,
-    pub include_turns: bool,
-}
-
-impl Call for ThreadRead {
-    const METHOD: &'static str = "thread/read";
-    type Response = ThreadReply;
-}
-
-/// The thread `thread/start`, `thread/resume` and `thread/read` answer with.
+/// The thread `thread/start` and `thread/resume` answer with.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub(crate) struct ThreadReply {
     pub thread: Thread,
 }
 
-/// `thread/turns/list`: a page of the thread's turns, newest first, each with
-/// a summary of its items (`ItemsView::Summary`) that includes the user's
-/// message.
+/// `thread/turns/list`: a page of the thread's turns, newest first, at most
+/// `limit` of them, each with a summary of its items (`ItemsView::Summary`)
+/// that includes the user's message unless `items_view` asks for more.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadTurnsList {
     pub thread_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub items_view: Option<ItemsView>,
 }
 
 impl Call for ThreadTurnsList {
@@ -766,18 +752,6 @@ pub(crate) struct TurnPage {
     /// Where the next page starts; `None` on the last.
     #[serde(default)]
     pub next_cursor: Option<String>,
-}
-
-/// `thread/delete`.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadDelete {
-    pub thread_id: String,
-}
-
-impl Call for ThreadDelete {
-    const METHOD: &'static str = "thread/delete";
-    type Response = IgnoredAny;
 }
 
 /// `turn/start`: one turn of the thread with the turn's own permissions.
@@ -902,4 +876,4 @@ pub(crate) struct LegacyApprovalAnswer {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

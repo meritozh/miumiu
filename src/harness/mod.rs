@@ -18,7 +18,7 @@ mod routing;
 pub(crate) use builtin::BuiltinDriver;
 pub use coordinator::AttemptCoordinator;
 pub(crate) use driver::{Drivers, HarnessDriver};
-pub(crate) use drivers::{AcpDriver, ClaudeSdkDriver, CodexDriver, CodexInstall, ConfinedAgent};
+pub(crate) use drivers::{AcpDriver, ClaudeSdkDriver, CodexDriver, ConfinedAgent};
 pub(crate) use coordinator::{TurnParent, TurnRequest};
 pub use routing::{Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision};
 

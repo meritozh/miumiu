@@ -229,6 +229,9 @@ impl Admission<'_> {
         if !traits.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));
         }
+        if traits.needs_shell && !req.reach.shell {
+            return Err(("scope_unavailable", "this driver runs commands without asking, so the call must grant process/shell"));
+        }
         if traits.input == DriverInputKind::DisclosedText {
             if let Some(reason) = req.external_exclusion {
                 return Err(("scope_unavailable", reason));

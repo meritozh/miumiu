@@ -452,6 +452,7 @@ fn builtin_candidate(selection: &HarnessSelection) -> Candidate {
             in_process: true, observable: false, meters_model_calls: true, input: DriverInputKind::SessionWindow,
             workspace: WorkspaceNeed::Optional, resumes_native_thread: false,
             modes: DriverModes::Runtime(RuntimeModes::of(&[RuntimeMode::ApprovalRequired, RuntimeMode::AutoAcceptEdits, RuntimeMode::FullAccess])),
+            needs_shell: false,
         },
         mode: EffectiveMode {
             runtime: if fallback { RuntimeMode::ApprovalRequired } else { requested.unwrap_or(RuntimeMode::FullAccess) },

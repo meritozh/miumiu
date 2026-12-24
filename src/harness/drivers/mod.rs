@@ -1,8 +1,8 @@
-//! The drivers of processes outside the daemon. The two pinned-checkout
-//! reviewers, Codex and the Claude SDK, operate only on host-projected Git
-//! blobs and bounded input; each native session has a private state
-//! directory under the owning daemon. ACP agents (`acp`) work in the turn's
-//! workspace under the external-agent sandbox profile.
+//! The drivers of processes outside the daemon. The pinned-checkout reviewer,
+//! the Claude SDK, operates only on host-projected Git blobs and bounded
+//! input, each native session in a private state directory under the owning
+//! daemon. ACP agents (`acp`) and Codex (`codex`) work in the turn's
+//! workspace under the external-agent sandbox profile (`confined`).
 mod acp;
 mod claude;
 mod codex;
@@ -16,7 +16,9 @@ pub(crate) use confined::ConfinedAgent;
 #[cfg(test)]
 pub(crate) use acp::peer as acp_peer;
 pub(crate) use claude::ClaudeSdkDriver;
-pub(crate) use codex::{CodexDriver, CodexInstall};
+pub(crate) use codex::CodexDriver;
+#[cfg(test)]
+pub(crate) use codex::TRAITS as CODEX_TRAITS;
 
 use super::{
     driver::{DriverEvent, DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
@@ -36,9 +38,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use miumiu_contracts::harness::NativeBinding;
 
-/// Both reviewers: out of the daemon, unmetered, given the disclosed text,
-/// reading only the pinned commit (so only in plan), observable and
-/// resumable through their native thread.
+/// The Claude reviewer: out of the daemon, unmetered, given the disclosed
+/// text, reading only the pinned commit (so only in plan), observable and
+/// resumable through its native thread.
 pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
     in_process: false,
     observable: true,
@@ -47,6 +49,7 @@ pub(super) const PINNED_REVIEW: DriverTraits = DriverTraits {
     workspace: WorkspaceNeed::PinnedCheckout,
     resumes_native_thread: true,
     modes: DriverModes::PlanOnly,
+    needs_shell: false,
 };
 
 pub(super) async fn emit(
@@ -222,9 +225,10 @@ fn hash(data: impl AsRef<[u8]>) -> String {
 }
 const PROTOCOL_REV: &str = "readonly-git-evidence-v2";
 
-/// What tells the two reviewers apart: the process each speaks to, and how
-/// it runs and recovers a turn. The checkout, the private native state and
-/// the revision that binds them to an attempt are shared, below.
+/// What a pinned-checkout reviewer (today only the Claude SDK) is: the
+/// process it speaks to, and how it runs and recovers a turn. The checkout,
+/// the private native state and the revision that binds them to an attempt
+/// are below.
 #[async_trait::async_trait]
 trait Reviewer: Send + Sync {
     fn state_root(&self) -> &Path;
@@ -324,13 +328,13 @@ struct Incompatible {
 
 /// What a reviewer's process last answered at a probe, by the stamp its
 /// executable had then: that it passed the handshake, or the version that
-/// kept it from passing. Both reviewers pin their version and their
-/// handshakes require it, so passing tells the version.
+/// kept it from passing. The reviewer pins its version and its handshake
+/// requires it, so passing tells the version.
 ///
 /// A version lasts as long as the executable does. A pass vouches for more:
 /// the handshake also checks what the host configures around the executable
-/// (Codex's configuration layers and permission profiles, the MCP servers
-/// Claude's session mounts), which can change while the executable stays.
+/// (the MCP servers Claude's session mounts), which can change while the
+/// executable stays.
 /// So a reviewer whose process then fails to start an attempt or to read a
 /// thread forgets the verdict, and the next probe shakes hands again.
 #[derive(Default)]
