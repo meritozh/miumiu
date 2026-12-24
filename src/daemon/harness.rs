@@ -335,10 +335,8 @@ pub struct SessionHarnessView {
     /// An attempt the owner reconciles in this session, as it answers the
     /// approvals of the session's child sessions here (`waiting_in`). One of
     /// the session's own holds the session: its turn stays open, so the
-    /// session's queue starts no later message (`queued_request` waits)
-    /// until it is reconciled. A later turn that reached the ledger anyway
-    /// is refused (`session_busy`) and becomes `latest`; this still names
-    /// the attempt the session waits on.
+    /// session's queue starts no later message (`queued_request` waits, and
+    /// `latest` stays that turn) until it is reconciled.
     #[serde(default)]
     pub awaiting_reconciliation: Option<AwaitingReconciliation>,
 }
@@ -1358,17 +1356,22 @@ mod tests {
     }
 
     /// A session's harness view names the attempt the session waits on until
-    /// it is reconciled, also once the owner's next message became the
-    /// latest turn and was refused for it (the session stays busy). The
-    /// session's stream pushes both views; the reconciliation changes nothing
-    /// else the stream compares, since the refused turn stays the latest.
+    /// it is reconciled. The attempt's turn stays open, so the owner's next
+    /// message waits in the session's queue: the view names it
+    /// (`queued_request`) while `latest` stays the turn the session waits on,
+    /// and the session's stream pushes that view. The reconciliation closes
+    /// the turn, the message starts by itself, and the view names no attempt
+    /// to reconcile.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_sessions_view_names_the_attempt_it_waits_on_after_later_turns() {
+    async fn a_sessions_view_names_the_attempt_it_waits_on_while_a_message_queues() {
+        use crate::harness::inbox::{self, InputKind};
+        use crate::llm::types::ChatContentPart;
         let dir = tempfile::tempdir().unwrap();
         let runtime = standard_runtime(&dir).await;
         let server = TestServer::start(runtime.clone()).await;
         let session = runtime.default_session().await.unwrap().session_id().to_owned();
         let ledger = runtime.harness().ledger();
+        let state = runtime.store.shared_state();
         let view = || async {
             let path = format!("/v1/sessions/{}/harness", crate::daemon::protocol::path_segment(&session).unwrap());
             server.client.get_json::<Value>(&path, &[]).await.unwrap()
@@ -1376,37 +1379,56 @@ mod tests {
         let mut events = server.client.runtime_events(&session).await.unwrap();
         assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
 
-        let mut doubt = RunContext::root(&session, RunKind::Chat, &Default::default());
-        doubt.run_id = "run-in-doubt".into();
-        let attempt = ledger.dispatch(&doubt, None, builtin_decision(), AttemptScope::default()).unwrap();
+        // A turn the session's queue started, as run_queued starts one, whose
+        // attempt is left in doubt.
+        let parts = vec![ChatContentPart::text("change the file")];
+        let held = RunContext::chat(&session, runtime.feature_snapshot());
+        let admission = chat_requests::ChatRequestReceipt {
+            schema_version: 1, session_id: session.clone(), message_id: "msg-held".into(), request_id: "req-held".into(),
+            run: held.clone(), content_digest: chat_requests::content_digest(&parts, &parts).unwrap(),
+        };
+        let input = inbox::enqueue(crate::daemon::HumanMessageOrigin::for_test(), &state, InputKind::Followup, admission, parts.clone(), parts.clone(), Default::default())
+            .unwrap()
+            .record;
+        assert!(matches!(inbox::claim_turn(state.clone(), &input, false).unwrap(), inbox::Claim::Start(_)));
+        inbox::entered_run(&state, &session, "msg-held").unwrap();
+        let mut run = crate::runtime::run::RunEngine::new(runtime.store.clone()).begin(held.clone()).await.unwrap();
+        let record = crate::runtime::conversation::ConversationTurnRecord::new(&session, &held.run_id, RunKind::Chat, "change the file");
+        runtime.context.begin_turn(held.clone(), parts, record, None).await.unwrap();
+        let attempt = ledger.dispatch(&held, None, builtin_decision(), AttemptScope::default()).unwrap();
         ledger.accepted(&attempt.key, None).unwrap();
         ledger.action_started(&attempt.key, "call-write", "digest", None).unwrap();
-        let key = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap().key;
+        let waiting = ledger.finish(&attempt.key, AttemptPhase::Failed, AttemptReport::default()).unwrap();
+        assert_eq!(waiting.phase, AttemptPhase::NeedsReconciliation);
+        let key = waiting.key;
+        // The call returns with its attempt in doubt: the run ends, its turn stays open.
+        run.fail(crate::runtime::run::StopCause::Failed, "needs_reconciliation").await.unwrap();
 
-        // The owner's next message is the latest turn now, refused while the session waits.
-        let later = crate::daemon::testing::human_turn(
-            &runtime.context, &session, "and now?", runtime.feature_snapshot(), crate::features::FeatureScopeId::GLOBAL,
-        )
-        .await;
-        let next = later.turn.run.clone();
-        let busy = ledger.dispatch(&next, None, builtin_decision(), AttemptScope::default()).unwrap_err();
-        assert_eq!(busy.downcast_ref::<LeaseConflict>().unwrap().reason, "session_busy");
-        ledger.blocked(&next, RoutingDecision { reason: "session_busy".into(), selected: None, ..builtin_decision() }).unwrap();
-        let shown = view().await;
-        assert_eq!((shown["latest"]["run_id"].as_str(), shown["latest"]["phase"].as_str()), (Some(next.run_id.as_str()), Some("blocked")));
-        assert_eq!(shown["awaiting_reconciliation"], json!({ "key": key, "child": false }), "one of the session's own");
-        let latest = |view: &SessionHarnessView| view.latest.as_ref().map(|l| (l.run_id.clone(), l.cursor));
-        let waiting = pushed_view(&mut events, |pushed| {
-            pushed.awaiting_reconciliation.as_ref().map(|waiting| &waiting.key) == Some(&key)
-                && latest(pushed).is_some_and(|(run, _)| run == next.run_id)
+        // The owner's next message waits behind the open turn.
+        let submission = crate::daemon::client::ChatSubmission {
+            message_id: "msg-next".into(),
+            ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+        };
+        server.client.admit_chat(&session, &submission).await.unwrap();
+        let queued = pushed_view(&mut events, |pushed| {
+            pushed.queued_request.as_ref().is_some_and(|r| r.message_id == "msg-next")
+                && pushed.awaiting_reconciliation.as_ref().map(|waiting| &waiting.key) == Some(&key)
         })
         .await;
+        assert_eq!(queued.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "latest stays the turn the session waits on");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let shown = view().await;
+        assert_eq!((shown["queued_request"]["messageId"].as_str(), shown["queued_request"]["delivery"]["phase"].as_str()), (Some("msg-next"), Some("pending")));
+        assert_eq!(shown["awaiting_reconciliation"], json!({ "key": key, "child": false }), "one of the session's own");
 
         let request: ReconcileRequest = serde_json::from_value(json!({ "key": key, "outcome": "failed", "evidence": "nothing was written" })).unwrap();
         server.client.post_json::<Value, _>("/v1/harness/attempts/reconcile", &request).await.unwrap();
-        assert_eq!(view().await["awaiting_reconciliation"], Value::Null);
-        let reconciled = pushed_view(&mut events, |pushed| pushed.awaiting_reconciliation.is_none()).await;
-        assert_eq!(latest(&reconciled), latest(&waiting), "only awaiting_reconciliation changed");
+        let started = pushed_view(&mut events, |pushed| pushed.awaiting_reconciliation.is_none() && pushed.queued_request.is_none()).await;
+        assert_ne!(started.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "the message started its own turn");
+        assert!(matches!(
+            runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
+            Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Failed
+        ));
 
         events.shutdown().await;
         drop(server);
