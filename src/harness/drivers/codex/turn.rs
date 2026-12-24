@@ -1,15 +1,16 @@
 //! One attempt over one connection to `codex app-server` (design §6.4):
 //! `initialize` as a stable client, a new or a resumed thread in the
-//! attempt's workspace, then one turn carrying the permissions of the
-//! attempt's mode, read until Codex completes it. After a restart a new
-//! connection reads the turn back from its thread instead (`observe`). Both
-//! are written against any `Wire`, so the confined process and the fake
-//! app-server of the tests are their two adapters.
+//! attempt's workspace (in plan, with every MCP server off and checked to
+//! be), then one turn carrying the permissions of the attempt's mode, read
+//! until Codex completes it. After a restart a new connection reads the
+//! turn back from its thread instead (`observe`). Both are written against
+//! any `Wire`, so the confined process and the fake app-server of the tests
+//! are their two adapters.
 use super::{
     gate,
     protocol::{
-        Call, Incoming, Initialize, ItemsView, Notification, RequestId, RpcError, ThreadItem, ThreadResume, ThreadStart, ThreadTurnsList,
-        Turn as CodexTurn, TurnInterrupt, TurnStart, TurnStatus, UserInput,
+        Call, ConfigRead, Incoming, Initialize, ItemsView, McpServerState, McpServerStatusList, Notification, RequestId, RpcError, ThreadConfig,
+        ThreadItem, ThreadResume, ThreadStart, ThreadTurnsList, Turn as CodexTurn, TurnInterrupt, TurnStart, TurnStatus, UserInput,
     },
     requests::{self, Ours, Requests},
     thread_sandbox, turn_policy, Verdict as Gate,
@@ -40,6 +41,8 @@ const QUEUED_LIMIT: usize = 1024;
 /// the attempt's, newest first, and how many pages are looked through.
 const PAGE: u32 = 8;
 const PAGES: usize = 16;
+/// How many pages of a plan thread's MCP servers are looked through.
+const MCP_PAGES: usize = 16;
 
 /// What one attempt asks of Codex.
 pub(super) struct Attempt<'a> {
@@ -190,10 +193,21 @@ async fn converse(
     if let Err(reason) = verdict {
         return Ok(DriverOutcome::NotStarted { reason });
     }
-    let thread = match or_stopped!(open(wire, stop, attempt).await) {
+    let config = match or_stopped!(thread_config(wire, stop, attempt).await) {
+        Ok(config) => config,
+        Err(error) => return Ok(refused("config/read", error, progress)),
+    };
+    let thread = match or_stopped!(open(wire, stop, attempt, config.as_ref()).await) {
         Ok(thread) => thread,
         Err(error) => return Ok(refused("thread/start", error, progress)),
     };
+    if config.is_some() {
+        match or_stopped!(mcp_left_on(wire, stop, &thread).await) {
+            Ok(None) => {}
+            Ok(Some(reason)) => return Ok(DriverOutcome::NotStarted { reason }),
+            Err(error) => return Ok(refused("mcpServerStatus/list", error, progress)),
+        }
+    }
     // Bound before the turn starts: a turn whose receipt is lost is found
     // again in this thread by the attempt's id (`observe`).
     events.send(DriverEvent::Accepted { binding: (attempt.bind)(&thread) }).await.context("the host stopped listening")?;
@@ -219,15 +233,28 @@ async fn converse(
     reading.read(wire, requests, queued, attempt, stop, events, progress).await
 }
 
-/// Opens the attempt's thread: the one it continues, or else a new one in
-/// its workspace. A thread Codex no longer has (the owner deleted it) gives
-/// way to a new one: the disclosed package carries the history. Its id, or
-/// Codex's refusal to start a thread.
-async fn open(wire: &mut Wire, stop: &CancellationToken, attempt: &Attempt<'_>) -> Result<Setup<String>> {
+/// What the attempt's thread overrides of the owner's Codex config: in
+/// plan, every MCP server off, the owner's by the names Codex reads for the
+/// workspace (design §6.10), so that no tool Codex calls without asking
+/// changes anything in a plan attempt; none at any other mode, which keeps
+/// the owner's servers (O3). Codex's refusal to read its config.
+async fn thread_config(wire: &mut Wire, stop: &CancellationToken, attempt: &Attempt<'_>) -> Result<Setup<Option<ThreadConfig>>> {
+    if ModeRow::of(&attempt.mode) != ModeRow::Plan {
+        return Ok(Some(Ok(None)));
+    }
+    let read = setup(wire, stop, &ConfigRead::at(attempt.cwd.to_owned())).await?;
+    Ok(read.map(|answered| answered.map(|owner| Some(ThreadConfig::without_mcp(owner.config.mcp_servers())))))
+}
+
+/// Opens the attempt's thread with `config`: the one it continues, or else
+/// a new one in its workspace. A thread Codex no longer has (the owner
+/// deleted it) gives way to a new one: the disclosed package carries the
+/// history. Its id, or Codex's refusal to start a thread.
+async fn open(wire: &mut Wire, stop: &CancellationToken, attempt: &Attempt<'_>, config: Option<&ThreadConfig>) -> Result<Setup<String>> {
     let policy = turn_policy(&attempt.mode, attempt.cwd);
     let sandbox = thread_sandbox(&policy.sandbox_policy);
     if let Some(thread) = attempt.resume {
-        let resume = ThreadResume::new(thread.to_owned(), attempt.cwd.to_owned(), policy.approval_policy, policy.approvals_reviewer, sandbox);
+        let resume = ThreadResume::new(thread.to_owned(), attempt.cwd.to_owned(), policy.approval_policy, policy.approvals_reviewer, sandbox, config.cloned());
         match setup(wire, stop, &resume).await? {
             None => return Ok(None),
             Some(Ok(resumed)) if resumed.thread.id == thread => return Ok(Some(Ok(resumed.thread.id))),
@@ -235,8 +262,40 @@ async fn open(wire: &mut Wire, stop: &CancellationToken, attempt: &Attempt<'_>) 
             Some(Err(refused)) => tracing::info!(thread, "Codex refused thread/resume ({}); a new thread takes its place", refused.message),
         }
     }
-    let start = ThreadStart { cwd: attempt.cwd.to_owned(), approval_policy: policy.approval_policy, approvals_reviewer: policy.approvals_reviewer, sandbox };
+    let start = ThreadStart {
+        cwd: attempt.cwd.to_owned(),
+        approval_policy: policy.approval_policy,
+        approvals_reviewer: policy.approvals_reviewer,
+        sandbox,
+        config: config.cloned(),
+    };
     Ok(setup(wire, stop, &start).await?.map(|answered| answered.map(|started| started.thread.id)))
+}
+
+/// Why the plan thread `thread` still has an MCP server on, as Codex lists
+/// the thread's servers; none when every one is off. A server whose state
+/// Codex does not give, or gives as anything but `disabled` (`notStarted`
+/// included: Codex starts servers lazily), is on, so a server the override
+/// did not reach stops the attempt before its turn. Codex's refusal to
+/// list them.
+async fn mcp_left_on(wire: &mut Wire, stop: &CancellationToken, thread: &str) -> Result<Setup<Option<String>>> {
+    let mut cursor = None;
+    for _ in 0..MCP_PAGES {
+        let page = match setup(wire, stop, &McpServerStatusList::of(thread.to_owned(), cursor)).await? {
+            None => return Ok(None),
+            Some(Err(refused)) => return Ok(Some(Err(refused))),
+            Some(Ok(page)) => page,
+        };
+        if let Some(on) = page.data.into_iter().find(|server| server.runtime_status != Some(McpServerState::Disabled)) {
+            let state = on.runtime_status.map_or_else(|| "with no state".to_owned(), |state| format!("{state:?}"));
+            return Ok(Some(Ok(Some(format!("Codex kept the MCP server `{}` on ({state}) in a plan thread", on.name)))));
+        }
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => return Ok(Some(Ok(None))),
+        }
+    }
+    Ok(Some(Ok(Some(format!("Codex listed more than {MCP_PAGES} pages of MCP servers for a plan thread")))))
 }
 
 /// Awaits the answer to `turn/start`: the turn's id, or Codex's refusal.

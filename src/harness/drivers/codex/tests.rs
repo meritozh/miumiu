@@ -1,7 +1,7 @@
 //! The Codex driver through its public entry, `HarnessDriver`, against a
 //! fake app-server on an in-memory duplex (`peer`).
 use super::{
-    peer::{turn_of, FakeCodex, Peer},
+    peer::{mcp_off, turn_of, FakeCodex, Peer, OWNER_SERVERS},
     CodexDriver,
 };
 use crate::harness::{
@@ -198,7 +198,8 @@ fn reason(outcome: &DriverOutcome) -> &str {
 /// of every turn (design §3.6): plan reads only and never asks,
 /// approval-required asks before what Codex does not trust, auto-accept-edits
 /// writes in the workspace and asks for more, auto has Codex's reviewer
-/// answer that, full access never asks. The turn is started in the
+/// answer that, full access never asks. Only a plan thread has the owner's
+/// MCP servers off (design §6.10); every other keeps them. The turn is started in the
 /// workspace with the disclosed package, as the attempt's message; what
 /// Codex streams before it answered `turn/start` still reaches the preview,
 /// the tokens are the sum of each call's `last`, and the answer is the
@@ -217,9 +218,13 @@ async fn a_turn_runs_with_its_modes_permissions_and_answers() {
         let workspace = rig.workspace.display().to_string();
         let policy: Value = serde_json::from_str(&policy.to_string().replace("WS", &workspace)).unwrap();
         let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let plan = mode.interaction == InteractionMode::Plan;
         rig.codex.serve(move |mut peer| async move {
             peer.handshake("0.179.0").await;
-            let thread = peer.start_thread(THREAD).await;
+            let thread = match plan {
+                true => peer.start_plan_thread(THREAD).await,
+                false => peer.start_thread(THREAD).await,
+            };
             let start = peer.expect("turn/start").await;
             peer.notify("remoteControl/status/changed", json!({"status": "disabled"})).await;
             peer.notify("item/agentMessage/delta", of_turn(json!({"itemId": "answer-1", "delta": "the code "}))).await;
@@ -248,6 +253,7 @@ async fn a_turn_runs_with_its_modes_permissions_and_answers() {
         };
         assert_eq!((&thread["approvalPolicy"], &thread["approvalsReviewer"], thread["sandbox"].as_str()), (&policy["approvalPolicy"], &policy["approvalsReviewer"], Some(sandbox)), "{row}");
         assert_eq!((thread["cwd"].as_str(), turn["cwd"].as_str()), (Some(workspace.as_str()), Some(workspace.as_str())), "{row}");
+        assert_eq!(thread.get("config"), plan.then(mcp_off).as_ref(), "{row}");
         assert_eq!((turn["threadId"].as_str(), turn["clientUserMessageId"].as_str()), (Some(THREAD), Some(ATTEMPT)), "{row}");
         assert_eq!(turn["input"], json!([{"type": "text", "text": ASKED}]), "{row}");
     }
@@ -285,6 +291,7 @@ async fn codex_is_gated_on_its_version() {
     std::fs::write(rig.codex.file(), "experimental").unwrap();
     rig.codex.serve(|mut peer| async move {
         peer.handshake("0.181.0").await;
+        peer.read_config(&OWNER_SERVERS).await;
         let start = peer.expect("thread/start").await;
         peer.refuse(&start, "thread/start.environments requires experimentalApi capability").await;
         drain(&mut peer).await;
@@ -421,9 +428,12 @@ async fn requests_miumiu_does_not_serve_get_typed_refusals() {
 async fn an_interrupt_codex_ignores_is_cut_off() {
     for (mode, cancelled) in [(planned(), true), (at(RuntimeMode::AutoAcceptEdits), false)] {
         let rig = Rig::new();
-        rig.codex.serve(|mut peer| async move {
+        rig.codex.serve(move |mut peer| async move {
             peer.handshake("0.179.0").await;
-            peer.start_thread(THREAD).await;
+            match cancelled {
+                true => peer.start_plan_thread(THREAD).await,
+                false => peer.start_thread(THREAD).await,
+            };
             peer.start_turn(TURN).await;
             peer.expect("turn/interrupt").await;
             drain(&mut peer).await;
@@ -440,26 +450,96 @@ async fn an_interrupt_codex_ignores_is_cut_off() {
 
 /// An attempt continues its session's thread when the binding's revision is
 /// this workspace's; a thread Codex no longer has gives way to a new one in
-/// the same attempt.
+/// the same attempt. In plan both the resumed thread and the one that takes
+/// its place have every MCP server off: Codex keeps no override of a thread,
+/// so one opened with the owner's servers would have them again.
 #[tokio::test]
 async fn a_thread_codex_no_longer_has_gives_way_to_a_new_one() {
     let rig = Rig::new();
     let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel();
     rig.codex.serve(move |mut peer| async move {
         peer.handshake("0.179.0").await;
+        peer.read_config(&OWNER_SERVERS).await;
         let resume = peer.expect("thread/resume").await;
         peer.refuse(&resume, "thread not found: thread-0").await;
-        peer.start_thread(THREAD).await;
+        let start = peer.start_thread(THREAD).await;
+        peer.list_servers(&OWNER_SERVERS.map(|name| (name, "disabled")), None).await;
         peer.start_turn(TURN).await;
         complete(&mut peer, "fresh").await;
-        let _ = resumed_tx.send(resume["params"].clone());
+        let _ = resumed_tx.send((resume["params"].clone(), start));
         drain(&mut peer).await;
     });
     let earlier = NativeBinding { native_thread_id: "thread-0".into(), turn_id: "attempt-0".into(), profile_rev: rig.revision(), storage_id: String::new() };
     let (outcome, _) = rig.run(Run { resume: Some(earlier), ..Run::at(planned()) }).await;
     assert!(matches!(&outcome, DriverOutcome::Answered { binding, .. } if *binding == rig.binding(THREAD)), "{outcome:?}");
-    let resumed = resumed_rx.await.unwrap();
+    let (resumed, started) = resumed_rx.await.unwrap();
     assert_eq!((resumed["threadId"].as_str(), &resumed["excludeTurns"]), (Some("thread-0"), &json!(true)));
+    assert_eq!((&resumed["config"], &started["config"]), (&mcp_off(), &mcp_off()));
+}
+
+/// A plan thread has every MCP server off (design §6.10): the owner's,
+/// named by Codex's own `config/read` for the workspace, and those plugins
+/// and apps bring. The override is not taken on trust: once the thread is
+/// open the driver lists its servers, page by page, and a server listed as
+/// anything but `disabled` (one the override did not reach, or one Codex
+/// has yet to start) stops the attempt before its turn, as does Codex
+/// refusing to read its config or list the servers.
+#[tokio::test]
+async fn a_plan_thread_has_every_mcp_server_off() {
+    let rig = Rig::new();
+    let workspace = rig.workspace.display().to_string();
+    let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+    rig.codex.serve(move |mut peer| async move {
+        peer.handshake("0.179.0").await;
+        let read = peer.read_config(&OWNER_SERVERS).await;
+        peer.start_thread(THREAD).await;
+        let first = peer.list_servers(&[("node_repl", "disabled")], Some("page-2")).await;
+        let second = peer.list_servers(&[("pencil", "disabled")], None).await;
+        peer.start_turn(TURN).await;
+        complete(&mut peer, "read only").await;
+        let _ = read_tx.send((read, first, second));
+        drain(&mut peer).await;
+    });
+    let (outcome, _) = rig.run(Run::at(planned())).await;
+    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "read only"), "{outcome:?}");
+    let (read, first, second) = read_rx.await.unwrap();
+    assert_eq!(read["cwd"].as_str(), Some(workspace.as_str()));
+    assert_eq!((first["threadId"].as_str(), first.get("cursor"), second["cursor"].as_str()), (Some(THREAD), None, Some("page-2")));
+
+    for (listed, left_on) in [
+        (vec![("node_repl", "disabled"), ("cua_repl", "connected")], "Codex kept the MCP server `cua_repl` on (Connected) in a plan thread"),
+        (vec![("pencil", "notStarted")], "Codex kept the MCP server `pencil` on (NotStarted) in a plan thread"),
+    ] {
+        rig.codex.serve(move |mut peer| async move {
+            peer.handshake("0.179.0").await;
+            peer.read_config(&OWNER_SERVERS).await;
+            peer.start_thread(THREAD).await;
+            peer.list_servers(&listed, None).await;
+            assert!(drain(&mut peer).await.is_empty(), "no turn starts");
+        });
+        let (outcome, reported) = rig.run(Run::at(planned())).await;
+        assert!(matches!(&outcome, DriverOutcome::NotStarted { reason } if reason == left_on), "{outcome:?}");
+        assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    for refused in ["config/read", "mcpServerStatus/list"] {
+        rig.codex.serve(move |mut peer| async move {
+            peer.handshake("0.179.0").await;
+            let read = peer.expect("config/read").await;
+            if refused == "config/read" {
+                peer.refuse(&read, "config unavailable").await;
+            } else {
+                peer.reply(&read, json!({"config": {}, "origins": {}})).await;
+                let start = peer.start_thread(THREAD).await;
+                assert_eq!(start["config"], json!({"mcp_servers": {}, "features": {"plugins": false, "apps": false}}));
+                let list = peer.expect("mcpServerStatus/list").await;
+                peer.refuse(&list, "no such thread").await;
+            }
+            assert!(drain(&mut peer).await.is_empty(), "no turn starts");
+        });
+        let (outcome, _) = rig.run(Run::at(planned())).await;
+        assert!(matches!(&outcome, DriverOutcome::NotStarted { reason } if reason.starts_with(&format!("Codex refused {refused}"))), "{outcome:?}");
+    }
 }
 
 /// An attempt that Codex's process left (or a restart cut off) before

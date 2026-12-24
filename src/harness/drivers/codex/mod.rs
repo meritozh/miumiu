@@ -1,9 +1,10 @@
 //! Codex, driven over its own `codex app-server` protocol (design §6): one
 //! confined process per attempt in the owner's `~/.codex` (O3), speaking
 //! only the stable surface, a Codex at least `FLOOR`. Each turn carries the
-//! permissions of the attempt's mode (§3.6); what Codex asks the client is
-//! answered by `permission::agent_disposition` at that mode or put to the
-//! owner (`requests`). After a restart a new process reads the turn back
+//! permissions of the attempt's mode (§3.6), and a plan attempt's thread has
+//! every MCP server off (§6.10); what Codex asks the client is answered by
+//! `permission::agent_disposition` at that mode or put to the owner
+//! (`requests`). After a restart a new process reads the turn back
 //! from its thread (`observe`). Codex runs commands it trusts without
 //! asking at every mode but plan, which MiuMiu cannot refuse, so it runs
 //! only for a call that grants `process/shell` (R27).

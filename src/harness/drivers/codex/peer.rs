@@ -99,6 +99,8 @@ fn definition(method: &str) -> &'static str {
         "thread/start" => "v2/ThreadStartParams",
         "thread/resume" => "v2/ThreadResumeParams",
         "thread/turns/list" => "v2/ThreadTurnsListParams",
+        "config/read" => "v2/ConfigReadParams",
+        "mcpServerStatus/list" => "v2/ListMcpServerStatusParams",
         "turn/start" => "v2/TurnStartParams",
         "turn/interrupt" => "v2/TurnInterruptParams",
         other => panic!("the driver sent {other}, which no test expects"),
@@ -184,12 +186,53 @@ impl Peer {
         start["params"].clone()
     }
 
+    /// Answers the driver's `config/read` with an owner's config that has
+    /// the MCP `servers`; its params.
+    pub(crate) async fn read_config(&mut self, servers: &[&str]) -> Value {
+        let read = self.expect("config/read").await;
+        let configured: serde_json::Map<String, Value> = servers.iter().map(|name| (name.to_string(), json!({"command": name, "enabled": true}))).collect();
+        self.reply(&read, json!({"config": {"model": "gpt-5.5", "mcp_servers": configured}, "origins": {}, "layers": null})).await;
+        read["params"].clone()
+    }
+
+    /// Answers the driver's `mcpServerStatus/list` with the page `listed`,
+    /// each server by its name and state, and the cursor of a page after it;
+    /// its params.
+    pub(crate) async fn list_servers(&mut self, listed: &[(&str, &str)], next: Option<&str>) -> Value {
+        let list = self.expect("mcpServerStatus/list").await;
+        let data: Vec<Value> = listed
+            .iter()
+            .map(|(name, state)| json!({"name": name, "runtimeStatus": state, "pluginId": null, "tools": {}, "resources": [], "resourceTemplates": [], "authStatus": "unsupported"}))
+            .collect();
+        self.reply(&list, json!({"data": data, "nextCursor": next})).await;
+        list["params"].clone()
+    }
+
+    /// Opens the plan thread `thread` as the driver asks for one: the
+    /// owner's config has `OWNER_SERVERS`, and the thread, started with
+    /// them off, lists them off. The `thread/start` params.
+    pub(crate) async fn start_plan_thread(&mut self, thread: &str) -> Value {
+        self.read_config(&OWNER_SERVERS).await;
+        let start = self.start_thread(thread).await;
+        self.list_servers(&OWNER_SERVERS.map(|name| (name, "disabled")), None).await;
+        start
+    }
+
     /// Answers the driver's `turn/start` with the turn `turn`; its params.
     pub(crate) async fn start_turn(&mut self, turn: &str) -> Value {
         let start = self.expect("turn/start").await;
         self.reply(&start, json!({"turn": turn_of(turn, "inProgress", "notLoaded", vec![])})).await;
         start["params"].clone()
     }
+}
+
+/// The MCP servers the owner's Codex config has.
+pub(crate) const OWNER_SERVERS: [&str; 2] = ["node_repl", "pencil"];
+
+/// What a plan thread is started or resumed with: every MCP server of
+/// `OWNER_SERVERS` off, and plugins and apps with theirs.
+pub(crate) fn mcp_off() -> Value {
+    json!({"mcp_servers": {"node_repl": {"enabled": false}, "pencil": {"enabled": false}}, "features": {"plugins": false, "apps": false}})
 }
 
 /// A thread as Codex reports it, with fields the driver does not read.

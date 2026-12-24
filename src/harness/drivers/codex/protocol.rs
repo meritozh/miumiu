@@ -675,6 +675,42 @@ pub(crate) struct TurnPolicy {
     pub sandbox_policy: SandboxPolicy,
 }
 
+/// What a thread overrides of the owner's Codex config (`config` of
+/// `thread/start` and `thread/resume`, which the stable schema leaves
+/// free-form): every MCP server off. Codex merges the override into the
+/// owner's config table by table, so an empty `mcp_servers` turns nothing
+/// off: each server the owner configured is switched off by name, and the
+/// servers plugins and apps bring go with plugins and apps. Codex applies it
+/// to the thread it opens and keeps none of it: a thread resumed without it
+/// has the owner's servers again (design §6.10, tried on Codex 0.179.0).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ThreadConfig {
+    mcp_servers: BTreeMap<String, Switch>,
+    features: Features,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct Switch {
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct Features {
+    plugins: bool,
+    apps: bool,
+}
+
+impl ThreadConfig {
+    /// Every MCP server off: the owner's `servers` by name, plugins and apps
+    /// with theirs.
+    pub(crate) fn without_mcp(servers: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            mcp_servers: servers.into_iter().map(|name| (name, Switch { enabled: false })).collect(),
+            features: Features { plugins: false, apps: false },
+        }
+    }
+}
+
 /// `thread/start`: a new thread in `cwd`, with the thread's own defaults.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -683,6 +719,8 @@ pub(crate) struct ThreadStart {
     pub approval_policy: AskForApproval,
     pub approvals_reviewer: ApprovalsReviewer,
     pub sandbox: SandboxMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<ThreadConfig>,
 }
 
 impl Call for ThreadStart {
@@ -699,6 +737,8 @@ pub(crate) struct ThreadResume {
     pub approval_policy: AskForApproval,
     pub approvals_reviewer: ApprovalsReviewer,
     pub sandbox: SandboxMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<ThreadConfig>,
     exclude_turns: bool,
 }
 
@@ -709,8 +749,9 @@ impl ThreadResume {
         approval_policy: AskForApproval,
         approvals_reviewer: ApprovalsReviewer,
         sandbox: SandboxMode,
+        config: Option<ThreadConfig>,
     ) -> Self {
-        Self { thread_id, cwd, approval_policy, approvals_reviewer, sandbox, exclude_turns: true }
+        Self { thread_id, cwd, approval_policy, approvals_reviewer, sandbox, config, exclude_turns: true }
     }
 }
 
@@ -752,6 +793,108 @@ pub(crate) struct TurnPage {
     /// Where the next page starts; `None` on the last.
     #[serde(default)]
     pub next_cursor: Option<String>,
+}
+
+/// `config/read`: the owner's config as Codex resolves it for `cwd`, the
+/// project layers included, without the layers themselves.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConfigRead {
+    pub cwd: PathBuf,
+    include_layers: bool,
+}
+
+impl ConfigRead {
+    pub(crate) fn at(cwd: PathBuf) -> Self {
+        Self { cwd, include_layers: false }
+    }
+}
+
+impl Call for ConfigRead {
+    const METHOD: &'static str = "config/read";
+    type Response = ConfigReadReply;
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub(crate) struct ConfigReadReply {
+    pub config: OwnerConfig,
+}
+
+/// Of the owner's config, only the names of the MCP servers configured.
+/// The stable schema does not declare `mcp_servers` (its `Config` takes any
+/// other key), but Codex sends it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub(crate) struct OwnerConfig {
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, Value>,
+}
+
+impl OwnerConfig {
+    pub(crate) fn mcp_servers(self) -> impl Iterator<Item = String> {
+        self.mcp_servers.into_keys()
+    }
+}
+
+/// `mcpServerStatus/list` for the thread `thread_id`: a page of the MCP
+/// servers the thread has, with the state of each in it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpServerStatusList {
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    detail: McpServerStatusDetail,
+}
+
+impl McpServerStatusList {
+    /// The page at `cursor`, with the least Codex fetches of each server.
+    pub(crate) fn of(thread_id: String, cursor: Option<String>) -> Self {
+        Self { thread_id, cursor, detail: McpServerStatusDetail::ToolsAndAuthOnly }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum McpServerStatusDetail {
+    ToolsAndAuthOnly,
+}
+
+impl Call for McpServerStatusList {
+    const METHOD: &'static str = "mcpServerStatus/list";
+    type Response = McpServerPage;
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpServerPage {
+    pub data: Vec<McpServer>,
+    /// Where the next page starts; `None` on the last.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// One MCP server of a thread: its name and its state there, if Codex says.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct McpServer {
+    pub name: String,
+    #[serde(default)]
+    pub runtime_status: Option<McpServerState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum McpServerState {
+    NotStarted,
+    Starting,
+    Connected,
+    AuthenticationRequired,
+    Failed,
+    Cancelled,
+    /// Off for the thread: Codex neither starts it nor offers its tools.
+    Disabled,
+    #[serde(other)]
+    Unknown,
 }
 
 /// `turn/start`: one turn of the thread with the turn's own permissions.

@@ -155,15 +155,46 @@ fn what_the_driver_requests_is_stable_protocol() {
     assert_eq!(initialized(), json!({"method": "initialized"}));
 
     for sandbox in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite, SandboxMode::DangerFullAccess] {
-        let start = ThreadStart { cwd: PROJECT.into(), approval_policy: AskForApproval::Never, approvals_reviewer: ApprovalsReviewer::User, sandbox };
+        let start = ThreadStart { cwd: PROJECT.into(), approval_policy: AskForApproval::Never, approvals_reviewer: ApprovalsReviewer::User, sandbox, config: None };
         sent("v2/ThreadStartParams", &params_of(&start));
     }
-    let resume = params_of(&ThreadResume::new(THREAD.into(), PROJECT.into(), AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxMode::ReadOnly));
+    let resume = params_of(&ThreadResume::new(THREAD.into(), PROJECT.into(), AskForApproval::OnRequest, ApprovalsReviewer::AutoReview, SandboxMode::ReadOnly, None));
     assert_eq!(
         resume,
         json!({"threadId": THREAD, "cwd": PROJECT, "approvalPolicy": "on-request", "approvalsReviewer": "auto_review", "sandbox": "read-only", "excludeTurns": true})
     );
     sent("v2/ThreadResumeParams", &resume);
+
+    // A plan thread turns every MCP server off. The stable schema takes any
+    // `config`, so the keys are pinned here: they are the ones Codex 0.179.0
+    // was seen to honour (design §6.10).
+    let off = ThreadConfig::without_mcp(["node_repl".to_owned(), "my.server".to_owned()]);
+    let off_wire = json!({"mcp_servers": {"my.server": {"enabled": false}, "node_repl": {"enabled": false}}, "features": {"plugins": false, "apps": false}});
+    let start = ThreadStart {
+        cwd: PROJECT.into(),
+        approval_policy: AskForApproval::Never,
+        approvals_reviewer: ApprovalsReviewer::User,
+        sandbox: SandboxMode::ReadOnly,
+        config: Some(off.clone()),
+    };
+    let start = params_of(&start);
+    assert_eq!(start["config"], off_wire);
+    sent("v2/ThreadStartParams", &start);
+    let resume = params_of(&ThreadResume::new(THREAD.into(), PROJECT.into(), AskForApproval::Never, ApprovalsReviewer::User, SandboxMode::ReadOnly, Some(off)));
+    assert_eq!(resume["config"], off_wire);
+    sent("v2/ThreadResumeParams", &resume);
+    let read = params_of(&ConfigRead::at(PROJECT.into()));
+    assert_eq!(read, json!({"cwd": PROJECT, "includeLayers": false}));
+    sent("v2/ConfigReadParams", &read);
+    for cursor in [None, Some("page-2".to_owned())] {
+        let list = params_of(&McpServerStatusList::of(THREAD.into(), cursor.clone()));
+        let mut expected = json!({"threadId": THREAD, "detail": "toolsAndAuthOnly"});
+        if let Some(cursor) = cursor {
+            expected["cursor"] = json!(cursor);
+        }
+        assert_eq!(list, expected);
+        sent("v2/ListMcpServerStatusParams", &list);
+    }
 
     for (mode, policy, wire) in mode_rows() {
         let input = vec![UserInput::Text { text: "the disclosed package".into() }];
@@ -569,6 +600,49 @@ fn notifications_tolerate_what_codex_may_add() {
     assert!(matches!(&other, Notification::Other { method } if method == "item/computerUse/frame"), "{other:?}");
     let malformed = notify("turn/completed", json!({"threadId": THREAD}));
     assert!(matches!(&malformed, Notification::Malformed { method, reason } if method == "turn/completed" && reason.contains("turn")), "{malformed:?}");
+}
+
+/// What Codex tells of the MCP servers decodes (the shapes Codex 0.179.0
+/// answered while the plan thread's override was tried, design §6.10): the
+/// names of the owner's servers from `config/read`, whose schema does not
+/// declare `mcp_servers`; each server of a thread with its state, an
+/// unknown state or none at all read as not off.
+#[test]
+fn what_codex_tells_of_its_mcp_servers_decodes() {
+    let read = json!({
+        "config": {"model": "gpt-5.5", "mcp_servers": {"pencil": {"command": "/opt/pencil", "enabled": true}, "node_repl": {"command": "node", "env": {"A": "b"}}}},
+        "origins": {},
+        "layers": null,
+    });
+    received("v2/ConfigReadResponse", &read);
+    let names: Vec<String> = response::<ConfigRead>(read).unwrap().config.mcp_servers().collect();
+    assert_eq!(names, ["node_repl", "pencil"]);
+    let none: Vec<String> = response::<ConfigRead>(json!({"config": {"model": null}, "origins": {}})).unwrap().config.mcp_servers().collect();
+    assert!(none.is_empty());
+
+    let server = |name: &str, state: Value| {
+        json!({
+            "name": name, "environmentId": null, "runtimeStatus": state, "pluginId": null, "httpOrigin": null, "httpUrl": null,
+            "serverInfo": null, "serverCapabilities": null, "toolListMeta": null, "tools": {}, "toolsError": null,
+            "resources": [], "resourceTemplates": [], "authStatus": "unsupported",
+        })
+    };
+    let page = json!({"data": [server("node_repl", json!("disabled")), server("cua_repl", json!("connected")), server("later", Value::Null)], "nextCursor": "page-2"});
+    received("v2/ListMcpServerStatusResponse", &page);
+    let mut wider = page.clone();
+    wider["data"][1]["runtimeStatus"] = json!("hibernating");
+    wider["data"][2].as_object_mut().unwrap().remove("runtimeStatus");
+    wider["data"][0]["experimentalField"] = json!(true);
+    let state = |page: Value| -> Vec<(String, Option<McpServerState>)> {
+        let page = response::<McpServerStatusList>(page).unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("page-2"));
+        page.data.into_iter().map(|server| (server.name, server.runtime_status)).collect()
+    };
+    let named = |states: [Option<McpServerState>; 3]| -> Vec<(String, Option<McpServerState>)> {
+        ["node_repl", "cua_repl", "later"].into_iter().map(String::from).zip(states).collect()
+    };
+    assert_eq!(state(page), named([Some(McpServerState::Disabled), Some(McpServerState::Connected), None]));
+    assert_eq!(state(wider), named([Some(McpServerState::Disabled), Some(McpServerState::Unknown), None]));
 }
 
 /// What Codex 0.179.0 really wrote decodes: experimental fields in a stable
