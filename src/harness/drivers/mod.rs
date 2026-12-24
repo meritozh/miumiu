@@ -2,8 +2,8 @@
 //! the Claude SDK, operates only on host-projected Git blobs and bounded
 //! input, each native session in a private state directory under the owning
 //! daemon. ACP agents (`acp`) and Codex (`codex`) work in the turn's
-//! workspace, each started as an `agent_process` under the external-agent
-//! sandbox profile.
+//! workspace, each started as an `agent_process`: an ACP agent under the
+//! external-agent sandbox profile, Codex in its own sandbox only.
 mod acp;
 mod agent_process;
 mod claude;

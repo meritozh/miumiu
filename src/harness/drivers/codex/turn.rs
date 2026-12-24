@@ -4,8 +4,8 @@
 //! be), then one turn carrying the permissions of the attempt's mode, read
 //! until Codex completes it. After a restart a new connection reads the
 //! turn back from its thread instead (`observe`). Both are written against
-//! any `Wire`, so the confined process and the fake app-server of the tests
-//! are their two adapters.
+//! any `Wire`, so Codex's process and the fake app-server of the tests are
+//! their two adapters.
 use super::{
     gate,
     protocol::{
