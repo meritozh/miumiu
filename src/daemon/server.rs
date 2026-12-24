@@ -798,7 +798,9 @@ async fn execute_tool_request(
     // Refused while another turn is open in the session (409): a session
     // holds one open turn at a time. Nothing is recorded, so the tool has
     // not run and the same operation may be sent again once that turn ends.
-    runtime
+    // A turn this request opens and does not end (it is dropped mid-tool, or
+    // the result cannot be written) closes itself as interrupted.
+    let turn = runtime
         .context
         .begin_direct_tool(&run, &request.tool, &request.input, tool.effect)
         .await
@@ -807,11 +809,7 @@ async fn execute_tool_request(
         .with_run(run.clone())
         .with_invocation_id(&request.operation_id);
     let result = snapshot.execute(&request.tool, &request.input, &context).await;
-    runtime
-        .context
-        .end_direct_tool(&run, &request.tool, &result)
-        .await
-        .map_err(|e| ApiError::internal("recordToolEnd", &e))?;
+    turn.end(&result).await.map_err(|e| ApiError::internal("recordToolEnd", &e))?;
     Ok(ToolExecuteResponse { operation_id: request.operation_id, result })
 }
 
@@ -3213,6 +3211,62 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A message waits in its session's queue while a direct tool call's turn
+    /// is open there, and starts once that turn closes outside the call: the
+    /// call's request was dropped mid-tool (its turn closes itself as
+    /// interrupted), or its result could not be written and a retry of the
+    /// operation closes the turn left open. Neither close takes the session's
+    /// queue, so each tells the session it happened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_waiting_behind_a_direct_tool_turn_starts_once_it_closes() {
+        use crate::harness::inbox::{self, Delivery};
+        use crate::tools::types::{ToolEffectContract, ToolOutcome};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::daemon::testing::standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        // Operation ids are daemon-wide: each session's call has its own.
+        let request = |session: &str| ToolExecuteRequest {
+            operation_id: format!("{session}-op"), session_id: session.into(), tool: "read".into(), input: json!({ "path": "notes.txt" }),
+        };
+        for (session, dropped) in [("dropped", true), ("retried", false)] {
+            runtime.try_create_session(session).await.unwrap();
+            let operation = request(session).operation_id;
+            claim_operation(&runtime, "daemon.tool_operations", &operation, &request(session)).unwrap();
+            let run = RunContext::external(session, &operation, runtime.feature_snapshot());
+            let turn = runtime.context
+                .begin_direct_tool(&run, "read", &request(session).input, ToolEffectContract::read_only())
+                .await
+                .unwrap();
+            let submission = ChatSubmission { message_id: format!("{session}-next"), ..ChatSubmission::new("and now?".into(), "and now?".into()) };
+            let admitted = server.client.admit_chat(session, &submission).await.unwrap();
+            let message_run = admitted["request"]["run"]["runId"].as_str().unwrap().to_owned();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let pending = inbox::receipt(&runtime.store.shared_state(), session, &submission.message_id).unwrap().unwrap();
+            assert_eq!(pending.delivery, Delivery::Pending, "the message waits behind the tool's turn");
+
+            if dropped {
+                drop(turn);
+            } else {
+                turn.abandon();
+                let unknown = execute_tool_handler(State(runtime.clone()), Json(request(session))).await.unwrap().0;
+                assert_eq!(unknown.result.outcome, ToolOutcome::EffectUnknown);
+            }
+            let runs = crate::runtime::run::RunEngine::new(runtime.store.clone());
+            let started = tokio::time::timeout(Duration::from_secs(10), async {
+                while runs.get_run(&message_run).unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            assert!(started.await.is_ok(), "the message in '{session}' did not start once the tool's turn closed");
+            match runtime.context.turn_state(session, &operation).await.unwrap() {
+                Some(mmdb::context::TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, mmdb::context::TurnStatus::Interrupted),
+                other => panic!("expected the tool's turn to be closed, got {other:?}"),
+            }
+        }
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_direct_tool_operation_returns_what_history_recorded() {
         use crate::tools::types::{ToolEffectContract, ToolOutcome};
@@ -3235,7 +3289,8 @@ mod tests {
                 runtime.context
                     .begin_direct_tool(&run, "read", &request(op).input, ToolEffectContract::read_only())
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .abandon();
             }
         };
         let calls = |op: &'static str| {

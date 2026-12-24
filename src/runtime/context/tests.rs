@@ -972,6 +972,71 @@ async fn a_session_holds_one_open_turn_at_a_time() {
     }
 }
 
+/// A direct tool call's turn that its caller leaves without a result (the
+/// request is dropped mid-tool, or even while the turn is still opening)
+/// closes itself as interrupted, its call's effect unknown, and tells the
+/// session's watchers: an input waiting for the session's open turn to end
+/// reads the session's turns again.
+#[tokio::test]
+async fn a_direct_tool_turn_left_without_its_result_closes_and_says_so() {
+    use futures::FutureExt;
+    let (_tmp, coordinator) = coordinator();
+    let mut watched = coordinator.subscribe_presentations();
+    let begin = |op: &str| {
+        let run = RunContext::external("direct", op, &standard_snapshot());
+        let coordinator = coordinator.clone();
+        async move { coordinator.begin_direct_tool(&run, "read", &json!({}), ToolEffectContract::read_only()).await }
+    };
+    let closed = |op: &'static str| {
+        let coordinator = coordinator.clone();
+        async move {
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(TurnState::Closed(summary)) = coordinator.turn_state("direct", op).await.unwrap() {
+                        break summary;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            });
+            closed.await.unwrap_or_else(|_| panic!("the turn of '{op}' did not close"))
+        }
+    };
+
+    // Dropped mid-tool, with no result.
+    let turn = begin("dropped").await.unwrap();
+    assert_eq!(coordinator.open_runs("direct").await.unwrap(), ["dropped"]);
+    drop(turn);
+    let summary = closed("dropped").await;
+    assert_eq!((summary.kind, summary.outcome.status), (TurnKind::Tool, TurnStatus::Interrupted));
+    let calls = coordinator
+        .call(coordinator.access(None, Actor::System), |s| s.turn_calls("direct", "dropped", None, 10))
+        .await
+        .unwrap()
+        .calls;
+    let unknown = |call: &TurnCall| {
+        matches!(
+            call.result.as_ref().and_then(|r| r.history.as_ref()).map(|h| &h.kind),
+            Some(HistoryKind::ToolResult { outcome: mmdb::context::ToolOutcome::EffectUnknown, .. })
+        )
+    };
+    assert!(matches!(calls.as_slice(), [call] if unknown(call)), "{calls:?}");
+    match tokio::time::timeout(std::time::Duration::from_secs(10), watched.recv()).await {
+        Ok(Ok(ConversationEvent::TurnCompleted { session_id, run_id, status, .. })) => {
+            assert_eq!((session_id.as_str(), run_id.as_str(), status), ("direct", "dropped", ConversationStatus::Interrupted))
+        }
+        other => panic!("expected the session's watchers to hear the turn ended, got {other:?}"),
+    }
+
+    // Dropped while the turn was opening: the open runs to its end, and the
+    // turn it opened closes.
+    let mut opening = Box::pin(begin("opening"));
+    assert!(opening.as_mut().now_or_never().is_none(), "the turn is opening");
+    tokio::task::yield_now().await;
+    drop(opening);
+    assert_eq!(closed("opening").await.outcome.status, TurnStatus::Interrupted);
+    assert_eq!(coordinator.open_runs("direct").await.unwrap(), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_step_input_recovered_after_its_turn_closed_stays_in_the_window() {
     use crate::harness::inbox::{Delivery, InputKind, InputReceipt, Projection};

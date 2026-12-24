@@ -1,7 +1,8 @@
 //! A tool a client invokes directly, outside any model turn. Each operation is
 //! a turn of its own in its session, under the operation's id as its run: the
-//! call opens the turn and the result closes it. History is the operation's
-//! only record, so a retry of the operation reads what happened from there.
+//! call opens the turn and the result closes it (`DirectToolTurn`). History is
+//! the operation's only record, so a retry of the operation reads what
+//! happened from there.
 use super::*;
 use crate::agent::types::AgentEvent;
 use crate::runtime::conversation::ConversationStatus;
@@ -30,6 +31,68 @@ pub(crate) enum DirectToolRecord {
     Taken,
 }
 
+/// A direct tool operation's turn, open from its call to its result
+/// (`ContextCoordinator::begin_direct_tool`). One that ends without its
+/// result recorded (its request was dropped mid-tool, or the result's write
+/// failed) closes as interrupted once dropped, which settles its call's
+/// effect as unknown, as a retry of the operation would; should that close
+/// fail too, the turn stays open for a retry or the startup sweep to end.
+pub(crate) struct DirectToolTurn {
+    context: Arc<ContextCoordinator>,
+    run: RunContext,
+    tool_name: String,
+    open: bool,
+}
+
+impl DirectToolTurn {
+    /// Closes the turn with the operation's result, which a retry returns as is.
+    pub(crate) async fn end(mut self, result: &ToolResult) -> anyhow::Result<()> {
+        let status = if result.success { ConversationStatus::Completed } else { ConversationStatus::Failed };
+        let end = AgentEvent::ToolEnd {
+            tool_name: self.tool_name.clone(),
+            tool_call_id: self.run.run_id.clone(),
+            result: serde_json::to_string(result)?,
+            success: result.success,
+            outcome: result.outcome,
+            error: result.error.clone(),
+        };
+        self.context
+            .append_marked(
+                &self.run,
+                TurnMark::Close { outcome: turn_outcome(status, result.error.as_deref(), None, None)? },
+                result_event(&self.run.run_id),
+                HistoryKind::ToolResult { call_id: self.run.run_id.clone(), outcome: recovery::history_outcome(result.outcome) },
+                serde_json::to_value(end)?,
+                result.context_sources.clone(),
+            )
+            .await?;
+        self.open = false;
+        Ok(())
+    }
+
+    /// Leaves the turn open, as a process that died before the result was
+    /// recorded leaves it.
+    #[cfg(test)]
+    pub(crate) fn abandon(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for DirectToolTurn {
+    fn drop(&mut self) {
+        if !self.open {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let (context, run) = (self.context.clone(), self.run.clone());
+        handle.spawn(async move {
+            if let Err(error) = context.interrupt_direct_tool(&run).await {
+                tracing::warn!(run_id = %run.run_id, %error, "a direct tool call's turn stays open until a retry or the next start closes it");
+            }
+        });
+    }
+}
+
 impl ContextCoordinator {
     /// What history holds for operation `run`. An operation's turn is a
     /// tool's with no parent run; any other turn under its id is another
@@ -42,8 +105,7 @@ impl ContextCoordinator {
         match self.turn_state(&run.session_id, &run.run_id).await? {
             None => return Ok(DirectToolRecord::NotStarted),
             Some(TurnState::Open(open)) if open.kind == TurnKind::Tool && open.parent_run.is_none() => {
-                let outcome = turn_outcome(ConversationStatus::Interrupted, Some(INTERRUPTED), None, None)?;
-                self.close_turn(run, outcome, None).await?;
+                self.interrupt_direct_tool(run).await?;
             }
             Some(TurnState::Closed(closed)) if closed.kind == TurnKind::Tool && closed.parent_run.is_none() => {}
             Some(_) => return Ok(DirectToolRecord::Taken),
@@ -53,56 +115,58 @@ impl ContextCoordinator {
 
     /// Opens the operation's turn with its call. Nothing may run the tool
     /// before this returns: a call in history is what a retry treats as dispatched.
+    ///
+    /// The open runs to its end on a task of its own, so the turn never opens
+    /// without a `DirectToolTurn` to close it: the call's write, on a blocking
+    /// thread, lands even when the request is dropped meanwhile, and the task
+    /// then drops the turn nobody is left to take, which closes it.
     pub(crate) async fn begin_direct_tool(
-        &self,
+        self: &Arc<Self>,
         run: &RunContext,
         tool_name: &str,
         input: &Value,
         effect_contract: ToolEffectContract,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<DirectToolTurn> {
         let call = AgentEvent::ToolStart {
             tool_name: tool_name.to_owned(),
             tool_call_id: run.run_id.clone(),
             arguments: input.clone(),
             effect_contract,
         };
-        self.append_marked(
-            run,
-            TurnMark::Open { kind: TurnKind::Tool },
-            call_event(&run.run_id),
-            HistoryKind::ToolCall { message_id: None, call_id: run.run_id.clone(), tool_name: tool_name.to_owned() },
-            serde_json::to_value(call)?,
-            Vec::new(),
-        )
-        .await?;
-        Ok(())
+        let payload = serde_json::to_value(call)?;
+        let (context, run, tool_name) = (self.clone(), run.clone(), tool_name.to_owned());
+        let opening = tokio::spawn(async move {
+            context
+                .append_marked(
+                    &run,
+                    TurnMark::Open { kind: TurnKind::Tool },
+                    call_event(&run.run_id),
+                    HistoryKind::ToolCall { message_id: None, call_id: run.run_id.clone(), tool_name: tool_name.clone() },
+                    payload,
+                    Vec::new(),
+                )
+                .await?;
+            anyhow::Ok(DirectToolTurn { context, run, tool_name, open: true })
+        });
+        opening.await?
     }
 
-    /// Closes the operation's turn with its result, which a retry returns as is.
-    pub(crate) async fn end_direct_tool(
-        &self,
-        run: &RunContext,
-        tool_name: &str,
-        result: &ToolResult,
-    ) -> anyhow::Result<()> {
-        let status = if result.success { ConversationStatus::Completed } else { ConversationStatus::Failed };
-        let end = AgentEvent::ToolEnd {
-            tool_name: tool_name.to_owned(),
-            tool_call_id: run.run_id.clone(),
-            result: serde_json::to_string(result)?,
-            success: result.success,
-            outcome: result.outcome,
-            error: result.error.clone(),
-        };
-        self.append_marked(
-            run,
-            TurnMark::Close { outcome: turn_outcome(status, result.error.as_deref(), None, None)? },
-            result_event(&run.run_id),
-            HistoryKind::ToolResult { call_id: run.run_id.clone(), outcome: recovery::history_outcome(result.outcome) },
-            serde_json::to_value(end)?,
-            result.context_sources.clone(),
-        )
-        .await?;
+    /// Ends the turn of operation `run`, which nobody will give its result
+    /// any more, as interrupted: its call's effect is unknown. The turn ends
+    /// outside the session's own calls (its request was dropped, or a retry
+    /// found it open), so the session's watchers learn of it
+    /// (`TurnCompleted`), and an input that waits in the session's queue for
+    /// the session's open turn to end reads the session's turns again.
+    async fn interrupt_direct_tool(&self, run: &RunContext) -> anyhow::Result<()> {
+        let outcome = turn_outcome(ConversationStatus::Interrupted, Some(INTERRUPTED), None, None)?;
+        self.close_turn(run, outcome, None).await?;
+        self.announce_turn_end(
+            &run.session_id,
+            &run.run_id,
+            ConversationStatus::Interrupted,
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+            Some(INTERRUPTED.to_owned()),
+        );
         Ok(())
     }
 

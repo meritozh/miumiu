@@ -342,6 +342,22 @@ impl ContextCoordinator {
             .as_ref()
             .and_then(|r| r.completed_at_ts)
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64);
+        self.announce_turn_end(session, run_id, status, completed_at_ts, error);
+        Ok(true)
+    }
+
+    /// Tells the session's watchers that the turn of `run_id` ended outside
+    /// any live call of theirs (`TurnCompleted` among the presentations): the
+    /// session's stream forwards it, and an input waiting in the session's
+    /// queue for its open turn to end reads the session's turns again.
+    pub(super) fn announce_turn_end(
+        &self,
+        session: &str,
+        run_id: &str,
+        status: ConversationStatus,
+        completed_at_ts: u64,
+        error: Option<String>,
+    ) {
         let _ = self.presentations.send(ConversationEvent::TurnCompleted {
             session_id: session.to_owned(),
             run_id: run_id.to_owned(),
@@ -350,7 +366,6 @@ impl ContextCoordinator {
             error,
             usage: None,
         });
-        Ok(true)
     }
 
     /// How a turn the previous process left open ends, by what the ledger
