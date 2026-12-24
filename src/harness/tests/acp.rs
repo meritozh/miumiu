@@ -198,6 +198,47 @@ async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
     assert!(last.approvals.is_empty(), "the grant for the named command answered without asking: {:?}", last.approvals);
 }
 
+/// Handing a turn off from an agent that ran at a mode that lets it change
+/// things tells the successor that its effects are unknown, with what the
+/// agent reported of them: the request the owner let it make and its tool
+/// calls that may have changed something, not its reads.
+#[tokio::test]
+async fn a_handoff_from_a_writing_acp_attempt_tells_the_successor_its_effects_are_unknown() {
+    use crate::harness::ledger::{ControlAction, ControlStatus};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let agent = ScriptedAgent::new(Script::answering([]));
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the builtin's answer"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions_over(Arc::new(model.clone()), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("handed").await.unwrap();
+    let dir = f._dir.path().canonicalize().unwrap();
+    let (outside, also) = (dir.join("outside.txt"), dir.join("also-outside.txt"));
+    agent.then(Prompted::Ask(vec![
+        Asking::about("read-1", v1::ToolKind::Read, &[&outside]),
+        Asking::about("edit-1", v1::ToolKind::Edit, &[&outside]),
+        Asking::about("edit-2", v1::ToolKind::Edit, &[&also]),
+    ]));
+    let hand_off = async {
+        decides(&f, ApprovalDecision::Accept).await;
+        let (attempt, waiting) = tokio::time::timeout(std::time::Duration::from_secs(10), pending_approval(&f)).await.expect("the second edit waits for the owner");
+        assert!(waiting.description.contains("edit-2"), "{waiting:?}");
+        let action = ControlAction::Handoff { profile_id: "builtin".into(), reason: "the owner moved the edit to the builtin".into() };
+        let receipt = f.harness.control(&attempt.key, &super::control(&attempt, "hand-to-builtin", action)).await.unwrap();
+        assert_eq!(receipt.status, ControlStatus::Accepted);
+    };
+    let (ran, ()) = ask_agy_beside(&session, "edit the notes", hand_off).await;
+    ran.unwrap();
+
+    let run = f.runs.list_runs(1).unwrap().remove(0);
+    let last = f.harness.ledger().current(&run.run_id).unwrap().unwrap();
+    let first = f.harness.ledger().attempt(last.previous.as_ref().unwrap()).unwrap().unwrap();
+    assert_eq!((first.decision.selected.as_deref(), first.scope.restart.effects), (Some("agy"), AttemptEffects::MayWrite));
+    assert_eq!((last.decision.selected.as_deref(), last.phase), (Some("builtin"), AttemptPhase::Settled));
+    let sent = serde_json::to_string(&model.requests()).unwrap();
+    assert!(sent.contains("unknown: the previous attempt ran outside the daemon"), "{sent}");
+    assert!(sent.contains("approved_requests") && sent.contains("Edit edit-1 · edit"), "{sent}");
+    assert!(sent.contains("Edit edit-2") && !sent.contains("Read read-1"), "{sent}");
+}
+
 /// The owner cancelling a request cancels its attempt: the request is
 /// answered `Cancelled`, the agent's turn is cancelled, and the attempt and
 /// its turn end cancelled.

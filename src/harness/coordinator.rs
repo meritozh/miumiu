@@ -613,10 +613,7 @@ impl AttemptCoordinator {
                 *usage = Some(TokenUsage { input_tokens, output_tokens, total_tokens: input_tokens.saturating_add(output_tokens), ..Default::default() });
                 Ok(())
             }
-            DriverEvent::Activity { call } => {
-                let source = format!("tool/{}", blake3::hash(call.id.as_bytes()).to_hex());
-                self.ledger.record_event(at.key, &source, "external_tool_call", serde_json::to_value(&call)?).map(drop)
-            }
+            DriverEvent::Activity { call } => self.ledger.record_tool_call(at.key, &call),
             DriverEvent::ContextUsage { used, size } => {
                 self.ledger.record_event(at.key, "context", "context_usage", json!({ "used": used, "size": size })).map(drop)
             }

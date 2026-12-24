@@ -12,7 +12,7 @@ use miumiu_contracts::{
     harness::NativeBinding,
     permission::{EffectiveMode, RequestKind},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -156,14 +156,23 @@ pub(crate) enum DriverEvent {
 }
 
 /// A tool call of a native turn, merged from every report of it so far.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ToolActivity {
     /// The tool call's id in the native session.
     pub id: String,
+    /// The kind the native protocol names it by.
     pub kind: String,
     pub title: String,
     pub status: String,
     pub locations: Vec<PathBuf>,
+}
+
+impl ToolActivity {
+    /// Whether the call may have changed something: of any kind but the
+    /// protocol's read, search and think.
+    pub(crate) fn may_change(&self) -> bool {
+        !matches!(self.kind.as_str(), "read" | "search" | "think")
+    }
 }
 
 /// What a driver asks the owner to decide: the request `id` (unique within

@@ -4,6 +4,7 @@ mod recovery;
 pub(crate) use recovery::{LiveTurn, RunAttempt, TurnWithdrawn};
 
 use super::{
+    driver::ToolActivity,
     drivers::NativeBinding,
     round::{OwnerReport, RoundGuards},
     routing, RoutingDecision,
@@ -15,7 +16,7 @@ use mmdb::{NamespacedStateMutation, StateMutation, StateStore};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,6 +28,11 @@ const NS: &str = "runtime.harness_attempts_v1";
 const VERSION: u32 = 1;
 const MAX_FACT_BYTES: usize = 2 * 1024 * 1024;
 const LEASE_GATE: &str = "meta/lease_revision";
+/// The kind of the event that records what a native agent reported of one
+/// of its tool calls.
+const TOOL_CALL: &str = "external_tool_call";
+/// The most events one read of a run returns.
+const EVENT_PAGE: usize = 256;
 /// The most a reconciliation's evidence may say.
 pub(crate) const MAX_EVIDENCE_BYTES: usize = 8192;
 
@@ -1167,11 +1173,42 @@ impl AttemptLedger {
         })
     }
 
+    /// Records what the native agent of the attempt `key` last reported of
+    /// one of its tool calls.
+    pub(crate) fn record_tool_call(&self, key: &AttemptKey, call: &ToolActivity) -> Result<()> {
+        let source = format!("tool/{}", blake3::hash(call.id.as_bytes()).to_hex());
+        self.record_event(key, &source, TOOL_CALL, serde_json::to_value(call)?).map(drop)
+    }
+
+    /// The tool calls the native agent of the attempt `key` reported, each
+    /// as it last reported it, in the order they first appeared.
+    pub(crate) fn tool_calls(&self, key: &AttemptKey) -> Result<Vec<ToolActivity>> {
+        let (mut calls, mut seen) = (Vec::<ToolActivity>::new(), HashMap::<String, usize>::new());
+        let mut after = 0;
+        loop {
+            let page = self.events(&key.run_id, after, EVENT_PAGE)?;
+            for event in page.iter().filter(|event| event.kind == TOOL_CALL && event.key.as_ref() == Some(key)) {
+                let call: ToolActivity = serde_json::from_value(event.payload.clone())?;
+                match seen.get(&call.id) {
+                    Some(&at) => calls[at] = call,
+                    None => {
+                        seen.insert(call.id.clone(), calls.len());
+                        calls.push(call);
+                    }
+                }
+            }
+            match page.last() {
+                Some(last) if page.len() == EVENT_PAGE => after = last.cursor,
+                _ => return Ok(calls),
+            }
+        }
+    }
+
     pub fn events(&self, run_id: &str, after: u64, limit: usize) -> Result<Vec<AttemptEvent>> {
         let prefix = event_prefix(run_id);
         let cursor = format!("{prefix}{after:020}");
         self.state
-            .scan_prefix_after(NS, &prefix, Some(cursor.as_bytes()), limit.min(256))?
+            .scan_prefix_after(NS, &prefix, Some(cursor.as_bytes()), limit.min(EVENT_PAGE))?
             .into_iter()
             .map(|row| {
                 let event: AttemptEvent = serde_json::from_value(row.value)?;
