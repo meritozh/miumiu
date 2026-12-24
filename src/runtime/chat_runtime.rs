@@ -697,10 +697,15 @@ impl SessionAgent {
                     continue;
                 }
             };
+            // Subscribed before the session's turns are read: a turn that ends
+            // after the read, off this lock (a reconciliation or a retried
+            // projection closes it), wakes the wait below.
+            let mut turn_ends = runtime.context.subscribe_presentations();
+            let turn_open = !runtime.context.open_runs(&session).await?.is_empty();
             let state = runtime.store.shared_state();
             let claim = {
                 let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-                let claim = inbox::claim_turn(state, &input)?;
+                let claim = inbox::claim_turn(state, &input, turn_open)?;
                 if matches!(claim, Claim::Start(_)) {
                     *active = Some(ActiveTurn {
                         request_id: prepared.request_id.clone(),
@@ -734,6 +739,7 @@ impl SessionAgent {
                 biased;
                 _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
                 status = change.changed() => status?,
+                () = turn_ended(&mut turn_ends, &session) => {}
             }
         }
     }
@@ -885,6 +891,22 @@ impl SessionAgent {
             })
             .await
             .map(drop)
+    }
+}
+
+/// Returns once a turn of `session` ends outside the session's own calls,
+/// which the context announces (`TurnCompleted` among its presentations),
+/// or once the announcements lagged and may have held one: either way the
+/// waiter reads the session's turns again.
+async fn turn_ended(presentations: &mut broadcast::Receiver<ConversationEvent>, session: &str) {
+    loop {
+        match presentations.recv().await {
+            Ok(ConversationEvent::TurnCompleted { session_id, .. }) if session_id == session => return,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => return,
+            // The context is gone with the runtime, whose stop ends the wait.
+            Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
     }
 }
 

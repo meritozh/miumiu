@@ -334,9 +334,11 @@ pub struct SessionHarnessView {
     pub queued_request: Option<crate::harness::inbox::InputReceipt>,
     /// An attempt the owner reconciles in this session, as it answers the
     /// approvals of the session's child sessions here (`waiting_in`). One of
-    /// the session's own holds the session, so later turns are blocked until
-    /// it is reconciled; it stays named here after those turns, which
-    /// `latest` then shows.
+    /// the session's own holds the session: its turn stays open, so the
+    /// session's queue starts no later message (`queued_request` waits)
+    /// until it is reconciled. A later turn that reached the ledger anyway
+    /// is refused (`session_busy`) and becomes `latest`; this still names
+    /// the attempt the session waits on.
     #[serde(default)]
     pub awaiting_reconciliation: Option<AwaitingReconciliation>,
 }

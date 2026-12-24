@@ -718,7 +718,7 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
         default_sel.clone(),
     )
     .unwrap();
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm_inj.record).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm_inj.record, false).unwrap(), Claim::Wait));
 
     let r1 = receipt("r1", "s1", "m1", "req-1", "hello");
     let r2 = receipt("r2", "s1", "m2", "req-2", "second");
@@ -730,11 +730,17 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(inbox::replay(&env.state, "s1", "m1", "wrong-digest").is_err());
 
     let adm2 = inbox::enqueue(HumanMessageOrigin::for_test(), &env.state, InputKind::Followup, r2, p2.clone(), p2, default_sel).unwrap();
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Wait));
 
+    // The head waits while a turn is open in its session, and stays pending;
+    // a withdrawal still reads as one.
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, true).unwrap(), Claim::Wait));
+    assert_eq!(inbox::receipt(&env.state, "s1", "m1").unwrap().unwrap().delivery, Delivery::Pending);
     assert!(inbox::withdraw(&env.state, "s1", "req-1").unwrap());
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record).unwrap(), Claim::Withdrawn));
-    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record).unwrap(), Claim::Start(_)));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm1.record, true).unwrap(), Claim::Withdrawn));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Wait));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Start(_)));
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Delivered));
     assert!(!inbox::withdraw(&env.state, "s1", "req-2").unwrap());
 
     let batch = StepBatch::select(&env.state, "s1", None, 1).unwrap();
@@ -821,7 +827,7 @@ fn cross_topic_steer_is_demoted_to_followup_while_same_topic_steer_injects() {
 
     // After the active turn finishes, the demoted cross-topic steer is claimed as a standalone turn.
     assert!(matches!(
-        inbox::claim_turn(env.state.clone(), &adm_cross.record).unwrap(),
+        inbox::claim_turn(env.state.clone(), &adm_cross.record, false).unwrap(),
         Claim::Start(_)
     ));
 }
@@ -2389,6 +2395,84 @@ async fn an_attempt_left_for_reconciliation_keeps_its_lease() {
     assert_eq!(open, [attempt.key.clone()]);
     let error = f.harness.ledger().dispatch(&run_ctx("next", "unsettled"), None, decision_builtin(), scope_ws(None, true)).unwrap_err();
     assert_eq!(error.downcast_ref::<LeaseConflict>().unwrap().reason, "session_busy");
+}
+
+/// The owner's message `text`, queued in `session` as `/chat` queues it.
+fn queued_message(f: &ChatSessions, session: &str, id: &str, text: &str) -> inbox::InputEnvelope {
+    let parts = vec![ChatContentPart::text(text)];
+    let admission = ChatRequestReceipt {
+        schema_version: 1,
+        session_id: session.into(),
+        message_id: format!("msg-{id}"),
+        request_id: format!("req-{id}"),
+        run: RunContext::chat(session, &crate::features::standard_snapshot()),
+        content_digest: chat_requests::content_digest(&parts, &parts).unwrap(),
+    };
+    let state = f.context.runtime.shared_state();
+    inbox::enqueue(HumanMessageOrigin::for_test(), &state, InputKind::Followup, admission, parts.clone(), parts, Default::default()).unwrap().record
+}
+
+/// A session holds one open turn at a time, and a turn left for
+/// reconciliation holds it after its call returned: the session's queue
+/// leaves the owner's next message pending, with no run, until the owner
+/// reconciles; the turn's close then starts the message by itself. A
+/// message withdrawn while it waits ends at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_waits_for_a_turn_left_for_reconciliation() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use std::time::Duration;
+    let ending = Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() });
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept], ending }]));
+    let answer = vec![MockStreamEvent::text("the next answer"), MockStreamEvent::final_response_with_total_tokens(10)];
+    let f = sessions_with_fake(&fake, MockModel::from_stream_turns([answer])).await;
+    ask_the_fake(&f, "held", "review this change").await.unwrap_err();
+    let held = attempt_in(&f, "held");
+    assert_eq!(held.phase, AttemptPhase::NeedsReconciliation);
+    let session = f.sessions.get_session("held").await.unwrap();
+    let state = f.context.runtime.shared_state();
+    let start = |input: inbox::InputEnvelope| {
+        let session = session.clone();
+        tokio::spawn(async move {
+            let prepared = session.restore_queued(&input);
+            let change = session.subscribe_queue();
+            Box::pin(session.run_queued(prepared, input, tokio_util::sync::CancellationToken::new(), change)).await
+        })
+    };
+
+    let withdrawn = start(queued_message(&f, "held", "gone", "never mind"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!withdrawn.is_finished(), "the message waits behind the open turn");
+    assert_eq!(session.cancel_input_request("req-gone").unwrap(), "withdrawn");
+    let ended = tokio::time::timeout(Duration::from_secs(5), withdrawn).await.expect("the withdrawal ends the wait at once");
+    assert!(ended.unwrap().unwrap_err().to_string().contains("cancelled"));
+
+    let next = queued_message(&f, "held", "next", "and now?");
+    let next_run = next.admission.run.run_id.clone();
+    let waiting = start(next);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the message waits behind the open turn");
+    assert_eq!(inbox::receipt(&state, "held", "msg-next").unwrap().unwrap().delivery, Delivery::Pending);
+    assert!(f.runs.get_run(&next_run).unwrap().is_none(), "no run starts while the session's turn is open");
+    assert_eq!(f.context.open_runs("held").await.unwrap(), [held.key.run_id.clone()]);
+
+    let reconcile = ControlCommand {
+        command_id: "reconcile-held".into(),
+        control_revision: held.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "nothing was written".into(), actor: "owner".into() },
+    };
+    assert_eq!(f.harness.control(&held.key, &reconcile).await.unwrap().status, ControlStatus::Accepted);
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the reconciliation's close starts the waiting message")
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_end_of(&f.context, "held", &held.key.run_id).await, Some(mmdb::context::TurnStatus::Failed));
+    assert_eq!(turn_end_of(&f.context, "held", &next_run).await, Some(mmdb::context::TurnStatus::Completed));
+    let answered = f.context.runtime.get_conversation_turn("held", &next_run).await.unwrap().unwrap();
+    assert!(answered.items.iter().any(|item| matches!(&item.content,
+        crate::runtime::conversation::ConversationItemContent::AssistantMessage { text } if text == "the next answer")));
 }
 
 /// Stopping an attempt cancels its driver's stop, and the attempt ends as
