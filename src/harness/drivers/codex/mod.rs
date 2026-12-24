@@ -18,7 +18,7 @@ pub(crate) mod peer;
 mod tests;
 
 use super::{
-    confined::{quoting, Launch, Launched},
+    agent_process::{quoting, Launch, Launched},
     hash, NativeBinding, Stamp,
 };
 use crate::harness::{
@@ -167,7 +167,7 @@ impl CodexDriver {
     }
 
     /// Starts Codex in `workspace`, confined.
-    async fn launch(&self, workspace: &Path) -> Result<(Wire, Box<dyn super::confined::Stop>)> {
+    async fn launch(&self, workspace: &Path) -> Result<(Wire, Box<dyn super::agent_process::Stop>)> {
         let confinement: Confinement = self.sandbox.agent_confinement()?;
         let Launched { stdin, stdout, process } = self.launcher.launch(workspace, &confinement).await?;
         Ok((Wire::new(stdin, stdout), process))

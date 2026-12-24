@@ -479,7 +479,7 @@ async fn start_services<B: Bundle>(
     // Codex runs in the owner's ~/.codex (O3), or wherever CODEX_HOME says.
     let codex_command = config.codex_app_server.as_ref().and_then(|codex| codex.command.as_deref()).unwrap_or("codex");
     let codex: Arc<dyn crate::harness::HarnessDriver> = Arc::new(crate::harness::CodexDriver::new(
-        Box::new(crate::harness::ConfinedAgent::new(
+        Box::new(crate::harness::AgentProcess::new(
             codex_command,
             vec!["app-server".into(), "--stdio".into()],
             &["CODEX_HOME".into()],
@@ -495,7 +495,7 @@ async fn start_services<B: Bundle>(
         .map(|(id, _)| id.to_owned())
         .collect();
     let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
-        let launcher = crate::harness::ConfinedAgent::new(&agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
+        let launcher = crate::harness::AgentProcess::new(&agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
         Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
     });
     let drivers = crate::harness::Drivers::new(

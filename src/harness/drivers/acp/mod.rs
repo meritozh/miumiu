@@ -12,7 +12,7 @@ pub(crate) mod peer;
 mod tests;
 
 use super::{
-    confined::{quoting, Launch, Launched},
+    agent_process::{quoting, Launch, Launched},
     hash, NativeBinding, Stamp,
 };
 use crate::harness::{

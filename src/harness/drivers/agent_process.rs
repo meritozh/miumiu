@@ -59,13 +59,13 @@ pub(crate) trait Stop: Send {
 
 /// An agent the daemon starts, settled once at startup: where its command
 /// resolves (or why it does not), its arguments, and its environment.
-pub(crate) struct ConfinedAgent {
+pub(crate) struct AgentProcess {
     executable: std::result::Result<PathBuf, String>,
     args: Vec<String>,
     environment: Vec<(OsString, OsString)>,
 }
 
-impl ConfinedAgent {
+impl AgentProcess {
     /// Resolves `command`, to be started with `args`, and picks the agent's
     /// environment out of `daemon`, the daemon's own environment: the fixed
     /// variables and those named in `env`. `home` is the owner's home, whose
@@ -79,7 +79,7 @@ impl ConfinedAgent {
 }
 
 #[async_trait::async_trait]
-impl Launch for ConfinedAgent {
+impl Launch for AgentProcess {
     fn executable(&self) -> std::result::Result<&Path, &str> {
         self.executable.as_deref().map_err(String::as_str)
     }
@@ -307,7 +307,7 @@ mod tests {
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], ProcessPolicy::default()).unwrap();
         let daemon = vars(&[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "sk-secret"), ("GEMINI_PROFILE", "work")]);
-        let confined = ConfinedAgent::new(&agent.display().to_string(), Vec::new(), &["GEMINI_PROFILE".into()], daemon, None);
+        let confined = AgentProcess::new(&agent.display().to_string(), Vec::new(), &["GEMINI_PROFILE".into()], daemon, None);
 
         let Launched { mut stdin, mut stdout, process } = confined.launch(&workspace, &sandbox.agent_confinement().unwrap()).await.unwrap();
         stdin.close().await.unwrap();

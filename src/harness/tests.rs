@@ -1604,7 +1604,7 @@ fn routed_with(
 /// state under `state`.
 fn external_drivers(dir: &Path, state: std::path::PathBuf) -> Vec<Arc<dyn super::HarnessDriver>> {
     let missing = dir.join("no-codex").display().to_string();
-    let codex = super::ConfinedAgent::new(&missing, Vec::new(), &[], Vec::new(), None);
+    let codex = super::AgentProcess::new(&missing, Vec::new(), &[], Vec::new(), None);
     let sandbox = crate::tools::sandbox::Sandbox::new(dir.to_owned(), Default::default()).unwrap();
     vec![Arc::new(super::CodexDriver::new(Box::new(codex), sandbox)), Arc::new(super::ClaudeSdkDriver::new(state))]
 }

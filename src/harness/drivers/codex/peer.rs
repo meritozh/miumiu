@@ -5,7 +5,7 @@
 //! every request the driver sends is checked against the stable schema of
 //! Codex 0.179.0, as the protocol tests check its types.
 use super::protocol::tests::sent;
-use crate::harness::drivers::confined::{Launch, Launched, Stop};
+use crate::harness::drivers::agent_process::{Launch, Launched, Stop};
 use crate::tools::confinement::Confinement;
 use anyhow::Result;
 use futures::future::BoxFuture;
