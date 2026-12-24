@@ -24,24 +24,28 @@ pub(crate) enum DirectToolRecord {
     NotStarted,
     /// The operation ended; its result as recorded.
     Ended(ToolResult),
-    /// The operation id names a run of another kind in the session.
+    /// The operation id names another run in the session: one of another
+    /// kind, or a graph node's execution, whose turn is a tool's too but
+    /// runs under its graph run.
     Taken,
 }
 
 impl ContextCoordinator {
-    /// What history holds for operation `run`. The caller holds the session's
-    /// operation lock, so an operation whose turn is still open has no live
-    /// owner: whoever opened it lost its result to a crash or a failed write.
-    /// That turn ends now as interrupted, which records the call's effect as
-    /// unknown, and the operation reads as ended with that result.
+    /// What history holds for operation `run`. An operation's turn is a
+    /// tool's with no parent run; any other turn under its id is another
+    /// run's. The caller holds the session's operation lock, so an operation
+    /// whose turn is still open has no live owner: whoever opened it lost its
+    /// result to a crash or a failed write. That turn ends now as interrupted,
+    /// which records the call's effect as unknown, and the operation reads as
+    /// ended with that result.
     pub(crate) async fn direct_tool_record(&self, run: &RunContext) -> anyhow::Result<DirectToolRecord> {
         match self.turn_state(&run.session_id, &run.run_id).await? {
             None => return Ok(DirectToolRecord::NotStarted),
-            Some(TurnState::Open(open)) if open.kind == TurnKind::Tool => {
+            Some(TurnState::Open(open)) if open.kind == TurnKind::Tool && open.parent_run.is_none() => {
                 let outcome = turn_outcome(ConversationStatus::Interrupted, Some(INTERRUPTED), None, None)?;
                 self.close_turn(run, outcome, None).await?;
             }
-            Some(TurnState::Closed(closed)) if closed.kind == TurnKind::Tool => {}
+            Some(TurnState::Closed(closed)) if closed.kind == TurnKind::Tool && closed.parent_run.is_none() => {}
             Some(_) => return Ok(DirectToolRecord::Taken),
         }
         Ok(DirectToolRecord::Ended(self.recorded_result(run).await?))

@@ -3247,6 +3247,25 @@ mod tests {
         assert!(matches!(execute(other).await, Err(ApiError(StatusCode::CONFLICT, _))));
         let chat = seed_completed_chat_turn(&runtime, "main", "hello", "hi", 1).await;
         assert!(matches!(execute(request(&chat)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+
+        // A graph node's execution is a tool's turn too, under its graph run: an
+        // id that names one is refused whether the node runs or has ended, and
+        // the node's turn is left as it was.
+        let node_id = "graph-run:1:read:1";
+        let mut node = RunContext::external("main", node_id, runtime.feature_snapshot());
+        node.parent_run_id = Some("graph-run".into());
+        runtime.context.begin_node_turn(&node, "read", &json!({}), ToolEffectContract::read_only()).await.unwrap();
+        assert!(matches!(execute(request(node_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+        assert!(matches!(runtime.context.turn_state("main", node_id).await.unwrap(), Some(mmdb::context::TurnState::Open(_))));
+        let read = crate::tools::types::ToolResult {
+            context_sources: Vec::new(), success: true, output: json!({}), outcome: ToolOutcome::Succeeded, error: None,
+        };
+        runtime.context.end_node_turn(&node, "read", &read).await.unwrap();
+        assert!(matches!(execute(request(node_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+        match runtime.context.turn_state("main", node_id).await.unwrap() {
+            Some(mmdb::context::TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, mmdb::context::TurnStatus::Completed),
+            other => panic!("expected the node's turn to be closed, got {other:?}"),
+        }
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
