@@ -74,13 +74,18 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::with(ProcessPolicy::default())
+    }
+
+    /// The rig on a host whose process confinement is `processes`.
+    fn with(processes: ProcessPolicy) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (workspace, secrets) = (root.join("workspace"), root.join("secrets"));
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::create_dir_all(&secrets).unwrap();
         let protected = [ProtectedPath::new(&secrets, Protection::Credential)];
-        let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &protected, &[], ProcessPolicy::default()).unwrap();
+        let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &protected, &[], processes).unwrap();
         let codex = FakeCodex::new();
         let driver = CodexDriver::new(Box::new(codex.clone()), sandbox);
         Self { driver, codex, _dir: dir, workspace, secrets }
@@ -594,6 +599,41 @@ async fn a_turn_whose_receipt_was_lost_is_found_again_after_a_restart() {
     assert!(matches!(rig.driver.observe(&attempt).await, Some(DriverOutcome::NeedsReconciliation { .. })));
     rig.codex.serve(lists(turn_of("turn-9", "completed", "summary", vec![opening("attempt-9")])));
     assert!(rig.driver.observe(&attempt).await.is_none());
+}
+
+/// Codex runs its commands in its own sandbox, which cannot start inside
+/// MiuMiu's `sandbox-exec` (O5, design §6.10): no process the driver starts,
+/// for a probe, an attempt or a read after a restart, is under MiuMiu's
+/// profile, and Codex runs where MiuMiu could confine no process at all.
+#[tokio::test]
+async fn codex_runs_in_its_own_sandbox_not_miumius() {
+    let rig = Rig::with(ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await);
+    rig.codex.serve(|mut peer| async move {
+        peer.handshake("0.179.0").await;
+        drain(&mut peer).await;
+    });
+    let probed = rig.probe(false, at(RuntimeMode::AutoAcceptEdits), None).await;
+    assert!(probed.available, "{:?}", probed.reason);
+
+    rig.codex.serve(|mut peer| async move {
+        peer.handshake("0.179.0").await;
+        peer.start_thread(THREAD).await;
+        peer.start_turn(TURN).await;
+        complete(&mut peer, "edited").await;
+        drain(&mut peer).await;
+    });
+    let (outcome, _) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
+    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "edited"), "{outcome:?}");
+
+    rig.codex.serve(|mut peer| async move {
+        peer.handshake("0.179.0").await;
+        let list = peer.expect("thread/turns/list").await;
+        peer.reply(&list, json!({"data": [turn_of(TURN, "failed", "summary", vec![opening(ATTEMPT)])], "nextCursor": null})).await;
+        drain(&mut peer).await;
+    });
+    let observed = rig.driver.observe(&recorded(&rig, rig.binding(THREAD))).await;
+    assert!(matches!(observed, Some(DriverOutcome::Failed { .. })), "{observed:?}");
+    assert_eq!((rig.codex.launches(), rig.codex.profiled()), (3, 0));
 }
 
 /// The attempt a previous daemon dispatched to Codex in the rig's workspace

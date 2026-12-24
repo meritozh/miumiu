@@ -1,8 +1,7 @@
 //! A scripted ACP agent on an in-memory duplex, the second adapter of
 //! `Launch`: tests run attempts on the real driver and its real ACP client,
 //! with no process behind them.
-use crate::harness::drivers::agent_process::{Launch, Launched, Stop};
-use crate::tools::confinement::Confinement;
+use crate::harness::drivers::agent_process::{Containment, Launch, Launched, Stop};
 use agent_client_protocol::{self as acp, schema::ProtocolVersion, v1::schema as v1, Agent, ByteStreams};
 use anyhow::Result;
 use std::{
@@ -156,7 +155,9 @@ impl Launch for ScriptedAgent {
         Ok(&self.file)
     }
 
-    async fn launch(&self, _cwd: &Path, _confinement: &Confinement) -> Result<Launched> {
+    /// An ACP agent always runs under MiuMiu's profile (D2).
+    async fn launch(&self, _cwd: &Path, containment: Containment<'_>) -> Result<Launched> {
+        assert!(matches!(containment, Containment::Profile(_)), "an ACP agent ran outside MiuMiu's profile");
         let (client, agent) = tokio::io::duplex(1 << 16);
         let (client_reads, client_writes) = tokio::io::split(client);
         let (agent_reads, agent_writes) = tokio::io::split(agent);

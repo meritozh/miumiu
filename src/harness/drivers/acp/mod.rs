@@ -12,7 +12,7 @@ pub(crate) mod peer;
 mod tests;
 
 use super::{
-    agent_process::{quoting, Launch, Launched},
+    agent_process::{quoting, Containment, Launch, Launched},
     hash, NativeBinding, Stamp,
 };
 use crate::harness::{
@@ -170,7 +170,7 @@ impl HarnessDriver for AcpDriver {
             Ok(prepared) => prepared,
             Err(error) => return Ok(DriverOutcome::NotStarted { reason: format!("{error:#}") }),
         };
-        let Launched { stdin, stdout, process } = match self.launcher.launch(&ready.workspace, &confinement).await {
+        let Launched { stdin, stdout, process } = match self.launcher.launch(&ready.workspace, Containment::Profile(&confinement)).await {
             Ok(launched) => launched,
             Err(error) => return Ok(DriverOutcome::NotStarted { reason: format!("{error:#}") }),
         };

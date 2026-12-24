@@ -238,7 +238,8 @@ impl Sandbox {
         Ok(profile.confine(launcher, &[]))
     }
 
-    /// The confinement for an external agent process (agy, Codex): only the daemon's
+    /// The confinement for an external agent process (an ACP agent such as agy; not
+    /// Codex, whose own command sandbox cannot start inside it): only the daemon's
     /// own data is denied, so it reads neither the API keys in `config.json` nor the
     /// capabilities for the daemon's control API, while it reads its own login.
     /// Nothing but the exempt directories is opened, and the environment is empty:

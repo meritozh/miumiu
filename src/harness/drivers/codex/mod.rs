@@ -1,6 +1,9 @@
 //! Codex, driven over its own `codex app-server` protocol (design §6): one
-//! confined process per attempt in the owner's `~/.codex` (O3), speaking
-//! only the stable surface, a Codex at least `FLOOR`. Each turn carries the
+//! process per attempt in the owner's `~/.codex` (O3), speaking only the
+//! stable surface, a Codex at least `FLOOR`. Codex runs its commands in its
+//! own sandbox, which cannot start inside MiuMiu's `sandbox-exec`, so the
+//! process is not wrapped in it (O5, design §6.10): Codex reaches what the
+//! owner reaches, the daemon's data root included. Each turn carries the
 //! permissions of the attempt's mode (§3.6), and a plan attempt's thread has
 //! every MCP server off (§6.10); what Codex asks the client is answered by
 //! `permission::agent_disposition` at that mode or put to the owner
@@ -18,7 +21,7 @@ pub(crate) mod peer;
 mod tests;
 
 use super::{
-    agent_process::{quoting, Launch, Launched},
+    agent_process::{quoting, Containment, Launch, Launched},
     hash, NativeBinding, Stamp,
 };
 use crate::harness::{
@@ -26,7 +29,7 @@ use crate::harness::{
     ledger::AttemptRecord,
     permission::{Jail, ModeRow},
 };
-use crate::tools::{confinement::Confinement, sandbox::Sandbox};
+use crate::tools::sandbox::Sandbox;
 use anyhow::{ensure, Context, Result};
 use miumiu_contracts::permission::{EffectiveMode, RuntimeMode, RuntimeModes};
 use protocol::{ApprovalsReviewer, AskForApproval, InitializeResponse, SandboxMode, SandboxPolicy, TurnPolicy};
@@ -54,7 +57,7 @@ pub(crate) const TRAITS: DriverTraits = DriverTraits {
 /// What names how the driver binds an attempt, in its profile revision.
 const PROTOCOL_REV: &str = "codex-app-server-v2";
 /// The oldest Codex the driver speaks: the fixtures and the probes are of it
-/// (design §6.1, §6.8).
+/// (design §6.1, §6.8), and the owner settled on it (O7).
 const FLOOR: (u64, u64, u64) = (0, 179, 0);
 /// The longest prompt disclosed to Codex, as to every external driver.
 const PROMPT_LIMIT: usize = 512 * 1024;
@@ -131,7 +134,9 @@ struct Ready<'a> {
 
 impl CodexDriver {
     /// The driver starting Codex through `launcher` (`codex app-server
-    /// --stdio`), confined and kept out of protected directories by `sandbox`.
+    /// --stdio`) in its own sandbox, in a workspace `sandbox` does not
+    /// protect, and kept by `sandbox` from what Codex asks to touch in a
+    /// protected directory.
     pub(crate) fn new(launcher: Box<dyn Launch>, sandbox: Arc<Sandbox>) -> Self {
         Self { launcher, sandbox, verdict: Mutex::new(None) }
     }
@@ -144,7 +149,6 @@ impl CodexDriver {
         let workspace = workspace.context("Codex needs a workspace directory")?;
         let workspace = workspace.canonicalize().with_context(|| format!("the workspace {} cannot be resolved", workspace.display()))?;
         ensure!(!self.sandbox.protects(&workspace), "the workspace {} is in a protected directory", workspace.display());
-        ensure!(self.sandbox.confines_processes(), "process confinement unavailable");
         let executable = self.launcher.executable().map_err(|reason| anyhow::anyhow!("{reason}"))?;
         Ok(Ready { workspace, executable })
     }
@@ -166,10 +170,9 @@ impl CodexDriver {
         *self.verdict.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, verdict));
     }
 
-    /// Starts Codex in `workspace`, confined.
+    /// Starts Codex in `workspace`, in its own sandbox.
     async fn launch(&self, workspace: &Path) -> Result<(Wire, Box<dyn super::agent_process::Stop>)> {
-        let confinement: Confinement = self.sandbox.agent_confinement()?;
-        let Launched { stdin, stdout, process } = self.launcher.launch(workspace, &confinement).await?;
+        let Launched { stdin, stdout, process } = self.launcher.launch(workspace, Containment::OwnSandbox).await?;
         Ok((Wire::new(stdin, stdout), process))
     }
 

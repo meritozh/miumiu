@@ -1,8 +1,8 @@
 //! The process of an agent outside the daemon (an ACP agent, Codex): its
-//! executable under the external-agent sandbox profile, given only the
-//! environment it needs, in a process group of its own that is stopped and
-//! reaped once its connection ends. `Launch` is the seam its drivers start
-//! it through, so their tests start a scripted peer instead.
+//! executable, given only the environment it needs, in a process group of
+//! its own that is stopped and reaped once its connection ends, and
+//! contained as its driver says (`Containment`). `Launch` is the seam its
+//! drivers start it through, so their tests start a scripted peer instead.
 use super::DriverOutcome;
 use crate::tools::confinement::Confinement;
 use anyhow::{anyhow, Context, Result};
@@ -31,14 +31,29 @@ const STDERR_TAIL: usize = 16 * 1024;
 /// How much of the agent's stderr a failure's reason quotes: the end of it.
 const QUOTED_STDERR: usize = 512;
 
-/// Starts an agent for one connection: the confined process in the daemon, a
+/// What holds an agent's process besides its process group and the
+/// environment it is given.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Containment<'a> {
+    /// MiuMiu's profile for external agents (D2): the daemon's data root is
+    /// out of its reach.
+    Profile(&'a Confinement),
+    /// Nothing of MiuMiu's: the agent runs its commands in a sandbox of its
+    /// own, which cannot start inside `sandbox-exec` (Codex, O5, design
+    /// §6.10). The agent reaches what the owner reaches, the daemon's data
+    /// root included.
+    OwnSandbox,
+}
+
+/// Starts an agent for one connection: the agent's process in the daemon, a
 /// scripted peer in the tests.
 #[async_trait::async_trait]
 pub(crate) trait Launch: Send + Sync {
     /// The executable the agent starts from, or why it has none.
     fn executable(&self) -> std::result::Result<&Path, &str>;
-    /// Starts the agent with `cwd` as its working directory, under `confinement`.
-    async fn launch(&self, cwd: &Path, confinement: &Confinement) -> Result<Launched>;
+    /// Starts the agent with `cwd` as its working directory, held by
+    /// `containment`.
+    async fn launch(&self, cwd: &Path, containment: Containment<'_>) -> Result<Launched>;
 }
 
 /// A started agent: what the client writes to it and reads from it, and the
@@ -84,9 +99,18 @@ impl Launch for AgentProcess {
         self.executable.as_deref().map_err(String::as_str)
     }
 
-    async fn launch(&self, cwd: &Path, confinement: &Confinement) -> Result<Launched> {
+    async fn launch(&self, cwd: &Path, containment: Containment<'_>) -> Result<Launched> {
         let executable = self.executable().map_err(|reason| anyhow!("{reason}"))?;
-        let mut command = confinement.command(executable);
+        // Either way the agent gets nothing of the daemon's environment but
+        // its own variables.
+        let mut command = match containment {
+            Containment::Profile(confinement) => confinement.command(executable),
+            Containment::OwnSandbox => {
+                let mut bare = tokio::process::Command::new(executable);
+                bare.env_clear();
+                bare
+            }
+        };
         command
             .args(&self.args)
             .envs(self.environment.iter().map(|(name, value)| (name, value)))
@@ -96,12 +120,12 @@ impl Launch for AgentProcess {
             .stderr(Stdio::piped());
         let mut wrapped = CommandWrap::from(command);
         wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
-        let mut child = wrapped.spawn().context("cannot start the ACP agent")?;
+        let mut child = wrapped.spawn().context("cannot start the agent")?;
         let (stdin, stdout, stderr) = (child.stdin().take(), child.stdout().take(), child.stderr().take());
         let mut running = Running { child, reaped: false, tail: Arc::default(), drain: None };
         let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
             Box::new(running).stop().await;
-            anyhow::bail!("the ACP agent's pipes are missing");
+            anyhow::bail!("the agent's pipes are missing");
         };
         running.drain = Some(tokio::spawn(keep_tail(stderr, running.tail.clone())));
         Ok(Launched { stdin: Box::new(stdin.compat_write()), stdout: Box::new(stdout.compat()), process: Box::new(running) })
@@ -240,7 +264,7 @@ pub(super) fn quoting(outcome: DriverOutcome, stderr: &str) -> DriverOutcome {
 mod tests {
     use super::*;
     use crate::tools::{
-        confinement::ProcessPolicy,
+        confinement::{ProcessPolicy, SANDBOX_EXEC},
         sandbox::{ProtectedPath, Protection, Sandbox},
     };
     use futures::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -283,11 +307,16 @@ mod tests {
         assert_eq!(already, vars(&[("HOME", "/owner"), ("PATH", "/usr/bin:/bin"), ("LANG", "C")]));
     }
 
-    /// Under the real `sandbox-exec`: the agent sees only the variables it is
-    /// given, cannot read the daemon's data, and once its stdin closes its whole
-    /// process group is gone, a child it left running included.
+    /// Under the real `sandbox-exec`, in either containment: the agent sees
+    /// only the variables it is given, and once its stdin closes its whole
+    /// process group is gone, a child it left running included. Under
+    /// MiuMiu's profile it cannot read the daemon's data, nor start a sandbox
+    /// of its own that denies by default (Codex's command sandbox is one: it
+    /// fails with "sandbox_apply: Operation not permitted", design §1.9); in
+    /// its own sandbox it can start one, and reads the daemon's data (the
+    /// price the owner accepted, O5).
     #[tokio::test]
-    async fn a_confined_agent_sees_only_its_environment_and_its_group_is_reaped() {
+    async fn an_agent_sees_only_its_environment_and_its_group_is_reaped() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let (data, workspace, home) = (root.join("data"), root.join("workspace"), root.join("home"));
@@ -296,36 +325,47 @@ mod tests {
         }
         std::fs::write(data.join("config.json"), "the daemon's secret").unwrap();
         let agent = home.join("agent");
-        // Prints its environment and what it read of the data root, leaves a
-        // sleeping child behind (off its stdout, which would stay open), and
-        // exits once its stdin closes.
-        std::fs::write(
-            &agent,
-            format!("#!/bin/sh\nsleep 300 >/dev/null 2>&1 &\necho \"child $!\"\nenv\ncat {} 2>&1 || echo refused\ncat >/dev/null\n", data.join("config.json").display()),
-        )
-        .unwrap();
+        // Prints its environment, what it read of the data root and what a
+        // deny-by-default sandbox of its own ran, leaves a sleeping child
+        // behind (off its stdout, which would stay open), and exits once its
+        // stdin closes.
+        let own_sandbox = format!("{SANDBOX_EXEC} -p '(version 1)(deny default)(allow process-exec)(allow file-read*)' /bin/echo nested-ok 2>&1");
+        let script = format!(
+            "#!/bin/sh\nsleep 300 >/dev/null 2>&1 &\necho \"child $!\"\nenv\ncat {} 2>&1 || echo refused\n{own_sandbox}\ncat >/dev/null\n",
+            data.join("config.json").display()
+        );
+        std::fs::write(&agent, script).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], ProcessPolicy::default()).unwrap();
         let daemon = vars(&[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "sk-secret"), ("GEMINI_PROFILE", "work")]);
-        let confined = AgentProcess::new(&agent.display().to_string(), Vec::new(), &["GEMINI_PROFILE".into()], daemon, None);
+        let launcher = AgentProcess::new(&agent.display().to_string(), Vec::new(), &["GEMINI_PROFILE".into()], daemon, None);
+        let profile = sandbox.agent_confinement().unwrap();
 
-        let Launched { mut stdin, mut stdout, process } = confined.launch(&workspace, &sandbox.agent_confinement().unwrap()).await.unwrap();
-        stdin.close().await.unwrap();
-        drop(stdin);
-        let mut printed = String::new();
-        stdout.read_to_string(&mut printed).await.unwrap();
-        process.stop().await;
+        for (containment, confined) in [(Containment::Profile(&profile), true), (Containment::OwnSandbox, false)] {
+            let Launched { mut stdin, mut stdout, process } = launcher.launch(&workspace, containment).await.unwrap();
+            stdin.close().await.unwrap();
+            drop(stdin);
+            let mut printed = String::new();
+            stdout.read_to_string(&mut printed).await.unwrap();
+            process.stop().await;
 
-        assert!(printed.contains("GEMINI_PROFILE=work") && printed.contains(&format!("PATH=/usr/bin:/bin:{}", home.display())), "{printed}");
-        assert!(!printed.contains("sk-secret") && !printed.contains("OPENAI_API_KEY"), "{printed}");
-        assert!(!printed.contains("the daemon's secret") && printed.contains("refused"), "{printed}");
-        // Killed with its group, the child is reaped by whoever adopted it.
-        let child: i32 = printed.lines().find_map(|line| line.strip_prefix("child ")).unwrap().parse().unwrap();
-        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(child), None).is_ok();
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while alive() && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(printed.contains("GEMINI_PROFILE=work") && printed.contains(&format!("PATH=/usr/bin:/bin:{}", home.display())), "{printed}");
+            assert!(!printed.contains("sk-secret") && !printed.contains("OPENAI_API_KEY"), "{printed}");
+            match confined {
+                true => {
+                    assert!(!printed.contains("the daemon's secret") && printed.contains("refused"), "{printed}");
+                    assert!(!printed.contains("nested-ok") && printed.contains("sandbox_apply: Operation not permitted"), "{printed}");
+                }
+                false => assert!(printed.contains("the daemon's secret") && printed.contains("nested-ok"), "{printed}"),
+            }
+            // Killed with its group, the child is reaped by whoever adopted it.
+            let child: i32 = printed.lines().find_map(|line| line.strip_prefix("child ")).unwrap().parse().unwrap();
+            let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(child), None).is_ok();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while alive() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(!alive(), "the agent's child {child} outlived its group");
         }
-        assert!(!alive(), "the agent's child {child} outlived its group");
     }
 }

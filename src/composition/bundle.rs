@@ -476,7 +476,8 @@ async fn start_services<B: Bundle>(
     let state_dir = PathBuf::from(&paths.state_dir);
     let daemon_environment: Vec<_> = std::env::vars_os().collect();
     let home = dirs::home_dir();
-    // Codex runs in the owner's ~/.codex (O3), or wherever CODEX_HOME says.
+    // Codex runs in the owner's ~/.codex (O3), or wherever CODEX_HOME says,
+    // in its own command sandbox rather than MiuMiu's (O5).
     let codex_command = config.codex_app_server.as_ref().and_then(|codex| codex.command.as_deref()).unwrap_or("codex");
     let codex: Arc<dyn crate::harness::HarnessDriver> = Arc::new(crate::harness::CodexDriver::new(
         Box::new(crate::harness::AgentProcess::new(
@@ -837,7 +838,8 @@ fn start_memory_upkeep(
 
 /// Probes `sandbox-exec` once. When it does not work nothing that runs confined
 /// runs at all: no shell is registered, and skill scripts, coding Work shells and
-/// external agents refuse with "process confinement unavailable".
+/// ACP agents refuse with "process confinement unavailable". Codex does not run
+/// confined (its own sandbox is its own concern).
 async fn process_policy(config: &AppConfig) -> crate::tools::confinement::ProcessPolicy {
     use crate::tools::confinement::{shell_environment, ProcessPolicy, SANDBOX_EXEC};
     let environment = shell_environment(std::env::vars_os(), &config.shell_env);
@@ -845,7 +847,7 @@ async fn process_policy(config: &AppConfig) -> crate::tools::confinement::Proces
     if !policy.confines() {
         tracing::warn!(
             launcher = SANDBOX_EXEC,
-            "process confinement unavailable: no shell is offered, and skill scripts, coding Works and external agents refuse to run"
+            "process confinement unavailable: no shell is offered, and skill scripts, coding Works and ACP agents refuse to run"
         );
     }
     policy
@@ -853,11 +855,11 @@ async fn process_policy(config: &AppConfig) -> crate::tools::confinement::Proces
 
 /// Paths no file tool may read or write, wherever the workspace is: the daemon's
 /// whole data root and common credential stores in the owner's `home`. A shell is
-/// kept out of them too, except that it may read `~/.ssh` (SSH Git); an external
-/// agent only out of the daemon's own. The data root is protected as a whole, not
-/// by its known entries, so what nobody listed is denied too: the config staged
-/// with its API keys before its rename, backups older versions left, the desktop's
-/// log and data.
+/// kept out of them too, except that it may read `~/.ssh` (SSH Git); an ACP agent
+/// only out of the daemon's own, and Codex's process out of none. The data root is
+/// protected as a whole, not by its known entries, so what nobody listed is denied
+/// too: the config staged with its API keys before its rename, backups older
+/// versions left, the desktop's log and data.
 fn protected_paths(paths: &RuntimePaths, home: Option<&Path>) -> Vec<ProtectedPath> {
     let mut protected = vec![ProtectedPath::new(&paths.root, Protection::DaemonOwned)];
     if let Some(home) = home {

@@ -79,7 +79,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 - `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
 - `maxRuntimeMode`（默认 `full-access`，可取 `approval-required`、`auto-accept-edits`、`auto`）是任何 harness 尝试的运行模式上限：要求更宽模式的轮次与 Work 回合被拒绝，没有要求的降到它；每次派发都按当前的值重新检查。
 - `shellEnv`（默认空）列出 shell 另外从 daemon 继承的环境变量名，例如 `["GITHUB_TOKEN"]`；每项必须是变量名（字母、数字与 `_`，不以数字开头），加载配置时校验，修改后需重启 daemon。除此之外 shell 只继承 `HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`LANG`、`LC_*`、`TERM`、`TMPDIR` 与 `SSH_AUTH_SOCK`。shell 以登录 shell（`/bin/sh -lc`）运行，你的 profile 文件里导出的变量不受这份名单限制。
-- `codexAppServer`（默认没有）打开 Codex harness：有这一项（哪怕是 `{}`）Codex 才参加路由，`command` 是 `codex` 可执行文件的绝对路径或名字（缺省为 `codex`，查找顺序同 `acpAgents` 的 `command`，启动时找一次），修改后需重启 daemon。Codex 以 `codex app-server --stdio` 运行，用你平常的 `~/.codex`（`CODEX_HOME` 照样透传），要求 0.179.0 或更新。
+- `codexAppServer`（默认没有）打开 Codex harness：有这一项（哪怕是 `{}`）Codex 才参加路由，`command` 是 `codex` 可执行文件的绝对路径或名字（缺省为 `codex`，查找顺序同 `acpAgents` 的 `command`，启动时找一次），修改后需重启 daemon。Codex 以 `codex app-server --stdio` 运行，用你平常的 `~/.codex`（`CODEX_HOME` 照样透传），要求 0.179.0 或更新；它用自己的命令沙箱，不在 MiuMiu 的 `sandbox-exec` 下运行，读得到这个数据目录（见 [harness 与模型](harnesses-and-models.md)）。
 - `claudeCode.enabled`（默认 `true`）为 `false` 时关掉 Claude Code harness；为 `true` 时它在找得到 SDK、Node.js 与 `ANTHROPIC_API_KEY` 时可用，与以前一样。
 - `disabledHarnesses` 已不再读取：写了 harness 名字的列表在加载配置时报错并指明替代写法（Codex 不写 `codexAppServer` 就是关着，Claude Code 用 `claudeCode.enabled: false`，ACP agent 去掉它的条目）；空列表照常加载，启动时记一条警告，可以删掉。
 - `acpAgents`（默认空）按 harness id 列出以 ACP 驱动的外部 agent，每个条目注册一个同名的 harness，修改后需重启 daemon。例如 Antigravity：

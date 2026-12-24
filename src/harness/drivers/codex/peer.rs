@@ -5,8 +5,7 @@
 //! every request the driver sends is checked against the stable schema of
 //! Codex 0.179.0, as the protocol tests check its types.
 use super::protocol::tests::sent;
-use crate::harness::drivers::agent_process::{Launch, Launched, Stop};
-use crate::tools::confinement::Confinement;
+use crate::harness::drivers::agent_process::{Containment, Launch, Launched, Stop};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use serde_json::{json, Value};
@@ -29,8 +28,9 @@ pub(crate) struct FakeCodex {
     _dir: Arc<tempfile::TempDir>,
     file: PathBuf,
     scripts: Arc<Mutex<VecDeque<Script>>>,
-    /// The working directory of each connection, in order.
-    pub launched: Arc<Mutex<Vec<PathBuf>>>,
+    /// The working directory of each connection, in order, and whether it
+    /// was started under MiuMiu's profile.
+    pub launched: Arc<Mutex<Vec<(PathBuf, bool)>>>,
 }
 
 impl FakeCodex {
@@ -59,6 +59,11 @@ impl FakeCodex {
     pub(crate) fn launches(&self) -> usize {
         self.launched.lock().unwrap().len()
     }
+
+    /// How many of them the driver started under MiuMiu's profile.
+    pub(crate) fn profiled(&self) -> usize {
+        self.launched.lock().unwrap().iter().filter(|(_, profiled)| *profiled).count()
+    }
 }
 
 #[async_trait::async_trait]
@@ -67,8 +72,8 @@ impl Launch for FakeCodex {
         Ok(&self.file)
     }
 
-    async fn launch(&self, cwd: &Path, _confinement: &Confinement) -> Result<Launched> {
-        self.launched.lock().unwrap().push(cwd.to_owned());
+    async fn launch(&self, cwd: &Path, containment: Containment<'_>) -> Result<Launched> {
+        self.launched.lock().unwrap().push((cwd.to_owned(), matches!(containment, Containment::Profile(_))));
         let script = self.scripts.lock().unwrap().pop_front().expect("the test queued a script for this connection");
         let (client, codex) = tokio::io::duplex(1 << 20);
         let (client_reads, client_writes) = tokio::io::split(client);
