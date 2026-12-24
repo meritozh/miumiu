@@ -276,12 +276,15 @@ fn codex_requests_are_dispatched_by_method() {
         turn_id: TURN.into(),
         item_id: "item-1".into(),
         approval_id: None,
+        kind: CommandApprovalKind::Command,
         command: Some("cargo test".into()),
         cwd: Some(PROJECT.into()),
         reason: Some("needs the network".into()),
+        network_approval_context: None,
     };
     assert!(matches!(&command, ServerRequest::CommandApproval(got) if *got == expected), "{command:?}");
     assert_eq!(command.refusal(), None);
+    // Without a kind, Codex asks to run the command.
     let retry = requested(&id, "item/commandExecution/requestApproval", "CommandExecutionRequestApprovalParams", json!({
         "threadId": THREAD, "turnId": TURN, "itemId": "item-1", "approvalId": "retry-1", "startedAtMs": started,
     }));
@@ -383,6 +386,57 @@ fn codex_requests_are_dispatched_by_method() {
     assert_eq!(refusal.code, -32602);
     assert!(refusal.message.contains("threadId"), "{}", refusal.message);
     sent("JSONRPCErrorError", &refuse(&RequestId::Number(16), &refusal)["error"]);
+}
+
+/// Approvals of one command in one directory differ in what they are about:
+/// running it, writing to its stdin, or its reaching a host. What MiuMiu
+/// cannot tell reads as `Unknown`; what does not fit is refused, never read
+/// as running the command or as reaching no host.
+#[test]
+fn a_command_approval_says_what_it_is_about() {
+    let id = RequestId::Number(21);
+    let with = |extra: Value| {
+        let mut params = json!({"threadId": THREAD, "turnId": TURN, "itemId": "item-6", "command": "npm install", "cwd": PROJECT, "startedAtMs": 1798118887090_i64});
+        params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        params
+    };
+    let approval = |params: Value| match requested(&id, "item/commandExecution/requestApproval", "CommandExecutionRequestApprovalParams", params) {
+        ServerRequest::CommandApproval(approval) => approval,
+        other => panic!("{other:?}"),
+    };
+
+    let run = approval(with(json!({"kind": "command"})));
+    assert_eq!((run.kind, &run.network_approval_context), (CommandApprovalKind::Command, &None));
+    let stdin = approval(with(json!({"kind": "writeStdin", "approvalId": "stdin-1"})));
+    assert_eq!(stdin, CommandApproval { kind: CommandApprovalKind::WriteStdin, approval_id: Some("stdin-1".into()), ..run.clone() });
+    let host = NetworkApprovalContext { host: "registry.npmjs.org".into(), protocol: NetworkProtocol::Https };
+    let network = approval(with(json!({"kind": "command", "networkApprovalContext": {"host": "registry.npmjs.org", "protocol": "https"}})));
+    assert_eq!(network, CommandApproval { network_approval_context: Some(host), ..run.clone() });
+    for (wire, read) in [("http", NetworkProtocol::Http), ("socks5Tcp", NetworkProtocol::Socks5Tcp), ("socks5Udp", NetworkProtocol::Socks5Udp)] {
+        let context = approval(with(json!({"networkApprovalContext": {"host": "proxy.example", "protocol": wire}}))).network_approval_context;
+        assert_eq!(context.map(|c| c.protocol), Some(read), "{wire}");
+    }
+    assert_eq!(approval(with(json!({"kind": "humanCommand"}))).kind, CommandApprovalKind::Unknown);
+
+    // Values the schema does not list, so not checked against it.
+    let unchecked = |params: Value| match decode(json!({"id": 22, "method": "item/commandExecution/requestApproval", "params": params})) {
+        Incoming::Request { request, .. } => request,
+        other => panic!("{other:?}"),
+    };
+    let later = unchecked(with(json!({"kind": "launchRocket", "networkApprovalContext": {"host": "relay.example", "protocol": "quic"}})));
+    let ServerRequest::CommandApproval(later) = later else { panic!("{later:?}") };
+    assert_eq!((later.kind, later.network_approval_context.map(|c| c.protocol)), (CommandApprovalKind::Unknown, Some(NetworkProtocol::Unknown)));
+
+    for extra in [
+        json!({"kind": 3}),
+        json!({"kind": null}),
+        json!({"networkApprovalContext": {"protocol": "https"}}),
+        json!({"networkApprovalContext": "registry.npmjs.org"}),
+    ] {
+        let request = unchecked(with(extra.clone()));
+        assert!(matches!(&request, ServerRequest::Malformed { .. }), "{extra}: {request:?}");
+        assert_eq!(request.refusal().map(|e| e.code), Some(-32602), "{extra}");
+    }
 }
 
 /// Decodes `params` as Codex's notification `method`, sent with the

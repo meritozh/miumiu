@@ -161,8 +161,11 @@ impl ServerRequest {
     }
 }
 
-/// Codex asks before running a command, or before letting a sandboxed one
-/// out of its sandbox (network access, an escalation).
+/// Codex asks before running a command, before sending input to one it
+/// runs, or before letting a sandboxed one out of its sandbox (to reach a
+/// host, an escalation). The command and its directory do not tell these
+/// apart; `kind` and `network_approval_context` do, so a consent to running
+/// `npm install` need not cover its stdin or the hosts it reaches.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CommandApproval {
@@ -170,15 +173,58 @@ pub(crate) struct CommandApproval {
     pub turn_id: String,
     pub item_id: String,
     /// Tells apart several approvals of one item (a sandbox retry, each
-    /// subcommand); null for the first.
+    /// subcommand, input to it); null for the first.
     #[serde(default)]
     pub approval_id: Option<String>,
+    /// What is under review; a Codex that does not say asks to run the
+    /// command.
+    #[serde(default)]
+    pub kind: CommandApprovalKind,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The host the command would reach, when that is what Codex asks.
+    #[serde(default)]
+    pub network_approval_context: Option<NetworkApprovalContext>,
+}
+
+/// What a command approval is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CommandApprovalKind {
+    /// Running the command.
+    #[default]
+    Command,
+    /// Sending input to a command already running.
+    WriteStdin,
+    /// What MiuMiu cannot tell, which no consent for the session covers.
+    /// `humanCommand`, a checkpoint that wants a fresh decision each time,
+    /// reads as this: Codex sends it only to a client that declares
+    /// `requiredHumanApproval`, which needs `experimentalApi`.
+    #[serde(other)]
+    Unknown,
+}
+
+/// A host a sandboxed command would reach.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct NetworkApprovalContext {
+    pub host: String,
+    pub protocol: NetworkProtocol,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum NetworkProtocol {
+    Http,
+    Https,
+    Socks5Tcp,
+    Socks5Udp,
+    /// No consent for the session covers it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Codex asks before applying the changes of a `fileChange` item, which its
