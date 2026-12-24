@@ -1287,8 +1287,9 @@ mod b1 {
     /// the attempt did record (as the gate records it before the edit runs)
     /// stays in doubt. Either way, once the owner reconciles the round's
     /// attempt, Work settles the round needing recovery for unknown effects
-    /// (the call has no result) and asks nothing a resume could clear: a
-    /// known limit, the same with the step in doubt as without.
+    /// (the call has no result) with no question to answer, and neither
+    /// Resume nor Retry clears it: a known limit, the same with the step in
+    /// doubt as without.
     #[cfg(feature = "feature-work-graph")]
     #[tokio::test]
     async fn a_graph_step_waiting_for_approval_at_a_restart_made_no_effect() {
@@ -1362,6 +1363,13 @@ mod b1 {
             let settled = f.view(binding.work_id);
             assert_eq!((settled.phase, settled.attention, settled.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "passed_gate: {passed_gate}");
             assert!(settled.recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", settled.recovery);
+            let rt = runtime(&f);
+            for action in [WorkUserAction::Resume, WorkUserAction::Retry] {
+                super::command(&rt, &f, binding.work_id, action.clone());
+                let after = f.view(binding.work_id);
+                assert_eq!((after.phase, after.attention, after.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "{action:?}, passed_gate: {passed_gate}");
+                assert!(after.recovery.contains(&RecoveryReason::UnknownEffects), "{action:?}: {:?}", after.recovery);
+            }
         }
     }
 
