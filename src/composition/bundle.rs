@@ -467,9 +467,18 @@ async fn start_services<B: Bundle>(
 
 
     let budget = &config.agents.run_budget;
-    // The harness drivers this daemon was built with: the builtin, and the
-    // external reviewers `disabledHarnesses` may turn off.
+    // The harness drivers this daemon was built with: the builtin, the
+    // external reviewers `disabledHarnesses` may turn off, and an ACP driver
+    // for each `acpAgents` entry (the config refuses one that
+    // `disabledHarnesses` names). An agent's command resolves, and what it
+    // inherits of the daemon's environment is picked, once, here.
     let state_dir = PathBuf::from(&paths.state_dir);
+    let daemon_environment: Vec<_> = std::env::vars_os().collect();
+    let home = dirs::home_dir();
+    let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
+        let launcher = crate::harness::ConfinedAgent::new(agent, daemon_environment.clone(), home.as_deref());
+        Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
+    });
     let drivers = crate::harness::Drivers::new(
         Arc::new(crate::harness::BuiltinDriver::new(
             ledger.clone(),
@@ -480,7 +489,9 @@ async fn start_services<B: Bundle>(
             Arc::new(crate::harness::CodexDriver::new(state_dir.clone(), crate::harness::CodexInstall::host()))
                 as Arc<dyn crate::harness::HarnessDriver>,
             Arc::new(crate::harness::ClaudeSdkDriver::new(state_dir)),
-        ],
+        ]
+        .into_iter()
+        .chain(acp_agents),
         &config.disabled_harnesses,
     )?;
     let harness = crate::harness::AttemptCoordinator::new(
@@ -499,6 +510,11 @@ async fn start_services<B: Bundle>(
         agents.default_features().as_ref().clone(),
         config.harness_advisor,
     );
+    // Saving a custom profile refuses a driver's id, but one saved before an
+    // ACP agent took that id would be routed as the agent.
+    if let Some(taken) = harness.profiles()?.into_iter().find(|profile| config.acp_agents.contains_key(&profile.id)) {
+        anyhow::bail!("acpAgents.{0} takes the id of the saved harness profile {0}; give the agent another id", taken.id);
+    }
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 

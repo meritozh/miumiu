@@ -139,6 +139,12 @@ impl Sandbox {
         &self.root
     }
 
+    /// Whether the canonical `path` is protected, as `jail` decides it: an
+    /// external agent may not take it as its working directory either.
+    pub fn protects(&self, path: &Path) -> bool {
+        self.policy.protects(path)
+    }
+
     pub fn open_regular(&self, resolved: &Path) -> anyhow::Result<std::fs::File> {
         crate::rooted_file::open_regular(&self.directory, resolved.strip_prefix(&self.root)?)
     }

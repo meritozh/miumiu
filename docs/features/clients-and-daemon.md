@@ -61,6 +61,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   "disabledHarnesses": [],
   "maxRuntimeMode": "full-access",
   "shellEnv": [],
+  "acpAgents": {},
   "shadowPlannerEnabled": false,
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
@@ -77,6 +78,23 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 - `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
 - `maxRuntimeMode`（默认 `full-access`，可取 `approval-required`、`auto-accept-edits`、`auto`）是任何 harness 尝试的运行模式上限：要求更宽模式的轮次与 Work 回合被拒绝，没有要求的降到它；每次派发都按当前的值重新检查。
 - `shellEnv`（默认空）列出 shell 另外从 daemon 继承的环境变量名，例如 `["GITHUB_TOKEN"]`；每项必须是变量名（字母、数字与 `_`，不以数字开头），加载配置时校验，修改后需重启 daemon。除此之外 shell 只继承 `HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`LANG`、`LC_*`、`TERM`、`TMPDIR` 与 `SSH_AUTH_SOCK`。shell 以登录 shell（`/bin/sh -lc`）运行，你的 profile 文件里导出的变量不受这份名单限制。
+- `acpAgents`（默认空）按 harness id 列出以 ACP 驱动的外部 agent，每个条目注册一个同名的 harness，修改后需重启 daemon。例如 Antigravity：
+
+  ```json
+  "acpAgents": {
+    "agy": {
+      "command": "agy",
+      "args": ["acp", "--disable-telemetry"],
+      "modes": { "plan": "plan", "approval-required": "default", "auto-accept-edits": "default", "auto": "auto", "full-access": "auto" }
+    }
+  }
+  ```
+
+  - id 与自定义 profile 的 id 同样只用小写字母、数字与 `-`，不能是 `builtin`、`codex`、`claude-code`，也不能是已保存的自定义 profile 的 id（daemon 启动时报错）。`disabledHarnesses` 不作用于 ACP agent，写进去会在加载配置时报错：去掉条目就是关掉它。
+  - `command` 是绝对路径，或在 daemon 的 `PATH`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 里找的名字，启动时找一次；找不到时 harness 仍然列出，候选写明原因。`args` 是参数。
+  - agent 进程只继承 `HOME`、`PATH`（再加上命令所在的目录）、`LANG`、`TMPDIR`、`USER`、`LOGNAME`、`SHELL`，以及 `env` 列出的变量名。
+  - `model`（可选）是 agent 的模型选项要设的值，agent 不提供这个值时尝试不运行。
+  - `modes` 必填，把 MiuMiu 的模式对应到 agent 的会话模式 id，至少写一项。现在只用 `plan` 那一项：尝试总在它下面运行，条目没有 `plan` 时这个 agent 不可用。
 - `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
   - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；

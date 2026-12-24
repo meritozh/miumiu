@@ -105,6 +105,11 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 # Embedded state and agent memory
 mmdb = { workspace = true }
 
+# ACP: the client side of the Agent Client Protocol, and the process group an
+# agent runs in. rmcp still brings process-wrap 9; the two merge when rmcp moves.
+agent-client-protocol = { version = "=5.9.0", default-features = false }
+process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
+
 # MCP
 rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 # rmcp 1.8 uses reqwest 0.13 for Streamable HTTP. Keep it explicitly aliased
@@ -145,7 +150,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Streaming
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["rt"] }
+tokio-util = { version = "0.7", features = ["rt", "compat"] }
 
 # Utilities
 dirs = "6"

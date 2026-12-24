@@ -115,7 +115,7 @@ pub(crate) enum DriverInput<'a> {
 pub(crate) enum DriverEvent {
     /// The native turn the attempt runs as.
     Accepted { binding: NativeBinding },
-    /// The answer's text so far, for the turn's live preview.
+    /// More of the answer's text, added to the turn's live preview.
     Draft { text: String },
     /// The tokens the attempt used so far.
     Usage { input_tokens: u64, output_tokens: u64 },

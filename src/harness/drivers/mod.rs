@@ -1,12 +1,18 @@
-//! The two pinned-checkout reviewers, Codex and the Claude SDK, operate only
-//! on host-projected Git blobs and bounded input. Each native session has a
-//! private state directory under the owning daemon.
+//! The drivers of processes outside the daemon. The two pinned-checkout
+//! reviewers, Codex and the Claude SDK, operate only on host-projected Git
+//! blobs and bounded input; each native session has a private state
+//! directory under the owning daemon. ACP agents (`acp`) work in the turn's
+//! workspace under the external-agent sandbox profile.
+mod acp;
 mod claude;
 mod codex;
 mod process;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use acp::{AcpDriver, ConfinedAgent};
+#[cfg(test)]
+pub(crate) use acp::peer as acp_peer;
 pub(crate) use claude::ClaudeSdkDriver;
 pub(crate) use codex::{CodexDriver, CodexInstall};
 

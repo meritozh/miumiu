@@ -1,0 +1,284 @@
+//! An ACP agent's process: the configured executable under the external-agent
+//! sandbox profile, given only the environment it needs, in a process group of
+//! its own that is stopped and reaped once its connection ends.
+use super::{Launch, Launched, Stop};
+use crate::tools::confinement::Confinement;
+use anyhow::{anyhow, Context, Result};
+use plugin_config::AcpAgentConfig;
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop, ProcessGroup};
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::io::AsyncReadExt;
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+/// What an agent always inherits from the daemon, besides what its entry's
+/// `env` names: where it finds its own data and tools, and its locale. The
+/// directory its executable is in joins `PATH`.
+const AGENT_ENV: [&str; 7] = ["HOME", "PATH", "LANG", "TMPDIR", "USER", "LOGNAME", "SHELL"];
+/// How long an agent whose stdin closed has to exit before its group is killed.
+const EXIT_GRACE: Duration = Duration::from_secs(3);
+/// How long reaping a killed group may take.
+const REAP_LIMIT: Duration = Duration::from_secs(5);
+/// How much of what the agent writes to stderr is kept: the end of it.
+const STDERR_TAIL: usize = 16 * 1024;
+
+/// The agent an `acpAgents` entry starts, settled once at startup: where its
+/// command resolves (or why it does not), its arguments, and its environment.
+pub(crate) struct ConfinedAgent {
+    executable: std::result::Result<PathBuf, String>,
+    args: Vec<String>,
+    environment: Vec<(OsString, OsString)>,
+}
+
+impl ConfinedAgent {
+    /// Resolves `config.command` and picks the agent's environment out of
+    /// `daemon`, the daemon's own environment; `home` is the owner's home,
+    /// whose `.local/bin` is searched after `PATH`.
+    pub(crate) fn new(config: &AcpAgentConfig, daemon: Vec<(OsString, OsString)>, home: Option<&Path>) -> Self {
+        let path = daemon.iter().find(|(name, _)| name == "PATH").map(|(_, value)| value.as_os_str());
+        let executable = resolve(&config.command, path, home);
+        let environment = environment(daemon.clone(), &config.env, executable.as_deref().ok());
+        Self { executable, args: config.args.clone(), environment }
+    }
+}
+
+#[async_trait::async_trait]
+impl Launch for ConfinedAgent {
+    fn executable(&self) -> std::result::Result<&Path, &str> {
+        self.executable.as_deref().map_err(String::as_str)
+    }
+
+    async fn launch(&self, cwd: &Path, confinement: &Confinement) -> Result<Launched> {
+        let executable = self.executable().map_err(|reason| anyhow!("{reason}"))?;
+        let mut command = confinement.command(executable);
+        command
+            .args(&self.args)
+            .envs(self.environment.iter().map(|(name, value)| (name, value)))
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut wrapped = CommandWrap::from(command);
+        wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+        let mut child = wrapped.spawn().context("cannot start the ACP agent")?;
+        let (stdin, stdout, stderr) = (child.stdin().take(), child.stdout().take(), child.stderr().take());
+        let mut running = Running { child, reaped: false, tail: Arc::default(), drain: None };
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else {
+            Box::new(running).stop().await;
+            anyhow::bail!("the ACP agent's pipes are missing");
+        };
+        running.drain = Some(tokio::spawn(keep_tail(stderr, running.tail.clone())));
+        Ok(Launched { stdin: Box::new(stdin.compat_write()), stdout: Box::new(stdout.compat()), process: Box::new(running) })
+    }
+}
+
+/// A started agent. Dropped before it was stopped (its attempt's future was
+/// dropped), it kills its group: the leader is not reaped yet, so the group's
+/// id names no one else.
+struct Running {
+    child: Box<dyn ChildWrapper>,
+    reaped: bool,
+    tail: Arc<Mutex<Vec<u8>>>,
+    drain: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[async_trait::async_trait]
+impl Stop for Running {
+    /// Gives the agent `EXIT_GRACE` to finish, which it shows by letting go of
+    /// stderr, then kills its whole group and reaps the leader. The group is
+    /// killed before the leader is reaped, while the leader's pid (the
+    /// group's id) is still reserved, and whether or not the agent exited:
+    /// what it started lives on in the group, reparented away from the daemon,
+    /// where waiting for the daemon's own children never sees it.
+    async fn stop(mut self: Box<Self>) -> String {
+        if let Some(drain) = self.drain.as_mut() {
+            if tokio::time::timeout(EXIT_GRACE, drain).await.is_ok() {
+                self.drain = None;
+            }
+        }
+        let _ = self.child.start_kill();
+        self.reaped = matches!(tokio::time::timeout(REAP_LIMIT, self.child.wait()).await, Ok(Ok(_)));
+        if let Some(drain) = self.drain.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), drain).await;
+        }
+        let tail = self.tail.lock().unwrap_or_else(|e| e.into_inner());
+        String::from_utf8_lossy(&tail).trim().to_owned()
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
+/// Reads `stderr` to its end, keeping only its last `STDERR_TAIL` bytes.
+async fn keep_tail(mut stderr: impl tokio::io::AsyncRead + Unpin, tail: Arc<Mutex<Vec<u8>>>) {
+    let mut buffer = [0u8; 4096];
+    while let Ok(read) = stderr.read(&mut buffer).await {
+        if read == 0 {
+            break;
+        }
+        let mut kept = tail.lock().unwrap_or_else(|e| e.into_inner());
+        kept.extend_from_slice(&buffer[..read]);
+        let excess = kept.len().saturating_sub(STDERR_TAIL);
+        kept.drain(..excess);
+    }
+}
+
+/// Where `command` resolves: itself if absolute, else the first executable
+/// file of that name on `path`, then in the owner's `~/.local/bin`, then
+/// `/opt/homebrew/bin` and `/usr/local/bin`.
+fn resolve(command: &str, path: Option<&OsStr>, home: Option<&Path>) -> std::result::Result<PathBuf, String> {
+    let named = Path::new(command);
+    if named.is_absolute() {
+        return executable_file(named).then(|| named.to_owned()).ok_or_else(|| format!("{command} is not an executable file"));
+    }
+    if named.components().count() != 1 {
+        return Err(format!("command {command} is neither an absolute path nor a bare name"));
+    }
+    let searched: Vec<PathBuf> = path
+        .map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .chain(home.map(|home| home.join(".local/bin")))
+        .chain(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from))
+        .collect();
+    searched
+        .iter()
+        .map(|directory| directory.join(named))
+        .find(|candidate| executable_file(candidate))
+        .ok_or_else(|| format!("{command} was not found on the daemon's PATH, in ~/.local/bin, /opt/homebrew/bin or /usr/local/bin"))
+}
+
+fn executable_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// The variables of `daemon` an agent inherits: `AGENT_ENV` and the names in
+/// `extra`, with the directory of `executable` added to the end of `PATH`.
+fn environment(daemon: Vec<(OsString, OsString)>, extra: &[String], executable: Option<&Path>) -> Vec<(OsString, OsString)> {
+    let mut kept: Vec<(OsString, OsString)> = daemon
+        .into_iter()
+        .filter(|(name, _)| name.to_str().is_some_and(|name| AGENT_ENV.contains(&name) || extra.iter().any(|extra| extra == name)))
+        .collect();
+    let Some(directory) = executable.and_then(Path::parent) else {
+        return kept;
+    };
+    match kept.iter_mut().find(|(name, _)| name == "PATH") {
+        Some((_, path)) => {
+            let mut directories: Vec<PathBuf> = std::env::split_paths(path).collect();
+            if !directories.iter().any(|known| known == directory) {
+                directories.push(directory.to_owned());
+                if let Ok(joined) = std::env::join_paths(directories) {
+                    *path = joined;
+                }
+            }
+        }
+        None => kept.push(("PATH".into(), directory.as_os_str().to_owned())),
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{
+        confinement::ProcessPolicy,
+        sandbox::{ProtectedPath, Protection, Sandbox},
+    };
+    use futures::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs.iter().map(|(name, value)| (OsString::from(name), OsString::from(value))).collect()
+    }
+
+    /// A bare command is looked up on `PATH`, then in `~/.local/bin` and the
+    /// usual install directories; an absolute one must be an executable file.
+    #[test]
+    fn a_command_resolves_on_the_path_then_in_the_install_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (on_path, home) = (tmp.path().join("bin"), tmp.path().join("home"));
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(&on_path).unwrap();
+        let script = |path: &Path| {
+            std::fs::write(path, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        script(&home.join(".local/bin/agent"));
+        let path = on_path.as_os_str();
+        assert_eq!(resolve("agent", Some(path), Some(&home)), Ok(home.join(".local/bin/agent")));
+        script(&on_path.join("agent"));
+        assert_eq!(resolve("agent", Some(path), Some(&home)), Ok(on_path.join("agent")));
+        assert!(resolve("missing-agent", Some(path), Some(&home)).unwrap_err().contains("was not found"));
+        std::fs::write(tmp.path().join("plain"), "").unwrap();
+        assert!(resolve(tmp.path().join("plain").to_str().unwrap(), None, None).is_err(), "a file that is not executable");
+        assert!(resolve("bin/agent", Some(path), None).unwrap_err().contains("neither"));
+    }
+
+    /// An agent inherits its fixed variables and the configured names only, and
+    /// its executable's directory joins the end of `PATH`.
+    #[test]
+    fn an_agent_inherits_its_variables_and_finds_its_own_directory() {
+        let daemon = vars(&[("HOME", "/owner"), ("PATH", "/usr/bin:/bin"), ("LANG", "C"), ("OPENAI_API_KEY", "sk-secret"), ("GEMINI_PROFILE", "work")]);
+        let kept = environment(daemon.clone(), &["GEMINI_PROFILE".into()], Some(Path::new("/owner/.local/bin/agy")));
+        assert_eq!(kept, vars(&[("HOME", "/owner"), ("PATH", "/usr/bin:/bin:/owner/.local/bin"), ("LANG", "C"), ("GEMINI_PROFILE", "work")]));
+        let already = environment(daemon, &[], Some(Path::new("/usr/bin/agent")));
+        assert_eq!(already, vars(&[("HOME", "/owner"), ("PATH", "/usr/bin:/bin"), ("LANG", "C")]));
+    }
+
+    /// Under the real `sandbox-exec`: the agent sees only the variables it is
+    /// given, cannot read the daemon's data, and once its stdin closes its whole
+    /// process group is gone, a child it left running included.
+    #[tokio::test]
+    async fn a_confined_agent_sees_only_its_environment_and_its_group_is_reaped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (data, workspace, home) = (root.join("data"), root.join("workspace"), root.join("home"));
+        for directory in [&data, &workspace, &home] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(data.join("config.json"), "the daemon's secret").unwrap();
+        let agent = home.join("agent");
+        // Prints its environment and what it read of the data root, leaves a
+        // sleeping child behind (off its stdout, which would stay open), and
+        // exits once its stdin closes.
+        std::fs::write(
+            &agent,
+            format!("#!/bin/sh\nsleep 300 >/dev/null 2>&1 &\necho \"child $!\"\nenv\ncat {} 2>&1 || echo refused\ncat >/dev/null\n", data.join("config.json").display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], ProcessPolicy::default()).unwrap();
+        let config = AcpAgentConfig { command: agent.display().to_string(), args: Vec::new(), env: vec!["GEMINI_PROFILE".into()], model: None, modes: Default::default() };
+        let daemon = vars(&[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "sk-secret"), ("GEMINI_PROFILE", "work")]);
+        let confined = ConfinedAgent::new(&config, daemon, None);
+
+        let Launched { mut stdin, mut stdout, process } = confined.launch(&workspace, &sandbox.agent_confinement().unwrap()).await.unwrap();
+        stdin.close().await.unwrap();
+        drop(stdin);
+        let mut printed = String::new();
+        stdout.read_to_string(&mut printed).await.unwrap();
+        process.stop().await;
+
+        assert!(printed.contains("GEMINI_PROFILE=work") && printed.contains(&format!("PATH=/usr/bin:/bin:{}", home.display())), "{printed}");
+        assert!(!printed.contains("sk-secret") && !printed.contains("OPENAI_API_KEY"), "{printed}");
+        assert!(!printed.contains("the daemon's secret") && printed.contains("refused"), "{printed}");
+        // Killed with its group, the child is reaped by whoever adopted it.
+        let child: i32 = printed.lines().find_map(|line| line.strip_prefix("child ")).unwrap().parse().unwrap();
+        let alive = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(child), None).is_ok();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!alive(), "the agent's child {child} outlived its group");
+    }
+}

@@ -75,6 +75,11 @@ pub struct AppConfig {
     /// fixed allowlist; each is a variable name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shell_env: Vec<String>,
+    /// Agents run over the Agent Client Protocol, by the id of the harness
+    /// driver each registers. `disabledHarnesses` never names one: removing
+    /// the entry turns the agent off.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_agents: BTreeMap<String, AcpAgentConfig>,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
     pub llm: miumiu_contracts::llm::LlmConfig,
@@ -106,6 +111,53 @@ pub struct AppConfig {
 
 fn widest_runtime_mode() -> RuntimeMode {
     RuntimeMode::FullAccess
+}
+
+/// One agent the daemon runs over the Agent Client Protocol (`acpAgents.<id>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AcpAgentConfig {
+    /// The agent's executable: an absolute path, or a name looked up on the
+    /// daemon's `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and
+    /// `/usr/local/bin`.
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Variables the agent inherits from the daemon by name, beyond the ones
+    /// it always gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
+    /// The value the agent's sessions set their model option to; none keeps
+    /// the agent's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The agent's session mode for each of MiuMiu's modes.
+    pub modes: AcpModes,
+}
+
+/// An agent's session mode id for each of MiuMiu's modes; a mode left out is
+/// one the agent does not run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpModes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, rename = "approval-required", skip_serializing_if = "Option::is_none")]
+    pub approval_required: Option<String>,
+    #[serde(default, rename = "auto-accept-edits", skip_serializing_if = "Option::is_none")]
+    pub auto_accept_edits: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<String>,
+    #[serde(default, rename = "full-access", skip_serializing_if = "Option::is_none")]
+    pub full_access: Option<String>,
+}
+
+impl AcpModes {
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        [&self.plan, &self.approval_required, &self.auto_accept_edits, &self.auto, &self.full_access]
+            .into_iter()
+            .flatten()
+    }
 }
 
 fn is_widest_runtime_mode(mode: &RuntimeMode) -> bool {
@@ -369,17 +421,56 @@ fn validate_memory_config(memory: &MemoryConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn is_variable_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
-    let is_name = |name: &str| {
-        name.chars().next().is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    };
-    match names.iter().find(|name| !is_name(name)) {
+    match names.iter().find(|name| !is_variable_name(name)) {
         Some(name) => Err(ConfigError::Validation(format!(
             "shellEnv entry {name:?} is not an environment variable name"
         ))),
         None => Ok(()),
     }
+}
+
+/// Each id names a harness profile, so it takes a custom profile's form; the
+/// harness refuses one that a built-in driver already holds. Nothing in
+/// `disabledHarnesses` may name one: an ACP agent is turned off by removing
+/// its entry, and a listed id would read as off while the agent still ran.
+fn validate_acp_agents(agents: &BTreeMap<String, AcpAgentConfig>, disabled: &[String]) -> Result<(), ConfigError> {
+    let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("acpAgents.{id}: {reason}")));
+    for (id, agent) in agents {
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
+        }
+        if disabled.contains(id) {
+            return invalid(id, "disabledHarnesses does not apply to ACP agents; remove the acpAgents entry to turn it off");
+        }
+        if agent.command.trim().is_empty() || agent.command.contains('\0') {
+            return invalid(id, "command must name an executable");
+        }
+        if agent.args.iter().any(|arg| arg.contains('\0')) {
+            return invalid(id, "args must not contain NUL");
+        }
+        if let Some(name) = agent.env.iter().find(|name| !is_variable_name(name)) {
+            return invalid(id, &format!("env entry {name:?} is not an environment variable name"));
+        }
+        if agent.model.as_deref().is_some_and(|model| model.trim().is_empty()) {
+            return invalid(id, "model must not be empty");
+        }
+        if agent.modes.ids().next().is_none() {
+            return invalid(id, "modes maps none of MiuMiu's modes to a session mode of the agent");
+        }
+        if agent.modes.ids().any(|mode| mode.trim().is_empty()) {
+            return invalid(id, "a session mode id must not be empty");
+        }
+    }
+    Ok(())
 }
 
 fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
@@ -497,6 +588,7 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         disabled_harnesses: Vec::new(),
         max_runtime_mode: widest_runtime_mode(),
         shell_env: Vec::new(),
+        acp_agents: BTreeMap::new(),
         shadow_planner_enabled: false,
         llm: LlmConfig {
             providers: HashMap::from([(
@@ -571,6 +663,7 @@ struct RawAppConfig {
     disabled_harnesses: Vec<String>,
     max_runtime_mode: Option<RuntimeMode>,
     shell_env: Vec<String>,
+    acp_agents: BTreeMap<String, AcpAgentConfig>,
     shadow_planner_enabled: bool,
     agents: Option<AgentProfilesConfig>,
     workspace_root: Option<String>,
@@ -677,6 +770,7 @@ pub fn load_config_for_profile(
     validate_daemon_config(&raw_cfg.daemon, true)?;
     validate_mcp_config(&raw_cfg.mcp)?;
     validate_shell_env(&raw_cfg.shell_env)?;
+    validate_acp_agents(&raw_cfg.acp_agents, &raw_cfg.disabled_harnesses)?;
     if let Some(ref root) = raw_cfg.workspace_root {
         validate_workspace_root(root)?;
     }
@@ -730,6 +824,7 @@ pub fn load_config_for_profile(
         disabled_harnesses: raw_cfg.disabled_harnesses,
         max_runtime_mode: raw_cfg.max_runtime_mode.unwrap_or_else(widest_runtime_mode),
         shell_env: raw_cfg.shell_env,
+        acp_agents: raw_cfg.acp_agents,
         shadow_planner_enabled: raw_cfg.shadow_planner_enabled,
         llm,
         agents,
@@ -1055,6 +1150,62 @@ mod tests {
         for bad in ["", "A=B", "1ST", "LC_*", "a b"] {
             let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "shellEnv": [bad] })).unwrap_err();
             assert!(matches!(&error, ConfigError::Validation(msg) if msg.contains("shellEnv")), "{bad}: {error}");
+        }
+    }
+
+    /// `acpAgents` registers an agent per id, with the session mode it runs
+    /// each of MiuMiu's modes at; the stub has none. An id that is no profile
+    /// id, an entry `disabledHarnesses` also names, a missing command, an env
+    /// entry that is no variable name, a table that maps no mode or an
+    /// unknown field are refused.
+    #[test]
+    fn load_config_reads_the_acp_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let load = |config: serde_json::Value| {
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            load_config(&paths)
+        };
+        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        assert!(cfg.acp_agents.is_empty());
+        assert!(stub_config_json(&crate::compiled_default_profile()).get("acpAgents").is_none());
+        let agy = serde_json::json!({
+            "command": "agy",
+            "args": ["acp", "--disable-telemetry"],
+            "env": ["GEMINI_PROFILE"],
+            "modes": { "plan": "plan", "approval-required": "default", "auto-accept-edits": "default", "auto": "auto", "full-access": "auto" }
+        });
+        let configured = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": { "agy": agy } });
+        let LoadConfigResult::Ok(cfg) = load(configured).unwrap() else { panic!("expected Ok") };
+        let read = &cfg.acp_agents["agy"];
+        assert_eq!((read.command.as_str(), read.args.as_slice(), read.model.as_deref()), ("agy", ["acp".to_owned(), "--disable-telemetry".to_owned()].as_slice(), None));
+        assert_eq!((read.modes.plan.as_deref(), read.modes.auto_accept_edits.as_deref()), (Some("plan"), Some("default")));
+        assert_eq!(serde_json::to_value(&*cfg).unwrap()["acpAgents"]["agy"], agy);
+
+        let entry = |patch: serde_json::Value| {
+            let mut entry = serde_json::json!({ "command": "agy", "modes": { "plan": "plan" } });
+            entry.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            entry
+        };
+        for (agents, disabled, expected) in [
+            (serde_json::json!({ "Agy": entry(serde_json::json!({})) }), serde_json::json!([]), "acpAgents.Agy: the id"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({})) }), serde_json::json!(["agy"]), "acpAgents.agy: disabledHarnesses"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "command": " " })) }), serde_json::json!([]), "acpAgents.agy: command"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "env": ["A=B"] })) }), serde_json::json!([]), "acpAgents.agy: env entry"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": {} })) }), serde_json::json!([]), "acpAgents.agy: modes maps none"),
+            (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "plan": "" } })) }), serde_json::json!([]), "acpAgents.agy: a session mode id"),
+        ] {
+            let config = serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": agents, "disabledHarnesses": disabled });
+            let error = load(config).unwrap_err();
+            assert!(matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)), "{expected}: {error}");
+        }
+        for agents in [
+            serde_json::json!({ "agy": { "modes": { "plan": "plan" } } }),
+            serde_json::json!({ "agy": entry(serde_json::json!({ "cwd": "/" })) }),
+            serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "planning": "plan" } })) }),
+        ] {
+            let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "acpAgents": agents })).unwrap_err();
+            assert!(matches!(&error, ConfigError::InvalidJson { .. }), "{error}");
         }
     }
 

@@ -4487,3 +4487,5 @@ async fn an_action_records_the_child_it_calls_before_it_runs() {
     assert_eq!(f.harness.ledger().action_child(&attempt.key, noted).unwrap(), None, "a write makes no agent call");
     assert_eq!(std::fs::read_to_string(f._dir.path().join("workspace").join("note.txt")).unwrap(), "noted");
 }
+
+mod acp;
