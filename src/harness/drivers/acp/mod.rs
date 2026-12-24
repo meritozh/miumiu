@@ -215,6 +215,7 @@ impl HarnessDriver for AcpDriver {
         let roots = [ready.workspace.clone()];
         let attempt = session::Attempt {
             agent: &self.id,
+            attempt_id: &turn.key.attempt_id,
             cwd: &ready.workspace,
             modes: &self.config.modes,
             mode: turn.mode,

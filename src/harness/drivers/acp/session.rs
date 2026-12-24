@@ -40,6 +40,9 @@ const ANSWER_LIMIT: usize = 1024 * 1024;
 pub(super) struct Attempt<'a> {
     /// The driver's id, which names the agent in what a request is about.
     pub agent: &'a str,
+    /// The host's id of the attempt: what a request that does not say what
+    /// it acts on is about, with the request's own id.
+    pub attempt_id: &'a str,
     /// The session's working directory: canonical, outside every protected path.
     pub cwd: &'a Path,
     /// The agent's session mode for each of MiuMiu's modes.

@@ -162,6 +162,42 @@ async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_
     assert_eq!((first.approvals[0].phase, first.approvals[0].decision), (ApprovalPhase::Released, Some(ApprovalDecision::Accept)));
 }
 
+/// The owner's acceptance for the session covers the same request again
+/// only when the request says what it runs: a command reported only by a
+/// generic title, with no input and no path, asks again in the next turn
+/// though the agent reuses the call's id, while the same title with the
+/// command as its input is answered by the grant.
+#[tokio::test]
+async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
+    let agent = ScriptedAgent::new(Script::answering([]));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("commands").await.unwrap();
+    let command = |input: Option<serde_json::Value>| {
+        let fields = v1::ToolCallUpdateFields::new().kind(v1::ToolKind::Execute).title("Run command".to_owned()).raw_input(input);
+        Asking { announce: None, request: v1::ToolCallUpdate::new("run-1".to_owned(), fields), options: crate::harness::drivers::acp_peer::every_option() }
+    };
+    for input in [None, None, Some(serde_json::json!({})), Some(serde_json::json!({"command": "ls"})), Some(serde_json::json!({"command": "ls"}))] {
+        agent.then(Prompted::Ask(vec![command(input)]));
+    }
+
+    let mut asked = Vec::new();
+    for decision in [ApprovalDecision::AcceptForSession, ApprovalDecision::Decline, ApprovalDecision::AcceptForSession, ApprovalDecision::AcceptForSession] {
+        let (ran, approval) = ask_agy_beside(&session, "run it", decides(&f, decision)).await;
+        ran.unwrap();
+        asked.push(approval);
+    }
+    let (ran, ()) = ask_agy_beside(&session, "run it again", async {}).await;
+    ran.unwrap();
+
+    let allowed = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-1"));
+    let rejected = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-2"));
+    assert_eq!(agent.seen.lock().unwrap().permissions, [allowed.clone(), rejected, allowed.clone(), allowed.clone(), allowed]);
+    assert!(asked.iter().all(|approval| approval.kind == RequestKind::Command && approval.subject.starts_with("agy:execute:")), "{asked:?}");
+    assert!(asked[0].subject != asked[1].subject && asked[1].subject != asked[2].subject, "{asked:?}");
+    let last = f.harness.ledger().current(&f.runs.list_runs(1).unwrap()[0].run_id).unwrap().unwrap();
+    assert!(last.approvals.is_empty(), "the grant for the named command answered without asking: {:?}", last.approvals);
+}
+
 /// The owner cancelling a request cancels its attempt: the request is
 /// answered `Cancelled`, the agent's turn is cancelled, and the attempt and
 /// its turn end cancelled.

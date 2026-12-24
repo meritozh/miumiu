@@ -163,11 +163,12 @@ impl<'a> Calls<'a> {
             Disposition::Deny => self.decide(responder, &request.options, &id, description, false, events).await,
             Disposition::Ask => {
                 self.asked += 1;
+                let request_id = format!("acp-{}-{}", self.asked, &blake3::hash(id.0.as_bytes()).to_hex()[..16]);
                 let asked = AskedApproval {
-                    id: format!("acp-{}-{}", self.asked, &blake3::hash(id.0.as_bytes()).to_hex()[..16]),
                     digest: digest(self.session, &id, call),
                     kind: request_kind(call.kind()),
-                    subject: subject(attempt.agent, attempt.cwd, call),
+                    subject: subject(attempt, &request_id, call),
+                    id: request_id,
                     description,
                 };
                 let (tell, verdict) = tokio::sync::oneshot::channel();
@@ -294,10 +295,35 @@ fn digest(session: &v1::SessionId, id: &v1::ToolCallId, call: &Call) -> String {
 /// for the session matches the same request again: the agent, the kind, the
 /// workspace it runs in, the paths, the input and the title, but neither the
 /// session nor the call. The workspace keeps one topic's consent from
-/// covering the same command in another topic's workspace (§3.3).
-fn subject(agent: &str, cwd: &std::path::Path, call: &Call) -> String {
-    let fact = json!([cwd, resolved(call), call.raw_input, call.title]);
-    format!("{agent}:{}:{}", name(call.kind()), blake3::hash(fact.to_string().as_bytes()).to_hex())
+/// covering the same command in another topic's workspace (§3.3). A request
+/// that does not say what it acts on is about itself alone, by the attempt
+/// and the id the host gave the request (`request`), never by the agent's
+/// id for the call, which a later turn of the session may reuse: the
+/// owner's acceptance for the session then covers no other request.
+fn subject(attempt: &Attempt<'_>, request: &str, call: &Call) -> String {
+    let fact = match identifies(call) {
+        true => json!([attempt.cwd, resolved(call), call.raw_input, call.title]),
+        false => json!(["itself", attempt.attempt_id, request]),
+    };
+    format!("{}:{}:{}", attempt.agent, name(call.kind()), blake3::hash(fact.to_string().as_bytes()).to_hex())
+}
+
+/// Whether a request says what it acts on, so that a consent to it may
+/// cover the same request again: by a non-empty input, or, for a read or a
+/// file change, by the paths it names. A command, a fetch or any other
+/// operation known only by its title, and perhaps its directory, could be
+/// any of them: "Run command" with no input would cover `rm -rf` too.
+fn identifies(call: &Call) -> bool {
+    let input = call.raw_input.as_ref().is_some_and(|input| match input {
+        Value::Null => false,
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    });
+    let by_paths = !call.locations.is_empty()
+        && matches!(call.kind(), v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Edit | v1::ToolKind::Delete | v1::ToolKind::Move);
+    input || by_paths
 }
 
 /// How the owner sees a request: its title, kind and paths.

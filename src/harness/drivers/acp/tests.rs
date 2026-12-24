@@ -331,7 +331,9 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
 #[tokio::test]
 async fn a_requests_subject_is_scoped_to_its_workspace() {
     async fn subject_in(rig: &Rig) -> String {
-        rig.agent.then(Prompted::Ask(vec![Asking::about("run-1", v1::ToolKind::Execute, &[])]));
+        let mut asking = Asking::about("run-1", v1::ToolKind::Execute, &[]);
+        asking.request.fields.raw_input = Some(serde_json::json!({"command": "ls"}));
+        rig.agent.then(Prompted::Ask(vec![asking]));
         let (_, reported) = rig.run(Run { verdicts: vec![Verdict::Allow], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
         reported.into_iter().find_map(|line| line.split_once(" subject ").map(|(_, subject)| subject.to_owned())).expect("the request went to the owner")
     }
