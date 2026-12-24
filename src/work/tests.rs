@@ -192,7 +192,29 @@ impl Fixture {
         self.internal(round.binding.work_id, InternalAction::Report { binding: round.binding, run_id: round.id.clone(), proposal })
     }
     fn finish(&self, round: &Round, outcome: RoundOutcome) -> WorkResult<WorkReceipt> {
-        self.internal(round.binding.work_id, InternalAction::FinishRound { binding: round.binding, run_id: round.id.clone(), outcome })
+        let receipt = self.internal(round.binding.work_id, InternalAction::FinishRound { binding: round.binding, run_id: round.id.clone(), outcome })?;
+        self.end_turn(round);
+        Ok(receipt)
+    }
+    /// Closes the round's turn, if one is open, as the runtime closes it once
+    /// the round's run ends: a session holds one open turn at a time, and the
+    /// Work's next round opens its own in the same session.
+    fn end_turn(&self, round: &Round) {
+        use mmdb::context::{TurnMark, TurnOutcome, TurnState, TurnStatus};
+        let session = format!("worker-{}", round.binding.work_id);
+        let mut access = ContextAccess::new("local-user", Actor::System);
+        access.session = Some(session.clone());
+        access.run = Some(round.id.clone());
+        let store = self.db.context(access).unwrap();
+        if !matches!(store.turn(&session, &round.id).unwrap(), Some(TurnState::Open(_))) {
+            return;
+        }
+        let input = HistoryInput {
+            sources: vec![], session, topic_id: None, event_id: format!("{}:close", round.id), scope: Scope::Personal,
+            kind: HistoryKind::Notice, turn: TurnMark::Close { outcome: TurnOutcome::new(TurnStatus::Completed) },
+            media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
+        };
+        store.append_history(OperationId::new(), input, b"round ended".as_slice()).unwrap();
     }
     fn reviewable(&self, id: WorkId) -> WorkView {
         let round = self.start(id);

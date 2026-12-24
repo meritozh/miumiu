@@ -95,7 +95,7 @@ impl ApiError {
     /// Maps a context-store refusal found anywhere in `error`'s chain to the
     /// status a client can act on; anything else is internal.
     pub(super) fn context(operation: &str, error: &anyhow::Error) -> Self {
-        use mmdb::context::{ContextError, SessionState};
+        use mmdb::context::{ContextError, SessionState, TurnViolation};
         let Some(refusal) = error.chain().find_map(|cause| cause.downcast_ref::<ContextError>()) else {
             return Self::internal(operation, error);
         };
@@ -109,7 +109,8 @@ impl ApiError {
             | ContextError::IdempotencyConflict
             | ContextError::Expired(_)
             | ContextError::SessionInactive { .. }
-            | ContextError::TurnStillOpen(_) => StatusCode::CONFLICT,
+            | ContextError::TurnStillOpen(_)
+            | ContextError::Turn(TurnViolation::SessionBusy { .. }) => StatusCode::CONFLICT,
             _ => return Self::internal(operation, error),
         };
         let mut body = json!({ "ok": false, "error": sanitize_error_str(&refusal.to_string()) });
@@ -794,11 +795,14 @@ async fn execute_tool_request(
             result: ToolResult::rejected(format!("tool is not available in this feature scope: {}", request.tool)),
         });
     };
+    // Refused while another turn is open in the session (409): a session
+    // holds one open turn at a time. Nothing is recorded, so the tool has
+    // not run and the same operation may be sent again once that turn ends.
     runtime
         .context
         .begin_direct_tool(&run, &request.tool, &request.input, tool.effect)
         .await
-        .map_err(|e| ApiError::internal("recordToolStart", &e))?;
+        .map_err(|e| ApiError::context("recordToolStart", &e))?;
     let context = ToolInvocationContext::new(session.feature_scope(), features)
         .with_run(run.clone())
         .with_invocation_id(&request.operation_id);
@@ -3171,6 +3175,40 @@ mod tests {
             let res: ToolExecuteResponse = resp_json(disabled).await;
             assert!(!res.result.success && res.result.outcome == crate::tools::types::ToolOutcome::RejectedBeforeDispatch);
             assert!(runtime.context.turn_state("main", "disabled-shell").await.unwrap().is_none());
+        }
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A session holds one open turn at a time, and a direct tool call is a
+    /// turn of its own: while another turn is open in the session the call is
+    /// refused (409) before its call is recorded, so the tool does not run,
+    /// and the same operation runs once that turn has ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_tool_call_is_refused_while_another_turn_is_open() {
+        let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        runtime.try_create_session("main").await.unwrap();
+        std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
+        let request = || ToolExecuteRequest {
+            operation_id: "while-busy".into(), session_id: "main".into(), tool: "read".into(), input: json!({ "path": "notes.txt" }),
+        };
+        let execute = || execute_tool_handler(State(runtime.clone()), Json(request()));
+        let held = crate::daemon::testing::human_turn(
+            &runtime.context, "main", "a turn that is still open", runtime.feature_snapshot(), crate::features::FeatureScopeId::GLOBAL,
+        )
+        .await;
+
+        let Err(ApiError(status, body)) = execute().await else { panic!("a busy session refuses the call") };
+        assert_eq!(status, StatusCode::CONFLICT);
+        let reason = body["error"].as_str().unwrap();
+        assert!(reason.contains("open turn") && reason.contains(&held.turn.run.run_id), "{reason}");
+        assert!(runtime.context.turn_state("main", "while-busy").await.unwrap().is_none(), "nothing was recorded or run");
+
+        held.end().await;
+        let ran = execute().await.unwrap().0;
+        assert!(ran.result.success && ran.result.output["content"].as_str().unwrap().contains("kept"));
+        match runtime.context.turn_state("main", "while-busy").await.unwrap() {
+            Some(mmdb::context::TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, mmdb::context::TurnStatus::Completed),
+            other => panic!("expected the operation's turn to be closed, got {other:?}"),
         }
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

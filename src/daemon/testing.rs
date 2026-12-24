@@ -60,6 +60,26 @@ pub(crate) struct TestHumanTurn {
     pub aborted: Arc<std::sync::atomic::AtomicBool>,
     _lease: Arc<crate::runtime::context::HumanTurnLease>,
 }
+
+impl TestHumanTurn {
+    /// Ends the turn as completed, as the runtime ends a turn once its run
+    /// ends; the session's next turn may open after it.
+    pub(crate) async fn end(self) {
+        self.turn.coordinator.close_turn(&self.turn.run, completed(), None).await.unwrap();
+    }
+}
+
+fn completed() -> mmdb::context::TurnOutcome {
+    crate::runtime::context::turn_outcome(crate::runtime::conversation::ConversationStatus::Completed, None, None, None).unwrap()
+}
+
+/// Ends, as completed, every turn a test left open in `session`.
+async fn complete_turns(context: &crate::runtime::context::ContextCoordinator, session: &str) {
+    for run in context.open_runs(session).await.unwrap() {
+        let run = crate::runtime::run::RunContext::external(session, &run, &Default::default());
+        context.close_turn(&run, completed(), None).await.unwrap();
+    }
+}
 pub(crate) async fn human_turn(
     context: &Arc<crate::runtime::context::ContextCoordinator>,
     session: &str,
@@ -100,6 +120,9 @@ pub(crate) async fn human_turn_with_topic(
         text,
     );
     initial.topic_id = topic_id;
+    // A session holds one open turn at a time: the owner's previous message,
+    // whose turn the test left open, has ended by the time the next arrives.
+    complete_turns(context, session).await;
     let turn = context.begin_turn(run, parts, initial, None).await.unwrap();
     let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lease = turn

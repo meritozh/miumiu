@@ -396,6 +396,9 @@ impl ContextStore<'_> {
                 if self.parts.meta.contains_key(turn_key(owner, session, &run))? {
                     return Err(ContextError::Turn(TurnViolation::AlreadyClosed));
                 }
+                if let Some(busy) = self.session_open_turn(session)? {
+                    return Err(ContextError::Turn(TurnViolation::SessionBusy { open_run: busy.run }));
+                }
                 Ok(TurnTransition::Open(OpenTurn {
                     session: session.to_owned(),
                     run,
@@ -424,6 +427,18 @@ impl ContextStore<'_> {
                 Ok(TurnTransition::Once { turn_run: Some(run) })
             }
         }
+    }
+
+    /// The session's open turn, if any: a session holds at most one at a
+    /// time. The caller holds the write lock.
+    pub(super) fn session_open_turn(&self, session: &str) -> ContextResult<Option<OpenTurn>> {
+        let prefix = meta_key(TAG_OPEN_TURN, &session_key(&self.access.owner, session));
+        self.parts
+            .meta
+            .prefix(prefix)
+            .next()
+            .map(|entry| decode(&entry?.1))
+            .transpose()
     }
 
     /// The run's turn in this session: open, closed, or never opened (`None`).

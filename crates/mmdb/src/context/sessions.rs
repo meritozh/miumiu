@@ -176,13 +176,8 @@ impl ContextStore<'_> {
         };
         let from_active = head.state == SessionState::Active;
         if from_active {
-            if let Some(entry) = self
-                .parts
-                .meta
-                .prefix(meta_key(TAG_OPEN_TURN, &session_key(owner, session)))
-                .next()
-            {
-                return Err(ContextError::TurnStillOpen(decode(&entry?.1)?));
+            if let Some(open) = self.session_open_turn(session)? {
+                return Err(ContextError::TurnStillOpen(open));
             }
         }
         let mut batch = self.db.durable_batch();

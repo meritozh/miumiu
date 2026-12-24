@@ -583,7 +583,7 @@ async fn chat_prefixes_reach_the_chat_request_but_not_history_or_a_work_round() 
     let dir = f.dir.path().canonicalize().unwrap();
     let shown = human_turn_with_topic(&context, "front", Some(other.topic_id), &format!("Research topic B in `{}`", dir.display()), &integration_tests::features(), FeatureScopeId::GLOBAL).await;
     let linked = success(&intake.submit(shown.turn.user_turn().unwrap(), IntakeProposal { items: vec![creation(&f, "beta-in-b")] }).await.unwrap()[0]).work_id;
-    drop(shown);
+    shown.end().await;
     let body = MemoryBody { class: MemoryClass::Personal, text: PERSONAL.into(), origin: MemoryOrigin::Owner };
     context.database.context(context.access(None, mmdb::Actor::User)).unwrap()
         .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();

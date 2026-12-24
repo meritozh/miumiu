@@ -3037,11 +3037,11 @@ fn withdraw(context: &crate::runtime::context::ContextCoordinator, unrelated: &c
     }
 }
 
-/// A turn in another session, whose message a test may withdraw.
+/// A turn in a session of its own, whose message a test may withdraw.
 async fn unrelated_turn(f: &ChatSessions) -> Arc<crate::runtime::context::ContextTurn> {
-    let elsewhere = RunContext::chat("elsewhere", &crate::features::standard_snapshot());
-    let record = crate::runtime::conversation::ConversationTurnRecord::new("elsewhere", &elsewhere.run_id, RunKind::Chat, "unrelated");
-    f.context.begin_turn(elsewhere, vec![ChatContentPart::text("unrelated")], record, None).await.unwrap()
+    let unrelated = RunContext::chat("unrelated", &crate::features::standard_snapshot());
+    let record = crate::runtime::conversation::ConversationTurnRecord::new("unrelated", &unrelated.run_id, RunKind::Chat, "unrelated");
+    f.context.begin_turn(unrelated, vec![ChatContentPart::text("unrelated")], record, None).await.unwrap()
 }
 
 /// The host stops a driver it disclosed a package to as soon as the

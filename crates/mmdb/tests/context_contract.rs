@@ -725,38 +725,61 @@ fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
     ));
 }
 
+fn in_session(session: &str, input: HistoryInput) -> HistoryInput {
+    HistoryInput { session: session.into(), ..input }
+}
+
 #[test]
-fn several_runs_hold_open_turns_in_one_session_and_recovery_lists_them_all() {
+fn a_session_holds_one_open_turn_at_a_time_and_recovery_lists_them_across_sessions() {
     let temp = tempfile::tempdir().unwrap();
     let db = open_fresh(&temp, "turns");
     let first = run_store(&db, Some("first"), None);
     let second = run_store(&db, Some("second"), None);
-    let agent = run_store(&db, Some("agent"), Some("graph"));
-    write(&first, turn_record("first:user", HistoryKind::UserMessage, open(TurnKind::Chat))).unwrap();
-    write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work))).unwrap();
-    write(&agent, turn_record("agent:user", HistoryKind::UserMessage, open(TurnKind::Agent))).unwrap();
-    // Each run continues its own turn while the others stay open.
-    write(&second, turn_record("second:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
-    write(&first, turn_record("first:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
-    let elsewhere = HistoryInput { session: "elsewhere".into(), ..turn_record("first:elsewhere", HistoryKind::UserMessage, open(TurnKind::Chat)) };
-    write(&first, elsewhere).unwrap();
+    let agent = run_store(&db, Some("agent"), Some("first"));
+    let first_open = turn_record("first:user", HistoryKind::UserMessage, open(TurnKind::Chat));
+    let first_operation = OperationId::new();
+    let opened = first.append_history(first_operation, first_open.clone(), b"payload".as_slice()).unwrap();
 
-    let in_session = first.open_turns(Some("turns"), None, 10).unwrap();
-    let runs: Vec<_> = in_session.turns.iter().map(|t| (t.run.as_str(), t.kind, t.parent_run.as_deref())).collect();
-    assert_eq!(runs, vec![("agent", TurnKind::Agent, Some("graph")), ("first", TurnKind::Chat, None), ("second", TurnKind::Work, None)]);
+    // While one run's turn is open, no other run opens one in the session,
+    // not even a child of the open turn's run; the refused open leaves no turn.
+    let busy = TurnViolation::SessionBusy { open_run: "first".into() };
+    assert_eq!(violation(write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work)))), busy);
+    assert_eq!(violation(write(&agent, turn_record("agent:user", HistoryKind::UserMessage, open(TurnKind::Agent)))), busy);
+    assert!(second.turn("turns", "second").unwrap().is_none());
+    // The open turn's own run still hears that it is open, before the session is busy.
+    assert_eq!(violation(write(&first, turn_record("again", HistoryKind::UserMessage, open(TurnKind::Chat)))), TurnViolation::AlreadyOpen);
+    // A standalone record of another run is no turn to hold, and lands.
+    write(&second, turn_record("second:notice", HistoryKind::Notice, TurnMark::once(TurnKind::Notice))).unwrap();
+    write(&first, turn_record("first:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
+    // Other sessions open turns of their own meanwhile.
+    write(&second, in_session("elsewhere", turn_record("second:elsewhere", HistoryKind::Notice, open(TurnKind::Work)))).unwrap();
+    write(&agent, in_session("third", turn_record("agent:third", HistoryKind::UserMessage, open(TurnKind::Agent)))).unwrap();
+
+    let runs = |session: &str| -> Vec<_> {
+        let page = first.open_turns(Some(session), None, 10).unwrap();
+        page.turns.iter().map(|t| (t.run.clone(), t.kind, t.parent_run.clone())).collect()
+    };
+    assert_eq!(runs("turns"), vec![("first".to_owned(), TurnKind::Chat, None)]);
+    assert_eq!(runs("third"), vec![("agent".to_owned(), TurnKind::Agent, Some("first".to_owned()))]);
     let page = first.open_turns(None, None, 2).unwrap();
     let rest = first.open_turns(None, page.next.as_ref(), 2).unwrap();
     let all: Vec<_> = page.turns.iter().chain(&rest.turns).map(|t| (t.session.as_str(), t.run.as_str())).collect();
-    // Keys order sessions by length-prefixed identity, so "turns" precedes "elsewhere".
-    assert_eq!(all, vec![("turns", "agent"), ("turns", "first"), ("turns", "second"), ("elsewhere", "first")]);
+    // Keys order sessions by length-prefixed identity: "third" and "turns" precede "elsewhere".
+    assert_eq!(all, vec![("third", "agent"), ("turns", "first"), ("elsewhere", "second")]);
     assert!(rest.next.is_none());
     let user = db.context(ContextAccess::new("owner", Actor::User)).unwrap();
     assert!(matches!(user.open_turns(None, None, 10), Err(ContextError::AccessDenied)));
 
-    write(&second, turn_record("second:close", HistoryKind::Notice, close(TurnStatus::Interrupted))).unwrap();
-    assert!(matches!(first.turn("turns", "first").unwrap(), Some(TurnState::Open(_))));
-    assert!(matches!(first.turn("turns", "second").unwrap(), Some(TurnState::Closed(_))));
+    // Once the open turn closes, the next run opens its turn there.
+    write(&first, turn_record("first:close", HistoryKind::Notice, close(TurnStatus::Interrupted))).unwrap();
+    write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work))).unwrap();
+    assert!(matches!(first.turn("turns", "first").unwrap(), Some(TurnState::Closed(_))));
+    assert!(matches!(first.turn("turns", "second").unwrap(), Some(TurnState::Open(_))));
     assert!(first.turn("turns", "never").unwrap().is_none());
+    // An exact retry of the first run's committed open replays its receipt,
+    // although another run's turn is open now.
+    assert_eq!(first.append_history(first_operation, first_open.clone(), b"payload".as_slice()).unwrap(), opened);
+    assert_eq!(write(&first, first_open).unwrap(), opened);
 }
 
 #[test]

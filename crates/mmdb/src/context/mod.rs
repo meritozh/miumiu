@@ -73,7 +73,7 @@ pub enum ContextError {
 }
 
 /// Why a history record does not fit the session's conversation turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TurnViolation {
     #[error("the record continues or closes a turn that is not open")]
     NoOpenTurn,
@@ -81,6 +81,9 @@ pub enum TurnViolation {
     AlreadyOpen,
     #[error("the run's turn in this session has already closed")]
     AlreadyClosed,
+    /// A session holds one open turn at a time: another run's is open.
+    #[error("the session has an open turn of run {open_run}")]
+    SessionBusy { open_run: String },
 }
 
 impl From<fjall::Error> for ContextError {

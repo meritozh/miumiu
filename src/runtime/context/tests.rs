@@ -801,9 +801,11 @@ async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
     }, anchor).await.unwrap();
     assert_protocol(coordinator.restore_window("long-recovery").await.unwrap().iter());
 
-    // Child checkpoint stays isolated from parent session restore_window.
-    let parent = turn(&coordinator, "nested").await;
-    let child_run = parent.run.child(RunKind::Subagent, &standard_snapshot());
+    // Child checkpoint stays isolated from parent session restore_window. A
+    // session holds one open turn at a time, so the child's turn (a run under
+    // the parent's, in its session) ends before the parent's opens.
+    let parent_run = RunContext::chat("nested", &standard_snapshot());
+    let child_run = parent_run.child(RunKind::Subagent, &standard_snapshot());
     let child_rec = ConversationTurnRecord::new(&child_run.session_id, &child_run.run_id, RunKind::Subagent, "child-inst");
     let child = coordinator.begin_turn(child_run.clone(), vec![ChatContentPart::text("child-inst")], child_rec, None).await.unwrap();
     emit_assistant(&child, "child-progress").await;
@@ -811,6 +813,8 @@ async fn checkpoint_invalidation_reanchoring_and_nested_child_isolation() {
     child.save_checkpoint(super::window::CheckpointSummary {
         goal: "child-goal".into(), constraints: vec![], progress: vec![], next_step: "child-next".into(),
     }, child.checkpoint_anchor().await.unwrap()).await.unwrap();
+    let parent_rec = ConversationTurnRecord::new("nested", &parent_run.run_id, RunKind::Chat, "complete the research");
+    let parent = coordinator.begin_turn(parent_run, vec![ChatContentPart::text("complete the research")], parent_rec, None).await.unwrap();
     emit_assistant(&parent, "parent-done").await;
     finish(&parent).await;
     let parent_win = serde_json::to_string(&coordinator.restore_window("nested").await.unwrap()).unwrap();
@@ -924,34 +928,41 @@ async fn a_child_turn_opens_only_in_its_child_session() {
     assert!(coordinator.begin_turn(chat, vec![ChatContentPart::text("hello")], chat_record, None).await.is_err());
 }
 
+/// A session holds one open turn at a time: a second run's turn does not
+/// open there while the first is open, and opens once it closed. A
+/// standalone record of another run lands meanwhile.
 #[tokio::test]
-async fn two_runs_hold_open_turns_in_one_session() {
+async fn a_session_holds_one_open_turn_at_a_time() {
     let (_tmp, coordinator) = coordinator();
     let first = turn(&coordinator, "shared").await;
-    let second = turn(&coordinator, "shared").await;
-    // Both turns accept records while the other is open, in either order.
-    emit_assistant(&second, "second answers first").await;
-    emit_assistant(&first, "first answers later").await;
-    let open = coordinator
-        .call(coordinator.access(None, Actor::System), |store| store.open_turns(Some("shared"), None, 10))
-        .await
-        .unwrap();
-    let mut runs: Vec<_> = open.turns.iter().map(|t| t.run.clone()).collect();
-    runs.sort();
-    let mut expected = vec![first.run.run_id.clone(), second.run.run_id.clone()];
-    expected.sort();
-    assert_eq!(runs, expected);
-    assert!(open.turns.iter().all(|t| t.kind == TurnKind::Chat));
+    let second_run = RunContext::chat("shared", &standard_snapshot());
+    let second_record = || ConversationTurnRecord::new("shared", &second_run.run_id, RunKind::Chat, "and now?");
+    let open_second = || coordinator.begin_turn(second_run.clone(), vec![ChatContentPart::text("and now?")], second_record(), None);
+    let refused = open_second().await.err().expect("the session is busy");
+    assert_eq!(
+        refused.downcast_ref::<ContextError>().and_then(|e| match e {
+            ContextError::Turn(violation) => Some(violation.clone()),
+            _ => None,
+        }),
+        Some(TurnViolation::SessionBusy { open_run: first.run.run_id.clone() })
+    );
+    assert!(coordinator.turn_state("shared", &second_run.run_id).await.unwrap().is_none(), "the refused open left no turn");
+    let receipt = RunContext::chat("shared", &standard_snapshot());
+    coordinator.append_once(&receipt, "receipt".into(), HistoryKind::Notice, json!({"text": "a receipt"})).await.unwrap();
+    emit_assistant(&first, "first answers").await;
+    assert_eq!(coordinator.open_runs("shared").await.unwrap(), [first.run.run_id.clone()]);
 
-    finish(&second).await;
-    assert!(matches!(coordinator.turn_state("shared", &second.run.run_id).await.unwrap(), Some(TurnState::Closed(_))));
-    // The closed turn takes no more records; the other one still does.
+    finish(&first).await;
+    let second = open_second().await.unwrap();
+    emit_assistant(&second, "second answers").await;
+    assert!(matches!(coordinator.turn_state("shared", &first.run.run_id).await.unwrap(), Some(TurnState::Closed(_))));
+    // The closed turn takes no more records; the open one does.
     assert!(matches!(
-        second.emit(AgentEvent::TurnStart { turn: 2 }).await.unwrap_err().downcast_ref::<ContextError>(),
+        first.emit(AgentEvent::TurnStart { turn: 2 }).await.unwrap_err().downcast_ref::<ContextError>(),
         Some(ContextError::Turn(TurnViolation::NoOpenTurn))
     ));
-    emit_assistant(&first, "still open").await;
-    finish(&first).await;
+    emit_assistant(&second, "still open").await;
+    finish(&second).await;
     // A second close by any caller leaves the first outcome in place.
     let outcome = turn_outcome(ConversationStatus::Failed, Some("late"), None, None).unwrap();
     coordinator.close_turn(&first.run, outcome, None).await.unwrap();

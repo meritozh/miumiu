@@ -198,13 +198,14 @@ impl TurnOutcome {
 }
 
 /// A history record's place in its conversation turn. A turn belongs to one run
-/// in one session; several runs may hold open turns in a session at once.
+/// in one session, and a session holds one open turn at a time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mark", rename_all = "snake_case")]
 pub enum TurnMark {
     /// Belongs to the open turn of the writing run, or else of its parent run.
     Continue,
-    /// Opens the writing run's turn. A run opens at most one turn per session.
+    /// Opens the writing run's turn. A run opens at most one turn per session,
+    /// and only while no other run's turn is open there (`SessionBusy`).
     Open { kind: TurnKind },
     /// Closes the writing run's open turn.
     Close { outcome: TurnOutcome },

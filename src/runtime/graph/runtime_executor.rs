@@ -936,18 +936,19 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_context_read_follows_source_purge() {
         let f = Fixture::new(crate::features::standard_snapshot(), true).await;
-        let run = f.chat_turn("graph-read-purge").await;
         let text = "private-graph-copy-完整原文;".repeat(512);
         let elsewhere = RunContext::chat("graph-read-source", &f.features);
         let source = f.context.append_once(&elsewhere, "seed".into(), HistoryKind::Notice, json!({"text": text})).await.unwrap().pin;
         let input = json!({"request":{"command": "read", "pin": source, "offset": 0, "limit": 4096}});
         let node = json!({"nodeId": "read", "kind": "tool", "toolName": "context", "effectClass": "readOnly"});
         let out = f.executor().execute(NodeExecutionRequest {
-            execution_id: "read-graph:read".into(), run_id: "read-graph".into(), session_id: run.session_id.clone(), topic_id: run.topic_id,
+            execution_id: "read-graph:read".into(), run_id: "read-graph".into(), session_id: "graph-read-purge".into(), topic_id: None,
             plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
             input, attempt: 1, idempotency_key: None,
         }).await.unwrap();
         assert!(out.context_sources.contains(&source));
+        // The node's turn has closed, so a chat turn of the session opens and keeps its output.
+        let run = f.chat_turn("graph-read-purge").await;
         let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
         f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
         assert!(matches!(f.context.read_payload(returned.pin, 0, 4096).await.unwrap_err().downcast_ref::<ContextError>(), Some(ContextError::Unavailable(_))));
