@@ -449,6 +449,12 @@ struct NodeTurn {
 
 impl NodeTurn {
     /// Opens the turn of the execution `request` with its call to `name`.
+    ///
+    /// The open runs to its end on a task of its own, so the turn never
+    /// opens without a `NodeTurn` to close it. The call's write, on a
+    /// blocking thread, lands even when the engine stops waiting for the
+    /// node meanwhile; the task then drops the `NodeTurn` nobody is left to
+    /// take, which closes the turn.
     async fn open(
         context: Arc<ContextCoordinator>,
         run: RunContext,
@@ -459,8 +465,12 @@ impl NodeTurn {
             effect_class: request.node.effect_class,
             ..ToolEffectContract::default()
         };
-        let call = context.begin_node_turn(&run, name, &request.input, effect).await?;
-        Ok(Self { context, run, call, open: true })
+        let (input, name) = (request.input.clone(), name.to_owned());
+        let opening = tokio::spawn(crate::runtime::blocking::inherit_round(async move {
+            let call = context.begin_node_turn(&run, &name, &input, effect).await?;
+            anyhow::Ok(Self { context, run, call, open: true })
+        }));
+        opening.await?
     }
 
     /// Records the node's result and closes the turn with it.
@@ -941,6 +951,41 @@ mod tests {
         let returned = f.context.append_with_sources(&run, "ret".into(), HistoryKind::Notice, out.output, out.context_sources).await.unwrap();
         f.context.database.context(f.context.access(None, Actor::User)).unwrap().purge(OperationId::new(), source.clone()).unwrap();
         assert!(matches!(f.context.read_payload(returned.pin, 0, 4096).await.unwrap_err().downcast_ref::<ContextError>(), Some(ContextError::Unavailable(_))));
+    }
+
+    /// A node the engine stops waiting for while its turn is still opening
+    /// (here dropped after one poll and a yield that lets the open start its
+    /// write) leaves no turn open: the open runs to its end regardless, and
+    /// the turn it opened, with nobody left to close it with a result, closes
+    /// as interrupted under the graph run.
+    #[tokio::test]
+    async fn a_node_dropped_while_opening_its_turn_closes_it() {
+        use futures::FutureExt;
+        use mmdb::context::{TurnKind, TurnState, TurnStatus};
+        let f = Fixture::new(crate::features::standard_snapshot(), true).await;
+        let executor = f.executor();
+        let node = json!({"nodeId": "read", "kind": "tool", "toolName": "context", "effectClass": "readOnly"});
+        let mut execute = Box::pin(executor.execute(NodeExecutionRequest {
+            execution_id: "cut-graph:read".into(), run_id: "cut-graph".into(), session_id: "cut-session".into(), topic_id: None,
+            plan_revision: 0, tool_snapshot_digest: String::new(), node: serde_json::from_value(node).unwrap(),
+            input: json!({}), attempt: 1, idempotency_key: None,
+        }));
+        assert!(execute.as_mut().now_or_never().is_none(), "the node is opening its turn");
+        tokio::task::yield_now().await;
+        drop(execute);
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(TurnState::Closed(turn)) = f.context.turn_state("cut-session", "cut-graph:read").await.unwrap() {
+                    break turn;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let Ok(turn) = closed.await else {
+            panic!("the dropped node's turn did not close: {:?}", f.context.turn_state("cut-session", "cut-graph:read").await);
+        };
+        assert_eq!((turn.kind, turn.parent_run.as_deref(), turn.outcome.status), (TurnKind::Tool, Some("cut-graph"), TurnStatus::Interrupted));
+        assert_eq!(f.context.open_runs("cut-session").await.unwrap(), Vec::<String>::new());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
