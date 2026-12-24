@@ -6,11 +6,13 @@
 mod acp;
 mod claude;
 mod codex;
+mod confined;
 mod process;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use acp::{AcpDriver, ConfinedAgent};
+pub(crate) use acp::AcpDriver;
+pub(crate) use confined::ConfinedAgent;
 #[cfg(test)]
 pub(crate) use acp::peer as acp_peer;
 pub(crate) use claude::ClaudeSdkDriver;

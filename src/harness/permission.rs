@@ -2,7 +2,7 @@
 //! mode a call runs at; the builtin driver then puts `builtin_gate` before
 //! every effect of its tools, and a plan attempt does not even see a tool it
 //! may not run (`exposes`). An agent outside the daemon asks for each
-//! operation it means to make, and `acp_disposition` answers it.
+//! operation it means to make, and `agent_disposition` answers it.
 use crate::{
     features::FeatureSnapshot,
     runtime::execution::is_project_shell,
@@ -234,9 +234,10 @@ pub(crate) struct Jail<'a> {
     pub protects: &'a (dyn Fn(&Path) -> bool + Send + Sync),
 }
 
-/// How an agent outside the daemon running at `mode`, with the call's
-/// `reach`, is answered when it asks for `operation` in `jail` (T3's
-/// `acpOperationDisposition`, with MiuMiu's capability ceiling). An
+/// How an agent outside the daemon (an ACP agent, Codex) running at `mode`,
+/// with the call's `reach`, is answered when it asks for `operation` in
+/// `jail` (T3's `acpOperationDisposition`, with MiuMiu's capability
+/// ceiling). An
 /// operation that names a protected path is refused, of any kind at any
 /// mode, as the builtin's jail refuses it. Reads, searches and thoughts are
 /// allowed; in plan nothing else is. Full access allows whatever the call's
@@ -246,7 +247,7 @@ pub(crate) struct Jail<'a> {
 /// mode no wider than the attempt's. A path that does not resolve may name
 /// a protected one, so an operation naming one asks where it would be
 /// allowed.
-pub(crate) fn acp_disposition(operation: &Operation<'_>, mode: &EffectiveMode, reach: Reach, jail: &Jail<'_>) -> Disposition {
+pub(crate) fn agent_disposition(operation: &Operation<'_>, mode: &EffectiveMode, reach: Reach, jail: &Jail<'_>) -> Disposition {
     use OperationKind::*;
     let resolved: Vec<Option<PathBuf>> = operation.locations.iter().map(|path| canonical(path)).collect();
     if resolved.iter().flatten().any(|path| (jail.protects)(path)) {
@@ -725,8 +726,8 @@ mod tests {
         let modes = |interaction| [Required, Edits, Auto, Full].map(|runtime| mode(runtime, interaction));
         let decide = |kind, locations: &[PathBuf], reach| {
             let operation = Operation { kind, locations, target: None };
-            let free = modes(InteractionMode::Default).map(|at| acp_disposition(&operation, &at, reach, &jail));
-            let planned = modes(InteractionMode::Plan).map(|at| acp_disposition(&operation, &at, reach, &jail));
+            let free = modes(InteractionMode::Default).map(|at| agent_disposition(&operation, &at, reach, &jail));
+            let planned = modes(InteractionMode::Plan).map(|at| agent_disposition(&operation, &at, reach, &jail));
             (free, planned)
         };
         for kind in [Read, Search, Think] {
@@ -755,7 +756,7 @@ mod tests {
 
         let switch = |target| {
             let operation = Operation { kind: SwitchMode, locations: &[], target };
-            modes(InteractionMode::Default).map(|at| acp_disposition(&operation, &at, all, &jail))
+            modes(InteractionMode::Default).map(|at| agent_disposition(&operation, &at, all, &jail))
         };
         assert_eq!(switch(Some(ModeRow::Plan)), [Allow; 4]);
         assert_eq!(switch(Some(ModeRow::Runtime(Edits))), [Deny, Allow, Allow, Allow]);

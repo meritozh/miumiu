@@ -1,10 +1,11 @@
-//! An ACP agent's process: the configured executable under the external-agent
-//! sandbox profile, given only the environment it needs, in a process group of
-//! its own that is stopped and reaped once its connection ends.
-use super::{Launch, Launched, Stop};
+//! The process of an agent outside the daemon (an ACP agent, Codex): its
+//! executable under the external-agent sandbox profile, given only the
+//! environment it needs, in a process group of its own that is stopped and
+//! reaped once its connection ends. `Launch` is the seam its drivers start
+//! it through, so their tests start a scripted peer instead.
+use super::DriverOutcome;
 use crate::tools::confinement::Confinement;
 use anyhow::{anyhow, Context, Result};
-use plugin_config::AcpAgentConfig;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop, ProcessGroup};
 use std::{
     ffi::{OsStr, OsString},
@@ -27,9 +28,37 @@ const EXIT_GRACE: Duration = Duration::from_secs(3);
 const REAP_LIMIT: Duration = Duration::from_secs(5);
 /// How much of what the agent writes to stderr is kept: the end of it.
 const STDERR_TAIL: usize = 16 * 1024;
+/// How much of the agent's stderr a failure's reason quotes: the end of it.
+const QUOTED_STDERR: usize = 512;
 
-/// The agent an `acpAgents` entry starts, settled once at startup: where its
-/// command resolves (or why it does not), its arguments, and its environment.
+/// Starts an agent for one connection: the confined process in the daemon, a
+/// scripted peer in the tests.
+#[async_trait::async_trait]
+pub(crate) trait Launch: Send + Sync {
+    /// The executable the agent starts from, or why it has none.
+    fn executable(&self) -> std::result::Result<&Path, &str>;
+    /// Starts the agent with `cwd` as its working directory, under `confinement`.
+    async fn launch(&self, cwd: &Path, confinement: &Confinement) -> Result<Launched>;
+}
+
+/// A started agent: what the client writes to it and reads from it, and the
+/// process behind them.
+pub(crate) struct Launched {
+    pub stdin: Box<dyn futures::AsyncWrite + Send + Unpin>,
+    pub stdout: Box<dyn futures::AsyncRead + Send + Unpin>,
+    pub process: Box<dyn Stop>,
+}
+
+#[async_trait::async_trait]
+pub(crate) trait Stop: Send {
+    /// Once the connection is gone, and with it the agent's stdin: lets the
+    /// agent exit, stops it if it does not, and returns the end of what it
+    /// wrote to stderr.
+    async fn stop(self: Box<Self>) -> String;
+}
+
+/// An agent the daemon starts, settled once at startup: where its command
+/// resolves (or why it does not), its arguments, and its environment.
 pub(crate) struct ConfinedAgent {
     executable: std::result::Result<PathBuf, String>,
     args: Vec<String>,
@@ -37,14 +66,15 @@ pub(crate) struct ConfinedAgent {
 }
 
 impl ConfinedAgent {
-    /// Resolves `config.command` and picks the agent's environment out of
-    /// `daemon`, the daemon's own environment; `home` is the owner's home,
-    /// whose `.local/bin` is searched after `PATH`.
-    pub(crate) fn new(config: &AcpAgentConfig, daemon: Vec<(OsString, OsString)>, home: Option<&Path>) -> Self {
+    /// Resolves `command`, to be started with `args`, and picks the agent's
+    /// environment out of `daemon`, the daemon's own environment: the fixed
+    /// variables and those named in `env`. `home` is the owner's home, whose
+    /// `.local/bin` is searched after `PATH`.
+    pub(crate) fn new(command: &str, args: Vec<String>, env: &[String], daemon: Vec<(OsString, OsString)>, home: Option<&Path>) -> Self {
         let path = daemon.iter().find(|(name, _)| name == "PATH").map(|(_, value)| value.as_os_str());
-        let executable = resolve(&config.command, path, home);
-        let environment = environment(daemon.clone(), &config.env, executable.as_deref().ok());
-        Self { executable, args: config.args.clone(), environment }
+        let executable = resolve(command, path, home);
+        let environment = environment(daemon.clone(), env, executable.as_deref().ok());
+        Self { executable, args, environment }
     }
 }
 
@@ -188,6 +218,24 @@ fn environment(daemon: Vec<(OsString, OsString)>, extra: &[String], executable: 
     kept
 }
 
+/// `outcome`, a failure quoting the end of what the agent wrote to stderr.
+pub(super) fn quoting(outcome: DriverOutcome, stderr: &str) -> DriverOutcome {
+    if stderr.is_empty() {
+        return outcome;
+    }
+    let mut start = stderr.len().saturating_sub(QUOTED_STDERR);
+    while !stderr.is_char_boundary(start) {
+        start += 1;
+    }
+    let quote = |reason: String| format!("{reason}; the agent wrote: {}", &stderr[start..]);
+    match outcome {
+        DriverOutcome::NotStarted { reason } => DriverOutcome::NotStarted { reason: quote(reason) },
+        DriverOutcome::Failed { reason } => DriverOutcome::Failed { reason: quote(reason) },
+        DriverOutcome::NeedsReconciliation { reason } => DriverOutcome::NeedsReconciliation { reason: quote(reason) },
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,9 +306,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let sandbox = Sandbox::protecting(workspace.clone(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], ProcessPolicy::default()).unwrap();
-        let config = AcpAgentConfig { command: agent.display().to_string(), args: Vec::new(), env: vec!["GEMINI_PROFILE".into()], model: None, modes: Default::default() };
         let daemon = vars(&[("HOME", home.to_str().unwrap()), ("PATH", "/usr/bin:/bin"), ("OPENAI_API_KEY", "sk-secret"), ("GEMINI_PROFILE", "work")]);
-        let confined = ConfinedAgent::new(&config, daemon, None);
+        let confined = ConfinedAgent::new(&agent.display().to_string(), Vec::new(), &["GEMINI_PROFILE".into()], daemon, None);
 
         let Launched { mut stdin, mut stdout, process } = confined.launch(&workspace, &sandbox.agent_confinement().unwrap()).await.unwrap();
         stdin.close().await.unwrap();

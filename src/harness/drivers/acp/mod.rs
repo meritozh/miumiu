@@ -2,19 +2,19 @@
 //! attempt: each `acpAgents` entry registers a driver of its id. An attempt
 //! runs in the agent's session mode that the entry's table maps the
 //! attempt's mode to (D1), and every permission the agent asks for is
-//! answered by `permission::acp_disposition` at that mode: allowed once,
+//! answered by `permission::agent_disposition` at that mode: allowed once,
 //! refused once, or put to the owner.
 mod calls;
-mod process;
 mod session;
 #[cfg(test)]
 pub(crate) mod peer;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use process::ConfinedAgent;
-
-use super::{hash, NativeBinding, Stamp};
+use super::{
+    confined::{quoting, Launch, Launched},
+    hash, NativeBinding, Stamp,
+};
 use crate::harness::{
     driver::{DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::AttemptRecord,
@@ -48,35 +48,6 @@ const TRAITS: DriverTraits = DriverTraits {
 const PROTOCOL_REV: &str = "acp-v1";
 /// The longest prompt disclosed to an agent, as to every external driver.
 const PROMPT_LIMIT: usize = 512 * 1024;
-/// How much of the agent's stderr a failure's reason quotes: the end of it.
-const QUOTED_STDERR: usize = 512;
-
-/// Starts an agent for one connection: the confined process in the daemon, a
-/// scripted peer in the tests.
-#[async_trait::async_trait]
-pub(crate) trait Launch: Send + Sync {
-    /// The executable the agent starts from, or why it has none.
-    fn executable(&self) -> std::result::Result<&Path, &str>;
-    /// Starts the agent with `cwd` as its working directory, under `confinement`.
-    async fn launch(&self, cwd: &Path, confinement: &Confinement) -> Result<Launched>;
-}
-
-/// A started agent: what the client writes to it and reads from it, and the
-/// process behind them.
-pub(crate) struct Launched {
-    pub stdin: Box<dyn futures::AsyncWrite + Send + Unpin>,
-    pub stdout: Box<dyn futures::AsyncRead + Send + Unpin>,
-    pub process: Box<dyn Stop>,
-}
-
-#[async_trait::async_trait]
-pub(crate) trait Stop: Send {
-    /// Once the connection is gone, and with it the agent's stdin: lets the
-    /// agent exit, stops it if it does not, and returns the end of what it
-    /// wrote to stderr.
-    async fn stop(self: Box<Self>) -> String;
-}
-
 pub(crate) struct AcpDriver {
     id: String,
     config: AcpAgentConfig,
@@ -274,23 +245,5 @@ fn row_name(row: ModeRow) -> String {
     match row {
         ModeRow::Plan => "plan".into(),
         ModeRow::Runtime(runtime) => serde_json::to_value(runtime).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
-    }
-}
-
-/// `outcome`, a failure quoting the end of what the agent wrote to stderr.
-fn quoting(outcome: DriverOutcome, stderr: &str) -> DriverOutcome {
-    if stderr.is_empty() {
-        return outcome;
-    }
-    let mut start = stderr.len().saturating_sub(QUOTED_STDERR);
-    while !stderr.is_char_boundary(start) {
-        start += 1;
-    }
-    let quote = |reason: String| format!("{reason}; the agent wrote: {}", &stderr[start..]);
-    match outcome {
-        DriverOutcome::NotStarted { reason } => DriverOutcome::NotStarted { reason: quote(reason) },
-        DriverOutcome::Failed { reason } => DriverOutcome::Failed { reason: quote(reason) },
-        DriverOutcome::NeedsReconciliation { reason } => DriverOutcome::NeedsReconciliation { reason: quote(reason) },
-        other => other,
     }
 }

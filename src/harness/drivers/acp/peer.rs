@@ -1,7 +1,7 @@
 //! A scripted ACP agent on an in-memory duplex, the second adapter of
 //! `Launch`: tests run attempts on the real driver and its real ACP client,
 //! with no process behind them.
-use super::{Launch, Launched, Stop};
+use crate::harness::drivers::confined::{Launch, Launched, Stop};
 use crate::tools::confinement::Confinement;
 use agent_client_protocol::{self as acp, schema::ProtocolVersion, v1::schema as v1, Agent, ByteStreams};
 use anyhow::Result;

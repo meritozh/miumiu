@@ -2,7 +2,7 @@
 //! them. Each report of a tool call is merged by its id, so a request that
 //! names only the id is judged by the kind and locations reported before
 //! it. A request is answered at once when the attempt's mode decides it
-//! (`permission::acp_disposition`), and otherwise put to the owner through
+//! (`permission::agent_disposition`), and otherwise put to the owner through
 //! the host; its responder is held until the host's verdict comes, and every
 //! responder still held when the turn is cancelled or ends is answered
 //! `Cancelled`, as the protocol requires. Nothing is ever answered with
@@ -13,7 +13,7 @@
 use super::session::Attempt;
 use crate::harness::{
     driver::{AskedApproval, DriverEvent, ToolActivity, Verdict},
-    permission::{acp_disposition, canonical, Disposition, ModeRow, Operation, OperationKind},
+    permission::{agent_disposition, canonical, Disposition, ModeRow, Operation, OperationKind},
 };
 use agent_client_protocol::{self as acp, v1::schema as v1};
 use anyhow::{Context, Result};
@@ -158,7 +158,7 @@ impl<'a> Calls<'a> {
         let attempt = self.attempt;
         let operation = Operation { kind: kind_of(call.kind()), locations: &call.locations, target: switch_target(attempt, call) };
         let description = describe(call);
-        match acp_disposition(&operation, &self.judged, attempt.reach, &attempt.jail) {
+        match agent_disposition(&operation, &self.judged, attempt.reach, &attempt.jail) {
             Disposition::Allow => self.decide(responder, &request.options, &id, description, true, events).await,
             Disposition::Deny => self.decide(responder, &request.options, &id, description, false, events).await,
             Disposition::Ask => {

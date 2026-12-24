@@ -476,7 +476,7 @@ async fn start_services<B: Bundle>(
     let daemon_environment: Vec<_> = std::env::vars_os().collect();
     let home = dirs::home_dir();
     let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
-        let launcher = crate::harness::ConfinedAgent::new(agent, daemon_environment.clone(), home.as_deref());
+        let launcher = crate::harness::ConfinedAgent::new(&agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
         Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
     });
     let drivers = crate::harness::Drivers::new(
