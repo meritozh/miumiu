@@ -121,6 +121,11 @@ pub(crate) struct AgentCallOutcome {
     /// without completing may so have changed something. Zero for an owned
     /// turn.
     pub completed_effects: u64,
+    /// Why routing ran no harness for a child call, when it ran none: the
+    /// reason its blocked routing decision gives (`RoutingDecision::reason`,
+    /// such as `UNKNOWN_PROFILE` or `MODE_REFUSED`); none once any attempt
+    /// ran it, and for an owned turn.
+    pub refused: Option<String>,
 }
 
 impl AgentCallOutcome {
@@ -173,7 +178,8 @@ impl CallRecords<'_> {
             .runs
             .get_run(&child.run)?
             .ok_or_else(|| anyhow::anyhow!("child run '{}' has no record", child.run))?;
-        let attempt = self.ledger.current(&child.run)?;
+        let head = self.ledger.snapshot(&child.run)?;
+        let attempt = head.as_ref().and_then(|head| head.current.clone());
         let error = || {
             attempt
                 .as_ref()
@@ -205,9 +211,13 @@ impl CallRecords<'_> {
                 RunStatus::Running => anyhow::bail!("child call '{}' is still running", child.run),
             },
         };
+        let refused = match attempt {
+            Some(_) => None,
+            None => head.and_then(|head| head.blocked).map(|decision| decision.reason),
+        };
         let spend = self.ledger.run_spend(&child.run)?;
         let completed_effects = self.ledger.run_completed_effects(&child.run)?;
-        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects })
+        Ok(AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status, text, spend, completed_effects, refused })
     }
 
     /// What a restart finds of the child call `child` once the ledger
@@ -527,6 +537,7 @@ impl SessionRuntime {
             text: None,
             spend: Spend::zero(),
             completed_effects: 0,
+            refused: None,
         })
     }
 

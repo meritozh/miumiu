@@ -29,7 +29,7 @@ use std::{
 pub use miumiu_contracts::harness::{
     Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision, BUILTIN,
 };
-use miumiu_contracts::harness::is_profile_id;
+use miumiu_contracts::harness::{is_profile_id, MODE_REFUSED, UNKNOWN_PROFILE};
 
 const PROFILE_NS: &str = "runtime.harness_profiles_v1";
 
@@ -194,6 +194,20 @@ fn runs_unchosen(c: &Candidate) -> bool {
     c.available && !c.mode.fallback
 }
 
+/// Why routing runs none of `candidates`: the reason every one was refused
+/// for, when they share one (a fixed harness's own candidate, or a mode
+/// above the call's bound, which refuses each alike); a fixed harness that
+/// has no candidate is unknown.
+fn refusal<'a>(fixed: Option<&str>, candidates: &'a [Candidate]) -> &'a str {
+    match candidates.split_first() {
+        None if fixed.is_some() => UNKNOWN_PROFILE,
+        Some((first, rest)) if rest.iter().all(|c| c.reason == first.reason) => {
+            first.reason.as_deref().unwrap_or("no_eligible_profile")
+        }
+        _ => "no_eligible_profile",
+    }
+}
+
 /// Makes `selection` ask for no wider a mode than `mode`, the mode an earlier
 /// attempt of the turn ran at: a successor runs no wider than the attempt it
 /// takes over from, whatever its own default.
@@ -339,7 +353,7 @@ impl HarnessRouter {
             };
             if let Err(Refused { reason, .. }) = resolved {
                 candidate.available = false;
-                candidate.reason = Some("mode_refused".into());
+                candidate.reason = Some(MODE_REFUSED.into());
                 candidate.detail = Some(reason);
             } else if let Err((code, detail)) = admission.admits(traits) {
                 candidate.available = false;
@@ -392,13 +406,7 @@ impl HarnessRouter {
         let reason = chosen
             .as_ref()
             .map(|(_, r)| *r)
-            .unwrap_or_else(|| {
-                if fixed.is_some() {
-                    candidates.first().and_then(|c| c.reason.as_deref()).unwrap_or("unknown_profile")
-                } else {
-                    "no_eligible_profile"
-                }
-            })
+            .unwrap_or_else(|| refusal(fixed, &candidates))
             .to_owned();
         let selected = chosen.map(|(id, _)| id);
         let profile_rev = candidates

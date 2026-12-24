@@ -1997,7 +1997,8 @@ async fn the_builtin_runs_auto_as_approval_required() {
 
 /// The daemon's `maxRuntimeMode` bounds every turn: a turn that asks for
 /// nothing is lowered to it, one that asks for more is refused with the
-/// reason, and one that asks within it runs as asked.
+/// reason, which the decision gives as every candidate's, and one that asks
+/// within it runs as asked.
 #[tokio::test]
 async fn the_ceiling_lowers_a_default_and_refuses_a_wider_request() {
     use serde_json::json;
@@ -2010,7 +2011,7 @@ async fn the_ceiling_lowers_a_default_and_refuses_a_wider_request() {
     let wider = HarnessSelection { runtime_mode: Some(RuntimeMode::FullAccess), ..Default::default() };
     let decision = harness.registry.evaluate(&wider, chat_asks(false, None)).await;
     let builtin = &recorded(&decision)[0];
-    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "no_eligible_profile"));
+    assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (None, "mode_refused"));
     assert_eq!(
         [&builtin["available"], &builtin["reason"], &builtin["detail"], &builtin["mode"]["runtime"]],
         [&json!(false), &json!("mode_refused"), &json!("runtime mode full-access is above the bound auto-accept-edits"), &json!("full-access")]
@@ -3520,7 +3521,7 @@ async fn a_child_call_runs_once_in_a_session_of_its_own() {
 
     let child = miumiu_contracts::harness::ChildCall::of(&parent.run_id, "call-1");
     let spend = super::ledger::Spend { calls: Some(1), tokens: Some(0) };
-    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()), spend, completed_effects: 0 };
+    let answered = AgentCallOutcome { session: child.session.clone(), run: child.run.clone(), status: CallStatus::Completed, text: Some("the child's answer".into()), spend, completed_effects: 0, refused: None };
     assert_eq!(first, answered);
     let requests = model.requests();
     assert_eq!((requests.len(), requests[0].system.as_deref()), (1, Some("Answer the one task.")));
@@ -3819,6 +3820,49 @@ async fn a_graph_agent_node_that_asks_for_plan_may_declare_it_only_reads() {
     let attempt = f.harness.ledger().current(&child.run).unwrap().expect("the call ran in its child run");
     assert_eq!(attempt.phase, AttemptPhase::Settled);
     assert_eq!((attempt.scope.mode.interaction, attempt.scope.mode.runtime), (InteractionMode::Plan, RuntimeMode::AutoAcceptEdits));
+}
+
+/// Whether the harness an agent node names exists is found when it runs:
+/// routing runs no harness for its call, so nothing ran, and the node
+/// fails as `unknown_harness`, its graph failing rather than waiting for
+/// the owner. The model is never asked.
+#[tokio::test]
+async fn a_graph_agent_node_naming_no_harness_the_daemon_has_fails_as_unknown() {
+    use crate::llm::providers::mock::MockModel;
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let model = MockModel::from_stream_turns(Vec::<Vec<crate::llm::providers::mock::MockStreamEvent>>::new());
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    let node = serde_json::json!({"prompt": "answer it", "effectClass": "nonIdempotentWrite", "selection": {"harness": "nowhere"}});
+    let (run, execution, _) = run_agent_node_as(&f, "unknown-harness-graph", node).await;
+
+    assert_eq!(run.status, GraphRunStatus::Failed);
+    assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::Failed, Some("unknown_harness")));
+    let child = execution.child.expect("the execution names its call");
+    assert!(f.harness.ledger().current(&child.run).unwrap().is_none(), "no attempt ran the call");
+    assert!(model.requests().is_empty());
+}
+
+/// An agent node that asks for a mode above its bound (a graph no Work
+/// owns runs unattended, at auto-accept-edits at most) is refused when it
+/// runs, whether or not it fixes a harness: the node fails as
+/// `mode_refused` with nothing run.
+#[tokio::test]
+async fn a_graph_agent_node_asking_above_its_bound_fails_as_mode_refused() {
+    use crate::llm::providers::mock::MockModel;
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let model = MockModel::from_stream_turns(Vec::<Vec<crate::llm::providers::mock::MockStreamEvent>>::new());
+    let f = chat_sessions(Arc::new(model.clone())).await;
+    for (session, selection) in [
+        ("wider-graph", serde_json::json!({"runtimeMode": "full-access"})),
+        ("wider-fixed-graph", serde_json::json!({"harness": "builtin", "runtimeMode": "full-access"})),
+    ] {
+        let node = serde_json::json!({"prompt": "answer it", "effectClass": "nonIdempotentWrite", "selection": selection});
+        let (run, execution, _) = run_agent_node_as(&f, session, node).await;
+        assert_eq!(run.status, GraphRunStatus::Failed, "{session}");
+        assert_eq!((execution.status, execution.error_code.as_deref()), (NodeExecutionStatus::Failed, Some("mode_refused")), "{session}");
+        assert!(execution.error.as_deref().is_some_and(|e| e.contains("was refused")), "{session}: {:?}", execution.error);
+    }
+    assert!(model.requests().is_empty());
 }
 
 /// An agent node whose child call failed before it completed any effect

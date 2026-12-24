@@ -48,6 +48,17 @@ pub struct HarnessProfile {
 
 pub const BUILTIN: &str = "builtin";
 
+/// The reason a routing decision gives when the harness a call fixed is
+/// neither a saved profile nor an enabled driver.
+pub const UNKNOWN_PROFILE: &str = "unknown_profile";
+
+/// The reason a candidate gives when it cannot run the mode the call asked
+/// for: one above the call's bound (its parent's mode or
+/// `maxRuntimeMode`), or one its driver runs neither as asked nor as
+/// approval-required. A decision that ran nothing gives it when every
+/// candidate did.
+pub const MODE_REFUSED: &str = "mode_refused";
+
 /// Whether `id` takes the form every harness id takes, a saved profile's,
 /// an `acpAgents` entry's and a built-in driver's alike: 1 to 64 lowercase
 /// ASCII letters, digits or '-'.

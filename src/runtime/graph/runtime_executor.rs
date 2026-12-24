@@ -17,6 +17,7 @@ use crate::runtime::agent_call::{
 use crate::runtime::context::{turn_outcome, ContextCoordinator};
 use crate::runtime::conversation::ConversationStatus;
 use crate::runtime::run::RunContext;
+use miumiu_contracts::harness::{MODE_REFUSED, UNKNOWN_PROFILE};
 use miumiu_contracts::permission::{CallSelection, EffectiveMode};
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{
@@ -392,7 +393,14 @@ pub(crate) fn child_node_output(called: anyhow::Result<AgentCallOutcome>) -> Res
         CallStatus::EffectUnknown => {
             Err(NodeExecutionFailure::effect_unknown("child_effect_unknown", ended("needs reconciliation")))
         }
-        CallStatus::Failed => Err(stopped("child_failed", "failed")),
+        // Routing ran no harness for it, so nothing ran: the harness it
+        // named is none the daemon has, or it asked for a mode it may not
+        // run at (above its bound, say).
+        CallStatus::Failed => match outcome.refused.as_deref() {
+            Some(UNKNOWN_PROFILE) => Err(NodeExecutionFailure::permanent("unknown_harness", ended("was refused"))),
+            Some(MODE_REFUSED) => Err(NodeExecutionFailure::permanent("mode_refused", ended("was refused"))),
+            _ => Err(stopped("child_failed", "failed")),
+        },
         CallStatus::Cancelled => Err(stopped("child_cancelled", "was cancelled")),
         CallStatus::Interrupted => Err(stopped("child_interrupted", "was interrupted")),
     }
