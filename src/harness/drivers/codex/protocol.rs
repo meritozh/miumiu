@@ -379,14 +379,35 @@ pub(crate) struct Thread {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Turn {
     pub id: String,
     pub status: TurnStatus,
-    /// Empty in `turn/start`'s receipt and in a turn Codex has not loaded.
+    /// As many of the turn's items as `items_view` says.
     #[serde(default)]
     pub items: Vec<ThreadItem>,
+    /// Unless it is `Full`, the turn may have more items than `items`
+    /// holds, its answer among them.
+    #[serde(default)]
+    pub items_view: ItemsView,
     #[serde(default)]
     pub error: Option<TurnError>,
+}
+
+/// How many of a turn's items Codex put in its `items`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ItemsView {
+    /// None: `turn/start`'s receipt, `turn/started` and `turn/completed`.
+    NotLoaded,
+    /// The message that opened the turn and the last agent message:
+    /// `thread/turns/list` unless asked otherwise.
+    Summary,
+    /// Every item Codex keeps; also what a Codex that does not say means.
+    #[default]
+    Full,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -635,7 +656,8 @@ pub(crate) struct ThreadReply {
 }
 
 /// `thread/turns/list`: a page of the thread's turns, newest first, each with
-/// a summary of its items that includes the user's message.
+/// a summary of its items (`ItemsView::Summary`) that includes the user's
+/// message.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ThreadTurnsList {

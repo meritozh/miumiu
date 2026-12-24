@@ -449,11 +449,23 @@ fn notifications_tolerate_what_codex_may_add() {
         ThreadItem::AgentMessage { id: "msg-1".into(), text: "Looking.".into(), phase: Some(MessagePhase::Commentary) },
         agent(Some(MessagePhase::FinalAnswer)),
     ];
-    assert_eq!(finished(turn.clone()), Turn { id: TURN.into(), status: TurnStatus::Completed, items: items.clone(), error: None });
+    assert_eq!(
+        finished(turn.clone()),
+        Turn { id: TURN.into(), status: TurnStatus::Completed, items: items.clone(), items_view: ItemsView::Full, error: None }
+    );
     for (status, read) in [("interrupted", TurnStatus::Interrupted), ("inProgress", TurnStatus::InProgress), ("parked", TurnStatus::Unknown)] {
         let mut changed = turn.clone();
         changed["status"] = json!(status);
         assert_eq!(finished(changed).status, read, "{status}");
+    }
+    // A Codex that does not say how many items it loaded loaded them all.
+    for (view, read) in [(Some("summary"), ItemsView::Summary), (Some("partial"), ItemsView::Unknown), (None, ItemsView::Full)] {
+        let mut changed = turn.clone();
+        match view {
+            Some(view) => changed["itemsView"] = json!(view),
+            None => drop(changed.as_object_mut().unwrap().remove("itemsView")),
+        }
+        assert_eq!(finished(changed).items_view, read, "{view:?}");
     }
 
     let count = |input: u64, output: u64| json!({"inputTokens": input, "cachedInputTokens": 20, "outputTokens": output, "reasoningOutputTokens": 5, "totalTokens": input + output});
@@ -513,7 +525,8 @@ fn a_real_app_server_transcript_decodes() {
     assert!(granular.requires_experimental_api(), "{}", granular.message);
 
     let receipt = response::<TurnStart>(answered(4, 4)).unwrap();
-    assert_eq!(receipt.turn, Turn { id: TURN.into(), status: TurnStatus::InProgress, items: vec![], error: None });
+    let not_loaded = Turn { id: TURN.into(), status: TurnStatus::InProgress, items: vec![], items_view: ItemsView::NotLoaded, error: None };
+    assert_eq!(receipt.turn, not_loaded);
 
     let user_message = ThreadItem::UserMessage { id: "01a2a83c-ceb1-7230-8358-ed37d711b720".into(), client_id: Some("probe-attempt-1".into()) };
     let Notification::ItemCompleted(item) = notified(6) else { panic!("line 7: {:?}", notified(6)) };
@@ -531,15 +544,17 @@ fn a_real_app_server_transcript_decodes() {
     assert_eq!((errors[0].will_retry, errors[0].error.message.as_str()), (true, "Reconnecting... 2/5"));
     assert!(!errors[1].will_retry && errors[1].error.message.starts_with("unexpected status 401"), "{:?}", errors[1]);
 
-    let failed = Turn { id: TURN.into(), status: TurnStatus::Failed, items: vec![], error: Some(errors[1].error.clone()) };
+    // `turn/completed` carries none of the turn's items; reading the thread
+    // gives all of them, and listing its turns a summary.
+    let failed = Turn { status: TurnStatus::Failed, error: Some(errors[1].error.clone()), ..not_loaded };
     let Notification::TurnCompleted(done) = notified(9) else { panic!("line 10: {:?}", notified(9)) };
     assert_eq!((done.thread_id.as_str(), &done.turn), (THREAD, &failed));
 
+    let with_message = |items_view| Turn { items: vec![user_message.clone()], items_view, ..failed.clone() };
     let read = response::<ThreadRead>(answered(11, 5)).unwrap();
-    let with_message = Turn { items: vec![user_message], ..failed };
-    assert_eq!(read.thread, Thread { id: THREAD.into(), turns: vec![with_message.clone()] });
+    assert_eq!(read.thread, Thread { id: THREAD.into(), turns: vec![with_message(ItemsView::Full)] });
     let page = response::<ThreadTurnsList>(answered(12, 6)).unwrap();
-    assert_eq!(page, TurnPage { data: vec![with_message], next_cursor: None });
+    assert_eq!(page, TurnPage { data: vec![with_message(ItemsView::Summary)], next_cursor: None });
 
     let no_turn = refused(13, 7);
     assert_eq!((no_turn.code, no_turn.message.as_str(), no_turn.requires_experimental_api()), (-32600, "no active turn to interrupt", false));
