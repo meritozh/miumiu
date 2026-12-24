@@ -228,15 +228,22 @@ pub(crate) struct Jail<'a> {
 
 /// How an agent outside the daemon running at `mode`, with the call's
 /// `reach`, is answered when it asks for `operation` in `jail` (T3's
-/// `acpOperationDisposition`, with MiuMiu's capability ceiling). Reads,
-/// searches and thoughts are allowed unless they touch a protected path; in
-/// plan nothing else is. Full access allows whatever the call's features
-/// reach; below it, an edit, a deletion or a move is allowed at
+/// `acpOperationDisposition`, with MiuMiu's capability ceiling). An
+/// operation that names a protected path is refused, of any kind at any
+/// mode, as the builtin's jail refuses it. Reads, searches and thoughts are
+/// allowed; in plan nothing else is. Full access allows whatever the call's
+/// features reach; below it, an edit, a deletion or a move is allowed at
 /// auto-accept-edits and above only when every path it names lies inside
 /// the jail, and the rest asks the owner. A mode switch is allowed only to a
-/// mode no wider than the attempt's.
+/// mode no wider than the attempt's. A path that does not resolve may name
+/// a protected one, so an operation naming one asks where it would be
+/// allowed.
 pub(crate) fn acp_disposition(operation: &Operation<'_>, mode: &EffectiveMode, reach: Reach, jail: &Jail<'_>) -> Disposition {
     use OperationKind::*;
+    let resolved: Vec<Option<PathBuf>> = operation.locations.iter().map(|path| canonical(path)).collect();
+    if resolved.iter().flatten().any(|path| (jail.protects)(path)) {
+        return Disposition::Deny;
+    }
     let row = ModeRow::of(mode);
     let full = row == ModeRow::Runtime(RuntimeMode::FullAccess);
     let unless_full = |reached: bool| match (reached, full) {
@@ -244,17 +251,8 @@ pub(crate) fn acp_disposition(operation: &Operation<'_>, mode: &EffectiveMode, r
         (true, true) => Disposition::Allow,
         (true, false) => Disposition::Ask,
     };
-    match operation.kind {
-        Read | Search | Think => {
-            let resolved: Vec<Option<PathBuf>> = operation.locations.iter().map(|path| canonical(path)).collect();
-            if resolved.iter().flatten().any(|path| (jail.protects)(path)) {
-                Disposition::Deny
-            } else if resolved.iter().any(Option::is_none) {
-                Disposition::Ask
-            } else {
-                Disposition::Allow
-            }
-        }
+    let disposition = match operation.kind {
+        Read | Search | Think => Disposition::Allow,
         _ if row == ModeRow::Plan => Disposition::Deny,
         Edit | Delete | Move => match unless_full(reach.write) {
             Disposition::Ask if row >= ModeRow::Runtime(RuntimeMode::AutoAcceptEdits) && inside(jail, operation.locations) => Disposition::Allow,
@@ -267,6 +265,10 @@ pub(crate) fn acp_disposition(operation: &Operation<'_>, mode: &EffectiveMode, r
             _ => Disposition::Deny,
         },
         Other => unless_full(true),
+    };
+    match disposition {
+        Disposition::Allow if resolved.iter().any(Option::is_none) => Disposition::Ask,
+        disposition => disposition,
     }
 }
 
@@ -625,12 +627,13 @@ mod tests {
         Jail { roots, protects }
     }
 
-    /// Each row of the ACP disposition, at each mode: reads are allowed
-    /// unless protected; in plan nothing else is; full access allows what
-    /// the features reach; an edit inside the workspace runs at
-    /// auto-accept-edits and auto; commands, fetches and the rest ask; a
-    /// feature the call lacks refuses its kind at every mode; a mode switch
-    /// goes only as wide as the attempt.
+    /// Each row of the ACP disposition, at each mode: whatever names a
+    /// protected path is refused; reads are allowed; in plan nothing else
+    /// is; full access allows what the features reach; an edit inside the
+    /// workspace runs at auto-accept-edits and auto; commands, fetches and
+    /// the rest ask; a feature the call lacks refuses its kind at every
+    /// mode; a mode switch goes only as wide as the attempt. A path that
+    /// does not resolve turns an allowance into a question.
     #[test]
     fn an_agents_operation_is_answered_by_its_kind_and_the_mode() {
         use Disposition::{Allow, Ask, Deny};
@@ -646,6 +649,7 @@ mod tests {
         let inner = [workspace.join("notes.md")];
         let outer = [root.join("elsewhere.md")];
         let secret = [guarded.join("key")];
+        let unresolved = [PathBuf::from("ws/notes.md")];
         let all = Reach { write: true, shell: true, web: true };
         let modes = |interaction| [Required, Edits, Auto, Full].map(|runtime| mode(runtime, interaction));
         let decide = |kind, locations: &[PathBuf], reach| {
@@ -658,19 +662,25 @@ mod tests {
             assert_eq!(decide(kind, &inner, all), ([Allow; 4], [Allow; 4]), "{kind:?}");
             assert_eq!(decide(kind, &outer, all), ([Allow; 4], [Allow; 4]), "{kind:?} outside the workspace");
             assert_eq!(decide(kind, &secret, all), ([Deny; 4], [Deny; 4]), "{kind:?} of a protected path");
+            assert_eq!(decide(kind, &unresolved, all), ([Ask; 4], [Ask; 4]), "{kind:?} of a path that does not resolve");
         }
         for kind in [Edit, Delete, Move] {
             assert_eq!(decide(kind, &inner, all), ([Ask, Allow, Allow, Allow], [Deny; 4]), "{kind:?}");
             assert_eq!(decide(kind, &outer, all), ([Ask, Ask, Ask, Allow], [Deny; 4]), "{kind:?} outside the workspace");
-            assert_eq!(decide(kind, &secret, all), ([Ask, Ask, Ask, Allow], [Deny; 4]), "{kind:?} of a protected path");
+            assert_eq!(decide(kind, &secret, all), ([Deny; 4], [Deny; 4]), "{kind:?} of a protected path");
+            assert_eq!(decide(kind, &[inner[0].clone(), secret[0].clone()], all), ([Deny; 4], [Deny; 4]), "{kind:?} of a protected path among others");
+            assert_eq!(decide(kind, &unresolved, all), ([Ask; 4], [Deny; 4]), "{kind:?} of a path that does not resolve");
             assert_eq!(decide(kind, &[], all), ([Ask, Ask, Ask, Allow], [Deny; 4]), "{kind:?} naming no path");
             assert_eq!(decide(kind, &inner, Reach { write: false, ..all }), ([Deny; 4], [Deny; 4]), "{kind:?} without workspace writes");
         }
         assert_eq!(decide(Execute, &[], all), ([Ask, Ask, Ask, Allow], [Deny; 4]));
+        assert_eq!(decide(Execute, &secret, all), ([Deny; 4], [Deny; 4]));
+        assert_eq!(decide(Execute, &unresolved, all), ([Ask; 4], [Deny; 4]));
         assert_eq!(decide(Execute, &[], Reach { shell: false, ..all }), ([Deny; 4], [Deny; 4]));
         assert_eq!(decide(Fetch, &[], all), ([Ask, Ask, Ask, Allow], [Deny; 4]));
         assert_eq!(decide(Fetch, &[], Reach { web: false, ..all }), ([Deny; 4], [Deny; 4]));
         assert_eq!(decide(Other, &inner, all), ([Ask, Ask, Ask, Allow], [Deny; 4]));
+        assert_eq!(decide(Other, &secret, all), ([Deny; 4], [Deny; 4]));
 
         let switch = |target| {
             let operation = Operation { kind: SwitchMode, locations: &[], target };
