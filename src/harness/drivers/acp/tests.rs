@@ -177,6 +177,21 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
     assert!(rig.agent.seen.lock().unwrap().loaded.is_empty());
 }
 
+/// A session the agent refuses to load, one it no longer has, gives way to a
+/// new session in the same attempt: the answer is bound to the new session,
+/// which later turns continue, and the disclosed package carried the history.
+#[tokio::test]
+async fn a_session_the_agent_refuses_to_load_gives_way_to_a_new_one() {
+    let rig = Rig::new(Script { refuses_load: true, ..Script::answering([answer(vec!["fresh"])]) }, entry(None));
+    let earlier = NativeBinding { native_thread_id: "earlier".into(), turn_id: "attempt-0".into(), profile_rev: rig.revision().await, storage_id: String::new() };
+    let (outcome, reported) = rig.attempt(Some(earlier), Stopping::Never).await;
+    let DriverOutcome::Answered { text, binding } = outcome else { panic!("{outcome:?}") };
+    assert_eq!((text.as_str(), binding.native_thread_id.as_str()), ("fresh", "session-1"));
+    assert_eq!(reported, ["accepted session-1 as attempt-1", "draft fresh"]);
+    let seen = rig.agent.seen.lock().unwrap();
+    assert_eq!((seen.loaded.as_slice(), seen.new_sessions.as_slice()), (["earlier".to_owned()].as_slice(), [rig.workspace()].as_slice()));
+}
+
 /// An agent that offers its modes as a config option is held to plan
 /// through it, and set to the entry's model through its model option. The
 /// options it reports after each change, the mode still plan, do not count

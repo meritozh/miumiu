@@ -118,21 +118,30 @@ fn refusal(request: &v1::RequestPermissionRequest) -> v1::RequestPermissionRespo
     })
 }
 
-/// Awaits a request before the prompt, for at most `SETUP_LIMIT`; none once
-/// the host asks the attempt to stop.
-async fn setup<T>(stop: &CancellationToken, what: &str, request: impl Future<Output = acp::Result<T>>) -> Result<Option<T>> {
+/// Awaits a request before the prompt, for at most `SETUP_LIMIT`: what the
+/// agent answered, refusals included; none once the host asks the attempt
+/// to stop.
+async fn answer<T>(stop: &CancellationToken, what: &str, request: impl Future<Output = acp::Result<T>>) -> Result<Option<acp::Result<T>>> {
     tokio::select! {
         biased;
         _ = stop.cancelled() => Ok(None),
         answered = tokio::time::timeout(SETUP_LIMIT, request) => {
-            let answered = answered.with_context(|| format!("the agent did not answer {what} within {} s", SETUP_LIMIT.as_secs()))?;
-            Ok(Some(answered.with_context(|| format!("the agent refused {what}"))?))
+            answered.map(Some).with_context(|| format!("the agent did not answer {what} within {} s", SETUP_LIMIT.as_secs()))
         }
     }
 }
 
-/// The answer of a `setup` step, or out of the function with `Ok(None)` once
-/// the host asks the attempt to stop.
+/// Awaits a request before the prompt as `answer` does, failing if the
+/// agent refuses it.
+async fn setup<T>(stop: &CancellationToken, what: &str, request: impl Future<Output = acp::Result<T>>) -> Result<Option<T>> {
+    let Some(answered) = answer(stop, what, request).await? else {
+        return Ok(None);
+    };
+    answered.map(Some).with_context(|| format!("the agent refused {what}"))
+}
+
+/// The answer of a step before the prompt, or out of the function with
+/// `Ok(None)` once the host asks the attempt to stop.
 macro_rules! or_stopped {
     ($setup:expr) => {
         match $setup? {
@@ -173,30 +182,52 @@ async fn open<'a>(
         None => "an unnamed ACP agent".into(),
     });
 
-    let resume = attempt.resume.filter(|_| introduced.agent_capabilities.load_session);
-    let (session, modes, options) = match resume {
-        Some(id) => {
-            let load = v1::LoadSessionRequest::new(id.to_owned(), attempt.cwd);
-            let loaded = or_stopped!(setup(stop, "session/load", cx.send_request(load).block_task()).await);
-            (v1::SessionId::new(id.to_owned()), loaded.modes, loaded.config_options)
-        }
-        None => {
-            let opened = or_stopped!(setup(stop, "session/new", cx.send_request(v1::NewSessionRequest::new(attempt.cwd)).block_task()).await);
-            (opened.session_id, opened.modes, opened.config_options)
-        }
+    let opened = match attempt.resume.filter(|_| introduced.agent_capabilities.load_session) {
+        Some(id) => or_stopped!(load(cx, stop, id, attempt.cwd).await),
+        None => or_stopped!(open_new(cx, stop, attempt.cwd).await),
     };
     // What the agent sent before the session's response belongs to no turn
     // of this attempt: a loaded session's history, replayed (R21), or chatter
     // from setting it up.
     while updates.try_recv().is_ok() {}
-    let options = options.unwrap_or_default();
-    let held = or_stopped!(PlanSession::hold(cx, stop, session, attempt.plan, modes, &options).await);
+    let options = opened.options.unwrap_or_default();
+    let held = or_stopped!(PlanSession::hold(cx, stop, opened.id, attempt.plan, opened.modes, &options).await);
     held.take_pending(updates)?;
     if let Some(model) = attempt.model {
         or_stopped!(held.select_model(cx, stop, model, &options).await);
         held.take_pending(updates)?;
     }
     Ok(Some(held))
+}
+
+/// A session the agent opened, and what it offers to set its mode and model.
+struct Opened {
+    id: v1::SessionId,
+    modes: Option<v1::SessionModeState>,
+    options: Option<Vec<v1::SessionConfigOption>>,
+}
+
+/// Loads the session `id` in `cwd`. An agent that refuses to (it no longer
+/// has the session, say) opens a new one in its place: the disclosed
+/// package carries the history. None once the host asks the attempt to stop.
+async fn load(cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, id: &str, cwd: &Path) -> Result<Option<Opened>> {
+    let load = v1::LoadSessionRequest::new(id.to_owned(), cwd);
+    let refused = match or_stopped!(answer(stop, "session/load", cx.send_request(load).block_task()).await) {
+        Ok(loaded) => return Ok(Some(Opened { id: v1::SessionId::new(id.to_owned()), modes: loaded.modes, options: loaded.config_options })),
+        // A connection that ended has no agent to open another session.
+        Err(error) if acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error) => {
+            return Err(error).context("the agent refused session/load");
+        }
+        Err(refused) => refused,
+    };
+    tracing::info!(session = id, "the agent refused session/load ({refused}); a new session takes its place");
+    open_new(cx, stop, cwd).await.with_context(|| format!("a new session in place of the one the agent refused to load ({refused})"))
+}
+
+/// Opens a new session in `cwd`; none once the host asks the attempt to stop.
+async fn open_new(cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, cwd: &Path) -> Result<Option<Opened>> {
+    let opened = or_stopped!(setup(stop, "session/new", cx.send_request(v1::NewSessionRequest::new(cwd)).block_task()).await);
+    Ok(Some(Opened { id: opened.session_id, modes: opened.modes, options: opened.config_options }))
 }
 
 /// Sends the prompt and reads the agent's turn until it ends. Once the host

@@ -46,6 +46,9 @@ pub(crate) enum Prompted {
 pub(crate) struct Script {
     pub name: &'static str,
     pub load_session: bool,
+    /// Whether it answers `session/load` with an error, as for a session it
+    /// no longer has.
+    pub refuses_load: bool,
     pub modes: Modes,
     /// What a loaded session replays as the agent's messages before `session/load` answers.
     pub replay: Vec<&'static str>,
@@ -62,6 +65,7 @@ impl Script {
         Self {
             name: "scripted-agent",
             load_session: true,
+            refuses_load: false,
             modes: Modes::Session { current: "default", offered: vec!["default", "plan", "auto"] },
             replay: Vec::new(),
             prompts: prompts.into_iter().collect(),
@@ -219,10 +223,13 @@ impl Connection {
                     let peer = peer();
                     async move |request: v1::LoadSessionRequest, responder, cx| {
                         peer.seen.lock().unwrap().loaded.push(request.session_id.to_string());
-                        let (replay, (modes, options)) = {
+                        let (refuses, replay, (modes, options)) = {
                             let script = peer.script.lock().unwrap();
-                            (script.replay.clone(), offered(&script.modes))
+                            (script.refuses_load, script.replay.clone(), offered(&script.modes))
                         };
+                        if refuses {
+                            return responder.respond_with_error(acp::Error::new(acp::ErrorCode::RESOURCE_NOT_FOUND, "no such session"));
+                        }
                         for text in replay {
                             cx.send_notification(chunk(&request.session_id, text))?;
                         }
