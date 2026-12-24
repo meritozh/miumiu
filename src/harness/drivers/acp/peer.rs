@@ -30,7 +30,8 @@ pub(crate) enum Prompted {
     Answer { chunks: Vec<&'static str>, stop: v1::StopReason },
     /// Asks permission for an edit, offering `options` in order, then answers "asked".
     AskPermission { options: Vec<v1::PermissionOptionKind> },
-    /// Reports it left plan for `mode`, then ends its turn once cancelled.
+    /// Reports it left plan for `mode`, the way it offers its modes, then
+    /// ends its turn once cancelled.
     LeavePlan(&'static str),
     /// Streams `chunk`, then ends its turn once cancelled.
     UntilCancelled { chunk: &'static str },
@@ -155,6 +156,10 @@ fn mode_update(session: &v1::SessionId, mode: impl Into<v1::SessionModeId>) -> v
     v1::SessionNotification::new(session.clone(), v1::SessionUpdate::CurrentModeUpdate(v1::CurrentModeUpdate::new(mode)))
 }
 
+fn options_update(session: &v1::SessionId, options: Vec<v1::SessionConfigOption>) -> v1::SessionNotification {
+    v1::SessionNotification::new(session.clone(), v1::SessionUpdate::ConfigOptionUpdate(v1::ConfigOptionUpdate::new(options)))
+}
+
 /// What a session response carries of `modes`.
 fn offered(modes: &Modes) -> (Option<v1::SessionModeState>, Option<Vec<v1::SessionConfigOption>>) {
     let select = |id: &str, category, current: &str, values: &[&str]| {
@@ -240,7 +245,7 @@ impl Connection {
             .on_receive_request(
                 {
                     let peer = peer();
-                    async move |request: v1::SetSessionConfigOptionRequest, responder, _cx| {
+                    async move |request: v1::SetSessionConfigOptionRequest, responder, cx| {
                         let value = request.value.as_value_id().map(ToString::to_string).unwrap_or_default();
                         peer.seen.lock().unwrap().options_set.push((request.config_id.to_string(), value.clone()));
                         let options = {
@@ -250,6 +255,7 @@ impl Connection {
                             }
                             offered(&script.modes).1.unwrap_or_default()
                         };
+                        cx.send_notification(options_update(&request.session_id, options.clone()))?;
                         responder.respond(v1::SetSessionConfigOptionResponse::new(options))
                     }
                 },
@@ -312,7 +318,7 @@ impl Connection {
                 })
             }
             Prompted::LeavePlan(mode) => {
-                cx.send_notification(mode_update(&session, mode))?;
+                cx.send_notification(self.leaving(&session, mode))?;
                 cx.spawn(once_cancelled(responder))
             }
             Prompted::UntilCancelled { chunk: text } => {
@@ -332,5 +338,16 @@ impl Connection {
                 Ok(())
             }),
         }
+    }
+
+    /// The update reporting the session in `mode`: a mode update, or the
+    /// options with the mode option set to it.
+    fn leaving(&self, session: &v1::SessionId, mode: &str) -> v1::SessionNotification {
+        let mut script = self.script.lock().unwrap();
+        let Modes::Options { mode: current, .. } = &mut script.modes else {
+            return mode_update(session, mode.to_owned());
+        };
+        *current = mode.to_owned();
+        options_update(session, offered(&script.modes).1.unwrap_or_default())
     }
 }

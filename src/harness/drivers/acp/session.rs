@@ -57,13 +57,14 @@ pub(super) struct Ended {
 struct Progress {
     introduced: Option<String>,
     prompted: bool,
+    /// How the agent reported leaving plan, as `PlanSession::left` says it.
     left_plan: Option<String>,
 }
 
 impl Progress {
     fn failed(&self, reason: String) -> DriverOutcome {
         match (&self.left_plan, self.prompted) {
-            (Some(mode), _) => DriverOutcome::NeedsReconciliation { reason: format!("the agent left plan for its mode `{mode}`: {reason}") },
+            (Some(left), _) => DriverOutcome::NeedsReconciliation { reason: format!("the agent left plan {left}: {reason}") },
             (None, false) => DriverOutcome::NotStarted { reason },
             (None, true) => DriverOutcome::Failed { reason },
         }
@@ -188,9 +189,8 @@ async fn open<'a>(
     // of this attempt: a loaded session's history, replayed (R21), or chatter
     // from setting it up.
     while updates.try_recv().is_ok() {}
-    let held = PlanSession { id: session, plan: attempt.plan };
     let options = options.unwrap_or_default();
-    or_stopped!(held.to_plan(cx, stop, modes, &options).await);
+    let held = or_stopped!(PlanSession::hold(cx, stop, session, attempt.plan, modes, &options).await);
     held.take_pending(updates)?;
     if let Some(model) = attempt.model {
         or_stopped!(held.select_model(cx, stop, model, &options).await);
@@ -266,83 +266,119 @@ async fn prompt(
     })
 }
 
-/// The session the attempt runs in, and the agent's mode it is held to.
+/// The session the attempt runs in, the agent's mode it is held to, and how.
 struct PlanSession<'a> {
     id: v1::SessionId,
     plan: &'a str,
+    hold: Hold,
 }
 
-impl PlanSession<'_> {
+/// Where the agent reports the session's mode: as its current session mode,
+/// or as the value of its select option of this id.
+enum Hold {
+    Modes,
+    Option(v1::SessionConfigId),
+}
+
+impl<'a> PlanSession<'a> {
+    /// Sets the session `id` to `plan`, through its modes or else its mode
+    /// option, and confirms it took: an agent that offers no plan mode, or
+    /// keeps another, runs nothing. None once the host asks the attempt to stop.
+    async fn hold(
+        cx: &acp::v1::ConnectionTo<Agent>,
+        stop: &CancellationToken,
+        id: v1::SessionId,
+        plan: &'a str,
+        modes: Option<v1::SessionModeState>,
+        options: &[v1::SessionConfigOption],
+    ) -> Result<Option<Self>> {
+        let hold = match modes {
+            Some(modes) => {
+                ensure!(modes.available_modes.iter().any(|mode| &*mode.id.0 == plan), "the agent offers no session mode `{plan}`");
+                if &*modes.current_mode_id.0 != plan {
+                    let set = v1::SetSessionModeRequest::new(id.clone(), plan.to_owned());
+                    or_stopped!(setup(stop, "session/set_mode", cx.send_request(set).block_task()).await);
+                }
+                Hold::Modes
+            }
+            None => {
+                let option = option_of(options, v1::SessionConfigOptionCategory::Mode, "mode").context("the agent offers no session modes, so it cannot be held to plan")?;
+                or_stopped!(select(cx, stop, &id, option, plan).await);
+                Hold::Option(option.id.clone())
+            }
+        };
+        Ok(Some(Self { id, plan, hold }))
+    }
+
     fn ours(&self, update: &v1::SessionNotification) -> bool {
         update.session_id == self.id
     }
 
-    /// Sets the session to plan, through its modes or else its mode option,
-    /// and confirms it took: an agent that offers no plan mode, or keeps
-    /// another, runs nothing. None once the host asks the attempt to stop.
-    async fn to_plan(
-        &self,
-        cx: &acp::v1::ConnectionTo<Agent>,
-        stop: &CancellationToken,
-        modes: Option<v1::SessionModeState>,
-        options: &[v1::SessionConfigOption],
-    ) -> Result<Option<()>> {
-        let plan = self.plan;
-        if let Some(modes) = modes {
-            ensure!(modes.available_modes.iter().any(|mode| &*mode.id.0 == plan), "the agent offers no session mode `{plan}`");
-            if &*modes.current_mode_id.0 != plan {
-                let set = v1::SetSessionModeRequest::new(self.id.clone(), plan.to_owned());
-                return setup(stop, "session/set_mode", cx.send_request(set).block_task()).await.map(|set| set.map(drop));
+    /// How `update` reports the agent left plan, if it does: a mode update
+    /// naming another mode, or, when the session is held through a mode
+    /// option, an update of the options in which that option is gone or set
+    /// to another value. Agents send the options whenever any of them
+    /// changes, so one still set to plan reports nothing.
+    fn left(&self, update: &v1::SessionUpdate) -> Option<String> {
+        let reported = match (update, &self.hold) {
+            (v1::SessionUpdate::CurrentModeUpdate(mode), _) => &*mode.current_mode_id.0,
+            (v1::SessionUpdate::ConfigOptionUpdate(options), Hold::Option(id)) => {
+                let Some(mode) = options.config_options.iter().find(|option| option.id == *id).and_then(current) else {
+                    return Some(format!("by no longer reporting its option `{id}`"));
+                };
+                mode
             }
-            return Ok(Some(()));
-        }
-        let Some(option) = option_of(options, v1::SessionConfigOptionCategory::Mode, "mode") else {
-            bail!("the agent offers no session modes, so it cannot be held to plan");
+            _ => return None,
         };
-        self.select(cx, stop, option, plan).await
+        (reported != self.plan).then(|| format!("for its mode `{reported}`"))
     }
 
     /// Sets the session's model option to `model`, and confirms it took.
     async fn select_model(&self, cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, model: &str, options: &[v1::SessionConfigOption]) -> Result<Option<()>> {
         let option = option_of(options, v1::SessionConfigOptionCategory::Model, "model").context("the agent offers no model option")?;
-        self.select(cx, stop, option, model).await
+        select(cx, stop, &self.id, option, model).await
     }
 
-    /// Sets the select option `option` to `value`, which it must offer, and
-    /// confirms the agent reports it set.
-    async fn select(&self, cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, option: &v1::SessionConfigOption, value: &str) -> Result<Option<()>> {
-        let id = &option.id;
-        let v1::SessionConfigKind::Select(select) = &option.kind else {
-            bail!("the agent's option `{id}` offers no values to choose from");
-        };
-        ensure!(values(select).any(|offered| offered == value), "the agent's option `{id}` offers no value `{value}`");
-        if &*select.current_value.0 == value {
-            return Ok(Some(()));
-        }
-        let set = v1::SetSessionConfigOptionRequest::new(self.id.clone(), id.clone(), v1::SessionConfigOptionValue::value_id(value.to_owned()));
-        let Some(set) = setup(stop, "session/set_config_option", cx.send_request(set).block_task()).await? else {
-            return Ok(None);
-        };
-        let now = set.config_options.iter().find(|option| option.id == *id).and_then(|option| match &option.kind {
-            v1::SessionConfigKind::Select(select) => Some(select.current_value.0.to_string()),
-            _ => None,
-        });
-        ensure!(now.as_deref() == Some(value), "the agent kept its option `{id}` at {now:?}, not `{value}`");
-        Ok(Some(()))
-    }
-
-    /// Takes in what the agent sent while the session was being set up: a
-    /// mode it reports must be plan; the rest is only logged.
+    /// Takes in what the agent sent while the session was being set up: it
+    /// must not report leaving plan; the rest is dropped. A report sent
+    /// before the agent answered the request that set plan counts too: the
+    /// client cannot tell it from a change made after.
     fn take_pending(&self, updates: &mut mpsc::UnboundedReceiver<v1::SessionNotification>) -> Result<()> {
         while let Ok(update) = updates.try_recv() {
             if !self.ours(&update) {
                 continue;
             }
-            if let v1::SessionUpdate::CurrentModeUpdate(mode) = &update.update {
-                ensure!(&*mode.current_mode_id.0 == self.plan, "the agent reports its mode as `{}`, not `{}`", mode.current_mode_id, self.plan);
+            if let Some(left) = self.left(&update.update) {
+                bail!("the agent left plan {left} before the prompt");
             }
         }
         Ok(())
+    }
+}
+
+/// Sets the select option `option` of `session` to `value`, which it must
+/// offer, and confirms the agent reports it set.
+async fn select(cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, session: &v1::SessionId, option: &v1::SessionConfigOption, value: &str) -> Result<Option<()>> {
+    let id = &option.id;
+    let v1::SessionConfigKind::Select(select) = &option.kind else {
+        bail!("the agent's option `{id}` offers no values to choose from");
+    };
+    ensure!(values(select).any(|offered| offered == value), "the agent's option `{id}` offers no value `{value}`");
+    if &*select.current_value.0 == value {
+        return Ok(Some(()));
+    }
+    let set = v1::SetSessionConfigOptionRequest::new(session.clone(), id.clone(), v1::SessionConfigOptionValue::value_id(value.to_owned()));
+    let set = or_stopped!(setup(stop, "session/set_config_option", cx.send_request(set).block_task()).await);
+    let now = set.config_options.iter().find(|option| option.id == *id).and_then(current);
+    ensure!(now == Some(value), "the agent kept its option `{id}` at {now:?}, not `{value}`");
+    Ok(Some(()))
+}
+
+/// The value a select option is set to.
+fn current(option: &v1::SessionConfigOption) -> Option<&str> {
+    match &option.kind {
+        v1::SessionConfigKind::Select(select) => Some(&*select.current_value.0),
+        _ => None,
     }
 }
 
@@ -368,16 +404,20 @@ struct Turn<'a> {
     held: &'a PlanSession<'a>,
     answer: String,
     oversized: bool,
-    /// The mode the agent reported leaving plan for.
+    /// How the agent first reported leaving plan.
     left_plan: &'a mut Option<String>,
 }
 
 impl Turn<'_> {
     /// Adds the agent's text to the answer and to the turn's preview, and
-    /// notes a mode other than plan. Tool calls, plans, usage and the rest
+    /// notes the agent leaving plan. Tool calls, plans, usage and the rest
     /// are left to step 25.
     async fn take(&mut self, update: v1::SessionNotification, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
         if !self.held.ours(&update) {
+            return Ok(());
+        }
+        if let Some(left) = self.held.left(&update.update) {
+            self.left_plan.get_or_insert(left);
             return Ok(());
         }
         match update.update {
@@ -388,9 +428,6 @@ impl Turn<'_> {
                 }
                 self.answer.push_str(&text.text);
                 events.send(DriverEvent::Draft { text: text.text }).await.context("the host stopped listening")?;
-            }
-            v1::SessionUpdate::CurrentModeUpdate(mode) if &*mode.current_mode_id.0 != self.held.plan => {
-                self.left_plan.get_or_insert(mode.current_mode_id.to_string());
             }
             other => tracing::trace!(update = ?std::mem::discriminant(&other), "ACP update not taken in"),
         }

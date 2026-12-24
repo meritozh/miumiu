@@ -178,7 +178,9 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
 }
 
 /// An agent that offers its modes as a config option is held to plan
-/// through it, and set to the entry's model through its model option.
+/// through it, and set to the entry's model through its model option. The
+/// options it reports after each change, the mode still plan, do not count
+/// as leaving plan.
 #[tokio::test]
 async fn an_agent_offering_its_modes_as_options_is_held_to_plan_and_given_its_model() {
     let modes = Modes::Options { mode: "default".into(), modes: vec!["default", "plan"], model: "slow".into(), models: vec!["slow", "fast"] };
@@ -251,14 +253,18 @@ async fn an_agent_that_ignores_its_cancel_is_cut_off() {
     assert_eq!((seen.cancels, seen.closed), (1, 1));
 }
 
-/// An agent that reports leaving plan during its turn may have changed
+/// An agent that reports leaving plan during its turn, as a session mode or
+/// through the mode option it was held to plan by, may have changed
 /// something: its turn is cancelled and the attempt awaits reconciliation.
 #[tokio::test]
 async fn an_agent_that_leaves_plan_awaits_reconciliation() {
-    let rig = Rig::new(Script::answering([Prompted::LeavePlan("auto")]), entry(None));
-    let (outcome, _) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).starts_with("the agent left plan for its mode `auto`"), "{outcome:?}");
-    assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
+    let options = Modes::Options { mode: "default".into(), modes: vec!["default", "plan", "auto"], model: "slow".into(), models: vec!["slow"] };
+    for modes in [Script::answering([]).modes, options] {
+        let rig = Rig::new(Script { modes, ..Script::answering([Prompted::LeavePlan("auto")]) }, entry(None));
+        let (outcome, _) = rig.attempt(None, Stopping::Never).await;
+        assert!(matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).starts_with("the agent left plan for its mode `auto`"), "{outcome:?}");
+        assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
+    }
 }
 
 /// Each way the agent ends its turn ends the attempt: an empty answer,
