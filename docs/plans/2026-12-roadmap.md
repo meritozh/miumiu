@@ -226,6 +226,7 @@
 - H4b 第 26 步评审后的修正之一：解出的 Codex 回合带上 `itemsView`，说明它的 `items` 载入了多少。`turn/start` 的回执与 `turn/completed` 一项也不带，`thread/turns/list` 默认只给摘要；以前解出来的完成回合分不出是没载入还是没有回答，第 27 步恢复时会把有回答的回合当作没有回答。恢复改为只从载入全部项的回合取回答（[H 线设计](2026-12-h-line.md) §6.5、§6.8）。
 - H4b 第 26 步评审后的修正之二：Codex 的命令审批解出 `kind`（运行命令、写进正在运行的命令的 stdin）与网络上下文（要访问的主机与协议）。以前只解出命令与目录，同意运行一次 `npm install` 之后，同一条命令的 stdin 输入与访问某个主机的请求解出来一模一样，第 27 步的会话授权会不问就放行它们；`kind` 或协议认不出时只算一次同意，读不了时拒绝请求（[H 线设计](2026-12-h-line.md) §6.4、§6.8）。
 - H4b 第 26 步评审后的修正之三：解出 Codex 的 `item/started` 与 `fileChange` 项（改动的路径与种类）。文件改动审批本身只带 item id，以前项是 `Unknown`、开始的通知也不解，第 27 步的审批卡片说不出要改哪些文件，会话授权也没有可依据的对象；现在驱动可以按 item id 记下改动，等审批来时用。项先于审批到来是读上游源码得出的，第 27 步的真实验收核实（[H 线设计](2026-12-h-line.md) §6.4、§6.7、§6.8）。
+- H4b 第 26 步评审后的修正之四：Codex 的版本下限由 0.178.0 提到 0.179.0。夹具与实测只用过本机自更新后的 0.179.0，丢了回执时找回回合要靠 `clientUserMessageId` 回到用户消息的 `clientId`，这只在 0.179.0 上看到；对照上游两个 tag 的 schema，驱动用到的定义只差一段说明。没问主人就采用了新版本，列入设计 §11 待确认（[H 线设计](2026-12-h-line.md) §6.1、§6.8、§11）。
 - 已知问题（未修）：
   - 流空闲超时（300 秒）没有对长时间无输出的推理模型做过实测。
   - 第 25 步的真实验收没有做完：agy 失去登录，只跑了计划模式那一轮，一次真实的权限请求也没观察到。按 tool call 合并 kind 与 locations、选项（缺「拒绝一次」时整轮取消）、执行类请求带不带输入、agy 在 `default` 下改文件前是否请求权限（`auto-accept-edits` 的前提），都只对照了脚本化的 agent。主人重新登录 agy 后补做 `auto-accept-edits` 回合（工作区内外各一处编辑、拒绝一次）与取消，并把真实请求做成测试夹具（[H 线设计](2026-12-h-line.md) §5.14）。
@@ -396,7 +397,7 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
   - 测试用 tokio duplex 上的脚本化对端（这算第二个适配器）。
   - 删掉 `drivers/mod.rs` 的大部分（`codex.rs` 由 H4b 重写）、逐次读取的 git 证据（`ReviewReads`）、对原生线程的 observe、`disabledHarnesses` 配置。`claude.rs` 与 `claude-sdk/`（及 dependabot 的 npm 条目）暂时保留：Claude 暂缓到研究出 Rust 生态里的 ACP 接法之后（2026-12-18 决定）。
 - **H4b Codex 原生驱动（决定 13）**：Codex 不走 ACP，由一个 Rust 写的 `HarnessDriver` 直接说 `codex app-server` 协议，与 T3 的做法相同（`CodexAdapter.ts` 的 `codexRuntimeModeTurnDefaults` 把运行模式映射成 approvalPolicy 加 sandboxPolicy）。
-  - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0【实测】。协议本身没有版本号可协商，改为读取 userAgent 里的版本，要求不低于 0.178.0；遇到 `requires experimentalApi capability` 错误视为不兼容。
+  - 现有 `codex.rs` 精确锁定 userAgent `miumiu/0.167.2`，本机是 0.178.0【实测】。协议本身没有版本号可协商，改为读取 userAgent 里的版本，要求不低于 0.179.0（原定 0.178.0，本机自更新后夹具与实测都按 0.179.0，待主人确认，见 [H 线设计](2026-12-h-line.md) §6.1、§11）；遇到 `requires experimentalApi capability` 错误视为不兼容。
   - 只用稳定接口（`experimentalApi:false`）。协议类型手写，对未知值容错（item 类型、turn 状态、线程状态、服务端请求方法都带 `#[serde(other)] Unknown`）。
   - 不依赖上游 crate：`codex-app-server-protocol`（rust-v0.178.0）会拉进 513 个 crate【实测】。也不依赖第三方 `codex-codes`：遇到未知变体整帧解析失败【实测】。
   - 用 `codex app-server generate-json-schema` 的输出做参考和测试夹具；它与上游 tag 中提交的 schema 逐字节一致【实测】。
