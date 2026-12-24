@@ -480,7 +480,7 @@ impl WorkDriver {
                 return Ok(());
             }
             if !stopping && slots.owners.len() < self.max_active {
-                if let Some(work) = self.select(ordinary_turn, slots)? {
+                if let Some(work) = self.select(ordinary_turn, slots).await? {
                     ordinary_turn = work.answer_priority;
                     slots.start(self.clone(), work.work_id);
                     continue;
@@ -509,17 +509,18 @@ impl WorkDriver {
         }
     }
 
-    fn select(&self, ordinary_turn: bool, slots: &Slots) -> WorkResult<Option<WorkState>> {
+    async fn select(&self, ordinary_turn: bool, slots: &Slots) -> WorkResult<Option<WorkState>> {
         for priority in [!ordinary_turn, ordinary_turn] {
             let mut after = None;
             loop {
                 let page = self.runtime.store.ready(after.as_deref(), 8)?;
-                if let Some(work) = page
-                    .items
-                    .into_iter()
-                    .find(|w| w.answer_priority == priority && !slots.contains(w.work_id))
-                {
-                    return Ok(Some(work));
+                for work in page.items {
+                    if work.answer_priority == priority
+                        && !slots.contains(work.work_id)
+                        && self.session_free(&work).await?
+                    {
+                        return Ok(Some(work));
+                    }
                 }
                 after = page.next;
                 if after.is_none() {
@@ -528,6 +529,39 @@ impl WorkDriver {
             }
         }
         Ok(None)
+    }
+
+    /// Whether the next round of the ready `work` can open its turn in the
+    /// Work's session, which holds one open turn at a time. A round whose
+    /// outcome came after its call returned (a reconciliation, an
+    /// observation, the projection retry) is settled before its turn
+    /// closes, and that close can fail, so the session of a ready Work may
+    /// still hold its last round's turn. A turn whose run has ended closes
+    /// here, as its settlement closes it (`close_ended_turn`, which leaves a
+    /// turn whose outcome is not yet acknowledged); one still open after
+    /// that keeps the Work waiting for a later pass: the settlement that
+    /// acknowledges the outcome wakes the driver, which also looks again
+    /// every few seconds.
+    async fn session_free(&self, work: &WorkState) -> WorkResult<bool> {
+        let Some(binding) = work.binding() else {
+            return Ok(true);
+        };
+        let assignment = self.runtime.store.require::<Assignment>(&format!(
+            "work/{}/assignment/{}",
+            work.work_id, binding.assignment_id
+        ))?;
+        let context = self.sessions.context();
+        let session = assignment.session_id.as_str();
+        let free = async {
+            for run in context.open_runs(session).await? {
+                context.close_ended_turn(session, &run).await?;
+            }
+            anyhow::Ok(context.open_runs(session).await?.is_empty())
+        };
+        Ok(free.await.unwrap_or_else(|error| {
+            tracing::warn!(work_id = %work.work_id, %error, "the Work's session still holds a turn; its next round waits");
+            false
+        }))
     }
 
     fn validate_dispatch(&self, work: &WorkState, spec: &WorkSpec) -> WorkResult<()> {

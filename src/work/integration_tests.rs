@@ -303,6 +303,65 @@ async fn driver_lifecycle_waiting_recovery_and_terminal_receipts() {
     d2.stop(Duration::from_secs(1)).await.unwrap();
 }
 
+/// A round settled before its turn closed (a reconciliation, an observation
+/// or the projection retry settles the round, then closes the turn; the
+/// close may fail) leaves the Work ready while its session still holds that
+/// turn. The driver closes the ended round's turn before the next round
+/// opens its own, so the next round runs instead of failing on the busy
+/// session and sending the Work to recovery.
+#[tokio::test]
+async fn the_next_round_starts_once_the_driver_closes_a_settled_rounds_turn() {
+    use crate::runtime::conversation::ConversationTurnRecord;
+    use crate::tools::types::ToolInvocationContext;
+    use mmdb::context::{TurnState, TurnStatus};
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let id = rt.create(features(), create_request(&f)).unwrap().work_id;
+    let session = format!("work-{id}-1");
+    f.internal(id, InternalAction::Assign { session_id: session.clone(), environment_id: None }).unwrap();
+    // The first round reports that the Work continues, and its run ends.
+    let input = super::execution_tests::reserve(&f, id);
+    let reg = Arc::new(ToolRegistry::new());
+    let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+    let grants = crate::work::tools::assemble(&rt, &input, &f.view(id).spec.definition).unwrap();
+    let report = grants.iter().find(|t| t.tool.name == "work_report").unwrap().tool.handler.clone();
+    let mut start = f.work.claim_execution(&runs, &reg, input.clone(), grants, None).unwrap().unwrap();
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let round_turn = context.begin_execution(&input, &start.scope.handle(), ConversationTurnRecord::for_execution(&input).unwrap(), None).await.unwrap();
+    let h = start.scope.handle();
+    let inv = ToolInvocationContext::new(h.scope(), h.features()).with_run(input.run.clone()).with_execution(Some(h.clone())).with_invocation_id("continue");
+    let payload = json!({"body":"Processed","processed_inputs":[1],"artifacts":[],"new_sources":[],"next":"continue","next_action":"Investigate next detail"});
+    round_turn.emit(crate::agent::types::AgentEvent::ToolStart {
+        tool_name: "work_report".into(), tool_call_id: "continue".into(), arguments: payload.clone(),
+        effect_contract: crate::tools::types::ToolEffectContract::non_idempotent_write(),
+    }).await.unwrap();
+    let reported = report.execute(&payload, &inv).await.unwrap();
+    round_turn.emit(crate::agent::types::AgentEvent::ToolEnd {
+        tool_name: "work_report".into(), tool_call_id: "continue".into(), result: reported.to_string(),
+        success: true, outcome: ToolOutcome::Succeeded, error: None,
+    }).await.unwrap();
+    drop(round_turn);
+    start.run.complete().await.unwrap();
+    h.finish_active(1).await.unwrap();
+    drop((h, start));
+    // Settled as a late settlement settles it: the Work is ready, the turn still open.
+    rt.settle_round(&super::execution_tests::ledger(&f), id).unwrap();
+    let ready = f.view(id);
+    assert!(ready.active_run.is_none() && ready.recovery.is_empty(), "{ready:?}");
+    assert_eq!(context.open_runs(&session).await.unwrap(), [input.run.run_id.clone()]);
+
+    let model = MockModel::from_stream_turns([decision_turn(vec![])]);
+    let driver = start_driver(&f, &rt, context.clone(), runs, reg, 1, model.clone()).await;
+    let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+    assert!(waiting.recovery.is_empty(), "{:?}", waiting.recovery);
+    assert_eq!(model.request_count(), 1);
+    match context.turn_state(&session, &input.run.run_id).await.unwrap() {
+        Some(TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, TurnStatus::Completed),
+        other => panic!("expected the settled round's turn to be closed, got {other:?}"),
+    }
+    driver.stop(Duration::from_secs(2)).await.unwrap();
+}
+
 #[tokio::test]
 async fn shutdown_timeout_reconcile_and_writer_draining() {
     let f = Fixture::new();
