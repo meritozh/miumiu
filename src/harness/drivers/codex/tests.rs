@@ -487,8 +487,11 @@ async fn a_thread_codex_no_longer_has_gives_way_to_a_new_one() {
 /// and apps bring. The override is not taken on trust: once the thread is
 /// open the driver lists its servers, page by page, and a server listed as
 /// anything but `disabled` (one the override did not reach, or one Codex
-/// has yet to start) stops the attempt before its turn, as does Codex
-/// refusing to read its config or list the servers.
+/// has yet to start) stops the attempt before its turn, as does a server
+/// switched off by name that no page lists (an empty or partial list shows
+/// nothing of it) and Codex refusing to read its config or list the
+/// servers. An owner with no MCP server configured gets an empty list and
+/// the turn.
 #[tokio::test]
 async fn a_plan_thread_has_every_mcp_server_off() {
     let rig = Rig::new();
@@ -514,6 +517,8 @@ async fn a_plan_thread_has_every_mcp_server_off() {
     for (listed, left_on) in [
         (vec![("node_repl", "disabled"), ("cua_repl", "connected")], "Codex kept the MCP server `cua_repl` on (Connected) in a plan thread"),
         (vec![("pencil", "notStarted")], "Codex kept the MCP server `pencil` on (NotStarted) in a plan thread"),
+        (vec![], "Codex did not list the MCP server `node_repl` as off in a plan thread"),
+        (vec![("node_repl", "disabled")], "Codex did not list the MCP server `pencil` as off in a plan thread"),
     ] {
         rig.codex.serve(move |mut peer| async move {
             peer.handshake("0.179.0").await;
@@ -526,6 +531,18 @@ async fn a_plan_thread_has_every_mcp_server_off() {
         assert!(matches!(&outcome, DriverOutcome::NotStarted { reason } if reason == left_on), "{outcome:?}");
         assert!(reported.is_empty(), "{reported:?}");
     }
+
+    rig.codex.serve(|mut peer| async move {
+        peer.handshake("0.179.0").await;
+        peer.read_config(&[]).await;
+        peer.start_thread(THREAD).await;
+        peer.list_servers(&[], None).await;
+        peer.start_turn(TURN).await;
+        complete(&mut peer, "no servers").await;
+        drain(&mut peer).await;
+    });
+    let (outcome, _) = rig.run(Run::at(planned())).await;
+    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "no servers"), "{outcome:?}");
 
     for refused in ["config/read", "mcpServerStatus/list"] {
         rig.codex.serve(move |mut peer| async move {

@@ -709,6 +709,12 @@ impl ThreadConfig {
             features: Features { plugins: false, apps: false },
         }
     }
+
+    /// The servers switched off by name, each of which a thread opened with
+    /// this override must list as off.
+    pub(crate) fn servers_off(&self) -> impl Iterator<Item = &str> {
+        self.mcp_servers.keys().map(String::as_str)
+    }
 }
 
 /// `thread/start`: a new thread in `cwd`, with the thread's own defaults.

@@ -22,7 +22,11 @@ use crate::harness::{
 };
 use anyhow::{bail, Context, Result};
 use miumiu_contracts::{harness::NativeBinding, permission::EffectiveMode};
-use std::{collections::VecDeque, path::Path, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::Path,
+    time::Duration,
+};
 use tokio::{
     sync::mpsc,
     time::{sleep_until, Instant},
@@ -201,8 +205,8 @@ async fn converse(
         Ok(thread) => thread,
         Err(error) => return Ok(refused("thread/start", error, progress)),
     };
-    if config.is_some() {
-        match or_stopped!(mcp_left_on(wire, stop, &thread).await) {
+    if let Some(config) = &config {
+        match or_stopped!(mcp_left_on(wire, stop, &thread, config).await) {
             Ok(None) => {}
             Ok(Some(reason)) => return Ok(DriverOutcome::NotStarted { reason }),
             Err(error) => return Ok(refused("mcpServerStatus/list", error, progress)),
@@ -272,13 +276,16 @@ async fn open(wire: &mut Wire, stop: &CancellationToken, attempt: &Attempt<'_>, 
     Ok(setup(wire, stop, &start).await?.map(|answered| answered.map(|started| started.thread.id)))
 }
 
-/// Why the plan thread `thread` still has an MCP server on, as Codex lists
-/// the thread's servers; none when every one is off. A server whose state
-/// Codex does not give, or gives as anything but `disabled` (`notStarted`
-/// included: Codex starts servers lazily), is on, so a server the override
-/// did not reach stops the attempt before its turn. Codex's refusal to
-/// list them.
-async fn mcp_left_on(wire: &mut Wire, stop: &CancellationToken, thread: &str) -> Result<Setup<Option<String>>> {
+/// Why the plan thread `thread`, opened with `config`, may still have an
+/// MCP server on, as Codex lists the thread's servers; none when every one
+/// is off. A server whose state Codex does not give, or gives as anything
+/// but `disabled` (`notStarted` included: Codex starts servers lazily), is
+/// on, so a server the override did not reach stops the attempt before its
+/// turn. So does a server `config` switched off that the list leaves out:
+/// an empty or partial list shows nothing of it. Codex's refusal to list
+/// them.
+async fn mcp_left_on(wire: &mut Wire, stop: &CancellationToken, thread: &str, config: &ThreadConfig) -> Result<Setup<Option<String>>> {
+    let mut unlisted: BTreeSet<&str> = config.servers_off().collect();
     let mut cursor = None;
     for _ in 0..MCP_PAGES {
         let page = match setup(wire, stop, &McpServerStatusList::of(thread.to_owned(), cursor)).await? {
@@ -286,13 +293,16 @@ async fn mcp_left_on(wire: &mut Wire, stop: &CancellationToken, thread: &str) ->
             Some(Err(refused)) => return Ok(Some(Err(refused))),
             Some(Ok(page)) => page,
         };
-        if let Some(on) = page.data.into_iter().find(|server| server.runtime_status != Some(McpServerState::Disabled)) {
+        if let Some(on) = page.data.iter().find(|server| server.runtime_status != Some(McpServerState::Disabled)) {
             let state = on.runtime_status.map_or_else(|| "with no state".to_owned(), |state| format!("{state:?}"));
             return Ok(Some(Ok(Some(format!("Codex kept the MCP server `{}` on ({state}) in a plan thread", on.name)))));
         }
+        for server in &page.data {
+            unlisted.remove(server.name.as_str());
+        }
         match page.next_cursor {
             Some(next) => cursor = Some(next),
-            None => return Ok(Some(Ok(None))),
+            None => return Ok(Some(Ok(unlisted.first().map(|name| format!("Codex did not list the MCP server `{name}` as off in a plan thread"))))),
         }
     }
     Ok(Some(Ok(Some(format!("Codex listed more than {MCP_PAGES} pages of MCP servers for a plan thread")))))
