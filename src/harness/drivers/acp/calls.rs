@@ -7,7 +7,9 @@
 //! responder still held when the turn is cancelled or ends is answered
 //! `Cancelled`, as the protocol requires. Nothing is ever answered with
 //! `AllowAlways`: a standing rule would live in the agent, out of the
-//! owner's sight (R20).
+//! owner's sight (R20). `Cancelled` means the turn was cancelled, so a
+//! request answered so while the turn runs (the owner cancelled it, or the
+//! agent offered no option to allow or refuse it once) cancels the turn.
 use super::session::Attempt;
 use crate::harness::{
     driver::{AskedApproval, DriverEvent, ToolActivity, Verdict},
@@ -95,6 +97,9 @@ pub(super) struct Calls<'a> {
     asked: u64,
     /// Once the turn is cancelled, every request is answered `Cancelled`.
     cancelled: bool,
+    /// A request was answered `Cancelled` while the turn ran, which
+    /// cancels the turn.
+    cancels_turn: bool,
 }
 
 impl<'a> Calls<'a> {
@@ -109,6 +114,7 @@ impl<'a> Calls<'a> {
             verdicts: FuturesUnordered::new(),
             asked: 0,
             cancelled: false,
+            cancels_turn: false,
         }
     }
 
@@ -161,7 +167,7 @@ impl<'a> Calls<'a> {
                     id: format!("acp-{}-{}", self.asked, &blake3::hash(id.0.as_bytes()).to_hex()[..16]),
                     digest: digest(self.session, &id, call),
                     kind: request_kind(call.kind()),
-                    subject: subject(attempt.agent, call),
+                    subject: subject(attempt.agent, attempt.cwd, call),
                     description,
                 };
                 let (tell, verdict) = tokio::sync::oneshot::channel();
@@ -175,7 +181,7 @@ impl<'a> Calls<'a> {
     }
 
     async fn decide(&mut self, responder: Responder, options: &[v1::PermissionOption], id: &v1::ToolCallId, description: String, allowed: bool, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
-        answer(responder, options, if allowed { Verdict::Allow } else { Verdict::Reject });
+        self.cancels_turn |= answer(responder, options, if allowed { Verdict::Allow } else { Verdict::Reject });
         let decided = DriverEvent::Decided { id: shown(&id.0), description, allowed };
         events.send(decided).await.context("the host stopped listening")
     }
@@ -192,8 +198,14 @@ impl<'a> Calls<'a> {
     /// Answers the request `id` as the host's `verdict` says.
     pub(super) fn answer(&mut self, id: &str, verdict: Verdict) {
         if let Some(held) = self.held.remove(id) {
-            answer(held.responder, &held.options, verdict);
+            self.cancels_turn |= answer(held.responder, &held.options, verdict);
         }
+    }
+
+    /// Whether a request was answered `Cancelled` while the turn ran, so
+    /// the turn is to be cancelled.
+    pub(super) fn cancels_turn(&self) -> bool {
+        self.cancels_turn
     }
 
     /// Answers every request still held `Cancelled`, as the protocol
@@ -211,8 +223,8 @@ impl<'a> Calls<'a> {
 /// Answers a request with the option `verdict` names: `AllowOnce` to allow
 /// (never `AllowAlways`), `RejectOnce` to refuse. When the agent offers no
 /// such option, or the turn is cancelled, the request is answered
-/// `Cancelled`.
-pub(super) fn answer(responder: Responder, options: &[v1::PermissionOption], verdict: Verdict) {
+/// `Cancelled`; whether it was.
+pub(super) fn answer(responder: Responder, options: &[v1::PermissionOption], verdict: Verdict) -> bool {
     let wanted = match verdict {
         Verdict::Allow => Some(v1::PermissionOptionKind::AllowOnce),
         Verdict::Reject => Some(v1::PermissionOptionKind::RejectOnce),
@@ -223,9 +235,11 @@ pub(super) fn answer(responder: Responder, options: &[v1::PermissionOption], ver
         Some(option) => v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(option.option_id.clone())),
         None => v1::RequestPermissionOutcome::Cancelled,
     };
+    let cancelled = outcome == v1::RequestPermissionOutcome::Cancelled;
     if let Err(error) = responder.respond(v1::RequestPermissionResponse::new(outcome)) {
         tracing::debug!(%error, "the agent's permission request could not be answered");
     }
+    cancelled
 }
 
 fn kind_of(kind: v1::ToolKind) -> OperationKind {
@@ -278,9 +292,11 @@ fn digest(session: &v1::SessionId, id: &v1::ToolCallId, call: &Call) -> String {
 
 /// What a request is about across the session, so the owner's acceptance
 /// for the session matches the same request again: the agent, the kind, the
-/// paths, the input and the title, but neither the session nor the call.
-fn subject(agent: &str, call: &Call) -> String {
-    let fact = json!([resolved(call), call.raw_input, call.title]);
+/// workspace it runs in, the paths, the input and the title, but neither the
+/// session nor the call. The workspace keeps one topic's consent from
+/// covering the same command in another topic's workspace (§3.3).
+fn subject(agent: &str, cwd: &std::path::Path, call: &Call) -> String {
+    let fact = json!([cwd, resolved(call), call.raw_input, call.title]);
     format!("{agent}:{}:{}", name(call.kind()), blake3::hash(fact.to_string().as_bytes()).to_hex())
 }
 

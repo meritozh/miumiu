@@ -157,7 +157,7 @@ impl Rig {
                     DriverEvent::ContextUsage { used, size } => format!("context {used}/{size}"),
                     DriverEvent::Decided { id, allowed, .. } => format!("{} {id}", if allowed { "allowed" } else { "refused" }),
                     DriverEvent::Approval { request, answer } => {
-                        let line = format!("asked {:?} {}", request.kind, request.description);
+                        let line = format!("asked {:?} {} subject {}", request.kind, request.description, request.subject);
                         match (stopping, verdicts.next()) {
                             (Stopping::OnceAsked, _) => {
                                 stop.cancel();
@@ -299,15 +299,17 @@ async fn an_agent_that_cannot_be_held_to_plan_does_not_start() {
 }
 
 /// In plan, the agent may read, but whatever else it asks for is refused
-/// once without asking the owner, never as a standing rule; with no option
-/// to refuse once, the request is cancelled.
+/// once without asking the owner, never as a standing rule. With no option
+/// to refuse once, the request is answered `Cancelled`, which in the
+/// protocol means the turn was cancelled: the driver cancels the turn, and
+/// the attempt ends as the agent ends it.
 #[tokio::test]
 async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let workspace = rig.workspace();
     let file = workspace.join("notes.md");
     let mut no_reject = Asking::about("edit-2", v1::ToolKind::Edit, &[&file]);
-    (no_reject.options, no_reject.cancelled_ends_turn) = (vec![v1::PermissionOptionKind::AllowOnce, v1::PermissionOptionKind::RejectAlways], false);
+    no_reject.options = vec![v1::PermissionOptionKind::AllowOnce, v1::PermissionOptionKind::RejectAlways];
     rig.agent.then(Prompted::Ask(vec![
         Asking::about("read-1", v1::ToolKind::Read, &[&file]),
         Asking::about("edit-1", v1::ToolKind::Edit, &[&file]),
@@ -315,10 +317,29 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
         no_reject,
     ]));
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "asked"), "{outcome:?}");
+    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
     assert_eq!(rig.answered(), [picked(ALLOWED_ONCE), picked(REJECTED_ONCE), picked(REJECTED_ONCE), v1::RequestPermissionOutcome::Cancelled]);
+    assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
     let decided: Vec<&String> = reported.iter().filter(|line| line.starts_with("allowed") || line.starts_with("refused")).collect();
     assert_eq!(decided, ["allowed read-1", "refused edit-1", "refused run-1", "refused edit-2"]);
+}
+
+/// What a request is about (the subject a session grant matches) stays the
+/// same for the same request in the same workspace, and differs in another
+/// workspace, so the owner's consent in one topic's workspace does not
+/// cover the same command in another's (§3.3).
+#[tokio::test]
+async fn a_requests_subject_is_scoped_to_its_workspace() {
+    async fn subject_in(rig: &Rig) -> String {
+        rig.agent.then(Prompted::Ask(vec![Asking::about("run-1", v1::ToolKind::Execute, &[])]));
+        let (_, reported) = rig.run(Run { verdicts: vec![Verdict::Allow], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+        reported.into_iter().find_map(|line| line.split_once(" subject ").map(|(_, subject)| subject.to_owned())).expect("the request went to the owner")
+    }
+    let (here, elsewhere) = (Rig::new(Script::answering([]), entry(None)), Rig::new(Script::answering([]), entry(None)));
+    let first = subject_in(&here).await;
+    assert_eq!(subject_in(&here).await, first, "the same request in the same workspace");
+    assert_ne!(subject_in(&elsewhere).await, first, "the same request in another workspace");
+    assert!(first.starts_with("scripted:execute:"), "{first}");
 }
 
 /// Each of MiuMiu's modes holds the session to the agent's mode its table
@@ -351,7 +372,7 @@ async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks()
     let workspace = rig.workspace();
     let (inside, outside) = (workspace.join("src/lib.rs"), std::env::temp_dir().canonicalize().unwrap().join("elsewhere.txt"));
     let announced = v1::ToolCall::new("edit-3", "edit announced").kind(v1::ToolKind::Edit).locations(vec![v1::ToolCallLocation::new(inside.clone())]);
-    let bare = Asking { announce: Some(announced), request: v1::ToolCallUpdate::new("edit-3", v1::ToolCallUpdateFields::new()), options: every_option(), cancelled_ends_turn: true };
+    let bare = Asking { announce: Some(announced), request: v1::ToolCallUpdate::new("edit-3", v1::ToolCallUpdateFields::new()), options: every_option() };
     rig.agent.then(Prompted::Ask(vec![
         Asking::about("edit-1", v1::ToolKind::Edit, &[&inside]),
         Asking::about("edit-2", v1::ToolKind::Edit, &[&inside, &outside]),

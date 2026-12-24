@@ -32,10 +32,6 @@ pub(crate) struct Asking {
     pub request: v1::ToolCallUpdate,
     /// The options it offers, in order.
     pub options: Vec<v1::PermissionOptionKind>,
-    /// Whether, answered `Cancelled`, it waits for the client to cancel its
-    /// turn and ends it cancelled, as the protocol has it; otherwise it goes
-    /// on as if refused.
-    pub cancelled_ends_turn: bool,
 }
 
 impl Asking {
@@ -44,7 +40,7 @@ impl Asking {
     pub(crate) fn about(id: &str, kind: v1::ToolKind, paths: &[&std::path::Path]) -> Self {
         let locations = paths.iter().map(|path| v1::ToolCallLocation::new(path.to_path_buf())).collect::<Vec<_>>();
         let fields = v1::ToolCallUpdateFields::new().kind(kind).title(format!("{kind:?} {id}")).locations(locations);
-        Self { announce: None, request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option(), cancelled_ends_turn: true }
+        Self { announce: None, request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option() }
     }
 }
 
@@ -60,8 +56,8 @@ pub(crate) enum Prompted {
     /// Streams each chunk as the answer's text, then ends its turn so.
     Answer { chunks: Vec<&'static str>, stop: v1::StopReason },
     /// Makes each request in turn, waiting for each answer, then answers
-    /// "asked". A request answered `Cancelled` may end its turn cancelled
-    /// once the client cancels it (`Asking::cancelled_ends_turn`).
+    /// "asked". A request answered `Cancelled` ends its turn cancelled once
+    /// the client cancels it, as the protocol has it.
     Ask(Vec<Asking>),
     /// Sends each update, then answers "reported".
     Report(Vec<v1::SessionUpdate>),
@@ -364,7 +360,7 @@ impl Connection {
                         let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request.request, offered)).block_task().await?;
                         let cancelled = answered.outcome == v1::RequestPermissionOutcome::Cancelled;
                         peer.seen.lock().unwrap().permissions.push(answered.outcome);
-                        if cancelled && request.cancelled_ends_turn {
+                        if cancelled {
                             peer.cancelled.notified().await;
                             return responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled));
                         }

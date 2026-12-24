@@ -266,9 +266,10 @@ async fn open_new(cx: &acp::v1::ConnectionTo<Agent>, stop: &CancellationToken, c
 }
 
 /// Sends the prompt and reads the agent's turn until it ends, answering
-/// what it asks permission for. Once the host asks the attempt to stop or
-/// cancels a request put to the owner, the answer outgrows its limit or the
-/// agent widens its mode, every request it waits on is answered
+/// what it asks permission for. Once the host asks the attempt to stop, a
+/// request is answered `Cancelled` (the owner cancelled it, or the agent
+/// offered no option to answer it once), the answer outgrows its limit or
+/// the agent widens its mode, every request it waits on is answered
 /// `Cancelled`, the turn is cancelled, and the agent has `CANCEL_GRACE` to
 /// end it.
 async fn prompt(
@@ -294,11 +295,10 @@ async fn prompt(
         widened: &mut progress.widened,
         calls: Calls::new(attempt, held.judged, session),
         context: None,
-        owner_cancelled: false,
     };
     let mut cancelled: Option<Instant> = None;
     let response = loop {
-        let wants_stop = stop.is_cancelled() || turn.oversized || turn.widened.is_some() || turn.owner_cancelled;
+        let wants_stop = stop.is_cancelled() || turn.oversized || turn.widened.is_some() || turn.calls.cancels_turn();
         if wants_stop && cancelled.is_none() {
             turn.calls.cancel();
             cx.send_notification(v1::CancelNotification::new(session.clone())).context("cannot cancel the agent's turn")?;
@@ -307,10 +307,7 @@ async fn prompt(
         tokio::select! {
             response = &mut answered => break Some(response),
             Some(incoming) = updates.recv() => turn.take(incoming, events).await?,
-            (id, verdict) = turn.calls.verdict() => {
-                turn.owner_cancelled |= verdict == Verdict::Cancel;
-                turn.calls.answer(&id, verdict);
-            }
+            (id, verdict) = turn.calls.verdict() => turn.calls.answer(&id, verdict),
             _ = stop.cancelled(), if cancelled.is_none() => {}
             _ = sleep_until(cancelled.unwrap_or_else(Instant::now)), if cancelled.is_some() => break None,
         }
@@ -536,9 +533,6 @@ struct Turn<'a> {
     calls: Calls<'a>,
     /// The context size the agent last reported.
     context: Option<(u64, u64)>,
-    /// Whether the host cancelled a request put to the owner, which cancels
-    /// the turn.
-    owner_cancelled: bool,
 }
 
 impl Turn<'_> {
