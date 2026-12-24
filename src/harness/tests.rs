@@ -3732,18 +3732,27 @@ async fn node_turn_end(f: &ChatSessions, session: &str, execution: &crate::runti
     }
 }
 
-/// Runs a graph of one agent node, `prompt`, in the session `session`
-/// through `f`'s sessions, as a graph no Work owns runs; returns the run as
-/// it ended, its one node execution, and the graph's record of the node's
-/// call. The node's execution was a turn of its own in the session, opened
-/// by its call and closed with its result, and nothing else opened one.
+/// Runs a graph of one agent node, `prompt`, declared to write, in the
+/// session `session` (`run_agent_node_as`).
 async fn run_agent_node(f: &ChatSessions, session: &str, prompt: &str) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution, mmdb::context::RecordPin) {
+    run_agent_node_as(f, session, serde_json::json!({"prompt": prompt, "effectClass": "nonIdempotentWrite"})).await
+}
+
+/// Runs a graph of one agent node, `node` (its task, effect class and
+/// selection), in the session `session` through `f`'s sessions, as a graph
+/// no Work owns runs; returns the run as it ended, its one node execution,
+/// and the graph's record of the node's call. The node's execution was a
+/// turn of its own in the session, opened by its call and closed with its
+/// result, and nothing else opened one.
+async fn run_agent_node_as(f: &ChatSessions, session: &str, node: serde_json::Value) -> (crate::runtime::graph::GraphRun, crate::runtime::graph::model::NodeExecution, mmdb::context::RecordPin) {
     use crate::runtime::graph::model::NodeExecutionStatus;
     use crate::runtime::graph::GraphRunRequest;
     let (engine, store) = graph_engine(f);
+    let mut node = node;
+    node["nodeId"] = "worker".into();
+    node["kind"] = "agent".into();
     let graph = serde_json::from_value(serde_json::json!({
-        "graphId": "one-agent", "entryNodeId": "worker", "terminalNodeIds": ["worker"],
-        "nodes": [{"nodeId": "worker", "kind": "agent", "prompt": prompt, "effectClass": "nonIdempotentWrite"}]
+        "graphId": "one-agent", "entryNodeId": "worker", "terminalNodeIds": ["worker"], "nodes": [node]
     })).unwrap();
     let created = engine.create_run(GraphRunRequest::new(session, graph, serde_json::json!({}))).await.unwrap();
     let run = tokio::time::timeout(std::time::Duration::from_secs(30), engine.run_to_completion(&created.run_id)).await.expect("the graph ends").unwrap();
@@ -3790,6 +3799,26 @@ async fn a_graph_agent_node_runs_as_a_child_call_of_its_graph_run() {
     assert_eq!(requests.len(), 1);
     assert!(requests[0].system.as_deref().unwrap_or_default().contains("Answer the one task."), "{:?}", requests[0].system);
     assert_eq!(f.sessions.session_count().await, 0, "a child session is no chat session");
+}
+
+/// An agent node that asks for plan may declare that it only reads: its
+/// child call runs in plan, the builtin within the unattended
+/// auto-accept-edits, and the node takes its answer.
+#[tokio::test]
+async fn a_graph_agent_node_that_asks_for_plan_may_declare_it_only_reads() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::model::{GraphRunStatus, NodeExecutionStatus};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("what I read"), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let node = serde_json::json!({"prompt": "look it up", "effectClass": "readOnly", "selection": {"interactionMode": "plan"}});
+    let (run, execution, _) = run_agent_node_as(&f, "planning-graph", node).await;
+
+    assert_eq!(run.status, GraphRunStatus::Completed);
+    assert_eq!((execution.status, execution.output), (NodeExecutionStatus::Succeeded, Some(serde_json::json!({"text": "what I read"}))));
+    let child = execution.child.expect("the execution names its call");
+    let attempt = f.harness.ledger().current(&child.run).unwrap().expect("the call ran in its child run");
+    assert_eq!(attempt.phase, AttemptPhase::Settled);
+    assert_eq!((attempt.scope.mode.interaction, attempt.scope.mode.runtime), (InteractionMode::Plan, RuntimeMode::AutoAcceptEdits));
 }
 
 /// An agent node whose child call failed before it completed any effect

@@ -272,11 +272,21 @@ impl ChildTool {
             // A replay observes the original execution; it cannot obtain a second driver.
             return Ok(child_result(&found.value));
         }
+        // A graph that fails validation is never stored, so refusing it
+        // has no effect: the model learns why, the round goes on.
         let create_explicit = |graph| {
             let mut request = GraphRunRequest::new(&self.input.run.session_id, graph, json!({}));
             request.topic_id = self.input.run.topic_id;
             request.run_id = Some(id.clone());
-            engine.create_run(request)
+            async {
+                engine.create_run(request).await.map_err(|error| {
+                    if error.is::<miumiu_contracts::graph::GraphValidationErrors>() {
+                        NoToolEffect::new(error).into()
+                    } else {
+                        error
+                    }
+                })
+            }
         };
         let created = match (self.mode, req.task, req.steps, req.goal) {
             (WorkOrchestration::Delegate, Some(task), None, None) if !task.trim().is_empty() => {

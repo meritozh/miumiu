@@ -12,8 +12,11 @@ pub const MAX_NODE_INPUT_BINDINGS: usize = 64;
 pub const MAX_GRAPH_DEFINITION_BYTES: usize = 1024 * 1024;
 pub const MAX_GRAPH_FANOUT: usize = 16;
 pub const MAX_GRAPH_REPLANS: u32 = 2;
+/// The most an agent node's task may hold, in bytes.
+pub const MAX_AGENT_PROMPT_BYTES: usize = 32 * 1024;
 
 pub use miumiu_contracts::graph::{GraphValidationError, GraphValidationErrors, MAX_GRAPH_NODES};
+use miumiu_contracts::{harness::is_profile_id, permission::InteractionMode};
 
 struct Validator(Vec<GraphValidationError>);
 
@@ -289,10 +292,24 @@ impl<'a> GraphCtx<'a> {
                 v.nonempty(format!("{base}.prompt"), prompt, "approval prompt");
                 check_pure_control(v, node, &base, "Approval");
             }
-            NodeKind::Agent { prompt, .. } => {
+            NodeKind::Agent { prompt, selection } => {
                 v.nonempty(format!("{base}.prompt"), prompt, "agent prompt");
-                if node.effect_class != EffectClass::NonIdempotentWrite {
-                    v.err(format!("{base}.effectClass"), "Agent nodes must declare NonIdempotentWrite");
+                if prompt.len() > MAX_AGENT_PROMPT_BYTES {
+                    v.err(format!("{base}.prompt"), format!("agent prompt exceeds {MAX_AGENT_PROMPT_BYTES} bytes"));
+                }
+                // An agent call changes what its mode lets it, and the graph
+                // learns none of it: only one held to plan may say it reads.
+                let declared = match node.effect_class {
+                    EffectClass::NonIdempotentWrite => true,
+                    EffectClass::ReadOnly => selection.interaction_mode == Some(InteractionMode::Plan),
+                    _ => false,
+                };
+                if !declared {
+                    v.err(format!("{base}.effectClass"), "Agent nodes must declare NonIdempotentWrite, or ReadOnly when they ask for plan");
+                }
+                // Whether the harness exists is the call's to find out when it runs.
+                if selection.harness.as_deref().is_some_and(|id| !is_profile_id(id)) {
+                    v.err(format!("{base}.selection.harness"), "harness must be 1 to 64 lowercase letters, digits or '-'");
                 }
             }
         }
@@ -546,22 +563,55 @@ mod tests {
         let mut restricted = linear();
         restricted.nodes[0].kind = NodeKind::RestrictedAgent { prompt: "Plan".into(), allowed_tools: vec!["read".into()], output_schema: Some(json!({"type": "object"})) };
         assert!(has_err(&validate_graph(&restricted).unwrap_err(), "allowedTools"));
+    }
 
-        let mut agent = linear();
-        agent.nodes[0].kind = NodeKind::Agent { prompt: "work".into(), selection: Default::default() };
-        agent.nodes[0].effect_class = EffectClass::Pure;
-        assert!(has_err(&validate_graph(&agent).unwrap_err(), "effectClass"));
-        agent.nodes[0].effect_class = EffectClass::NonIdempotentWrite;
-        validate_graph(&agent).unwrap();
-        agent.nodes[0].kind = NodeKind::Agent { prompt: " ".into(), selection: Default::default() };
-        assert!(has_err(&validate_graph(&agent).unwrap_err(), "agent prompt"));
-        let selection = miumiu_contracts::permission::CallSelection {
-            interaction_mode: Some(miumiu_contracts::permission::InteractionMode::Plan),
-            ..Default::default()
+    /// An agent node's task is not empty and holds at most 32 KiB. It
+    /// declares that it may write, unless it asks for plan, when it may
+    /// declare that it only reads. The harness it names takes a harness
+    /// id's form; whether one exists is for its call to find out.
+    #[test]
+    fn validates_agent_nodes_by_task_mode_and_harness() {
+        use miumiu_contracts::permission::{CallSelection, InteractionMode, RuntimeMode};
+        let agent = |prompt: String, selection: CallSelection, effect_class: EffectClass| {
+            let mut graph = linear();
+            graph.nodes[0].kind = NodeKind::Agent { prompt, selection };
+            graph.nodes[0].effect_class = effect_class;
+            validate_graph(&graph)
         };
-        // Both executors run the node as an agent call, which takes its
-        // selection.
-        agent.nodes[0].kind = NodeKind::Agent { prompt: "work".into(), selection };
-        validate_graph(&agent).unwrap();
+        let task = || "work".to_string();
+        let plan = CallSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
+        let default = CallSelection { interaction_mode: Some(InteractionMode::Default), ..Default::default() };
+
+        agent(task(), CallSelection::default(), EffectClass::NonIdempotentWrite).unwrap();
+        agent("a".repeat(MAX_AGENT_PROMPT_BYTES), CallSelection::default(), EffectClass::NonIdempotentWrite).unwrap();
+        let errors = agent("a".repeat(MAX_AGENT_PROMPT_BYTES + 1), CallSelection::default(), EffectClass::NonIdempotentWrite).unwrap_err();
+        assert!(has_err(&errors, "nodes[0].prompt") && has_err(&errors, "exceeds 32768 bytes"), "{errors}");
+        // A multibyte task counts its bytes: 10923 three-byte characters are 32769 bytes.
+        assert!(has_err(&agent("界".repeat(10_923), CallSelection::default(), EffectClass::NonIdempotentWrite).unwrap_err(), "exceeds"));
+        assert!(has_err(&agent(" ".into(), CallSelection::default(), EffectClass::NonIdempotentWrite).unwrap_err(), "agent prompt must not be empty"));
+
+        agent(task(), plan.clone(), EffectClass::ReadOnly).unwrap();
+        agent(task(), plan.clone(), EffectClass::NonIdempotentWrite).unwrap();
+        let wider = CallSelection { runtime_mode: Some(RuntimeMode::FullAccess), ..plan.clone() };
+        agent(task(), wider, EffectClass::ReadOnly).unwrap();
+        for (selection, effect_class) in [
+            (CallSelection::default(), EffectClass::ReadOnly),
+            (default, EffectClass::ReadOnly),
+            (plan.clone(), EffectClass::Pure),
+            (CallSelection::default(), EffectClass::Pure),
+        ] {
+            let errors = agent(task(), selection.clone(), effect_class).unwrap_err();
+            assert!(has_err(&errors, "nodes[0].effectClass"), "{selection:?} {effect_class:?}: {errors}");
+        }
+
+        for harness in ["builtin", "codex", "nowhere-yet"] {
+            let selection = CallSelection { harness: Some(harness.into()), ..Default::default() };
+            agent(task(), selection, EffectClass::NonIdempotentWrite).unwrap();
+        }
+        for harness in ["", "Codex", "my_agent", &"a".repeat(65)] {
+            let selection = CallSelection { harness: Some(harness.into()), ..Default::default() };
+            let errors = agent(task(), selection, EffectClass::NonIdempotentWrite).unwrap_err();
+            assert!(has_err(&errors, "nodes[0].selection.harness"), "{harness}: {errors}");
+        }
     }
 }

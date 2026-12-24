@@ -765,6 +765,61 @@ async fn a_round_delegates_a_task_through_a_child_graph() {
     assert!(serde_json::to_string(&requests.last().unwrap().messages).unwrap().contains("delegated answer"));
 }
 
+/// A task too long for an agent node (over 32 KiB) is refused before its
+/// graph is made: nothing ran, so the delegate call fails with no effect,
+/// the model learns why, and the round settles rather than waiting for the
+/// owner to say what the call did.
+#[cfg(feature = "feature-delegate")]
+#[tokio::test]
+async fn a_round_delegating_a_task_too_long_for_a_node_is_refused_with_no_effect() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use crate::runtime::graph::GraphStore;
+    let mut f = Fixture::new();
+    let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
+    f.work = WorkRuntime::with_options(
+        f.runtime.clone(), f.db.clone(), "local-user", WorkBudget::default(),
+        sandbox, f.dir.path().join(".test-work-environments"), Some(crate::features::standard_snapshot()),
+    ).unwrap();
+    let task = "a".repeat(crate::runtime::graph::validator::MAX_AGENT_PROMPT_BYTES + 1);
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": task, "tools": []}})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("the task was too long to delegate"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let registry = Arc::new(ToolRegistry::new());
+    let work = f.work_runtime();
+    work.install_graph_services(router(model.clone()), Default::default());
+    let mut user = f.user("delegate one long task");
+    user.features = crate::features::standard_snapshot();
+    let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
+    spec.mandate.orchestration.insert(WorkOrchestration::Delegate);
+    let id = create_work(&f.work, &user, OperationId::new(), spec, None).unwrap().work_id;
+    let input = reserve(&f, id);
+    let grants = crate::work::tools::assemble(&work, &input, &f.view(id).spec.definition).unwrap();
+    let start = claim(&f, &registry, input.clone(), grants);
+    let ledger = ledger(&f);
+    let sessions = sessions(&f, &work, context.clone(), registry, ledger.clone(), model.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), sessions.run_work(start))
+        .await
+        .expect("the round ends")
+        .unwrap();
+
+    let store = GraphStore::new(f.runtime.clone());
+    assert!(store.work_children(id, input.run.work.unwrap().cycle_no).unwrap().is_empty(), "no graph was made");
+    let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+    assert_eq!(round.phase, crate::harness::ledger::AttemptPhase::Settled);
+    let outcomes: Vec<_> = context.history(&input.run.session_id, 0, 100).await.unwrap().entries.into_iter()
+        .filter_map(|h| match h.history.map(|e| e.kind) {
+            Some(mmdb::context::HistoryKind::ToolResult { outcome, .. }) => Some(outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, vec![mmdb::context::ToolOutcome::FailedNoEffect]);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(serde_json::to_string(&requests[1].messages).unwrap().contains("exceeds 32768 bytes"));
+}
+
 #[cfg(feature = "feature-work-graph")]
 #[tokio::test]
 async fn child_graph_creation_replay_and_plan_revision() {
