@@ -775,10 +775,6 @@ impl BoundTurn {
             {
                 attempt.check()?;
                 let mut selected = attempt.tools.clone().unwrap_or_else(|| snapshot.clone());
-                if params.control.execution.is_none() {
-                    // A chat child needs its own explicit grant and fenced Run.
-                    selected.remove_tool("delegate");
-                }
                 attempt.visible(&mut selected);
                 selected
             } else {

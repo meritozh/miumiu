@@ -115,9 +115,6 @@ impl ToolSetSnapshot {
     pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
         self.execution.as_ref()
     }
-    pub(crate) fn remove_tool(&mut self, name: &str) {
-        Arc::make_mut(&mut self.tools).remove(name);
-    }
     pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
         Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
     }

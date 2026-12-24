@@ -3246,21 +3246,20 @@ async fn a_child_call_runs_within_its_parents_mode() {
 /// A chat turn's `delegate` makes a child call for its tool call: the child
 /// runs in plan as its parent does, its task sourced from the parent's
 /// record of the call, its own tool calls checked against that record, and
-/// the parent gets the child's answer with the child's ids. Chat attempts
-/// still hide `delegate` (H-line step 20), so the test registers the same
-/// tool under another name (`delegate_now`).
+/// the parent gets the child's answer with the child's ids. The parent is
+/// offered `delegate`; the child, its features less delegation, is not.
 #[tokio::test]
 async fn a_delegate_call_runs_its_task_as_a_child_call() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     const ASKED: &str = "find out for me";
     let model = MockModel::from_stream_turns([
-        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "look it up"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", serde_json::json!({"task": "look it up"})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::tool_call("look", "glob", serde_json::json!({"pattern": "*"})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("the child's answer"), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let f = chat_sessions(Arc::new(model.clone())).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let session = f.sessions.try_create_session("delegating").await.unwrap();
     let parts = vec![ChatContentPart::text(ASKED)];
     let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
@@ -3302,7 +3301,8 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
     // The child read only, as its parent did, and saw no delegate tool.
     let attempt = f.harness.ledger().current(&child.run).unwrap().unwrap();
     assert_eq!(attempt.scope.mode.interaction, InteractionMode::Plan);
-    assert!(requests[1].tools.iter().all(|t| t.name != "delegate_now"), "a child cannot delegate");
+    assert!(requests[0].tools.iter().any(|t| t.name == "delegate"), "a chat turn is offered delegate");
+    assert!(requests[1].tools.iter().all(|t| t.name != "delegate"), "a child cannot delegate");
     let parent_attempt = f.harness.ledger().current(&parent_run).unwrap().unwrap();
     assert_eq!(f.harness.ledger().action_child(&parent_attempt.key, &key).unwrap(), Some(child.clone()), "the parent's call records its child");
     let task = f.context.history(&child.session, 0, 100).await.unwrap().entries.into_iter().next().expect("the child opened its turn");
@@ -3310,14 +3310,12 @@ async fn a_delegate_call_runs_its_task_as_a_child_call() {
     assert_eq!(f.sessions.session_count().await, 1);
 }
 
-/// The `delegate` tool under the name `delegate_now`, which chat attempts
-/// do not hide (they hide `delegate` until H-line step 20), its children
-/// running under the instructions "Answer the one task.".
-fn delegate_now(f: &ChatSessions) -> crate::tools::registry::ToolRegistration {
+/// Registers the `delegate` tool on `f`'s sessions, its children running
+/// under the instructions "Answer the one task.".
+fn register_delegate(f: &ChatSessions) -> crate::tools::registry::ToolRegistration {
     let calls = crate::runtime::agent_call::AgentCalls::default();
     calls.bind(&f.sessions);
-    let mut delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(calls, "Answer the one task.".into());
-    delegate.name = "delegate_now".into();
+    let delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(calls, "Answer the one task.".into());
     f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, delegate).unwrap()
 }
 
@@ -3479,13 +3477,13 @@ async fn a_writing_child_runs_beside_its_writing_parent() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     let write = serde_json::json!({"path": "child.txt", "content": "from the child"});
     let model = MockModel::from_stream_turns([
-        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "write it down"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", serde_json::json!({"task": "write it down"})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::tool_call("child-write", "write", write), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("written"), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let f = chat_sessions(Arc::new(model.clone())).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let (parent_run, ended) = ask_in(&f, "writing", "have it written", HarnessSelection::default()).await;
     ended.unwrap();
 
@@ -3512,13 +3510,13 @@ async fn a_child_runs_what_its_root_session_accepted_without_asking() {
     let model = MockModel::from_stream_turns([
         vec![MockStreamEvent::tool_call("first-append", "shell", append()), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("appended"), MockStreamEvent::final_response_with_default_usage()],
-        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", serde_json::json!({"task": "append again"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", serde_json::json!({"task": "append again"})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::tool_call("child-append", "shell", append()), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("appended again"), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let f = chat_sessions(Arc::new(model.clone())).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let session = f.sessions.try_create_session("consenting").await.unwrap();
     let run_turn = |asked: &str| {
         let parts = vec![ChatContentPart::text(asked)];
@@ -3554,7 +3552,7 @@ async fn a_child_runs_what_its_root_session_accepted_without_asking() {
 async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     let tokens = MockStreamEvent::final_response_with_total_tokens;
-    let delegate = |id: &str, task: &str| vec![MockStreamEvent::tool_call(id, "delegate_now", serde_json::json!({"task": task})), tokens(1_000)];
+    let delegate = |id: &str, task: &str| vec![MockStreamEvent::tool_call(id, "delegate", serde_json::json!({"task": task})), tokens(1_000)];
     let glob = |id: &str, pattern: &str| vec![MockStreamEvent::tool_call(id, "glob", serde_json::json!({"pattern": pattern})), tokens(100)];
     let model = MockModel::from_stream_turns([
         delegate("first-call", "answer at once"),
@@ -3571,7 +3569,7 @@ async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
         ..Default::default()
     };
     let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let (parent_run, ended) = ask_in(&f, "spending", "spend it", HarnessSelection::default()).await;
     ended.unwrap();
 
@@ -3613,13 +3611,13 @@ async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
 async fn a_parent_left_only_its_closing_call_delegates_nothing() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
     let model = MockModel::from_stream_turns([
-        vec![MockStreamEvent::tool_call("late-call", "delegate_now", serde_json::json!({"task": "look around"})), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("late-call", "delegate", serde_json::json!({"task": "look around"})), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("the parent's answer"), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("never asked"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let budget = crate::agent::types::AgentRunBudget { max_model_iterations: std::num::NonZeroUsize::new(2), ..Default::default() };
     let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let (parent_run, ended) = ask_in(&f, "closing", "spend it", HarnessSelection::default()).await;
     ended.unwrap();
 
@@ -3648,11 +3646,11 @@ async fn a_child_call_stops_with_its_parent() {
     let fake = Arc::new(FakeDriver::new("fake", [held]));
     let task = serde_json::json!({"task": "review it", "harness": "fake", "plan": true});
     let model = MockModel::from_stream_turns([
-        vec![MockStreamEvent::tool_call("delegate-call", "delegate_now", task), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", task), MockStreamEvent::final_response_with_default_usage()],
         vec![MockStreamEvent::text("never asked"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let f = sessions_with_fake(&fake, model.clone()).await;
-    let _delegate = delegate_now(&f);
+    let _delegate = register_delegate(&f);
     let session = f.sessions.try_create_session("stopping").await.unwrap();
     let parts = vec![ChatContentPart::text("have it reviewed")];
     let prepared = session.prepare_turn_with_attachments("have it reviewed", parts.clone(), Vec::new());

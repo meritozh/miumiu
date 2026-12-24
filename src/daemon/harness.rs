@@ -1018,6 +1018,109 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A model on the OpenAI Responses API (at `{url}/v1`) that hands "look
+    /// it up" to `delegate` when it is offered the tool, says "done" once it
+    /// reads a call's output, and answers "the sub-agent's answer" to any
+    /// other request (the sub-agent's, which is not offered `delegate`, and
+    /// the daemon's other model calls). It keeps every request's body.
+    #[cfg(feature = "feature-delegate")]
+    async fn delegating_model() -> (mockito::ServerGuard, mockito::Mock, Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut server = mockito::Server::new_async().await;
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = bodies.clone();
+        let answers = server
+            .mock("POST", "/v1/responses")
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |request| {
+                let body = request.utf8_lossy_body().unwrap_or_default().into_owned();
+                let text = |delta: &str| vec![json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": delta})];
+                let mut events = if body.contains("function_call_output") {
+                    text("done")
+                } else if offers_delegate(&body) {
+                    let task = json!({"task": "look it up"}).to_string();
+                    vec![
+                        json!({"type": "response.output_item.added", "output_index": 0,
+                            "item": {"type": "function_call", "id": "fc_1", "call_id": "call-delegate", "name": "delegate", "arguments": ""}}),
+                        json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": task}),
+                    ]
+                } else {
+                    text("the sub-agent's answer")
+                };
+                kept.lock().unwrap().push(body);
+                events.push(json!({"type": "response.completed", "response": {"id": "resp", "status": "completed", "output": [],
+                    "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}));
+                events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>().into_bytes()
+            })
+            .create_async()
+            .await;
+        (server, answers, bodies)
+    }
+
+    /// Whether a Responses request offers the model the `delegate` tool.
+    #[cfg(feature = "feature-delegate")]
+    fn offers_delegate(body: &str) -> bool {
+        serde_json::from_str::<Value>(body).is_ok_and(|request| {
+            request["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "delegate"))
+        })
+    }
+
+    /// A chat turn sent to the daemon's own `/chat` is offered the
+    /// `delegate` tool the composition root registers, and its call runs a
+    /// sub-agent through the session runtime the root bound: in a child
+    /// session under the turn's, under the sub-agent instructions, not
+    /// offered `delegate` itself; the turn gets its answer and ids.
+    #[cfg(feature = "feature-delegate")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_turn_delegates_to_a_sub_agent() {
+        use crate::agent::types::AgentEvent;
+        use crate::daemon::client::{ChatResponse, ChatSubmission};
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _answers, bodies) = delegating_model().await;
+        let runtime = crate::daemon::testing::standard_runtime_answered_at(&dir, &format!("{}/v1", model.url())).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let client = &server.client;
+        let created: Value = client.post_json("/chat/new", &json!({})).await.unwrap();
+        let session = created["sessionId"].as_str().unwrap().to_owned();
+
+        let asked = "find out for me";
+        let ChatResponse::Stream { mut events, .. } = client.submit_chat(&session, &ChatSubmission::new(asked.into(), asked.into())).await.unwrap() else {
+            panic!("expected a stream");
+        };
+        let mut delegated = None;
+        let ended = tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(event) = events.recv().await {
+                match event.unwrap() {
+                    AgentEvent::ToolEnd { tool_name, result, success, .. } if tool_name == "delegate" => delegated = Some((success, result)),
+                    AgentEvent::Done { .. } => return,
+                    AgentEvent::Error { message } => panic!("the turn failed: {message}"),
+                    _ => {}
+                }
+            }
+            panic!("the stream ended before the turn");
+        })
+        .await;
+        assert!(ended.is_ok(), "the turn ends");
+
+        let (success, result) = delegated.expect("the turn called delegate");
+        let returned: Value = serde_json::from_str(&result).unwrap();
+        assert!(success, "{returned}");
+        assert_eq!((returned["status"].as_str(), returned["output"].as_str()), (Some("completed"), Some("the sub-agent's answer")));
+        let child_session = returned["childSession"].as_str().unwrap();
+        assert_ne!(child_session, session);
+        assert_eq!(runtime.store.root_session(child_session), session, "the sub-agent ran under the turn's session");
+        let bodies = bodies.lock().unwrap();
+        assert!(bodies.iter().any(|body| offers_delegate(body) && body.contains(asked)), "the chat turn is offered delegate");
+        let child = bodies
+            .iter()
+            .find(|body| body.contains("look it up") && !body.contains("function_call"))
+            .expect("the sub-agent asked the model");
+        assert!(child.contains("focused sub-agent"), "the sub-agent runs under the sub-agent instructions");
+        assert!(!offers_delegate(child), "a sub-agent cannot delegate");
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// A Work round's request, as the list shows it, names its Work and is
     /// answered in the round's own session.
     #[test]
