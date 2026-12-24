@@ -34,11 +34,7 @@ use crate::runtime::context::ContextCoordinator;
 #[cfg(feature = "feature-work-graph")]
 use crate::runtime::graph::GraphRecoveryReport;
 use crate::runtime::graph::{GraphEngine, ToolContract};
-#[cfg(any(
-    feature = "feature-delegate",
-    feature = "feature-mcp",
-    feature = "feature-work-graph"
-))]
+#[cfg(any(feature = "feature-mcp", feature = "feature-work-graph"))]
 use crate::runtime::graph::{GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
@@ -398,18 +394,12 @@ async fn start_services<B: Bundle>(
     // Agent calls, the delegate tool's and a graph's agent nodes', reach the
     // session runtime once it is built below.
     let agent_calls = crate::runtime::agent_call::AgentCalls::default();
-    #[cfg(any(
-        feature = "feature-work-graph",
-        feature = "feature-delegate",
-        feature = "feature-mcp"
-    ))]
-    let graph = if [
-        crate::features::ORCHESTRATION_WORK_GRAPH,
-        crate::features::ORCHESTRATION_DELEGATE,
-        crate::features::EXTENSION_MCP,
-    ]
-    .iter()
-    .any(|f| compiled.contains(f))
+    // The graph runtime serves Work's graphs and MCP; delegate makes agent
+    // calls of its own and needs no graph.
+    #[cfg(any(feature = "feature-work-graph", feature = "feature-mcp"))]
+    let graph = if [crate::features::ORCHESTRATION_WORK_GRAPH, crate::features::EXTENSION_MCP]
+        .iter()
+        .any(|f| compiled.contains(f))
     {
         Some(
             start_graph(
@@ -431,11 +421,7 @@ async fn start_services<B: Bundle>(
     } else {
         None
     };
-    #[cfg(not(any(
-        feature = "feature-work-graph",
-        feature = "feature-delegate",
-        feature = "feature-mcp"
-    )))]
+    #[cfg(not(any(feature = "feature-work-graph", feature = "feature-mcp")))]
     let graph: Option<Arc<GraphRuntimeServices>> = None;
 
     #[cfg(feature = "feature-skills")]
@@ -859,11 +845,7 @@ fn exempt_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
     vec![PathBuf::from(&paths.default_workspace)]
 }
 
-#[cfg(any(
-    feature = "feature-delegate",
-    feature = "feature-mcp",
-    feature = "feature-work-graph"
-))]
+#[cfg(any(feature = "feature-mcp", feature = "feature-work-graph"))]
 async fn start_graph(
     store: &Arc<RuntimeStore>,
     router: &Arc<LlmRouter>,

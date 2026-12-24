@@ -8,7 +8,7 @@ MiuMiu 在编译期将各能力模块静态装配为强类型运行时服务。�
 
 1. **配置与能力预检（Preflight）**：加载并校验 `config.json`、每个 agent profile 的 map key / 正整数 revision / 唯一实例 ID，验证所有引用的 feature 与 provider 均已编译，并校验非空 `llm.routing` 所需的全部路由与凭据。
 2. **存储兼容性校验**：在打开上下文恢复前检查 MMDB 运行时与内容库格式（含 Work 格式栅栏），防止不兼容数据被误写。
-3. **拓扑顺序装配共享运行时**：依次构建 `RuntimeStore`、`Metrics`、`LlmRegistry` / `LlmRouter`、沙箱 `Sandbox`、`ToolRegistry`、`PromptRuntime`、`AgentFactory`、`RunEngine`、`ContextCoordinator`、`WorkingContext`、`SessionRuntime`，以及按 feature 门控的可选 `context` 工具与 `MemoryUpkeep`（`knowledge/memory`）、`GraphEngine`、`McpClientManager`、`Skills`、`WorkflowRunner`、`Work` 运行时与 `AttemptCoordinator`。
+3. **拓扑顺序装配共享运行时**：依次构建 `RuntimeStore`、`Metrics`、`LlmRegistry` / `LlmRouter`、沙箱 `Sandbox`、`ToolRegistry`、`PromptRuntime`、`AgentFactory`、`RunEngine`、`ContextCoordinator`、`WorkingContext`、`SessionRuntime`，以及按 feature 门控的可选 `context` 工具与 `MemoryUpkeep`（`knowledge/memory`）、`GraphEngine`（编译了 `orchestration/work-graph` 或 `extension/mcp` 时启动；`delegate` 自己发起子调用，不需要它）、`McpClientManager`、`Skills`、`WorkflowRunner`、`Work` 运行时与 `AttemptCoordinator`。
 4. **逆序回滚与优雅停机（`CompositionCleanup`）**：任意启动阶段失败或 daemon 停机时，依次停止后台驱动、中止活跃轮次与 worker、释放原生工具的 `ToolRegistration` RAII 守卫，并关闭 `WorkingContext` 与存储句柄。
 
 ## 契约划分（`miumiu-contracts`）
