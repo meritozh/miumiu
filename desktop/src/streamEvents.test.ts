@@ -113,13 +113,17 @@ test("two readings of a session's settings agree when every setting does, unset 
 
 test("a session waits for reconciliation on the attempt its view names, whichever turn is latest", () => {
   const settings = { preference: null, runtime_mode: null, interaction_mode: null };
-  const key = { run_id: "run-1", attempt_id: "a-1", fence: 2 };
+  const own = { key: { run_id: "run-1", attempt_id: "a-1", fence: 2 }, child: false };
   // The owner's next message became the latest turn, refused while the session waits.
-  const waiting = { settings, latest: { run_id: "run-2", phase: "blocked" }, awaiting_reconciliation: key };
-  expect(waitingForReconciliation(waiting)).toEqual(key);
+  const waiting = { settings, latest: { run_id: "run-2", phase: "blocked" }, awaiting_reconciliation: own };
+  expect(waitingForReconciliation(waiting)).toEqual(own);
+  // A delegated sub-agent's attempt, named ahead of the turn that delegated it.
+  const child = { key: { run_id: "child-run-1", attempt_id: "a-1", fence: 1 }, child: true };
+  expect(waitingForReconciliation({ ...waiting, awaiting_reconciliation: child })).toEqual(child);
   expect(waitingForReconciliation({ ...waiting, awaiting_reconciliation: null })).toBe(null);
-  const malformed = { settings, awaiting_reconciliation: { run_id: "run-1" } };
-  expect(waitingForReconciliation(malformed as unknown as SessionHarnessView)).toBe(null);
+  for (const malformed of [{ key: { run_id: "run-1" }, child: false }, { key: own.key }, own.key]) {
+    expect(waitingForReconciliation({ settings, awaiting_reconciliation: malformed } as unknown as SessionHarnessView)).toBe(null);
+  }
   expect(waitingForReconciliation({ settings })).toBe(null);
   expect(waitingForReconciliation(null)).toBe(null);
 });

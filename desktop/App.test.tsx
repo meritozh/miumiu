@@ -26,8 +26,9 @@ interface StubOptions {
   /** The session's own harness settings (`SessionHarness`); unset by default. */
   harnessSettings?: Record<string, unknown>;
   /**
-   * The attempts the session waits on to be reconciled (`AttemptKey`s), in the order its view
-   * names them, one at a time: a child call's ahead of its parent's; none by default.
+   * The attempts the session waits on to be reconciled (`AwaitingReconciliation`: a key and
+   * whether it is a child call's), in the order its view names them, one at a time: a child
+   * call's ahead of its parent's; none by default.
    */
   awaitingReconciliation?: Record<string, unknown>[];
 }
@@ -367,7 +368,7 @@ function createNativeStubs(opts: StubOptions) {
           reconciliations.push(request);
           // As the daemon refuses them: an attempt the view no longer names, and `settled` for
           // a turn that left no answer to keep.
-          const named = awaitingReconciliation[0];
+          const named = awaitingReconciliation[0]?.key as Record<string, unknown> | undefined;
           if (!named || ["run_id", "attempt_id", "fence"].some((part) => named[part] !== request.key[part])) {
             throw new Error("HTTP 404: the attempt no longer waits for reconciliation");
           }
@@ -1048,7 +1049,7 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
   const key = { run_id: "run-doubt", attempt_id: "a-1", fence: 1 };
   const { stubs, app } = await openApp({
     needsSetup: false,
-    awaitingReconciliation: [key],
+    awaitingReconciliation: [{ key, child: false }],
   });
   await app.waitFor("id:reconcile-card");
   expect(app.texts()).toContain("How did this turn end?");
@@ -1069,17 +1070,26 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
 });
 
 test("the card for the next attempt waiting starts without what was written for the one before", async () => {
-  // A delegated child's attempt waits ahead of the turn that delegated it: once the owner
-  // reconciles the child, the view names the turn, and the card is about the turn alone.
+  // A delegated child's attempt waits ahead of the turn that delegated it, and the card says
+  // so: once the owner reconciles the child, the view names the turn, and the card is about
+  // the turn alone.
   const child = { run_id: "child-run-1", attempt_id: "a-child", fence: 1 };
   const parent = { run_id: "run-parent", attempt_id: "a-parent", fence: 1 };
-  const { stubs, app } = await openApp({ needsSetup: false, awaitingReconciliation: [child, parent] });
-  await app.waitFor("id:reconcile-card");
+  const { stubs, app } = await openApp({
+    needsSetup: false,
+    awaitingReconciliation: [
+      { key: child, child: true },
+      { key: parent, child: false },
+    ],
+  });
+  await app.waitFor("How did the delegated sub-agent end?");
+  expect(app.texts()).not.toContain("How did this turn end?");
   await app.type("id:reconcile-evidence-input", "The sub-agent wrote nothing");
   await app.press("id:reconcile-failed");
 
-  await app.waitUntil(() => stubs.getReconciliations().length === 1 && app.value("id:reconcile-evidence-input") === "");
-  expect(app.shows("id:reconcile-card")).toBe(true);
+  await app.waitFor("How did this turn end?");
+  expect(app.texts()).not.toContain("How did the delegated sub-agent end?");
+  expect(app.value("id:reconcile-evidence-input")).toBe("");
   expect(app.enabled("id:reconcile-failed")).toBe(false);
   await app.type("id:reconcile-evidence-input", "The turn changed nothing either");
   await app.press("id:reconcile-failed");
@@ -1100,7 +1110,7 @@ test("on a Chinese system the reconciliation card is in Chinese", async () => {
   const { app } = await openApp({
     needsSetup: false,
     locale: "zh-CN",
-    awaitingReconciliation: [{ run_id: "run-doubt", attempt_id: "a-1", fence: 1 }],
+    awaitingReconciliation: [{ key: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 }, child: false }],
   });
   await app.waitFor("id:reconcile-card");
   for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {

@@ -440,7 +440,17 @@ export interface SessionHarnessView {
    * The session's attempt that waits for the owner to say how it ended: it holds the session,
    * so later turns are refused until then, and it stays named after them.
    */
-  awaiting_reconciliation?: AttemptKey | null;
+  awaiting_reconciliation?: AwaitingReconciliation | null;
+}
+
+/** An attempt that waits in a session for the owner to say how it ended (`AwaitingReconciliation`). */
+export interface AwaitingReconciliation {
+  key: AttemptKey;
+  /**
+   * A child call's: a sub-agent one of the session's turns delegated to, not one of the
+   * session's own turns; the turn that delegated it may wait next.
+   */
+  child: boolean;
 }
 
 export interface ChatStreamEvent {

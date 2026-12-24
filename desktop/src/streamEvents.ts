@@ -1,4 +1,11 @@
-import type { ApprovalView, AttemptKey, SessionHarness, SessionHarnessView, StreamingToolEntry } from "./types";
+import type {
+  ApprovalView,
+  AttemptKey,
+  AwaitingReconciliation,
+  SessionHarness,
+  SessionHarnessView,
+  StreamingToolEntry,
+} from "./types";
 
 // Decoding of the daemon's stream events into what the app shows: the live "working" rows
 // and the requests that wait for the owner. Pure: the store applies the result, and the
@@ -116,7 +123,9 @@ export function attemptId(key: AttemptKey): string {
 }
 
 /** The session's attempt that waits for the owner to say how it ended, whichever turn is latest. */
-export function waitingForReconciliation(view: SessionHarnessView | null): AttemptKey | null {
-  const key = view?.awaiting_reconciliation;
-  return key && text(asRecord(key), "attempt_id") !== null ? key : null;
+export function waitingForReconciliation(view: SessionHarnessView | null): AwaitingReconciliation | null {
+  const waiting = asRecord(view?.awaiting_reconciliation);
+  return waiting && text(asRecord(waiting.key), "attempt_id") !== null && typeof waiting.child === "boolean"
+    ? (waiting as unknown as AwaitingReconciliation)
+    : null;
 }

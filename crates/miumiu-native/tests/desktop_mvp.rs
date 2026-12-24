@@ -186,7 +186,9 @@ impl MockDaemonState {
     fn harness_view(&self) -> Value {
         // While an attempt waits, the latest turn is a later message the session refused.
         let latest = self.awaiting_reconciliation.as_ref().map(|_| json!({ "run_id": "run-later", "phase": "blocked" }));
-        json!({ "settings": self.session_harness, "latest": latest, "queued_request": null, "awaiting_reconciliation": self.awaiting_reconciliation })
+        // The attempt is one of the session's own turns, not a child call's.
+        let awaiting = self.awaiting_reconciliation.as_ref().map(|key| json!({ "key": key, "child": false }));
+        json!({ "settings": self.session_harness, "latest": latest, "queued_request": null, "awaiting_reconciliation": awaiting })
     }
 
     /// Pushes a daemon event to every `/v1/events` subscriber.

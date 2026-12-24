@@ -132,6 +132,9 @@ harness:
 reconcile:
   title: "How did this turn end?"
   body: "MiuMiu stopped while this turn may have been changing something, so it can't tell what happened. Check, then record how it ended; the session waits until you do."
+  child:
+    title: "How did the delegated sub-agent end?"
+    body: "MiuMiu stopped while a sub-agent that a turn here delegated to may have been changing something, so it can't tell what happened. Check what the sub-agent did, then record how it ended. This is about the sub-agent only; the turn that delegated it may ask next."
   evidencePlaceholder: "What you checked, e.g. the file is unchanged"
   outcome:
     settled: "Completed"

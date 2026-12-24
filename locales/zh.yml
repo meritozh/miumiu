@@ -132,6 +132,9 @@ harness:
 reconcile:
   title: "这一轮最后怎样了？"
   body: "MiuMiu 停下时这一轮可能正在修改东西，它说不清发生了什么。请核对之后记下结果；在你记下之前，会话一直等着。"
+  child:
+    title: "委派的子 Agent 最后怎样了？"
+    body: "MiuMiu 停下时，这里一轮委派出去的子 Agent 可能正在修改东西，它说不清发生了什么。请核对子 Agent 做了什么，再记下结果。这只是对子 Agent 的核对，委派它的那一轮可能随后再问你。"
   evidencePlaceholder: "你核对了什么，例如文件没有变"
   outcome:
     settled: "已完成"

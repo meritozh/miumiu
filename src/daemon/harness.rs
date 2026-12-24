@@ -338,7 +338,18 @@ pub struct SessionHarnessView {
     /// it is reconciled; it stays named here after those turns, which
     /// `latest` then shows.
     #[serde(default)]
-    pub awaiting_reconciliation: Option<AttemptKey>,
+    pub awaiting_reconciliation: Option<AwaitingReconciliation>,
+}
+
+/// An attempt that waits in a session for the owner to say how it ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitingReconciliation {
+    pub key: AttemptKey,
+    /// It is a child call's (a sub-agent one of the session's turns started,
+    /// run in a child session under it), not one of the session's own turns:
+    /// the owner checks what the sub-agent did, and the turn that started it
+    /// may wait next.
+    pub child: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -480,13 +491,13 @@ pub(super) fn current_session(
 /// what its parent did depends on it. A child session cannot be opened, so
 /// its attempt waits where its approvals are answered, holding the
 /// workspace it ran in meanwhile.
-fn waiting_in(runtime: &Runtime, session: &str) -> anyhow::Result<Option<AttemptKey>> {
+fn waiting_in(runtime: &Runtime, session: &str) -> anyhow::Result<Option<AwaitingReconciliation>> {
     let waiting = runtime.harness().ledger().awaiting_reconciliation()?;
     Ok(waiting
         .into_iter()
         .filter(|attempt| runtime.store.root_session(&attempt.session_id) == session)
         .min_by_key(|attempt| attempt.session_id == session)
-        .map(|attempt| attempt.key))
+        .map(|attempt| AwaitingReconciliation { child: attempt.session_id != session, key: attempt.key }))
 }
 
 async fn run_view(
@@ -1265,10 +1276,11 @@ mod tests {
         ledger.blocked(&next, RoutingDecision { reason: "session_busy".into(), selected: None, ..builtin_decision() }).unwrap();
         let shown = view().await;
         assert_eq!((shown["latest"]["run_id"].as_str(), shown["latest"]["phase"].as_str()), (Some(next.run_id.as_str()), Some("blocked")));
-        assert_eq!(serde_json::from_value::<AttemptKey>(shown["awaiting_reconciliation"].clone()).unwrap(), key);
+        assert_eq!(shown["awaiting_reconciliation"], json!({ "key": key, "child": false }), "one of the session's own");
         let latest = |view: &SessionHarnessView| view.latest.as_ref().map(|l| (l.run_id.clone(), l.cursor));
         let waiting = pushed_view(&mut events, |pushed| {
-            pushed.awaiting_reconciliation.as_ref() == Some(&key) && latest(pushed).is_some_and(|(run, _)| run == next.run_id)
+            pushed.awaiting_reconciliation.as_ref().map(|waiting| &waiting.key) == Some(&key)
+                && latest(pushed).is_some_and(|(run, _)| run == next.run_id)
         })
         .await;
 
@@ -1286,7 +1298,8 @@ mod tests {
     /// A child call's attempt left in doubt (a delegate call whose child lost
     /// its process, say) waits in its root session's view, where its
     /// approvals are answered, ahead of the root session's own attempt: what
-    /// the parent did depends on it. Until the owner reconciles it there it
+    /// the parent did depends on it. The view says it is a child call's, so
+    /// the owner knows the check is of the sub-agent, not of the turn. Until the owner reconciles it there it
     /// holds the workspace it wrote in; then its run and turn end, the
     /// workspace is free, and the view names the parent's.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1300,7 +1313,7 @@ mod tests {
         let shown = || async {
             let path = format!("/v1/sessions/{}/harness", crate::daemon::protocol::path_segment(&session).unwrap());
             let view = server.client.get_json::<Value>(&path, &[]).await.unwrap();
-            serde_json::from_value::<Option<AttemptKey>>(view["awaiting_reconciliation"].clone()).unwrap()
+            serde_json::from_value::<Option<AwaitingReconciliation>>(view["awaiting_reconciliation"].clone()).unwrap()
         };
         let reconcile = |key: &AttemptKey| {
             let request: ReconcileRequest =
@@ -1332,7 +1345,7 @@ mod tests {
         let task = vec![crate::llm::types::ChatContentPart::text("look it up")];
         runtime.context.begin_child_turn(child_run.clone(), task, opened, Vec::new()).await.unwrap();
         let child_key = in_doubt(&child_run, Some(&workspace));
-        assert_eq!(shown().await, Some(child_key.clone()), "the child's first");
+        assert_eq!(shown().await, Some(AwaitingReconciliation { key: child_key.clone(), child: true }), "the child's first");
 
         let mut elsewhere = RunContext::root("elsewhere", RunKind::Chat, &Default::default());
         elsewhere.run_id = "run-elsewhere".into();
@@ -1345,7 +1358,7 @@ mod tests {
         let turn = runtime.context.turn_state(&child.session, &child.run).await.unwrap();
         assert!(matches!(turn, Some(mmdb::context::TurnState::Closed(_))), "the child's turn ended: {turn:?}");
         ledger.dispatch(&elsewhere, None, builtin_decision(), writing_in(Some(&workspace))).unwrap();
-        assert_eq!(shown().await, Some(parent_key.clone()), "then the parent's");
+        assert_eq!(shown().await, Some(AwaitingReconciliation { key: parent_key.clone(), child: false }), "then the parent's");
         reconcile(&parent_key).await;
         assert_eq!(shown().await, None);
 

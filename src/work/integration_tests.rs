@@ -1623,8 +1623,9 @@ mod b1 {
     /// it, but answering Work does not reconcile the child's own attempt, so
     /// the next round is refused (`workspace_busy`, naming the child) until
     /// the owner reconciles the child too; then it runs. (A known limit of
-    /// H-line step 18; step 19's restart pass leaves it, and whether Work's
-    /// answer reconciles the child's attempt is left to step 20.)
+    /// H-line step 18 that step 19's restart pass leaves; step 20 keeps the
+    /// two checks apart: Work's answer says whether the step happened, not
+    /// how the child's attempt ended.)
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
     #[tokio::test]
     async fn a_delegated_step_in_doubt_holds_its_checkout_until_reconciled() {
