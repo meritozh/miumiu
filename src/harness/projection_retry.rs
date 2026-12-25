@@ -8,6 +8,10 @@
 //! included. It holds only what this process handed it, never scans for
 //! pending projections: between `ledger.finish` and its acknowledgement a
 //! live call's projection is pending too, and is the call's own.
+//!
+//! A held projection is tried on a schedule that backs off, and sooner when
+//! an input waits behind its turn (`hurry`): a session holds one open turn
+//! at a time, so its next message starts only once that turn closes.
 use super::{
     coordinator::AttemptCoordinator,
     ledger::{AttemptKey, TurnWithdrawn},
@@ -26,11 +30,14 @@ const FIRST: Duration = Duration::from_secs(30);
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// How many tries of a projection may fail before its run is ended without
 /// it: the ledger counts them across starts, each start's replay included
-/// (`AttemptLedger::projection_failed`).
+/// (`AttemptLedger::projection_failed`). Hurried tries do not count.
 const TRIES: u32 = 12;
+/// The least time between two tries of one projection when hurried: inputs
+/// that wait behind its turn hurry it each time their queue changes.
+const HURRY_GAP: Duration = Duration::from_secs(5);
 
 /// The projections handed to the retry, by attempt id, and the signal that
-/// one was handed.
+/// one was handed or hurried.
 #[derive(Default)]
 pub(super) struct ProjectionRetry {
     due: Mutex<BTreeMap<String, Retry>>,
@@ -39,18 +46,45 @@ pub(super) struct ProjectionRetry {
 
 struct Retry {
     key: AttemptKey,
+    /// When it is tried next: at its schedule's next try, or sooner once
+    /// hurried.
     at: Instant,
+    /// Its schedule's next try. A try before it was hurried: one that fails
+    /// does not count toward `TRIES` and leaves the schedule as it was.
+    scheduled: Instant,
+    /// When its last try in this process began.
+    tried: Option<Instant>,
+    /// A try of it is under way. It stays held meanwhile; a hurry meanwhile
+    /// asks for the next try at `rerun`, once this one ends.
+    in_flight: bool,
+    rerun: Option<Instant>,
     stage: Stage,
 }
 
 /// Where the retry of one projection is.
+#[derive(Clone)]
 enum Stage {
     /// Projecting the outcome, after this many tries that failed (as the
-    /// ledger last counted them; none known yet when it was handed).
+    /// ledger last counted them).
     Projecting { failed: u32 },
     /// Ending the run without its outcome, for this reason, after a try to
     /// do so that failed.
     Abandoning { reason: String },
+}
+
+/// A held projection whose try is due, as the try reads it.
+struct Due {
+    key: AttemptKey,
+    stage: Stage,
+    scheduled: Instant,
+    /// The try is its schedule's, not a hurried one.
+    on_schedule: bool,
+}
+
+/// What a try that failed leaves to the next one.
+struct Next {
+    scheduled: Instant,
+    stage: Stage,
 }
 
 /// The wait after `failed` tries that failed.
@@ -59,31 +93,80 @@ fn backoff(failed: u32) -> Duration {
 }
 
 impl ProjectionRetry {
-    /// Takes the projection of `key`, first tried `FIRST` from now; one
-    /// already held keeps its place.
-    pub(super) fn hand(&self, key: &AttemptKey) {
+    /// Takes the projection of `key`, `failed` of its tries having failed so
+    /// far, first tried `FIRST` after `now`; one already held keeps its
+    /// place.
+    pub(super) fn hand(&self, key: &AttemptKey, failed: u32, now: Instant) {
         let mut due = self.due.lock().unwrap();
         due.entry(key.attempt_id.clone()).or_insert_with(|| Retry {
             key: key.clone(),
-            at: Instant::now() + FIRST,
-            stage: Stage::Projecting { failed: 0 },
+            at: now + FIRST,
+            scheduled: now + FIRST,
+            tried: None,
+            in_flight: false,
+            rerun: None,
+            stage: Stage::Projecting { failed },
         });
         drop(due);
         self.wake.notify_one();
     }
 
-    fn take_due(&self, now: Instant) -> Vec<Retry> {
+    /// Has the projections held for run `run_id` tried at `now`, or
+    /// `HURRY_GAP` after their last try when that is later; one being tried
+    /// is tried again then, once that try ends. Returns whether any is
+    /// held.
+    pub(super) fn hurry(&self, run_id: &str, now: Instant) -> bool {
         let mut due = self.due.lock().unwrap();
-        let ids: Vec<String> = due.iter().filter(|(_, r)| r.at <= now).map(|(id, _)| id.clone()).collect();
-        ids.into_iter().filter_map(|id| due.remove(&id)).collect()
+        let mut held = false;
+        for retry in due.values_mut().filter(|r| r.key.run_id == run_id) {
+            held = true;
+            let soonest = retry.tried.map_or(now, |tried| now.max(tried + HURRY_GAP));
+            if retry.in_flight {
+                retry.rerun = Some(retry.rerun.map_or(soonest, |rerun| rerun.min(soonest)));
+            } else {
+                retry.at = retry.at.min(soonest);
+            }
+        }
+        drop(due);
+        if held {
+            self.wake.notify_one();
+        }
+        held
     }
 
-    fn keep(&self, retry: Retry) {
-        self.due.lock().unwrap().insert(retry.key.attempt_id.clone(), retry);
+    /// The held projections due by `now` and not being tried, now marked as
+    /// being tried.
+    fn take_due(&self, now: Instant) -> Vec<Due> {
+        let mut due = self.due.lock().unwrap();
+        due.values_mut()
+            .filter(|r| !r.in_flight && r.at <= now)
+            .map(|r| {
+                r.in_flight = true;
+                r.tried = Some(now);
+                Due { key: r.key.clone(), stage: r.stage.clone(), scheduled: r.scheduled, on_schedule: now >= r.scheduled }
+            })
+            .collect()
+    }
+
+    /// Ends the try of `key`: the projection is no longer held without a
+    /// `next` try, and with one it is tried next at its schedule, or sooner
+    /// when hurried during the try.
+    fn settle(&self, key: &AttemptKey, next: Option<Next>) {
+        let mut due = self.due.lock().unwrap();
+        let Some(next) = next else {
+            due.remove(&key.attempt_id);
+            return;
+        };
+        if let Some(retry) = due.get_mut(&key.attempt_id) {
+            retry.in_flight = false;
+            retry.at = retry.rerun.take().map_or(next.scheduled, |rerun| rerun.min(next.scheduled));
+            retry.scheduled = next.scheduled;
+            retry.stage = next.stage;
+        }
     }
 
     fn next(&self) -> Option<Instant> {
-        self.due.lock().unwrap().values().map(|r| r.at).min()
+        self.due.lock().unwrap().values().filter(|r| !r.in_flight).map(|r| r.at).min()
     }
 }
 
@@ -96,13 +179,51 @@ impl AttemptCoordinator {
     pub(crate) fn retry_projection(&self, key: &AttemptKey) {
         match self.ledger().owed_projection(key) {
             Ok(None) => {}
-            Ok(Some(_)) => self.projections.hand(key),
+            Ok(Some(attempt)) => self.hold_projection(key, Some(&attempt.session_id)),
             // The retry reads it again when it comes due.
             Err(error) => {
                 tracing::warn!(attempt_id = %key.attempt_id, %error, "handing a projection to the retry without reading it");
-                self.projections.hand(key);
+                self.hold_projection(key, None);
             }
         }
+    }
+
+    /// Hands the retry the projection of `key`, whose attempt ran in
+    /// `session` when that could be read, counting on from the tries of it
+    /// the ledger counted. Its first try comes at once while an input waits
+    /// in that session to start a turn: the session's queue hurries the hold
+    /// it finds when its input starts to wait (`hurry_projection`), and this
+    /// covers a hold that begins after that (a reconciliation whose
+    /// projection failed, say).
+    pub(super) fn hold_projection(&self, key: &AttemptKey, session: Option<&str>) {
+        let failed = self.ledger().projection_failures(key).unwrap_or_else(|error| {
+            tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not read a projection's failed tries");
+            None
+        });
+        let now = Instant::now();
+        self.projections.hand(key, failed.unwrap_or(0), now);
+        if session.is_some_and(|session| self.input_waits_in(session)) {
+            self.projections.hurry(&key.run_id, now);
+        }
+    }
+
+    /// Whether an input waits in `session`'s queue to start a turn.
+    fn input_waits_in(&self, session: &str) -> bool {
+        super::inbox::waiting(self.store.state(), session).map_or_else(
+            |error| {
+                tracing::warn!(session, error = %format!("{error:#}"), "could not read a session's queue for the projection retry");
+                false
+            },
+            |waiting| !waiting.is_empty(),
+        )
+    }
+
+    /// Has the outcome of run `run_id`, which the projection retry holds,
+    /// tried at `now`: an input waits behind its turn. Tries come at most
+    /// `HURRY_GAP` apart, and do not count toward the tries the retry
+    /// allows. Returns whether the retry holds any for the run.
+    pub(crate) fn hurry_projection(&self, run_id: &str, now: Instant) -> bool {
+        self.projections.hurry(run_id, now)
     }
 
     /// Runs the projection retry until `stop`: a pass whenever a held
@@ -130,39 +251,44 @@ impl AttemptCoordinator {
     /// One pass of the projection retry at `now`: tries each held projection
     /// due by then once.
     pub(crate) async fn retry_projections(&self, now: Instant) {
-        for retry in self.projections.take_due(now) {
-            if let Some(next) = self.retry_once(retry, now).await {
-                self.projections.keep(next);
-            }
+        for due in self.projections.take_due(now) {
+            let next = self.retry_once(&due, now).await;
+            self.projections.settle(&due.key, next);
         }
     }
 
-    /// Tries one projection, and returns its next retry while it is still
-    /// held. A projection that can never be made, or whose `TRIES`th try
-    /// failed, ends its run without the outcome.
-    async fn retry_once(&self, retry: Retry, now: Instant) -> Option<Retry> {
-        let Retry { key, stage, .. } = retry;
-        let reason = match stage {
-            Stage::Abandoning { reason } => reason,
-            Stage::Projecting { failed } => match self.project_owed(&key).await {
+    /// Tries one projection, and returns what its next try needs while it is
+    /// still held. A projection that can never be made, or whose `TRIES`th
+    /// try on schedule failed, ends its run without the outcome. A hurried
+    /// try that fails counts for nothing and leaves the schedule as it was.
+    async fn retry_once(&self, due: &Due, now: Instant) -> Option<Next> {
+        let key = &due.key;
+        let reason = match &due.stage {
+            Stage::Abandoning { reason } => reason.clone(),
+            Stage::Projecting { failed } => match self.project_owed(key).await {
                 Ok(()) => return None,
                 Err(error) if error.downcast_ref::<TurnWithdrawn>().is_some() => format!("{error:#}"),
+                Err(error) if !due.on_schedule => {
+                    tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "hurried harness projection failed; retrying on schedule");
+                    return Some(Next { scheduled: due.scheduled, stage: due.stage.clone() });
+                }
                 Err(error) => {
-                    let failed = self.note_failure(&key, failed);
+                    let failed = self.note_failure(key, *failed);
                     if failed < TRIES {
                         tracing::warn!(attempt_id = %key.attempt_id, failed, error = %format!("{error:#}"), "harness projection failed; retrying");
-                        return Some(Retry { key, at: now + backoff(failed), stage: Stage::Projecting { failed } });
+                        return Some(Next { scheduled: now + backoff(failed), stage: Stage::Projecting { failed } });
                     }
                     format!("{error:#}")
                 }
             },
         };
         tracing::warn!(attempt_id = %key.attempt_id, %reason, "harness projection given up; ending its run without it");
-        match self.abandon_owed(&key, &reason).await {
+        match self.abandon_owed(key, &reason).await {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not end the run of an unprojectable attempt; retrying");
-                Some(Retry { key, at: now + LONGEST, stage: Stage::Abandoning { reason } })
+                let scheduled = if due.on_schedule { now + LONGEST } else { due.scheduled };
+                Some(Next { scheduled, stage: Stage::Abandoning { reason } })
             }
         }
     }
@@ -199,5 +325,41 @@ impl AttemptCoordinator {
         let Some(attempt) = self.ledger().owed_projection(key)? else { return self.project_owed(key).await };
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
         self.ledger().abandon_projection(&RunEngine::new(self.store.clone()), &context, &attempt, reason).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> AttemptKey {
+        AttemptKey { run_id: "run".into(), attempt_id: "attempt".into(), fence: 1 }
+    }
+
+    /// A projection being tried stays held: it is not taken twice or waited
+    /// for meanwhile, and a hurry meanwhile finds it and asks for another
+    /// try once this one ends, `HURRY_GAP` after it began. That try comes
+    /// before the schedule's, so it is a hurried one.
+    #[tokio::test]
+    async fn a_projection_being_tried_stays_held_and_takes_a_hurry() {
+        let retry = ProjectionRetry::default();
+        let now = Instant::now();
+        retry.hand(&key(), 3, now);
+        let due = retry.take_due(now + FIRST);
+        assert_eq!(due.len(), 1);
+        assert!(due[0].on_schedule);
+        assert!(retry.take_due(now + FIRST).is_empty(), "a try under way is not taken again");
+        assert_eq!(retry.next(), None, "nor waited for");
+        assert!(retry.hurry("run", now + FIRST + Duration::from_secs(1)), "it stays held while it is tried");
+
+        let scheduled = now + FIRST + backoff(4);
+        retry.settle(&key(), Some(Next { scheduled, stage: Stage::Projecting { failed: 4 } }));
+        assert_eq!(retry.next(), Some(now + FIRST + HURRY_GAP), "the hurry asked for another try");
+        let due = retry.take_due(now + FIRST + HURRY_GAP);
+        assert!(!due[0].on_schedule, "before the schedule's try");
+        retry.settle(&key(), Some(Next { scheduled, stage: Stage::Projecting { failed: 4 } }));
+        assert_eq!(retry.next(), Some(scheduled), "then the schedule's");
+        retry.settle(&key(), None);
+        assert!(!retry.hurry("run", scheduled), "projected, it is no longer held");
     }
 }

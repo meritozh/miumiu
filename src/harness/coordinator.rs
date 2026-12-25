@@ -934,7 +934,8 @@ impl AttemptCoordinator {
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
         let projected = self.project_decided(key).await;
         if projected.is_err() {
-            self.projections.hand(key);
+            let session = self.ledger().attempt(key).ok().flatten().map(|a| a.session_id);
+            self.hold_projection(key, session.as_deref());
         }
         projected
     }

@@ -1447,6 +1447,103 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A turn of `session` that its queue started for the message `message`,
+    /// as `run_queued` starts one: its run begun, its turn open and an
+    /// attempt of it accepted, which the test ends. Returns the run, its
+    /// guard and the attempt.
+    async fn queued_turn(runtime: &Runtime, session: &str, message: &str) -> (RunContext, crate::runtime::run::RunGuard, AttemptKey) {
+        use crate::harness::inbox::{self, InputKind};
+        use crate::llm::types::ChatContentPart;
+        let state = runtime.store.shared_state();
+        let parts = vec![ChatContentPart::text("change the file")];
+        let held = RunContext::chat(session, runtime.feature_snapshot());
+        let admission = chat_requests::ChatRequestReceipt {
+            schema_version: 1, session_id: session.into(), message_id: message.into(), request_id: format!("req-{message}"),
+            run: held.clone(), content_digest: chat_requests::content_digest(&parts, &parts).unwrap(),
+        };
+        let input = inbox::enqueue(crate::daemon::HumanMessageOrigin::for_test(), &state, InputKind::Followup, admission, parts.clone(), parts.clone(), Default::default())
+            .unwrap()
+            .record;
+        assert!(matches!(inbox::claim_turn(state.clone(), &input, true).unwrap(), inbox::Claim::Start(_)));
+        inbox::entered_run(&state, session, message).unwrap();
+        let run = crate::runtime::run::RunEngine::new(runtime.store.clone()).begin(held.clone()).await.unwrap();
+        let record = crate::runtime::conversation::ConversationTurnRecord::new(session, &held.run_id, RunKind::Chat, "change the file");
+        runtime.context.begin_turn(held.clone(), parts, record, None).await.unwrap();
+        let ledger = runtime.harness().ledger();
+        let attempt = ledger.dispatch(&held, None, builtin_decision(), AttemptScope::default()).unwrap();
+        ledger.accepted(&attempt.key, None).unwrap();
+        (held, run, attempt.key)
+    }
+
+    /// The assistant messages of `run`'s turn in `session`.
+    async fn answers_of(runtime: &Runtime, session: &str, run: &str) -> Vec<String> {
+        use crate::runtime::conversation::ConversationItemContent;
+        let turn = runtime.context.runtime.get_conversation_turn(session, run).await.unwrap().unwrap();
+        turn.items
+            .into_iter()
+            .filter_map(|item| match item.content {
+                ConversationItemContent::AssistantMessage { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A turn whose answer is decided but not yet in the conversation holds
+    /// its session until the projection retry saves the answer, whose first
+    /// try comes 30 s after it took the turn. A message waiting behind the
+    /// turn has the retry try at once, whether the retry held the turn
+    /// before the message came (the session's queue hurries it) or took it
+    /// while the message waited (it tries at once): within seconds the turn
+    /// closes completed with the answer, and the message starts its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_message_waiting_behind_an_unsaved_answer_hurries_its_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        for held_first in [true, false] {
+            let created: Value = server.client.post_json("/chat/new", &json!({})).await.unwrap();
+            let session = created["sessionId"].as_str().unwrap().to_owned();
+            let mut events = server.client.runtime_events(&session).await.unwrap();
+            let (held, run, key) = queued_turn(&runtime, &session, "msg-held").await;
+            let answered = AttemptReport { projection: Some(OutcomeProjection::Answer), answer: Some("the late answer".into()), ..Default::default() };
+            runtime.harness().ledger().finish(&key, AttemptPhase::Settled, answered).unwrap();
+            // The call returns without bringing the answer into its turn: the run and the turn stay open.
+            drop(run);
+            if held_first {
+                runtime.harness().retry_projection(&key);
+            }
+            let submission = crate::daemon::client::ChatSubmission {
+                message_id: "msg-next".into(),
+                ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+            };
+            server.client.admit_chat(&session, &submission).await.unwrap();
+            if !held_first {
+                pushed_view(&mut events, |pushed| pushed.queued_request.as_ref().is_some_and(|r| r.message_id == "msg-next")).await;
+                // The message waits behind the open turn before the retry takes it.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                runtime.harness().retry_projection(&key);
+            }
+            let started = pushed_view(&mut events, |pushed| {
+                pushed.queued_request.is_none() && pushed.latest.as_ref().is_some_and(|l| l.run_id != held.run_id)
+            })
+            .await;
+            assert!(started.latest.is_some(), "held first: {held_first}");
+            assert!(
+                matches!(
+                    runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
+                    Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Completed
+                ),
+                "held first: {held_first}"
+            );
+            assert_eq!(answers_of(&runtime, &session, &held.run_id).await, ["the late answer"], "held first: {held_first}");
+            assert!(runtime.harness().ledger().pending_projections().unwrap().iter().all(|a| a.key != key));
+            events.shutdown().await;
+        }
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// A child call's attempt left in doubt (a delegate call whose child lost
     /// its process, say) waits in its root session's view, where its
     /// approvals are answered, ahead of the root session's own attempt: what

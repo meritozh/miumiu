@@ -2867,6 +2867,58 @@ async fn a_projection_the_start_could_not_make_is_retried_into_its_turn() {
     assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Completed, None));
 }
 
+/// A held projection that an input waiting behind its turn hurries is tried
+/// at once, and hurried again no sooner than five seconds after its last
+/// try: here the second hurried try, once the run's record reads again,
+/// projects the answer and closes the turn long before the schedule's 30 s.
+/// A hurried try that fails counts for nothing: the ledger's count of
+/// failed tries changes only at a try on schedule.
+#[tokio::test]
+async fn a_hurried_projection_is_tried_at_once_and_counts_only_on_schedule() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("hurried").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let failed = |harness: &super::AttemptCoordinator, key| harness.ledger().projection_failures(key).unwrap();
+    let counted = failed(&restarted, &key).expect("the projection is pending");
+
+    let at = Instant::now();
+    assert!(restarted.hurry_projection(&run, at));
+    restarted.retry_projections(at).await;
+    assert_eq!(turn_end_of(&f.context, "hurried", &run).await, None, "the run's record is still missing");
+    assert_eq!(failed(&restarted, &key), Some(counted), "a hurried try that fails does not count");
+    put_back_run_record(&f, &run, record);
+    let mut watched = f.context.subscribe_presentations();
+    assert!(restarted.hurry_projection(&run, at + Duration::from_secs(1)));
+    restarted.retry_projections(at + Duration::from_secs(1)).await;
+    assert_eq!(turn_end_of(&f.context, "hurried", &run).await, None, "hurried again only five seconds after its last try");
+    restarted.retry_projections(at + Duration::from_secs(5)).await;
+    assert_eq!(turn_end_of(&f.context, "hurried", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "hurried").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Completed, None));
+    assert!(!restarted.hurry_projection(&run, at + Duration::from_secs(10)), "it is no longer held");
+
+    // One that cannot be made: hurried tries leave the count, the scheduled one adds to it.
+    let (fake, f, attempt, record) = unprojected_review("on-schedule").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    put_back_run_record(&f, &run, record);
+    let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
+    f.harness.ledger().plant_lost_artifact(&answer).unwrap();
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let before = failed(&restarted, &key).expect("the projection is pending");
+    let at = Instant::now();
+    for hurried in [at, at + Duration::from_secs(5), at + Duration::from_secs(10)] {
+        assert!(restarted.hurry_projection(&run, hurried));
+        restarted.retry_projections(hurried).await;
+    }
+    assert_eq!(failed(&restarted, &key), Some(before), "hurried tries that fail do not count");
+    restarted.retry_projections(at + Duration::from_secs(31)).await;
+    assert_eq!(failed(&restarted, &key), Some(before + 1), "the schedule's try counts");
+    assert_eq!(turn_end_of(&f.context, "on-schedule", &run).await, None);
+}
+
 /// An answer whose projection was cut off after its message started is
 /// finished by the projection retry: the next start's walk, whose replay
 /// could not project it either, leaves that message running for the retry,
@@ -3139,7 +3191,7 @@ async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
         let mut watched = context.subscribe_presentations();
 
         if retried {
-            harness.projections.hand(&attempt.key);
+            harness.hold_projection(&attempt.key, Some(session));
             harness.retry_projections(Instant::now() + Duration::from_secs(31)).await;
         } else {
             assert_eq!(harness.refresh_observation(&attempt.key).await.unwrap(), AttemptPhase::Settled);

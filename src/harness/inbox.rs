@@ -269,6 +269,22 @@ pub(crate) fn enqueue_with_anchors(
     })
 }
 
+/// The inputs of `session` that wait to start a turn, in queue order: its
+/// queue's followups and steers still pending (an inject only joins a
+/// running turn's step).
+pub(crate) fn waiting(state: &StateStore, session: &str) -> Result<Vec<InputReceipt>> {
+    let (queue, _) = read_queue(state, session)?;
+    let mut waiting = Vec::new();
+    for slot in queue.queue.iter().filter(|p| p.kind != InputKind::Inject) {
+        if let Some((row, _)) = read(state, session, &slot.message_id)? {
+            if row.receipt.delivery == Delivery::Pending {
+                waiting.push(row.receipt);
+            }
+        }
+    }
+    Ok(waiting)
+}
+
 pub(crate) fn latest_started(state: &StateStore, session: &str) -> Result<Option<ChatRequestReceipt>> {
     Ok(read_queue(state, session)?.0.started)
 }

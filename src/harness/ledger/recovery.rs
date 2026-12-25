@@ -284,6 +284,16 @@ impl AttemptLedger {
         bail!("noting a failed projection keeps conflicting")
     }
 
+    /// How many tries to make the projection of the decided attempt `key`
+    /// failed so far, across starts (`projection_failed`); `None` once
+    /// nothing is to be projected any more.
+    pub(crate) fn projection_failures(&self, key: &AttemptKey) -> Result<Option<u32>> {
+        let name = format!("projection/{}", key.attempt_id);
+        let Some((pending, _)) = get::<PendingProjection>(&self.state, &name)? else { return Ok(None) };
+        ensure!(pending.key == *key, "wrong projection owner");
+        Ok(Some(pending.failed))
+    }
+
     /// Projects a decided attempt's outcome into its run's open turn, by the
     /// projection its report names: a builtin's terminal event, or the answer
     /// and its terminal notice. The same for a live attempt and a replay; a

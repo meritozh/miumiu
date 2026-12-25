@@ -701,7 +701,8 @@ impl SessionAgent {
             // after the read, off this lock (a reconciliation or a retried
             // projection closes it), wakes the wait below.
             let mut turn_ends = runtime.context.subscribe_presentations();
-            let turn_open = !runtime.context.open_runs(&session).await?.is_empty();
+            let open_runs = runtime.context.open_runs(&session).await?;
+            let turn_open = !open_runs.is_empty();
             if turn_open {
                 slot = None;
             } else if slot.is_none() {
@@ -746,6 +747,12 @@ impl SessionAgent {
                 continue;
             }
             slot = None;
+            // The open turn may be one whose outcome waits for the projection
+            // retry: with an input waiting behind it, the retry tries it now.
+            let now = tokio::time::Instant::now();
+            for run in &open_runs {
+                runtime.harness.hurry_projection(run, now);
+            }
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
