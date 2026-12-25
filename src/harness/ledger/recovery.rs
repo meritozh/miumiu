@@ -420,19 +420,36 @@ impl AttemptLedger {
     /// acknowledging first would let its walk close the turn with the
     /// attempt's own outcome. That start may give the run up for another
     /// reason (the last error's text differs): the turn keeps the first
-    /// notice, and the run record takes the last reason. A turn that is no
-    /// longer open takes neither the notice nor a close.
+    /// notice, and the run record takes the last reason. A run without a
+    /// turn takes neither the notice nor a close.
+    ///
+    /// A turn that already closed shows how its run ended: its close came
+    /// after the run record took the outcome, and only the acknowledgement
+    /// failed. Its run is not failed then; the projection is finished as a
+    /// replay finishes one (`replay_one`), the run record keeping the
+    /// attempt's own outcome. Returns whether the run was given up, which
+    /// it is not then.
     pub(crate) async fn abandon_projection(
         &self,
         runs: &RunEngine,
         ctx: &ContextCoordinator,
         a: &AttemptRecord,
         reason: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = &a.key;
         let message = format!("the answer could not be shown: {reason}");
         let record = runs.get_run(&key.run_id)?;
-        let open = matches!(ctx.turn_state(&a.session_id, &key.run_id).await?, Some(mmdb::context::TurnState::Open(_)));
+        let open = match ctx.turn_state(&a.session_id, &key.run_id).await? {
+            Some(mmdb::context::TurnState::Open(_)) => true,
+            None => false,
+            Some(mmdb::context::TurnState::Closed(_)) => {
+                match record {
+                    Some(_) => self.replay_one(runs, ctx, a).await?,
+                    None => self.ack_projection(key)?,
+                }
+                return Ok(false);
+            }
+        };
         if open {
             let mut run = match &record {
                 Some(record) => record.context(),
@@ -451,7 +468,7 @@ impl AttemptLedger {
         if open {
             ctx.close_ended_turn(&a.session_id, &key.run_id).await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Startup: replays every pending projection but a handoff's. One that

@@ -338,8 +338,9 @@ impl AttemptCoordinator {
 
     /// Tries one projection, and returns what its next try needs while it is
     /// still held. A projection that can never be made, or whose `TRIES`th
-    /// try on schedule failed, ends its run without the outcome. A hurried
-    /// try that fails counts for nothing and leaves the schedule as it was.
+    /// try on schedule failed, ends its run without the outcome, unless its
+    /// turn already closed with it (`abandon_owed`). A hurried try that
+    /// fails counts for nothing and leaves the schedule as it was.
     async fn retry_once(&self, due: &Due, now: Instant) -> Option<Next> {
         let key = &due.key;
         let (failed, reason) = match &due.stage {
@@ -364,7 +365,11 @@ impl AttemptCoordinator {
         };
         tracing::warn!(attempt_id = %key.attempt_id, %reason, "harness projection given up; ending its run without it");
         match self.abandon_owed(key, &reason).await {
-            Ok(()) => None,
+            Ok(true) => None,
+            Ok(false) => {
+                tracing::info!(attempt_id = %key.attempt_id, "its turn had closed with the outcome; its run keeps it");
+                None
+            }
             Err(error) => {
                 let error = format!("{error:#}");
                 tracing::warn!(attempt_id = %key.attempt_id, %error, "could not end the run of an unprojectable attempt; retrying");
@@ -402,8 +407,10 @@ impl AttemptCoordinator {
     /// Ends the run of `key` without its outcome, for `reason`, while the
     /// harness still owes the run that outcome; one whose run already ended
     /// (this ended it, and only the close failed) only has its turn closed.
-    async fn abandon_owed(&self, key: &AttemptKey, reason: &str) -> Result<()> {
-        let Some(attempt) = self.ledger().owed_projection(key)? else { return self.project_owed(key).await };
+    /// Returns whether the run was given up: not one whose turn had already
+    /// closed with the outcome, whose run keeps it (`abandon_projection`).
+    async fn abandon_owed(&self, key: &AttemptKey, reason: &str) -> Result<bool> {
+        let Some(attempt) = self.ledger().owed_projection(key)? else { return self.project_owed(key).await.map(|()| true) };
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
         self.ledger().abandon_projection(&RunEngine::new(self.store.clone()), &context, &attempt, reason).await
     }
