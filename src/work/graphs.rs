@@ -470,23 +470,25 @@ impl GraphCallEnd {
 }
 
 impl WorkRuntime {
-    /// How the Work graph call `call` of `round`, made with `arguments`,
-    /// ended in the round attempt `attempt`, as the graph it drove tells: a
-    /// resuming call drove the graph it names, a creating one the graph its
-    /// round and call identify (none, when it made none). None when the
-    /// graph is not one of this round's Work and cycle, a creating call's
-    /// graph names another call, a resumed graph is gone, or the graph
-    /// cannot tell.
+    /// How the Work graph call `call` of `round` ended in the round attempt
+    /// `attempt`, as the graph it drove tells: a resuming call drove the
+    /// graph its recorded arguments name, a creating one the graph its round
+    /// and call identify (none, when it made none). None when the turn
+    /// cannot give the call's arguments, the graph is not one of this
+    /// round's Work and cycle, a creating call's graph names another call,
+    /// a resumed graph is gone, or the graph cannot tell. The startup
+    /// settlement of a cut-off round and the round's settlement both judge a
+    /// graph call by it.
     pub(super) fn graph_call_end(
         &self,
         round: &ExecutionRound,
         call: &str,
-        arguments: &Value,
         attempt: &crate::harness::ledger::AttemptKey,
     ) -> WorkResult<Option<GraphCallEnd>> {
         let corrupt = |e: anyhow::Error| WorkError::Corrupt(e.to_string());
+        let Some(arguments) = self.round_call_arguments(round, call)? else { return Ok(None) };
         // A request that does not parse was refused before any graph.
-        let resumed = ChildRequest::parse(arguments).ok().and_then(|request| request.resume_child);
+        let resumed = ChildRequest::parse(&arguments).ok().and_then(|request| request.resume_child);
         let id = match &resumed {
             Some(id) => id.clone(),
             None => child_graph_id(&round.run_id, call).map_err(corrupt)?,
@@ -752,56 +754,6 @@ impl super::WorkRuntime {
             }
         }
         Ok(())
-    }
-    // Only a missing outer orchestration receipt can be explained by a child
-    // observation. Keep unrelated unknown effects and all model/time uncertainty.
-    pub(super) fn child_explains_unknown(
-        &self,
-        state: &super::model::WorkState,
-        decision: &ChildDecision,
-    ) -> WorkResult<bool> {
-        let children = GraphStore::new(self.runtime.clone())
-            .work_children(state.work_id, state.cycle_no)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
-        let Some(owner) = children
-            .iter()
-            .find(|g| g.run_id == decision.run_id)
-            .and_then(|g| g.work_owner.as_ref())
-        else {
-            return Ok(false);
-        };
-        let mut matched = false;
-        let mut round_cursor = None;
-        loop {
-            let page = self.store.page::<super::model::ExecutionRound>(
-                &format!("work/{}/round/", state.work_id),
-                round_cursor.as_deref(),
-                50,
-            )?;
-            for round in page
-                .items
-                .iter()
-                .filter(|r| r.binding.cycle_no == state.cycle_no)
-            {
-                for call in self
-                    .round_receipts(round)?
-                    .into_iter()
-                    .filter(|c| c.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown))
-                {
-                    if call.id != owner.invocation_id
-                        || round.run_id != owner.root_run_id
-                        || !is_graph_tool(&call.name)
-                    {
-                        return Ok(false);
-                    }
-                    matched = true;
-                }
-            }
-            round_cursor = page.next;
-            if round_cursor.is_none() {
-                return Ok(matched);
-            }
-        }
     }
     pub(super) fn active_children(
         &self,

@@ -901,17 +901,6 @@ impl WorkRuntime {
             .map_err(|_| {
                 WorkError::Invalid("child no longer matches the unresolved work attempt")
             })?;
-            if change
-                .state
-                .recovery
-                .contains(&RecoveryReason::UnknownEffects)
-                && self.child_explains_unknown(&snapshot.state, &child)?
-            {
-                change
-                    .state
-                    .recovery
-                    .remove(&RecoveryReason::UnknownEffects);
-            }
         }
         if matches!(action, WorkUserAction::Accept { .. })
             && super::CodingProject::from_resources(&snapshot.spec.definition.mandate.resources)

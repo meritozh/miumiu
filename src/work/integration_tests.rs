@@ -1791,7 +1791,10 @@ mod b1 {
     /// A round attempt cut off while it awaits an action that no graph of
     /// its Work graph calls carries stays with its owner: the start does not
     /// reconcile it, posts no question and writes no result for its call,
-    /// though the call's graph alone could tell.
+    /// though the call's graph alone could tell. Once the owner reconciles
+    /// it, the round settles by the graph that call drove, which failed: the
+    /// Work needs only a Retry, as any round a restart cut off does, and its
+    /// next round runs.
     #[cfg(feature = "feature-work-graph")]
     #[tokio::test]
     async fn a_round_attempt_awaiting_an_action_no_graph_carries_stays_with_its_owner() {
@@ -1806,7 +1809,8 @@ mod b1 {
         let id = input.run.work.unwrap().work_id;
         let rt = runtime(&f);
 
-        let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+        let model = gated(MockModel::from_stream_turns([decision_turn(vec![1])]));
+        let driver = restart_driver(&f, true, &ledger, model.clone()).await;
         let cut = ledger.current(&input.run.run_id).unwrap().unwrap();
         assert_eq!(cut.phase, AttemptPhase::NeedsReconciliation);
         assert!(cut.pending_actions.iter().any(|a| a == "unrelated-call"), "{:?}", cut.pending_actions);
@@ -1814,7 +1818,71 @@ mod b1 {
         assert_eq!((view.attention, view.active_run.as_deref()), (None, Some(input.run.run_id.as_str())), "no question, and the round still runs");
         let calls = rt.round_receipts(&graph_round_record(&rt, id, &input.run.run_id)).unwrap();
         assert_eq!(calls.iter().map(|c| (c.name.as_str(), c.outcome)).collect::<Vec<_>>(), [("work_graph", None)]);
+
+        reconcile_as_owner(&rt, &ledger, &cut).await;
+        let settled = f.view(id);
+        assert_eq!((settled.phase, settled.recovery.clone()), (WorkPhase::NeedsRecovery, [RecoveryReason::Interrupted].into()));
+        super::command(&rt, &f, id, WorkUserAction::Retry);
+        tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.expect("the next round starts");
+        assert!(f.view(id).recovery.is_empty(), "{:?}", f.view(id).recovery);
+        release_and_stop(&model, &driver).await;
+    }
+
+    /// A round cut off in a direct project write as well as in its Work
+    /// graph call keeps unknown effects once its owner reconciles it: the
+    /// graph explains its own call, but no graph carries the write, so the
+    /// start leaves the round to its owner, and after the reconciliation a
+    /// Retry does not clear the Work (a known limit: only Cancel does).
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_round_cut_off_in_a_direct_write_too_keeps_unknown_effects() {
+        use crate::harness::ledger::AttemptPhase;
+        use mmdb::context::HistoryKind;
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let mut f = Fixture::new();
+        let round = graph_round(&mut f, Some(false), ask, vec![], graph_turns(&["project_write"], edit)).await;
+        let input = round.input.clone();
+        let Stopped { ledger, .. } = stop_while_a_step_waits(&f, round, false, &["edit-direct"]).await;
+        let id = input.run.work.unwrap().work_id;
+        let rt = runtime(&f);
+        // The write's call is in the round's turn, as the round's own calls
+        // are, its effect intent on the round's attempt.
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let run = RunEngine::new(f.runtime.clone()).get_run(&input.run.run_id).unwrap().unwrap().context();
+        let started = crate::agent::types::AgentEvent::ToolStart {
+            tool_name: "project_write".into(), tool_call_id: "edit-direct".into(), arguments: json!({"path": "value.txt", "content": "direct\n"}),
+            effect_contract: crate::tools::types::ToolEffectContract::non_idempotent_write(),
+        };
+        let kind = HistoryKind::ToolCall { call_id: "edit-direct".into(), tool_name: "project_write".into(), message_id: None };
+        context.append(&run, format!("{}:tool:edit-direct:call", run.run_id), kind, serde_json::to_value(&started).unwrap()).await.unwrap();
+        let mut calls: Vec<_> = rt.round_receipts(&graph_round_record(&rt, id, &input.run.run_id)).unwrap().into_iter().map(|c| (c.name, c.outcome)).collect();
+        calls.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(calls, [("project_write".to_string(), None), ("work_graph".to_string(), None)]);
+
+        let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+        let cut = ledger.current(&input.run.run_id).unwrap().unwrap();
+        assert_eq!(cut.phase, AttemptPhase::NeedsReconciliation, "a call no graph carries leaves the round to its owner");
+        reconcile_as_owner(&rt, &ledger, &cut).await;
+        assert!(f.view(id).recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", f.view(id).recovery);
+        super::command(&rt, &f, id, WorkUserAction::Retry);
+        let after = f.view(id);
+        assert_eq!(after.phase, WorkPhase::NeedsRecovery);
+        assert!(after.recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", after.recovery);
         driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The owner reconciles the round attempt `cut` as failed, and the Work
+    /// settles its round from that, as the owner's reconciliation does.
+    #[cfg(feature = "feature-work-graph")]
+    async fn reconcile_as_owner(rt: &WorkRuntime, ledger: &crate::harness::ledger::AttemptLedger, cut: &crate::harness::ledger::AttemptRecord) {
+        use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand};
+        let reconcile = ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the round stopped".into(), actor: "owner".into() };
+        let command = ControlCommand { command_id: "reconcile-round".into(), control_revision: cut.control_revision, action: reconcile };
+        ledger.control(&cut.key, &command).unwrap();
+        let decided = ledger.current(&cut.key.run_id).unwrap().unwrap();
+        rt.reconcile_attempt(ledger, &decided).await.unwrap();
     }
 
     /// A question the start posts, settling a round cut off in its Work

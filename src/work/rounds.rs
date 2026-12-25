@@ -159,8 +159,11 @@ impl WorkRuntime {
     }
 
     /// Ends the active round of `id` from its attempt's outcome, the run record
-    /// and the round's tool receipts. A round whose attempt is undecided, or
-    /// whose run still runs, stays active.
+    /// and the round's tool receipts. A call with no result, or whose effect
+    /// is unknown, leaves the Work needing recovery for unknown effects,
+    /// unless it is a Work graph call whose graph tells how it ended
+    /// (`graph_call_end`). A round whose attempt is undecided, or whose run
+    /// still runs, stays active.
     pub(crate) fn settle_round(&self, ledger: &AttemptLedger, id: WorkId) -> anyhow::Result<()> {
         let runs = RunEngine::new(self.runtime.clone());
         for _ in 0..8 {
@@ -235,9 +238,15 @@ impl WorkRuntime {
                     .is_some_and(|(proposal, row)| {
                         row.binding == round.binding && row.draft == *proposal
                     });
+            // A Work graph call is explained by the graph it drove, when that
+            // graph can tell, whatever the turn records of the call.
+            let explained = |call: &crate::runtime::context::CallReceipt| -> WorkResult<bool> {
+                let Some(attempt) = attempt.as_ref().filter(|_| is_graph_tool(&call.name)) else { return Ok(false) };
+                Ok(self.graph_call_end(&round, &call.id, &attempt.key)?.is_some())
+            };
             let mut unknown = false;
             for call in self.round_receipts(&round)? {
-                unknown |= call.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown);
+                unknown |= call.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown) && !explained(&call)?;
                 if call.outcome == Some(ToolOutcome::Succeeded)
                     && (matches!(call.name.as_str(), "work_report" | "work_request_input")
                         || is_graph_tool(&call.name))
@@ -436,10 +445,7 @@ impl WorkRuntime {
         for action in &attempt.pending_actions {
             match turn.get(action) {
                 Some(name) if is_graph_tool(name) => {
-                    let Some(arguments) = self.round_call_arguments(round, action)? else { return Ok(None) };
-                    let Some(end) = self.graph_call_end(round, action, &arguments, &attempt.key)? else {
-                        return Ok(None);
-                    };
+                    let Some(end) = self.graph_call_end(round, action, &attempt.key)? else { return Ok(None) };
                     calls.push((action.clone(), end));
                 }
                 Some(_) => return Ok(None),

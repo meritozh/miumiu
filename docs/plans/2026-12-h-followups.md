@@ -214,6 +214,7 @@
   - 告知话题：`attach_intake` 改为 async，接上受理时告知启动时了结的 Work（driver 记下它们），没有另设一个组合根可能忘了调用的方法。
   - 叶子记下的效果是 `effectUnknown`（`ToolOutcome` 的 serde 写法，与实时丢下的叶子一样），上面写作 `effect_unknown`。
   - 测试：脚本化模型的调用 id 不是 `plan-it`（`MockModel` 把它改写成 `{run}:{轮}:{序}`），测试先从轮次读出 `work_graph` 调用的 id 再断言 `resolved_actions`；先写下调用结果的一例是反转测试里没过闸门的第三支；没过闸门一支的第二次重启，停下的 driver 也关上了受理（`close_admission`），主人的重试与恢复之前先 `open_admission`，代表 driver 停下、daemon 还收命令；第一个回合没交报告，Work 的指令（输入 1）仍待处理，下一个回合的 `decision_turn` 要处理它，否则不带子决定的问题不设注意事项、又排上一轮。
+  - F5 之四：`graph_call_end` 自己从轮次读出调用的参数（启动时的了结与 `settle_round` 都只交调用 id）；混合的那例单独成一个测试（`a_round_cut_off_in_a_direct_write_too_keeps_unknown_effects`），直接 `project_write` 的调用在重启之后经 `ContextCoordinator::append` 写进还开着的回合轮次（写法与 `ContextTurn::emit` 记 `ToolStart` 相同；重启已经丢下原来的 `ContextTurn`），它的意图记在回合尝试上；扩展的那例在 driver 跑着时由主人对账、重试，用闸住的模型断言下一个回合开始（停下 driver 会加 `AwaitingResume`）。
 
 ### 4.5 剩下的与推迟的
 
