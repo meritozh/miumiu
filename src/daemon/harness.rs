@@ -371,8 +371,16 @@ pub enum WaitsFor {
     /// It heads the queue, and the session's turn before it is still
     /// running.
     RunningTurn { run_id: String },
-    /// It heads the queue and nothing holds the session: it starts once one
-    /// of the turns all sessions share is free.
+    /// It heads the queue and a turn slot is free, but none of the above
+    /// holds it: another turn of the session is open, one its queue did not
+    /// start (a tool call a client made directly, a graph's step). The view
+    /// reads no conversation, so it does not say which; an input about to
+    /// start reads so for a moment too.
+    OpenTurn,
+    /// It heads the queue, none of the above holds it, and every one of the
+    /// turns all sessions share is taken: it starts once one is free. A turn
+    /// of the session that its queue did not start, open meanwhile, ends
+    /// first all the same; the view cannot tell that one apart.
     TurnSlot,
 }
 
@@ -563,7 +571,7 @@ pub(super) fn current_session(
         } else if let Some(hold) = &awaiting_projection {
             WaitsFor::Projection(hold.clone())
         } else {
-            running_turn(runtime, previous.as_deref())?
+            turn_ahead(runtime, previous.as_deref())?
         };
         queued.push(QueuedInputView { receipt: input.receipt, waits_for });
     }
@@ -579,14 +587,17 @@ pub(super) fn current_session(
 
 /// What the input heading a session's queue waits for when nothing holds
 /// the session: the turn the queue started last (`previous`), while its run
-/// is running, else a turn slot.
-fn running_turn(runtime: &Runtime, previous: Option<&str>) -> anyhow::Result<WaitsFor> {
-    let Some(run) = previous else { return Ok(WaitsFor::TurnSlot) };
-    let record = crate::runtime::run::RunEngine::new(runtime.store.clone()).get_run(run)?;
-    Ok(match record {
-        Some(record) if record.status == crate::runtime::run::RunStatus::Running => WaitsFor::RunningTurn { run_id: run.to_owned() },
-        _ => WaitsFor::TurnSlot,
-    })
+/// is running; else a turn slot, while none is free; else another open turn
+/// of the session. A free slot is what tells the last two apart: the queue
+/// waits for one only once the session has no open turn.
+fn turn_ahead(runtime: &Runtime, previous: Option<&str>) -> anyhow::Result<WaitsFor> {
+    if let Some(run) = previous {
+        let record = crate::runtime::run::RunEngine::new(runtime.store.clone()).get_run(run)?;
+        if record.is_some_and(|record| record.status == crate::runtime::run::RunStatus::Running) {
+            return Ok(WaitsFor::RunningTurn { run_id: run.to_owned() });
+        }
+    }
+    Ok(if runtime.session_runtime.turn_slot_free() { WaitsFor::OpenTurn } else { WaitsFor::TurnSlot })
 }
 
 /// The attempt the owner reconciles in `session`, one at a time, of those
@@ -1755,6 +1766,43 @@ mod tests {
             Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Completed
         ));
         assert_eq!(answers_of(&runtime, &session, &held.run_id).await, ["the late answer"]);
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A message heading the queue of a session that holds nothing waits,
+    /// while every turn all sessions share is taken, for one to be free
+    /// (`turn_slot`), and starts once one is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_view_names_the_turn_slot_a_message_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let slots = runtime.session_runtime.turn_slots.clone();
+        let all = u32::try_from(slots.available_permits()).unwrap();
+        let taken = slots.acquire_many_owned(all).await.unwrap();
+        let mut events = server.client.runtime_events(&session).await.unwrap();
+        let submission = crate::daemon::client::ChatSubmission {
+            message_id: "msg-next".into(),
+            ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+        };
+        let admitted = server.client.admit_chat(&session, &submission).await.unwrap();
+        let run = admitted["request"]["run"]["runId"].as_str().unwrap().to_owned();
+        let waiting = pushed_view(&mut events, |pushed| !pushed.queued.is_empty()).await;
+        let waits: Vec<_> = waiting.queued.iter().map(|q| (q.receipt.message_id.as_str(), &q.waits_for)).collect();
+        assert_eq!(waits, [("msg-next", &WaitsFor::TurnSlot)]);
+
+        drop(taken);
+        let runs = crate::runtime::run::RunEngine::new(runtime.store.clone());
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            while runs.get_run(&run).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(started.await.is_ok(), "the message starts once a turn slot is free");
 
         events.shutdown().await;
         drop(server);

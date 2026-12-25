@@ -3218,7 +3218,9 @@ mod tests {
     /// call's request was dropped mid-tool (its turn closes itself as
     /// interrupted), or its result could not be written and a retry of the
     /// operation closes the turn left open. Neither close takes the session's
-    /// queue, so each tells the session it happened.
+    /// queue, so each tells the session it happened. Meanwhile the session's
+    /// view says the message waits for an open turn of the session, not for
+    /// a turn slot: slots are free.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_waiting_behind_a_direct_tool_turn_starts_once_it_closes() {
         use crate::harness::inbox::{self, Delivery};
@@ -3245,6 +3247,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             let pending = inbox::receipt(&runtime.store.shared_state(), session, &submission.message_id).unwrap().unwrap();
             assert_eq!(pending.delivery, Delivery::Pending, "the message waits behind the tool's turn");
+            let view = crate::daemon::harness::current_session(&runtime, session).unwrap();
+            let waits: Vec<_> = view.queued.into_iter().map(|q| q.waits_for).collect();
+            assert_eq!(waits, [crate::daemon::harness::WaitsFor::OpenTurn], "the view names an open turn while turn slots are free");
 
             if dropped {
                 drop(turn);

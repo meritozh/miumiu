@@ -934,7 +934,8 @@ fn wait_line(view: &miumiu::daemon::harness::SessionHarnessView, message_id: &st
             why
         }
         WaitsFor::RunningTurn { .. } => "the previous turn is still running".to_owned(),
-        WaitsFor::TurnSlot => "a free turn: the daemon runs as many turns at once as it may".to_owned(),
+        WaitsFor::OpenTurn => "another turn open in this session to end (a tool call made directly, say)".to_owned(),
+        WaitsFor::TurnSlot => "a free turn: the daemon already runs as many turns at once as it may".to_owned(),
     };
     Some(format!("[waiting: {why}; Ctrl-C withdraws this message]"))
 }
@@ -1080,8 +1081,9 @@ mod tests {
     /// The waiting line renders what the daemon's view says a queued
     /// message waits for: the unsaved reply of the turn before it, with the
     /// tries, the next try and the last error made safe for the terminal,
-    /// or the turn waiting for reconciliation; nothing once the view does
-    /// not list the message (another session's view, or nothing queued).
+    /// the turn waiting for reconciliation, another open turn of the
+    /// session, or a free turn; nothing once the view does not list the
+    /// message (another session's view, or nothing queued).
     #[test]
     fn a_waiting_message_says_what_it_waits_for() {
         let key = json!({ "run_id": "run-held", "attempt_id": "attempt-1", "fence": 1 });
@@ -1110,6 +1112,10 @@ mod tests {
         let reconciling = view(json!([{ "receipt": receipt("msg-next"), "waits_for": { "kind": "reconciliation", "key": key } }]));
         let line = wait_line(&reconciling, "msg-next").unwrap();
         assert!(line.starts_with("[waiting: the previous turn waits for you to say how its attempt attempt-1 of run run-held ended"), "{line}");
+
+        let behind = |kind: &str| wait_line(&view(json!([{ "receipt": receipt("msg-next"), "waits_for": { "kind": kind } }])), "msg-next").unwrap();
+        assert_eq!(behind("open_turn"), "[waiting: another turn open in this session to end (a tool call made directly, say); Ctrl-C withdraws this message]");
+        assert_eq!(behind("turn_slot"), "[waiting: a free turn: the daemon already runs as many turns at once as it may; Ctrl-C withdraws this message]");
 
         assert_eq!(wait_line(&held, "msg-elsewhere"), None, "another message, or another session's view");
         assert_eq!(wait_line(&view(json!([])), "msg-next"), None, "nothing queued");

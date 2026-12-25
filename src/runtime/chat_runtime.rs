@@ -132,6 +132,13 @@ impl SessionRuntime {
         self.me.upgrade()
     }
 
+    /// Whether one of the turns all sessions' queues share is free now: an
+    /// input heading its queue, in a session with no open turn, starts at
+    /// once.
+    pub(crate) fn turn_slot_free(&self) -> bool {
+        self.turn_slots.available_permits() > 0
+    }
+
     #[cfg(feature = "feature-work")]
     pub(crate) fn attach_work_intake(&self, intake: Arc<crate::work::intake::WorkIntake>) {
         let _ = self.work_intake.set(intake);
