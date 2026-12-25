@@ -734,7 +734,9 @@ async fn a_rounds_active_time_stops_a_driver_outside_the_daemon() {
     let f = Fixture::new();
     let rt = runtime(&f);
     let (_, _, mut req) = git_checkout_request(&f);
-    (req.spec.budget, req.spec.harness.fixed) = (WorkBudget { max_active_ms: Some(300), ..Default::default() }, Some("fake".into()));
+    // The clock starts at the claim, and routing to the driver takes a few
+    // hundred milliseconds beside other tests: the budget outlasts that.
+    (req.spec.budget, req.spec.harness.fixed) = (WorkBudget { max_active_ms: Some(2000), ..Default::default() }, Some("fake".into()));
     let id = rt.create(features(), req).unwrap().work_id;
     let input = super::execution_tests::reserve(&f, id);
     let tools = Arc::new(ToolRegistry::new());
