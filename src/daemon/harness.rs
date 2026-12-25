@@ -1660,11 +1660,10 @@ mod tests {
         (held, run, attempt.key)
     }
 
-    /// The assistant messages of `run`'s turn in `session`. The read is
+    /// `run`'s turn in `session` as the conversation has it. The read is
     /// tried again while a later turn of the session keeps changing its
-    /// conversation ("changed repeatedly").
-    async fn answers_of(runtime: &Runtime, session: &str, run: &str) -> Vec<String> {
-        use crate::runtime::conversation::ConversationItemContent;
+    /// conversation ("changed repeatedly", "changed while indexing").
+    async fn turn_of(runtime: &Runtime, session: &str, run: &str) -> crate::runtime::conversation::ConversationTurnRecord {
         let mut read = runtime.context.runtime.get_conversation_turn(session, run).await;
         for _ in 0..50 {
             if read.is_ok() {
@@ -1673,8 +1672,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             read = runtime.context.runtime.get_conversation_turn(session, run).await;
         }
-        let turn = read.unwrap().expect("the turn is in the conversation");
-        turn.items
+        read.unwrap().expect("the turn is in the conversation")
+    }
+
+    /// The assistant messages of `run`'s turn in `session` (`turn_of`).
+    async fn answers_of(runtime: &Runtime, session: &str, run: &str) -> Vec<String> {
+        use crate::runtime::conversation::ConversationItemContent;
+        turn_of(runtime, session, run)
+            .await
+            .items
             .into_iter()
             .filter_map(|item| match item.content {
                 ConversationItemContent::AssistantMessage { text } => Some(text),
@@ -1897,7 +1903,7 @@ mod tests {
             runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
             Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Failed
         ));
-        let turn = runtime.context.runtime.get_conversation_turn(&session, &held.run_id).await.unwrap().unwrap();
+        let turn = turn_of(&runtime, &session, &held.run_id).await;
         assert_eq!(
             turn.error.as_deref(),
             Some("the answer could not be shown: the owner stopped waiting for it (last error: artifact content unavailable)")
