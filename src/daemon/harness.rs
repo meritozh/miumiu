@@ -29,6 +29,7 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/harness/profiles", get(profiles).post(save_profile))
         .route("/v1/sessions/{session}/harness", get(session_view).post(update_settings))
         .route("/v1/sessions/{session}/receipts/{message}", get(receipt))
+        .route("/v1/sessions/{session}/receipts/{message}/withdraw", post(withdraw))
         .route("/v1/harness/runs/{run}", get(run_view))
         .route("/v1/harness/runs/{run}/events", get(events))
         .route("/v1/harness/attempts/control", post(control))
@@ -519,6 +520,34 @@ async fn receipt(
         Ok(input.map(|r| json!({ "input": r })))
     })();
     map_opt(result, "receipt not found")
+}
+
+/// Withdraws the message `message` of `session` (the id its sender gave it,
+/// which the view's `queued[].receipt.messageId` names) while it still waits
+/// to start a turn: it starts none, and the text it carried comes back
+/// (`text`), for a client to put back where it was written. `idle` when it
+/// no longer waits (its turn started, or it was withdrawn): a running turn
+/// is not cancelled here. 404 when the session has no such message.
+async fn withdraw(
+    State(runtime): State<Arc<Runtime>>,
+    Path((session, message)): Path<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::harness::inbox::{self, Delivery};
+    let state = runtime.store.shared_state();
+    let (input, text) = inbox::sent(&state, &session, &message).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "message not found"))?;
+    let withdrawn = input.delivery == Delivery::Pending && inbox::withdraw(&state, &session, &input.request_id).map_err(internal)?;
+    if withdrawn {
+        // The input's own wait for its turn reads its session again and ends.
+        if let Some(agent) = runtime.get_session(&session).await {
+            agent.wake_input_waiters();
+        }
+    }
+    Ok(Json(json!({
+        "sessionId": session,
+        "messageId": message,
+        "status": if withdrawn { "withdrawn" } else { "idle" },
+        "text": withdrawn.then_some(text),
+    })))
 }
 
 async fn session_view(
@@ -1875,6 +1904,56 @@ mod tests {
         );
         let again = post("/v1/harness/attempts/abandon-projection", key.clone()).await.unwrap_err().to_string();
         assert!(again.contains("HTTP 404"), "{again}");
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The owner withdraws a message that waits behind a held turn by the id
+    /// it was sent with (the one `miumiu harness submit` prints, and the
+    /// view's `queued[].receipt.messageId`): its receipt reads withdrawn, the
+    /// view lists it no more, and the text it carried comes back. Once it no
+    /// longer waits the same request is `idle`, with no text; a message the
+    /// session never got is not found.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queued_message_is_withdrawn_by_the_id_it_was_sent_with() {
+        use crate::harness::inbox::{self, Delivery};
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let mut events = server.client.runtime_events(&session).await.unwrap();
+        let (_held, mut run, key) = queued_turn(&runtime, &session, "msg-held").await;
+        ledger.action_started(&key, "call-write", "digest", None).unwrap();
+        assert_eq!(ledger.finish(&key, AttemptPhase::Failed, AttemptReport::default()).unwrap().phase, AttemptPhase::NeedsReconciliation);
+        run.fail(crate::runtime::run::StopCause::Failed, "needs_reconciliation").await.unwrap();
+        let submission = crate::daemon::client::ChatSubmission {
+            message_id: "msg-next".into(),
+            ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+        };
+        server.client.admit_chat(&session, &submission).await.unwrap();
+        pushed_view(&mut events, |pushed| pushed.queued.iter().any(|q| q.receipt.message_id == "msg-next")).await;
+
+        let withdraw = |message: &str| {
+            let path = format!(
+                "/v1/sessions/{}/receipts/{}/withdraw",
+                crate::daemon::protocol::path_segment(&session).unwrap(),
+                crate::daemon::protocol::path_segment(message).unwrap()
+            );
+            let client = &server.client;
+            async move { client.post_json::<Value, _>(&path, &json!({})).await }
+        };
+        let withdrawn = withdraw(&submission.message_id).await.unwrap();
+        assert_eq!((withdrawn["status"].as_str(), withdrawn["text"].as_str()), (Some("withdrawn"), Some("and now?")));
+        let state = runtime.store.shared_state();
+        assert_eq!(inbox::receipt(&state, &session, "msg-next").unwrap().unwrap().delivery, Delivery::Withdrawn);
+        pushed_view(&mut events, |pushed| pushed.queued.is_empty()).await;
+        let again = withdraw(&submission.message_id).await.unwrap();
+        assert_eq!((again["status"].as_str(), &again["text"]), (Some("idle"), &Value::Null));
+        let missing = withdraw("msg-never-sent").await.unwrap_err().to_string();
+        assert!(missing.contains("HTTP 404"), "{missing}");
 
         events.shutdown().await;
         drop(server);

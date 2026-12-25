@@ -146,6 +146,7 @@
   - 清洗：`sanitize_error_str` 留在 `server.rs`，harness 不能引用 daemon，所以「不等了」收一个 `shown`（把错误写成给主人看的样子），daemon 传 `public_error`；原因里的最近错误是「不等了」自己那一次不计次数的尝试的。
   - pass 锁是 `ProjectionRetry` 里的 tokio 互斥锁，只在三个入口取：`retry_projections` 的每一遍、`stop_waiting`、`project_reconciliation`（`refresh_observation`、`control` 与 `restore` 都经它）；它们调用的 `project_owed`、`abandon_owed` 不取（不可重入）。放弃失败时保持转为放弃中，10 分钟后由重试接着收尾，错误经 `internal()` 回 500。
   - 图节点的轮次不是 HTTP 409：节点执行开不了轮次时以 `context_write` 失败（`begin_node_turn`），只有直接调用的工具（`/v1/tools/execute`）回 409。文档照代码写。
+  - 按消息 id 撤回是新的 `POST /v1/sessions/{session}/receipts/{message}/withdraw`，挨着回执的路由，不改 `/chat/{session}/cancel`：后者按请求 id，撤回不成时会取消跑着的轮次，「撤回」不该这样。它只撤回还在等的输入（否则 `idle`），并回应输入带着的文字（`inbox::sent` 在撤回清掉之前读出）：桌面端重启之后不知道排着的消息写了什么，撤回要放回输入框只能从这里拿。
 
 ### 3.5 剩下的与推迟的
 
