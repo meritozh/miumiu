@@ -708,25 +708,8 @@ impl SessionAgent {
             // after the read, off this lock (a reconciliation or a retried
             // projection closes it), wakes the wait below.
             let mut turn_ends = runtime.context.subscribe_presentations();
-            let open_runs = runtime.context.open_runs(&session).await?;
+            let (claim, open_runs) = self.claim_queued(&runtime, &prepared, &input, &mut slot).await?;
             let turn_open = !open_runs.is_empty();
-            if turn_open {
-                slot = None;
-            } else if slot.is_none() {
-                slot = runtime.turn_slots.clone().try_acquire_owned().ok();
-            }
-            let state = runtime.store.shared_state();
-            let claim = {
-                let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
-                let claim = inbox::claim_turn(state, &input, slot.is_some())?;
-                if matches!(claim, Claim::Start(_)) {
-                    *active = Some(ActiveTurn {
-                        request_id: prepared.request_id.clone(),
-                        turn: prepared.agent_turn.clone(),
-                    });
-                }
-                claim
-            };
             match claim {
                 Claim::Start(human) => {
                     let _slot = slot.take();
@@ -767,6 +750,36 @@ impl SessionAgent {
                 () = turn_ended(&mut turn_ends, &session) => {}
             }
         }
+    }
+
+    /// Claims the queued `input`, which `prepared` runs, once its session has
+    /// no open turn and one of the runtime's turn slots is free: the slot is
+    /// taken into `slot` while the session has no open turn, and given back
+    /// while it has one. Returns the claim and the runs of the session's open
+    /// turns, as read before it.
+    async fn claim_queued(
+        &self,
+        runtime: &SessionRuntime,
+        prepared: &PreparedChatTurn,
+        input: &crate::harness::inbox::InputEnvelope,
+        slot: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> anyhow::Result<(crate::harness::inbox::Claim, Vec<String>)> {
+        use crate::harness::inbox::{self, Claim};
+        let open_runs = runtime.context.open_runs(&input.receipt.session_id).await?;
+        if !open_runs.is_empty() {
+            *slot = None;
+        } else if slot.is_none() {
+            *slot = runtime.turn_slots.clone().try_acquire_owned().ok();
+        }
+        let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let claim = inbox::claim_turn(runtime.store.shared_state(), input, slot.is_some())?;
+        if matches!(claim, Claim::Start(_)) {
+            *active = Some(ActiveTurn {
+                request_id: prepared.request_id.clone(),
+                turn: prepared.agent_turn.clone(),
+            });
+        }
+        Ok((claim, open_runs))
     }
 
     /// The session's lock for its queued input (`session`, `message`), or `None` once the
