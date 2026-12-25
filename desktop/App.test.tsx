@@ -1228,3 +1228,12 @@ test("a message queued before a relaunch shows as a row, and withdrawing it puts
   expect(stubs.getWithdrawals()).toEqual(["msg-earlier"]);
   expect(app.value("id:composer-input")).toBe("What about the second file?");
 });
+
+test("a message withdrawn while a draft is in the composer comes back after the draft", async () => {
+  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
+  await app.waitFor("id:queued-input");
+  await app.type("id:composer-input", "A new thought");
+  await app.press("id:queued-input-withdraw");
+  await app.waitFor("id:queued-input", { state: "gone" });
+  expect(app.value("id:composer-input")).toBe("A new thought\n\nWhat about the second file?");
+});

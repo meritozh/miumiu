@@ -1274,14 +1274,16 @@ fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native
     h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
 
     // A message sent behind the held reply says what it waits for; stopping it withdraws it and
-    // puts its text back, with no error.
+    // puts its text back after the draft written meanwhile, with no error.
     const SENT: &str = "Then look behind the held reply";
     h.app.wait_type("id:composer-input", SENT);
     h.app.press("id:send-btn").unwrap();
     h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
     assert!(!h.app.screen().matches("id:queued-input").unwrap(), "the message this window streams shows no queued row");
+    h.app.type_text("id:composer-input", "A new thought").unwrap();
     h.app.press("id:stop-btn").unwrap();
-    h.app.wait_until("the withdrawn text is back", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(SENT)).unwrap();
+    let both = format!("A new thought\n\n{SENT}");
+    h.app.wait_until("the withdrawn text is back after the draft", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(both.as_str())).unwrap();
     assert!(!h.app.screen().shows("cancelled before queued input started"));
     h.app.clear("id:composer-input").unwrap();
 
@@ -1296,6 +1298,24 @@ fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native
     h.app.press("id:queued-input-withdraw").unwrap();
     h.app.wait_for_gone("id:queued-input", Duration::from_secs(3)).unwrap();
     h.app.wait_until("the queued text is back", Duration::from_secs(3), |s| s.input_text("id:composer-input").ok().flatten() == Some("What about the second file?")).unwrap();
+    h.app.clear("id:composer-input").unwrap();
+
+    // An edit sent behind the held reply truncates the conversation from the edited turn, then
+    // waits; stopping it puts its text in the composer, since the edited turn is gone.
+    h.app.wait_type("id:composer-input", "Plan the first morning");
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_for("id:edit-turn-run-1").unwrap();
+    h.app.press("id:edit-turn-run-1").unwrap();
+    h.app.wait_for("id:edit-turn-input").unwrap();
+    h.app.clear("id:edit-turn-input").unwrap();
+    const EDITED: &str = "Redo the morning behind the held reply";
+    h.app.type_text("id:edit-turn-input", EDITED).unwrap();
+    h.app.press("id:edit-resubmit-btn").unwrap();
+    h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
+    h.app.press("id:stop-btn").unwrap();
+    h.app.wait_until("the edited text is in the composer", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(EDITED)).unwrap();
+    assert!(!h.app.screen().matches("id:edit-turn-input").unwrap(), "the edited turn is gone, and its editor with it");
+    assert!(h.state.lock().unwrap().truncate_calls.contains(&("sess-default".into(), "run-1".into())));
 
     // "Stop waiting" posts the held reply's key, and the card goes.
     h.app.press("id:projection-abandon").unwrap();

@@ -687,8 +687,8 @@ export const abandonProjection = (key: AttemptKey) => actOnHeldReply((held) => b
 
 /**
  * Withdraws `queued`, a message of the open session that waits to start a turn: its text comes
- * back into the composer when the composer is empty (attachments do not). One that no longer
- * waits (it started, or was withdrawn) is said so.
+ * back into the composer, after any draft written since (the daemon gives back no attachments).
+ * One that no longer waits (it started, or was withdrawn) is said so.
  */
 export async function withdrawQueued(queued: QueuedInput): Promise<void> {
   const sid = activeSessionId();
@@ -697,8 +697,8 @@ export async function withdrawQueued(queued: QueuedInput): Promise<void> {
     const withdrawn = await bridge.withdrawInput(sid, queued.receipt.messageId);
     if (withdrawn.status !== "withdrawn") {
       showError(t("queued.noLongerQueued"));
-    } else if (withdrawn.text && composerText() === "" && pendingAttachments().length === 0) {
-      composerText.set(withdrawn.text);
+    } else if (withdrawn.text) {
+      restoreToComposer(withdrawn.text);
     }
   } catch (err) {
     showError(httpStatus(err) === 404 ? t("queued.noLongerQueued") : err);
@@ -1110,7 +1110,7 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
 // then a failure leaves the user's draft in place.
 let streamAdmitted = false;
 // Set when the owner stops the streaming message: whether that withdrew it before its turn
-// started. A withdrawn message comes back to where it was written, and its stream's end (the
+// started. A withdrawn message comes back into the composer, and its stream's end (the
 // daemon's "cancelled before queued input started") is no error.
 let stopping: Promise<boolean> | null = null;
 // The stream's error while a stop is on its way, shown at the stream's end unless it withdrew.
@@ -1237,22 +1237,35 @@ export async function sendMessage(): Promise<void> {
       if (target?.replyToItemId) payload.replyToItemId = target.replyToItemId;
       await bridge.sendMessage(sid, payload, handleChatStreamEvent);
     },
-    () => {
-      // Only if the composer is still empty: the user may have started a new draft.
-      if (composerText() === "" && pendingAttachments().length === 0) {
-        batch(() => {
-          composerText.set(text);
-          pendingAttachments.set(attachments);
-          replyTarget.set(target);
-        });
-      }
-    },
+    () => restoreToComposer(text, attachments, target),
   );
 }
 
 /**
+ * Puts a message that did not go out back into the composer, so it is never lost: in place of a
+ * blank draft, or after the draft the owner has written since. Its attachments join the draft's,
+ * and its reply target applies when the composer has none.
+ */
+function restoreToComposer(text: string, attachments: AttachmentRef[] = [], target: ComposerReplyTarget | null = null): void {
+  const draft = composerText();
+  batch(() => {
+    composerText.set(draft.trim() === "" ? text : text === "" ? draft : `${draft.trimEnd()}\n\n${text}`);
+    attach(attachments);
+    if (!replyTarget()) replyTarget.set(target);
+  });
+}
+
+/** Adds `items` to the composer's attachments, each file once. */
+function attach(items: AttachmentRef[]): void {
+  pendingAttachments.update((prev) => {
+    const seen = new Set(prev.map((p) => p.path));
+    return [...prev, ...items.filter((item) => !seen.has(item.path))];
+  });
+}
+
+/**
  * Stops the streaming message: cancels its turn, or withdraws it while it still waits in the
- * session's queue, which puts its text back where it was written.
+ * session's queue, which puts its text back in the composer.
  */
 export async function cancelActiveRun(): Promise<void> {
   const sid = streamingSessionId();
@@ -1285,6 +1298,8 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
     userItem?.content.type === "user_message" ? userItem.content.attachments ?? [] : [];
 
   const messageId = crypto.randomUUID();
+  // Whether the truncate went through: from then on the edited turn is gone.
+  let truncated = false;
   await runStreamingTurn(
     sid,
     nextText,
@@ -1299,13 +1314,19 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
     },
     async () => {
       await bridge.truncateSession(sid, turn.runId);
+      truncated = true;
       await bridge.sendMessage(sid, { text: nextText, attachments, messageId }, handleChatStreamEvent);
     },
     () => {
-      // The edit failed before admission: reopen the editor with the text. (A failure
-      // after the truncate already removed the later turns; reloading shows that.)
-      editingRunId.set(turn.runId);
-      editingText.set(nextText);
+      // The edit did not go out. While its turn is still there (the truncate failed; reloading
+      // brings the turn back), the editor reopens with the text; once the truncate removed it,
+      // the text and the turn's attachments go to the composer, which sends them as a new turn.
+      if (truncated) {
+        restoreToComposer(nextText, attachments);
+      } else {
+        editingRunId.set(turn.runId);
+        editingText.set(nextText);
+      }
     },
   );
 }
@@ -1355,10 +1376,7 @@ export async function pickAttachments(): Promise<void> {
   await withErrorToast(async () => {
     const picked = await bridge.pickFiles(true);
     if (picked.length === 0) return;
-    pendingAttachments.update((prev) => {
-      const seen = new Set(prev.map((p) => p.path));
-      return [...prev, ...picked.filter((item) => !seen.has(item.path))];
-    });
+    attach(picked);
   });
 }
 
