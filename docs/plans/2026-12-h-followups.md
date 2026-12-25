@@ -6,6 +6,8 @@
 
 标注沿用 H 线设计：【推断】推理得出；不加标注的事实都读自代码。
 
+**状态（2026-12-26）：F0 到 F7 都已提交，本线做完。** 各步的提交见 §6；剩下的情形列在路线图「已知问题（未修）」，见各轨道的「剩下的与推迟的」；本线没有改持久形状，`miumiu-runtime-v5` 与 `mmdb-content-v5` 照旧冻结（§6 的 F7）。
+
 ## 0. 决定
 
 ### 0.1 主人的决定（2026-12-25）
@@ -266,6 +268,18 @@
 
 每一步单独提交，提交之后树能构建、测试通过；重构与行为改动分开提交。每步按 §1 第 5、6 条更新文档、跑检查。
 
+已完成（2026-12-26），各步的提交（含评审后的修正）：
+
+- F0：`a9f2b3f`、`548bb01`；评审后 `5d913ce`、`e5caf64`。
+- F1：`6225f82`、`c25ce79`。
+- F2：`72677c7`、`12efebb`、`ae46d82`；重构 `08f525f`；评审后 `2c13c86`、`48def1d`、`186897d`。
+- F3：`9eeecef`、`c60f841`、`9e2c403`、`127d08e`、`22fac3f`；评审后 `381b63a`、`aac8702`；测试的修正 `e6e02a9`。
+- F4：`bf94661`、`30352b7`。
+- F5：`3804d11`、`1ca27a0`、`f297bee`、`0d8e1ba`；评审后 `ef092b7`。
+- F6：`b19a22b`、`e642b6f`、`4396e58`。
+- F7：路线图「H 线之后的修正做完」一条所在的提交（只改文档）。
+- 另有 `8bc7970`：放宽一个不稳定测试的活跃时间预算，只改测试。
+
 - **F0（只改文档）：本计划与主人的决定。**
   - 提交一：本文。
   - 提交二：在现有文档里记下 O8–O11。H 线设计：§0 加一条带日期的指针；§11 第 10 条标为已定（甲，O8），换掉待定的措辞；新的 §11 第 11 条（研究 Work 走 ACP 时计划一行对到 `plan` 还是 `default`，待定，协调者的重新打开条件标为提议）；§9、§5.14、§5.15 与 §8 第 25b 步的待定措辞；「第 10 条没有默认值」那句；§4.7 第 20 步的出入加一条：主人推翻了「两者分开」（O11），由 F6 落实。路线图：「H 线完成」的待主人决定一条去掉第 10 条、留下研究回合的计划一行（§11 第 11 条）；agy `default` 的已知问题改写成与 Codex 那条一样的已知的、接受的风险（保留拒绝请求之后 agy 结束这一轮的尾句，提示的改正在 F1）；研究 Work 的已知问题写明主人停用、由 F1 落实、计划一行仍待定；进度加 F0 一行（含 O10）。功能文档：`harnesses-and-models.md` 里第 10 条的「待决定」改为已接受；`clients-and-daemon.md` 的 `acpAgents` 权限一条加上「agent 不问就做的，不会到 MiuMiu 与你这里」。描述今天研究 Work 走 ACP 的行为的文字留到 F1。
@@ -285,3 +299,4 @@
   - 提交三：`settle_round` 用同一条规则，删 `child_explains_unknown`。测试：扩展「没有图承载的动作」那例，主人对账之后恢复原因只有 `Interrupted`、重试让 Work 能跑；一轮里一个解释得了的图调用加一个没配对的直接 `project_write`（照 `integration_tests.rs:281-302` 的写法经回合的轮次发出 `ToolStart`，调用 id `edit-direct`），主人对账之后仍有 `UnknownEffects`。`src/work/tests.rs:514-519` 与 `integration_tests.rs:281-302` 不改照过。文档：H 线设计 §4.7 记下规则从回答时（到不了）移到结算时；进度一行。
 - **F6（D，三个提交）。** 提交一：注入 coordinator（准备）。提交二：`step_observation`（重构）。提交三：了结（辅助准备命令、经 `AttemptCoordinator::control` 发出，`ends` 照 §5.4）、文档注释与问题文字。测试：反转 `work::tests::integration_tests::b1::a_delegated_step_in_doubt_holds_its_checkout_until_reconciled`（`src/work/integration_tests.rs:1821-1899`）为 `answering_a_delegated_step_in_doubt_releases_its_checkout`，改写它的文档注释。第一个回合照旧手动跑在测试自己的 `sessions` 上，并让它活着：`AgentCalls::bind` 只能设一次（`src/runtime/agent_call.rs:407-409`），`start_driver` 建的第二个 `SessionRuntime` 绑不上 `services.calls`。回答之后用 `start_driver` 启动调度器，给它的模型一个 `decision_turn(...)`（`:132`）作下一个回合，`wait_for(.., WorkPhase::NeedsAnswer)`（`:92`），断言恢复为空（今天的第四个模拟回合只是文字，`:1845`，没有报告会落成 `MissingReport`）。F6 落实时的出入（2026-12-26）：调度器在 Work 等回答时、主人回答之前启动（生产里主人回答时调度器本来就在跑）。回答之后才启动不行：第一个回合委派的 shell 在这个周期上留下外部写的标记（`has_external_write`，实测为真），`WorkDriver::recover` 对就绪的 Work 跑 `reconcile_ready`，给 `CheckpointUnproven`，与了结无关。下一个回合的 `decision_turn` 处理 Work 的指示与主人的回答两个输入（`vec![1, 2]`）：不处理的话它们仍待处理，Work 问完问题又排上一个回合，模拟模型没有回合可给而失败。直接断言账本的事实：第二个回合的尝试存在且 Settled；子尝试的 `report.reconciliation.actor == "work"`，证据含问题 id、回答记录的 id 与「did not occur」，`resolved_actions` 是那次 shell 调用；子 run 的记录 Interrupted，子会话没有开着的 run。三支：「确认未发生」；「确认已发生」（「occurred」、回执已提交）；主人先对账子尝试（Failed、actor `owner`）再回答，子尝试保持 Failed 与 actor `owner`、下一个回合照常。去掉 `select` 里的了结，前两支失败。合起来的测试（§1 第 3 条）：重启 → Work 问节点的问题 → 主人回答 → 子尝试被了结 → 下一个回合运行。F6 落实时的出入（2026-12-26）：这个测试的回合照调度器的 `prepare` 带着环境认领（`graph_round` 认领时不带环境，回合与子尝试都没有工作区，子尝试挡不住下一个回合，测试就测不到了结）；daemon 停下用单独的运行时关掉来模拟（只丢下回合的 future 时，子调用在自己的任务上随即取消它的尝试，留不下存疑的子尝试）。`a_delegated_step_that_failed_after_an_effect_is_in_doubt`、`src/daemon/harness.rs` 里聊天的子卡片测试与第 19 步第二遍的测试不改照过。文档：`runtime-and-storage.md` 的 Work 一条（调度器开回合之前的了结）；`harnesses-and-models.md` 的恢复一条加 actor `work`；`persistent-work.md` 的运行模式一条换掉「两者分开核对…之后才继续」；H 线设计 §4.7 第 20 步的出入记下落实、§4.4 第 18 步的限度指向它；路线图已知问题收窄到 §5.5 的剩下的；进度一行。
 - **F7（只改文档）。** 路线图记下本线做完；把「H 线完成」回顾里「H3 留下的三条」改一次，写明还剩什么；重申 `miumiu-runtime-v5` 是否仍冻结（应当是），并告诉主人重置一次数据。
+  - F7 的结论（2026-12-26）：持久形状没变，`miumiu-runtime-v5` 与 `mmdb-content-v5` 照旧冻结，格式号没升。核对 `dd523b2` 之后的提交：`crates/mmdb`、`crates/miumiu-contracts`、`crates/miumiu-core` 没改；改过的 serde 类型只有 daemon 的会话视图（`SessionHarnessView`，新的 `QueuedInputView`、`WaitsFor`、`AwaitingProjection`），只经 HTTP 与 SSE 送出、不存；`AgentEvent`、`ControlAction` 没加变体，没有新的存储键；变的只是已有字段里的值（actor `work`，命令 id 的写法，ACP 的 Work 候选不记固定的提交）。主人改用这一版之前一次重置：先 `miumiu service stop`，再 `miumiu reset`。回顾句改为写 H3 留下的三条各自的残余，另加 F5 实施时找到的 `EnvironmentChanged` 一条（§4.5）。
