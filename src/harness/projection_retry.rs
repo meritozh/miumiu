@@ -61,11 +61,14 @@ struct Retry {
     /// asks for the next try at `rerun`, once this one ends.
     in_flight: bool,
     rerun: Option<Instant>,
-    /// An input waits behind its turn: whoever hurried it read the turn
-    /// open (the session's queue), or saw an input waiting in the session
-    /// when it was handed. Only such a hold is named as what a session's
-    /// queue waits for: one whose turn closed before its acknowledgement
-    /// holds nothing.
+    /// An input has waited behind its turn in this process: whoever
+    /// hurried it read the turn open (the session's queue), or saw an input
+    /// waiting in the session when it was handed. Only such a hold is named
+    /// as what a session's queue waits for: one whose turn closed before
+    /// its acknowledgement holds nothing. It stays set once that input is
+    /// withdrawn (by its sender, or by the start, which withdraws what was
+    /// queued before it after handing the retry its holds), so whoever
+    /// names the hold checks that an input still waits.
     awaited: bool,
     /// How many of its tries failed, as the ledger last counted them.
     failed: u32,
@@ -102,8 +105,9 @@ struct Next {
     error: String,
 }
 
-/// What the projection retry holds of a run's outcome while an input waits
-/// behind the run's turn: how far its tries got and what the next one is.
+/// What the projection retry holds of a run's outcome once an input has
+/// waited behind the run's turn: how far its tries got and what the next
+/// one is.
 #[derive(Clone, Debug)]
 pub(crate) struct HeldProjection {
     pub key: AttemptKey,
@@ -221,8 +225,8 @@ impl ProjectionRetry {
         self.due.lock().unwrap().values().filter(|r| !r.in_flight).map(|r| r.at).min()
     }
 
-    /// What is held of run `run_id`'s outcome while an input waits behind
-    /// its turn, a try of it under way or not.
+    /// What is held of run `run_id`'s outcome once an input has waited
+    /// behind its turn, a try of it under way or not.
     fn awaited(&self, run_id: &str) -> Option<HeldProjection> {
         let due = self.due.lock().unwrap();
         due.values().find(|r| r.key.run_id == run_id && r.awaited).map(|r| HeldProjection {
@@ -293,9 +297,10 @@ impl AttemptCoordinator {
         self.projections.hurry(run_id, now)
     }
 
-    /// What the projection retry holds of run `run_id`'s outcome while an
-    /// input waits behind the run's turn; `None` when it holds none, or no
-    /// input has waited behind it.
+    /// What the projection retry holds of run `run_id`'s outcome once an
+    /// input has waited behind the run's turn; `None` when it holds none,
+    /// or no input has waited behind it. The input may be gone since: the
+    /// caller checks that one still waits.
     pub(crate) fn awaited_projection(&self, run_id: &str) -> Option<HeldProjection> {
         self.projections.awaited(run_id)
     }

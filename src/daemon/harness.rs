@@ -543,15 +543,19 @@ pub(super) fn current_session(
         .transpose()?;
     let reconciling = runtime.harness().ledger().awaiting_reconciliation()?;
     let awaiting_reconciliation = waiting_in(runtime, session, &reconciling);
+    let waiting = crate::harness::inbox::waiting(&state, session)?;
     // A later turn of the session started only once the one before closed,
-    // so only the latest started turn can hold the session.
+    // so only the latest started turn can hold the session. It is named
+    // while an input waits behind it: the retry remembers that one waited,
+    // and that input may have been withdrawn since.
     let previous = started.map(|r| r.run.run_id);
     let awaiting_projection = previous
         .as_deref()
+        .filter(|_| !waiting.is_empty())
         .and_then(|run| runtime.harness().awaited_projection(run))
         .map(AwaitingProjection::shown);
     let mut queued = Vec::new();
-    for input in crate::harness::inbox::waiting(&state, session)? {
+    for input in waiting {
         let waits_for = if !input.heads {
             WaitsFor::EarlierInput
         } else if let Some(own) = reconciling.iter().find(|a| a.session_id == session) {
@@ -1663,8 +1667,10 @@ mod tests {
     /// them (the try the waiting message hurried does not count), the tries
     /// allowed, when the last began and the next is due, and the last error
     /// with its paths redacted. A message after it waits for the earlier one.
-    /// The hold changing alone pushes the view. Once the answer is saved the
-    /// turn closes completed, the message starts, and the view names no hold.
+    /// The hold changing alone pushes the view. Once both are withdrawn the
+    /// view names no hold, though the retry still holds the answer; a
+    /// message queued again waits for it. Once the answer is saved the turn
+    /// closes completed, the message starts, and the view names no hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sessions_view_names_the_unsaved_answer_a_message_waits_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -1720,10 +1726,29 @@ mod tests {
         assert_eq!((shown["queued"][0]["waits_for"]["kind"].as_str(), shown["queued"][1]["waits_for"]["kind"].as_str()), (Some("projection"), Some("earlier_input")));
         assert_eq!((&shown["awaiting_projection"]["key"], &shown["awaiting_projection"]["failed"]), (&json!(key), &json!(2)));
 
+        // Their sender withdraws both (Ctrl-C in `miumiu chat`): nothing
+        // waits behind the turn any more.
+        let agent = runtime.get_session(&session).await.unwrap();
+        for queued in &holding.queued {
+            assert_eq!(agent.cancel_input_request(&queued.receipt.request_id).unwrap(), "withdrawn");
+        }
+        let withdrawn = pushed_view(&mut events, |pushed| pushed.queued.is_empty()).await;
+        assert_eq!(withdrawn.awaiting_projection, None, "the view names no hold once nothing waits behind it");
+        assert!(runtime.harness().awaited_projection(&held.run_id).is_some(), "the retry still holds the answer");
+        let submission = crate::daemon::client::ChatSubmission {
+            message_id: "msg-again".into(),
+            ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+        };
+        server.client.admit_chat(&session, &submission).await.unwrap();
+        let again = pushed_view(&mut events, |pushed| !pushed.queued.is_empty()).await;
+        let hold = again.awaiting_projection.clone().expect("a message waits behind the held turn again");
+        let waits: Vec<_> = again.queued.iter().map(|q| (q.receipt.message_id.as_str(), &q.waits_for)).collect();
+        assert_eq!(waits, [("msg-again", &WaitsFor::Projection(hold))]);
+
         // The record reads again; the next hurried try saves the answer.
         state.put("runtime.runs", &held.run_id, record).unwrap();
         assert!(runtime.harness().hurry_projection(&held.run_id, tokio::time::Instant::now()));
-        let started = pushed_view(&mut events, |pushed| pushed.awaiting_projection.is_none() && pushed.queued.iter().all(|q| q.receipt.message_id != "msg-next")).await;
+        let started = pushed_view(&mut events, |pushed| pushed.awaiting_projection.is_none() && pushed.queued.iter().all(|q| q.receipt.message_id != "msg-again")).await;
         assert_ne!(started.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "the message started its own turn");
         assert!(matches!(
             runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
