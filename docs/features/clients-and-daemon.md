@@ -101,6 +101,7 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
   - `modes` 必填，把 MiuMiu 的模式（`plan` 与四档运行模式）对应到 agent 的会话模式 id，至少写一项。尝试在它的模式对应的会话模式下运行；条目没写的运行模式按 `approval-required` 运行（记为回退；那一项也没写时不能用），没写 `plan` 时计划模式的轮次不能用它。agent 不提供某个会话模式时，计划以外的尝试改用 `approval-required` 那一项、按它判定请求，那一项也没有就不运行。
   - agent 请求的每个权限由 MiuMiu 回答：按尝试的模式直接放行或拒绝一次，或者等你在审批卡片、`miumiu approvals` 里决定；你选「本会话内同意」后，这个会话里同样的请求直接放行。回答只用「允许一次」与「拒绝一次」，不替 agent 存下长期规则。agent 的工具调用、上下文大小与这些回答记在尝试的事件里（`miumiu harness events <run>`）。agent 自己决定哪些操作要请求权限：它不请求就做的（例如 agy 在 `default` 下的一些编辑），不会到 MiuMiu、也不会到你这里，MiuMiu 只在事后记下它报告的工具调用；这是你已接受的风险（见[执行 Harness](harnesses-and-models.md)）。
   - 重启时，计划模式下的 ACP 尝试结束为中断，其余的等你核对（MiuMiu 看不到 agent 改了什么）。
+  - ACP agent 不跑 Work 回合：它的候选对每个 Work 回合都不可用（`an ACP agent runs no Work round`）。规格固定它的研究回合在路由被挡，只是偏好它的由别的 harness 跑（见[执行 Harness](harnesses-and-models.md)）。
 - `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
   - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；

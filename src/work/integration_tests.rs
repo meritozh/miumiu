@@ -753,29 +753,11 @@ async fn a_rounds_active_time_stops_a_driver_outside_the_daemon() {
     assert!(proposal.is_none());
 }
 
-/// A research round may run on an ACP agent (§5.10). The round grants it
-/// nothing to change, so the attempt runs in plan though the Work asked for
-/// no mode, holding the agent to its plan mode in the round's checkout; its
-/// candidate records the commit routing pinned, the agent's answer settles
-/// at that commit, and the report reaches the round.
-#[tokio::test]
-async fn a_research_round_runs_on_an_acp_agent_in_plan() {
-    use crate::harness::{
-        drivers::acp_peer::{Prompted, Script, ScriptedAgent},
-        ledger::AttemptPhase,
-    };
-    use miumiu_contracts::permission::InteractionMode;
-    let f = Fixture::new();
-    let rt = runtime(&f);
-    let (repo, commit, mut req) = git_checkout_request(&f);
-    // An unmetered driver keeps no hard budget; the Work names no mode.
-    (req.spec.budget, req.spec.harness.fixed, req.spec.harness.interaction_mode) = (WorkBudget::default(), Some("agy".into()), None);
-    let id = rt.create(features(), req).unwrap().work_id;
-    let input = super::execution_tests::reserve(&f, id);
-    let tools = Arc::new(ToolRegistry::new());
-    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
-    let report: &'static str = Box::leak(checkout_answer(&input).into_boxed_str());
-    let agent = ScriptedAgent::new(Script::answering([Prompted::Answer { chunks: vec![report], stop: agent_client_protocol::v1::schema::StopReason::EndTurn }]));
+/// An ACP agent named `agy` whose scripted agent answers `answer`, and the
+/// agent, to see what it was asked.
+fn acp_agy(f: &Fixture, answer: &'static str) -> (Arc<dyn crate::harness::HarnessDriver>, crate::harness::drivers::acp_peer::ScriptedAgent) {
+    use crate::harness::drivers::acp_peer::{Prompted, Script, ScriptedAgent};
+    let agent = ScriptedAgent::new(Script::answering([Prompted::Answer { chunks: vec![answer], stop: agent_client_protocol::v1::schema::StopReason::EndTurn }]));
     let mode = |id: &str| Some(id.to_owned());
     let entry = plugin_config::AcpAgentConfig {
         command: "agy".into(),
@@ -785,20 +767,87 @@ async fn a_research_round_runs_on_an_acp_agent_in_plan() {
         modes: plugin_config::AcpModes { plan: mode("plan"), approval_required: mode("default"), auto_accept_edits: mode("default"), auto: mode("auto"), full_access: mode("auto") },
     };
     let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
-    let agy: Arc<dyn crate::harness::HarnessDriver> = Arc::new(crate::harness::AcpDriver::new("agy".into(), entry, Box::new(agent.clone()), sandbox));
+    (Arc::new(crate::harness::AcpDriver::new("agy".into(), entry, Box::new(agent.clone()), sandbox)), agent)
+}
+
+/// What a probe of an ACP agent says of every Work round.
+const ACP_RUNS_NO_WORK: &str = "an ACP agent runs no Work round";
+
+/// An ACP agent runs no Work round (O9): agy's plan mode answers with a plan
+/// that waits for confirmation, not the round's report. A research round
+/// pinned to one is blocked at routing before anything is dispatched: the
+/// agent's candidate says why, the agent is never started and the round gets
+/// no report. Settled, the round leaves the Work interrupted, waiting for the
+/// owner.
+#[tokio::test]
+async fn a_research_round_pinned_to_an_acp_agent_is_blocked_before_dispatch() {
+    use crate::harness::RoutingDecision;
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let (_, _, mut req) = git_checkout_request(&f);
+    // An unmetered driver keeps no hard budget; the Work names no mode.
+    (req.spec.budget, req.spec.harness.fixed, req.spec.harness.interaction_mode) = (WorkBudget::default(), Some("agy".into()), None);
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let tools = Arc::new(ToolRegistry::new());
+    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+    let (agy, agent) = acp_agy(&f, Box::leak(checkout_answer(&input).into_boxed_str()));
+    let ledger = super::execution_tests::ledger(&f);
+    let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+    let sessions = super::execution_tests::sessions_over(&f, &rt, context, tools, ledger.clone(), MockModel::from_stream_turns(Vec::new()), vec![agy]).await;
+    let ran = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the round ends");
+    assert!(ran.is_err(), "routing ran the pinned round");
+
+    assert!(ledger.current(&input.run.run_id).unwrap().is_none(), "an attempt was dispatched");
+    let events = ledger.events(&input.run.run_id, 0, 16).unwrap();
+    let blocked = events.iter().find(|event| event.kind == "routing_blocked").expect("routing blocks the round");
+    let decision: RoutingDecision = serde_json::from_value(blocked.payload.clone()).unwrap();
+    let [candidate] = &decision.candidates[..] else { panic!("{decision:?}") };
+    assert_eq!(decision.selected, None);
+    assert_eq!(
+        (candidate.profile_id.as_str(), candidate.available, candidate.reason.as_deref(), candidate.detail.as_deref()),
+        ("agy", false, Some("unavailable"), Some(ACP_RUNS_NO_WORK))
+    );
+    {
+        let seen = agent.seen.lock().unwrap();
+        assert!(seen.new_sessions.is_empty() && seen.prompts.is_empty(), "the agent was started");
+    }
+    let proposal: Option<ReportProposal> = rt.store.get(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
+    assert!(proposal.is_none());
+
+    rt.settle_round(&ledger, id).unwrap();
+    let work = rt.store.work(id).unwrap();
+    assert!(work.active_run.is_none() && work.outcome.is_none(), "{work:?}");
+    assert!(work.recovery.contains(&RecoveryReason::Interrupted), "{:?}", work.recovery);
+}
+
+/// A research round that only prefers an ACP agent runs on another harness:
+/// the agent's candidate is unavailable for a Work round, so routing passes
+/// over it and dispatches the round to the builtin default, never starting
+/// the agent. How the builtin's round ends is not this test's concern.
+#[tokio::test]
+async fn a_research_round_preferring_an_acp_agent_runs_on_the_builtin() {
+    let f = Fixture::new();
+    let rt = runtime(&f);
+    let (_, _, mut req) = git_checkout_request(&f);
+    // No hard budget, so the agent's candidate reaches its probe.
+    (req.spec.budget, req.spec.harness.preference) = (WorkBudget::default(), Some("agy".into()));
+    let id = rt.create(features(), req).unwrap().work_id;
+    let input = super::execution_tests::reserve(&f, id);
+    let tools = Arc::new(ToolRegistry::new());
+    let start = super::execution_tests::claim(&f, &tools, input.clone(), vec![]);
+    let (agy, agent) = acp_agy(&f, Box::leak(checkout_answer(&input).into_boxed_str()));
     let ledger = super::execution_tests::ledger(&f);
     let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
     let sessions = super::execution_tests::sessions_over(&f, &rt, context, tools, ledger.clone(), MockModel::from_stream_turns(Vec::new()), vec![agy]).await;
     let _ = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the round ends");
 
-    let attempt = ledger.current(&input.run.run_id).unwrap().unwrap();
-    assert_eq!((attempt.decision.selected.as_deref(), attempt.phase), (Some("agy"), AttemptPhase::Settled), "{:?}", attempt.report);
-    assert_eq!((attempt.scope.mode.interaction, attempt.scope.checkout_revision.as_deref()), (InteractionMode::Plan, Some(commit.as_str())));
+    let attempt = ledger.current(&input.run.run_id).unwrap().expect("the round was dispatched");
+    assert_eq!((attempt.decision.selected.as_deref(), attempt.decision.reason.as_str()), (Some("builtin"), "builtin_default"));
+    let candidate = attempt.decision.candidates.iter().find(|c| c.profile_id == "agy").expect("the agent is a candidate");
+    assert_eq!((candidate.available, candidate.reason.as_deref(), candidate.detail.as_deref()), (false, Some("unavailable"), Some(ACP_RUNS_NO_WORK)));
     let seen = agent.seen.lock().unwrap();
-    assert_eq!((seen.new_sessions.as_slice(), seen.modes_set.as_slice()), ([repo].as_slice(), ["plan".to_owned()].as_slice()));
-    assert!(seen.prompts[0].contains("Review this fixed checkout"), "{}", seen.prompts[0]);
-    let proposal: ReportProposal = rt.store.require(&super::super::store::report_key(id, &input.run.run_id)).unwrap();
-    assert_eq!(proposal.run_id, input.run.run_id);
+    assert!(seen.new_sessions.is_empty() && seen.prompts.is_empty(), "the agent was started");
 }
 
 /// A restart left a round's attempt on a driver outside the daemon awaiting

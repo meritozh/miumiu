@@ -69,7 +69,7 @@
 - **CLI 说明。** `--approve-writes` 的说明加上同样的意思：外部 agent 自己决定问什么（协调者的选择）。
 - **探针。** `AcpDriver::probe` 开头 `ensure!(!target.is_work, "an ACP agent runs no Work round")`，删掉固定提交的分支，`checkout_rev` 总为 `None`；`ready` 去掉 `is_work` 参数与 `:93` 的检查，`prepare`（`:125`）随之改调；两处的文档注释改写。`routing.rs:300` 的 Work Git 探测留着：Codex 还要它（`src/harness/drivers/codex/mod.rs:222-223` 要求路由固定的提交），不是死掉的 ACP 代码。
 - **只有固定会被挡住**（评审的修正）。偏好按 `runs`（即 `available`）判断（`routing.rs:387-392`）：不可用的 ACP 偏好落到近期成功、再到 builtin 默认，这一轮由别的 harness 跑。只有 `fixed` 丢掉别的候选（`:315`），被挡在路由。文档照这个写：「固定 ACP agent 的研究回合在路由被挡（候选写 `an ACP agent runs no Work round`），Work 等你处理；只是偏好它的回合由别的 harness 跑。」
-- **Work 怎样收场**【推断，没跑过；F1 反转的测试调 `settle_round` 断言它】。被挡的回合 `run_work` 返回错误；生产里 `Slots::finish` 调 `settle_round`（`src/work/driver.rs:410-413`），没成功的回合插入 `RecoveryReason::Interrupted`（`src/work/transition.rs:1000-1006`），Work 等主人取消或改规格。
+- **Work 怎样收场**（F1 反转的测试调 `settle_round` 断言了它）。被挡的回合 `run_work` 返回错误；生产里 `Slots::finish` 调 `settle_round`（`src/work/driver.rs:410-413`），没成功的回合插入 `RecoveryReason::Interrupted`（`src/work/transition.rs:1000-1006`），Work 等主人取消或改规格。
 - **把 harness 钉在 Work 上的三条路。** `work create --harness`、`work revise`（同样展开 `SpecArgs`，`src/transport/work.rs:193-197`、`:401-405`）与 `work reopen --spec-file`（整份规格 JSON，可以设 `harness.fixed` 或 `preference`，`:445-451`）。哪里写着只有 create，照这个改正。
 - **H 线设计 §5.14「研究 Work 可选 ACP」那句「只在规格固定或偏好它时才被选中」。** 补一句，不是改正（原句限定了「没要求时记 `fallback`」）：要求 `plan` 的 Work（每个带 `--checkout` 的 Work）不记回退，顾问或近期成功可能不经固定就选上 ACP agent。不提 `eligible_profile`：`builtin_default`（`routing.rs:392`）在它（`:404`）之前，只有内置 harness 不可用时它才轮得到。
 - **O9 的记法。** 照主人的话记为停用 agy；「每个 ACP 条目」标为协调者的实现选择。

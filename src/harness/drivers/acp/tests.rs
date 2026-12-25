@@ -562,8 +562,9 @@ async fn each_way_an_agent_ends_its_turn_ends_the_attempt() {
 }
 
 /// A probe starts no agent: it reports the name and version the executable
-/// gave at its last attempt, until the executable changes. It refuses a Work
-/// round, a protected workspace and an entry that maps no mode to plan.
+/// gave at its last attempt, until the executable changes. It refuses every
+/// Work round, in plan or not and with a pinned commit or not, a protected
+/// workspace and an entry that maps no mode to plan.
 #[tokio::test]
 async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     let rig = Rig::new(Script::answering([answer(vec!["done"])]), entry(None));
@@ -577,12 +578,12 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     std::fs::write(rig.agent.file(), "another agent").unwrap();
     assert_eq!(rig.probe().await.version, "not started yet");
 
-    let work = rig.probe_in(&rig.workspace(), true).await;
-    assert_eq!((work.available, work.reason.as_deref()), (false, Some("an ACP agent runs a Work round only on a Git checkout the round names")));
+    let unpinned = rig.probe_in(&rig.workspace(), true).await;
     let pinned = ProbeTarget { profile: None, workspace: Some(&rig.workspace()), is_work: true, mode: planned(), pinned_checkout: Some("abc123") };
-    assert_eq!(rig.driver.probe(&pinned).await.checkout_rev.as_deref(), Some("abc123"));
     let free = ProbeTarget { mode: at(RuntimeMode::AutoAcceptEdits), ..pinned };
-    assert_eq!(rig.driver.probe(&free).await.reason.as_deref(), Some("an ACP agent runs a Work round only in plan"));
+    for work in [unpinned, rig.driver.probe(&pinned).await, rig.driver.probe(&free).await] {
+        assert_eq!((work.available, work.reason.as_deref(), work.checkout_rev.as_deref()), (false, Some("an ACP agent runs no Work round"), None));
+    }
 
     let data = rig.workspace().join("data");
     std::fs::create_dir_all(&data).unwrap();
