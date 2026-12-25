@@ -4554,6 +4554,13 @@ async fn make_the_child(f: &ChatSessions, parent: &RunContext, attempt: &super::
     f.sessions.run_agent_call(the_child(f, parent, attempt, key, selection)).await.unwrap()
 }
 
+/// Whether the turn of the call `call_id` in `session` records a result for it.
+async fn has_recorded_result(f: &ChatSessions, session: &str, call_id: &str) -> bool {
+    use mmdb::context::HistoryKind;
+    f.context.history(session, 0, 100).await.unwrap().entries.into_iter()
+        .any(|h| matches!(h.history.as_ref().map(|e| &e.kind), Some(HistoryKind::ToolResult { call_id: id, .. }) if id == call_id))
+}
+
 /// The result the turn of the call `call_id` in `session` records for it:
 /// its outcome and the `ToolEnd` it was written with.
 async fn recorded_result(f: &ChatSessions, session: &str, call_id: &str) -> (mmdb::context::ToolOutcome, serde_json::Value) {
@@ -4716,6 +4723,48 @@ async fn a_turn_whose_unacknowledged_child_the_owner_reconciled_takes_that_end()
     assert_eq!(outcome, mmdb::context::ToolOutcome::Succeeded);
     let returned: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
     assert_eq!((returned["status"].as_str(), returned["childRunId"].as_str()), (Some("failed"), Some(child.run.as_str())));
+}
+
+/// The reconciliation prepared from how an attempt's actions ended
+/// (`AttemptLedger::reconcile_from_ends`) covers every action the attempt
+/// awaits: ends that leave one out are refused before anything is written,
+/// so no call of the turn takes a result and the attempt still awaits its
+/// owner with both actions; so are ends that name one twice, or one it does
+/// not await. Ends naming each exactly once write the call's result and
+/// give the command, which is not sent.
+#[tokio::test]
+async fn reconcile_from_ends_refuses_ends_that_miss_an_awaited_action() {
+    use super::ledger::{ActionEnd, CallResult};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    let model = MockModel::from_stream_turns([vec![MockStreamEvent::tool_call("park", "parked_call", serde_json::json!({})), MockStreamEvent::final_response_with_default_usage()]]);
+    let f = chat_sessions(Arc::new(model)).await;
+    let (parent, key, call, _child, _tool) = cut_off_while_calling(&f, "partly-ended").await;
+    f.harness.ledger().action_started(&key, "unmade-call", "unmade-digest", None).unwrap();
+    let harness = restart(&f, Vec::new()).await;
+    let waiting = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    let awaited = vec![call.clone(), "unmade-call".to_owned()];
+    assert_eq!((waiting.phase, &waiting.pending_actions), (AttemptPhase::NeedsReconciliation, &awaited), "an action that makes no call keeps the restart's pass away");
+
+    let ended = |action: &str| ActionEnd {
+        action: action.into(),
+        call: (action == call).then(|| CallResult { outcome: crate::tools::types::ToolOutcome::FailedNoEffect, result: "null".into(), error: Some("it never ran".into()) }),
+    };
+    for ends in [vec![ended(&call)], vec![ended(&call), ended("unmade-call"), ended(&call)], vec![ended(&call), ended("unmade-call"), ended("other-call")]] {
+        let refused = harness.ledger().reconcile_from_ends(&f.context, &waiting, ends, "the calls ended".into(), "recovery").await;
+        let error = refused.expect_err("ends that do not name each awaited action once are refused").to_string();
+        assert!(error.contains("exactly the actions"), "{error}");
+    }
+    assert!(!has_recorded_result(&f, "partly-ended", &call).await, "a refused reconciliation writes no result");
+    let still = harness.ledger().current(&parent.run_id).unwrap().unwrap();
+    assert_eq!((still.phase, &still.pending_actions), (AttemptPhase::NeedsReconciliation, &awaited));
+    assert!(still.report.as_ref().and_then(|r| r.reconciliation.as_ref()).is_none());
+    assert_eq!(turn_end_of(&f.context, "partly-ended", &parent.run_id).await, None);
+
+    let ends = vec![ended(&call), ended("unmade-call")];
+    let command = harness.ledger().reconcile_from_ends(&f.context, &waiting, ends, "the calls ended".into(), "recovery").await.unwrap();
+    assert_eq!(command.command_id, format!("recovery-{}-{}", key.attempt_id, waiting.control_revision));
+    assert!(has_recorded_result(&f, "partly-ended", &call).await, "the call takes its end's result");
+    assert_eq!(harness.ledger().current(&parent.run_id).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "the command is not sent");
 }
 
 /// A graph executor whose every node starts and never returns: it tells the

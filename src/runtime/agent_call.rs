@@ -12,7 +12,7 @@ use crate::agent::prompt::PromptRequest;
 use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
 use crate::harness::ledger::{
-    AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, ControlAction, ControlCommand, ControlStatus, Spend,
+    ActionEnd, AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, CallResult, ControlStatus, Spend,
 };
 use crate::llm::types::ChatContentPart;
 use crate::runtime::chat_runtime::{now_u64, SessionAgent, SessionRuntime};
@@ -267,19 +267,11 @@ impl CallRecords<'_> {
             if self.ledger.child_charge(&attempt.key, &end.action)?.is_none() {
                 self.ledger.record_child_spend(&attempt.key, &end.action, end.spend)?;
             }
-            let (result, error) = (end.result.clone(), end.error.clone());
-            context.record_call_result(&attempt.session_id, &attempt.key.run_id, &end.action, end.outcome, result, error).await?;
         }
-        let reconcile = ControlAction::Reconcile {
-            outcome: AttemptPhase::Interrupted,
-            evidence: CallEnd::evidence(&ends),
-            actor: "recovery".into(),
-        };
-        let command = ControlCommand {
-            command_id: format!("recovery-{}", attempt.key.attempt_id),
-            control_revision: attempt.control_revision,
-            action: reconcile,
-        };
+        let lines: Vec<&str> = ends.iter().map(|end| end.evidence.as_str()).collect();
+        let evidence = format!("its agent calls are in doubt no more after a restart: {}", lines.join("; "));
+        let ends = ends.into_iter().map(|end| ActionEnd { action: end.action, call: Some(end.call) }).collect();
+        let command = self.ledger.reconcile_from_ends(context, attempt, ends, evidence, "recovery").await?;
         Ok(self.ledger.control(&attempt.key, &command)?.status == ControlStatus::Accepted)
     }
 }
@@ -313,9 +305,7 @@ impl CallAtRestart {
 struct CallEnd {
     action: String,
     spend: Spend,
-    outcome: crate::tools::types::ToolOutcome,
-    result: String,
-    error: Option<String>,
+    call: CallResult,
     evidence: String,
 }
 
@@ -331,9 +321,11 @@ impl CallEnd {
             CallAtRestart::NeverRan => Some(Self {
                 action: action.into(),
                 spend: Spend::zero(),
-                outcome: ToolOutcome::FailedNoEffect,
-                result: serde_json::Value::Null.to_string(),
-                error: Some("the agent call never began before the daemon restarted, so it had no effect".into()),
+                call: CallResult {
+                    outcome: ToolOutcome::FailedNoEffect,
+                    result: serde_json::Value::Null.to_string(),
+                    error: Some("the agent call never began before the daemon restarted, so it had no effect".into()),
+                },
                 evidence: format!("{action}: child run {} never ran", child.run),
             }),
             CallAtRestart::Ended(outcome) => {
@@ -341,26 +333,11 @@ impl CallEnd {
                 Some(Self {
                     action: action.into(),
                     spend: outcome.spend,
-                    outcome: ToolOutcome::Succeeded,
                     evidence: format!("{action}: child run {} ended {}", outcome.run, returned["status"].as_str().unwrap_or("?")),
-                    result: returned.to_string(),
-                    error: None,
+                    call: CallResult { outcome: ToolOutcome::Succeeded, result: returned.to_string(), error: None },
                 })
             }
         }
-    }
-
-    /// The reconciliation's evidence: how each call ended, cut to what the
-    /// ledger keeps of evidence.
-    fn evidence(ends: &[Self]) -> String {
-        let lines: Vec<&str> = ends.iter().map(|end| end.evidence.as_str()).collect();
-        let mut evidence = format!("its agent calls are in doubt no more after a restart: {}", lines.join("; "));
-        let mut end = evidence.len().min(crate::harness::ledger::MAX_EVIDENCE_BYTES);
-        while !evidence.is_char_boundary(end) {
-            end -= 1;
-        }
-        evidence.truncate(end);
-        evidence
     }
 }
 

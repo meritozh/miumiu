@@ -1,7 +1,7 @@
 //! The dispatch commit is the last durable boundary before driver I/O. The run head
 //! serializes all facts for that run, while attempt state is persisted once under `attempt/{id}`.
 mod recovery;
-pub(crate) use recovery::{LiveTurn, RunAttempt, TurnWithdrawn};
+pub(crate) use recovery::{ActionEnd, CallResult, LiveTurn, RunAttempt, TurnWithdrawn};
 
 use super::{
     driver::ToolActivity,
@@ -34,7 +34,18 @@ const TOOL_CALL: &str = "external_tool_call";
 /// The most events one read of a run returns.
 const EVENT_PAGE: usize = 256;
 /// The most a reconciliation's evidence may say.
-pub(crate) const MAX_EVIDENCE_BYTES: usize = 8192;
+const MAX_EVIDENCE_BYTES: usize = 8192;
+
+/// `evidence` cut to what a reconciliation's evidence may say
+/// (`MAX_EVIDENCE_BYTES`), on a character boundary.
+fn bounded_evidence(mut evidence: String) -> String {
+    let mut end = evidence.len().min(MAX_EVIDENCE_BYTES);
+    while !evidence.is_char_boundary(end) {
+        end -= 1;
+    }
+    evidence.truncate(end);
+    evidence
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

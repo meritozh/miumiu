@@ -4,6 +4,7 @@ use crate::harness::round::Rounds;
 use crate::runtime::context::{ContextCoordinator, ContextTurn};
 use crate::runtime::conversation::{ConversationDisposition, ConversationTurnRecord};
 use crate::runtime::run::{RunEngine, RunStatus};
+use crate::tools::types::ToolOutcome;
 use mmdb::context::{HistoryKind, MessageStatus, RecordPin};
 
 /// The turn a live attempt runs in: its projection is written through the
@@ -29,6 +30,23 @@ pub(crate) enum RunAttempt {
     Unprojected { answer: Option<String> },
     /// Its current attempt ended with this outcome, at this time.
     Decided { status: RunStatus, error: Option<String>, ended_at_ts: u64 },
+}
+
+/// How one action an attempt awaits ended, as learned after the fact by
+/// someone other than its owner (`AttemptLedger::reconcile_from_ends`): the
+/// action, and the result its turn records for it when the action is a call
+/// of the attempt's turn.
+pub(crate) struct ActionEnd {
+    pub action: String,
+    pub call: Option<CallResult>,
+}
+
+/// The result a call of a turn ends with
+/// (`ContextCoordinator::record_call_result`).
+pub(crate) struct CallResult {
+    pub outcome: ToolOutcome,
+    pub result: String,
+    pub error: Option<String>,
 }
 
 /// The turn an outcome was to be projected into was withdrawn (undone): the
@@ -170,6 +188,53 @@ impl AttemptLedger {
                 )
             })
             .collect()
+    }
+
+    /// The reconciliation that ends the attempt `a` `Interrupted`, by `actor`
+    /// on `evidence`, once someone other than its owner learned how each
+    /// action it awaits ended (`ends`, one per pending action; none when it
+    /// awaits none). Each end's call result goes into the attempt's turn
+    /// first, a result the call already has staying: decided first, a start
+    /// cut off in between would leave the open-turn walk to stamp the calls
+    /// EffectUnknown. The command is returned for the caller to send, by
+    /// whichever path projects the decision for it. Its id is one per actor,
+    /// attempt and control revision, so the same reconciliation made again
+    /// is the same command, and its evidence is cut to what the ledger
+    /// keeps. Errs and writes nothing while `a` awaits no reconciliation or
+    /// a handoff, or when `ends` do not name exactly the actions it awaits.
+    pub(crate) async fn reconcile_from_ends(
+        &self,
+        context: &ContextCoordinator,
+        a: &AttemptRecord,
+        ends: Vec<ActionEnd>,
+        evidence: String,
+        actor: &str,
+    ) -> Result<ControlCommand> {
+        ensure!(
+            a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none(),
+            "the attempt awaits no reconciliation"
+        );
+        let ended: BTreeSet<&str> = ends.iter().map(|end| end.action.as_str()).collect();
+        let awaited: BTreeSet<&str> = a.pending_actions.iter().map(String::as_str).collect();
+        ensure!(
+            ended.len() == ends.len() && ended == awaited,
+            "the ends do not name exactly the actions the attempt awaits"
+        );
+        let evidence = bounded_evidence(evidence);
+        ensure!(!evidence.trim().is_empty(), "missing reconciliation evidence");
+        let command = ControlCommand {
+            command_id: format!("{actor}-{}-{}", a.key.attempt_id, a.control_revision),
+            control_revision: a.control_revision,
+            action: ControlAction::Reconcile { outcome: AttemptPhase::Interrupted, evidence, actor: actor.into() },
+        };
+        bounded_id(actor)?;
+        bounded_id(&command.command_id)?;
+        for end in ends {
+            if let Some(call) = end.call {
+                context.record_call_result(&a.session_id, &a.key.run_id, &end.action, call.outcome, call.result, call.error).await?;
+            }
+        }
+        Ok(command)
     }
 
     /// Drops what the ledger keeps of a purged session's content: the answer

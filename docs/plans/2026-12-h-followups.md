@@ -200,6 +200,12 @@
 - 用 `graph_round`、`GateModel` 的新测试加 `#[cfg(feature = "feature-work-graph")]`：research bundle 编译库的测试，没有图。
 - **改正设计里一条错的风险。** 图的恢复出错不会留下 Running 的节点：`recovered_end` 出错变成 `None`、节点判效果不明，`finish_recovered`、`mark_recovery_effect_unknown` 的错误让启动失败（`src/runtime/graph/engine.rs:1126-1136`）。谓词里「有跑着的节点」那一支仍留着，给不跑图恢复的构建。
 
+- **F4 实施时的出入**（与代码对照后的最窄选择）：
+  - 辅助叫 `AttemptLedger::reconcile_from_ends`（`src/harness/ledger/recovery.rs`），`ends` 是 `ActionEnd { action, call: Option<CallResult> }`，`CallResult` 为 `{ outcome, result, error }`：每个动作的调用结果可以没有。`record_call_result` 在轮次里没有这个调用时报错，而 F5 交给它的叶子动作（`leaf/<执行 id>`）不是轮次里的调用，所以这样的动作只交动作 id、不写结果。今天的调用方（`reconcile_parent`）每一项都给结果。
+  - 写任何东西之前，辅助除了照上面核对尝试与 `ends`，还核对账本的 `Reconcile` 会拒绝的：截断之后的证据不为空、actor 与拼出的命令 id 是合法的标识（`bounded_id`）。否则结果写下了、命令随后被拒。截断用 `ledger/mod.rs` 里 `MAX_EVIDENCE_BYTES` 旁边的 `bounded_evidence`，常量不再对账本以外可见。
+  - 命令 id 照 §1 第 2 条改成 `{actor}-{attempt_id}-{control_revision}`，对照 `control_preflight` 核实过：回执按 `cmd/{run 的哈希}/{命令 id 的哈希}` 记，同一个 id 再发时摘要相同就交回记下的回执、不同就报 `idempotency_conflict`；被接受的 Reconcile 让尝试终止、不再在 `awaiting_reconciliation` 里，第二遍不会再为它发；旧写法的 id 与新写法的不会撞上。`desktop/`、`docs/` 里没有读 `recovery-` 前缀的地方。
+  - `reconcile_parent` 先给每个动作记花费，再交给辅助写全部结果；以前是每个动作记花费、写结果交替进行。两者都幂等，任何一处中断，下次启动得到的结局都一样。
+
 ### 4.5 剩下的与推迟的
 
 - 剩下（写进收窄后的已知问题）：没有图承载的回合调用（直接的 `project_write`、`shell`、`work_save_artifact`）被重启打断、尝试对账之后的 `UnknownEffects` 照旧粘着，只能取消（`src/work/tests.rs:514-519` 与 `src/work/integration_tests.rs:281-302` 不变）；Work 对不上的图调用（续跑的目标不在、图的主人或周期对不上）；实时里图已建成之后报错、图又说不清的 `work_graph`。
