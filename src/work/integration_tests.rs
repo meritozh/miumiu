@@ -1435,6 +1435,55 @@ mod b1 {
         }
     }
 
+    /// A ready Work whose cycle holds only a graph that ended is not held at
+    /// a restart: a graph that ended needs neither graph recovery nor a
+    /// continuation to be driven on, so the start leaves the Work ready
+    /// whether or not graph recovery ran, and its next round runs. (Before,
+    /// any graph in the cycle sent such a Work to `EnvironmentChanged`, which
+    /// nothing clears, or to `CheckpointUnproven` without graph recovery.)
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_ready_work_whose_only_graph_failed_runs_its_next_round_after_a_restart() {
+        use crate::runtime::graph::{model::GraphRunStatus, GraphStore};
+        let read = json!([{"tool": "project_read", "arguments": {"path": "missing.txt"}}]);
+        for graph_recovered in [true, false] {
+            let mut f = Fixture::new();
+            // A round whose graph fails on a read, then answers in text
+            // alone: it settles with no report, and the owner retries.
+            let round = graph_round(&mut f, Some(false), Default::default(), vec![], graph_turns(&["project_read"], read.clone())).await;
+            let (input, ledger) = (round.input.clone(), round.ledger.clone());
+            let _ = tokio::time::timeout(Duration::from_secs(30), round.sessions.run_work(round.start)).await.expect("the round ends");
+            let binding = input.run.work.unwrap();
+            let id = binding.work_id;
+            let rt = runtime(&f);
+            rt.settle_round(&ledger, id).unwrap();
+            assert_eq!(f.view(id).recovery, [RecoveryReason::MissingReport].into(), "graph_recovered: {graph_recovered}");
+            super::command(&rt, &f, id, WorkUserAction::Retry);
+
+            // What the start's check of a ready Work reads: its one graph
+            // failed, it is bound, and nothing marks a write or continues it.
+            let graphs = GraphStore::new(f.runtime.clone()).work_children(id, binding.cycle_no).unwrap();
+            assert_eq!(graphs.iter().map(|g| g.status).collect::<Vec<_>>(), [GraphRunStatus::Failed]);
+            let state = rt.store.work(id).unwrap();
+            assert!(state.can_run() && state.binding() == Some(binding) && state.continuation.is_none(), "{state:?}");
+            assert!(!rt.store.has_external_write(id, binding.cycle_no).unwrap());
+
+            // The daemon starts again; the next round takes the Work's
+            // instruction, which the first round left unprocessed.
+            let model = MockModel::from_stream_turns([decision_turn(vec![1])]);
+            let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+            let registry = Arc::new(ToolRegistry::new());
+            let ledger = super::execution_tests::ledger(&f);
+            let sessions = super::execution_tests::sessions(&f, &rt, context, registry.clone(), ledger.clone(), model.clone()).await;
+            let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+            let driver = WorkDriver::start_with_limits(1, graph_recovered, rt.clone(), runs, sessions, registry, ledger).await.unwrap();
+            let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+            assert!(waiting.recovery.is_empty(), "graph_recovered: {graph_recovered}: {:?}", waiting.recovery);
+            assert_eq!(model.request_count(), 1, "the next round ran");
+            driver.stop(Duration::from_secs(2)).await.unwrap();
+        }
+    }
+
     /// A Work graph's edit step that waited for its owner's approval when
     /// the daemon stopped never passed the gate of its round's attempt, so
     /// the round's attempt recorded no intent for it: at the next start the

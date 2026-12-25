@@ -634,9 +634,9 @@ impl WorkDriver {
     ) -> WorkResult<Option<RecoveryReason>> {
         let id = work.work_id;
         self.validate_dispatch(work, spec)?;
-        let graphs = crate::runtime::graph::GraphStore::new(self.runtime.runtime.clone())
-            .work_children(id, work.cycle_no)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))?;
+        // Only a graph that has not ended can still be driven on: one that
+        // ended needs neither graph recovery nor a continuation.
+        let graphs = self.runtime.active_children(id, work.cycle_no)?;
         if !graphs.is_empty() && !self.graph_recovered {
             return Ok(Some(RecoveryReason::CheckpointUnproven));
         }
