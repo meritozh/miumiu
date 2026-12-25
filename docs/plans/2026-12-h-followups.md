@@ -150,6 +150,7 @@
   - 桌面端发消息时自己定消息 id（`crypto.randomUUID()`，原生客户端照旧在缺的时候补一个），视图的 `queued[]` 按它认出这个窗口在发的那条：进行中的标签跟着它的 `waits_for`，别的排队消息显示为可以撤回的一行。不用 `request_started` 带来的请求 id：`nsh test` 的桩收不到流事件，而消息 id 正是主人看得到、按它撤回的那个。
   - 这个窗口在发的消息排队时，停止按钮照旧走 `cancelTurn`（`/chat/{session}/cancel` 在输入还在等时撤回它），`bridge.cancelTurn` 改为交回 daemon 的 `status`；流上的错误事件可能先于这个回应到达，所以按了停止之后，流的错误等到流结束、知道是不是撤回了再决定提示还是放回文字。
   - 「进行中的标签」不在 `App.test.tsx` 里测：桩的原生调用一直不返回时，`nsh test` 的每一步都等应用安静下来，等不到；改在 `desktop_mvp.rs` 经原生客户端测（假 daemon 的流一直开着，直到停止），`App.test.tsx` 测卡片、409 与重启后的一行，标签的取法与文字在 `streamEvents.test.ts`、`harnessLabels.test.ts` 里测。
+  - CLI：`harness submit` 打印 `message_id=` 之外，选项 `--request-id` 改名 `--message-id`、`receipt` 的参数改名 `message_id`：它们本来就是消息 id，只改打印的标签会让 `submit --request-id X` 打出 `message_id=X`。`miumiu chat` 的等待行在等回答写进对话时给出 `abandon-projection` 的命令（F2 之三说过它留给 F3）。
 
 ### 3.5 剩下的与推迟的
 

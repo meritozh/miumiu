@@ -65,19 +65,27 @@ pub enum HarnessCommands {
         #[command(flatten)]
         selection: SelectionArgs,
     },
-    /// Submit and return the durable admission receipt. Reuse --request-id on retry.
+    /// Submit and return the durable admission receipt. Prints the id the
+    /// message is sent with (`message_id=`), which `receipt` and `withdraw`
+    /// take; reuse --message-id on retry.
     Submit {
         session: String,
         text: String,
         #[arg(long)]
-        request_id: Option<String>,
+        message_id: Option<String>,
         #[arg(long, value_enum, default_value = "followup")]
         input_kind: crate::harness::inbox::InputKind,
         #[command(flatten)]
         selection: SelectionArgs,
     },
-    /// Retrieve a previously accepted input without resubmitting it.
-    Receipt { session: String, request_id: String },
+    /// Retrieve a previously accepted input by its message id without
+    /// resubmitting it.
+    Receipt { session: String, message_id: String },
+    /// Withdraw a message still queued in SESSION by the id it was sent with
+    /// (`submit` prints it): it starts no turn. Fails once it no longer waits
+    /// (its turn started, or it was withdrawn); a running turn is not
+    /// cancelled.
+    Withdraw { session: String, message_id: String },
     /// Read this session's actual executor, latest attempt and preference.
     Session { session: String },
     /// Prefer a profile in automatic routing, keeping the session's modes.
@@ -88,6 +96,17 @@ pub enum HarnessCommands {
     },
     /// Recheck the original external receipt after a daemon restart.
     Observe(AttemptArgs),
+    /// Have the reply of a turn that waits to be saved into the conversation
+    /// tried now ("Try now"): no sooner than five seconds after its last
+    /// try, and not counted toward the tries allowed. Fails when no reply of
+    /// the attempt waits.
+    RetryProjection(AttemptArgs),
+    /// Stop waiting for the reply of a turn that waits to be saved into the
+    /// conversation ("Stop waiting"): it is tried once more and kept if that
+    /// works; else the turn ends failed without it, and the next message
+    /// starts. Fails when no reply of the attempt waits, or the reply is
+    /// already in the conversation.
+    AbandonProjection(AttemptArgs),
     /// Inspect the durable routing decision and current execution authority.
     Show { run: String },
     /// Inspect a specific historical attempt at its dispatch fence.
@@ -232,33 +251,42 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
         HarnessCommands::Submit {
             session,
             text,
-            request_id,
+            message_id,
             input_kind,
             selection,
         } => {
             let mut submission = ChatSubmission::new(text.clone(), text);
-            if let Some(id) = request_id {
+            if let Some(id) = message_id {
                 submission.message_id = id;
             }
-            eprintln!("request_id={}", submission.message_id);
+            eprintln!("message_id={}", submission.message_id);
             submission.input_kind = input_kind;
             submission.harness = selection.selection();
             client.admit_chat(&session, &submission).await?
         }
         HarnessCommands::Receipt {
             session,
-            request_id,
+            message_id,
         } => {
             client
                 .get_json(
                     &format!(
                         "/v1/sessions/{}/receipts/{}",
                         segment(&session)?,
-                        segment(&request_id)?
+                        segment(&message_id)?
                     ),
                     &[],
                 )
                 .await?
+        }
+        HarnessCommands::Withdraw { session, message_id } => {
+            let path = format!("/v1/sessions/{}/receipts/{}/withdraw", segment(&session)?, segment(&message_id)?);
+            let reply: Value = client.post_json(&path, &serde_json::json!({})).await?;
+            anyhow::ensure!(
+                reply["status"] == "withdrawn",
+                "message {message_id} no longer waits to start a turn: it started, or was withdrawn"
+            );
+            reply
         }
         HarnessCommands::Session { session } => {
             serde_json::to_value(client.session_harness(&session).await?)?
@@ -272,6 +300,12 @@ pub async fn run(paths: &RuntimePaths, cmd: HarnessCommands) -> anyhow::Result<(
         }
         HarnessCommands::Observe(args) => {
             client.post_json("/v1/harness/attempts/observe", &args.key()).await?
+        }
+        HarnessCommands::RetryProjection(args) => {
+            client.post_json("/v1/harness/attempts/retry-projection", &args.key()).await?
+        }
+        HarnessCommands::AbandonProjection(args) => {
+            client.post_json("/v1/harness/attempts/abandon-projection", &args.key()).await?
         }
         HarnessCommands::Show { run } => {
             client

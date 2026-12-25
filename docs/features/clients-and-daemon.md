@@ -181,7 +181,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
 
 | 命令组 | 用途 |
 | --- | --- |
-| `miumiu chat` / 交互会话 | 通过 daemon 进行交互或纯文本对话，支持 `--topic`、`--reply-to` 与终端斜杠命令；轮次等你审批时就地提示 `[y]es / [s]ession / [n]o / [c]ancel`（图的审批步骤不在聊天里问，用 `miumiu approvals` 与 `miumiu approve`），提示出现之前打的字不算回答、一律丢掉（包括提前打好的下一条消息），在别处回答了或过期了就不再问，`[c]ancel` 停下这一轮、回到输入；输入不是终端或用 `--message` 时只提示用 `miumiu approve <id>` 回答；消息在会话的队列里等着、还没开始时（上一轮还在跑、等你核对，或它的回答还没写进对话；会话里别的轮次还开着，例如直接调用的工具；或轮次名额都在用），提交两秒之后起每十秒读一次会话视图，说法变了就在 stderr 打一行 `[waiting: …]`，照 daemon 给的 `waits_for` 写明在等什么（等回答写进对话时带失败次数、下次重试的时间与最近的错误），轮次一开始就不再打；这时按 Ctrl-C 撤回这条消息 |
+| `miumiu chat` / 交互会话 | 通过 daemon 进行交互或纯文本对话，支持 `--topic`、`--reply-to` 与终端斜杠命令；轮次等你审批时就地提示 `[y]es / [s]ession / [n]o / [c]ancel`（图的审批步骤不在聊天里问，用 `miumiu approvals` 与 `miumiu approve`），提示出现之前打的字不算回答、一律丢掉（包括提前打好的下一条消息），在别处回答了或过期了就不再问，`[c]ancel` 停下这一轮、回到输入；输入不是终端或用 `--message` 时只提示用 `miumiu approve <id>` 回答；消息在会话的队列里等着、还没开始时（上一轮还在跑、等你核对，或它的回答还没写进对话；会话里别的轮次还开着，例如直接调用的工具；或轮次名额都在用），提交两秒之后起每十秒读一次会话视图，说法变了就在 stderr 打一行 `[waiting: …]`，照 daemon 给的 `waits_for` 写明在等什么（等回答写进对话时带失败次数、下次重试的时间与最近的错误，以及不等了的命令 `miumiu harness abandon-projection <run> <attempt> --fence <n>`，键是那一轮的尝试），轮次一开始就不再打；这时按 Ctrl-C 撤回这条消息 |
 | `miumiu desktop` | 启动 macOS 原生桌面端（需编译 `--features desktop`） |
 | `miumiu service` | 启动、查询状态或停止本地 daemon |
 | `miumiu config` | 查看或初始化本地配置 |
@@ -191,7 +191,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.10.0`)** 项目布局（
 | `miumiu context` | 查询会话原文历史、Topic 列表及按字节分页读取源码 |
 | `miumiu memory` | `list`、`show`、`add`、`edit`、`forget`、`clear` 管理记忆（见[持久上下文与记忆](context-and-memory.md)） |
 | `miumiu work` | 创建、查询、控制持续工作及导出交付/产物 |
-| `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile |
+| `miumiu harness` | 检视候选 Harness、提交只读审阅、查询回执/事件/产物、核对重启状态与管理本地 Profile；`submit` 打印消息的 id（`message_id=`，`--message-id` 重发时沿用），`receipt <session> <message_id>` 按它查回执，`withdraw <session> <message_id>` 撤回还在排队的消息（已经开始或已撤回时以非零退出，不取消跑着的轮次）；`retry-projection` 与 `abandon-projection <run> <attempt> --fence <n>` 是等写进对话的回答的「现在重试」与「不等了」（没有这个尝试的回答在等时、`abandon-projection` 遇到回答已经在对话里时以非零退出） |
 | `miumiu workflow` | 检查图运行状态，取消、挂起、恢复、审批与效果核对 |
 | `miumiu mcp` / `skills` | 检查 MCP 服务器连接状态与已加载的 Skills |
 | `miumiu catalog` / `log` | 维护模型清单与查看最近的聊天轮次（`miumiu log turns`） |

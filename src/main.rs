@@ -907,11 +907,20 @@ impl<'a> QueueWatch<'a> {
 }
 
 /// The line that says what the message `message_id` waits for, as the
-/// daemon's view of its session tells it (`waits_for`); `None` once the
-/// view lists it as queued no more.
+/// daemon's view of its session tells it (`waits_for`), and, while that is
+/// a reply waiting to be saved, the command that stops waiting for it;
+/// `None` once the view lists it as queued no more.
 fn wait_line(view: &miumiu::daemon::harness::SessionHarnessView, message_id: &str) -> Option<String> {
     use miumiu::daemon::harness::WaitsFor;
     let queued = view.queued.iter().find(|q| q.receipt.message_id == message_id)?;
+    // The owner's exit from a held reply, by its attempt's key.
+    let stop = match &queued.waits_for {
+        WaitsFor::Projection(hold) if !hold.abandoning => format!(
+            "; `miumiu harness abandon-projection {} {} --fence {}` stops waiting for it",
+            hold.key.run_id, hold.key.attempt_id, hold.key.fence
+        ),
+        _ => String::new(),
+    };
     let why = match &queued.waits_for {
         WaitsFor::EarlierInput => "an earlier message in this session starts first".to_owned(),
         WaitsFor::Reconciliation { key } => format!(
@@ -937,7 +946,7 @@ fn wait_line(view: &miumiu::daemon::harness::SessionHarnessView, message_id: &st
         WaitsFor::OpenTurn => "another turn open in this session to end (a tool call made directly, say)".to_owned(),
         WaitsFor::TurnSlot => "a free turn: the daemon already runs as many turns at once as it may".to_owned(),
     };
-    Some(format!("[waiting: {why}; Ctrl-C withdraws this message]"))
+    Some(format!("[waiting: {why}; Ctrl-C withdraws this message{stop}]"))
 }
 
 /// The local time of day at `ms` (Unix ms).
@@ -1081,6 +1090,7 @@ mod tests {
     /// The waiting line renders what the daemon's view says a queued
     /// message waits for: the unsaved reply of the turn before it, with the
     /// tries, the next try and the last error made safe for the terminal,
+    /// and the `abandon-projection` command for that reply's attempt,
     /// the turn waiting for reconciliation, another open turn of the
     /// session, or a free turn; nothing once the view does not list the
     /// message (another session's view, or nothing queued).
@@ -1103,7 +1113,7 @@ mod tests {
         assert_eq!(
             wait_line(&held, "msg-next").unwrap(),
             format!(
-                "[waiting: the previous turn's reply is not saved into the conversation yet (3 of 12 tries failed, next try at {}): harness run record missing\\nat <path>; Ctrl-C withdraws this message]",
+                "[waiting: the previous turn's reply is not saved into the conversation yet (3 of 12 tries failed, next try at {}): harness run record missing\\nat <path>; Ctrl-C withdraws this message; `miumiu harness abandon-projection run-held attempt-1 --fence 1` stops waiting for it]",
                 clock(1_766_000_000_000)
             )
         );

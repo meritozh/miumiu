@@ -469,6 +469,47 @@ mod tests {
         assert!(Cli::try_parse_from(["miumiu", "approve"]).is_err());
     }
 
+    /// The owner's exits from a reply that waits to be saved take the
+    /// attempt's key; a queued message is withdrawn by the id it was sent
+    /// with, which `submit` now takes as `--message-id`, and `receipt` too.
+    #[test]
+    fn held_reply_and_queued_message_commands_parse() {
+        use super::super::harness::{AttemptArgs, HarnessCommands};
+        let harness = |args: &[&str]| match parse(args).command {
+            Commands::Harness { subcommand, .. } => subcommand,
+            _ => panic!("{args:?}"),
+        };
+        let key = |args: &AttemptArgs| (args.run.clone(), args.attempt.clone(), args.fence);
+        let HarnessCommands::RetryProjection(args) = harness(&["miumiu", "harness", "retry-projection", "run-1", "a-1", "--fence", "2"]) else {
+            panic!("retry-projection");
+        };
+        assert_eq!(key(&args), ("run-1".into(), "a-1".into(), 2));
+        let HarnessCommands::AbandonProjection(args) = harness(&["miumiu", "harness", "abandon-projection", "run-1", "a-1", "--fence", "2"]) else {
+            panic!("abandon-projection");
+        };
+        assert_eq!(key(&args), ("run-1".into(), "a-1".into(), 2));
+        assert!(matches!(
+            harness(&["miumiu", "harness", "withdraw", "chat-1", "msg-1"]),
+            HarnessCommands::Withdraw { session, message_id } if session == "chat-1" && message_id == "msg-1"
+        ));
+        assert!(matches!(
+            harness(&["miumiu", "harness", "submit", "chat-1", "hello", "--message-id", "msg-1"]),
+            HarnessCommands::Submit { message_id: Some(id), .. } if id == "msg-1"
+        ));
+        assert!(matches!(
+            harness(&["miumiu", "harness", "receipt", "chat-1", "msg-1"]),
+            HarnessCommands::Receipt { message_id, .. } if message_id == "msg-1"
+        ));
+        for invalid in [
+            &["miumiu", "harness", "abandon-projection", "run-1", "a-1"][..],
+            &["miumiu", "harness", "retry-projection", "run-1"],
+            &["miumiu", "harness", "withdraw", "chat-1"],
+            &["miumiu", "harness", "submit", "chat-1", "hello", "--request-id", "msg-1"],
+        ] {
+            assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+        }
+    }
+
     #[test]
     fn session_purge_parses() {
         assert!(matches!(
