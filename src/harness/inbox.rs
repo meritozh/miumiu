@@ -327,10 +327,7 @@ pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope, may_star
         if row.receipt.delivery != Delivery::Pending {
             return Ok((Some(Claim::Delivered), vec![]));
         }
-        let Some(pos) = q.queue.iter().position(|p| p.kind != InputKind::Inject) else {
-            return Ok((Some(Claim::Wait), vec![]));
-        };
-        if q.queue[pos].message_id != r.message_id || !may_start {
+        if head(q).is_none_or(|head| head.message_id != r.message_id) || !may_start {
             return Ok((Some(Claim::Wait), vec![]));
         }
         row.receipt.delivery = Delivery::Turn { run_id: row.admission.run.run_id.clone() };
