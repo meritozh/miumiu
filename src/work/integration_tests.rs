@@ -41,8 +41,9 @@ where
     M: ModelClient + Clone + 'static,
 {
     let ledger = super::execution_tests::ledger(f);
-    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), ledger.clone(), model).await;
-    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, sess, reg, ledger).await.unwrap()
+    let sess = super::execution_tests::sessions(f, rt, ctx, reg.clone(), ledger, model).await;
+    let harness = sess.harness().clone();
+    WorkDriver::start_with_limits(max_active, false, rt.clone(), runs, sess, reg, harness).await.unwrap()
 }
 async fn boot_driver<M>(
     f: &Fixture,
@@ -1430,7 +1431,8 @@ mod b1 {
         let registry = Arc::new(ToolRegistry::new());
         let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
         let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-        WorkDriver::start_with_limits(1, graph_recovered, rt, runs, sessions, registry, ledger.clone()).await.unwrap()
+        let harness = sessions.harness().clone();
+        WorkDriver::start_with_limits(1, graph_recovered, rt, runs, sessions, registry, harness).await.unwrap()
     }
 
     /// A model whose calls each wait until the test lets them through.

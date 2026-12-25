@@ -10,7 +10,7 @@ use super::{
     *,
 };
 use crate::{
-    harness::ledger::AttemptLedger,
+    harness::AttemptCoordinator,
     runtime::{
         chat_runtime::SessionRuntime,
         run::RunEngine,
@@ -37,7 +37,9 @@ pub(crate) struct WorkDriver {
     runs: Arc<RunEngine>,
     sessions: Arc<SessionRuntime>,
     tools: Arc<ToolRegistry>,
-    ledger: AttemptLedger,
+    /// The harness its rounds' attempts run through, whose ledger settles
+    /// its rounds.
+    harness: Arc<AttemptCoordinator>,
     intake: std::sync::OnceLock<Arc<super::intake::WorkIntake>>,
     /// The Works whose rounds the start settled from their graphs, for the
     /// intake to hear of once attached (`attach_intake`).
@@ -57,7 +59,7 @@ impl WorkDriver {
         runs: Arc<RunEngine>,
         sessions: Arc<SessionRuntime>,
         tools: Arc<ToolRegistry>,
-        ledger: AttemptLedger,
+        harness: Arc<AttemptCoordinator>,
     ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!((1..=4).contains(&max_active), "invalid work slot count");
         let driver = Arc::new(Self {
@@ -67,7 +69,7 @@ impl WorkDriver {
             runs,
             sessions,
             tools,
-            ledger,
+            harness,
             intake: std::sync::OnceLock::new(),
             settled_at_start: Default::default(),
             stopping: AtomicBool::new(false),
@@ -171,11 +173,12 @@ impl WorkDriver {
     async fn recover(&self) -> anyhow::Result<()> {
         let settled = self
             .runtime
-            .settle_graph_calls_at_restart(&self.ledger, &self.sessions.context())
+            .settle_graph_calls_at_restart(self.harness.ledger(), &self.sessions.context())
             .await?;
         *self.settled_at_start.lock().unwrap_or_else(|e| e.into_inner()) = settled;
         for record in self
-            .ledger
+            .harness
+            .ledger()
             .pending_projections()?
             .into_iter()
             .filter(|a| a.work.is_some() && a.handoff.is_none())
@@ -190,14 +193,15 @@ impl WorkDriver {
             for work in page.items {
                 if let Some(run_id) = work.active_run.as_ref() {
                     if self
-                        .ledger
+                        .harness
+                        .ledger()
                         .current(run_id)?
                         .is_some_and(|a| !a.phase.is_terminal() || a.handoff.is_some())
                     {
                         continue;
                     }
                 }
-                self.runtime.settle_round(&self.ledger, work.work_id)?;
+                self.runtime.settle_round(self.harness.ledger(), work.work_id)?;
             }
             after = page.next;
             if after.is_none() {
@@ -376,7 +380,7 @@ impl WorkDriver {
         &self,
         attempt: &crate::harness::ledger::AttemptRecord,
     ) -> anyhow::Result<()> {
-        if self.runtime.reconcile_attempt(&self.ledger, attempt).await? {
+        if self.runtime.reconcile_attempt(self.harness.ledger(), attempt).await? {
             self.sessions
                 .context()
                 .close_ended_turn(&attempt.session_id, &attempt.key.run_id)
@@ -431,7 +435,7 @@ impl Slots {
         };
         let (id, tracker) = self.owners.remove(&task).expect("joined owned work");
         tracker.wait().await;
-        driver.runtime.settle_round(&driver.ledger, id)?;
+        driver.runtime.settle_round(driver.harness.ledger(), id)?;
         driver.notify_attention_return(id).await;
         outcome
     }
@@ -441,7 +445,7 @@ impl Slots {
         let mut result = Ok(());
         for (_, (id, tracker)) in self.owners.drain() {
             tracker.wait().await;
-            if let Err(error) = driver.runtime.settle_round(&driver.ledger, id) {
+            if let Err(error) = driver.runtime.settle_round(driver.harness.ledger(), id) {
                 result = Err(error);
             }
         }

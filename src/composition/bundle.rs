@@ -567,7 +567,6 @@ async fn start_services<B: Bundle>(
                 &runs,
                 &sessions,
                 &harness,
-                &ledger,
                 &tools,
                 &llm_router,
                 &prompts,
@@ -1011,7 +1010,6 @@ async fn start_work(
     runs: &Arc<RunEngine>,
     sessions: &Arc<SessionRuntime>,
     harness: &Arc<crate::harness::AttemptCoordinator>,
-    ledger: &crate::harness::ledger::AttemptLedger,
     tools: &Arc<ToolRegistry>,
     router: &Arc<LlmRouter>,
     prompts: &PromptRuntime,
@@ -1067,7 +1065,7 @@ async fn start_work(
         runs.clone(),
         sessions.clone(),
         tools.clone(),
-        ledger.clone(),
+        harness.clone(),
     )
     .await?;
     driver.attach_intake(intake.clone()).await;
