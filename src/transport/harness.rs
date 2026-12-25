@@ -27,7 +27,10 @@ pub struct SelectionArgs {
     /// Explicitly authorize a read-only review (plan mode) in this checkout.
     #[arg(long)]
     checkout: Option<PathBuf>,
-    /// Require per-action approval for writes (approval-required mode).
+    /// Require per-action approval for writes (approval-required mode). An
+    /// external agent decides which of its actions to ask about and may edit
+    /// files or run commands without asking, in any mode; MiuMiu answers only
+    /// what it asks, by this mode.
     #[arg(long)]
     approve_writes: bool,
     /// Include currently visible and authorized conversation history.

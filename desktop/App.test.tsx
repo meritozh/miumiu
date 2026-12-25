@@ -986,9 +986,16 @@ test("the mode picker sets what the session's turns ask for, and says why a harn
   await app.press("id:mode-picker-btn");
   await app.waitFor("id:mode-picker-popover");
   expect(stubs.getHarnessUpdates()).toEqual([]);
-  for (const text of ["Approval required", "Auto-accept edits", "Full access", "Edits inside the workspace run; commands ask first."]) {
+  for (const text of [
+    "Approval required",
+    "Auto-accept edits",
+    "Full access",
+    "Edits inside the workspace run; commands ask first.",
+    "In every mode, an external agent decides which of its actions to ask about and may edit files or run commands without asking, even in Plan. MiuMiu answers only what it asks, by this mode; the rest never reaches you.",
+  ]) {
     expect(app.texts()).toContain(text);
   }
+  expect(app.shows("id:mode-picker-agents")).toBe(true);
 
   await app.press("id:mode-option-auto");
   await app.waitFor("builtin can't run Auto, so turns here run at Approval required.");
@@ -1040,7 +1047,15 @@ test("on a Chinese system the session's mode and why it falls back are in Chines
   await app.waitFor("builtin 跑不了「自动」，这里的轮次按「需要审批」运行。");
   expect(app.texts()).toContain("自动选择");
   await app.press("id:mode-picker-btn");
-  for (const text of ["运行模式", "默认", "需要审批", "自动接受编辑", "完全访问", "计划"]) {
+  for (const text of [
+    "运行模式",
+    "默认",
+    "需要审批",
+    "自动接受编辑",
+    "完全访问",
+    "计划",
+    "在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样。MiuMiu 只回答它问的，按这里选的模式；其余的不会到你这里。",
+  ]) {
     expect(app.texts()).toContain(text);
   }
 });

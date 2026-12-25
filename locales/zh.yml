@@ -113,6 +113,7 @@ harness:
   runtimeModes: "运行模式"
   plan: "计划"
   planHint: "轮次只读，不做任何修改。"
+  externalAgentsHint: "在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样。MiuMiu 只回答它问的，按这里选的模式；其余的不会到你这里。"
   planChip: "计划 · %{mode}"
   harnessPicker: "Harness"
   harnesses: "Harness"

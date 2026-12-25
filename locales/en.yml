@@ -113,6 +113,7 @@ harness:
   runtimeModes: "Runtime mode"
   plan: "Plan"
   planHint: "Turns only read and change nothing."
+  externalAgentsHint: "In every mode, an external agent decides which of its actions to ask about and may edit files or run commands without asking, even in Plan. MiuMiu answers only what it asks, by this mode; the rest never reaches you."
   planChip: "Plan · %{mode}"
   harnessPicker: "Harness"
   harnesses: "Harness"

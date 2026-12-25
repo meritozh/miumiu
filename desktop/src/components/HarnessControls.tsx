@@ -121,6 +121,9 @@ export function ModePicker() {
                 onPress={togglePlan}
               />
             </View>
+            <Text testID="mode-picker-agents" class="text-[11px] text-muted-foreground px-1 pt-2">
+              {t("harness.externalAgentsHint")}
+            </Text>
           </View>
         </Overlay>
       </If>
