@@ -298,6 +298,24 @@ async fn an_agent_that_cannot_be_held_to_plan_does_not_start() {
     }
 }
 
+/// Why an attempt failed whose agent ended its turn with no answer after
+/// one of its requests was refused.
+const REFUSED_UNANSWERED: &str = "the agent ended its turn without an answer after one of its requests was refused";
+
+/// An agent that ends its turn with no answer once the mode refuses one of
+/// its requests fails the attempt, and the reason says a request was
+/// refused (with nothing refused, an empty answer fails it plainly: see
+/// `each_way_an_agent_ends_its_turn_ends_the_attempt`).
+#[tokio::test]
+async fn an_agent_that_quits_once_refused_fails_saying_so() {
+    let rig = Rig::new(Script::answering([]), entry(None));
+    let file = rig.workspace().join("notes.md");
+    rig.agent.then(Prompted::AskUntilRefused(vec![Asking::about("read-1", v1::ToolKind::Read, &[&file]), Asking::about("edit-1", v1::ToolKind::Edit, &[&file])]));
+    let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
+    assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED, "{outcome:?}");
+    assert!(reported.contains(&"allowed read-1".to_owned()) && reported.contains(&"refused edit-1".to_owned()), "{reported:?}");
+}
+
 /// In plan, the agent may read, but whatever else it asks for is refused
 /// once without asking the owner, never as a standing rule. With no option
 /// to refuse once, the request is answered `Cancelled`, which in the
@@ -695,7 +713,8 @@ fn every_message_agy_sent_decodes_as_the_driver_reads_it() {
 /// request carries its tool call in full, with keys of agy's own besides. At
 /// auto-accept-edits both reach the owner. The edit refused once is answered
 /// `deny`, agy reports the call failed and, as in the acceptance, ends its
-/// turn with no answer at all, so the attempt fails. Stopping the attempt
+/// turn with no answer at all, so the attempt fails, saying a request was
+/// refused. Stopping the attempt
 /// while the command waits answers it `Cancelled` before the turn is
 /// cancelled, and agy reports the call failed. At full access the command is
 /// allowed once without asking; what agy reports once allowed was never
@@ -713,7 +732,7 @@ async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
 
     rig.agent.then(Prompted::AskUntilRefused(vec![agy.asking(ASKED_EDIT)]));
     let (outcome, reported) = rig.run(Run { verdicts: vec![Verdict::Reject], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
-    assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == "the agent ended its turn without an answer", "{outcome:?}");
+    assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED, "{outcome:?}");
     let outside = home.join("miumiu-25b-outside.txt");
     let asked: Vec<&String> = reported.iter().filter(|line| line.starts_with("asked")).collect();
     assert_eq!(asked.len(), 1, "{reported:?}");

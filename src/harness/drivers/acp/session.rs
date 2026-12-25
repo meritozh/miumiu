@@ -321,7 +321,7 @@ async fn prompt(
     while let Ok(incoming) = updates.try_recv() {
         turn.take(incoming, events).await?;
     }
-    let (answer, oversized) = (turn.answer, turn.oversized);
+    let (answer, oversized, refused) = (turn.answer, turn.oversized, turn.calls.refused());
     let Some(response) = response else {
         let reason = format!("the agent did not end its turn within {} s of being cancelled", CANCEL_GRACE.as_secs());
         return Ok(match (progress.widened.is_some() || progress.may_write, oversized) {
@@ -339,6 +339,9 @@ async fn prompt(
         return Ok(DriverOutcome::Failed { reason: "the answer exceeds 1 MiB".into() });
     }
     Ok(match response.stop_reason {
+        v1::StopReason::EndTurn if answer.trim().is_empty() && refused => {
+            DriverOutcome::Failed { reason: "the agent ended its turn without an answer after one of its requests was refused".into() }
+        }
         v1::StopReason::EndTurn if answer.trim().is_empty() => DriverOutcome::Failed { reason: "the agent ended its turn without an answer".into() },
         v1::StopReason::EndTurn => DriverOutcome::Answered { text: answer, binding: (attempt.bind)(&session.0) },
         v1::StopReason::Cancelled => DriverOutcome::Cancelled,

@@ -69,7 +69,8 @@ pub enum Commands {
         /// Accept, and accept the same request for the rest of the session.
         #[arg(long, conflicts_with_all = ["decline", "cancel"])]
         for_session: bool,
-        /// Decline: the effect does not run and the turn goes on.
+        /// Decline: the effect does not run and the turn goes on, unless an
+        /// external agent ends it there (agy does).
         #[arg(long, conflicts_with = "cancel")]
         decline: bool,
         /// Decline and stop the turn that asked.

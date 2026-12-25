@@ -100,6 +100,9 @@ pub(super) struct Calls<'a> {
     /// A request was answered `Cancelled` while the turn ran, which
     /// cancels the turn.
     cancels_turn: bool,
+    /// A request was refused while the turn ran: by the mode, or by the
+    /// owner's verdict (declined, or left unanswered past its expiry).
+    refused: bool,
 }
 
 impl<'a> Calls<'a> {
@@ -115,6 +118,7 @@ impl<'a> Calls<'a> {
             asked: 0,
             cancelled: false,
             cancels_turn: false,
+            refused: false,
         }
     }
 
@@ -183,6 +187,7 @@ impl<'a> Calls<'a> {
 
     async fn decide(&mut self, responder: Responder, options: &[v1::PermissionOption], id: &v1::ToolCallId, description: String, allowed: bool, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
         self.cancels_turn |= answer(responder, options, if allowed { Verdict::Allow } else { Verdict::Reject });
+        self.refused |= !allowed;
         let decided = DriverEvent::Decided { id: shown(&id.0), description, allowed };
         events.send(decided).await.context("the host stopped listening")
     }
@@ -200,6 +205,7 @@ impl<'a> Calls<'a> {
     pub(super) fn answer(&mut self, id: &str, verdict: Verdict) {
         if let Some(held) = self.held.remove(id) {
             self.cancels_turn |= answer(held.responder, &held.options, verdict);
+            self.refused |= verdict == Verdict::Reject;
         }
     }
 
@@ -207,6 +213,12 @@ impl<'a> Calls<'a> {
     /// the turn is to be cancelled.
     pub(super) fn cancels_turn(&self) -> bool {
         self.cancels_turn
+    }
+
+    /// Whether a request was refused while the turn ran, which an agent
+    /// may answer by ending its turn at once (agy 1.6.4 does).
+    pub(super) fn refused(&self) -> bool {
+        self.refused
     }
 
     /// Answers every request still held `Cancelled`, as the protocol
