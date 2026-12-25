@@ -102,7 +102,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "limit"] }
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
 
 # Embedded state and agent memory
 mmdb = { workspace = true }
