@@ -6,6 +6,7 @@ use crate::{
     runtime::{
         execution::{ExecutionHandle, ExecutionInput, ExecutionOperation, ExecutionTool},
         graph::{
+            engine::pending_decision,
             model::*,
             runtime_executor::{tool_set_contracts, WorkNodeExecutor},
             GraphEngine, GraphRunRequest, GraphStore, LlmGraphPlanner, ToolContract,
@@ -448,22 +449,6 @@ impl ToolHandler for ChildTool {
         tokio_util::task::AbortOnDropHandle::new(job).await?
     }
 }
-pub(super) fn pending_decision(run: &GraphRun) -> Option<ChildDecision> {
-    let s = run.suspension.as_ref()?;
-    if !matches!(
-        s.reason,
-        GraphSuspensionReason::Approval | GraphSuspensionReason::EffectUnknown
-    ) {
-        return None;
-    }
-    Some(ChildDecision {
-        run_id: run.run_id.clone(),
-        plan_revision: run.active_plan_revision,
-        execution_id: s.execution_id.clone()?,
-        reason: s.reason,
-    })
-}
-
 impl WorkRuntime {
     /// What the round's call `invocation` that drove the graph `run`
     /// returns: the graph's state, once a decision the graph waits for is

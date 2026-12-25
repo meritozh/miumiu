@@ -1633,6 +1633,19 @@ impl AttemptLedger {
         Ok(())
     }
 
+    /// Records that the tool effect `id` of `key` ended with `outcome`, as
+    /// shown by `source` if anything shows it: the one shape a tool's
+    /// receipt has (`action_finished`).
+    pub(crate) fn record_tool_receipt(
+        &self,
+        key: &AttemptKey,
+        id: &str,
+        outcome: crate::tools::types::ToolOutcome,
+        source: Option<mmdb::context::RecordPin>,
+    ) -> Result<()> {
+        self.action_finished(key, id, json!({ "outcome": outcome, "source": source }))
+    }
+
     pub fn action_finished(&self, key: &AttemptKey, id: &str, receipt: Value) -> Result<()> {
         ensure!(!receipt.is_null(), "missing action receipt");
         digest(&receipt)?;

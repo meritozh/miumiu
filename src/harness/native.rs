@@ -260,7 +260,7 @@ impl NativeAttempt {
         outcome: ToolOutcome,
         source: Option<mmdb::context::RecordPin>,
     ) -> Result<()> {
-        self.ledger.action_finished(&self.key, id, json!({ "outcome": outcome, "source": source }))
+        self.ledger.record_tool_receipt(&self.key, id, outcome, source)
     }
 }
 

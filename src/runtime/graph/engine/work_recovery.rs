@@ -3,6 +3,26 @@
 use super::*;
 use crate::runtime::graph::journal::GRAPH_STATE_NAMESPACE;
 
+/// The decision the Work graph `run` waits for from its owner: whether to
+/// approve its approval step, or whether the effect of its node in doubt
+/// happened. None while it waits for neither.
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+pub(crate) fn pending_decision(run: &GraphRun) -> Option<crate::work::ChildDecision> {
+    let s = run.suspension.as_ref()?;
+    if !matches!(
+        s.reason,
+        GraphSuspensionReason::Approval | GraphSuspensionReason::EffectUnknown
+    ) {
+        return None;
+    }
+    Some(crate::work::ChildDecision {
+        run_id: run.run_id.clone(),
+        plan_revision: run.active_plan_revision,
+        execution_id: s.execution_id.clone()?,
+        reason: s.reason,
+    })
+}
+
 /// Retire a parked plan when its owning specification or cycle is withdrawn.
 /// In-flight attempts keep their receipts and are settled by the active driver
 /// or by crash recovery before this function may touch them.

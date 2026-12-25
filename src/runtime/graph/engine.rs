@@ -36,7 +36,7 @@ use crate::runtime::agent_call::CallRecords;
 
 mod context_changes;
 mod work_recovery;
-pub(crate) use work_recovery::{reconcile_work_child, retire_parked_work_child};
+pub(crate) use work_recovery::{pending_decision, reconcile_work_child, retire_parked_work_child};
 
 const MAX_RUN_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
