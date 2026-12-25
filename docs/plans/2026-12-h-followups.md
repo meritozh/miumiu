@@ -147,6 +147,9 @@
   - pass 锁是 `ProjectionRetry` 里的 tokio 互斥锁，只在三个入口取：`retry_projections` 的每一遍、`stop_waiting`、`project_reconciliation`（`refresh_observation`、`control` 与 `restore` 都经它）；它们调用的 `project_owed`、`abandon_owed` 不取（不可重入）。放弃失败时保持转为放弃中，10 分钟后由重试接着收尾，错误经 `internal()` 回 500。
   - 图节点的轮次不是 HTTP 409：节点执行开不了轮次时以 `context_write` 失败（`begin_node_turn`），只有直接调用的工具（`/v1/tools/execute`）回 409。文档照代码写。
   - 按消息 id 撤回是新的 `POST /v1/sessions/{session}/receipts/{message}/withdraw`，挨着回执的路由，不改 `/chat/{session}/cancel`：后者按请求 id，撤回不成时会取消跑着的轮次，「撤回」不该这样。它只撤回还在等的输入（否则 `idle`），并回应输入带着的文字（`inbox::sent` 在撤回清掉之前读出）：桌面端重启之后不知道排着的消息写了什么，撤回要放回输入框只能从这里拿。
+  - 桌面端发消息时自己定消息 id（`crypto.randomUUID()`，原生客户端照旧在缺的时候补一个），视图的 `queued[]` 按它认出这个窗口在发的那条：进行中的标签跟着它的 `waits_for`，别的排队消息显示为可以撤回的一行。不用 `request_started` 带来的请求 id：`nsh test` 的桩收不到流事件，而消息 id 正是主人看得到、按它撤回的那个。
+  - 这个窗口在发的消息排队时，停止按钮照旧走 `cancelTurn`（`/chat/{session}/cancel` 在输入还在等时撤回它），`bridge.cancelTurn` 改为交回 daemon 的 `status`；流上的错误事件可能先于这个回应到达，所以按了停止之后，流的错误等到流结束、知道是不是撤回了再决定提示还是放回文字。
+  - 「进行中的标签」不在 `App.test.tsx` 里测：桩的原生调用一直不返回时，`nsh test` 的每一步都等应用安静下来，等不到；改在 `desktop_mvp.rs` 经原生客户端测（假 daemon 的流一直开着，直到停止），`App.test.tsx` 测卡片、409 与重启后的一行，标签的取法与文字在 `streamEvents.test.ts`、`harnessLabels.test.ts` 里测。
 
 ### 3.5 剩下的与推迟的
 

@@ -31,6 +31,12 @@ interface StubOptions {
    * call's ahead of its parent's; none by default.
    */
   awaitingReconciliation?: Record<string, unknown>[];
+  /** The session's previous turn whose reply waits to be saved (`AwaitingProjection`); none by default. */
+  awaitingProjection?: Record<string, unknown>;
+  /** The session's queued messages its view lists (`QueuedInputView`), sent before the app opened. */
+  queued?: Record<string, unknown>[];
+  /** "Stop waiting" finds the reply already in the conversation (HTTP 409). */
+  replyAlreadyShown?: boolean;
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -75,6 +81,11 @@ function createNativeStubs(opts: StubOptions) {
   const harnessUpdates: Record<string, unknown>[] = [];
   let awaitingReconciliation: Record<string, unknown>[] = [...(opts.awaitingReconciliation ?? [])];
   const reconciliations: Record<string, unknown>[] = [];
+  let awaitingProjection: Record<string, unknown> | null = opts.awaitingProjection ?? null;
+  let queued: Record<string, unknown>[] = [...(opts.queued ?? [])];
+  // The owner's "Try now" and "Stop waiting", each with the key it posted.
+  const projectionActions: { action: string; key: unknown }[] = [];
+  const withdrawals: string[] = [];
   const candidateSelections: Record<string, unknown>[] = [];
   // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
   // harness has no reviewer, so it runs `auto` as approval-required; Claude only reads; this
@@ -259,10 +270,38 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({
         settings: harnessSettings,
         latest,
-        queued: [],
+        queued,
         awaiting_reconciliation: awaitingReconciliation[0] ?? null,
-        awaiting_projection: null,
+        awaiting_projection: awaitingProjection,
       });
+    }
+    // As the daemon answers the owner's exits from a held reply, by the attempt's key.
+    const heldKey = (awaitingProjection?.key ?? null) as Record<string, unknown> | null;
+    const holds = () => heldKey !== null && ["run_id", "attempt_id", "fence"].every((part) => heldKey[part] === body[part]);
+    if (method === "POST" && path === "/v1/harness/attempts/retry-projection") {
+      projectionActions.push({ action: "retry", key: body });
+      if (!holds()) throw new Error("HTTP 404: no reply of this attempt waits to be saved");
+      return JSON.stringify({ key: body });
+    }
+    if (method === "POST" && path === "/v1/harness/attempts/abandon-projection") {
+      projectionActions.push({ action: "abandon", key: body });
+      if (!holds()) throw new Error("HTTP 404: no reply of this attempt waits to be saved");
+      if (opts.replyAlreadyShown) throw new Error("HTTP 409: the reply is already in the conversation");
+      awaitingProjection = null;
+      queued = [];
+      return JSON.stringify({ key: body, outcome: "given_up" });
+    }
+    const withdrawPath = path.match(/^\/v1\/sessions\/[^/]+\/receipts\/([^/]+)\/withdraw$/);
+    if (method === "POST" && withdrawPath) {
+      const messageId = decodeURIComponent(withdrawPath[1]);
+      withdrawals.push(messageId);
+      const waiting = queued.find((q) => (q.receipt as Record<string, unknown>).messageId === messageId);
+      queued = queued.filter((q) => q !== waiting);
+      return JSON.stringify(
+        waiting
+          ? { sessionId: "sess-1", messageId, status: "withdrawn", text: (waiting.text as string | undefined) ?? "" }
+          : { sessionId: "sess-1", messageId, status: "idle", text: null },
+      );
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
       return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
@@ -418,6 +457,8 @@ function createNativeStubs(opts: StubOptions) {
     getHarnessUpdates: () => harnessUpdates,
     getCandidateSelections: () => candidateSelections,
     getReconciliations: () => reconciliations,
+    getProjectionActions: () => projectionActions,
+    getWithdrawals: () => withdrawals,
     /** The request is answered elsewhere (the CLI): it no longer waits. */
     answerElsewhere: (id: string) => {
       waiting = waiting.filter((a) => a.id !== id);
@@ -1132,4 +1173,58 @@ test("on a Chinese system the reconciliation card is in Chinese", async () => {
   for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {
     expect(app.texts()).toContain(text);
   }
+});
+
+// A held reply as src/daemon/harness.rs serializes `awaiting_projection`, and a message queued
+// behind it before the app opened (`queued[]`, with the text the daemon gives back on withdraw).
+const heldReply = {
+  key: { run_id: "run-held", attempt_id: "attempt-1", fence: 2 },
+  failed: 3,
+  allowed: 12,
+  next_try_at_ms: Date.now() + 90_000,
+  tried_at_ms: Date.now() - 5_000,
+  abandoning: false,
+  last_error: "harness run record missing at <path>",
+};
+const queuedBefore = {
+  receipt: { sessionId: "sess-1", messageId: "msg-earlier", requestId: "req-earlier", sequence: 4, kind: "followup", delivery: { phase: "pending" } },
+  waits_for: { kind: "projection", ...heldReply },
+  text: "What about the second file?",
+};
+
+test("a previous reply that waits to be saved shows a card that tries it now or stops waiting by its key", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
+  await app.waitFor("id:projection-card");
+  expect(app.texts()).toContain("The previous reply isn't saved yet");
+  expect(app.texts().some((text) => text.includes("3 of 12 tries failed"))).toBe(true);
+  expect(app.texts()).toContain("Last error: harness run record missing at <path>");
+  expect(app.texts()).toContain("Stop waiting ends that turn without its reply; the waiting message then starts.");
+
+  await app.press("id:projection-retry-now");
+  await app.waitUntil(() => stubs.getProjectionActions().length === 1);
+  expect(app.shows("id:projection-card")).toBe(true);
+  await app.press("id:projection-abandon");
+  await app.waitFor("id:projection-card", { state: "gone" });
+  expect(stubs.getProjectionActions()).toEqual([
+    { action: "retry", key: heldReply.key },
+    { action: "abandon", key: heldReply.key },
+  ]);
+});
+
+test("stopping the wait for a reply already in the conversation says so", async () => {
+  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore], replyAlreadyShown: true });
+  await app.waitFor("id:projection-card");
+  await app.press("id:projection-abandon");
+  await app.waitFor("That reply is already in the conversation.");
+});
+
+test("a message queued before a relaunch shows as a row, and withdrawing it puts its text back", async () => {
+  const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
+  await app.waitFor("id:queued-input");
+  expect(app.texts()).toContain("A message you sent waits to start");
+  expect(app.texts()).toContain("Waiting for the previous reply to be saved");
+  await app.press("id:queued-input-withdraw");
+  await app.waitFor("id:queued-input", { state: "gone" });
+  expect(stubs.getWithdrawals()).toEqual(["msg-earlier"]);
+  expect(app.value("id:composer-input")).toBe("What about the second file?");
 });

@@ -1,10 +1,13 @@
 import type {
   ApprovalView,
   AttemptKey,
+  AwaitingProjection,
   AwaitingReconciliation,
+  QueuedInput,
   SessionHarness,
   SessionHarnessView,
   StreamingToolEntry,
+  WaitsFor,
 } from "./types";
 
 // Decoding of the daemon's stream events into what the app shows: the live "working" rows
@@ -128,4 +131,46 @@ export function waitingForReconciliation(view: SessionHarnessView | null): Await
   return waiting && text(asRecord(waiting.key), "attempt_id") !== null && typeof waiting.child === "boolean"
     ? (waiting as unknown as AwaitingReconciliation)
     : null;
+}
+
+/** The session's turn whose reply waits to be saved while a message waits behind it, when the view names one. */
+export function waitingForProjection(view: SessionHarnessView | null): AwaitingProjection | null {
+  return projectionHold(view?.awaiting_projection);
+}
+
+function projectionHold(data: unknown): AwaitingProjection | null {
+  const hold = asRecord(data);
+  return hold &&
+    text(asRecord(hold.key), "attempt_id") !== null &&
+    typeof hold.failed === "number" &&
+    typeof hold.allowed === "number" &&
+    typeof hold.next_try_at_ms === "number" &&
+    typeof hold.abandoning === "boolean"
+    ? (hold as unknown as AwaitingProjection)
+    : null;
+}
+
+const WAIT_KINDS: readonly string[] = ["earlier_input", "reconciliation", "projection", "running_turn", "open_turn", "turn_slot"];
+
+/** The session's queued messages the view lists, in queue order; one it cannot read is left out. */
+export function queuedInputs(view: SessionHarnessView | null): QueuedInput[] {
+  const listed = Array.isArray(view?.queued) ? (view.queued as unknown[]) : [];
+  return listed.filter((entry): entry is QueuedInput => {
+    const queued = asRecord(entry);
+    const receipt = asRecord(queued?.receipt);
+    const waits = asRecord(queued?.waits_for);
+    const kind = text(waits, "kind");
+    return (
+      text(receipt, "messageId") !== null &&
+      text(receipt, "requestId") !== null &&
+      kind !== null &&
+      WAIT_KINDS.includes(kind) &&
+      (kind !== "projection" || projectionHold(waits) !== null)
+    );
+  });
+}
+
+/** What the message sent with `messageId` waits for while its session's queue holds it; `null` once it is not queued. */
+export function waitOfSent(queue: QueuedInput[], messageId: string | null): WaitsFor | null {
+  return messageId === null ? null : queue.find((queued) => queued.receipt.messageId === messageId)?.waits_for ?? null;
 }

@@ -4,6 +4,7 @@ import type {
   ApprovalList,
   ApprovalResolution,
   AttachmentRef,
+  AttemptKey,
   ReconcileRequest,
   ChatSessionSummary,
   ChatStreamEvent,
@@ -26,11 +27,13 @@ import type {
   SessionPurgePreview,
   SessionPurgeReceipt,
   SessionTopicsResponse,
+  StoppedWaiting,
   SubmitSetupRequest,
   TopicRecord,
   UpdateSettingsRequest,
   UpdateSettingsResponse,
   UpdateTopicRequest,
+  WithdrawnInput,
 } from "./types";
 
 function parseJson<T>(raw: string): T {
@@ -180,6 +183,8 @@ export const bridge = {
     payload: {
       text: string;
       attachments?: AttachmentRef[];
+      /** The id the message is sent with (the daemon makes one up when absent). */
+      messageId?: string;
       inputKind?: string;
       topicId?: string;
       replyToItemId?: string;
@@ -194,8 +199,26 @@ export const bridge = {
     return parseJson(raw);
   },
 
-  async cancelTurn(sessionId: string, requestId?: string | null): Promise<void> {
-    await MiuMiuNative.cancelTurn(sessionId, requestId ?? null);
+  /**
+   * Cancels the request's turn, or withdraws its message while it still waits to start one;
+   * resolves to which (`withdrawn`, `cancelling`, or `idle` once neither applies).
+   */
+  async cancelTurn(sessionId: string, requestId?: string | null): Promise<string | null> {
+    const res = parseJson<{ status?: string }>(await MiuMiuNative.cancelTurn(sessionId, requestId ?? null));
+    return res.status ?? null;
+  },
+
+  /**
+   * Withdraws the session's message `messageId` (the id it was sent with) while it waits to start
+   * a turn, and gives back its text; `idle` once it started or was withdrawn, HTTP 404 when the
+   * session has no such message.
+   */
+  withdrawInput(sessionId: string, messageId: string): Promise<WithdrawnInput> {
+    return api(
+      "POST",
+      `/v1/sessions/${encodeURIComponent(sessionId)}/receipts/${encodeURIComponent(messageId)}/withdraw`,
+      {},
+    );
   },
 
   setChatRoute(payload: {
@@ -264,6 +287,20 @@ export const bridge = {
       interaction_mode: settings.interaction_mode,
     };
     return parseJson<RoutingDecision>(await MiuMiuNative.harnessCandidates(JSON.stringify(selection)));
+  },
+
+  /** Has the held reply of `key` tried now; HTTP 404 once nothing of it waits to be saved. */
+  retryProjection(key: AttemptKey): Promise<{ key: AttemptKey }> {
+    return api("POST", "/v1/harness/attempts/retry-projection", key);
+  },
+
+  /**
+   * Stops waiting for the held reply of `key`: tried once more, saved if that works, else its turn
+   * ends without it. HTTP 404 once nothing of it waits to be saved, 409 when the reply is already
+   * in the conversation.
+   */
+  abandonProjection(key: AttemptKey): Promise<StoppedWaiting> {
+    return api("POST", "/v1/harness/attempts/abandon-projection", key);
   },
 
   /** Records how a turn waiting for reconciliation ended; HTTP 404 once it no longer waits, 409 when refused. */

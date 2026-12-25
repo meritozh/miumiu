@@ -144,6 +144,23 @@ reconcile:
   refused: "Couldn't record this outcome: %{reason}"
   noLongerWaits: "This turn no longer waits for you to say how it ended."
 
+projection:
+  title: "The previous reply isn't saved yet"
+  body: "MiuMiu couldn't save the previous turn's reply into the conversation: %{failed} of %{allowed} tries failed. Next try at %{time}. The next message starts once it's saved."
+  givingUp: "MiuMiu is ending the previous turn without its reply. Next try at %{time}."
+  lastError: "Last error: %{error}"
+  abandonHint: "Stop waiting ends that turn without its reply; the waiting message then starts."
+  retryNow: "Try now"
+  abandon: "Stop waiting"
+  noLongerHeld: "That reply no longer waits: it was saved, or its turn ended."
+  alreadyShown: "That reply is already in the conversation."
+  refused: "Couldn't do that: %{reason}"
+
+queued:
+  title: "A message you sent waits to start"
+  withdraw: "Withdraw"
+  noLongerQueued: "That message no longer waits: it started, or was withdrawn."
+
 topBar:
   showSidebar: "Show sidebar"
   newChat: "New chat"
@@ -189,6 +206,13 @@ chat:
     unnamedTool: "Tool"
     failed: "%{row} (failed)"
     progress: "Status: step %{step}"
+  waiting:
+    earlierInput: "Waiting for an earlier message to start first"
+    reconciliation: "Waiting for you to say how the previous turn ended"
+    projection: "Waiting for the previous reply to be saved"
+    runningTurn: "Waiting for the previous turn to finish"
+    openTurn: "Waiting for another open turn in this session to end"
+    turnSlot: "Waiting for a free turn: MiuMiu runs as many at once as it may"
 
 composer:
   expired: "This session expired, so it can't take new messages."

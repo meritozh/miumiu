@@ -144,6 +144,23 @@ reconcile:
   refused: "没能记下这个结果：%{reason}"
   noLongerWaits: "这一轮已不再等你记下结果。"
 
+projection:
+  title: "上一轮的回答还没写进对话"
+  body: "MiuMiu 没能把上一轮的回答写进对话：已失败 %{failed} 次，最多 %{allowed} 次。下次重试在 %{time}。写进去之后，下一条消息才开始。"
+  givingUp: "MiuMiu 正在结束上一轮，不带它的回答。下次尝试在 %{time}。"
+  lastError: "最近的错误：%{error}"
+  abandonHint: "不等了会结束那一轮，不带它的回答；等着的消息随后开始。"
+  retryNow: "现在重试"
+  abandon: "不等了"
+  noLongerHeld: "那一轮的回答已不在等：已经写进去，或那一轮已结束。"
+  alreadyShown: "那一轮的回答已经在对话里了。"
+  refused: "没能这样做：%{reason}"
+
+queued:
+  title: "你发出的一条消息在等着开始"
+  withdraw: "撤回"
+  noLongerQueued: "这条消息已不在等：它已经开始，或已被撤回。"
+
 topBar:
   showSidebar: "显示侧边栏"
   newChat: "新建对话"
@@ -189,6 +206,13 @@ chat:
     unnamedTool: "工具"
     failed: "%{row}（失败）"
     progress: "状态：第 %{step} 步"
+  waiting:
+    earlierInput: "等前面的消息先开始"
+    reconciliation: "等你说明上一轮最后怎样了"
+    projection: "等上一轮的回答写进对话"
+    runningTurn: "等上一轮跑完"
+    openTurn: "等这个会话里另一轮还开着的结束"
+    turnSlot: "等一个空的轮次：MiuMiu 同时跑的轮次已到上限"
 
 composer:
   expired: "这个会话已过期，不能继续发消息。"

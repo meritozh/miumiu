@@ -1,6 +1,7 @@
 // What the chat says about the harness, in the language the app shows (call these where the
 // text is shown): its requests to the owner, the modes a session's turns run at, and the
-// harnesses routing can choose, and how a turn MiuMiu cannot account for ended.
+// harnesses routing can choose, how a turn MiuMiu cannot account for ended, and what a queued
+// message waits for.
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
 import type {
@@ -11,6 +12,7 @@ import type {
   RoutingDecision,
   RuntimeMode,
   SessionHarness,
+  WaitsFor,
 } from "./types";
 
 /** What a waiting request asks the owner to allow. */
@@ -138,3 +140,21 @@ export function modeNotice(decision: RoutingDecision | null, settings: SessionHa
 export const RECONCILE_OUTCOMES: readonly ReconcileOutcome[] = ["settled", "failed", "cancelled"];
 
 export const reconcileOutcomeLabel = (outcome: ReconcileOutcome): string => t(`reconcile.outcome.${outcome}`);
+
+/** What a message waiting in its session's queue waits for, as the daemon says (`waits_for`). */
+export function waitLabel(waits: WaitsFor): string {
+  switch (waits.kind) {
+    case "earlier_input":
+      return t("chat.waiting.earlierInput");
+    case "reconciliation":
+      return t("chat.waiting.reconciliation");
+    case "projection":
+      return t("chat.waiting.projection");
+    case "running_turn":
+      return t("chat.waiting.runningTurn");
+    case "open_turn":
+      return t("chat.waiting.openTurn");
+    case "turn_slot":
+      return t("chat.waiting.turnSlot");
+  }
+}

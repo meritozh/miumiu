@@ -4,10 +4,13 @@ import {
   approvalResolved,
   harnessView,
   progressed,
+  queuedInputs,
   sameSettings,
   toolEnded,
   toolStarted,
+  waitingForProjection,
   waitingForReconciliation,
+  waitOfSent,
 } from "./streamEvents";
 import type { ApprovalView, SessionHarnessView } from "./types";
 
@@ -129,4 +132,74 @@ test("a session waits for reconciliation on the attempt its view names, whicheve
   }
   expect(waitingForReconciliation({ settings })).toBe(null);
   expect(waitingForReconciliation(null)).toBe(null);
+});
+
+// As src/daemon/harness.rs serializes `awaiting_projection` and `queued` (a receipt in camelCase,
+// what it waits for tagged by `kind`, a projection's fields beside the tag).
+const hold = {
+  key: { run_id: "run-held", attempt_id: "a-1", fence: 1 },
+  failed: 3,
+  allowed: 12,
+  next_try_at_ms: 1_766_000_000_000,
+  tried_at_ms: 1_765_999_990_000,
+  abandoning: false,
+  last_error: "harness run record missing at <path>",
+};
+const receipt = (messageId: string) => ({
+  sessionId: "s1",
+  messageId,
+  requestId: `req-${messageId}`,
+  sequence: 2,
+  kind: "followup",
+  delivery: { phase: "pending" },
+});
+
+test("a session's view names the previous turn whose reply waits to be saved", () => {
+  const settings = { preference: null, runtime_mode: null, interaction_mode: null };
+  expect(waitingForProjection({ settings, awaiting_projection: hold } as unknown as SessionHarnessView)).toEqual(hold);
+  expect(waitingForProjection({ settings, awaiting_projection: null })).toBe(null);
+  expect(waitingForProjection({ settings })).toBe(null);
+  expect(waitingForProjection(null)).toBe(null);
+  for (const malformed of [{ ...hold, key: { run_id: "run-held" } }, { ...hold, failed: "3" }, { ...hold, abandoning: undefined }, hold.key]) {
+    expect(waitingForProjection({ settings, awaiting_projection: malformed } as unknown as SessionHarnessView)).toBe(null);
+  }
+});
+
+test("a session's queued messages are read in queue order, each with what it waits for", () => {
+  const settings = { preference: null, runtime_mode: null, interaction_mode: null };
+  const queued = [
+    { receipt: receipt("msg-next"), waits_for: { kind: "projection", ...hold } },
+    { receipt: receipt("msg-after"), waits_for: { kind: "earlier_input" } },
+    { receipt: receipt("msg-slot"), waits_for: { kind: "turn_slot" } },
+  ];
+  const view = { settings, queued } as unknown as SessionHarnessView;
+  expect(queuedInputs(view).map((q) => [q.receipt.messageId, q.waits_for.kind])).toEqual([
+    ["msg-next", "projection"],
+    ["msg-after", "earlier_input"],
+    ["msg-slot", "turn_slot"],
+  ]);
+  // One it cannot read is left out: no message id, a kind it does not know, a projection without its fields.
+  const malformed = [
+    { receipt: { ...receipt("x"), messageId: "" }, waits_for: { kind: "earlier_input" } },
+    { receipt: receipt("msg-later"), waits_for: { kind: "a_later_reason" } },
+    { receipt: receipt("msg-bare"), waits_for: { kind: "projection" } },
+    "not an input",
+  ];
+  expect(queuedInputs({ settings, queued: [...malformed, queued[1]] } as unknown as SessionHarnessView).map((q) => q.receipt.messageId)).toEqual(["msg-after"]);
+  expect(queuedInputs({ settings })).toEqual([]);
+  expect(queuedInputs(null)).toEqual([]);
+});
+
+test("the message a window streams waits for what its queue entry, named by the id it was sent with, says", () => {
+  const settings = { preference: null, runtime_mode: null, interaction_mode: null };
+  const queued = [
+    { receipt: receipt("msg-earlier"), waits_for: { kind: "projection", ...hold } },
+    { receipt: receipt("msg-sent"), waits_for: { kind: "earlier_input" } },
+  ];
+  const queue = queuedInputs({ settings, queued } as unknown as SessionHarnessView);
+  expect(waitOfSent(queue, "msg-sent")).toEqual({ kind: "earlier_input" });
+  expect(waitOfSent(queue, "msg-earlier")?.kind).toBe("projection");
+  // Its turn started: the queue lists it no more.
+  expect(waitOfSent(queue, "msg-started")).toBe(null);
+  expect(waitOfSent(queue, null)).toBe(null);
 });

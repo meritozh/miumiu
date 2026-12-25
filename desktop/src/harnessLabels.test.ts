@@ -11,8 +11,9 @@ import {
   modeNotice,
   RECONCILE_OUTCOMES,
   reconcileOutcomeLabel,
+  waitLabel,
 } from "./harnessLabels";
-import type { ApprovalView, HarnessCandidate, RoutingDecision, SessionHarness } from "./types";
+import type { ApprovalView, HarnessCandidate, RoutingDecision, SessionHarness, WaitsFor } from "./types";
 
 const attempt = (kind: "command" | "file-change" | "permission"): ApprovalView => ({
   id: "1a2b3c4d5e6f",
@@ -138,6 +139,28 @@ test("a turn waiting for reconciliation ended as completed, failed or cancelled"
   expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["Completed", "Failed", "Cancelled"]);
 });
 
+// Each of what a queued message may wait for, as the daemon tags it (`waits_for`).
+const key = { run_id: "run-held", attempt_id: "a-1", fence: 1 };
+const waits: WaitsFor[] = [
+  { kind: "earlier_input" },
+  { kind: "reconciliation", key },
+  { kind: "projection", key, failed: 1, allowed: 12, next_try_at_ms: 0, abandoning: false },
+  { kind: "running_turn", run_id: "run-held" },
+  { kind: "open_turn" },
+  { kind: "turn_slot" },
+];
+
+test("a queued message says what it waits for", () => {
+  expect(waits.map(waitLabel)).toEqual([
+    "Waiting for an earlier message to start first",
+    "Waiting for you to say how the previous turn ended",
+    "Waiting for the previous reply to be saved",
+    "Waiting for the previous turn to finish",
+    "Waiting for another open turn in this session to end",
+    "Waiting for a free turn: MiuMiu runs as many at once as it may",
+  ]);
+});
+
 // Last: the language stays Chinese until `setLocale(null)` takes effect.
 test("in Chinese a request's labels follow the language", () => {
   setLocale("zh");
@@ -153,6 +176,7 @@ test("in Chinese a request's labels follow the language", () => {
       "codex 无法运行（已停用或不存在），这里的轮次改由 builtin 按「完全访问」运行。",
     );
     expect(RECONCILE_OUTCOMES.map(reconcileOutcomeLabel)).toEqual(["已完成", "已失败", "已取消"]);
+    expect(waitLabel(waits[2])).toBe("等上一轮的回答写进对话");
   } finally {
     setLocale(null);
   }

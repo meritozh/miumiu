@@ -7,10 +7,13 @@ import {
   approvalResolved,
   harnessView,
   progressed,
+  queuedInputs,
   sameSettings,
   toolEnded,
   toolStarted,
+  waitingForProjection,
   waitingForReconciliation,
+  waitOfSent,
 } from "./streamEvents";
 import type {
   AppearanceMode,
@@ -33,6 +36,7 @@ import type {
   ModelSummary,
   ProjectRecord,
   ProviderSummary,
+  QueuedInput,
   ReasoningEffort,
   ReconcileOutcome,
   RouteConfig,
@@ -149,6 +153,8 @@ export const imageDataUrls = signal<Record<string, string | null>>({});
 // Dedicated streaming signals for fine-grained reactivity during token deltas
 export const streamingSessionId = signal<string | null>(null);
 export const activeRequestId = signal<string | null>(null);
+/** The id the streaming message was sent with: the daemon's view names it while it is queued. */
+export const streamingMessageId = signal<string | null>(null);
 export const streamingPromptText = signal("");
 export const streamingAttachments = signal<AttachmentRef[]>([]);
 export const streamingText = signal("");
@@ -199,6 +205,8 @@ export const sessionHarness = signal<SessionHarnessView | null>(null);
 export const harnessDecision = signal<RoutingDecision | null>(null);
 /** Whether the owner's account of the open session's turn is on its way. */
 export const reconciling = signal(false);
+/** Whether the owner's "Try now" or "Stop waiting" for a held reply is on its way. */
+export const projectionActing = signal(false);
 
 // Derived selectors
 export const activeSession = computed<ChatSessionSummary | null>(() => {
@@ -274,6 +282,26 @@ export const activeApprovals = computed(() =>
 
 /** The open session's attempt that waits for the owner to say how it ended. */
 export const awaitingReconciliation = computed(() => waitingForReconciliation(sessionHarness()));
+
+/** The open session's previous turn whose reply waits to be saved, while a message waits behind it. */
+export const awaitingProjection = computed(() => waitingForProjection(sessionHarness()));
+
+/** The open session's messages that wait to start a turn, in queue order. */
+export const sessionQueue = computed(() => queuedInputs(sessionHarness()));
+
+/** What the message this window streams waits for while the open session's queue holds it. */
+export const streamingWait = computed(() =>
+  isStreamingActive() ? waitOfSent(sessionQueue(), streamingMessageId()) : null,
+);
+
+/**
+ * The open session's queued messages this window is not streaming: sent before the app was
+ * relaunched, or from elsewhere (`miumiu chat`). Each shows as a row the owner can withdraw.
+ */
+export const queuedElsewhere = computed(() => {
+  const sent = isStreamingActive() ? streamingMessageId() : null;
+  return sessionQueue().filter((queued) => queued.receipt.messageId !== sent);
+});
 
 /** How many requests wait for the owner, in every session. */
 export const pendingApprovalCount = computed(() => approvals().length);
@@ -410,6 +438,7 @@ function resetStreamingState(): void {
   batch(() => {
     streamingSessionId.set(null);
     activeRequestId.set(null);
+    streamingMessageId.set(null);
     streamingPromptText.set("");
     streamingAttachments.set([]);
     streamingText.set("");
@@ -619,6 +648,60 @@ export async function reconcileAttempt(key: AttemptKey, outcome: ReconcileOutcom
     );
   } finally {
     reconciling.set(false);
+  }
+  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
+}
+
+/**
+ * The owner's exit from the open session's previous turn whose reply waits to be saved (`key`):
+ * `act` sends "Try now" or "Stop waiting", and the session's view is read again either way. The
+ * daemon refuses a reply that no longer waits (404: saved or given up meanwhile), and "Stop
+ * waiting" for a turn that already shows its reply (409).
+ */
+async function actOnHeldReply(act: (key: AttemptKey) => Promise<unknown>, key: AttemptKey): Promise<void> {
+  const sid = activeSessionId();
+  if (!sid || projectionActing()) return;
+  projectionActing.set(true);
+  try {
+    await act(key);
+  } catch (err) {
+    const status = httpStatus(err);
+    showError(
+      status === 404
+        ? t("projection.noLongerHeld")
+        : status === 409
+          ? t("projection.alreadyShown")
+          : t("projection.refused", { reason: refusalReason(err) }),
+    );
+  } finally {
+    projectionActing.set(false);
+  }
+  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
+}
+
+/** "Try now": the held reply of `key` is tried at once (no sooner than five seconds after the last try). */
+export const retryProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.retryProjection(held), key);
+
+/** "Stop waiting": the held reply of `key` is tried once more, and its turn ends without it if that fails. */
+export const abandonProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.abandonProjection(held), key);
+
+/**
+ * Withdraws `queued`, a message of the open session that waits to start a turn: its text comes
+ * back into the composer when the composer is empty (attachments do not). One that no longer
+ * waits (it started, or was withdrawn) is said so.
+ */
+export async function withdrawQueued(queued: QueuedInput): Promise<void> {
+  const sid = activeSessionId();
+  if (!sid) return;
+  try {
+    const withdrawn = await bridge.withdrawInput(sid, queued.receipt.messageId);
+    if (withdrawn.status !== "withdrawn") {
+      showError(t("queued.noLongerQueued"));
+    } else if (withdrawn.text && composerText() === "" && pendingAttachments().length === 0) {
+      composerText.set(withdrawn.text);
+    }
+  } catch (err) {
+    showError(httpStatus(err) === 404 ? t("queued.noLongerQueued") : err);
   }
   if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
 }
@@ -1012,22 +1095,32 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
     case "approval_resolved":
       approvals.update((prev) => approvalResolved(prev, ev.data));
       break;
-    case "error":
-      showError(
-        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? t("errors.streamFailed"),
-      );
+    case "error": {
+      const message =
+        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? t("errors.streamFailed");
+      // Once the owner stopped the message, what the stop did decides at the stream's end.
+      if (stopping) stoppedError = message;
+      else showError(message);
       break;
+    }
   }
 }
 
 // Set once the daemon has accepted the current turn (request_started or replay); until
 // then a failure leaves the user's draft in place.
 let streamAdmitted = false;
+// Set when the owner stops the streaming message: whether that withdrew it before its turn
+// started. A withdrawn message comes back to where it was written, and its stream's end (the
+// daemon's "cancelled before queued input started") is no error.
+let stopping: Promise<boolean> | null = null;
+// The stream's error while a stop is on its way, shown at the stream's end unless it withdrew.
+let stoppedError: string | null = null;
 
 async function runStreamingTurn(
   sid: string,
   text: string,
   attachments: AttachmentRef[],
+  messageId: string,
   beforeStart: () => void,
   run: () => Promise<void>,
   restoreDraft: () => void,
@@ -1038,9 +1131,12 @@ async function runStreamingTurn(
     return;
   }
   streamAdmitted = false;
+  stopping = null;
+  stoppedError = null;
   batch(() => {
     beforeStart();
     streamingSessionId.set(sid);
+    streamingMessageId.set(messageId);
     streamingPromptText.set(text);
     streamingAttachments.set(attachments);
     streamingText.set("");
@@ -1048,11 +1144,17 @@ async function runStreamingTurn(
     streamingTools.set([]);
   });
   startElapsedTicker();
+  let failure: { error: unknown } | null = null;
   try {
-    await run();
-  } catch (err) {
-    if (!streamAdmitted) restoreDraft();
-    showError(err);
+    try {
+      await run();
+    } catch (error) {
+      failure = { error };
+    }
+    const withdrawn = (await stopping) === true;
+    if (withdrawn || (failure && !streamAdmitted)) restoreDraft();
+    if (!withdrawn && failure) showError(failure.error);
+    else if (!withdrawn && stoppedError) showError(stoppedError);
   } finally {
     resetStreamingState();
     if (activeSessionId() === sid) {
@@ -1112,10 +1214,12 @@ export async function sendMessage(): Promise<void> {
   const target = replyTarget();
   if (!sid || activeSessionExpired() || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
 
+  const messageId = crypto.randomUUID();
   await runStreamingTurn(
     sid,
     text,
     attachments,
+    messageId,
     () => {
       composerText.set("");
       pendingAttachments.set([]);
@@ -1125,9 +1229,10 @@ export async function sendMessage(): Promise<void> {
       const payload: {
         text: string;
         attachments: AttachmentRef[];
+        messageId: string;
         topicId?: string;
         replyToItemId?: string;
-      } = { text, attachments };
+      } = { text, attachments, messageId };
       if (target?.topicId) payload.topicId = target.topicId;
       if (target?.replyToItemId) payload.replyToItemId = target.replyToItemId;
       await bridge.sendMessage(sid, payload, handleChatStreamEvent);
@@ -1145,9 +1250,19 @@ export async function sendMessage(): Promise<void> {
   );
 }
 
+/**
+ * Stops the streaming message: cancels its turn, or withdraws it while it still waits in the
+ * session's queue, which puts its text back where it was written.
+ */
 export async function cancelActiveRun(): Promise<void> {
   const sid = streamingSessionId();
-  if (sid) await withErrorToast(() => bridge.cancelTurn(sid, activeRequestId()));
+  if (!sid) return;
+  const cancel = bridge.cancelTurn(sid, activeRequestId());
+  stopping = cancel.then(
+    (status) => status === "withdrawn",
+    () => false,
+  );
+  await withErrorToast(() => cancel);
 }
 
 export function startEditTurn(turn: EnrichedTurn, existingText: string): void {
@@ -1169,10 +1284,12 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
   const attachments =
     userItem?.content.type === "user_message" ? userItem.content.attachments ?? [] : [];
 
+  const messageId = crypto.randomUUID();
   await runStreamingTurn(
     sid,
     nextText,
     attachments,
+    messageId,
     () => {
       cancelEditTurn();
       turns.update((prev) => {
@@ -1182,7 +1299,7 @@ export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
     },
     async () => {
       await bridge.truncateSession(sid, turn.runId);
-      await bridge.sendMessage(sid, { text: nextText, attachments }, handleChatStreamEvent);
+      await bridge.sendMessage(sid, { text: nextText, attachments, messageId }, handleChatStreamEvent);
     },
     () => {
       // The edit failed before admission: reopen the editor with the text. (A failure

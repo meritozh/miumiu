@@ -441,6 +441,58 @@ export interface SessionHarnessView {
    * so later turns are refused until then, and it stays named after them.
    */
   awaiting_reconciliation?: AwaitingReconciliation | null;
+  /** The session's messages that wait to start a turn, in queue order, each with what it waits for. */
+  queued?: QueuedInput[];
+  /**
+   * The session's previous turn whose reply MiuMiu has not yet saved into the conversation, while
+   * a message waits behind it: the session starts nothing until the reply is saved or given up.
+   */
+  awaiting_projection?: AwaitingProjection | null;
+}
+
+/** A turn whose decided reply waits to be saved into the conversation (`AwaitingProjection`). */
+export interface AwaitingProjection {
+  key: AttemptKey;
+  /** How many tries failed, across daemon starts; tries a waiting message or "Try now" hurried do not count. */
+  failed: number;
+  /** How many may fail before the turn ends without its reply. */
+  allowed: number;
+  /** When the next try is due (Unix ms). */
+  next_try_at_ms: number;
+  /** When the last try in this daemon began (Unix ms). */
+  tried_at_ms?: number | null;
+  /** The turn is being ended without its reply. */
+  abandoning: boolean;
+  /** The error the last try failed with, paths and secrets redacted. */
+  last_error?: string | null;
+}
+
+/** What a queued message waits for before its turn starts, as the daemon tells it (`WaitsFor`). */
+export type WaitsFor =
+  | { kind: "earlier_input" }
+  | { kind: "reconciliation"; key: AttemptKey }
+  | ({ kind: "projection" } & AwaitingProjection)
+  | { kind: "running_turn"; run_id: string }
+  | { kind: "open_turn" }
+  | { kind: "turn_slot" };
+
+/** A message that waits to start a turn of its session (`QueuedInputView`). */
+export interface QueuedInput {
+  /** Its receipt (`InputReceipt`): the id it was sent with names it to the daemon. */
+  receipt: { sessionId: string; messageId: string; requestId: string };
+  waits_for: WaitsFor;
+}
+
+/** What withdrawing a queued message by its id did, with the text it carried once withdrawn. */
+export interface WithdrawnInput {
+  status: "withdrawn" | "idle";
+  text?: string | null;
+}
+
+/** How the owner's "Stop waiting" for a held reply ended (`abandon-projection`). */
+export interface StoppedWaiting {
+  key: AttemptKey;
+  outcome: "saved" | "given_up";
 }
 
 /** An attempt that waits in a session for the owner to say how it ended (`AwaitingReconciliation`). */

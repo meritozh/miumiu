@@ -133,6 +133,16 @@ struct MockDaemonState {
     events_harness: Vec<bool>,
     /// The reconciliations `POST /v1/harness/attempts/reconcile` took, decoded as `ReconcileRequest`.
     reconciliations: Vec<ReconcileRequest>,
+    /// The default session's previous turn whose reply waits to be saved, and the messages queued
+    /// behind it: the id each was sent with, and its text.
+    awaiting_projection: Option<AttemptKey>,
+    queued: Vec<(String, String)>,
+    /// "Try now" and "Stop waiting" as the daemon took them: which, and the key decoded as `AttemptKey`.
+    projection_actions: Vec<(&'static str, AttemptKey)>,
+    /// The message ids `POST /v1/sessions/{id}/receipts/{message}/withdraw` took.
+    withdrawals: Vec<String>,
+    /// Ends the stream of a message the chat holds in the queue, once the owner stops it.
+    held_stream: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl MockDaemonState {
@@ -179,6 +189,11 @@ impl MockDaemonState {
             candidate_selections: vec![],
             events_harness: vec![],
             reconciliations: vec![],
+            awaiting_projection: None,
+            queued: vec![],
+            projection_actions: vec![],
+            withdrawals: vec![],
+            held_stream: None,
         }
     }
 
@@ -188,7 +203,18 @@ impl MockDaemonState {
         let latest = self.awaiting_reconciliation.as_ref().map(|_| json!({ "run_id": "run-later", "phase": "blocked" }));
         // The attempt is one of the session's own turns, not a child call's.
         let awaiting = self.awaiting_reconciliation.as_ref().map(|key| json!({ "key": key, "child": false }));
-        json!({ "settings": self.session_harness, "latest": latest, "queued": [], "awaiting_reconciliation": awaiting, "awaiting_projection": null })
+        // As src/daemon/harness.rs serializes a held reply; the queued messages wait for it.
+        let hold = self.awaiting_projection.as_ref().map(|key| json!({
+            "key": key, "failed": 2, "allowed": 12, "next_try_at_ms": 4_102_444_800_000_i64, "tried_at_ms": null,
+            "abandoning": false, "last_error": "harness run record missing at <path>",
+        }));
+        let queued: Vec<Value> = self.queued.iter().enumerate().map(|(at, (message, _))| {
+            let mut waits = hold.clone().unwrap_or_else(|| json!({}));
+            waits["kind"] = json!(if at == 0 && hold.is_some() { "projection" } else { "earlier_input" });
+            let receipt = json!({ "sessionId": "sess-default", "messageId": message, "requestId": format!("req-{message}"), "sequence": at, "kind": "followup", "delivery": { "phase": "pending" } });
+            json!({ "receipt": receipt, "waits_for": waits })
+        }).collect();
+        json!({ "settings": self.session_harness, "latest": latest, "queued": queued, "awaiting_reconciliation": awaiting, "awaiting_projection": hold })
     }
 
     /// Pushes a daemon event to every `/v1/events` subscriber.
@@ -485,6 +511,51 @@ async fn reconcile_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Jso
     Json(reply)
 }
 
+/// As the daemon takes "Try now" and "Stop waiting" for a held reply: the body must be an
+/// `AttemptKey`, 404 when no reply of it waits. Given up, the turn ends and the session waits no more.
+async fn projection_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, action: &'static str, key: AttemptKey) -> Response {
+    let mut s = state.lock().unwrap();
+    s.projection_actions.push((action, key.clone()));
+    if s.awaiting_projection.as_ref() != Some(&key) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "no reply of this attempt waits to be saved" }))).into_response();
+    }
+    if action == "retry" {
+        return Json(json!({ "key": key })).into_response();
+    }
+    s.awaiting_projection = None;
+    Json(json!({ "key": key, "outcome": "given_up" })).into_response()
+}
+
+async fn retry_projection_handler(state: State<Arc<Mutex<MockDaemonState>>>, Json(key): Json<AttemptKey>) -> Response {
+    projection_handler(state, "retry", key).await
+}
+
+async fn abandon_projection_handler(state: State<Arc<Mutex<MockDaemonState>>>, Json(key): Json<AttemptKey>) -> Response {
+    projection_handler(state, "abandon", key).await
+}
+
+/// As the daemon withdraws a queued message by the id it was sent with, giving back its text.
+async fn withdraw_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath((session_id, message)): AxumPath<(String, String)>) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    s.withdrawals.push(message.clone());
+    let at = s.queued.iter().position(|(queued, _)| *queued == message);
+    let text = at.map(|at| s.queued.remove(at).1);
+    let status = if text.is_some() { "withdrawn" } else { "idle" };
+    Json(json!({ "sessionId": session_id, "messageId": message, "status": status, "text": text }))
+}
+
+/// As the daemon's cancel: a message still queued is withdrawn, and its held stream ends.
+async fn chat_cancel_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Json<Value> {
+    let mut s = state.lock().unwrap();
+    let held = s.held_stream.take();
+    let status = if held.is_some() { "withdrawn" } else { "idle" };
+    if let Some(end) = held {
+        s.queued.clear();
+        let _ = end.send(());
+    }
+    Json(json!({ "ok": true, "sessionId": session_id, "status": status }))
+}
+
 async fn set_chat_route_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut s = state.lock().unwrap();
     s.route_updates.push(req.clone());
@@ -542,6 +613,27 @@ async fn chat_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req
     assert!(!prompt.is_empty(), "POST /chat missing message text: {req}");
     let attachments = req.get("attachments").cloned().unwrap_or_else(|| json!([]));
 
+    // A message sent behind a held reply waits in the queue: the daemon's view lists it, and its
+    // stream stays open until the owner stops it, which withdraws it.
+    if prompt.contains("behind the held reply") {
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        {
+            let mut s = state.lock().unwrap();
+            s.chat_requests.push(req.clone());
+            let message = req["messageId"].as_str().expect("the desktop names the message it sends").to_owned();
+            s.queued.push((message, prompt.clone()));
+            s.held_stream = Some(end);
+            let view = s.harness_view();
+            s.push_event(90, json!({ "event": "harness_changed", "value": view }));
+        }
+        let withdrawn = stream::once(async move {
+            let _ = ended.await;
+            Ok::<_, std::convert::Infallible>(Event::default().event("error").data("cancelled before queued input started"))
+        });
+        let mut resp = Sse::new(withdrawn).keep_alive(KeepAlive::default()).into_response();
+        resp.headers_mut().insert("x-miumiu-request-id", axum::http::HeaderValue::from_static("req-held-behind"));
+        return resp;
+    }
     let asked = prompt.contains("needs approval").then(|| command_request("chatasked001", &session_id, "shell · make deploy"));
     let (run_id, reply_text) = {
         let mut s = state.lock().unwrap();
@@ -673,6 +765,10 @@ fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: i
         .route("/v1/sessions/{session_id}/harness", get(session_harness_handler).post(update_session_harness_handler))
         .route("/v1/harness/candidates", post(harness_candidates_handler))
         .route("/v1/harness/attempts/reconcile", post(reconcile_handler))
+        .route("/v1/harness/attempts/retry-projection", post(retry_projection_handler))
+        .route("/v1/harness/attempts/abandon-projection", post(abandon_projection_handler))
+        .route("/v1/sessions/{session_id}/receipts/{message}/withdraw", post(withdraw_handler))
+        .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
         .route("/v1/approvals/{id}", post(answer_approval_handler))
         .layer(middleware::from_fn(verify_daemon_headers))
         .with_state(state.clone());
@@ -1166,4 +1262,45 @@ fn a_turn_waiting_for_reconciliation_is_reconciled_through_the_native_client() {
         reconciled,
         [ReconcileRequest { key, outcome: ReconcileOutcome::Cancelled, evidence: "The deploy log shows it never ran".into() }]
     );
+}
+
+#[test]
+fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native_client() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let key = AttemptKey { run_id: "run-held".into(), attempt_id: "a-1".into(), fence: 2 };
+    let held = key.clone();
+    let mut h = spawn_configured_test_app(false, false, move |s| s.awaiting_projection = Some(held));
+    h.app.wait_for("id:projection-card").unwrap();
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+
+    // A message sent behind the held reply says what it waits for; stopping it withdraws it and
+    // puts its text back, with no error.
+    const SENT: &str = "Then look behind the held reply";
+    h.app.wait_type("id:composer-input", SENT);
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
+    assert!(!h.app.screen().matches("id:queued-input").unwrap(), "the message this window streams shows no queued row");
+    h.app.press("id:stop-btn").unwrap();
+    h.app.wait_until("the withdrawn text is back", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(SENT)).unwrap();
+    assert!(!h.app.screen().shows("cancelled before queued input started"));
+    h.app.clear("id:composer-input").unwrap();
+
+    // A message queued before the app opened shows as a row; withdrawing it brings its text back.
+    {
+        let mut s = h.state.lock().unwrap();
+        s.queued.push(("msg-earlier".into(), "What about the second file?".into()));
+        let view = s.harness_view();
+        s.push_event(91, json!({ "event": "harness_changed", "value": view }));
+    }
+    h.app.wait_for("id:queued-input").unwrap();
+    h.app.press("id:queued-input-withdraw").unwrap();
+    h.app.wait_for_gone("id:queued-input", Duration::from_secs(3)).unwrap();
+    h.app.wait_until("the queued text is back", Duration::from_secs(3), |s| s.input_text("id:composer-input").ok().flatten() == Some("What about the second file?")).unwrap();
+
+    // "Stop waiting" posts the held reply's key, and the card goes.
+    h.app.press("id:projection-abandon").unwrap();
+    h.app.wait_for_gone("id:projection-card", Duration::from_secs(3)).unwrap();
+    let s = h.state.lock().unwrap();
+    assert_eq!(s.projection_actions, [("abandon", key)]);
+    assert_eq!(s.withdrawals, ["msg-earlier".to_owned()]);
 }

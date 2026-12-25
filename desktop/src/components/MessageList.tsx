@@ -30,6 +30,7 @@ import {
   streamingReasoning,
   streamingText,
   streamingTools,
+  streamingWait,
   submitEditTurn,
   toggleWorkedRun,
   topicById,
@@ -52,7 +53,10 @@ import {
   FileDocIcon,
   ForkIcon,
 } from "./Icons";
+import { waitLabel } from "../harnessLabels";
 import { ApprovalCards } from "./ApprovalCards";
+import { ProjectionCard } from "./ProjectionCard";
+import { QueuedInputs } from "./QueuedInputs";
 import { ReconcileCard } from "./ReconcileCard";
 import { accentBlue, Button, IconButton } from "./ui";
 
@@ -511,6 +515,11 @@ function TurnRow(props: { turn: EnrichedTurn }) {
 
 function LiveStreamingTurn() {
   const detailsExpanded = signal(false);
+  // While the session's queue holds the message, the label says what it waits for.
+  const label = () => {
+    const waits = streamingWait();
+    return waits ? waitLabel(waits) : t("chat.streaming.working", { duration: formatSeconds(streamingElapsedSec()) });
+  };
   return (
     <If when={isStreamingActive()}>
       <View class="gap-4">
@@ -523,7 +532,7 @@ function LiveStreamingTurn() {
         <View class="items-start gap-2.5 w-full">
           <WorkedSection
             toggleTestID="worked-streaming-toggle"
-            label={t("chat.streaming.working", { duration: formatSeconds(streamingElapsedSec()) })}
+            label={label()}
             expanded={detailsExpanded()}
             onToggle={() => detailsExpanded.update((v) => !v)}
           >
@@ -612,8 +621,10 @@ export function MessageList() {
           </Each>
 
           <LiveStreamingTurn />
+          <QueuedInputs />
           <ApprovalCards />
           <ReconcileCard />
+          <ProjectionCard />
         </If>
       </View>
     </Scroll>
