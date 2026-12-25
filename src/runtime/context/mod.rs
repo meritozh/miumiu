@@ -75,6 +75,10 @@ pub struct ContextCoordinator {
     shadow_planner: AtomicBool,
     dispatch_generation: OperationId,
     blocking: Arc<crate::runtime::blocking::BlockingTasks>,
+    /// How many of the next closes of an ended run's turn fail, as a store
+    /// that cannot write them would (`close_ended_turn`).
+    #[cfg(test)]
+    failing_closes: std::sync::atomic::AtomicUsize,
 }
 
 impl ContextCoordinator {
@@ -110,6 +114,8 @@ impl ContextCoordinator {
             shadow_planner: AtomicBool::new(false),
             dispatch_generation: OperationId::new(),
             blocking: Arc::default(),
+            #[cfg(test)]
+            failing_closes: Default::default(),
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)

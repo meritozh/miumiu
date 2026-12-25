@@ -13,8 +13,8 @@
 //! an input waits behind its turn (`hurry`): a session holds one open turn
 //! at a time, so its next message starts only once that turn closes. The
 //! owner may also have it tried now, or stop waiting for it
-//! (`stop_waiting`), which ends its turn without the outcome when one more
-//! try fails.
+//! (`stop_waiting`), which ends its turn without the outcome when it is
+//! already being given up, or when one more try fails.
 use super::{
     coordinator::AttemptCoordinator,
     ledger::{AttemptKey, TurnWithdrawn},
@@ -86,10 +86,12 @@ struct Retry {
 /// Where the retry of one projection is.
 #[derive(Clone)]
 enum Stage {
-    /// Projecting the outcome.
+    /// Projecting the outcome, or only closing the turn once a try brought
+    /// the outcome in and its close failed.
     Projecting,
     /// Ending the run without its outcome, for this reason, after a try to
-    /// do so that failed.
+    /// do so that failed. Only an outcome still owed to its run gets here: a
+    /// try that got past the acknowledgement leaves nothing to give up.
     Abandoning { reason: String },
 }
 
@@ -101,6 +103,13 @@ struct Due {
     scheduled: Instant,
     /// The try is its schedule's, not a hurried one.
     on_schedule: bool,
+}
+
+/// A held projection as the owner's stop reads it.
+struct Held {
+    failed: u32,
+    scheduled: Instant,
+    stage: Stage,
 }
 
 /// What a try that failed leaves to the next one.
@@ -208,10 +217,11 @@ impl ProjectionRetry {
         held
     }
 
-    /// How many tries of the projection held for exactly `key` failed;
-    /// `None` when none is held for it.
-    fn failed_of(&self, key: &AttemptKey) -> Option<u32> {
-        self.due.lock().unwrap().get(&key.attempt_id).filter(|r| r.key == *key).map(|r| r.failed)
+    /// The projection held for exactly `key`; `None` when none is held for
+    /// it.
+    fn held(&self, key: &AttemptKey) -> Option<Held> {
+        let due = self.due.lock().unwrap();
+        due.get(&key.attempt_id).filter(|r| r.key == *key).map(|r| Held { failed: r.failed, scheduled: r.scheduled, stage: r.stage.clone() })
     }
 
     /// Waits out a pass under way, and keeps the next from starting until
@@ -336,35 +346,45 @@ impl AttemptCoordinator {
     /// `hurry_projection` does, when it holds it: the owner asks for it.
     /// Returns whether it holds it.
     pub(crate) fn hurry_held_projection(&self, key: &AttemptKey, now: Instant) -> bool {
-        self.projections.failed_of(key).is_some() && self.projections.hurry(&key.run_id, now)
+        self.projections.held(key).is_some() && self.projections.hurry(&key.run_id, now)
     }
 
     /// The owner stops waiting for the outcome of exactly `key`, which the
     /// projection retry holds; `None` when it holds none for `key`. Its turn
     /// had already closed with the outcome: what is left of the projection
-    /// is finished, and nothing is given up. Otherwise the outcome is tried
-    /// once more (a try that does not count) and, only if that fails, its run
-    /// ends without it, failed, for "the owner stopped waiting for it" and
-    /// the error that try failed with as `shown` words an error for the
-    /// owner. It waits for a pass under way and runs before the next. A run
-    /// it cannot end, the retry goes on ending at its next try, as one it
-    /// gave up itself; the error reaches the caller.
+    /// is finished, and nothing is given up. A run the retry is already
+    /// giving up is given up, for the reason it was being given up for,
+    /// without trying the outcome again. Otherwise the outcome is tried once
+    /// more (a try that does not count): one that brings the outcome in is
+    /// kept, its turn's close tried again if that failed; only one that
+    /// fails before that ends the run without it, failed, for "the owner
+    /// stopped waiting for it" and the error that try failed with as `shown`
+    /// words an error for the owner. It waits for a pass under way and runs
+    /// before the next. A run it cannot end, or a turn it cannot close, the
+    /// retry takes up again at its next try; the error reaches the caller.
     pub(crate) async fn stop_waiting(&self, key: &AttemptKey, shown: impl Fn(&str) -> String) -> Result<Option<StoppedWaiting>> {
         let _pass = self.projections.pass().await;
-        let Some(failed) = self.projections.failed_of(key) else { return Ok(None) };
+        let Some(held) = self.projections.held(key) else { return Ok(None) };
         if self.turn_closed(key).await? {
-            self.end_held(key, OWNER_STOPPED, failed).await?;
+            self.end_held(key, OWNER_STOPPED, held.failed).await?;
             return Ok(Some(StoppedWaiting::AlreadyShown));
         }
-        let error = match self.project_owed(key).await {
-            Ok(()) => {
-                self.projections.settle(key, None, Instant::now());
-                return Ok(Some(StoppedWaiting::Saved));
+        let reason = match &held.stage {
+            Stage::Abandoning { reason } => reason.clone(),
+            Stage::Projecting => {
+                let Err(error) = self.project_owed(key).await else {
+                    self.projections.settle(key, None, Instant::now());
+                    return Ok(Some(StoppedWaiting::Saved));
+                };
+                if self.ledger().owed_projection(key)?.is_none() {
+                    tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "a saved outcome's turn did not close; closing it again");
+                    self.close_held(key, &held).await?;
+                    return Ok(Some(StoppedWaiting::Saved));
+                }
+                format!("{OWNER_STOPPED} (last error: {})", shown(&format!("{error:#}")))
             }
-            Err(error) => format!("{error:#}"),
         };
-        let reason = format!("{OWNER_STOPPED} (last error: {})", shown(&error));
-        Ok(Some(if self.end_held(key, &reason, failed).await? { StoppedWaiting::GivenUp } else { StoppedWaiting::AlreadyShown }))
+        Ok(Some(if self.end_held(key, &reason, held.failed).await? { StoppedWaiting::GivenUp } else { StoppedWaiting::AlreadyShown }))
     }
 
     /// Whether the turn of `key`'s run has closed.
@@ -389,6 +409,21 @@ impl AttemptCoordinator {
         });
         self.projections.settle(key, next, now);
         ended
+    }
+
+    /// Closes the turn of the held `key`, whose outcome its run already
+    /// has, and lets the retry go of it. One it cannot close it goes on
+    /// closing at its next try, the schedule as it was.
+    async fn close_held(&self, key: &AttemptKey, held: &Held) -> Result<()> {
+        let closed = self.project_owed(key).await;
+        let next = closed.as_ref().err().map(|error| Next {
+            scheduled: held.scheduled,
+            failed: held.failed,
+            stage: Stage::Projecting,
+            error: format!("{error:#}"),
+        });
+        self.projections.settle(key, next, Instant::now());
+        closed
     }
 
     /// What the projection retry holds of run `run_id`'s outcome once an
@@ -434,8 +469,10 @@ impl AttemptCoordinator {
     /// Tries one projection, and returns what its next try needs while it is
     /// still held. A projection that can never be made, or whose `TRIES`th
     /// try on schedule failed, ends its run without the outcome, unless its
-    /// turn already closed with it (`abandon_owed`). A hurried try that
-    /// fails counts for nothing and leaves the schedule as it was.
+    /// turn already closed with it (`abandon_owed`); one whose try got past
+    /// the acknowledgement keeps its outcome, and only its turn's close is
+    /// tried again. A hurried try that fails counts for nothing and leaves
+    /// the schedule as it was.
     async fn retry_once(&self, due: &Due, now: Instant) -> Option<Next> {
         let key = &due.key;
         let (failed, reason) = match &due.stage {
@@ -450,7 +487,7 @@ impl AttemptCoordinator {
                 }
                 Err(error) => {
                     let (failed, error) = (self.note_failure(key, due.failed), format!("{error:#}"));
-                    if failed < TRIES {
+                    if failed < TRIES || !self.known_owed(key) {
                         tracing::warn!(attempt_id = %key.attempt_id, failed, %error, "harness projection failed; retrying");
                         return Some(Next { scheduled: now + backoff(failed), failed, stage: Stage::Projecting, error });
                     }
@@ -490,6 +527,17 @@ impl AttemptCoordinator {
         }
     }
 
+    /// Whether the ledger reads that the harness still owes the run of `key`
+    /// its outcome: one whose try got past the acknowledgement has nothing
+    /// left to give up, only its turn's close. Not while the ledger cannot
+    /// be read, so nothing is given up then.
+    fn known_owed(&self, key: &AttemptKey) -> bool {
+        self.ledger().owed_projection(key).unwrap_or_else(|error| {
+            tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not read whether a projection is still owed");
+            None
+        }).is_some()
+    }
+
     /// Projects the outcome of `key` and ends its turn, while its run is the
     /// harness's to end; one already projected only has its turn closed.
     async fn project_owed(&self, key: &AttemptKey) -> Result<()> {
@@ -502,8 +550,11 @@ impl AttemptCoordinator {
     /// Ends the run of `key` without its outcome, for `reason`, while the
     /// harness still owes the run that outcome; one whose run already ended
     /// (this ended it, and only the close failed) only has its turn closed.
-    /// Returns whether the run was given up: not one whose turn had already
-    /// closed with the outcome, whose run keeps it (`abandon_projection`).
+    /// Nothing else comes here with nothing owed: a try to project that got
+    /// past the acknowledgement leaves its outcome to its run, and only the
+    /// close to try again (`retry_once`, `stop_waiting`). Returns whether the
+    /// run was given up: not one whose turn had already closed with the
+    /// outcome, whose run keeps it (`abandon_projection`).
     async fn abandon_owed(&self, key: &AttemptKey, reason: &str) -> Result<bool> {
         let Some(attempt) = self.ledger().owed_projection(key)? else { return self.project_owed(key).await.map(|()| true) };
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;

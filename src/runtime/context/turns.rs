@@ -359,6 +359,8 @@ impl ContextCoordinator {
         let elapsed_ms = record
             .as_ref()
             .and_then(|r| r.completed_at_ts.map(|end| end.saturating_sub(r.started_at_ts)));
+        #[cfg(test)]
+        anyhow::ensure!(!self.take_failing_close(), "the turn's close could not be written");
         // Its records already present the turn; the close adds only the outcome.
         self.close_turn(&run, turn_outcome(status, error.as_deref(), None, elapsed_ms)?, None)
             .await?;
@@ -368,6 +370,21 @@ impl ContextCoordinator {
             .unwrap_or_else(|| chrono::Utc::now().timestamp_millis().max(0) as u64);
         self.announce_turn_end(session, run_id, status, completed_at_ts, error);
         Ok(true)
+    }
+
+    /// Has the next `closes` closes of an ended run's turn fail, as a store
+    /// that cannot write them would (`close_ended_turn`).
+    #[cfg(test)]
+    pub(crate) fn fail_next_closes(&self, closes: usize) {
+        self.failing_closes.store(closes, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this close of an ended run's turn is to fail
+    /// (`fail_next_closes`).
+    #[cfg(test)]
+    fn take_failing_close(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.failing_closes.try_update(SeqCst, SeqCst, |closes| closes.checked_sub(1)).is_ok()
     }
 
     /// Tells the session's watchers that the turn of `run_id` ended outside
