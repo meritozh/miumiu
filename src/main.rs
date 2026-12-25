@@ -1,7 +1,6 @@
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -202,7 +201,7 @@ async fn run_chat(
             daemon_client::ChatResponse::Stream { events, .. } => {
                 // Nothing reads stdin after this turn, so it is not asked on:
                 // a read left waiting would hold the exit until Enter.
-                if print_turn_until_done(&client, &session_id, events, None).await? == TurnEnd::Cancelled {
+                if print_turn_until_done(&client, &session_id, &submission.message_id, events, None).await? == TurnEnd::Cancelled {
                     exit_interrupted();
                 }
             }
@@ -280,7 +279,7 @@ async fn run_chat(
         submission.reply_to_item_id = reply_to_override.take();
         match client.submit_chat(&session_id, &submission).await? {
             daemon_client::ChatResponse::Stream { events, .. } => {
-                print_turn_until_done(&client, &session_id, events, terminal.then_some(&mut stdin)).await?;
+                print_turn_until_done(&client, &session_id, &submission.message_id, events, terminal.then_some(&mut stdin)).await?;
             }
             daemon_client::ChatResponse::Existing(_) => {
                 anyhow::bail!("unexpected replay receipt for new chat turn");
@@ -767,17 +766,21 @@ fn exit_interrupted() -> ! {
     std::process::exit(130);
 }
 
-/// Prints one streamed turn, asking on `terminal` about each approval the turn
-/// waits on. The first Ctrl-C asks the daemon to cancel the turn and keeps
-/// printing until it ends; a second one stops waiting and exits.
+/// Prints one streamed turn, the message `message_id` began, asking on
+/// `terminal` about each approval the turn waits on; until the turn begins,
+/// it says what the message waits for in its session's queue. The first
+/// Ctrl-C asks the daemon to cancel the turn (or withdraw the message) and
+/// keeps printing until it ends; a second one stops waiting and exits.
 async fn print_turn_until_done(
     client: &daemon_client::DaemonClient,
     session_id: &str,
+    message_id: &str,
     events: daemon_client::OwnedAgentEvents,
     terminal: Option<&mut StdinLines>,
 ) -> Result<TurnEnd> {
     let prompt = ApprovalPrompt { client, terminal, flush_terminal: flush_stdin, waiting: VecDeque::new(), cancelled: false };
-    let output = print_daemon_agent_output(events, prompt);
+    let queue = QueueWatch::new(client, session_id, message_id);
+    let output = print_daemon_agent_output(events, prompt, queue);
     tokio::pin!(output);
     tokio::select! {
         result = &mut output => return result,
@@ -805,6 +808,7 @@ async fn print_turn_until_done(
 async fn print_daemon_agent_output(
     mut events: daemon_client::OwnedAgentEvents,
     mut prompt: ApprovalPrompt<'_, BufReader<tokio::io::Stdin>>,
+    mut queue: QueueWatch<'_>,
 ) -> Result<TurnEnd> {
     loop {
         let event = tokio::select! {
@@ -813,9 +817,19 @@ async fn print_daemon_agent_output(
                 prompt.answer(line?).await;
                 continue;
             }
+            line = queue.next_line() => {
+                eprintln!("{line}");
+                continue;
+            }
         };
         let Some(event) = event else { break };
-        match event.map_err(anyhow::Error::msg)? {
+        let event = event.map_err(anyhow::Error::msg)?;
+        // The session's approvals reach its streams before the message's
+        // turn begins; any other event is the turn's, and it no longer waits.
+        if !matches!(event, AgentEvent::ApprovalRequested { .. } | AgentEvent::ApprovalResolved { .. }) {
+            queue.stop();
+        }
+        match event {
             AgentEvent::TextDelta { delta } => {
                 print!("{delta}");
                 io::stdout().flush()?;
@@ -844,6 +858,93 @@ async fn print_daemon_agent_output(
 }
 
 type StdinLines = tokio::io::Lines<BufReader<tokio::io::Stdin>>;
+
+/// Says on the terminal what a submitted message waits for while its
+/// session's queue holds it, as the daemon's view of the session tells it
+/// (`wait_line`): it reads the view two seconds after the submission, then
+/// every ten, and gives a line whenever it says something new, until the
+/// message is no longer queued or an event of its turn arrives (the
+/// session's approvals, which its stream carries meanwhile, are not).
+struct QueueWatch<'a> {
+    client: &'a daemon_client::DaemonClient,
+    session_id: &'a str,
+    message_id: &'a str,
+    /// When the view is read next; `None` once the message no longer waits.
+    next: Option<tokio::time::Instant>,
+    shown: Option<String>,
+}
+
+impl<'a> QueueWatch<'a> {
+    const FIRST: Duration = Duration::from_secs(2);
+    const EVERY: Duration = Duration::from_secs(10);
+
+    fn new(client: &'a daemon_client::DaemonClient, session_id: &'a str, message_id: &'a str) -> Self {
+        Self { client, session_id, message_id, next: Some(tokio::time::Instant::now() + Self::FIRST), shown: None }
+    }
+
+    /// The next line to give, once there is a new one. A view that cannot
+    /// be read is read again at the next time.
+    async fn next_line(&mut self) -> String {
+        loop {
+            let Some(at) = self.next else { return std::future::pending().await };
+            tokio::time::sleep_until(at).await;
+            self.next = Some(at + Self::EVERY);
+            let Ok(view) = self.client.session_harness(self.session_id).await else { continue };
+            let Some(line) = wait_line(&view, self.message_id) else {
+                self.stop();
+                continue;
+            };
+            if self.shown.as_ref() != Some(&line) {
+                self.shown = Some(line.clone());
+                return line;
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.next = None;
+    }
+}
+
+/// The line that says what the message `message_id` waits for, as the
+/// daemon's view of its session tells it (`waits_for`); `None` once the
+/// view lists it as queued no more.
+fn wait_line(view: &miumiu::daemon::harness::SessionHarnessView, message_id: &str) -> Option<String> {
+    use miumiu::daemon::harness::WaitsFor;
+    let queued = view.queued.iter().find(|q| q.receipt.message_id == message_id)?;
+    let why = match &queued.waits_for {
+        WaitsFor::EarlierInput => "an earlier message in this session starts first".to_owned(),
+        WaitsFor::Reconciliation { key } => format!(
+            "the previous turn waits for you to say how its attempt {} of run {} ended (the desktop app, or `miumiu harness control … reconcile`)",
+            key.attempt_id, key.run_id
+        ),
+        WaitsFor::Projection(hold) if hold.abandoning => {
+            format!("the previous turn is being ended without its reply, which could not be saved; next try at {}", clock(hold.next_try_at_ms))
+        }
+        WaitsFor::Projection(hold) => {
+            let mut why = format!(
+                "the previous turn's reply is not saved into the conversation yet ({} of {} tries failed, next try at {})",
+                hold.failed,
+                hold.allowed,
+                clock(hold.next_try_at_ms)
+            );
+            if let Some(error) = &hold.last_error {
+                why = format!("{why}: {}", terminal_safe_bounded(error, 512));
+            }
+            why
+        }
+        WaitsFor::RunningTurn { .. } => "the previous turn is still running".to_owned(),
+        WaitsFor::TurnSlot => "a free turn: the daemon runs as many turns at once as it may".to_owned(),
+    };
+    Some(format!("[waiting: {why}; Ctrl-C withdraws this message]"))
+}
+
+/// The local time of day at `ms` (Unix ms).
+fn clock(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|at| at.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "an unknown time".to_owned())
+}
 
 /// Drops what was typed on standard input that nothing has read yet. Input
 /// that is no terminal has nothing to drop (`ENOTTY`, ignored).
@@ -975,6 +1076,44 @@ fn approval_answer(answer: &str, source: &ApprovalSource) -> Option<ApprovalDeci
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The waiting line renders what the daemon's view says a queued
+    /// message waits for: the unsaved reply of the turn before it, with the
+    /// tries, the next try and the last error made safe for the terminal,
+    /// or the turn waiting for reconciliation; nothing once the view does
+    /// not list the message (another session's view, or nothing queued).
+    #[test]
+    fn a_waiting_message_says_what_it_waits_for() {
+        let key = json!({ "run_id": "run-held", "attempt_id": "attempt-1", "fence": 1 });
+        let receipt = |message: &str| json!({
+            "sessionId": "s", "messageId": message, "requestId": "r", "sequence": 2, "kind": "followup", "delivery": { "phase": "pending" }
+        });
+        let hold = json!({
+            "key": key, "failed": 3, "allowed": 12, "next_try_at_ms": 1_766_000_000_000_i64, "tried_at_ms": 1_765_999_990_000_i64,
+            "abandoning": false, "last_error": "harness run record missing\nat <path>"
+        });
+        let view = |queued: Value| -> miumiu::daemon::harness::SessionHarnessView {
+            serde_json::from_value(json!({ "settings": {}, "latest": null, "queued": queued })).unwrap()
+        };
+        let mut waits = hold.clone();
+        waits["kind"] = json!("projection");
+        let held = view(json!([{ "receipt": receipt("msg-next"), "waits_for": waits }, { "receipt": receipt("msg-after"), "waits_for": { "kind": "earlier_input" } }]));
+        assert_eq!(
+            wait_line(&held, "msg-next").unwrap(),
+            format!(
+                "[waiting: the previous turn's reply is not saved into the conversation yet (3 of 12 tries failed, next try at {}): harness run record missing\\nat <path>; Ctrl-C withdraws this message]",
+                clock(1_766_000_000_000)
+            )
+        );
+        assert_eq!(wait_line(&held, "msg-after").unwrap(), "[waiting: an earlier message in this session starts first; Ctrl-C withdraws this message]");
+
+        let reconciling = view(json!([{ "receipt": receipt("msg-next"), "waits_for": { "kind": "reconciliation", "key": key } }]));
+        let line = wait_line(&reconciling, "msg-next").unwrap();
+        assert!(line.starts_with("[waiting: the previous turn waits for you to say how its attempt attempt-1 of run run-held ended"), "{line}");
+
+        assert_eq!(wait_line(&held, "msg-elsewhere"), None, "another message, or another session's view");
+        assert_eq!(wait_line(&view(json!([])), "msg-next"), None, "nothing queued");
+    }
 
     /// A typed answer gives the decision it names, in either case and with
     /// spaces around it; a graph's approval step takes only yes or no, and
