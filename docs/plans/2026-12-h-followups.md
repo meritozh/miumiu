@@ -205,6 +205,7 @@
   - 写任何东西之前，辅助除了照上面核对尝试与 `ends`，还核对账本的 `Reconcile` 会拒绝的：截断之后的证据不为空、actor 与拼出的命令 id 是合法的标识（`bounded_id`）。否则结果写下了、命令随后被拒。截断用 `ledger/mod.rs` 里 `MAX_EVIDENCE_BYTES` 旁边的 `bounded_evidence`，常量不再对账本以外可见。
   - 命令 id 照 §1 第 2 条改成 `{actor}-{attempt_id}-{control_revision}`，对照 `control_preflight` 核实过：回执按 `cmd/{run 的哈希}/{命令 id 的哈希}` 记，同一个 id 再发时摘要相同就交回记下的回执、不同就报 `idempotency_conflict`；被接受的 Reconcile 让尝试终止、不再在 `awaiting_reconciliation` 里，第二遍不会再为它发；旧写法的 id 与新写法的不会撞上。`desktop/`、`docs/` 里没有读 `recovery-` 前缀的地方。
   - `reconcile_parent` 先给每个动作记花费，再交给辅助写全部结果；以前是每个动作记花费、写结果交替进行。两者都幂等，任何一处中断，下次启动得到的结局都一样。
+  - Work 工具名的唯一来源是 `src/work/graphs.rs` 的自由函数 `tool_name(mode)`（旁边是 `is_graph_tool(name)`），不是上面举例的 `WorkOrchestration::tool_name()`：`WorkOrchestration` 定义在 `miumiu-core`，`src/work` 里给不了它固有方法，而工具名只有 Work 用，不进核心 crate；`src/work/model.rs` 的 `orchestration_compiled(mode)` 是同样的写法。`graph_guidance` 在没有活着的图时的那句也用它拼出两个名字，文字不变。`work_report`、`work_request_input` 与聊天的 `delegate` 工具（`src/tools/implementations/delegate_tool.rs`）不在这一步。`graph_call_result` 今天只有 `graphs.rs` 里的建图与续跑调用，留为私有，F5 需要时再放宽。
 
 ### 4.5 剩下的与推迟的
 

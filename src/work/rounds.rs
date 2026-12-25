@@ -233,10 +233,8 @@ impl WorkRuntime {
                 use crate::tools::types::ToolOutcome;
                 unknown |= call.outcome.is_none_or(|o| o == ToolOutcome::EffectUnknown);
                 if call.outcome == Some(ToolOutcome::Succeeded)
-                    && matches!(
-                        call.name.as_str(),
-                        "work_report" | "work_request_input" | "work_graph" | "delegate"
-                    )
+                    && (matches!(call.name.as_str(), "work_report" | "work_request_input")
+                        || super::graphs::is_graph_tool(&call.name))
                 {
                     if let Some(report) = &report {
                         report_succeeded |= self.context.matches_receipt(

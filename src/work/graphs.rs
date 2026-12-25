@@ -78,9 +78,8 @@ pub(super) fn tools(
         {
             continue;
         }
-        let (name, desc, variants, op) = match mode {
+        let (desc, variants, op) = match mode {
             WorkOrchestration::Delegate => (
-                "delegate",
                 "Delegate one task in this work's environment. List only necessary tools. Use resume_child only for a previously created execution.",
                 vec![json!({
                     "type":"object", "properties":{"task":{"type":"string"},"tools":list},
@@ -89,7 +88,6 @@ pub(super) fn tools(
                 ExecutionOperation::Delegate,
             ),
             WorkOrchestration::Graph => (
-                "work_graph",
                 "Run ordered steps in this work's environment, or give the planner a goal and allowed tools. An approval step gates the next action. Resume an existing graph using its child ID.",
                 vec![
                     json!({"type":"object","properties":{"tools":list,"steps":{"type":"array","items":{"anyOf":steps},"maxItems":32}},"required":["tools","steps"],"additionalProperties":false}),
@@ -107,7 +105,7 @@ pub(super) fn tools(
         });
         result.push(ExecutionTool::work(
             super::tools::tool(
-                name,
+                tool_name(mode),
                 desc,
                 mode.feature(),
                 schema,
@@ -119,6 +117,29 @@ pub(super) fn tools(
     }
     result
 }
+
+/// The name of the tool a round runs `mode`'s child graph with: the one
+/// place the Work graph tools are named.
+fn tool_name(mode: WorkOrchestration) -> &'static str {
+    match mode {
+        WorkOrchestration::Graph => "work_graph",
+        WorkOrchestration::Delegate => "delegate",
+    }
+}
+
+/// Whether `name` is the name of a Work graph tool (`tool_name`).
+pub(super) fn is_graph_tool(name: &str) -> bool {
+    [WorkOrchestration::Graph, WorkOrchestration::Delegate]
+        .into_iter()
+        .any(|mode| tool_name(mode) == name)
+}
+
+/// The id of the graph the call `invocation` of the round run `run_id`
+/// creates.
+fn child_graph_id(run_id: &str, invocation: &str) -> anyhow::Result<String> {
+    Ok(format!("wg-{}", super::runtime::digest(&(run_id, invocation))?))
+}
+
 #[derive(Clone)]
 struct ChildTool {
     runtime: Arc<WorkRuntime>,
@@ -238,10 +259,7 @@ impl ChildTool {
         if let Some(resume) = &req.resume_child {
             return self.resume(resume, root, ctx, invocation).await;
         }
-        let id = format!(
-            "wg-{}",
-            super::runtime::digest(&(&self.input.run.run_id, invocation))?
-        );
+        let id = child_graph_id(&self.input.run.run_id, invocation)?;
         let at = driving_attempt(ctx)?;
         let round = RoundAttempt { attempt: at.attempt.key.clone(), mode: at.attempt.grant.mode };
         let (child, engine, contracts) = self.open_child(&id, &req.tools, root, ctx, round.clone())?;
@@ -319,15 +337,7 @@ impl ChildTool {
         // Stay inside the work driver's owned task. Dropping the root must
         // never detach a second graph driver.
         let run = engine.drive_work(&created.run_id).await?;
-        self.result(&run, invocation)
-    }
-    fn result(&self, run: &GraphRun, invocation: &str) -> anyhow::Result<Value> {
-        if let Some(decision) = pending_decision(run) {
-            return self
-                .runtime
-                .request_child_decision(&self.input, invocation, run, decision);
-        }
-        Ok(child_result(run))
+        self.runtime.graph_call_result(&self.input, invocation, &run)
     }
     async fn resume(
         &self,
@@ -392,7 +402,7 @@ impl ChildTool {
                     }
                 });
             let Some((answer, source)) = answered else {
-                return self.result(&run, invocation);
+                return self.runtime.graph_call_result(&self.input, invocation, &run);
             };
             if decision.reason == GraphSuspensionReason::Approval {
                 engine
@@ -407,7 +417,7 @@ impl ChildTool {
             }
         }
         let run = engine.drive_work(id).await?;
-        self.result(&run, invocation)
+        self.runtime.graph_call_result(&self.input, invocation, &run)
     }
 }
 /// The round attempt whose tool call drives a Work graph, which `ctx` the
@@ -455,6 +465,21 @@ pub(super) fn pending_decision(run: &GraphRun) -> Option<ChildDecision> {
 }
 
 impl WorkRuntime {
+    /// What the round's call `invocation` that drove the graph `run`
+    /// returns: the graph's state, once a decision the graph waits for is
+    /// posted as the round's question (`request_child_decision`).
+    fn graph_call_result(
+        &self,
+        input: &ExecutionInput,
+        invocation: &str,
+        run: &GraphRun,
+    ) -> anyhow::Result<Value> {
+        if let Some(decision) = pending_decision(run) {
+            return self.request_child_decision(input, invocation, run, decision);
+        }
+        Ok(child_result(run))
+    }
+
     fn request_child_decision(
         &self,
         input: &ExecutionInput,
@@ -721,7 +746,7 @@ impl super::WorkRuntime {
                 {
                     if call.id != owner.invocation_id
                         || round.run_id != owner.root_run_id
-                        || !matches!(call.name.as_str(), "delegate" | "work_graph")
+                        || !is_graph_tool(&call.name)
                     {
                         return Ok(false);
                     }
@@ -764,9 +789,9 @@ impl WorkRuntime {
     pub(super) fn graph_guidance(&self, id: miumiu_core::WorkId, cycle: u64) -> WorkResult<String> {
         let active = self.active_children(id, cycle)?;
         Ok(if let Some(run) = active.first() {
-            format!("Continue existing child {} by calling {} with only resume_child set to its ID. The work driver applies the human decision; do not interpret or invent one.", run.run_id,if run.work_owner.as_ref().is_some_and(|o|o.mode==WorkOrchestration::Delegate){"delegate"}else{"work_graph"})
+            format!("Continue existing child {} by calling {} with only resume_child set to its ID. The work driver applies the human decision; do not interpret or invent one.", run.run_id, tool_name(run.work_owner.as_ref().map_or(WorkOrchestration::Graph, |o| o.mode)))
         } else {
-            String::from("When authorized, use work_graph for a multi-step plan or delegate for a single child task. Honor an explicit orchestration request. Only the root submits the final report.")
+            format!("When authorized, use {} for a multi-step plan or {} for a single child task. Honor an explicit orchestration request. Only the root submits the final report.", tool_name(WorkOrchestration::Graph), tool_name(WorkOrchestration::Delegate))
         })
     }
 }
