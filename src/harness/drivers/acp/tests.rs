@@ -1,7 +1,7 @@
 //! The ACP driver through its public entry, `HarnessDriver`, against a
 //! scripted agent on an in-memory duplex.
 use super::{
-    peer::{every_option, Asking, Modes, Prompted, Script, ScriptedAgent},
+    peer::{every_option, offering, Asking, Modes, Prompted, Script, ScriptedAgent},
     AcpDriver,
 };
 use crate::harness::{
@@ -309,7 +309,7 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
     let workspace = rig.workspace();
     let file = workspace.join("notes.md");
     let mut no_reject = Asking::about("edit-2", v1::ToolKind::Edit, &[&file]);
-    no_reject.options = vec![v1::PermissionOptionKind::AllowOnce, v1::PermissionOptionKind::RejectAlways];
+    no_reject.options = offering(&[v1::PermissionOptionKind::AllowOnce, v1::PermissionOptionKind::RejectAlways]);
     rig.agent.then(Prompted::Ask(vec![
         Asking::about("read-1", v1::ToolKind::Read, &[&file]),
         Asking::about("edit-1", v1::ToolKind::Edit, &[&file]),
@@ -585,4 +585,121 @@ async fn a_failure_quotes_what_the_agent_wrote_to_stderr() {
     let rig = Rig::new(Script { modes: Modes::None, stderr: "not signed in", ..Script::answering([]) }, entry(None));
     let (outcome, _) = rig.attempt(None, Stopping::Never).await;
     assert!(reason(&outcome).ends_with("; the agent wrote: not signed in"), "{outcome:?}");
+}
+
+/// What agy 1.6.4 sent in the step-25b acceptance, one message per line, as
+/// it sent them: `{scratch}/ws` stands for the workspace, `{scratch}` for the
+/// directory around it and `{home}` for the home directory.
+const AGY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4/transcript.jsonl"));
+/// The tool calls of the transcript: two edits agy made without asking, one
+/// beside the workspace and one in it, an edit of a file in the home
+/// directory and a command, each of which it asked about.
+const EDITED_BESIDE: &str = "call_8914694863867173271";
+const EDITED_INSIDE: &str = "call_14826980957178822892";
+const ASKED_EDIT: &str = "call_17729551111345942640";
+const ASKED_COMMAND: &str = "call_6024741563272428328";
+
+/// agy's real messages, its paths placed at a rig's workspace, the
+/// workspace's parent and a home directory of the test's.
+struct Agy(Vec<serde_json::Value>);
+
+impl Agy {
+    fn placed(rig: &Rig, home: &Path) -> Self {
+        let workspace = rig.workspace();
+        let around = workspace.parent().unwrap().to_owned();
+        let place = |line: &str| {
+            let line = line.replace("{scratch}/ws", workspace.to_str().unwrap()).replace("{scratch}", around.to_str().unwrap()).replace("{home}", home.to_str().unwrap());
+            serde_json::from_str(&line).unwrap()
+        };
+        Self(AGY.lines().map(place).collect())
+    }
+
+    /// What agy reported of the tool call `id`, in order.
+    fn updates(&self, id: &str) -> Vec<v1::SessionUpdate> {
+        let about = |message: &&serde_json::Value| message["method"] == "session/update" && message["params"]["update"]["toolCallId"] == id;
+        self.0.iter().filter(about).map(|message| serde_json::from_value(message["params"]["update"].clone()).unwrap()).collect()
+    }
+
+    /// agy's request for permission about the tool call `id`, after the
+    /// tool call it reported first.
+    fn asking(&self, id: &str) -> Asking {
+        let Some(v1::SessionUpdate::ToolCall(announce)) = self.updates(id).into_iter().next() else { panic!("agy reported {id} first as a tool call") };
+        let request = self.0.iter().find(|message| message["method"] == "session/request_permission" && message["params"]["toolCall"]["toolCallId"] == id).expect("agy asked");
+        let request: v1::RequestPermissionRequest = serde_json::from_value(request["params"].clone()).unwrap();
+        Asking { announce: Some(announce), request: request.tool_call, options: request.options }
+    }
+
+    /// The context size agy reported, its turn's token use in `_meta`.
+    fn context(&self) -> v1::SessionUpdate {
+        let update = self.0.iter().map(|message| &message["params"]["update"]).find(|update| update["sessionUpdate"] == "usage_update").expect("agy reported its context");
+        serde_json::from_value(update.clone()).unwrap()
+    }
+}
+
+/// agy's answer that picks its option `id`.
+fn chose(id: &str) -> v1::RequestPermissionOutcome {
+    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(id.to_owned()))
+}
+
+/// agy 1.6.4 asks before it edits a file in the home directory or runs a
+/// command, offering only to allow or to refuse once (`allow`, `deny`); each
+/// request carries its tool call in full, with keys of agy's own besides. At
+/// auto-accept-edits both reach the owner: the edit refused once is answered
+/// `deny`, and stopping the attempt while the command waits answers it
+/// `Cancelled` before the turn is cancelled. At full access the command is
+/// allowed once without asking.
+#[tokio::test]
+async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
+    let rig = Rig::new(Script::answering([]), entry(None));
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let agy = Agy::placed(&rig, &home);
+
+    rig.agent.then(Prompted::Ask(vec![agy.asking(ASKED_EDIT)]));
+    let (outcome, reported) = rig.run(Run { verdicts: vec![Verdict::Reject], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    let outside = home.join("miumiu-25b-outside.txt");
+    let asked: Vec<&String> = reported.iter().filter(|line| line.starts_with("asked")).collect();
+    assert_eq!(asked.len(), 1, "{reported:?}");
+    assert!(asked[0].starts_with("asked FileChange File ../") && asked[0].contains(&format!(" · edit · {} subject scripted:edit:", outside.display())), "{}", asked[0]);
+    assert!(reported.contains(&format!("tool {ASKED_EDIT} edit in_progress")) && reported.contains(&format!("tool {ASKED_EDIT} edit pending")), "{reported:?}");
+
+    rig.agent.then(Prompted::Ask(vec![agy.asking(ASKED_COMMAND)]));
+    let (outcome, reported) = rig.run(Run { stopping: Stopping::OnceAsked, ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(reported.iter().any(|line| line.starts_with("asked Command sleep 60 && echo done-25b · execute subject scripted:execute:")), "{reported:?}");
+
+    rig.agent.then(Prompted::Ask(vec![agy.asking(ASKED_COMMAND)]));
+    let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
+    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(reported.contains(&format!("allowed {ASKED_COMMAND}")) && !reported.iter().any(|line| line.starts_with("asked")), "{reported:?}");
+    assert_eq!(rig.answered(), [chose("deny"), v1::RequestPermissionOutcome::Cancelled, chose("allow")]);
+    assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
+}
+
+/// agy 1.6.4 in its `default` mode edited two files under the temporary
+/// directory without asking, one beside the workspace and one in it: the
+/// host sees such edits only as the tool calls it records, merged by id,
+/// never as requests to judge. The context size agy reports with its turn's
+/// token use is recorded as context, not as spend.
+#[tokio::test]
+async fn agys_unasked_edits_reach_the_host_only_as_recorded_tool_calls() {
+    let rig = Rig::new(Script::answering([]), entry(None));
+    let home = tempfile::tempdir().unwrap();
+    let agy = Agy::placed(&rig, home.path());
+    let mut reports = agy.updates(EDITED_BESIDE);
+    reports.extend(agy.updates(EDITED_INSIDE));
+    reports.push(agy.context());
+    rig.agent.then(Prompted::Report(reports));
+    let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
+    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"), "{outcome:?}");
+    let recorded = [
+        format!("tool {EDITED_BESIDE} edit in_progress"),
+        format!("tool {EDITED_BESIDE} edit completed"),
+        format!("tool {EDITED_INSIDE} edit in_progress"),
+        format!("tool {EDITED_INSIDE} edit completed"),
+        "context 14589/1048576".to_owned(),
+    ];
+    assert_eq!(reported[1..6], recorded);
+    assert!(rig.answered().is_empty() && !reported.iter().any(|line| line.starts_with("asked") || line.starts_with("allowed") || line == "usage"), "{reported:?}");
 }

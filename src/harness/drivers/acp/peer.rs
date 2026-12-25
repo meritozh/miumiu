@@ -30,7 +30,7 @@ pub(crate) struct Asking {
     /// What the request says of the tool call.
     pub request: v1::ToolCallUpdate,
     /// The options it offers, in order.
-    pub options: Vec<v1::PermissionOptionKind>,
+    pub options: Vec<v1::PermissionOption>,
 }
 
 impl Asking {
@@ -43,10 +43,15 @@ impl Asking {
     }
 }
 
+/// Options of `kinds`, in order, the one at `at` named `option-<at>`.
+pub(crate) fn offering(kinds: &[v1::PermissionOptionKind]) -> Vec<v1::PermissionOption> {
+    kinds.iter().enumerate().map(|(at, kind)| v1::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), *kind)).collect()
+}
+
 /// Every kind of option, the standing ones first.
-pub(crate) fn every_option() -> Vec<v1::PermissionOptionKind> {
+pub(crate) fn every_option() -> Vec<v1::PermissionOption> {
     use v1::PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
-    vec![AllowAlways, AllowOnce, RejectOnce, RejectAlways]
+    offering(&[AllowAlways, AllowOnce, RejectOnce, RejectAlways])
 }
 
 /// What the agent does with one prompt.
@@ -357,8 +362,7 @@ impl Connection {
                         if let Some(call) = request.announce {
                             asking.send_notification(v1::SessionNotification::new(session.clone(), v1::SessionUpdate::ToolCall(call)))?;
                         }
-                        let offered = request.options.iter().enumerate().map(|(at, kind)| v1::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), *kind)).collect();
-                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request.request, offered)).block_task().await?;
+                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request.request, request.options)).block_task().await?;
                         let cancelled = answered.outcome == v1::RequestPermissionOutcome::Cancelled;
                         peer.seen.lock().unwrap().permissions.push(answered.outcome);
                         if cancelled {
