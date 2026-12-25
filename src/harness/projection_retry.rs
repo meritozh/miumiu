@@ -11,7 +11,10 @@
 //!
 //! A held projection is tried on a schedule that backs off, and sooner when
 //! an input waits behind its turn (`hurry`): a session holds one open turn
-//! at a time, so its next message starts only once that turn closes.
+//! at a time, so its next message starts only once that turn closes. The
+//! owner may also have it tried now, or stop waiting for it
+//! (`stop_waiting`), which ends its turn without the outcome when one more
+//! try fails.
 use super::{
     coordinator::AttemptCoordinator,
     ledger::{AttemptKey, TurnWithdrawn},
@@ -42,6 +45,9 @@ const HURRY_GAP: Duration = Duration::from_secs(5);
 pub(super) struct ProjectionRetry {
     due: Mutex<BTreeMap<String, Retry>>,
     wake: Notify,
+    /// Held through each pass, and through whatever else projects a decided
+    /// outcome (`pass`), so that two never write one outcome at once.
+    pass: tokio::sync::Mutex<()>,
 }
 
 struct Retry {
@@ -127,6 +133,22 @@ pub(crate) struct HeldProjection {
     pub last_error: Option<String>,
 }
 
+/// How the owner's stop of a held projection ended (`stop_waiting`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoppedWaiting {
+    /// The try made first brought the outcome into the turn after all.
+    Saved,
+    /// The turn ended without the outcome.
+    GivenUp,
+    /// The turn had already closed with the outcome: only the rest of the
+    /// projection was left, and nothing was given up.
+    AlreadyShown,
+}
+
+/// Why a run whose outcome the owner stopped waiting for ended without it;
+/// the error the last try failed with follows.
+const OWNER_STOPPED: &str = "the owner stopped waiting for it";
+
 /// The wait after `failed` tries that failed.
 fn backoff(failed: u32) -> Duration {
     FIRST.saturating_mul(1 << failed.min(16)).min(LONGEST)
@@ -184,6 +206,19 @@ impl ProjectionRetry {
             self.wake.notify_one();
         }
         held
+    }
+
+    /// How many tries of the projection held for exactly `key` failed;
+    /// `None` when none is held for it.
+    fn failed_of(&self, key: &AttemptKey) -> Option<u32> {
+        self.due.lock().unwrap().get(&key.attempt_id).filter(|r| r.key == *key).map(|r| r.failed)
+    }
+
+    /// Waits out a pass under way, and keeps the next from starting until
+    /// the guard drops: whatever projects a decided outcome beside the retry
+    /// holds it.
+    pub(super) async fn pass(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.pass.lock().await
     }
 
     /// The held projections due by `now` and not being tried, now marked as
@@ -297,6 +332,65 @@ impl AttemptCoordinator {
         self.projections.hurry(run_id, now)
     }
 
+    /// Has the projection retry try the outcome of exactly `key` at `now`, as
+    /// `hurry_projection` does, when it holds it: the owner asks for it.
+    /// Returns whether it holds it.
+    pub(crate) fn hurry_held_projection(&self, key: &AttemptKey, now: Instant) -> bool {
+        self.projections.failed_of(key).is_some() && self.projections.hurry(&key.run_id, now)
+    }
+
+    /// The owner stops waiting for the outcome of exactly `key`, which the
+    /// projection retry holds; `None` when it holds none for `key`. Its turn
+    /// had already closed with the outcome: what is left of the projection
+    /// is finished, and nothing is given up. Otherwise the outcome is tried
+    /// once more (a try that does not count) and, only if that fails, its run
+    /// ends without it, failed, for "the owner stopped waiting for it" and
+    /// the error that try failed with as `shown` words an error for the
+    /// owner. It waits for a pass under way and runs before the next. A run
+    /// it cannot end, the retry goes on ending at its next try, as one it
+    /// gave up itself; the error reaches the caller.
+    pub(crate) async fn stop_waiting(&self, key: &AttemptKey, shown: impl Fn(&str) -> String) -> Result<Option<StoppedWaiting>> {
+        let _pass = self.projections.pass().await;
+        let Some(failed) = self.projections.failed_of(key) else { return Ok(None) };
+        if self.turn_closed(key).await? {
+            self.end_held(key, OWNER_STOPPED, failed).await?;
+            return Ok(Some(StoppedWaiting::AlreadyShown));
+        }
+        let error = match self.project_owed(key).await {
+            Ok(()) => {
+                self.projections.settle(key, None, Instant::now());
+                return Ok(Some(StoppedWaiting::Saved));
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        let reason = format!("{OWNER_STOPPED} (last error: {})", shown(&error));
+        Ok(Some(if self.end_held(key, &reason, failed).await? { StoppedWaiting::GivenUp } else { StoppedWaiting::AlreadyShown }))
+    }
+
+    /// Whether the turn of `key`'s run has closed.
+    async fn turn_closed(&self, key: &AttemptKey) -> Result<bool> {
+        let attempt = self.ledger().attempt(key)?.context("attempt missing")?;
+        let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
+        Ok(matches!(context.turn_state(&attempt.session_id, &key.run_id).await?, Some(mmdb::context::TurnState::Closed(_))))
+    }
+
+    /// Ends the run of the held `key` without its outcome, for `reason`
+    /// (`abandon_owed`), and lets the retry go of it; `failed` of its tries
+    /// failed. One it cannot end it goes on ending at its next try,
+    /// `LONGEST` from now. Returns whether the run was given up.
+    async fn end_held(&self, key: &AttemptKey, reason: &str, failed: u32) -> Result<bool> {
+        let ended = self.abandon_owed(key, reason).await;
+        let now = Instant::now();
+        let next = ended.as_ref().err().map(|error| Next {
+            scheduled: now + LONGEST,
+            failed,
+            stage: Stage::Abandoning { reason: reason.to_owned() },
+            error: format!("{error:#}"),
+        });
+        self.projections.settle(key, next, now);
+        ended
+    }
+
     /// What the projection retry holds of run `run_id`'s outcome once an
     /// input has waited behind the run's turn; `None` when it holds none,
     /// or no input has waited behind it. The input may be gone since: the
@@ -330,6 +424,7 @@ impl AttemptCoordinator {
     /// One pass of the projection retry at `now`: tries each held projection
     /// due by then once.
     pub(crate) async fn retry_projections(&self, now: Instant) {
+        let _pass = self.projections.pass().await;
         for due in self.projections.take_due(now) {
             let next = self.retry_once(&due, now).await;
             self.projections.settle(&due.key, next, now);

@@ -34,6 +34,8 @@ pub(super) fn routes() -> Router<Arc<Runtime>> {
         .route("/v1/harness/attempts/control", post(control))
         .route("/v1/harness/attempts/reconcile", post(reconcile))
         .route("/v1/harness/attempts/observe", post(observe))
+        .route("/v1/harness/attempts/retry-projection", post(retry_projection))
+        .route("/v1/harness/attempts/abandon-projection", post(abandon_projection))
         .route("/v1/harness/attempts/show", post(attempt_view))
         .route("/v1/harness/artifacts/read", post(artifact))
         .route("/v1/approvals", get(approvals))
@@ -727,6 +729,44 @@ async fn reconcile(
         }
     }
     Err(fail(StatusCode::CONFLICT, "the attempt kept changing while it was reconciled; try again"))
+}
+
+/// What the projection retry answers for a key it does not hold.
+const NOT_HELD: &str = "no reply of this attempt waits to be saved";
+
+/// "Try now": the projection retry tries the held reply of exactly `key` at
+/// once, as a message waiting behind its turn has it do (no sooner than five
+/// seconds after its last try, and not counted toward the tries it allows).
+/// 404 when it holds none for `key`: another session's, an older attempt's,
+/// or one already saved or given up.
+async fn retry_projection(
+    State(runtime): State<Arc<Runtime>>,
+    Json(key): Json<AttemptKey>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !runtime.harness().hurry_held_projection(&key, tokio::time::Instant::now()) {
+        return Err(fail(StatusCode::NOT_FOUND, NOT_HELD));
+    }
+    Ok(Json(json!({ "key": key })))
+}
+
+/// "Stop waiting": the owner gives up the held reply of exactly `key`. The
+/// reply is tried once more first: `saved` when that brings it into the
+/// conversation, else `given_up`, the turn ended failed without it, its
+/// reason naming the owner and the last error (paths and secrets redacted,
+/// bounded). 404 when the retry holds none for `key`; 409 when the turn had
+/// already closed with the reply (its run keeps it).
+async fn abandon_projection(
+    State(runtime): State<Arc<Runtime>>,
+    Json(key): Json<AttemptKey>,
+) -> Result<impl IntoResponse, ApiError> {
+    use crate::harness::StoppedWaiting;
+    let outcome = match runtime.harness().stop_waiting(&key, super::server::public_error).await.map_err(internal)? {
+        None => return Err(fail(StatusCode::NOT_FOUND, NOT_HELD)),
+        Some(StoppedWaiting::AlreadyShown) => return Err(fail(StatusCode::CONFLICT, "the reply is already in the conversation")),
+        Some(StoppedWaiting::Saved) => "saved",
+        Some(StoppedWaiting::GivenUp) => "given_up",
+    };
+    Ok(Json(json!({ "key": key, "outcome": outcome })))
 }
 
 async fn artifact(
@@ -1766,6 +1806,75 @@ mod tests {
             Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Completed
         ));
         assert_eq!(answers_of(&runtime, &session, &held.run_id).await, ["the late answer"]);
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The owner reaches a turn whose answer the projection retry holds by
+    /// the attempt's key alone. "Try now" (`retry-projection`) and "Stop
+    /// waiting" (`abandon-projection`) refuse a key the retry does not hold
+    /// (404): an older attempt's of the run, another run's. Here the answer
+    /// can never be saved (its text is lost): trying it now is accepted and
+    /// fails again; stopping gives it up, so the held turn closes failed, its
+    /// error naming the owner and the last error, the message waiting behind
+    /// it starts, and the view names no hold. Stopping again is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_owner_tries_now_or_stops_waiting_for_an_unsaved_answer_by_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let mut events = server.client.runtime_events(&session).await.unwrap();
+        let (held, run, key) = queued_turn(&runtime, &session, "msg-held").await;
+        let pin = ledger.artifact(&key, "answer", "the late answer").unwrap();
+        let answered = AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(pin.clone()), ..Default::default() };
+        ledger.finish(&key, AttemptPhase::Settled, answered).unwrap();
+        drop(run);
+        ledger.plant_lost_artifact(&pin).unwrap();
+        runtime.harness().retry_projection(&key);
+        let submission = crate::daemon::client::ChatSubmission {
+            message_id: "msg-next".into(),
+            ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+        };
+        server.client.admit_chat(&session, &submission).await.unwrap();
+        pushed_view(&mut events, |pushed| pushed.awaiting_projection.as_ref().is_some_and(|hold| hold.last_error.is_some())).await;
+
+        let post = |path: &'static str, key: AttemptKey| {
+            let client = &server.client;
+            async move { client.post_json::<Value, _>(path, &key).await }
+        };
+        let older = AttemptKey { fence: key.fence + 1, ..key.clone() };
+        let elsewhere = AttemptKey { run_id: "run-elsewhere".into(), ..key.clone() };
+        for path in ["/v1/harness/attempts/retry-projection", "/v1/harness/attempts/abandon-projection"] {
+            for wrong in [&older, &elsewhere] {
+                let refused = post(path, wrong.clone()).await.unwrap_err().to_string();
+                assert!(refused.contains("HTTP 404") && refused.contains("no reply of this attempt waits to be saved"), "{path}: {refused}");
+            }
+        }
+        assert_eq!(post("/v1/harness/attempts/retry-projection", key.clone()).await.unwrap()["key"], json!(key));
+        assert!(runtime.harness().awaited_projection(&held.run_id).is_some(), "the try failed again; the answer is still held");
+
+        let stopped = post("/v1/harness/attempts/abandon-projection", key.clone()).await.unwrap();
+        assert_eq!(stopped, json!({ "key": key, "outcome": "given_up" }));
+        let started = pushed_view(&mut events, |pushed| {
+            pushed.awaiting_projection.is_none() && pushed.queued.iter().all(|q| q.receipt.message_id != "msg-next")
+        })
+        .await;
+        assert_ne!(started.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "the message started its own turn");
+        assert!(matches!(
+            runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
+            Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Failed
+        ));
+        let turn = runtime.context.runtime.get_conversation_turn(&session, &held.run_id).await.unwrap().unwrap();
+        assert_eq!(
+            turn.error.as_deref(),
+            Some("the answer could not be shown: the owner stopped waiting for it (last error: artifact content unavailable)")
+        );
+        let again = post("/v1/harness/attempts/abandon-projection", key.clone()).await.unwrap_err().to_string();
+        assert!(again.contains("HTTP 404"), "{again}");
 
         events.shutdown().await;
         drop(server);

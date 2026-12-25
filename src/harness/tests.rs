@@ -3288,6 +3288,146 @@ async fn a_run_whose_turn_closed_is_not_failed_when_its_projection_is_given_up()
     assert_eq!(turn_end_of(&b.context, "closed-first", &run).await, Some(mmdb::context::TurnStatus::Completed));
 }
 
+/// How many notices that a run was given up without its answer `session`'s
+/// history holds.
+async fn unprojectable_notices(context: &crate::runtime::context::ContextCoordinator, session: &str) -> usize {
+    let (mut notices, mut cursor) = (0, 0);
+    loop {
+        let page = context.history(session, cursor, 100).await.unwrap();
+        notices += page.entries.iter().filter(|h| h.history.as_ref().is_some_and(|h| h.event_id.ends_with(":unprojectable"))).count();
+        match page.next_sequence {
+            Some(next) => cursor = next,
+            None => return notices,
+        }
+    }
+}
+
+/// A held answer that can never be saved (its text is lost) holds the
+/// session until the owner stops waiting for it: one more try, which does
+/// not count, fails, so the turn ends failed without the answer, the reason
+/// naming the owner and the error that try failed with, as the caller words
+/// it for the owner. The run record fails with the same, nothing is left to
+/// project, and the retry lets it go: stopping again, or trying it now,
+/// finds nothing held, and a later pass changes nothing.
+#[tokio::test]
+async fn an_owner_who_stops_waiting_ends_the_turn_without_its_answer() {
+    use super::StoppedWaiting;
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("stopped").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    put_back_run_record(&f, &run, record);
+    let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
+    f.harness.ledger().plant_lost_artifact(&answer).unwrap();
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let mut watched = f.context.subscribe_presentations();
+    let shown = |error: &str| format!("<{error}>");
+
+    assert_eq!(restarted.stop_waiting(&key, shown).await.unwrap(), Some(StoppedWaiting::GivenUp));
+    const SHOWN: &str = "the answer could not be shown: the owner stopped waiting for it (last error: <artifact content unavailable>)";
+    assert_eq!(turn_end_of(&f.context, "stopped", &run).await, Some(TurnStatus::Failed));
+    let turn = f.context.runtime.get_conversation_turn("stopped", &run).await.unwrap().unwrap();
+    assert_eq!((turn.status, turn.error.as_deref()), (ConversationStatus::Failed, Some(SHOWN)));
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(SHOWN.to_owned())));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(told_completed(&mut watched, &run), (ConversationStatus::Failed, Some(SHOWN.to_owned())));
+    assert_eq!(unprojectable_notices(&f.context, "stopped").await, 1);
+
+    assert_eq!(restarted.stop_waiting(&key, shown).await.unwrap(), None, "nothing is held for it any more");
+    assert!(!restarted.hurry_held_projection(&key, Instant::now()));
+    restarted.retry_projections(Instant::now() + Duration::from_secs(3600)).await;
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Failed, Some(SHOWN.to_owned())));
+}
+
+/// An owner who stops waiting for an answer that can be saved by now (the
+/// run's record reads again) keeps it: the try made first saves it, the turn
+/// closes completed with it, and nothing is given up.
+#[tokio::test]
+async fn an_owner_who_stops_waiting_keeps_an_answer_that_can_be_saved_now() {
+    use super::StoppedWaiting;
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    let (fake, f, attempt, record) = unprojected_review("saved-after-all").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    put_back_run_record(&f, &run, record);
+
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), Some(StoppedWaiting::Saved));
+    assert_eq!(turn_end_of(&f.context, "saved-after-all", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "saved-after-all").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert_eq!(run_record(&f, &run), (crate::runtime::run::RunStatus::Completed, None));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(unprojectable_notices(&f.context, "saved-after-all").await, 0);
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), None);
+}
+
+/// The owner cannot give up an outcome whose turn already closed with it
+/// (the live call closed the turn, then the acknowledgement failed): the
+/// stop says so, finishes the projection, and the run stays completed.
+#[tokio::test]
+async fn stopping_the_wait_for_a_turn_that_closed_keeps_its_run_completed() {
+    use super::StoppedWaiting;
+    use crate::runtime::run::RunStatus;
+    let b = bare_harness().await;
+    let attempt = closed_before_its_ack(&b, "closed-first").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    b.harness.retry_projection(&key);
+
+    assert_eq!(b.harness.stop_waiting(&key, str::to_owned).await.unwrap(), Some(StoppedWaiting::AlreadyShown));
+    let ended = b.runs.get_run(&run).unwrap().unwrap();
+    assert_eq!((ended.status, ended.error), (RunStatus::Completed, None));
+    assert!(b.ledger.pending_projections().unwrap().is_empty());
+    assert_eq!(turn_end_of(&b.context, "closed-first", &run).await, Some(mmdb::context::TurnStatus::Completed));
+    assert_eq!(unprojectable_notices(&b.context, "closed-first").await, 0);
+    assert_eq!(b.harness.stop_waiting(&key, str::to_owned).await.unwrap(), None);
+}
+
+/// The owner's stop never runs beside a pass of the projection retry: one
+/// issued while a pass is under way waits for it, then gives the run up,
+/// and the turn ends once, with one notice. Issued beside a real pass, the
+/// same holds whichever goes first: the pass's try fails and leaves the
+/// answer held, or the stop already let it go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_wait_during_a_pass_ends_the_turn_once() {
+    use super::StoppedWaiting;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    for session in ["mid-pass", "beside-a-pass"] {
+        let (fake, f, attempt, record) = unprojected_review(session).await;
+        let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+        put_back_run_record(&f, &run, record);
+        let answer = attempt.report.as_ref().and_then(|r| r.artifact.clone()).expect("the observed answer was kept");
+        f.harness.ledger().plant_lost_artifact(&answer).unwrap();
+        let restarted = restart(&f, vec![fake.clone()]).await;
+        let stopped = if session == "mid-pass" {
+            let pass = restarted.projections.pass().await;
+            let stop = tokio::spawn({
+                let (harness, key) = (restarted.clone(), key.clone());
+                async move { harness.stop_waiting(&key, str::to_owned).await.unwrap() }
+            });
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!stop.is_finished(), "the stop waits for the pass under way");
+            assert_eq!(turn_end_of(&f.context, session, &run).await, None);
+            drop(pass);
+            stop.await.unwrap()
+        } else {
+            let (_, stopped) = tokio::join!(
+                restarted.retry_projections(Instant::now() + Duration::from_secs(31)),
+                restarted.stop_waiting(&key, str::to_owned),
+            );
+            stopped.unwrap()
+        };
+        assert_eq!(stopped, Some(StoppedWaiting::GivenUp), "{session}");
+        assert_eq!(turn_end_of(&f.context, session, &run).await, Some(TurnStatus::Failed), "{session}");
+        assert_eq!(unprojectable_notices(&f.context, session).await, 1, "{session}");
+        let (status, error) = run_record(&f, &run);
+        assert_eq!(status, crate::runtime::run::RunStatus::Failed, "{session}");
+        assert!(error.is_some_and(|e| e.contains("the owner stopped waiting for it")), "{session}");
+        assert!(restarted.ledger().pending_projections().unwrap().is_empty(), "{session}");
+    }
+}
+
 /// The owner hands a turn from a driver outside the daemon to the builtin:
 /// the driver's stop is cancelled, and the builtin answers in a second
 /// attempt whose model sees the handoff record and that starts from what the

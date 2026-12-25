@@ -141,6 +141,12 @@
 - **投影路径上的并发。** `project_reconciliation`（`coordinator.rs:934`）与 `refresh_observation`（`:849`）取同一把 pass 锁，或对重试已保持的键改为催它（最窄的正确选择）。
 - **文档。** 写明会话还保持着一轮时，直接调进聊天会话的工具调用与图节点的轮次得到 409（`SessionBusy` 映射到 409，`server.rs:113`）。已知问题收窄或删掉：存储整体坏了的持续失败仍在（下一轮也失败），所以多半是收窄。按字面内容核对，不靠搜「85 分钟」：功能文档的退避说明与进度里的历史条目会命中，它们本该留着。
 
+- **F3 实施时的出入**（与代码对照后的最窄选择）：
+  - 「不是 Open」的守卫只有一个家，在 `abandon_projection`：轮次已关上（`TurnState::Closed`）时按重放收完投影（`replay_one`：run 记录取尝试的结果，再确认；没有 run 记录时只确认），不写通知、不把 run 记成失败，并回答「没有放弃」。主人的「不等了」先读轮次，已关上的走这条路、回 409；12 次用完之后的自动放弃也走它（单独的提交 F3 之一）。不直接调 `project_owed`：它在没有 run 记录时永远失败，自动放弃就会每 10 分钟重试下去。没有轮次的（`None`）照旧按放弃处理。
+  - 清洗：`sanitize_error_str` 留在 `server.rs`，harness 不能引用 daemon，所以「不等了」收一个 `shown`（把错误写成给主人看的样子），daemon 传 `public_error`；原因里的最近错误是「不等了」自己那一次不计次数的尝试的。
+  - pass 锁是 `ProjectionRetry` 里的 tokio 互斥锁，只在三个入口取：`retry_projections` 的每一遍、`stop_waiting`、`project_reconciliation`（`refresh_observation`、`control` 与 `restore` 都经它）；它们调用的 `project_owed`、`abandon_owed` 不取（不可重入）。放弃失败时保持转为放弃中，10 分钟后由重试接着收尾，错误经 `internal()` 回 500。
+  - 图节点的轮次不是 HTTP 409：节点执行开不了轮次时以 `context_write` 失败（`begin_node_turn`），只有直接调用的工具（`/v1/tools/execute`）回 409。文档照代码写。
+
 ### 3.5 剩下的与推迟的
 
 - 存储整体坏了时，放弃与下一轮同样失败；这里只说明，存储恢复之后被催的那次就会成功。

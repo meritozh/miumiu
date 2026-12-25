@@ -930,8 +930,10 @@ impl AttemptCoordinator {
     /// (`project_control`). One that fails goes to the projection retry,
     /// which ends the turn later, whether it failed before the projection's
     /// acknowledgement or at the close after it; the error still reaches the
-    /// caller.
+    /// caller. It runs between the retry's passes: the retry may hold the
+    /// outcome already (an observation of an attempt whose close failed).
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
+        let _pass = self.projections.pass().await;
         let projected = self.project_decided(key).await;
         if projected.is_err() {
             let session = self.ledger().attempt(key).ok().flatten().map(|a| a.session_id);
