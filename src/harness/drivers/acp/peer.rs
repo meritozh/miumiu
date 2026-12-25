@@ -25,12 +25,14 @@ pub(crate) enum Modes {
 /// One request for permission the agent makes.
 #[derive(Clone)]
 pub(crate) struct Asking {
-    /// The tool call it reports before it asks, if any.
-    pub announce: Option<v1::ToolCall>,
+    /// What it reports of the tool call before it asks, in order.
+    pub before: Vec<v1::SessionUpdate>,
     /// What the request says of the tool call.
     pub request: v1::ToolCallUpdate,
     /// The options it offers, in order.
     pub options: Vec<v1::PermissionOption>,
+    /// What it reports of the tool call once answered, in order.
+    pub after: Vec<v1::SessionUpdate>,
 }
 
 impl Asking {
@@ -39,7 +41,7 @@ impl Asking {
     pub(crate) fn about(id: &str, kind: v1::ToolKind, paths: &[&std::path::Path]) -> Self {
         let locations = paths.iter().map(|path| v1::ToolCallLocation::new(path.to_path_buf())).collect::<Vec<_>>();
         let fields = v1::ToolCallUpdateFields::new().kind(kind).title(format!("{kind:?} {id}")).locations(locations);
-        Self { announce: None, request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option() }
+        Self { before: Vec::new(), request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option(), after: Vec::new() }
     }
 }
 
@@ -63,6 +65,9 @@ pub(crate) enum Prompted {
     /// "asked". A request answered `Cancelled` ends its turn cancelled once
     /// the client cancels it, as the protocol has it.
     Ask(Vec<Asking>),
+    /// Makes each request in turn as `Ask` does, but ends its turn with no
+    /// answer at all once a request is refused, as agy 1.6.4 did.
+    AskUntilRefused(Vec<Asking>),
     /// Sends each update, then answers "reported".
     Report(Vec<v1::SessionUpdate>),
     /// Reports the session in `mode`, the way it offers its modes, then
@@ -343,6 +348,7 @@ impl Connection {
         self.seen.lock().unwrap().prompts.push(text);
         let prompted = self.script.lock().unwrap().prompts.pop_front().expect("the script has a prompt left");
         let session = request.session_id;
+        let quits_when_refused = matches!(prompted, Prompted::AskUntilRefused(_));
         let peer = self.clone();
         let once_cancelled = |responder: acp::v1::Responder<v1::PromptResponse>| async move {
             peer.cancelled.notified().await;
@@ -355,19 +361,28 @@ impl Connection {
                 }
                 responder.respond(v1::PromptResponse::new(stop))
             }
-            Prompted::Ask(requests) => {
+            Prompted::Ask(requests) | Prompted::AskUntilRefused(requests) => {
+                use v1::PermissionOptionKind::{RejectAlways, RejectOnce};
                 let (asking, peer) = (cx.clone(), self.clone());
                 cx.spawn(async move {
-                    for request in requests {
-                        if let Some(call) = request.announce {
-                            asking.send_notification(v1::SessionNotification::new(session.clone(), v1::SessionUpdate::ToolCall(call)))?;
+                    for Asking { before, request, options, after } in requests {
+                        for update in before {
+                            asking.send_notification(v1::SessionNotification::new(session.clone(), update))?;
                         }
-                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request.request, request.options)).block_task().await?;
+                        let refusing: Vec<_> = options.iter().filter(|option| matches!(option.kind, RejectOnce | RejectAlways)).map(|option| option.option_id.clone()).collect();
+                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request, options)).block_task().await?;
                         let cancelled = answered.outcome == v1::RequestPermissionOutcome::Cancelled;
+                        let refused = matches!(&answered.outcome, v1::RequestPermissionOutcome::Selected(picked) if refusing.contains(&picked.option_id));
                         peer.seen.lock().unwrap().permissions.push(answered.outcome);
+                        for update in after {
+                            asking.send_notification(v1::SessionNotification::new(session.clone(), update))?;
+                        }
                         if cancelled {
                             peer.cancelled.notified().await;
                             return responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled));
+                        }
+                        if refused && quits_when_refused {
+                            return responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn));
                         }
                     }
                     asking.send_notification(chunk(&session, "asked"))?;
