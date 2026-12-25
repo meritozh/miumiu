@@ -120,6 +120,12 @@
 - `miumiu chat` 按 daemon 给的 `waits_for` 打印一行在等什么（只渲染，客户端没有自己的规则）。
 - 文档与进度一行；已知问题收窄为：等待已说明、会被催，主人的出口在 B2。
 
+- **F2 实施时的出入**（与代码对照后的最窄选择）：
+  - 保持不按会话筛，按会话的队列最近开始的那一轮（`inbox::latest_started`）的 run id 找（`AttemptCoordinator::awaited_projection(run)`，读模型 `HeldProjection`）：一个会话一次只开一轮，之后开始的轮次说明前一轮已关，过期的保持自然不显示。重试因此不记尝试的会话，交给时只用它查队列里有没有等着的输入。
+  - 已关轮次的保持用上面的第二个办法：被催过才算有输入在等它（`awaited`）。催它的是队列（它读过 `open_runs`）与交给时看到会话里已有等着的输入的那一次催（`hold_projection`）；后者在关轮次成功、确认失败时也会标上，但那条输入随即开始，最近开始的一轮不再是它（只在所有轮次名额都在用时例外，到重试确认、放下保持为止）。所以 `awaiting_projection` 只在有输入等在那一轮后面时给出，没有消息等着时不显示；F3 的卡片照这个出现。
+  - `waits_for` 多一个 `running_turn { run_id }`：队首的输入没有保持挡着、上一轮的 run 记录还是 Running 时，它在等上一轮跑完；`turn_slot` 只留给都不是的情形（等所有会话共用的轮次名额）。`queued` 只列 followup 与 steer：inject 只加入跑着的轮次的一步，不开轮次（与 `claim_turn` 的队首规则一样，队首由 `inbox::waiting` 标出）。
+  - `sanitize_error_str` 不挪：`server.rs` 加 `public_error`（清洗，再截到一个传输字段），`daemon/harness.rs` 调它。
+
 **B2（F3）：主人的出口。**
 
 - **`POST /v1/harness/attempts/abandon-projection`**，请求体是 `AttemptKey`，在重试的 pass 锁下：

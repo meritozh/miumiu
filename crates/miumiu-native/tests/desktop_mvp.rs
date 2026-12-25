@@ -188,7 +188,7 @@ impl MockDaemonState {
         let latest = self.awaiting_reconciliation.as_ref().map(|_| json!({ "run_id": "run-later", "phase": "blocked" }));
         // The attempt is one of the session's own turns, not a child call's.
         let awaiting = self.awaiting_reconciliation.as_ref().map(|key| json!({ "key": key, "child": false }));
-        json!({ "settings": self.session_harness, "latest": latest, "queued_request": null, "awaiting_reconciliation": awaiting })
+        json!({ "settings": self.session_harness, "latest": latest, "queued": [], "awaiting_reconciliation": awaiting, "awaiting_projection": null })
     }
 
     /// Pushes a daemon event to every `/v1/events` subscriber.

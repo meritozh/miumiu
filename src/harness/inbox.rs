@@ -269,16 +269,31 @@ pub(crate) fn enqueue_with_anchors(
     })
 }
 
+/// The slot of the input that starts its session's next turn: the first
+/// in the queue that may start one (an inject only joins a running turn's
+/// step).
+fn head(q: &SessionQueue) -> Option<&PendingSlot> {
+    q.queue.iter().find(|p| p.kind != InputKind::Inject)
+}
+
+/// An input that waits to start a turn of its session.
+pub(crate) struct WaitingInput {
+    pub receipt: InputReceipt,
+    /// It heads the session's queue (`claim_turn` starts it next); the
+    /// others wait behind it.
+    pub heads: bool,
+}
+
 /// The inputs of `session` that wait to start a turn, in queue order: its
-/// queue's followups and steers still pending (an inject only joins a
-/// running turn's step).
-pub(crate) fn waiting(state: &StateStore, session: &str) -> Result<Vec<InputReceipt>> {
+/// queue's followups and steers still pending.
+pub(crate) fn waiting(state: &StateStore, session: &str) -> Result<Vec<WaitingInput>> {
     let (queue, _) = read_queue(state, session)?;
+    let head = head(&queue).map(|p| p.message_id.as_str());
     let mut waiting = Vec::new();
     for slot in queue.queue.iter().filter(|p| p.kind != InputKind::Inject) {
         if let Some((row, _)) = read(state, session, &slot.message_id)? {
             if row.receipt.delivery == Delivery::Pending {
-                waiting.push(row.receipt);
+                waiting.push(WaitingInput { heads: head == Some(slot.message_id.as_str()), receipt: row.receipt });
             }
         }
     }

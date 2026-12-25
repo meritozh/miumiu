@@ -1554,8 +1554,9 @@ async fn event_stream_handler(
                             view.draft.as_ref().map(|d| d.live_sequence),
                             view.settings.clone(),
                             view.latest.as_ref().map(|v| (v.run_id.clone(), v.cursor)),
-                            view.queued_request.as_ref().map(|r| r.sequence),
+                            view.queued.iter().map(|q| (q.receipt.sequence, q.waits_for.clone())).collect::<Vec<_>>(),
                             view.awaiting_reconciliation.clone(),
+                            view.awaiting_projection.clone(),
                         );
                         if previous.as_ref() == Some(&token) { continue; }
                         previous = Some(token);
@@ -2316,6 +2317,13 @@ async fn chat_cancel_handler(
 
 fn json_event(event_name: &str, payload: Value) -> Event {
     Event::default().event(event_name).data(payload.to_string())
+}
+
+/// An error the daemon shows a client that it did not word for one (a
+/// failure inside the harness, say): paths and secrets redacted
+/// (`sanitize_error_str`), at most one transport field long.
+pub(super) fn public_error(text: &str) -> String {
+    presentation::prefix(&sanitize_error_str(text), crate::daemon::protocol::MAX_TRANSPORT_FIELD_BYTES).to_owned()
 }
 
 fn error_event(message: impl Into<String>) -> Event {

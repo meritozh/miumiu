@@ -259,8 +259,9 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify({
         settings: harnessSettings,
         latest,
-        queued_request: null,
+        queued: [],
         awaiting_reconciliation: awaitingReconciliation[0] ?? null,
+        awaiting_projection: null,
       });
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {

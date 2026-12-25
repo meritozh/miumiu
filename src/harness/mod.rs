@@ -17,6 +17,7 @@ mod routing;
 
 pub(crate) use builtin::BuiltinDriver;
 pub use coordinator::AttemptCoordinator;
+pub(crate) use projection_retry::HeldProjection;
 pub(crate) use driver::{Drivers, HarnessDriver};
 pub(crate) use drivers::{AcpDriver, AgentProcess, ClaudeSdkDriver, CodexDriver};
 pub(crate) use coordinator::{TurnParent, TurnRequest};

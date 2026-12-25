@@ -330,15 +330,85 @@ pub struct SessionHarnessView {
     /// its turns ask for when they name none.
     pub settings: SessionHarness,
     pub latest: Option<HarnessRunView>,
+    /// The session's inputs that wait to start a turn, in queue order, each
+    /// with what it waits for as the daemon tells it.
     #[serde(default)]
-    pub queued_request: Option<crate::harness::inbox::InputReceipt>,
+    pub queued: Vec<QueuedInputView>,
     /// An attempt the owner reconciles in this session, as it answers the
     /// approvals of the session's child sessions here (`waiting_in`). One of
     /// the session's own holds the session: its turn stays open, so the
-    /// session's queue starts no later message (`queued_request` waits, and
+    /// session's queue starts no later message (`queued` waits, and
     /// `latest` stays that turn) until it is reconciled.
     #[serde(default)]
     pub awaiting_reconciliation: Option<AwaitingReconciliation>,
+    /// The session's turn whose outcome is decided but not yet in the
+    /// conversation, while an input waits behind it: the projection retry
+    /// holds the turn open until it brings the outcome in, and the session's
+    /// queue starts no later message until then.
+    #[serde(default)]
+    pub awaiting_projection: Option<AwaitingProjection>,
+}
+
+/// An input that waits to start a turn of its session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueuedInputView {
+    pub receipt: crate::harness::inbox::InputReceipt,
+    pub waits_for: WaitsFor,
+}
+
+/// What a queued input waits for before its turn starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitsFor {
+    /// It heads the queue, and the session's turn before it waits for the
+    /// owner to say how its attempt ended (`awaiting_reconciliation`).
+    Reconciliation { key: AttemptKey },
+    /// It heads the queue, and the session's turn before it waits for the
+    /// projection retry to bring its outcome in (`awaiting_projection`).
+    Projection(AwaitingProjection),
+    /// An earlier input heads the queue and starts first.
+    EarlierInput,
+    /// It heads the queue, and the session's turn before it is still
+    /// running.
+    RunningTurn { run_id: String },
+    /// It heads the queue and nothing holds the session: it starts once one
+    /// of the turns all sessions share is free.
+    TurnSlot,
+}
+
+/// A turn of a session whose decided outcome the projection retry has yet
+/// to bring into the conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitingProjection {
+    pub key: AttemptKey,
+    /// How many tries failed, across starts; tries an input hurried do not
+    /// count.
+    pub failed: u32,
+    /// How many may fail before the turn ends without its outcome.
+    pub allowed: u32,
+    /// When the next try is due (Unix ms).
+    pub next_try_at_ms: i64,
+    /// When the last try in this daemon began (Unix ms).
+    pub tried_at_ms: Option<i64>,
+    /// The turn is being ended without its outcome.
+    pub abandoning: bool,
+    /// The error the last try failed with, paths and secrets redacted and
+    /// bounded as the daemon's errors are.
+    pub last_error: Option<String>,
+}
+
+impl AwaitingProjection {
+    fn shown(held: crate::harness::HeldProjection) -> Self {
+        Self {
+            key: held.key,
+            failed: held.failed,
+            allowed: held.allowed,
+            next_try_at_ms: held.next_try_at_ms,
+            tried_at_ms: held.tried_at_ms,
+            abandoning: held.abandoning,
+            last_error: held.last_error.as_deref().map(super::server::public_error),
+        }
+    }
 }
 
 /// An attempt that waits in a session for the owner to say how it ended.
@@ -454,16 +524,11 @@ pub(super) fn current_session(
 ) -> anyhow::Result<SessionHarnessView> {
     let settings = runtime.harness().session_harness(session)?;
     let state = runtime.store.shared_state();
-    let accepted = chat_requests::latest(&state, session)?;
-    let queued_request = accepted
-        .as_ref()
-        .map(|r| crate::harness::inbox::receipt(&state, session, &r.message_id))
-        .transpose()?
-        .flatten()
-        .filter(|r| matches!(r.delivery, crate::harness::inbox::Delivery::Pending));
+    let started = crate::harness::inbox::latest_started(&state, session)?;
     let mut draft = None;
-    let latest = crate::harness::inbox::latest_started(&state, session)?
-        .or(accepted)
+    let latest = started
+        .clone()
+        .or(chat_requests::latest(&state, session)?)
         .map(|r| {
             let snap = runtime.harness().ledger().snapshot(&r.run.run_id)?;
             draft = snap
@@ -476,28 +541,61 @@ pub(super) fn current_session(
             )
         })
         .transpose()?;
-    let awaiting_reconciliation = waiting_in(runtime, session)?;
+    let reconciling = runtime.harness().ledger().awaiting_reconciliation()?;
+    let awaiting_reconciliation = waiting_in(runtime, session, &reconciling);
+    // A later turn of the session started only once the one before closed,
+    // so only the latest started turn can hold the session.
+    let previous = started.map(|r| r.run.run_id);
+    let awaiting_projection = previous
+        .as_deref()
+        .and_then(|run| runtime.harness().awaited_projection(run))
+        .map(AwaitingProjection::shown);
+    let mut queued = Vec::new();
+    for input in crate::harness::inbox::waiting(&state, session)? {
+        let waits_for = if !input.heads {
+            WaitsFor::EarlierInput
+        } else if let Some(own) = reconciling.iter().find(|a| a.session_id == session) {
+            WaitsFor::Reconciliation { key: own.key.clone() }
+        } else if let Some(hold) = &awaiting_projection {
+            WaitsFor::Projection(hold.clone())
+        } else {
+            running_turn(runtime, previous.as_deref())?
+        };
+        queued.push(QueuedInputView { receipt: input.receipt, waits_for });
+    }
     Ok(SessionHarnessView {
         draft,
         settings,
         latest,
-        queued_request,
+        queued,
         awaiting_reconciliation,
+        awaiting_projection,
     })
 }
 
-/// The attempt the owner reconciles in `session`, one at a time: of those
-/// that wait in it or in a child session under it, a child's first, since
-/// what its parent did depends on it. A child session cannot be opened, so
-/// its attempt waits where its approvals are answered, holding the
-/// workspace it ran in meanwhile.
-fn waiting_in(runtime: &Runtime, session: &str) -> anyhow::Result<Option<AwaitingReconciliation>> {
-    let waiting = runtime.harness().ledger().awaiting_reconciliation()?;
-    Ok(waiting
-        .into_iter()
+/// What the input heading a session's queue waits for when nothing holds
+/// the session: the turn the queue started last (`previous`), while its run
+/// is running, else a turn slot.
+fn running_turn(runtime: &Runtime, previous: Option<&str>) -> anyhow::Result<WaitsFor> {
+    let Some(run) = previous else { return Ok(WaitsFor::TurnSlot) };
+    let record = crate::runtime::run::RunEngine::new(runtime.store.clone()).get_run(run)?;
+    Ok(match record {
+        Some(record) if record.status == crate::runtime::run::RunStatus::Running => WaitsFor::RunningTurn { run_id: run.to_owned() },
+        _ => WaitsFor::TurnSlot,
+    })
+}
+
+/// The attempt the owner reconciles in `session`, one at a time, of those
+/// that wait (`waiting`): of those that wait in it or in a child session
+/// under it, a child's first, since what its parent did depends on it. A
+/// child session cannot be opened, so its attempt waits where its approvals
+/// are answered, holding the workspace it ran in meanwhile.
+fn waiting_in(runtime: &Runtime, session: &str, waiting: &[AttemptRecord]) -> Option<AwaitingReconciliation> {
+    waiting
+        .iter()
         .filter(|attempt| runtime.store.root_session(&attempt.session_id) == session)
         .min_by_key(|attempt| attempt.session_id == session)
-        .map(|attempt| AwaitingReconciliation { child: attempt.session_id != session, key: attempt.key }))
+        .map(|attempt| AwaitingReconciliation { child: attempt.session_id != session, key: attempt.key.clone() })
 }
 
 async fn run_view(
@@ -1369,11 +1467,11 @@ mod tests {
 
     /// A session's harness view names the attempt the session waits on until
     /// it is reconciled. The attempt's turn stays open, so the owner's next
-    /// message waits in the session's queue: the view names it
-    /// (`queued_request`) while `latest` stays the turn the session waits on,
-    /// and the session's stream pushes that view. The reconciliation closes
-    /// the turn, the message starts by itself, and the view names no attempt
-    /// to reconcile.
+    /// message waits in the session's queue: the view lists it (`queued`) as
+    /// waiting for that reconciliation while `latest` stays the turn the
+    /// session waits on, and the session's stream pushes that view. The
+    /// reconciliation closes the turn, the message starts by itself, and the
+    /// view names no attempt to reconcile and no queued message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sessions_view_names_the_attempt_it_waits_on_while_a_message_queues() {
         use crate::harness::inbox::{self, InputKind};
@@ -1423,19 +1521,22 @@ mod tests {
         };
         server.client.admit_chat(&session, &submission).await.unwrap();
         let queued = pushed_view(&mut events, |pushed| {
-            pushed.queued_request.as_ref().is_some_and(|r| r.message_id == "msg-next")
+            pushed.queued.iter().any(|q| q.receipt.message_id == "msg-next")
                 && pushed.awaiting_reconciliation.as_ref().map(|waiting| &waiting.key) == Some(&key)
         })
         .await;
         assert_eq!(queued.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "latest stays the turn the session waits on");
+        assert_eq!(queued.queued.iter().map(|q| &q.waits_for).collect::<Vec<_>>(), [&WaitsFor::Reconciliation { key: key.clone() }]);
         tokio::time::sleep(Duration::from_millis(300)).await;
         let shown = view().await;
-        assert_eq!((shown["queued_request"]["messageId"].as_str(), shown["queued_request"]["delivery"]["phase"].as_str()), (Some("msg-next"), Some("pending")));
+        assert_eq!((shown["queued"][0]["receipt"]["messageId"].as_str(), shown["queued"][0]["receipt"]["delivery"]["phase"].as_str()), (Some("msg-next"), Some("pending")));
+        assert_eq!(shown["queued"][0]["waits_for"], json!({ "kind": "reconciliation", "key": key }));
         assert_eq!(shown["awaiting_reconciliation"], json!({ "key": key, "child": false }), "one of the session's own");
+        assert_eq!(shown["awaiting_projection"], Value::Null);
 
         let request: ReconcileRequest = serde_json::from_value(json!({ "key": key, "outcome": "failed", "evidence": "nothing was written" })).unwrap();
         server.client.post_json::<Value, _>("/v1/harness/attempts/reconcile", &request).await.unwrap();
-        let started = pushed_view(&mut events, |pushed| pushed.awaiting_reconciliation.is_none() && pushed.queued_request.is_none()).await;
+        let started = pushed_view(&mut events, |pushed| pushed.awaiting_reconciliation.is_none() && pushed.queued.is_empty()).await;
         assert_ne!(started.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "the message started its own turn");
         assert!(matches!(
             runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
@@ -1475,10 +1576,20 @@ mod tests {
         (held, run, attempt.key)
     }
 
-    /// The assistant messages of `run`'s turn in `session`.
+    /// The assistant messages of `run`'s turn in `session`. The read is
+    /// tried again while a later turn of the session keeps changing its
+    /// conversation ("changed repeatedly").
     async fn answers_of(runtime: &Runtime, session: &str, run: &str) -> Vec<String> {
         use crate::runtime::conversation::ConversationItemContent;
-        let turn = runtime.context.runtime.get_conversation_turn(session, run).await.unwrap().unwrap();
+        let mut read = runtime.context.runtime.get_conversation_turn(session, run).await;
+        for _ in 0..50 {
+            if read.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            read = runtime.context.runtime.get_conversation_turn(session, run).await;
+        }
+        let turn = read.unwrap().expect("the turn is in the conversation");
         turn.items
             .into_iter()
             .filter_map(|item| match item.content {
@@ -1518,13 +1629,13 @@ mod tests {
             };
             server.client.admit_chat(&session, &submission).await.unwrap();
             if !held_first {
-                pushed_view(&mut events, |pushed| pushed.queued_request.as_ref().is_some_and(|r| r.message_id == "msg-next")).await;
+                pushed_view(&mut events, |pushed| pushed.queued.iter().any(|q| q.receipt.message_id == "msg-next")).await;
                 // The message waits behind the open turn before the retry takes it.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 runtime.harness().retry_projection(&key);
             }
             let started = pushed_view(&mut events, |pushed| {
-                pushed.queued_request.is_none() && pushed.latest.as_ref().is_some_and(|l| l.run_id != held.run_id)
+                pushed.queued.is_empty() && pushed.latest.as_ref().is_some_and(|l| l.run_id != held.run_id)
             })
             .await;
             assert!(started.latest.is_some(), "held first: {held_first}");
@@ -1540,6 +1651,87 @@ mod tests {
             events.shutdown().await;
         }
 
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A turn whose decided answer the projection retry cannot yet bring
+    /// into the conversation holds its session, and the session's view says
+    /// so. A message queued behind the turn waits for it while it runs, then,
+    /// once the retry holds it, for the answer's projection
+    /// (`awaiting_projection`): the tries that failed as the ledger counted
+    /// them (the try the waiting message hurried does not count), the tries
+    /// allowed, when the last began and the next is due, and the last error
+    /// with its paths redacted. A message after it waits for the earlier one.
+    /// The hold changing alone pushes the view. Once the answer is saved the
+    /// turn closes completed, the message starts, and the view names no hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sessions_view_names_the_unsaved_answer_a_message_waits_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let view = || async {
+            let path = format!("/v1/sessions/{}/harness", crate::daemon::protocol::path_segment(&session).unwrap());
+            server.client.get_json::<Value>(&path, &[]).await.unwrap()
+        };
+        let mut events = server.client.runtime_events(&session).await.unwrap();
+        let (held, run, key) = queued_turn(&runtime, &session, "msg-held").await;
+        let answered = AttemptReport { projection: Some(OutcomeProjection::Answer), answer: Some("the late answer".into()), ..Default::default() };
+        ledger.finish(&key, AttemptPhase::Settled, answered).unwrap();
+        // The call has not returned yet: its run and its turn are open.
+        drop(run);
+        for message in ["msg-next", "msg-after"] {
+            let submission = crate::daemon::client::ChatSubmission {
+                message_id: message.into(),
+                ..crate::daemon::client::ChatSubmission::new("and now?".into(), "and now?".into())
+            };
+            server.client.admit_chat(&session, &submission).await.unwrap();
+        }
+        let waiting = pushed_view(&mut events, |pushed| pushed.queued.len() == 2).await;
+        let waits: Vec<_> = waiting.queued.iter().map(|q| (q.receipt.message_id.as_str(), &q.waits_for)).collect();
+        assert_eq!(waits, [("msg-next", &WaitsFor::RunningTurn { run_id: held.run_id.clone() }), ("msg-after", &WaitsFor::EarlierInput)]);
+        assert!(waiting.awaiting_projection.is_none());
+
+        // Two starts could not bring the answer in, and the run's record no
+        // longer reads: the error names a path. The call hands the answer to
+        // the retry, which tries it at once for the waiting message.
+        for _ in 0..2 {
+            ledger.projection_failed(&key).unwrap();
+        }
+        let state = runtime.store.shared_state();
+        let record = state.get("runtime.runs", &held.run_id).unwrap().unwrap().value;
+        let private = dir.path().join("private-notes");
+        let mut unreadable = record.clone();
+        unreadable["startedAtTs"] = json!(private.to_str().unwrap());
+        state.put("runtime.runs", &held.run_id, unreadable).unwrap();
+        runtime.harness().retry_projection(&key);
+        let holding = pushed_view(&mut events, |pushed| pushed.awaiting_projection.as_ref().is_some_and(|hold| hold.last_error.is_some())).await;
+        let hold = holding.awaiting_projection.clone().unwrap();
+        assert_eq!((&hold.key, hold.failed, hold.allowed, hold.abandoning), (&key, 2, 12, false), "the hurried try did not count");
+        let error = hold.last_error.as_deref().unwrap();
+        assert!(error.contains("<path>") && !error.contains(private.to_str().unwrap()), "{error}");
+        assert!(hold.tried_at_ms.is_some_and(|tried| tried <= hold.next_try_at_ms));
+        let waits: Vec<_> = holding.queued.iter().map(|q| &q.waits_for).collect();
+        assert_eq!(waits, [&WaitsFor::Projection(hold.clone()), &WaitsFor::EarlierInput]);
+        assert_eq!(ledger.projection_failures(&key).unwrap(), Some(2));
+        let shown = view().await;
+        assert_eq!((shown["queued"][0]["waits_for"]["kind"].as_str(), shown["queued"][1]["waits_for"]["kind"].as_str()), (Some("projection"), Some("earlier_input")));
+        assert_eq!((&shown["awaiting_projection"]["key"], &shown["awaiting_projection"]["failed"]), (&json!(key), &json!(2)));
+
+        // The record reads again; the next hurried try saves the answer.
+        state.put("runtime.runs", &held.run_id, record).unwrap();
+        assert!(runtime.harness().hurry_projection(&held.run_id, tokio::time::Instant::now()));
+        let started = pushed_view(&mut events, |pushed| pushed.awaiting_projection.is_none() && pushed.queued.iter().all(|q| q.receipt.message_id != "msg-next")).await;
+        assert_ne!(started.latest.as_ref().map(|l| l.run_id.as_str()), Some(held.run_id.as_str()), "the message started its own turn");
+        assert!(matches!(
+            runtime.context.turn_state(&session, &held.run_id).await.unwrap(),
+            Some(mmdb::context::TurnState::Closed(summary)) if summary.outcome.status == mmdb::context::TurnStatus::Completed
+        ));
+        assert_eq!(answers_of(&runtime, &session, &held.run_id).await, ["the late answer"]);
+
+        events.shutdown().await;
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }

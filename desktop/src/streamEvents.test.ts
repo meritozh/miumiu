@@ -100,7 +100,7 @@ test("a resolution takes its request off the list, and one not listed changes no
 // The session harness view as src/daemon/harness.rs serializes it (`harness_changed`).
 test("a harness view is read when it carries the session's settings", () => {
   const settings = { preference: null, runtime_mode: "auto", interaction_mode: null };
-  const view = { draft: null, settings, latest: { run_id: "run-1", phase: "running" }, queued_request: null };
+  const view = { draft: null, settings, latest: { run_id: "run-1", phase: "running" }, queued: [], awaiting_projection: null };
   expect(harnessView(view)?.settings).toEqual(settings);
   expect(harnessView({ latest: null })).toBe(null);
   expect(harnessView("x")).toBe(null);
