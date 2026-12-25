@@ -27,7 +27,7 @@ pub use turn::ContextTurn;
 mod turns;
 pub(crate) use turns::{opening_kind, turn_outcome};
 #[cfg(feature = "feature-work")]
-pub(crate) use turns::{turn_receipts, CallReceipt};
+pub(crate) use turns::{turn_call_arguments, turn_receipts, CallReceipt};
 mod user_turn;
 #[cfg(test)]
 pub(crate) use user_turn::HumanTurnLease;

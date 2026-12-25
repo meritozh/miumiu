@@ -1070,7 +1070,7 @@ async fn start_work(
         ledger.clone(),
     )
     .await?;
-    driver.attach_intake(intake.clone());
+    driver.attach_intake(intake.clone()).await;
     cleanup.work_driver = Some(driver.clone());
     Ok(Arc::new(WorkRuntimeServices {
         intake,

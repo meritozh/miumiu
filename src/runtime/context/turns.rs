@@ -104,6 +104,24 @@ pub(crate) fn turn_receipts(store: &ContextStore<'_>, session: &str, run: &str) 
         .collect()
 }
 
+/// The arguments the call `call_id` of the turn of `run` in `session` was
+/// made with, as the turn records the call's start; none when the turn
+/// records no such call, or its record cannot be read whole.
+#[cfg(feature = "feature-work")]
+pub(crate) fn turn_call_arguments(store: &ContextStore<'_>, session: &str, run: &str, call_id: &str) -> anyhow::Result<Option<Value>> {
+    let Some(call) = turn_calls(store, session, run)?.into_iter().find(|call| call.call_id == call_id) else {
+        return Ok(None);
+    };
+    let page = store.read_payload(&call.call.pin, 0, mmdb::context::MAX_RECORD_BYTES)?;
+    if page.next_offset.is_some() {
+        return Ok(None);
+    }
+    Ok(match serde_json::from_slice(&page.bytes) {
+        Ok(crate::agent::types::AgentEvent::ToolStart { arguments, .. }) => Some(arguments),
+        _ => None,
+    })
+}
+
 fn turn_calls(store: &ContextStore<'_>, session: &str, run: &str) -> ContextResult<Vec<TurnCall>> {
     let mut calls = Vec::new();
     let mut after: Option<String> = None;

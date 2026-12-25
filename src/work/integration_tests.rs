@@ -1300,6 +1300,15 @@ mod b1 {
         extra: Vec<crate::runtime::execution::ExecutionTool>,
         model: MockModel,
     ) -> GraphRound {
+        let rt = graph_host(f, model.clone());
+        let id = rt.create(crate::features::standard_snapshot(), graph_request(f, coding, harness)).unwrap().work_id;
+        graph_round_of(f, id, extra, model).await
+    }
+
+    /// Makes `f`'s Work runtime one on a host that grants Work's
+    /// orchestration, its graphs' model calls reaching `model`.
+    #[cfg(feature = "feature-work-graph")]
+    fn graph_host(f: &mut Fixture, model: MockModel) -> Arc<WorkRuntime> {
         let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
         let environments = sandbox.root().join(".test-work-environments");
         f.work = WorkRuntime::with_options(
@@ -1307,17 +1316,34 @@ mod b1 {
             sandbox, environments, Some(crate::features::standard_snapshot()),
         ).unwrap();
         let rt = runtime(f);
-        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-        let registry = Arc::new(ToolRegistry::new());
         // A Work gets its orchestration only from a host with graph services.
-        rt.install_graph_services(super::execution_tests::router(model.clone()), Default::default());
+        rt.install_graph_services(super::execution_tests::router(model), Default::default());
+        rt
+    }
+
+    /// The request for a graph round's Work (`graph_round`).
+    #[cfg(feature = "feature-work-graph")]
+    fn graph_request(f: &Fixture, coding: Option<bool>, harness: miumiu_contracts::harness::HarnessSelection) -> WorkCreateRequest {
         let mut request = create_request(f);
         if let Some(shell) = coding {
             request.spec.directories.clear();
             request.spec.coding = Some(CodingProject { repository: repo(f), base: "HEAD".into(), shell });
         }
         request.spec.harness = harness;
-        let id = rt.create(crate::features::standard_snapshot(), request).unwrap().work_id;
+        request
+    }
+
+    /// The first round of the Work `id`, on the host `graph_host` made.
+    #[cfg(feature = "feature-work-graph")]
+    async fn graph_round_of(
+        f: &mut Fixture,
+        id: WorkId,
+        extra: Vec<crate::runtime::execution::ExecutionTool>,
+        model: MockModel,
+    ) -> GraphRound {
+        let rt = runtime(f);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
         let resources = &rt.store.spec(id, 1).unwrap().definition.mandate.resources;
         let env = CodingProject::from_resources(resources).map(|project| rt.prepare_environment(id, &project.clone()).unwrap());
         let environment_id = env.as_ref().map(|env| env.id.clone());
@@ -1330,6 +1356,103 @@ mod b1 {
         let ledger = super::execution_tests::ledger(f);
         let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
         GraphRound { worktree: env.map(|env| env.directory.clone()), input, ledger, sessions, start }
+    }
+
+    /// What a daemon stopped while a graph round's step waited for its
+    /// owner leaves for its next start (`stop_while_a_step_waits`).
+    #[cfg(feature = "feature-work-graph")]
+    struct Stopped {
+        /// The step's approval, as the round's attempt asked for it.
+        asked: crate::harness::ledger::Approval,
+        /// The ledger of the next start, recovered.
+        ledger: crate::harness::ledger::AttemptLedger,
+        /// The stopped daemon's sessions, kept until the test ends.
+        _sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
+    }
+
+    /// Runs `round` until its graph's edit step waits for its owner's
+    /// approval at the round's attempt, records the step's intent there when
+    /// `passed_gate` (as the gate records it before the edit runs) and each
+    /// of `also` as an intent of the attempt's own, and stops the daemon
+    /// there: the round's future goes, and with it the task that drives its
+    /// graph. Then recovers the stores as the next start does before Work
+    /// starts, graph recovery included.
+    #[cfg(feature = "feature-work-graph")]
+    async fn stop_while_a_step_waits(f: &Fixture, round: GraphRound, passed_gate: bool, also: &[&str]) -> Stopped {
+        use crate::harness::ledger::ApprovalPhase;
+        use crate::runtime::graph::{GraphEngine, GraphStore, RuntimeGraphExecutor};
+        let GraphRound { input, ledger, sessions, start, .. } = round;
+        let mut running = Box::pin(sessions.run_work(start));
+        let (attempt, asked) = loop {
+            tokio::select! {
+                _ = &mut running => panic!("the round waits for its owner"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            let Some(attempt) = ledger.current(&input.run.run_id).unwrap() else { continue };
+            if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
+                break (attempt, pending);
+            }
+        };
+        if passed_gate {
+            ledger.action_started(&attempt.key, &asked.approval_id, &asked.action_digest, None).unwrap();
+        }
+        for action in also {
+            ledger.action_started(&attempt.key, action, &asked.action_digest, None).unwrap();
+        }
+        drop(running);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (ledger, runs) = (super::execution_tests::ledger(f), RunEngine::new(f.runtime.clone()));
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        crate::composition::bundle::recover_executions(&ledger, &runs, &context).await.unwrap();
+        let executor = RuntimeGraphExecutor::new(
+            Arc::new(ToolRegistry::new()), super::execution_tests::router(MockModel::default()), crate::features::FeatureScopeId::GLOBAL,
+            Arc::new(crate::features::standard_snapshot()), String::new(), Default::default(),
+        );
+        let calls = crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs };
+        GraphEngine::new(GraphStore::new(f.runtime.clone()), Arc::new(executor)).recover_incomplete(&calls).await.unwrap();
+        Stopped { asked, ledger, _sessions: sessions }
+    }
+
+    /// Starts Work's driver over `ledger` as the daemon's start does once
+    /// the stores recovered, `graph_recovered` when graph recovery ran too,
+    /// with every round's model call reaching `model`.
+    #[cfg(feature = "feature-work-graph")]
+    async fn restart_driver<M>(f: &Fixture, graph_recovered: bool, ledger: &crate::harness::ledger::AttemptLedger, model: M) -> Arc<WorkDriver>
+    where
+        M: ModelClient + Clone + 'static,
+    {
+        let rt = runtime(f);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
+        let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+        WorkDriver::start_with_limits(1, graph_recovered, rt, runs, sessions, registry, ledger.clone()).await.unwrap()
+    }
+
+    /// A model whose calls each wait until the test lets them through.
+    #[cfg(feature = "feature-work-graph")]
+    fn gated(inner: MockModel) -> GateModel {
+        GateModel {
+            inner, entered: Default::default(), release: Arc::new(tokio::sync::Semaphore::new(0)),
+            active: Default::default(), calls: Default::default(),
+        }
+    }
+
+    /// The record of the round of the Work `id` whose run is `run`.
+    #[cfg(feature = "feature-work-graph")]
+    fn graph_round_record(rt: &WorkRuntime, id: WorkId, run: &str) -> ExecutionRound {
+        rt.store.require(&crate::work::store::round_key(id, run)).unwrap()
+    }
+
+    /// Lets `model`'s waiting calls through, then stops `driver`.
+    #[cfg(feature = "feature-work-graph")]
+    async fn release_and_stop(model: &GateModel, driver: &WorkDriver) {
+        model.release.add_permits(8);
+        driver.stop(Duration::from_secs(5)).await.unwrap();
     }
 
     /// The model turns of a round that runs `steps` as a Work graph and then
@@ -1471,12 +1594,7 @@ mod b1 {
             // The daemon starts again; the next round takes the Work's
             // instruction, which the first round left unprocessed.
             let model = MockModel::from_stream_turns([decision_turn(vec![1])]);
-            let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-            let registry = Arc::new(ToolRegistry::new());
-            let ledger = super::execution_tests::ledger(&f);
-            let sessions = super::execution_tests::sessions(&f, &rt, context, registry.clone(), ledger.clone(), model.clone()).await;
-            let runs = Arc::new(RunEngine::new(f.runtime.clone()));
-            let driver = WorkDriver::start_with_limits(1, graph_recovered, rt.clone(), runs, sessions, registry, ledger).await.unwrap();
+            let driver = restart_driver(&f, graph_recovered, &super::execution_tests::ledger(&f), model.clone()).await;
             let waiting = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
             assert!(waiting.recovery.is_empty(), "graph_recovered: {graph_recovered}: {:?}", waiting.recovery);
             assert_eq!(model.request_count(), 1, "the next round ran");
@@ -1489,58 +1607,34 @@ mod b1 {
     /// the round's attempt recorded no intent for it: at the next start the
     /// step ends as having made no effect and its graph fails, rather than
     /// waiting for the owner to say whether a step that never ran happened.
-    /// The round's attempt still awaits its owner for the `work_graph` call
-    /// itself, as any round cut off inside a call does. A step whose intent
-    /// the attempt did record (as the gate records it before the edit runs)
-    /// stays in doubt. Either way, once the owner reconciles the round's
-    /// attempt, Work settles the round needing recovery for unknown effects
-    /// (the call has no result) with no question to answer, and neither
-    /// Resume nor Retry clears it: a known limit, the same with the step in
-    /// doubt as without.
+    /// The round's attempt, cut off in its `work_graph` call, is then
+    /// settled from that graph at the same start: `recovery` reconciles it
+    /// Interrupted and the call returns what the graph says, so the Work
+    /// needs a Retry, as any round a restart cuts off does, not the owner's
+    /// reconciliation, and after the Retry and another restart its next
+    /// round runs. The same holds when the call's result was written before
+    /// the cut (a start cut off after writing it, or a live call whose
+    /// result came before its receipt). A step whose intent the attempt did
+    /// record (as the gate records it before the edit runs) stays in doubt:
+    /// its graph asks whether it happened, and the start posts that as the
+    /// round's question, the leaf's doubt left to it; answered, the graph
+    /// fails and the next round runs.
     #[cfg(feature = "feature-work-graph")]
     #[tokio::test]
     async fn a_graph_step_waiting_for_approval_at_a_restart_made_no_effect() {
         use crate::harness::ledger::{ApprovalPhase, AttemptPhase};
-        use crate::runtime::graph::{model::{EffectReceiptStatus, GraphRunStatus, NodeExecutionStatus}, GraphEngine, GraphStore, RuntimeGraphExecutor};
+        use crate::runtime::graph::{model::{EffectReceiptStatus, GraphRunStatus, GraphSuspensionReason, NodeExecutionStatus}, GraphStore};
         use miumiu_contracts::permission::RuntimeMode;
         let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
         let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
-        for passed_gate in [false, true] {
+        for (passed_gate, planted) in [(false, false), (false, true), (true, false)] {
+            let case = format!("passed_gate: {passed_gate}, planted: {planted}");
             let mut f = Fixture::new();
-            let GraphRound { worktree, input, ledger, sessions, start } = graph_round(&mut f, Some(false), ask.clone(), vec![], graph_turns(&["project_write"], edit.clone())).await;
-            let mut round = Box::pin(sessions.run_work(start));
-            let (attempt, pending) = loop {
-                tokio::select! {
-                    _ = &mut round => panic!("the round waits for its owner"),
-                    () = tokio::time::sleep(Duration::from_millis(20)) => {}
-                }
-                let Some(attempt) = ledger.current(&input.run.run_id).unwrap() else { continue };
-                if let Some(pending) = attempt.approvals.iter().find(|a| a.phase == ApprovalPhase::Pending).cloned() {
-                    break (attempt, pending);
-                }
-            };
-            if passed_gate {
-                ledger.action_started(&attempt.key, &pending.approval_id, &pending.action_digest, None).unwrap();
-            }
-            // The daemon stops: the round's future goes, and with it the
-            // task that drives its graph.
-            drop(round);
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let round = graph_round(&mut f, Some(false), ask.clone(), vec![], graph_turns(&["project_write"], edit.clone())).await;
+            let (worktree, input) = (round.worktree.clone(), round.input.clone());
+            let Stopped { asked: pending, ledger, .. } = stop_while_a_step_waits(&f, round, passed_gate, &[]).await;
 
-            let (ledger, runs) = (super::execution_tests::ledger(&f), RunEngine::new(f.runtime.clone()));
-            let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
-            crate::composition::bundle::recover_executions(&ledger, &runs, &context).await.unwrap();
             let store = GraphStore::new(f.runtime.clone());
-            let executor = RuntimeGraphExecutor::new(
-                Arc::new(ToolRegistry::new()), super::execution_tests::router(MockModel::default()), crate::features::FeatureScopeId::GLOBAL,
-                Arc::new(crate::features::standard_snapshot()), String::new(), Default::default(),
-            );
-            let calls = crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs };
-            GraphEngine::new(store.clone(), Arc::new(executor)).recover_incomplete(&calls).await.unwrap();
-
             let binding = input.run.work.unwrap();
             let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
             let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
@@ -1551,33 +1645,226 @@ mod b1 {
             } else {
                 (GraphRunStatus::Failed, NodeExecutionStatus::Failed, EffectReceiptStatus::NotCommitted)
             };
-            assert_eq!((graph.status, execution.status, receipt), expected, "passed_gate: {passed_gate}");
+            assert_eq!((graph.status, execution.status, receipt), expected, "{case}");
             if !passed_gate {
                 assert_eq!(execution.error_code.as_deref(), Some("leaf_not_admitted"));
             }
             assert_eq!(fs::read_to_string(worktree.unwrap().join("value.txt")).unwrap(), "source\n");
-            let round = ledger.current(&input.run.run_id).unwrap().unwrap();
-            assert_eq!(round.phase, AttemptPhase::NeedsReconciliation, "the round's work_graph call awaits its owner");
-            assert!(round.pending_actions.iter().any(|id| !id.starts_with("leaf/")), "{:?}", round.pending_actions);
-            let asked = round.approvals.iter().find(|a| a.approval_id == pending.approval_id).unwrap();
-            assert_eq!(asked.phase, ApprovalPhase::Invalidated);
-
-            let reconcile = crate::harness::ledger::ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the round stopped".into(), actor: "owner".into() };
-            let command = crate::harness::ledger::ControlCommand { command_id: "reconcile-round".into(), control_revision: round.control_revision, action: reconcile };
-            ledger.control(&round.key, &command).unwrap();
-            let decided = ledger.current(&input.run.run_id).unwrap().unwrap();
-            runtime(&f).reconcile_attempt(&ledger, &decided).await.unwrap();
-            let settled = f.view(binding.work_id);
-            assert_eq!((settled.phase, settled.attention, settled.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "passed_gate: {passed_gate}");
-            assert!(settled.recovery.contains(&RecoveryReason::UnknownEffects), "{:?}", settled.recovery);
+            let id = binding.work_id;
             let rt = runtime(&f);
-            for action in [WorkUserAction::Resume, WorkUserAction::Retry] {
-                super::command(&rt, &f, binding.work_id, action.clone());
-                let after = f.view(binding.work_id);
-                assert_eq!((after.phase, after.attention, after.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "{action:?}, passed_gate: {passed_gate}");
-                assert!(after.recovery.contains(&RecoveryReason::UnknownEffects), "{action:?}: {:?}", after.recovery);
+            let work_round = || graph_round_record(&rt, id, &input.run.run_id);
+            let call = rt.round_receipts(&work_round()).unwrap().into_iter().find(|c| c.name == "work_graph").expect("the round's work_graph call").id;
+            let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+            assert_eq!(round.phase, AttemptPhase::NeedsReconciliation, "the round's attempt was cut off in its work_graph call");
+            assert!(round.pending_actions.contains(&call), "{:?}", round.pending_actions);
+            if planted {
+                let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+                context.record_call_result(&input.run.session_id, &input.run.run_id, &call, ToolOutcome::Succeeded, "{}".into(), None).await.unwrap();
+            }
+
+            // Work starts; a next round would wait at its model call.
+            let model = gated(MockModel::from_stream_turns([decision_turn(vec![1])]));
+            let driver = restart_driver(&f, true, &ledger, model.clone()).await;
+            let settled = ledger.current(&input.run.run_id).unwrap().unwrap();
+            assert_eq!(settled.phase, AttemptPhase::Interrupted, "{case}");
+            let note = settled.report.as_ref().and_then(|r| r.reconciliation.as_ref()).expect("the attempt was reconciled");
+            assert_eq!((note.actor.as_str(), note.resolved_actions.as_slice()), ("recovery", [call.clone()].as_slice()), "{case}");
+            let asked = settled.approvals.iter().find(|a| a.approval_id == pending.approval_id).unwrap();
+            assert_eq!(asked.phase, ApprovalPhase::Invalidated);
+            let calls = rt.round_receipts(&work_round()).unwrap();
+            assert_eq!(calls.iter().map(|c| (c.id.as_str(), c.outcome)).collect::<Vec<_>>(), [(call.as_str(), Some(ToolOutcome::Succeeded))], "{case}");
+            let view = f.view(id);
+            assert!(!view.recovery.contains(&RecoveryReason::UnknownEffects), "{case}: {:?}", view.recovery);
+
+            if passed_gate {
+                // The leaf's doubt is the graph's question, which the round asks.
+                let leaf = settled.recent_effects.iter().find(|e| e.action_id == pending.approval_id).expect("the leaf's receipt");
+                assert_eq!(leaf.outcome, serde_json::to_value(ToolOutcome::EffectUnknown).unwrap());
+                assert_eq!((view.phase, view.recovery.len()), (WorkPhase::NeedsAnswer, 0), "{case}");
+                let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: view.attention.unwrap() - 1, limit: 1 }).unwrap() else { panic!() };
+                let attention = &asked.items[0];
+                let decision = crate::work::ChildDecision {
+                    run_id: graph.run_id.clone(),
+                    plan_revision: graph.active_plan_revision,
+                    execution_id: execution.execution_id.clone(),
+                    reason: GraphSuspensionReason::EffectUnknown,
+                };
+                assert_eq!((attention.child.as_ref(), attention.choices.as_slice()), (Some(&decision), ["确认已发生".to_string(), "确认未发生".to_string()].as_slice()));
+                let answer = WorkUserAction::Answer { attention: attention.id, expected_attention_revision: attention.revision };
+                rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "确认未发生".into(), action: answer }).unwrap();
+                let answered = store.get_run(&graph.run_id).unwrap().unwrap().value;
+                let node = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+                let receipt = store.list_effects(&graph.run_id).unwrap().remove(0).value.status;
+                assert_eq!((answered.status, node.error_code.as_deref(), receipt), (GraphRunStatus::Failed, Some("operator_reconciled"), EffectReceiptStatus::NotCommitted));
+                tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.expect("the next round starts");
+                assert!(f.view(id).recovery.is_empty(), "{:?}", f.view(id).recovery);
+                release_and_stop(&model, &driver).await;
+            } else {
+                // A Retry, as for any round a restart cut off, then another
+                // restart before the next round is reserved: the Work is
+                // ready with only an ended graph, and its next round runs.
+                // (A running driver would reserve the round at once, and
+                // stopping it asks for a Resume, so the owner's commands go
+                // to a daemon whose driver has stopped.)
+                assert_eq!((view.phase, view.attention, view.active_run.as_deref()), (WorkPhase::NeedsRecovery, None, None), "{case}");
+                assert_eq!(view.recovery, [RecoveryReason::Interrupted].into(), "{case}");
+                release_and_stop(&model, &driver).await;
+                rt.open_admission();
+                super::command(&rt, &f, id, WorkUserAction::Retry);
+                super::command(&rt, &f, id, WorkUserAction::Resume);
+                let ready = rt.store.work(id).unwrap();
+                assert!(ready.can_run(), "{ready:?}");
+                let model = gated(MockModel::from_stream_turns([decision_turn(vec![1])]));
+                let driver = restart_driver(&f, true, &ledger, model.clone()).await;
+                tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.expect("the next round starts");
+                assert!(f.view(id).recovery.is_empty(), "{case}: {:?}", f.view(id).recovery);
+                release_and_stop(&model, &driver).await;
             }
         }
+    }
+
+    /// A round that resumed a Work graph and was cut off in that call by a
+    /// restart is settled from the graph it resumed, which the call's
+    /// recorded arguments name (a creating call's graph id would name a
+    /// graph that does not exist): the resumed edit step waited for the
+    /// owner's approval at the resuming round's attempt, so it made no
+    /// effect and the graph failed, and that attempt is reconciled by
+    /// `recovery`, its call returning the graph's state.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_resumed_graph_call_cut_off_by_a_restart_settles_from_the_graph_it_resumed() {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::GraphRunStatus, GraphStore};
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let mut f = Fixture::new();
+        let steps = json!([{"approval": "go on?"}, {"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let first = graph_round(&mut f, Some(false), ask, vec![], graph_turns(&["project_write"], steps)).await;
+        let (input, ledger) = (first.input.clone(), first.ledger.clone());
+        let _ = tokio::time::timeout(Duration::from_secs(30), first.sessions.run_work(first.start)).await.expect("the first round ends");
+        let binding = input.run.work.unwrap();
+        let id = binding.work_id;
+        let store = GraphStore::new(f.runtime.clone());
+        let graph = store.work_children(id, binding.cycle_no).unwrap().remove(0);
+        assert_eq!(graph.status, GraphRunStatus::Suspended, "the graph waits for the owner's approval");
+
+        // The owner approves the graph's step; the next round resumes the
+        // graph, and its edit step waits for the owner at that round's attempt.
+        let rt = runtime(&f);
+        rt.settle_round(&ledger, id).unwrap();
+        let waiting = f.view(id).attention.expect("the round asks the owner about the step");
+        let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: waiting - 1, limit: 1 }).unwrap() else { panic!() };
+        let answer = WorkUserAction::Answer { attention: asked.items[0].id, expected_attention_revision: asked.items[0].revision };
+        rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "批准".into(), action: answer }).unwrap();
+        let second = super::execution_tests::reserve(&f, id);
+        let grants = crate::work::tools::assemble(&rt, &second, &f.view(id).spec.definition).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let start = super::execution_tests::claim(&f, &registry, second.clone(), grants);
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("resume-it", "work_graph", json!({"request": {"resume_child": graph.run_id}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("resumed the graph"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let sessions = super::execution_tests::sessions(&f, &rt, context, registry, ledger.clone(), model).await;
+        let round = GraphRound { worktree: None, input: second.clone(), ledger: ledger.clone(), sessions, start };
+        let Stopped { ledger, .. } = stop_while_a_step_waits(&f, round, false, &[]).await;
+        let call = rt.round_receipts(&graph_round_record(&rt, id, &second.run.run_id)).unwrap().into_iter().find(|c| c.name == "work_graph").unwrap().id;
+        let cut = ledger.current(&second.run.run_id).unwrap().unwrap();
+        assert_eq!((cut.phase, cut.pending_actions.as_slice()), (AttemptPhase::NeedsReconciliation, [call.clone()].as_slice()));
+        let resumed = store.get_run(&graph.run_id).unwrap().unwrap().value;
+        assert_eq!(resumed.status, GraphRunStatus::Failed, "the resumed step never passed its round's gate");
+        assert_eq!(resumed.work_owner.as_ref().map(|o| &o.round.attempt), Some(&cut.key), "the resuming round's attempt drove the graph");
+
+        let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+        let settled = ledger.current(&second.run.run_id).unwrap().unwrap();
+        let note = settled.report.as_ref().and_then(|r| r.reconciliation.as_ref()).expect("the attempt was reconciled");
+        assert_eq!((settled.phase, note.actor.as_str(), note.resolved_actions.as_slice()), (AttemptPhase::Interrupted, "recovery", [call.clone()].as_slice()));
+        assert!(note.evidence.contains(&graph.run_id), "{}", note.evidence);
+        let calls = rt.round_receipts(&graph_round_record(&rt, id, &second.run.run_id)).unwrap();
+        assert_eq!(calls.iter().map(|c| (c.id.as_str(), c.outcome)).collect::<Vec<_>>(), [(call.as_str(), Some(ToolOutcome::Succeeded))]);
+        assert_eq!(store.work_children(id, binding.cycle_no).unwrap().len(), 1, "the resuming call made no graph of its own");
+        let view = f.view(id);
+        assert_eq!((view.phase, view.recovery.clone()), (WorkPhase::NeedsRecovery, [RecoveryReason::Interrupted].into()));
+        driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A round attempt cut off while it awaits an action that no graph of
+    /// its Work graph calls carries stays with its owner: the start does not
+    /// reconcile it, posts no question and writes no result for its call,
+    /// though the call's graph alone could tell.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_round_attempt_awaiting_an_action_no_graph_carries_stays_with_its_owner() {
+        use crate::harness::ledger::AttemptPhase;
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let mut f = Fixture::new();
+        let round = graph_round(&mut f, Some(false), ask, vec![], graph_turns(&["project_write"], edit)).await;
+        let input = round.input.clone();
+        let Stopped { ledger, .. } = stop_while_a_step_waits(&f, round, false, &["unrelated-call"]).await;
+        let id = input.run.work.unwrap().work_id;
+        let rt = runtime(&f);
+
+        let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+        let cut = ledger.current(&input.run.run_id).unwrap().unwrap();
+        assert_eq!(cut.phase, AttemptPhase::NeedsReconciliation);
+        assert!(cut.pending_actions.iter().any(|a| a == "unrelated-call"), "{:?}", cut.pending_actions);
+        let view = f.view(id);
+        assert_eq!((view.attention, view.active_run.as_deref()), (None, Some(input.run.run_id.as_str())), "no question, and the round still runs");
+        let calls = rt.round_receipts(&graph_round_record(&rt, id, &input.run.run_id)).unwrap();
+        assert_eq!(calls.iter().map(|c| (c.name.as_str(), c.outcome)).collect::<Vec<_>>(), [("work_graph", None)]);
+        driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A question the start posts, settling a round cut off in its Work
+    /// graph call, reaches the Work's topic once the front intake is
+    /// attached, as a question a settled slot posts does: the topic's
+    /// pending attention names the Work.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_question_a_restart_settles_reaches_the_works_topic() {
+        use crate::daemon::testing::human_turn_with_topic;
+        use crate::work::intake::{IntakeAction, IntakeItem, IntakeOutcome, IntakeProposal, WorkIntake};
+        use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+        use miumiu_contracts::topic::TopicRouteSource;
+        let mut f = Fixture::new();
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        let model = graph_turns(&["project_write"], edit);
+        let rt = graph_host(&mut f, model.clone());
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+        context.attach_topics(topics.clone());
+        let topic = topics.create_topic("front", "Edit the value".into(), None, None, TopicRouteSource::ColdStart).unwrap();
+        let intake = WorkIntake::new(rt.clone(), context.clone());
+        // Created in the topic from a chat attempt that asks before edits,
+        // so the Work's rounds ask too.
+        let request = graph_request(&f, Some(false), Default::default());
+        let repository = request.spec.coding.as_ref().unwrap().repository.clone();
+        let human = human_turn_with_topic(&context, "front", Some(topic.topic_id), &format!("Change the value in `{}`", repository.display()), &crate::features::standard_snapshot(), crate::features::FeatureScopeId::GLOBAL).await;
+        let item = IntakeItem {
+            basis: "The human explicitly asked to change the value".into(),
+            action: IntakeAction::Create { spec: request.spec, related_work: None, related_artifacts: vec![] },
+            work_id: None,
+            expected_revision: None,
+        };
+        let asking = EffectiveMode { runtime: RuntimeMode::ApprovalRequired, interaction: InteractionMode::Default, requested: Some(RuntimeMode::ApprovalRequired), fallback: false };
+        let created = intake.submit_from(human.turn.user_turn().unwrap(), IntakeProposal { items: vec![item] }, Some(asking)).await.unwrap();
+        let IntakeOutcome::Succeeded { receipt, .. } = &created[0] else { panic!("{created:?}") };
+        let id = receipt.work_id;
+        drop(human);
+
+        let round = graph_round_of(&mut f, id, vec![], model).await;
+        let Stopped { ledger, .. } = stop_while_a_step_waits(&f, round, true, &[]).await;
+        let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+        assert_eq!(f.view(id).phase, WorkPhase::NeedsAnswer, "the start settled the round with the graph's question");
+        let pending = || topics.get_topic("front", topic.topic_id).unwrap().unwrap().pending_attention;
+        assert_eq!(pending(), None, "the start alone tells the topic nothing");
+        driver.attach_intake(intake.clone()).await;
+        let attention = pending().expect("the topic hears of the question");
+        assert_eq!(attention.work_id, Some(id));
+        assert!(attention.prompt.contains("效果未知"), "{}", attention.prompt);
+        driver.stop(Duration::from_secs(5)).await.unwrap();
     }
 
     /// Runs `round`, whose delegated step's child call asks its owner, while

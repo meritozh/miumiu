@@ -6,7 +6,7 @@ use crate::{
     runtime::{
         execution::{ExecutionHandle, ExecutionInput, ExecutionOperation, ExecutionTool},
         graph::{
-            engine::pending_decision,
+            engine::{pending_decision, CarriedLeaves, WorkCallSettlement},
             model::*,
             runtime_executor::{tool_set_contracts, WorkNodeExecutor},
             GraphEngine, GraphRunRequest, GraphStore, LlmGraphPlanner, ToolContract,
@@ -449,11 +449,70 @@ impl ToolHandler for ChildTool {
         tokio_util::task::AbortOnDropHandle::new(job).await?
     }
 }
+/// How a Work graph call of a round that a restart cut off ended, as the
+/// graph it drove tells (`WorkRuntime::graph_call_end`).
+pub(super) enum GraphCallEnd {
+    /// The call was to create a graph and created none: it had no effect.
+    NoGraph,
+    /// The call drove `graph`, which tells `settlement` of it.
+    Drove { graph: GraphRun, settlement: WorkCallSettlement },
+}
+
+impl GraphCallEnd {
+    /// The leaves of the attempt the call ran in that its graph carries.
+    pub(super) fn leaves(&self) -> Option<&CarriedLeaves> {
+        match self {
+            Self::NoGraph => None,
+            Self::Drove { settlement: WorkCallSettlement::Settled(leaves) | WorkCallSettlement::Asks(_, leaves), .. } => Some(leaves),
+            Self::Drove { settlement: WorkCallSettlement::CannotTell, .. } => None,
+        }
+    }
+}
+
 impl WorkRuntime {
+    /// How the Work graph call `call` of `round`, made with `arguments`,
+    /// ended in the round attempt `attempt`, as the graph it drove tells: a
+    /// resuming call drove the graph it names, a creating one the graph its
+    /// round and call identify (none, when it made none). None when the
+    /// graph is not one of this round's Work and cycle, a creating call's
+    /// graph names another call, a resumed graph is gone, or the graph
+    /// cannot tell.
+    pub(super) fn graph_call_end(
+        &self,
+        round: &ExecutionRound,
+        call: &str,
+        arguments: &Value,
+        attempt: &crate::harness::ledger::AttemptKey,
+    ) -> WorkResult<Option<GraphCallEnd>> {
+        let corrupt = |e: anyhow::Error| WorkError::Corrupt(e.to_string());
+        // A request that does not parse was refused before any graph.
+        let resumed = ChildRequest::parse(arguments).ok().and_then(|request| request.resume_child);
+        let id = match &resumed {
+            Some(id) => id.clone(),
+            None => child_graph_id(&round.run_id, call).map_err(corrupt)?,
+        };
+        let store = GraphStore::new(self.runtime.clone());
+        let Some(graph) = store.get_run(&id).map_err(corrupt)?.map(|stored| stored.value) else {
+            return Ok(resumed.is_none().then_some(GraphCallEnd::NoGraph));
+        };
+        let Some(owner) = &graph.work_owner else { return Ok(None) };
+        let ours = owner.binding.work_id == round.binding.work_id
+            && owner.binding.cycle_no == round.binding.cycle_no
+            && (resumed.is_some() || owner.root_run_id == round.run_id && owner.invocation_id == call);
+        if !ours {
+            return Ok(None);
+        }
+        let settlement = store.work_call_settlement(&graph, attempt).map_err(corrupt)?;
+        if settlement == WorkCallSettlement::CannotTell {
+            return Ok(None);
+        }
+        Ok(Some(GraphCallEnd::Drove { graph, settlement }))
+    }
+
     /// What the round's call `invocation` that drove the graph `run`
     /// returns: the graph's state, once a decision the graph waits for is
     /// posted as the round's question (`request_child_decision`).
-    fn graph_call_result(
+    pub(super) fn graph_call_result(
         &self,
         input: &ExecutionInput,
         invocation: &str,
@@ -542,7 +601,7 @@ impl WorkRuntime {
     }
 }
 
-fn child_result(run: &GraphRun) -> Value {
+pub(super) fn child_result(run: &GraphRun) -> Value {
     json!({"childRunId":run.run_id,"status":run.status,"nodes":run.state.get("nodes"),"suspension":run.suspension,"error":run.error})
 }
 /// Construct the entire explicit plan before publishing a child or dispatching a node.

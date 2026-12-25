@@ -36,7 +36,9 @@ use crate::runtime::agent_call::CallRecords;
 
 mod context_changes;
 mod work_recovery;
-pub(crate) use work_recovery::{pending_decision, reconcile_work_child, retire_parked_work_child};
+pub(crate) use work_recovery::{
+    pending_decision, reconcile_work_child, retire_parked_work_child, CarriedLeaves, WorkCallSettlement,
+};
 
 const MAX_RUN_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_RUN_STATE_BYTES: usize = 16 * 1024 * 1024;
@@ -2931,6 +2933,102 @@ mod tests {
         db.context(ctx.access(None, Actor::User)).unwrap().retract(OperationId::new(), up).unwrap();
         assert!(e3.create_run(sreq).await.is_err());
         assert_eq!((e3.step(&srun.run_id).await.unwrap().status, rec_exec.executed.lock().unwrap().is_empty()), (GraphRunStatus::Failed, true));
+    }
+
+    /// A Work graph tells what became of the round call that drove it once
+    /// nothing of it runs and nothing it did is in doubt beyond its
+    /// question: settled, or asking its owner; it carries its tool leaves'
+    /// actions only for the round attempt that drives it, and the leaf in
+    /// doubt is its question's. Anything else in doubt, or a node running,
+    /// and it cannot tell.
+    #[tokio::test]
+    async fn a_work_graph_tells_what_became_of_the_round_call_that_drove_it() {
+        use crate::work::ChildDecision;
+        use miumiu_contracts::harness::AttemptKey;
+        use super::super::model::{RoundAttempt, WorkGraphOwner};
+        let attempt = AttemptKey { run_id: "round".into(), attempt_id: "round-attempt".into(), fence: 1 };
+        let earlier = AttemptKey { attempt_id: "earlier-attempt".into(), ..attempt.clone() };
+        // The graphs run standalone; the owner a Work records is put on the
+        // run as read, naming the round attempt that drove it.
+        let driven_by = |mut run: GraphRun, by: &AttemptKey| {
+            run.work_owner = Some(WorkGraphOwner {
+                tool_roles: None,
+                tools: Default::default(),
+                mode: miumiu_core::work::WorkOrchestration::Graph,
+                binding: miumiu_core::WorkBinding {
+                    work_id: miumiu_core::WorkId::new(),
+                    cycle_no: 1,
+                    assignment_id: miumiu_core::AssignmentId::new(),
+                    assignment_generation: 1,
+                },
+                root_run_id: "round".into(),
+                invocation_id: "plan-it".into(),
+                spec_revision: 1,
+                control_revision: 1,
+                environment_id: None,
+                request_digest: "request".into(),
+                round: RoundAttempt { attempt: by.clone(), mode: Default::default() },
+            });
+            run
+        };
+        let only_execution = |engine: &GraphEngine, run: &GraphRun| {
+            engine.store().list_node_executions(&run.run_id).unwrap().remove(0).value.execution_id
+        };
+
+        // A write that failed with no effect: settled.
+        let (_tmp, failing) = setup(Arc::new(MockExecutor::new([Err(NodeExecutionFailure::permanent("leaf_not_admitted", "never ran"))])));
+        let failed = failing.run(GraphRunRequest::new("thread", graph(vec![tool_node("write", EffectClass::NonIdempotentWrite)], vec![]), json!({}))).await.unwrap();
+        assert_eq!(failed.status, GraphRunStatus::Failed);
+        let leaf = leaf_action(&only_execution(&failing, &failed));
+        let carried = CarriedLeaves { actions: [leaf.clone()].into(), in_doubt: None };
+        let store = failing.store();
+        assert_eq!(store.work_call_settlement(&driven_by(failed.clone(), &attempt), &attempt).unwrap(), WorkCallSettlement::Settled(carried));
+        assert_eq!(
+            store.work_call_settlement(&driven_by(failed, &earlier), &attempt).unwrap(),
+            WorkCallSettlement::Settled(CarriedLeaves::default()),
+            "a graph another attempt drives carries none of this attempt's leaves"
+        );
+
+        // A write in doubt: the graph asks whether it happened, and its leaf's doubt is that question.
+        let (_tmp, doubting) = setup(Arc::new(MockExecutor::new([Err(NodeExecutionFailure::effect_unknown("transport", "unknown"))])));
+        let unknown = doubting.run(GraphRunRequest::new("thread", graph(vec![tool_node("write", EffectClass::NonIdempotentWrite)], vec![]), json!({}))).await.unwrap();
+        assert_eq!(unknown.status, GraphRunStatus::EffectUnknown);
+        let execution = only_execution(&doubting, &unknown);
+        let decision = ChildDecision {
+            run_id: unknown.run_id.clone(),
+            plan_revision: unknown.active_plan_revision,
+            execution_id: execution.clone(),
+            reason: GraphSuspensionReason::EffectUnknown,
+        };
+        let carried = CarriedLeaves { actions: [leaf_action(&execution)].into(), in_doubt: Some(leaf_action(&execution)) };
+        assert_eq!(doubting.store().work_call_settlement(&driven_by(unknown.clone(), &attempt), &attempt).unwrap(), WorkCallSettlement::Asks(decision, carried));
+        let mut unasked = driven_by(unknown, &attempt);
+        unasked.suspension = None;
+        assert_eq!(
+            doubting.store().work_call_settlement(&unasked, &attempt).unwrap(),
+            WorkCallSettlement::CannotTell,
+            "an effect in doubt that is not the graph's question"
+        );
+
+        // An approval step: the graph asks for it; it is no tool leaf.
+        let (_tmp, approving) = setup(Arc::new(MockExecutor::new([])));
+        let mut approval = restricted_node("approve");
+        approval.kind = NodeKind::Approval { prompt: "Continue?".into() };
+        let suspended = approving.run(GraphRunRequest::new("thread", graph(vec![approval], vec![]), json!({}))).await.unwrap();
+        let decision = pending_decision(&suspended).unwrap();
+        assert_eq!(decision.reason, GraphSuspensionReason::Approval);
+        assert_eq!(
+            approving.store().work_call_settlement(&driven_by(suspended, &attempt), &attempt).unwrap(),
+            WorkCallSettlement::Asks(decision, CarriedLeaves::default())
+        );
+
+        // A write running, its receipt prepared: it cannot tell.
+        let (_tmp, running) = setup(Arc::new(MockExecutor::new([])));
+        let created = running.create_run(GraphRunRequest::new("thread", graph(vec![tool_node("write", EffectClass::NonIdempotentWrite)], vec![]), json!({}))).await.unwrap();
+        start_attempt(&running, &created.run_id).await;
+        let mid_flight = running.store().get_run(&created.run_id).unwrap().unwrap().value;
+        assert_eq!(running.store().list_effects(&created.run_id).unwrap()[0].value.status, EffectReceiptStatus::Prepared);
+        assert_eq!(running.store().work_call_settlement(&driven_by(mid_flight, &attempt), &attempt).unwrap(), WorkCallSettlement::CannotTell);
     }
 
     #[test]

@@ -1,6 +1,9 @@
-//! Work-owned control checkpoints. Return the mutations to the work command
-//! so its receipt and the graph observation become durable together.
+//! What a Work-owned graph tells its Work after the fact, and the Work's
+//! control checkpoints on it. The checkpoints return their mutations to the
+//! work command so its receipt and the graph observation become durable
+//! together.
 use super::*;
+use std::collections::BTreeSet;
 use crate::runtime::graph::journal::GRAPH_STATE_NAMESPACE;
 
 /// The decision the Work graph `run` waits for from its owner: whether to
@@ -21,6 +24,107 @@ pub(crate) fn pending_decision(run: &GraphRun) -> Option<crate::work::ChildDecis
         execution_id: s.execution_id.clone()?,
         reason: s.reason,
     })
+}
+
+/// What a Work graph tells, after a restart, of the call of a round attempt
+/// that drove it (`GraphStore::work_call_settlement`): the graph is the
+/// record of that call's effects.
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WorkCallSettlement {
+    /// Nothing the graph did is in doubt and it waits for no decision of
+    /// its owner: the call drove it to where it stands.
+    Settled(CarriedLeaves),
+    /// The graph waits for its owner's decision, and whatever of it is in
+    /// doubt is that question.
+    Asks(crate::work::ChildDecision, CarriedLeaves),
+    /// A node of the graph may still run, or something it did is in doubt
+    /// beyond its question: only the owner can tell.
+    CannotTell,
+}
+
+/// The actions of a Work graph's tool leaves (`leaf_action`) that the round
+/// attempt driving the graph may still await: how each ended is the
+/// graph's, as its node ended.
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct CarriedLeaves {
+    pub(crate) actions: BTreeSet<String>,
+    /// The one of them whose effect is in doubt: the graph's question.
+    pub(crate) in_doubt: Option<String>,
+}
+
+impl GraphStore {
+    /// What the Work graph `run` tells, after a restart, of the call of the
+    /// round attempt `attempt` that drove it. It cannot tell while a node
+    /// of it runs, other than one parked at its suspension (a start that
+    /// does not recover graphs leaves one running),
+    /// while it replans, or while anything it did is in doubt beyond its
+    /// question: a node execution in doubt, or an effect receipt prepared
+    /// or unknown, that is not its suspended node's. Otherwise it asks
+    /// while it waits for its owner's decision (`pending_decision`), and
+    /// the call is settled. The leaves it carries are its tool leaves' when
+    /// `attempt` drives it (a node's start records the attempt), none
+    /// otherwise.
+    #[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+    pub(crate) fn work_call_settlement(
+        &self,
+        run: &GraphRun,
+        attempt: &miumiu_contracts::harness::AttemptKey,
+    ) -> anyhow::Result<WorkCallSettlement> {
+        let executions: Vec<NodeExecution> = self
+            .list_node_executions(&run.run_id)?
+            .into_iter()
+            .map(|stored| stored.value)
+            .collect();
+        let question = run
+            .suspension
+            .as_ref()
+            .filter(|s| s.reason == GraphSuspensionReason::EffectUnknown)
+            .and_then(|s| s.execution_id.as_deref())
+            .and_then(|id| executions.iter().find(|e| e.execution_id == id));
+        let asked = |execution: &str| question.is_some_and(|q| q.execution_id == execution);
+        // A node parked at the graph's suspension (an approval step) does not run.
+        let parked = |node: &str| run.suspension.as_ref().is_some_and(|s| s.node_id == node);
+        let running = run.running_node_id.as_deref().is_some_and(|node| !parked(node))
+            || run.status == GraphRunStatus::Replanning
+            || executions.iter().any(|e| e.status == NodeExecutionStatus::Running);
+        let in_doubt = executions
+            .iter()
+            .any(|e| e.status == NodeExecutionStatus::EffectUnknown && !asked(&e.execution_id));
+        let asked_effect = question.and_then(|q| q.effect_key.as_deref());
+        let open_effect = self.list_effects(&run.run_id)?.into_iter().any(|r| {
+            matches!(r.value.status, EffectReceiptStatus::Prepared | EffectReceiptStatus::Unknown)
+                && asked_effect != Some(r.value.effect_key.as_str())
+        });
+        if running || in_doubt || open_effect {
+            return Ok(WorkCallSettlement::CannotTell);
+        }
+        let mut leaves = CarriedLeaves::default();
+        if run.work_owner.as_ref().is_some_and(|owner| owner.round.attempt == *attempt) {
+            let mut plans = HashMap::new();
+            for execution in &executions {
+                let plan = match plans.entry(execution.plan_revision) {
+                    std::collections::hash_map::Entry::Occupied(plan) => plan.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => slot.insert(
+                        self.get_plan(&run.run_id, execution.plan_revision)?
+                            .ok_or_else(|| anyhow::anyhow!("plan {} of graph {} is missing", execution.plan_revision, run.run_id))?
+                            .value,
+                    ),
+                };
+                if matches!(graph_node(&plan.graph, &execution.node_id)?.kind, NodeKind::Tool { .. }) {
+                    leaves.actions.insert(leaf_action(&execution.execution_id));
+                }
+            }
+            leaves.in_doubt = question
+                .map(|q| leaf_action(&q.execution_id))
+                .filter(|action| leaves.actions.contains(action));
+        }
+        Ok(match pending_decision(run) {
+            Some(decision) => WorkCallSettlement::Asks(decision, leaves),
+            None => WorkCallSettlement::Settled(leaves),
+        })
+    }
 }
 
 /// Retire a parked plan when its owning specification or cycle is withdrawn.

@@ -207,9 +207,18 @@
   - `reconcile_parent` 先给每个动作记花费，再交给辅助写全部结果；以前是每个动作记花费、写结果交替进行。两者都幂等，任何一处中断，下次启动得到的结局都一样。
   - Work 工具名的唯一来源是 `src/work/graphs.rs` 的自由函数 `tool_name(mode)`（旁边是 `is_graph_tool(name)`），不是上面举例的 `WorkOrchestration::tool_name()`：`WorkOrchestration` 定义在 `miumiu-core`，`src/work` 里给不了它固有方法，而工具名只有 Work 用，不进核心 crate；`src/work/model.rs` 的 `orchestration_compiled(mode)` 是同样的写法。`graph_guidance` 在没有活着的图时的那句也用它拼出两个名字，文字不变。`work_report`、`work_request_input` 与聊天的 `delegate` 工具（`src/tools/implementations/delegate_tool.rs`）不在这一步。`graph_call_result` 今天只有 `graphs.rs` 里的建图与续跑调用，留为私有，F5 需要时再放宽。
 
+- **F5 实施时的出入**（与代码对照后的最窄选择）：
+  - 多了一个重构提交（F5 之二），在了结之前：`pending_decision` 从 `src/work/graphs.rs` 移到图模块（`src/runtime/graph/engine/work_recovery.rs`），谓词与 Work 用同一份；工具效果的回执由账本的 `AttemptLedger::record_tool_receipt` 拼出，`NativeAttempt::record_receipt` 改用它，Work 给效果不明的叶子记回执时不再手写 `{outcome, source}`。
+  - 谓词里「有跑着的节点」不算停在悬挂上的节点：图在审批步骤挂起时 `running_node_id` 仍指着那个节点（`suspend_run`），照字面它就说不清，要问的审批永远提不出来。
+  - 进程外驱动的回合尝试（`restart.in_process` 为假）不了结：重启之后它可能仍在别处改着东西，待处理的动作说明不了它的全部效果。按尝试记下的策略判断，不按 harness 名。
+  - 告知话题：`attach_intake` 改为 async，接上受理时告知启动时了结的 Work（driver 记下它们），没有另设一个组合根可能忘了调用的方法。
+  - 叶子记下的效果是 `effectUnknown`（`ToolOutcome` 的 serde 写法，与实时丢下的叶子一样），上面写作 `effect_unknown`。
+  - 测试：脚本化模型的调用 id 不是 `plan-it`（`MockModel` 把它改写成 `{run}:{轮}:{序}`），测试先从轮次读出 `work_graph` 调用的 id 再断言 `resolved_actions`；先写下调用结果的一例是反转测试里没过闸门的第三支；没过闸门一支的第二次重启，停下的 driver 也关上了受理（`close_admission`），主人的重试与恢复之前先 `open_admission`，代表 driver 停下、daemon 还收命令；第一个回合没交报告，Work 的指令（输入 1）仍待处理，下一个回合的 `decision_turn` 要处理它，否则不带子决定的问题不设注意事项、又排上一轮。
+
 ### 4.5 剩下的与推迟的
 
 - 剩下（写进收窄后的已知问题）：没有图承载的回合调用（直接的 `project_write`、`shell`、`work_save_artifact`）被重启打断、尝试对账之后的 `UnknownEffects` 照旧粘着，只能取消（`src/work/tests.rs:514-519` 与 `src/work/integration_tests.rs:281-302` 不变）；Work 对不上的图调用（续跑的目标不在、图的主人或周期对不上）；实时里图已建成之后报错、图又说不清的 `work_graph`。
+- 剩下（F5 实施时找到）：就绪的 Work 周期里有没结束的图、又没有续跑点时，重启照旧给 `EnvironmentChanged`（只算未终止的图之后仍是），没有东西去掉它：图问审批、主人回答之后，或启动时了结的回合的图停在两步之间（例如图的恢复把读节点重排）、主人重试之后，下一个回合排上之前再重启。实时里图问审批之后同样如此，不是 F5 带来的。
 - 推迟、记下：叶子的账本回执已落、节点的提交丢了时，按回执了结它（今天图的恢复照样问）。
 - 强停之后 `AwaitingResume` 挡住应用提出的报告，问题要到主人恢复、下一个回合续跑图时才再出现（依赖模型照 `graph_guidance` 做）。
 - 主人自己对账的那条路上，轮次里留着未配对调用的说明（`turns.rs:72-73` 的 `UNPAIRED_CALL`），模型可能读成「重试之前先对账」：这条角落的路接受。

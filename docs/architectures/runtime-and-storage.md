@@ -74,4 +74,4 @@ MMDB 底层基于 `fjall` LSM 引擎，对外暴露三个核心模块：
 
 ### 6. 持续工作引擎（`src/work/`）
 
-- 由 `store`（状态与格式栅栏）、`intake`（`work_intake` / `work_query` 提案校验与 `(session_id, topic_id)` 对话绑定 `runtime.work_dialogue_v2`）、`transition`（状态机转移与版本校验）、`driver`（并发槽调度 `maxActiveWork` 1..=4；就绪的 Work 所在会话还开着轮次时不派发，先以 `close_ended_turn` 关闭 run 已结束的那一轮，关不掉就等下一次调度）、`execution` / `graphs` / `harness`（工作轮次与子图执行）、`rounds`（按回合尝试的结果结算回合：槽结束时、启动时与对账决定尝试时都走 `WorkRuntime::settle_round`）、`environment`（独立 Git 工作副本管理）、`tools` / `coding_tools` / `front_tools` 与 `usage` 组成。
+- 由 `store`（状态与格式栅栏）、`intake`（`work_intake` / `work_query` 提案校验与 `(session_id, topic_id)` 对话绑定 `runtime.work_dialogue_v2`）、`transition`（状态机转移与版本校验）、`driver`（并发槽调度 `maxActiveWork` 1..=4；就绪的 Work 所在会话还开着轮次时不派发，先以 `close_ended_turn` 关闭 run 已结束的那一轮，关不掉就等下一次调度）、`execution` / `graphs` / `harness`（工作轮次与子图执行）、`rounds`（按回合尝试的结果结算回合：槽结束时、启动时与对账决定尝试时都走 `WorkRuntime::settle_round`；启动时先按图了结被重启打断在图调用里的回合尝试，`settle_graph_calls_at_restart`：调用驱动的图说得清、回合尝试等着的每个动作都由这些图承载时，由 `recovery` 对账为 `Interrupted`，图在等主人决定的提成回合的问题，调度器接上受理之后告知这些 Work 的话题）、`environment`（独立 Git 工作副本管理）、`tools` / `coding_tools` / `front_tools` 与 `usage` 组成。

@@ -39,6 +39,9 @@ pub(crate) struct WorkDriver {
     tools: Arc<ToolRegistry>,
     ledger: AttemptLedger,
     intake: std::sync::OnceLock<Arc<super::intake::WorkIntake>>,
+    /// The Works whose rounds the start settled from their graphs, for the
+    /// intake to hear of once attached (`attach_intake`).
+    settled_at_start: std::sync::Mutex<Vec<WorkId>>,
     max_active: usize,
     graph_recovered: bool,
     stopping: AtomicBool,
@@ -66,6 +69,7 @@ impl WorkDriver {
             tools,
             ledger,
             intake: std::sync::OnceLock::new(),
+            settled_at_start: Default::default(),
             stopping: AtomicBool::new(false),
             force_stop: AtomicBool::new(false),
             task: Mutex::new(None),
@@ -77,8 +81,16 @@ impl WorkDriver {
         Ok(driver)
     }
 
-    pub(crate) fn attach_intake(&self, intake: Arc<super::intake::WorkIntake>) {
+    /// Attaches the front intake, which keeps each Work's topic in step
+    /// with the Work, and tells it of the Works whose rounds the start
+    /// settled from their graphs: the question or recovery each now waits
+    /// on reaches its topic, as a settled slot's does.
+    pub(crate) async fn attach_intake(&self, intake: Arc<super::intake::WorkIntake>) {
         let _ = self.intake.set(intake);
+        let settled = std::mem::take(&mut *self.settled_at_start.lock().unwrap_or_else(|e| e.into_inner()));
+        for work_id in settled {
+            self.notify_attention_return(work_id).await;
+        }
     }
 
     async fn notify_attention_return(&self, work_id: WorkId) {
@@ -151,7 +163,17 @@ impl WorkDriver {
         outcome
     }
 
+    /// Startup: the round attempts cut off in their Work graph calls are
+    /// reconciled from their graphs first (the start recovers graphs before
+    /// it starts the driver; a graph it left running cannot tell), so their
+    /// rounds settle below as reconciled ones; then every decided round
+    /// attempt's outcome settles its round, and the ready Works are checked.
     async fn recover(&self) -> anyhow::Result<()> {
+        let settled = self
+            .runtime
+            .settle_graph_calls_at_restart(&self.ledger, &self.sessions.context())
+            .await?;
+        *self.settled_at_start.lock().unwrap_or_else(|e| e.into_inner()) = settled;
         for record in self
             .ledger
             .pending_projections()?

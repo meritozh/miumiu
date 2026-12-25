@@ -1272,6 +1272,31 @@ impl WorkRuntime {
         &self,
         round: &ExecutionRound,
     ) -> WorkResult<Vec<crate::runtime::context::CallReceipt>> {
+        self.read_round_turn(round, |context, session| {
+            crate::runtime::context::turn_receipts(context, session, &round.run_id)
+        })
+    }
+
+    /// The arguments a round's run made its tool call `call_id` with, from
+    /// its turn; none when the turn records no such call or cannot give
+    /// them whole.
+    pub(super) fn round_call_arguments(
+        &self,
+        round: &ExecutionRound,
+        call_id: &str,
+    ) -> WorkResult<Option<serde_json::Value>> {
+        self.read_round_turn(round, |context, session| {
+            crate::runtime::context::turn_call_arguments(context, session, &round.run_id, call_id)
+        })
+    }
+
+    /// Reads with `read` the turn of a round's run, in the session the
+    /// round was assigned to.
+    fn read_round_turn<T>(
+        &self,
+        round: &ExecutionRound,
+        read: impl FnOnce(&mmdb::context::ContextStore<'_>, &str) -> anyhow::Result<T>,
+    ) -> WorkResult<T> {
         let binding = round.binding;
         let assignment: Assignment = self.store.require(&format!(
             "work/{}/assignment/{}",
@@ -1281,8 +1306,7 @@ impl WorkRuntime {
             .database
             .context(self.access.clone())
             .map_err(WorkError::SourceUnavailable)?;
-        crate::runtime::context::turn_receipts(&context, &assignment.session_id, &round.run_id)
-            .map_err(|e| WorkError::Corrupt(e.to_string()))
+        read(&context, &assignment.session_id).map_err(|e| WorkError::Corrupt(e.to_string()))
     }
 
     pub(super) fn verify_execution_sources(
