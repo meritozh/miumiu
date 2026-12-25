@@ -795,6 +795,10 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(matches!(claimed_m2.receipt.delivery, Delivery::Turn { .. }));
     inbox::recover_claim(&env.state, &claimed_m2, false).unwrap();
     assert_eq!(inbox::receipt(&env.state, "s1", "m2").unwrap().unwrap().delivery, Delivery::Pending);
+
+    // An input of a purged session is gone, and its claim reads so.
+    inbox::forget_session(&env.state, "s1").unwrap();
+    assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, true).unwrap(), Claim::Lost));
 }
 
 #[test]
@@ -2610,6 +2614,101 @@ async fn a_queued_message_waits_for_a_turn_left_for_reconciliation() {
     let answered = f.context.runtime.get_conversation_turn("held", &next_run).await.unwrap().unwrap();
     assert!(answered.items.iter().any(|item| matches!(&item.content,
         crate::runtime::conversation::ConversationItemContent::AssistantMessage { text } if text == "the next answer")));
+}
+
+/// A queued message outlives a read of its session that fails while it
+/// waits (the store failing for a while): it stays queued, and its waiter
+/// reads the session again after a short wait. Once the turn it waits for
+/// has closed and the store reads again, the message starts by itself,
+/// though nothing else wakes its waiter. Here the message's own row cannot
+/// be read when the held turn's close wakes the waiter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_outlives_a_failed_read_of_its_session() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use mmdb::context::TurnStatus;
+    use std::time::Duration;
+    let ending = Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() });
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept], ending }]));
+    let answer = vec![MockStreamEvent::text("the next answer"), MockStreamEvent::final_response_with_total_tokens(10)];
+    let f = sessions_with_fake(&fake, MockModel::from_stream_turns([answer])).await;
+    ask_the_fake(&f, "held", "review this change").await.unwrap_err();
+    let held = attempt_in(&f, "held");
+    let session = f.sessions.get_session("held").await.unwrap();
+    let state = f.context.runtime.shared_state();
+    let next = queued_message(&f, "held", "next", "and now?");
+    let next_run = next.admission.run.run_id.clone();
+    let waiting = tokio::spawn(async move {
+        let prepared = session.restore_queued(&next);
+        let change = session.subscribe_queue();
+        Box::pin(session.run_queued(prepared, next, tokio_util::sync::CancellationToken::new(), change)).await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the message waits behind the open turn");
+
+    // The message's row stops reading; the held turn's close wakes its waiter.
+    let row = inbox::input_key("held", "msg-next");
+    let stored = state.get(inbox::NS, &row).unwrap().expect("the message is queued").value;
+    state.put(inbox::NS, &row, serde_json::json!("not an input")).unwrap();
+    let reconcile = ControlCommand {
+        command_id: "reconcile-held".into(),
+        control_revision: held.control_revision,
+        action: ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "nothing was written".into(), actor: "owner".into() },
+    };
+    assert_eq!(f.harness.control(&held.key, &reconcile).await.unwrap().status, ControlStatus::Accepted);
+    assert_eq!(turn_end_of(&f.context, "held", &held.key.run_id).await, Some(TurnStatus::Failed));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "a failed read leaves the message its waiter");
+    assert!(f.runs.get_run(&next_run).unwrap().is_none(), "nothing started it");
+
+    // The row reads again; nothing but the waiter's own wait wakes it.
+    state.put(inbox::NS, &row, stored).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiter reads its session again and starts the message")
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn_end_of(&f.context, "held", &next_run).await, Some(TurnStatus::Completed));
+    let answered = f.context.runtime.get_conversation_turn("held", &next_run).await.unwrap().unwrap();
+    assert!(answered.items.iter().any(|item| matches!(&item.content,
+        crate::runtime::conversation::ConversationItemContent::AssistantMessage { text } if text == "the next answer")));
+}
+
+/// A queued message withdrawn while its waiter cannot read its session's
+/// turns (the context's store failing, the queue's store working) ends at
+/// once, as one withdrawn while it waits behind the turn does: the claim
+/// that would read the withdrawal comes only after that read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_message_withdrawn_while_its_session_cannot_be_read_ends_at_once() {
+    use super::driver::DriverOutcome;
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use std::time::Duration;
+    let ending = Ending::Outcome(DriverOutcome::NeedsReconciliation { reason: "the fake lost its process".into() });
+    let fake = Arc::new(FakeDriver::new("fake", [Script { steps: vec![Step::Accept], ending }]));
+    let f = sessions_with_fake(&fake, crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())).await;
+    ask_the_fake(&f, "held", "review this change").await.unwrap_err();
+    let session = f.sessions.get_session("held").await.unwrap();
+    let next = queued_message(&f, "held", "next", "and now?");
+    let waiting = tokio::spawn({
+        let session = session.clone();
+        async move {
+            let prepared = session.restore_queued(&next);
+            let change = session.subscribe_queue();
+            Box::pin(session.run_queued(prepared, next, tokio_util::sync::CancellationToken::new(), change)).await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "the message waits behind the open turn");
+
+    f.context.fail_next_open_runs(usize::MAX);
+    session.wake_input_waiters();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "a failed read leaves the message its waiter");
+    assert_eq!(session.cancel_input_request("req-next").unwrap(), "withdrawn");
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("the withdrawal ends the wait at once");
+    assert!(ended.unwrap().unwrap_err().to_string().contains("cancelled"));
+    f.context.fail_next_open_runs(0);
 }
 
 /// The sessions' queues run a bounded number of turns at once: an input

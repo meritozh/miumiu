@@ -82,6 +82,12 @@ fn hash(s: &str) -> String {
 fn id_key(s: &str, id: &str) -> String {
     format!("input/{}/{}", hash(s), hash(id))
 }
+/// Where the input `id` of session `s` is stored, for a test that has the
+/// store lose or corrupt it.
+#[cfg(test)]
+pub(crate) fn input_key(s: &str, id: &str) -> String {
+    id_key(s, id)
+}
 fn queue_key(s: &str) -> String {
     format!("queue/{}", hash(s))
 }
@@ -318,6 +324,8 @@ pub(crate) enum Claim {
     Wait,
     Delivered,
     Withdrawn,
+    /// The input is no longer stored: its session was purged.
+    Lost,
     Start(HumanInputReceipt),
 }
 
@@ -326,11 +334,14 @@ pub(crate) enum Claim {
 /// under the session's lock: a session holds one open turn at a time, and a
 /// turn that waits for reconciliation or for its answer's projection holds
 /// it after its call returned). Until then the input waits; one withdrawn or
-/// delivered meanwhile reads so either way.
+/// delivered meanwhile reads so either way, as does one purged with its
+/// session.
 pub(crate) fn claim_turn(state: Arc<StateStore>, input: &InputEnvelope, may_start: bool) -> Result<Claim> {
     let r = &input.receipt;
     cas_session(&state, &r.session_id, "input turn claim changed repeatedly", |q, q_rev| {
-        let (mut row, rev) = read(&state, &r.session_id, &r.message_id)?.context("input lost")?;
+        let Some((mut row, rev)) = read(&state, &r.session_id, &r.message_id)? else {
+            return Ok((Some(Claim::Lost), vec![]));
+        };
         if row.receipt.delivery == Delivery::Withdrawn {
             return Ok((Some(Claim::Withdrawn), vec![]));
         }

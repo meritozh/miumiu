@@ -45,8 +45,25 @@ impl ContextCoordinator {
         .await
     }
 
+    /// Has the next `reads` reads of a session's open turns fail, as a store
+    /// that cannot read them would (`open_runs`).
+    #[cfg(test)]
+    pub(crate) fn fail_next_open_runs(&self, reads: usize) {
+        self.failing_open_runs.store(reads, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether this read of a session's open turns is to fail
+    /// (`fail_next_open_runs`).
+    #[cfg(test)]
+    fn take_failing_open_runs(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.failing_open_runs.try_update(SeqCst, SeqCst, |reads| reads.checked_sub(1)).is_ok()
+    }
+
     /// The runs with a turn still open in `session`.
     pub(crate) async fn open_runs(&self, session: &str) -> anyhow::Result<Vec<String>> {
+        #[cfg(test)]
+        anyhow::ensure!(!self.take_failing_open_runs(), "the session's open turns could not be read");
         let session = session.to_owned();
         self.call(self.access(None, Actor::System), move |store| {
             let mut open_runs = Vec::new();

@@ -57,6 +57,11 @@ const NS_DEFAULT_SESSION: &str = "runtime.default_session_v1";
 const CURRENT_DEFAULT_SESSION: &str = "current";
 /// How many turns the sessions' queues run at once, across all sessions.
 const MAX_RUNNING_TURNS: usize = 20;
+/// How long a queued input whose read of its session failed waits before
+/// reading it again, unless woken first; each read that fails again doubles
+/// the wait, up to `READ_AGAIN_LONGEST`.
+const READ_AGAIN_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
+const READ_AGAIN_LONGEST: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub struct SessionRuntime {
     /// Handed to the sessions it builds, so their turns reach `run_agent_call`.
@@ -700,6 +705,8 @@ impl SessionAgent {
         // before the input is claimed: a claimed input runs at once, and one
         // that waits gives its slot back.
         let mut slot = None;
+        // The wait before the session is read again once a read of it failed.
+        let mut read_again = READ_AGAIN_FIRST;
         loop {
             let Some(guard) = self.lock_for_claim(&runtime, &stop, &mut change, (&session, &message), &mut slot).await? else {
                 continue;
@@ -708,7 +715,24 @@ impl SessionAgent {
             // after the read, off this lock (a reconciliation or a retried
             // projection closes it), wakes the wait below.
             let mut turn_ends = runtime.context.subscribe_presentations();
-            let (claim, open_runs) = self.claim_queued(&runtime, &prepared, &input, &mut slot).await?;
+            // A read that fails leaves the input queued, and this waiter
+            // reads again: nothing else would start it once its session's
+            // turn closes, and the inputs after it would wait behind it.
+            let (claim, open_runs) = match self.claim_queued(&runtime, &prepared, &input, &mut slot).await {
+                Ok(read) => read,
+                Err(error) => {
+                    drop(guard);
+                    slot = None;
+                    tracing::warn!(session = %session, message_id = %message, error = %format!("{error:#}"), "could not read a queued input's session; reading it again");
+                    // A withdrawal still ends the wait: the claim that reads
+                    // one comes after the read that keeps failing.
+                    ensure_not_withdrawn(&runtime, &session, &message)?;
+                    wait_to_read_again(read_again, &stop, &mut change, &mut turn_ends, &session).await?;
+                    read_again = (read_again * 2).min(READ_AGAIN_LONGEST);
+                    continue;
+                }
+            };
+            read_again = READ_AGAIN_FIRST;
             let turn_open = !open_runs.is_empty();
             match claim {
                 Claim::Start(human) => {
@@ -729,6 +753,7 @@ impl SessionAgent {
                 }
                 Claim::Delivered => return Ok(()),
                 Claim::Withdrawn => anyhow::bail!("cancelled before queued input started"),
+                Claim::Lost => anyhow::bail!("queued input lost with its session"),
                 Claim::Wait => {}
             }
             drop(guard);
@@ -963,10 +988,15 @@ impl SessionAgent {
     }
 }
 
-/// Errs once the queued input `message` of `session` has been withdrawn.
+/// Errs once the queued input `message` of `session` has been withdrawn. One
+/// whose receipt cannot be read is taken as still waiting: its caller reads
+/// the session again, where the input's claim reads a withdrawal.
 fn ensure_not_withdrawn(runtime: &SessionRuntime, session: &str, message: &str) -> anyhow::Result<()> {
     use crate::harness::inbox::{self, Delivery};
-    let receipt = inbox::receipt(&runtime.store.shared_state(), session, message)?;
+    let receipt = inbox::receipt(&runtime.store.shared_state(), session, message).unwrap_or_else(|error| {
+        tracing::warn!(session, message_id = message, error = %format!("{error:#}"), "could not read whether a queued input was withdrawn");
+        None
+    });
     anyhow::ensure!(
         !receipt.is_some_and(|r| r.delivery == Delivery::Withdrawn),
         "cancelled before queued input started"
@@ -995,6 +1025,26 @@ async fn await_slot(
             Ok(None)
         }
         freed = runtime.turn_slots.clone().acquire_owned() => Ok(Some(freed?)),
+    }
+}
+
+/// Waits, off the session's lock, before a queued input of `session` whose
+/// read of the session failed reads it again: `after` at most, less once the
+/// session's queue changes or a turn of it ends. The daemon's stop ends the
+/// wait.
+async fn wait_to_read_again(
+    after: std::time::Duration,
+    stop: &tokio_util::sync::CancellationToken,
+    change: &mut tokio::sync::watch::Receiver<u64>,
+    turn_ends: &mut broadcast::Receiver<ConversationEvent>,
+    session: &str,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => anyhow::bail!("daemon stopped before input claim"),
+        status = change.changed() => Ok(status?),
+        () = turn_ended(turn_ends, session) => Ok(()),
+        () = tokio::time::sleep(after) => Ok(()),
     }
 }
 

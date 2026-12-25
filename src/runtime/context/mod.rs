@@ -79,6 +79,10 @@ pub struct ContextCoordinator {
     /// that cannot write them would (`close_ended_turn`).
     #[cfg(test)]
     failing_closes: std::sync::atomic::AtomicUsize,
+    /// How many of the next reads of a session's open turns fail, as a store
+    /// that cannot read them would (`open_runs`).
+    #[cfg(test)]
+    failing_open_runs: std::sync::atomic::AtomicUsize,
 }
 
 impl ContextCoordinator {
@@ -116,6 +120,8 @@ impl ContextCoordinator {
             blocking: Arc::default(),
             #[cfg(test)]
             failing_closes: Default::default(),
+            #[cfg(test)]
+            failing_open_runs: Default::default(),
         });
         coordinator.runtime.attach_context(&coordinator);
         Ok(coordinator)
