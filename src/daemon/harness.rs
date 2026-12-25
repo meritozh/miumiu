@@ -1916,6 +1916,38 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// "Stop waiting" for a turn that already closed with its outcome (the
+    /// live call completed the run and closed the turn, then the
+    /// acknowledgement failed) is refused with 409: the reply is already in
+    /// the conversation. The run stays completed, and what was left of the
+    /// projection is finished, so nothing is held any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_the_wait_for_a_turn_that_closed_is_refused_with_409() {
+        use crate::runtime::conversation::ConversationStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let (held, mut run, key) = queued_turn(&runtime, &session, "msg-held").await;
+        ledger.finish(&key, AttemptPhase::Settled, AttemptReport::default()).unwrap();
+        run.complete().await.unwrap();
+        let outcome = crate::runtime::context::turn_outcome(ConversationStatus::Completed, None, None, None).unwrap();
+        runtime.context.close_turn(&held, outcome, None).await.unwrap();
+        runtime.harness().retry_projection(&key);
+
+        let refused = server.client.post_json::<Value, _>("/v1/harness/attempts/abandon-projection", &key).await.unwrap_err().to_string();
+        assert!(refused.contains("HTTP 409") && refused.contains("the reply is already in the conversation"), "{refused}");
+        let record = crate::runtime::run::RunEngine::new(runtime.store.clone()).get_run(&held.run_id).unwrap().unwrap();
+        assert_eq!((record.status, record.error), (crate::runtime::run::RunStatus::Completed, None));
+        assert!(ledger.pending_projections().unwrap().iter().all(|a| a.key != key));
+        let again = server.client.post_json::<Value, _>("/v1/harness/attempts/abandon-projection", &key).await.unwrap_err().to_string();
+        assert!(again.contains("HTTP 404"), "{again}");
+
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
     /// The owner withdraws a message that waits behind a held turn by the id
     /// it was sent with (the one `miumiu harness submit` prints, and the
     /// view's `queued[].receipt.messageId`): its receipt reads withdrawn, the
