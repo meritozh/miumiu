@@ -392,6 +392,21 @@ pub struct Attention {
     pub status: AttentionStatus,
 }
 
+#[cfg_attr(not(feature = "feature-work"), allow(dead_code))]
+impl Attention {
+    /// What the owner's answer says of the step a Work graph asked about
+    /// when its effect was in doubt: confirmed is `Occurred`, denied
+    /// `Absent`, the only two answers that question offers. None for any
+    /// other attention, and before it is answered.
+    pub(crate) fn step_observation(&self) -> Option<ChildEffectObservation> {
+        let child = self.child.as_ref()?;
+        if child.reason != miumiu_contracts::graph::model::GraphSuspensionReason::EffectUnknown {
+            return None;
+        }
+        Some(if self.child_answer? { ChildEffectObservation::Occurred } else { ChildEffectObservation::Absent })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Delivery {
     pub version: u64,

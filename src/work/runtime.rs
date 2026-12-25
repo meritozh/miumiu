@@ -867,19 +867,9 @@ impl WorkRuntime {
                 if let (Some(child), AttentionStatus::Answered { source, .. }) =
                     (&attention.child, &attention.status)
                 {
-                    let answer = super::graphs::read_decision(self, source, child)?;
-                    attention.child_answer = Some(answer);
-                    if child.reason
-                        == crate::runtime::graph::model::GraphSuspensionReason::EffectUnknown
-                    {
-                        reconciliation = Some((
-                            child.clone(),
-                            if answer {
-                                ChildEffectObservation::Occurred
-                            } else {
-                                ChildEffectObservation::Absent
-                            },
-                        ));
+                    attention.child_answer = Some(super::graphs::read_decision(self, source, child)?);
+                    if let Some(observation) = attention.step_observation() {
+                        reconciliation = Some((child.clone(), observation));
                     }
                 }
             }
