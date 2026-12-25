@@ -1622,3 +1622,42 @@ async fn an_expired_session_reads_as_empty_and_stays_a_source_elsewhere() {
     assert_eq!(live.context_sources().await, vec![idle.user.pin.clone()]);
     finish(&live).await;
 }
+
+/// A turn's call gives the arguments it was made with only while its start
+/// can be read whole: once a source of it is purged, or its session
+/// expires, it gives none rather than failing the read.
+#[cfg(feature = "feature-work")]
+#[tokio::test]
+async fn a_call_gives_its_arguments_only_while_its_start_can_be_read() {
+    let (_tmp, coordinator) = coordinator();
+    let arguments = |session: &str, run: &str, call: &str| {
+        let store = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
+        turn_call_arguments(&store, session, run, call).unwrap()
+    };
+    let start = |id: &str| AgentEvent::ToolStart {
+        tool_name: "echo".into(), tool_call_id: id.into(), arguments: json!({"id": id}),
+        effect_contract: ToolEffectContract::default(),
+    };
+    let end = |id: &str| AgentEvent::ToolEnd {
+        tool_name: "echo".into(), tool_call_id: id.into(), result: "done".into(), success: true,
+        outcome: crate::tools::types::ToolOutcome::Succeeded, error: None,
+    };
+
+    // The call takes the assistant text before it as a source.
+    let purged = turn(&coordinator, "purged-source").await;
+    let source = emit_assistant(&purged, "erase").await;
+    purged.emit(start("orphan")).await.unwrap();
+    assert_eq!(arguments("purged-source", &purged.run.run_id, "orphan"), Some(json!({"id": "orphan"})));
+    coordinator.database.context(coordinator.access(None, Actor::User)).unwrap().purge(OperationId::new(), source).unwrap();
+    assert_eq!(arguments("purged-source", &purged.run.run_id, "orphan"), None);
+
+    let idle = turn(&coordinator, "idle").await;
+    emit_assistant(&idle, "calling").await;
+    idle.emit(start("kept")).await.unwrap();
+    idle.emit(end("kept")).await.unwrap();
+    finish(&idle).await;
+    assert_eq!(arguments("idle", &idle.run.run_id, "kept"), Some(json!({"id": "kept"})));
+    coordinator.database.context(coordinator.access(None, Actor::System)).unwrap().expire_session("idle").unwrap();
+    assert_eq!(arguments("idle", &idle.run.run_id, "kept"), None);
+    assert_eq!(arguments("idle", &idle.run.run_id, "never-made"), None);
+}

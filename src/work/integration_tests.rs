@@ -1873,6 +1873,53 @@ mod b1 {
         driver.stop(Duration::from_secs(5)).await.unwrap();
     }
 
+    /// A round cut off in its Work graph call keeps unknown effects once its
+    /// owner reconciles it when its turn can no longer give the call's
+    /// recorded arguments (a source of the call was purged): no graph can be
+    /// judged by them, so the call stays unexplained, and the round settles
+    /// rather than failing on the read, whether the owner's reconciliation
+    /// settles it at once or the next start does.
+    #[cfg(feature = "feature-work-graph")]
+    #[tokio::test]
+    async fn a_graph_call_whose_record_cannot_be_read_keeps_unknown_effects() {
+        use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand};
+        use mmdb::{context::ContextAccess, Actor};
+        use miumiu_contracts::permission::RuntimeMode;
+        let ask = miumiu_contracts::harness::HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..Default::default() };
+        let edit = json!([{"tool": "project_write", "arguments": {"path": "value.txt", "content": "changed\n"}}]);
+        for at_restart in [false, true] {
+            let mut f = Fixture::new();
+            let round = graph_round(&mut f, Some(false), ask.clone(), vec![], graph_turns(&["project_write"], edit.clone())).await;
+            let input = round.input.clone();
+            let Stopped { ledger, .. } = stop_while_a_step_waits(&f, round, false, &["unrelated-call"]).await;
+            let id = input.run.work.unwrap().work_id;
+            let rt = runtime(&f);
+            let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+            let cut = ledger.current(&input.run.run_id).unwrap().unwrap();
+            assert_eq!(cut.phase, AttemptPhase::NeedsReconciliation, "at_restart: {at_restart}");
+
+            let call = rt.round_receipts(&graph_round_record(&rt, id, &input.run.run_id)).unwrap().into_iter().find(|c| c.name == "work_graph").unwrap().id;
+            let store = f.db.context(ContextAccess::new("local-user", Actor::User)).unwrap();
+            let (recorded, _) = store.tool_history(&input.run.session_id, &call).unwrap();
+            let source = recorded.expect("the call is recorded").sources.first().cloned().expect("the call has a source");
+            store.purge(OperationId::new(), source).unwrap();
+
+            if at_restart {
+                driver.stop(Duration::from_secs(5)).await.unwrap();
+                let reconcile = ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the round stopped".into(), actor: "owner".into() };
+                ledger.control(&cut.key, &ControlCommand { command_id: "reconcile-round".into(), control_revision: cut.control_revision, action: reconcile }).unwrap();
+                let driver = restart_driver(&f, true, &ledger, MockModel::default()).await;
+                driver.stop(Duration::from_secs(5)).await.unwrap();
+            } else {
+                reconcile_as_owner(&rt, &ledger, &cut).await;
+                driver.stop(Duration::from_secs(5)).await.unwrap();
+            }
+            let view = f.view(id);
+            assert_eq!((view.phase, view.active_run.as_deref()), (WorkPhase::NeedsRecovery, None), "at_restart: {at_restart}");
+            assert!(view.recovery.contains(&RecoveryReason::UnknownEffects), "at_restart: {at_restart}: {:?}", view.recovery);
+        }
+    }
+
     /// The owner reconciles the round attempt `cut` as failed, and the Work
     /// settles its round from that, as the owner's reconciliation does.
     #[cfg(feature = "feature-work-graph")]

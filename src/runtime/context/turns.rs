@@ -106,13 +106,19 @@ pub(crate) fn turn_receipts(store: &ContextStore<'_>, session: &str, run: &str) 
 
 /// The arguments the call `call_id` of the turn of `run` in `session` was
 /// made with, as the turn records the call's start; none when the turn
-/// records no such call, or its record cannot be read whole.
+/// records no such call, or its record cannot be read whole: it or a source
+/// of it was withdrawn, its session's content is gone, or its sources are
+/// past what a read may check.
 #[cfg(feature = "feature-work")]
 pub(crate) fn turn_call_arguments(store: &ContextStore<'_>, session: &str, run: &str, call_id: &str) -> anyhow::Result<Option<Value>> {
     let Some(call) = turn_calls(store, session, run)?.into_iter().find(|call| call.call_id == call_id) else {
         return Ok(None);
     };
-    let page = store.read_payload(&call.call.pin, 0, mmdb::context::MAX_RECORD_BYTES)?;
+    let page = match store.read_payload(&call.call.pin, 0, mmdb::context::MAX_RECORD_BYTES) {
+        Ok(page) => page,
+        Err(ContextError::Unavailable(_) | ContextError::Expired(_) | ContextError::BudgetExceeded) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     if page.next_offset.is_some() {
         return Ok(None);
     }
