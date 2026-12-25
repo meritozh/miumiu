@@ -550,9 +550,17 @@ impl WorkRuntime {
                 ["批准", "拒绝"],
             )
         } else {
+            // A delegated step's own attempt, while it awaits
+            // reconciliation, closes with the answer
+            // (`WorkDriver::release_answered_steps`); one that already ended
+            // has nothing left to close, and a tool leaf has no attempt.
+            let delegated = GraphStore::new(self.runtime.clone())
+                .get_node_execution(&child.run_id, &child.execution_id)?
+                .is_some_and(|stored| stored.value.child.is_some());
+            let closes = if delegated { "这一步的尝试若还在等核对，回答也会了结它。" } else { "" };
             (
                 format!(
-                    "{} · {} 的效果未知。请核对实际目标后回答。",
+                    "{} · {} 的效果未知。请核对实际目标后回答。{closes}",
                     child.run_id, child.execution_id
                 ),
                 ["确认已发生", "确认未发生"],
@@ -692,6 +700,83 @@ fn linear_graph(steps: Vec<(NodeKind, EffectClass, Vec<NodeInputBinding>)>) -> G
             max_replans: 0,
             ..Default::default()
         },
+    }
+}
+
+/// A step of a Work graph whose effect was in doubt and whose owner
+/// answered whether it happened (`Attention::step_observation`).
+pub(super) struct AnsweredStep {
+    /// The question, by its number.
+    pub(super) attention: u64,
+    /// The owner's answer, as recorded.
+    pub(super) answer: mmdb::context::RecordPin,
+    pub(super) decision: ChildDecision,
+    pub(super) observation: ChildEffectObservation,
+}
+
+impl AnsweredStep {
+    /// How the action `action` of the step's own attempt ended, by the
+    /// owner's answer for the whole step: with no effect when it did not
+    /// happen; done, with no output anyone saw, when it did.
+    pub(super) fn end(&self, action: &str) -> crate::harness::ledger::ActionEnd {
+        let call = match self.observation {
+            ChildEffectObservation::Absent => crate::harness::ledger::CallResult {
+                outcome: ToolOutcome::FailedNoEffect,
+                result: Value::Null.to_string(),
+                error: Some("its Work's owner answered that the step did not happen, so it had no effect".into()),
+            },
+            ChildEffectObservation::Occurred | ChildEffectObservation::Partial => {
+                crate::harness::ledger::CallResult { outcome: ToolOutcome::Succeeded, result: Value::Null.to_string(), error: None }
+            }
+        };
+        crate::harness::ledger::ActionEnd { action: action.into(), call: Some(call) }
+    }
+
+    /// What the Work `work` knows of the step when it closes the step's
+    /// attempt on the owner's answer: the question, the answer's record,
+    /// the step and what the answer says. All of it is recorded, so the
+    /// same release made again says the same.
+    pub(super) fn evidence(&self, work: miumiu_core::WorkId) -> String {
+        let said = match self.observation {
+            ChildEffectObservation::Absent => "did not occur",
+            ChildEffectObservation::Occurred | ChildEffectObservation::Partial => "occurred",
+        };
+        format!(
+            "Work {work} question {}: its owner answered (record {}) that step {} of graph {} {said}",
+            self.attention, self.answer.record.id, self.decision.execution_id, self.decision.run_id
+        )
+    }
+}
+
+impl WorkRuntime {
+    /// The steps in doubt of the Work `work`'s graphs whose owner answered
+    /// whether they happened, read from its questions.
+    pub(super) fn answered_steps(&self, work: miumiu_core::WorkId) -> WorkResult<Vec<AnsweredStep>> {
+        let mut steps = Vec::new();
+        let mut after = None;
+        loop {
+            let page: miumiu_contracts::work::Page<Attention> =
+                self.store.page(&format!("work/{work}/attention/"), after.as_deref(), 50)?;
+            for attention in page.items {
+                let observation = attention.step_observation();
+                if let (Some(observation), Some(decision), AttentionStatus::Answered { source, .. }) =
+                    (observation, attention.child, attention.status)
+                {
+                    steps.push(AnsweredStep { attention: attention.id, answer: source, decision, observation });
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(steps);
+            }
+        }
+    }
+
+    /// The agent call the answered `step` made, when it is a delegated step.
+    pub(super) fn step_call(&self, step: &AnsweredStep) -> anyhow::Result<Option<miumiu_contracts::harness::ChildCall>> {
+        Ok(GraphStore::new(self.runtime.clone())
+            .get_node_execution(&step.decision.run_id, &step.decision.execution_id)?
+            .and_then(|stored| stored.value.child))
     }
 }
 

@@ -2323,20 +2323,24 @@ mod b1 {
     }
 
     /// A delegated step left in doubt (its shell timed out) holds its
-    /// Work's checkout until the owner reconciles it, as any attempt in
-    /// doubt does: its node is effect-unknown and Work asks the owner about
-    /// it, but answering Work does not reconcile the child's own attempt, so
-    /// the next round is refused (`workspace_busy`, naming the child) until
-    /// the owner reconciles the child too; then it runs. (A known limit of
-    /// H-line step 18 that step 19's restart pass leaves; step 20 keeps the
-    /// two checks apart: Work's answer says whether the step happened, not
-    /// how the child's attempt ended.)
+    /// Work's checkout, as any attempt in doubt does, and its node is
+    /// effect-unknown, so Work asks the owner whether the step happened,
+    /// saying that answering also closes the step's attempt. Answering does
+    /// close it (O11): before the next round opens, the driver reconciles it
+    /// `Interrupted` by `work`, on the owner's answer, which frees the
+    /// checkout, and the next round runs. Either answer does it; an attempt
+    /// the owner reconciled before answering keeps the owner's record.
+    /// (Before, H-line step 20 kept the two checks apart: the next round was
+    /// refused with `workspace_busy`, naming the child, until the owner
+    /// reconciled the child too.)
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
     #[tokio::test]
-    async fn a_delegated_step_in_doubt_holds_its_checkout_until_reconciled() {
+    async fn answering_a_delegated_step_in_doubt_releases_its_checkout() {
         use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand};
-        use crate::runtime::graph::{model::{GraphRunStatus, NodeExecutionStatus}, GraphStore};
-        for reconcile_first in [false, true] {
+        use crate::runtime::graph::{model::{EffectReceiptStatus, GraphRunStatus, NodeExecutionStatus}, GraphStore};
+        use crate::runtime::run::RunStatus;
+        for (answer, reconcile_first) in [("确认未发生", false), ("确认已发生", false), ("确认未发生", true)] {
+            let case = format!("{answer}, reconcile_first: {reconcile_first}");
             let mut f = Fixture::new();
             let sandbox = crate::tools::sandbox::Sandbox::new(f.dir.path().to_owned(), Default::default()).unwrap();
             let environments = sandbox.root().join(".test-work-environments");
@@ -2346,7 +2350,6 @@ mod b1 {
                 vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "wait it out", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
                 vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": "sleep 5", "timeoutSecs": 1})), MockStreamEvent::final_response_with_default_usage()],
                 vec![MockStreamEvent::text("the step is in doubt"), MockStreamEvent::final_response_with_default_usage()],
-                vec![MockStreamEvent::text("the next round"), MockStreamEvent::final_response_with_default_usage()],
             ]);
             let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
             let registry = Arc::new(ToolRegistry::new());
@@ -2359,14 +2362,13 @@ mod b1 {
             let env = rt.prepare_environment(id, &project).unwrap();
             f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
             let runs = crate::runtime::run::RunEngine::new(f.runtime.clone());
-            let claim = |input: &crate::runtime::execution::ExecutionInput| {
-                let grants = crate::work::tools::assemble(&rt, input, &f.view(id).spec.definition).unwrap();
-                f.work.claim_execution(&runs, &registry, input.clone(), grants, Some(&env)).unwrap().unwrap()
-            };
             let first = super::execution_tests::reserve(&f, id);
-            let start = claim(&first);
+            let grants = crate::work::tools::assemble(&rt, &first, &f.view(id).spec.definition).unwrap();
+            let start = f.work.claim_execution(&runs, &registry, first.clone(), grants, Some(&env)).unwrap().unwrap();
             let ledger = super::execution_tests::ledger(&f);
-            let sessions = super::execution_tests::sessions(&f, &rt, context, registry.clone(), ledger.clone(), model).await;
+            // These sessions bind the step's agent call, which binds once, so
+            // they stay alive with the test.
+            let sessions = super::execution_tests::sessions(&f, &rt, context.clone(), registry.clone(), ledger.clone(), model).await;
             tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the first round ends").unwrap();
 
             let binding = first.run.work.unwrap();
@@ -2374,32 +2376,174 @@ mod b1 {
             let graph = store.work_children(binding.work_id, binding.cycle_no).unwrap().remove(0);
             let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
             assert_eq!((graph.status, execution.status, execution.error_code.as_deref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some("child_effect_unknown")));
-            let child = ledger.current(&execution.child.unwrap().run).unwrap().unwrap();
+            let call = execution.child.clone().expect("the step made a call");
+            let child = ledger.current(&call.run).unwrap().unwrap();
             assert_eq!((child.phase, child.scope.workspace.as_deref()), (AttemptPhase::NeedsReconciliation, Some(env.directory.canonicalize().unwrap().as_path())));
+            assert_eq!(child.pending_actions.len(), 1, "the step's attempt awaits its shell: {:?}", child.pending_actions);
             assert_eq!(ledger.current(&first.run.run_id).unwrap().unwrap().phase, AttemptPhase::Settled);
-            // The round settles asking the owner about the step, who answers.
+            // The round settles asking the owner about the step.
             rt.settle_round(&ledger, id).unwrap();
             let waiting = f.view(id).attention.expect("Work asks the owner about the step");
             let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: waiting - 1, limit: 1 }).unwrap() else { panic!() };
-            let answer = WorkUserAction::Answer { attention: asked.items[0].id, expected_attention_revision: asked.items[0].revision };
-            rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "确认未发生".into(), action: answer }).unwrap();
+            let asked = asked.items[0].clone();
+            assert!(asked.question.contains("这一步的尝试若还在等核对，回答也会了结它"), "{}", asked.question);
             if reconcile_first {
                 let action = ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the wait changed nothing".into(), actor: "owner".into() };
                 let command = ControlCommand { command_id: "reconcile-step".into(), control_revision: child.control_revision, action };
                 sessions.harness().control(&child.key, &command).await.unwrap();
             }
 
-            let second = super::execution_tests::reserve(&f, id);
-            let start = claim(&second);
-            let ended = tokio::time::timeout(Duration::from_secs(30), sessions.run_work(start)).await.expect("the next round ends");
+            // The driver runs while the Work waits for the answer; the owner
+            // answers, and the next round takes the Work's instruction and
+            // the answer, and asks a question of its own.
+            let model = MockModel::from_stream_turns([decision_turn(vec![1, 2])]);
+            let driver = start_driver(&f, &rt, context.clone(), Arc::new(RunEngine::new(f.runtime.clone())), registry.clone(), 1, model.clone()).await;
+            let reply = WorkUserAction::Answer { attention: asked.id, expected_attention_revision: asked.revision };
+            rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: answer.into(), action: reply }).unwrap();
+            let next = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+            assert!(next.recovery.is_empty(), "{case}: {:?}", next.recovery);
+            assert_eq!(model.request_count(), 1, "{case}: the next round ran");
+            let rounds: Page<ExecutionRound> = rt.store.page(&format!("work/{id}/round/"), None, 8).unwrap();
+            let second = rounds.items.iter().find(|r| r.run_id != first.run.run_id).expect("the next round's record").run_id.clone();
+            assert_eq!(ledger.current(&second).unwrap().unwrap().phase, AttemptPhase::Settled, "{case}");
+
+            // The answer closed the node, and the step's attempt too, unless
+            // the owner had reconciled it first.
+            let closed = store.get_run(&graph.run_id).unwrap().unwrap().value;
+            let node = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+            let receipt = store.list_effects(&graph.run_id).unwrap().remove(0).value.status;
+            let occurred = answer == "确认已发生";
+            let expected = if occurred { EffectReceiptStatus::Committed } else { EffectReceiptStatus::NotCommitted };
+            assert_eq!((closed.status, node.error_code.as_deref(), receipt), (GraphRunStatus::Failed, Some("operator_reconciled"), expected), "{case}");
+            let released = ledger.current(&call.run).unwrap().unwrap();
+            let note = released.report.as_ref().and_then(|r| r.reconciliation.as_ref()).expect("the step's attempt was reconciled");
             if reconcile_first {
-                ended.unwrap();
-                assert_eq!(ledger.current(&second.run.run_id).unwrap().unwrap().phase, AttemptPhase::Settled);
+                assert_eq!((released.phase, note.actor.as_str()), (AttemptPhase::Failed, "owner"), "{case}");
             } else {
-                let refused = ended.unwrap_err().to_string();
-                assert!(refused.contains("workspace_busy") && refused.contains(&child.key.run_id), "{refused}");
-                assert!(ledger.current(&second.run.run_id).unwrap().is_none(), "the next round dispatched no attempt");
+                assert_eq!((released.phase, note.actor.as_str()), (AttemptPhase::Interrupted, "work"), "{case}");
+                assert_eq!(note.resolved_actions, child.pending_actions, "{case}");
+                let WorkQueryResult::Attention(answered) = rt.query(WorkQuery::Attention { work_id: id, after: asked.id - 1, limit: 1 }).unwrap() else { panic!() };
+                let AttentionStatus::Answered { source, .. } = &answered.items[0].status else { panic!("{:?}", answered.items[0].status) };
+                let said = if occurred { "occurred" } else { "did not occur" };
+                for part in [format!("question {}", asked.id), source.record.id.to_string(), format!("step {} of graph {} {said}", execution.execution_id, graph.run_id)] {
+                    assert!(note.evidence.contains(&part), "{case}: {part:?} in {}", note.evidence);
+                }
             }
+            assert_eq!(runs.get_run(&call.run).unwrap().unwrap().status, if reconcile_first { RunStatus::Failed } else { RunStatus::Interrupted }, "{case}");
+            assert!(context.open_runs(&call.session).await.unwrap().is_empty(), "{case}: the step's turn is closed");
+            driver.stop(Duration::from_secs(2)).await.unwrap();
         }
+    }
+
+    /// A delegated step whose shell ran when the daemon stopped is in doubt
+    /// at the next start, and so is the round cut off in its `delegate`
+    /// call. The start settles the round from the step's graph (F5): it
+    /// asks whether the step happened. The owner answers, which closes the
+    /// step's attempt too (actor `work`), and the next round runs: before
+    /// F5 the start asked nothing, and before F6 the step's attempt held
+    /// the checkout.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_delegated_step_cut_off_by_a_restart_is_released_once_answered() {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::{GraphRunStatus, GraphSuspensionReason, NodeExecutionStatus}, GraphEngine, GraphStore, RuntimeGraphExecutor};
+        let mut f = Fixture::new();
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "wait it out", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": "sleep 5", "timeoutSecs": 30})), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        // A coding Work whose round runs in its checkout, as the driver
+        // claims it, so the step's attempt holds the checkout.
+        let rt = graph_host(&mut f, model.clone());
+        let id = rt.create(crate::features::standard_snapshot(), graph_request(&f, Some(true), Default::default())).unwrap().work_id;
+        let project = CodingProject::from_resources(&rt.store.spec(id, 1).unwrap().definition.mandate.resources).unwrap().clone();
+        let env = rt.prepare_environment(id, &project).unwrap();
+        f.internal(id, InternalAction::Assign { session_id: format!("worker-{id}"), environment_id: Some(env.id.clone()) }).unwrap();
+        let input = super::execution_tests::reserve(&f, id);
+        let grants = crate::work::tools::assemble(&rt, &input, &f.view(id).spec.definition).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let start = f.work.claim_execution(&RunEngine::new(f.runtime.clone()), &registry, input.clone(), grants, Some(&env)).unwrap().unwrap();
+        let ledger = super::execution_tests::ledger(&f);
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let sessions = super::execution_tests::sessions(&f, &rt, context, registry, ledger.clone(), model).await;
+        let binding = input.run.work.unwrap();
+        let store = GraphStore::new(f.runtime.clone());
+
+        // The daemon stops while the step's shell runs. It runs on a runtime
+        // of its own, shut down there: its tasks, the step's call among
+        // them, go without running on, as a stopped process's do (dropping
+        // only the round's future would let the step's call, on a task of
+        // its own, cancel its attempt).
+        let daemon = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let running = daemon.spawn({
+            let sessions = sessions.clone();
+            async move { sessions.run_work(start).await }
+        });
+        let call = loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(!running.is_finished(), "the step's shell outlasts the test's wait");
+            let Some(graph) = store.work_children(id, binding.cycle_no).unwrap().pop() else { continue };
+            let Some(call) = store.list_node_executions(&graph.run_id).unwrap().pop().and_then(|e| e.value.child) else { continue };
+            if ledger.current(&call.run).unwrap().is_some_and(|a| !a.pending_actions.is_empty()) {
+                break call;
+            }
+        };
+        daemon.shutdown_background();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), running).await.expect("the stopped daemon's round goes");
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let child = ledger.current(&call.run).unwrap().unwrap();
+        assert_eq!((child.phase, child.pending_actions.len()), (AttemptPhase::Running, 1), "the step's shell was running: {:?}", child.pending_actions);
+        assert_eq!(child.scope.workspace.as_deref(), Some(env.directory.canonicalize().unwrap().as_path()), "the step's attempt holds the checkout");
+
+        // The next start recovers the stores, graphs included, before Work.
+        let (ledger, runs) = (super::execution_tests::ledger(&f), RunEngine::new(f.runtime.clone()));
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        crate::composition::bundle::recover_executions(&ledger, &runs, &context).await.unwrap();
+        let executor = RuntimeGraphExecutor::new(
+            Arc::new(ToolRegistry::new()), super::execution_tests::router(MockModel::default()), crate::features::FeatureScopeId::GLOBAL,
+            Arc::new(crate::features::standard_snapshot()), String::new(), Default::default(),
+        );
+        let calls = crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs };
+        GraphEngine::new(store.clone(), Arc::new(executor)).recover_incomplete(&calls).await.unwrap();
+        let graph = store.work_children(id, binding.cycle_no).unwrap().remove(0);
+        let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+        assert_eq!((graph.status, execution.status), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown));
+        assert_eq!(ledger.current(&call.run).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "the step's attempt is still in doubt");
+        let round = ledger.current(&input.run.run_id).unwrap().unwrap();
+        assert_eq!(round.phase, AttemptPhase::NeedsReconciliation, "the round's attempt was cut off in its delegate call");
+        let delegated = rt.round_receipts(&graph_round_record(&rt, id, &input.run.run_id)).unwrap().into_iter().find(|c| c.name == "delegate").expect("the round's delegate call").id;
+        assert_eq!(round.pending_actions, [delegated.clone()]);
+
+        // Work starts: the round settles asking about the step.
+        let model = gated(MockModel::from_stream_turns([decision_turn(vec![1, 2])]));
+        let driver = restart_driver(&f, true, &ledger, model.clone()).await;
+        let note = |run: &str| ledger.current(run).unwrap().unwrap().report.and_then(|r| r.reconciliation).map(|n| (n.actor, n.resolved_actions));
+        assert_eq!(note(&input.run.run_id), Some(("recovery".into(), vec![delegated])));
+        let view = f.view(id);
+        assert_eq!((view.phase, view.recovery.len()), (WorkPhase::NeedsAnswer, 0), "{view:?}");
+        let WorkQueryResult::Attention(asked) = rt.query(WorkQuery::Attention { work_id: id, after: view.attention.unwrap() - 1, limit: 1 }).unwrap() else { panic!() };
+        let asked = &asked.items[0];
+        let decision = crate::work::ChildDecision {
+            run_id: graph.run_id.clone(),
+            plan_revision: graph.active_plan_revision,
+            execution_id: execution.execution_id.clone(),
+            reason: GraphSuspensionReason::EffectUnknown,
+        };
+        assert_eq!(asked.child.as_ref(), Some(&decision));
+        assert!(asked.question.contains("这一步的尝试若还在等核对，回答也会了结它"), "{}", asked.question);
+        assert_eq!(ledger.current(&call.run).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "nothing closes the step before the answer");
+
+        // The owner answers; the step's attempt is released, and the next
+        // round starts.
+        let reply = WorkUserAction::Answer { attention: asked.id, expected_attention_revision: asked.revision };
+        rt.command(crate::features::standard_snapshot(), id, WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: "确认未发生".into(), action: reply }).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), model.entered.notified()).await.expect("the next round starts");
+        let released = ledger.current(&call.run).unwrap().unwrap();
+        assert_eq!(released.phase, AttemptPhase::Interrupted);
+        assert_eq!(note(&call.run), Some(("work".into(), child.pending_actions.clone())));
+        assert!(f.view(id).recovery.is_empty(), "{:?}", f.view(id).recovery);
+        release_and_stop(&model, &driver).await;
+        drop(sessions);
     }
 }

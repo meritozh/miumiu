@@ -4,13 +4,17 @@ use super::{
     context::operation,
     environment::{resolve_coding_project},
     execution::WorkExecutionStart,
+    graphs::AnsweredStep,
     model::{Assignment, ExecutionRound, ReportProposal, RoundStatus, WorkState},
     store::{report_key, round_key},
     transition::report_sources,
     *,
 };
 use crate::{
-    harness::AttemptCoordinator,
+    harness::{
+        ledger::{AttemptPhase, AttemptRecord, ControlStatus},
+        AttemptCoordinator,
+    },
     runtime::{
         chat_runtime::SessionRuntime,
         run::RunEngine,
@@ -38,7 +42,8 @@ pub(crate) struct WorkDriver {
     sessions: Arc<SessionRuntime>,
     tools: Arc<ToolRegistry>,
     /// The harness its rounds' attempts run through, whose ledger settles
-    /// its rounds.
+    /// its rounds, and through which it closes the attempts of the steps
+    /// the owner answered for (`release_answered_steps`).
     harness: Arc<AttemptCoordinator>,
     intake: std::sync::OnceLock<Arc<super::intake::WorkIntake>>,
     /// The Works whose rounds the start settled from their graphs, for the
@@ -544,6 +549,7 @@ impl WorkDriver {
                     if work.answer_priority == priority
                         && !slots.contains(work.work_id)
                         && self.session_free(&work).await?
+                        && self.release_answered_steps(&work).await?
                     {
                         return Ok(Some(work));
                     }
@@ -588,6 +594,80 @@ impl WorkDriver {
             tracing::warn!(work_id = %work.work_id, %error, "the Work's session still holds a turn; its next round waits");
             false
         }))
+    }
+
+    /// Closes the attempts of the ready `work`'s delegated steps whose
+    /// owner answered whether they happened, before its next round opens
+    /// (O11). A step in doubt leaves its own attempt awaiting
+    /// reconciliation, holding the Work's checkout, where the next round
+    /// would be refused (`workspace_busy`); the owner's answer to Work's
+    /// question closes it too, as `work`'s reconciliation, not the owner's
+    /// own. An attempt the owner reconciled first keeps the owner's record.
+    /// Read from Work's own questions each time, so a release a crash or
+    /// stop cut off is made on a later pass, at a start too. Only the read
+    /// of those questions fails the pass; a step whose graph, attempt or
+    /// control fails is logged and left, never stopping the scheduler, and
+    /// the round goes on, to be refused visibly if the checkout is still
+    /// held. Whether the round may open now: not while a step's attempt
+    /// changed under its release (`ScopeChanged`), which a later pass
+    /// makes again.
+    async fn release_answered_steps(&self, work: &WorkState) -> WorkResult<bool> {
+        for step in self.runtime.answered_steps(work.work_id)? {
+            match self.release_step(work.work_id, &step).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => tracing::warn!(
+                    work_id = %work.work_id,
+                    execution_id = %step.decision.execution_id,
+                    %error,
+                    "the owner answered for a delegated step whose attempt still awaits reconciliation"
+                ),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Closes the attempt of the answered `step` of the Work `work`, when
+    /// it made one that still awaits reconciliation: `Interrupted`, by
+    /// `work`, each action it awaits ended as the owner's answer says,
+    /// sent through the harness, which projects it (the step's turn closes,
+    /// its run ends Interrupted). False when the attempt changed in
+    /// between; errs while it still awaits reconciliation after a refusal
+    /// or failure.
+    async fn release_step(&self, work: WorkId, step: &AnsweredStep) -> anyhow::Result<bool> {
+        let Some(call) = self.runtime.step_call(step)? else {
+            return Ok(true);
+        };
+        let ledger = self.harness.ledger();
+        let waiting = || -> anyhow::Result<Option<AttemptRecord>> {
+            Ok(ledger
+                .current(&call.run)?
+                .filter(|a| a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none()))
+        };
+        let Some(attempt) = waiting()? else {
+            return Ok(true);
+        };
+        let ends = attempt.pending_actions.iter().map(|action| step.end(action)).collect();
+        let decided = async {
+            let command = ledger
+                .reconcile_from_ends(&self.sessions.context(), &attempt, ends, step.evidence(work), "work")
+                .await?;
+            self.harness.control(&attempt.key, &command).await
+        }
+        .await;
+        let refused = match decided {
+            Ok(receipt) if receipt.status == ControlStatus::Accepted => return Ok(true),
+            Ok(receipt) if receipt.status == ControlStatus::ScopeChanged => return Ok(false),
+            Ok(receipt) => anyhow::anyhow!("its reconciliation was {:?}", receipt.status),
+            Err(error) => error,
+        };
+        // Decided all the same (by the owner meanwhile, or before a failed
+        // projection, which the projection retry finishes): nothing holds
+        // the checkout.
+        if waiting()?.is_none() {
+            return Ok(true);
+        }
+        Err(refused.context(format!("child run {} still awaits reconciliation", call.run)))
     }
 
     fn validate_dispatch(&self, work: &WorkState, spec: &WorkSpec) -> WorkResult<()> {

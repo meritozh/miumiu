@@ -57,8 +57,11 @@ pub enum AttemptPhase {
     Settled,
     Failed,
     Cancelled,
-    /// The daemon stopped while a builtin attempt ran with no tool effect in flight; the
-    /// attempt ended without an answer and its leases are released.
+    /// The attempt ended without an answer, and its leases are released: the daemon
+    /// stopped while a builtin attempt ran with no tool effect in flight, or someone
+    /// other than its owner reconciled it on evidence it recorded
+    /// (`AttemptLedger::reconcile_from_ends`), which names neither an answer nor the
+    /// owner's verdict.
     Interrupted,
 }
 

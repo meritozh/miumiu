@@ -149,7 +149,12 @@ pub(crate) enum CallStatus {
     Completed,
     Failed,
     Cancelled,
-    /// The daemon stopped while it ran, before anything of it was in doubt.
+    /// It ended without an answer, with no one's verdict on how: the daemon
+    /// stopped while it ran, before anything of it was in doubt; or, once it
+    /// was in doubt, someone other than its owner reconciled its attempt on
+    /// evidence it recorded (`AttemptLedger::reconcile_from_ends`), as the
+    /// restart pass does from how the calls it awaited ended, or its caller
+    /// from what it learned of the call's effects.
     Interrupted,
     /// What it did is in doubt: its attempt waits for reconciliation.
     EffectUnknown,
