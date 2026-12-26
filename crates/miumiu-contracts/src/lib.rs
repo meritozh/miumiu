@@ -4,6 +4,7 @@ pub mod agent_event;
 pub mod approval;
 pub mod context;
 pub mod daemon;
+pub mod desktop_layout;
 pub mod execution;
 pub mod extensions;
 pub mod graph;
