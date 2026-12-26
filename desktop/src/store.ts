@@ -682,7 +682,10 @@ async function actOnHeldReply(act: (key: AttemptKey) => Promise<unknown>, key: A
 /** "Try now": the held reply of `key` is tried at once (no sooner than five seconds after the last try). */
 export const retryProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.retryProjection(held), key);
 
-/** "Stop waiting": the held reply of `key` is tried once more, and its turn ends without it if that fails. */
+/**
+ * "Stop waiting": the held reply of `key` is given up without another try when the retry is already
+ * giving it up; any other is tried once more, and its turn ends without it if that fails.
+ */
 export const abandonProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.abandonProjection(held), key);
 
 /**

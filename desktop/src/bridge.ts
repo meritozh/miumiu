@@ -295,9 +295,10 @@ export const bridge = {
   },
 
   /**
-   * Stops waiting for the held reply of `key`: tried once more, saved if that works, else its turn
-   * ends without it. HTTP 404 once nothing of it waits to be saved, 409 when the reply is already
-   * in the conversation.
+   * Stops waiting for the held reply of `key`. One the retry is already giving up is given up
+   * without another try; any other is tried once more, saved if that works, else its turn ends
+   * without it. HTTP 404 once nothing of it waits to be saved, 409 when the reply is already in the
+   * conversation.
    */
   abandonProjection(key: AttemptKey): Promise<StoppedWaiting> {
     return api("POST", "/v1/harness/attempts/abandon-projection", key);

@@ -782,14 +782,17 @@ async fn retry_projection(
 }
 
 /// "Stop waiting": the owner gives up the held reply of exactly `key`. A
-/// reply the retry is already giving up is given up for the reason it had
-/// (`given_up`). Otherwise the reply is tried once more first: `saved` when
-/// that brings it into the conversation, else `given_up`, the turn ended
-/// failed without it, its reason naming the owner and the last error (paths
-/// and secrets redacted, bounded). 404 when the retry holds none for `key`;
-/// 409 when the turn had already closed with the reply (its run keeps it);
-/// 500 when the run could not be given up, or the turn of a saved reply
-/// could not be closed, which the retry then finishes.
+/// reply the retry is already giving up is given up for the reason it had,
+/// without another try (`given_up`). Otherwise the reply is tried once more
+/// first: `saved` when that brings it into the conversation, else
+/// `given_up`, the turn ended failed without it, its reason naming the owner
+/// and the last error (paths and secrets redacted, bounded). 404 when the
+/// retry holds none for `key`; 409 when the turn had already closed with the
+/// reply (its run keeps it). 500 when the run could not be given up, or the
+/// turn of a saved reply could not be closed, which the retry then
+/// finishes; 500 too when the attempt, its turn, or whether the reply is
+/// still owed after a failed try could not be read, which leaves the hold as
+/// it was, for the retry to try on its schedule.
 async fn abandon_projection(
     State(runtime): State<Arc<Runtime>>,
     Json(key): Json<AttemptKey>,

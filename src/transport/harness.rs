@@ -102,10 +102,11 @@ pub enum HarnessCommands {
     /// the attempt waits.
     RetryProjection(AttemptArgs),
     /// Stop waiting for the reply of a turn that waits to be saved into the
-    /// conversation ("Stop waiting"): it is tried once more and kept if that
-    /// works; else the turn ends failed without it, and the next message
-    /// starts. Fails when no reply of the attempt waits, or the reply is
-    /// already in the conversation.
+    /// conversation ("Stop waiting"): a reply already being given up is given
+    /// up without another try; any other is tried once more and kept if that
+    /// works, else the turn ends failed without it. Once the turn ends, the
+    /// next message starts. Fails when no reply of the attempt waits, or the
+    /// reply is already in the conversation.
     AbandonProjection(AttemptArgs),
     /// Inspect the durable routing decision and current execution authority.
     Show { run: String },

@@ -396,7 +396,10 @@ impl AttemptCoordinator {
     /// stopped waiting for it" and the error that try failed with as `shown`
     /// words an error for the owner. It waits for a pass under way and runs
     /// before the next. A run it cannot end, or a turn it cannot close, the
-    /// retry takes up again at its next try; the error reaches the caller.
+    /// retry takes up again at its next try. A read that fails before it
+    /// gets that far (the attempt, its turn, or whether the outcome is still
+    /// owed once the try failed) leaves the hold as it was, its schedule
+    /// included. Either way the error reaches the caller.
     pub(crate) async fn stop_waiting(&self, key: &AttemptKey, shown: impl Fn(&str) -> String) -> Result<Option<StoppedWaiting>> {
         let _pass = self.projections.pass().await;
         let Some(held) = self.projections.held(key) else { return Ok(None) };
