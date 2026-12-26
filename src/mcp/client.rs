@@ -62,12 +62,12 @@ const MCP_CANCEL_TIMEOUT_SECS: u64 = 5;
 /// forcibly expired every request-timeout interval.
 #[derive(Clone)]
 struct BoundedMcpHttpClient {
-    request_client: reqwest13::Client,
-    stream_client: reqwest13::Client,
+    request_client: reqwest::Client,
+    stream_client: reqwest::Client,
 }
 
 impl StreamableHttpClient for BoundedMcpHttpClient {
-    type Error = reqwest13::Error;
+    type Error = reqwest::Error;
 
     async fn post_message(
         &self,
@@ -253,8 +253,8 @@ impl McpClientManager {
             }
             McpServerConfig::StreamableHttp(config) => {
                 let base_client = || {
-                    reqwest13::Client::builder()
-                        .redirect(reqwest13::redirect::Policy::none())
+                    reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .connect_timeout(std::time::Duration::from_secs(
                             MCP_HTTP_CONNECT_TIMEOUT_SECS,
                         ))
@@ -271,8 +271,8 @@ impl McpClientManager {
                 let mut headers = HashMap::new();
                 for (name, value) in &config.headers {
                     headers.insert(
-                        reqwest13::header::HeaderName::from_bytes(name.as_bytes())?,
-                        reqwest13::header::HeaderValue::from_str(value)?,
+                        reqwest::header::HeaderName::from_bytes(name.as_bytes())?,
+                        reqwest::header::HeaderValue::from_str(value)?,
                     );
                 }
                 let transport_config =

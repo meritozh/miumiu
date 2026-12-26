@@ -12,7 +12,7 @@ futures = "0.3"
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-core.workspace = true
 plugin-config = { path = "../plugin-config" }
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
