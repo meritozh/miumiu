@@ -687,9 +687,8 @@ export const abandonProjection = (key: AttemptKey) => actOnHeldReply((held) => b
 
 /**
  * Withdraws `queued`, a message of the open session that waits to start a turn: what was typed
- * comes back into the composer, after any draft written since. The daemon gives back no
- * attachments, so one that had some says to attach them again. One that no longer waits (it
- * started, or was withdrawn) is said so.
+ * and attached comes back into the composer, after any draft written since. One that no longer
+ * waits (it started, or was withdrawn) is said so.
  */
 export async function withdrawQueued(queued: QueuedInput): Promise<void> {
   const sid = activeSessionId();
@@ -699,8 +698,7 @@ export async function withdrawQueued(queued: QueuedInput): Promise<void> {
     if (withdrawn.status !== "withdrawn") {
       showError(t("queued.noLongerQueued"));
     } else {
-      if (withdrawn.text) restoreToComposer(withdrawn.text);
-      if (withdrawn.hadAttachments) showError(t("queued.attachmentsNotRestored"));
+      restoreToComposer(withdrawn.text ?? "", withdrawn.attachments ?? []);
     }
   } catch (err) {
     showError(httpStatus(err) === 404 ? t("queued.noLongerQueued") : err);

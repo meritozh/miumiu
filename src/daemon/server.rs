@@ -2334,39 +2334,87 @@ fn error_event(message: impl Into<String>) -> Event {
     ))
 }
 
-/// How the text part a non-image attachment of a chat message becomes
-/// starts (`attached_file_part`), so that `sent_message` tells it from text
-/// the owner typed.
-const ATTACHED_FILE: &str = "[Attached file: ";
-
-/// The text part a non-image attachment of a chat message becomes: the
-/// model opens the file by its path.
-fn attached_file_part(name: &str, path: &str) -> ChatContentPart {
-    ChatContentPart::text(format!("{ATTACHED_FILE}{name} ({path})]"))
+/// A non-image attachment of a chat message as the text part the model is
+/// given for it, `[Attached file: name (path)]`: the model opens the file by
+/// its path. `sent_message` reads the part back.
+struct AttachedFile<'a> {
+    name: &'a str,
+    path: &'a str,
 }
 
-fn is_attached_file(text: &str) -> bool {
-    text.starts_with(ATTACHED_FILE) && text.ends_with(")]")
+impl<'a> AttachedFile<'a> {
+    const OPENING: &'static str = "[Attached file: ";
+    const CLOSING: &'static str = ")]";
+
+    fn part(&self) -> ChatContentPart {
+        ChatContentPart::text(format!("{}{} ({}{}", Self::OPENING, self.name, self.path, Self::CLOSING))
+    }
+
+    /// The file `text` names, when it is such a part. Both the name and the
+    /// path may hold ` (` and `)`; the path is absolute
+    /// (`resolve_chat_attachments` canonicalizes it) and a file name holds no
+    /// `/`, so the name ends at the first ` (` an absolute path follows.
+    fn read(text: &'a str) -> Option<Self> {
+        let inner = text.strip_prefix(Self::OPENING)?.strip_suffix(Self::CLOSING)?;
+        inner.match_indices(" (").find_map(|(at, separator)| {
+            let path = &inner[at + separator.len()..];
+            std::path::Path::new(path).is_absolute().then(|| AttachedFile { name: &inner[..at], path })
+        })
+    }
+
+    fn attachment(&self) -> crate::runtime::conversation::AttachmentRef {
+        crate::runtime::conversation::AttachmentRef {
+            path: self.path.to_owned(),
+            name: self.name.to_owned(),
+            mime_type: crate::runtime::conversation::mime_type_for_path(std::path::Path::new(self.path)).0,
+            size_bytes: None,
+            is_image: false,
+        }
+    }
+}
+
+/// The attachment an image part of a chat message is: `resolve_chat_attachments`
+/// gives it the file's path and its name as `alt`.
+fn image_attachment(path: &str, alt: Option<&str>) -> crate::runtime::conversation::AttachmentRef {
+    let file = std::path::Path::new(path);
+    let name = alt.or_else(|| file.file_name().and_then(|name| name.to_str())).unwrap_or(path);
+    crate::runtime::conversation::AttachmentRef {
+        path: path.to_owned(),
+        name: name.to_owned(),
+        mime_type: crate::runtime::conversation::mime_type_for_path(file).0,
+        size_bytes: None,
+        is_image: true,
+    }
 }
 
 /// What the owner sent in a chat message, read back from the parts
-/// `chat_handler` enqueued it with: the text they typed, and whether
-/// attachments came with it. The typed text leads `canonical` when there is
-/// any, and the conversation then keeps only the message's images; a
-/// message with no text keeps every attachment there instead. `model`
-/// carries every attachment either way. Nothing keeps the typed text apart,
-/// so a typed line shaped exactly like an attached file reads as one.
-pub(super) fn sent_message(canonical: &[ChatContentPart], model: &[ChatContentPart]) -> (String, bool) {
+/// `chat_handler` enqueued it with: the text they typed, and its
+/// attachments in the order they were sent (a client re-attaches them by
+/// path; `/chat` reads each file's size again). The typed text leads
+/// `canonical` when there is any, and the conversation then keeps only the
+/// message's images; a message with no text keeps every attachment there
+/// instead. `model` carries every attachment either way. Nothing keeps the
+/// typed text apart, so a typed line shaped exactly like an attached file
+/// reads as one.
+pub(super) fn sent_message(
+    canonical: &[ChatContentPart],
+    model: &[ChatContentPart],
+) -> (String, Vec<crate::runtime::conversation::AttachmentRef>) {
     let typed = canonical.iter().find_map(|part| match part {
-        ChatContentPart::Text { text } if !is_attached_file(text) => Some(text.clone()),
+        ChatContentPart::Text { text } if AttachedFile::read(text).is_none() => Some(text.clone()),
         _ => None,
     });
-    let attached = model.iter().any(|part| match part {
-        ChatContentPart::Image { .. } => true,
-        ChatContentPart::Text { text } => is_attached_file(text),
-        _ => false,
-    });
-    (typed.unwrap_or_default(), attached)
+    let attachments = model
+        .iter()
+        .filter_map(|part| match part {
+            ChatContentPart::Image { source: crate::llm::types::ImageSource::LocalPath { path }, alt } => {
+                Some(image_attachment(path, alt.as_deref()))
+            }
+            ChatContentPart::Text { text } => AttachedFile::read(text).map(|file| file.attachment()),
+            _ => None,
+        })
+        .collect();
+    (typed.unwrap_or_default(), attachments)
 }
 
 fn resolve_chat_attachments(
@@ -2415,7 +2463,7 @@ fn resolve_chat_attachments(
                 alt: Some(name.clone()),
             });
         } else {
-            parts.push(attached_file_part(&name, &canonical_path));
+            parts.push(AttachedFile { name: &name, path: &canonical_path }.part());
         }
         resolved.push(crate::runtime::conversation::AttachmentRef {
             path: canonical_path,
@@ -2765,6 +2813,26 @@ mod tests {
         run.kind = turn.run_kind;
         let outcome = crate::runtime::context::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms).unwrap();
         runtime.context.close_turn(&run, outcome, Some(turn)).await.unwrap();
+    }
+
+    /// The part a file attachment becomes reads back to the name and path it
+    /// was built from, also when both hold parentheses and the name is not
+    /// the file's; typed text that only looks like one does not read as one.
+    #[test]
+    fn an_attached_file_part_reads_back_to_its_name_and_path() {
+        for (name, path) in [
+            ("report (1).pdf", "/Users/me/Downloads/report (1).pdf"),
+            ("Q3 figures", "/Users/me/old (2)/q3 (final).csv"),
+            ("notes", "/tmp/notes"),
+        ] {
+            let part = AttachedFile { name, path }.part();
+            let ChatContentPart::Text { text } = &part else { panic!("{part:?}") };
+            let read = AttachedFile::read(text).unwrap();
+            assert_eq!((read.name, read.path), (name, path));
+        }
+        for typed in ["[Attached file: notes]", "[Attached file: notes (relative/notes)]", "see report (1).pdf"] {
+            assert!(AttachedFile::read(typed).is_none(), "{typed}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

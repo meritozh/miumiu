@@ -160,7 +160,6 @@ queued:
   title: "你发出的一条消息在等着开始"
   withdraw: "撤回"
   noLongerQueued: "这条消息已不在等：它已经开始，或已被撤回。"
-  attachmentsNotRestored: "撤回的消息的附件没有放回，请重新添加。"
 
 topBar:
   showSidebar: "显示侧边栏"

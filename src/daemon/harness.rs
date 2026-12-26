@@ -524,11 +524,11 @@ async fn receipt(
 
 /// Withdraws the message `message` of `session` (the id its sender gave it,
 /// which the view's `queued[].receipt.messageId` names) while it still waits
-/// to start a turn: it starts none, and what its sender typed comes back
-/// (`text`), for a client to put back where it was written. Its attachments
-/// do not come back; `hadAttachments` says it had some. `idle` when it no
-/// longer waits (its turn started, or it was withdrawn): a running turn is
-/// not cancelled here. 404 when the session has no such message.
+/// to start a turn: it starts none, and what its sender typed (`text`) and
+/// attached (`attachments`, by path) come back, for a client to put back
+/// where they were written. `idle` when it no longer waits (its turn
+/// started, or it was withdrawn): a running turn is not cancelled here. 404
+/// when the session has no such message.
 async fn withdraw(
     State(runtime): State<Arc<Runtime>>,
     Path((session, message)): Path<(String, String)>,
@@ -536,7 +536,7 @@ async fn withdraw(
     use crate::harness::inbox::{self, Delivery};
     let state = runtime.store.shared_state();
     let sent = inbox::sent(&state, &session, &message).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "message not found"))?;
-    let (input, (typed, attached)) = (&sent.receipt, super::server::sent_message(&sent.canonical, &sent.model));
+    let (input, (typed, attachments)) = (&sent.receipt, super::server::sent_message(&sent.canonical, &sent.model));
     let withdrawn = input.delivery == Delivery::Pending && inbox::withdraw(&state, &session, &input.request_id).map_err(internal)?;
     if withdrawn {
         // The input's own wait for its turn reads its session again and ends.
@@ -549,7 +549,7 @@ async fn withdraw(
         "messageId": message,
         "status": if withdrawn { "withdrawn" } else { "idle" },
         "text": withdrawn.then_some(typed),
-        "hadAttachments": withdrawn && attached,
+        "attachments": withdrawn.then_some(attachments),
     })))
 }
 
@@ -1991,14 +1991,14 @@ mod tests {
         };
         let withdrawn = withdraw(&submission.message_id).await.unwrap();
         assert_eq!(
-            (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["hadAttachments"]),
-            (Some("withdrawn"), Some("and now?"), &json!(false))
+            (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["attachments"]),
+            (Some("withdrawn"), Some("and now?"), &json!([]))
         );
         let state = runtime.store.shared_state();
         assert_eq!(inbox::receipt(&state, &session, "msg-next").unwrap().unwrap().delivery, Delivery::Withdrawn);
         pushed_view(&mut events, |pushed| pushed.queued.is_empty()).await;
         let again = withdraw(&submission.message_id).await.unwrap();
-        assert_eq!((again["status"].as_str(), &again["text"]), (Some("idle"), &Value::Null));
+        assert_eq!((again["status"].as_str(), &again["text"], &again["attachments"]), (Some("idle"), &Value::Null, &Value::Null));
         let missing = withdraw("msg-never-sent").await.unwrap_err().to_string();
         assert!(missing.contains("HTTP 404"), "{missing}");
 
@@ -2007,12 +2007,13 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
-    /// A withdrawn message gives back only what its sender typed: no line for
-    /// an image or a file it carried, and no text at all for a message that
-    /// was only a file. `hadAttachments` says it had some, since they do not
-    /// come back.
+    /// A withdrawn message gives back what its sender typed, with no line for
+    /// an image or a file it carried and no text at all for a message that
+    /// was only a file, and its attachments, in the order they were sent, by
+    /// the path the daemon resolved and the name they were sent with (both
+    /// may hold parentheses).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_withdrawn_message_gives_back_what_was_typed_without_its_attachments() {
+    async fn a_withdrawn_message_gives_back_what_was_typed_and_attached() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = standard_runtime(&dir).await;
         let server = TestServer::start(runtime.clone()).await;
@@ -2025,42 +2026,53 @@ mod tests {
         run.fail(crate::runtime::run::StopCause::Failed, "needs_reconciliation").await.unwrap();
 
         let files = tempfile::tempdir().unwrap();
-        let attachment = |name: &str, bytes: &[u8]| {
-            let path = files.path().join(name);
+        let folder = files.path().join("old (2)");
+        std::fs::create_dir(&folder).unwrap();
+        // A file as the desktop attaches it, and as the withdrawal gives it back.
+        let attachment = |name: &str, bytes: &[u8], mime_type: &str, is_image: bool| {
+            let path = folder.join(name);
             std::fs::write(&path, bytes).unwrap();
-            crate::runtime::conversation::AttachmentRef {
+            let sent = crate::runtime::conversation::AttachmentRef {
                 path: path.to_string_lossy().into_owned(),
                 name: name.to_owned(),
                 mime_type: None,
                 size_bytes: None,
                 is_image: false,
-            }
+            };
+            let resolved = std::fs::canonicalize(&path).unwrap();
+            let back = json!({ "path": resolved.to_string_lossy(), "name": name, "mimeType": mime_type, "isImage": is_image });
+            (sent, back)
         };
-        let (screenshot, report) = (attachment("screenshot.png", b"\x89PNG\r\n\x1a\n"), attachment("report.pdf", b"%PDF-1.4\n"));
+        let (screenshot, report) = (
+            attachment("screenshot.png", b"\x89PNG\r\n\x1a\n", "image/png", true),
+            attachment("q3 (final).pdf", b"%PDF-1.4\n", "application/pdf", false),
+        );
         let sent = [
-            ("msg-image", "what is this?", screenshot),
-            ("msg-file", "", report.clone()),
-            ("msg-text-file", "sum it up", report),
+            ("msg-image", "what is this?", vec![screenshot.clone()]),
+            ("msg-file", "", vec![report.clone()]),
+            ("msg-text-file", "sum it up", vec![report.clone()]),
+            ("msg-text-file-image", "compare these", vec![report, screenshot]),
         ];
         for (message_id, text, attached) in &sent {
             let submission = crate::daemon::client::ChatSubmission {
                 message_id: (*message_id).into(),
-                attachments: vec![attached.clone()],
+                attachments: attached.iter().map(|(sent, _)| sent.clone()).collect(),
                 ..crate::daemon::client::ChatSubmission::new((*text).into(), (*text).into())
             };
             server.client.admit_chat(&session, &submission).await.unwrap();
         }
         pushed_view(&mut events, |pushed| pushed.queued.len() == sent.len()).await;
 
-        for (message_id, text, _) in &sent {
+        for (message_id, text, attached) in &sent {
             let path = format!(
                 "/v1/sessions/{}/receipts/{message_id}/withdraw",
                 crate::daemon::protocol::path_segment(&session).unwrap()
             );
             let withdrawn = server.client.post_json::<Value, _>(&path, &json!({})).await.unwrap();
+            let back: Vec<&Value> = attached.iter().map(|(_, back)| back).collect();
             assert_eq!(
-                (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["hadAttachments"]),
-                (Some("withdrawn"), Some(*text), &json!(true)),
+                (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["attachments"]),
+                (Some("withdrawn"), Some(*text), &json!(back)),
                 "{message_id}"
             );
         }

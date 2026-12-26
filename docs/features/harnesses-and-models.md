@@ -27,7 +27,7 @@ MiuMiu 统一保管会话、上下文、工作与执行回执，通过 `AttemptC
   - 外部审阅尝试（Claude）绑定的 profile 修订只含驱动、它要求的只读配置、密钥与固定检出，不含工具自己报告的配置；检出有了新提交，修订就变，尝试不再续用。Codex 的修订只含驱动与工作区，Codex 更新或你重新登录之后照样续用线程、重启后照样读回。
   - 路由每轮都探测准入的外部驱动，但只在第一次、工具的可执行文件变了之后（Claude 另在派发与重启后观察时它的进程没起来之后）才拉起它的进程核对版本；版本不符时候选的原因写明它报告的版本，换了可执行文件才再试，其它失败下一轮再试。
 - **Session Goal**：会话目标绑定 `Work` 与固定计划，由 Work 引擎结合人工审阅、有限轮次上限、待办状态与周期计划（带稳定 occurrence ID）逐轮受理。
-- **CLI 入口**：`miumiu harness candidates|submit|receipt|withdraw|show|events|artifact|observe|retry-projection|abandon-projection|profiles|save-profile`。`submit` 打印消息的 id（`message_id=`；重发用 `--message-id`，以前叫 `--request-id`，印的却是消息 id），`receipt` 与 `withdraw` 按它找消息；`withdraw` 只撤回还在排队的消息，打印 daemon 的回应（`text` 是你输入的文字，不含附件；带过附件时 `hadAttachments` 为真，附件不交回），已经开始或已撤回时以非零退出。`retry-projection`、`abandon-projection` 按尝试的键（`<run> <attempt> --fence <n>`，`miumiu chat` 的等待行与 `miumiu harness session` 的 `awaiting_projection` 给出）是等写进对话的回答的「现在重试」与「不等了」，没有这个回答在等、或回答已经在对话里时以非零退出。
+- **CLI 入口**：`miumiu harness candidates|submit|receipt|withdraw|show|events|artifact|observe|retry-projection|abandon-projection|profiles|save-profile`。`submit` 打印消息的 id（`message_id=`；重发用 `--message-id`，以前叫 `--request-id`，印的却是消息 id），`receipt` 与 `withdraw` 按它找消息；`withdraw` 只撤回还在排队的消息，打印 daemon 的回应（`text` 是你输入的文字，不含附件；`attachments` 按发送的顺序列出附件的路径与名字），已经开始或已撤回时以非零退出。`retry-projection`、`abandon-projection` 按尝试的键（`<run> <attempt> --fence <n>`，`miumiu chat` 的等待行与 `miumiu harness session` 的 `awaiting_projection` 给出）是等写进对话的回答的「现在重试」与「不等了」，没有这个回答在等、或回答已经在对话里时以非零退出。
 
 ## LLM Provider 与任务路由
 

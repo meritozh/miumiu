@@ -483,13 +483,13 @@ export interface QueuedInput {
   waits_for: WaitsFor;
 }
 
-/** What withdrawing a queued message by its id did, with what its sender typed once withdrawn. */
+/** What withdrawing a queued message by its id did, with what its sender typed and attached once withdrawn. */
 export interface WithdrawnInput {
   status: "withdrawn" | "idle";
   /** The typed text, without its attachments (empty for a message that was only attachments). */
   text?: string | null;
-  /** Whether it had attachments, which do not come back. */
-  hadAttachments?: boolean;
+  /** Its attachments, in the order they were sent, by path. */
+  attachments?: AttachmentRef[] | null;
 }
 
 /** How the owner's "Stop waiting" for a held reply ended (`abandon-projection`). */

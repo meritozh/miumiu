@@ -160,7 +160,6 @@ queued:
   title: "A message you sent waits to start"
   withdraw: "Withdraw"
   noLongerQueued: "That message no longer waits: it started, or was withdrawn."
-  attachmentsNotRestored: "The withdrawn message's attachments weren't put back; attach them again."
 
 topBar:
   showSidebar: "Show sidebar"

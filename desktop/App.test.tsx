@@ -304,9 +304,9 @@ function createNativeStubs(opts: StubOptions) {
               messageId,
               status: "withdrawn",
               text: (waiting.text as string | undefined) ?? "",
-              hadAttachments: waiting.hadAttachments === true,
+              attachments: (waiting.attachments as unknown[] | undefined) ?? [],
             }
-          : { sessionId: "sess-1", messageId, status: "idle", text: null, hadAttachments: false },
+          : { sessionId: "sess-1", messageId, status: "idle", text: null, attachments: null },
       );
     }
     if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
@@ -1183,7 +1183,7 @@ test("on a Chinese system the reconciliation card is in Chinese", async () => {
 
 // A held reply as src/daemon/harness.rs serializes `awaiting_projection`, and a message queued
 // behind it before the app opened (`queued[]`, with what the daemon gives back on withdraw: the
-// typed text, and whether it had attachments).
+// typed text and its attachments).
 const heldReply = {
   key: { run_id: "run-held", attempt_id: "attempt-1", fence: 2 },
   failed: 3,
@@ -1234,17 +1234,33 @@ test("a message queued before a relaunch shows as a row, and withdrawing it puts
   await app.waitFor("id:queued-input", { state: "gone" });
   expect(stubs.getWithdrawals()).toEqual(["msg-earlier"]);
   expect(app.value("id:composer-input")).toBe("What about the second file?");
-  expect(app.texts()).not.toContain("The withdrawn message's attachments weren't put back; attach them again.");
 });
 
-test("withdrawing a message that was only attachments brings no text back and says to attach them again", async () => {
-  const onlyAttachments = { ...queuedBefore, text: "", hadAttachments: true };
+// Attachments as the daemon gives them back on withdraw: by the path it resolved, with their names.
+const queuedAttachments = [
+  { path: "/Users/me/Downloads/q3 (final).pdf", name: "q3 (final).pdf", mimeType: "application/pdf", isImage: false },
+  { path: "/Users/me/Downloads/chart.png", name: "chart.png", mimeType: "image/png", isImage: true },
+];
+
+test("withdrawing a message puts its attachments back with its text", async () => {
+  const withAttachments = { ...queuedBefore, text: "compare these", attachments: queuedAttachments };
+  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [withAttachments] });
+  await app.waitFor("id:queued-input");
+  await app.press("id:queued-input-withdraw");
+  await app.waitFor("id:queued-input", { state: "gone" });
+  expect(app.value("id:composer-input")).toBe("compare these");
+  expect(app.shows("id:pending-attachment-q3 (final).pdf")).toBe(true);
+  expect(app.shows("id:pending-attachment-chart.png")).toBe(true);
+});
+
+test("withdrawing a message that was only attachments puts them back with no text", async () => {
+  const onlyAttachments = { ...queuedBefore, text: "", attachments: queuedAttachments.slice(0, 1) };
   const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [onlyAttachments] });
   await app.waitFor("id:queued-input");
   await app.press("id:queued-input-withdraw");
   await app.waitFor("id:queued-input", { state: "gone" });
-  await app.waitFor("The withdrawn message's attachments weren't put back; attach them again.");
   expect(app.value("id:composer-input")).toBe("");
+  expect(app.shows("id:pending-attachment-q3 (final).pdf")).toBe(true);
 });
 
 test("a message withdrawn while a draft is in the composer comes back after the draft", async () => {
