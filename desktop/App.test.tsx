@@ -88,8 +88,8 @@ function createNativeStubs(opts: StubOptions) {
   const withdrawals: string[] = [];
   const candidateSelections: Record<string, unknown>[] = [];
   // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
-  // harness has no reviewer, so it runs `auto` as approval-required; Claude only reads; this
-  // Codex is not the version the read-only profile needs.
+  // harness runs `auto` as approval-required. The owner configured Claude,
+  // an outdated Codex and a custom agent with only a plan mapping.
   const decisionFor = (selection: Record<string, unknown>) => {
     const requested = (selection.runtime_mode as string | null) ?? null;
     const asksPlan = selection.interaction_mode === "plan";
@@ -107,12 +107,13 @@ function createNativeStubs(opts: StubOptions) {
         interaction: asksPlan ? "plan" : "default",
         fallback: requested === "auto",
       }),
-      candidate("claude-code", true, { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan }),
+      candidate("claude", true, { runtime: requested ?? "auto-accept-edits", interaction: asksPlan ? "plan" : "default", fallback: false }),
+      candidate("reviewer", true, { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan }),
       candidate(
         "codex",
         false,
-        { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan },
-        "Codex 0.167.2 is required for the read-only profile; this one reports `0.178.0`",
+        { runtime: requested ?? "auto-accept-edits", interaction: asksPlan ? "plan" : "default", fallback: false },
+        "Codex 0.179.0 or later is required, got 0.178.0",
       ),
     ];
     const preferred = candidates.find((c) => c.available && c.profile_id === selection.preference);
@@ -1068,19 +1069,20 @@ test("the harness picker lists each harness and why one cannot run, and sets the
     "Routing chooses for each turn.",
     "builtin",
     "Available",
-    "claude-code",
+    "claude",
+    "reviewer",
     "Only reads: runs in Plan",
     "codex",
-    "Unavailable: Codex 0.167.2 is required for the read-only profile; this one reports `0.178.0`",
+    "Unavailable: Codex 0.179.0 or later is required, got 0.178.0",
   ]) {
     expect(app.texts()).toContain(text);
   }
   expect(app.enabled("id:harness-option-codex")).toBe(false);
   expect(stubs.getHarnessUpdates()).toEqual([]);
 
-  await app.press("id:harness-option-claude-code");
-  await app.waitFor("claude-code only reads, so turns here run in Plan.");
-  expect(stubs.getHarnessUpdates()).toEqual([{ preference: "claude-code" }]);
+  await app.press("id:harness-option-reviewer");
+  await app.waitFor("reviewer only reads, so turns here run in Plan.");
+  expect(stubs.getHarnessUpdates()).toEqual([{ preference: "reviewer" }]);
   expect(app.shows("id:harness-picker-popover")).toBe(false);
 
   await app.press("id:harness-picker-btn");

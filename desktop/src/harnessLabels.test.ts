@@ -82,10 +82,11 @@ test("the pickers' buttons say the session's mode and the harness it prefers", (
 
 test("a harness says whether it runs the session's settings, and how", () => {
   expect(candidateStatus(candidate("builtin", {}))).toBe("Available");
+  expect(candidateStatus(candidate("claude", { runtime: "auto-accept-edits" }))).toBe("Available");
   expect(candidateStatus(candidate("builtin", { runtime: "approval-required", requested: "auto", fallback: true }))).toBe(
     "Runs at Approval required instead",
   );
-  expect(candidateStatus(candidate("claude-code", { interaction: "plan", fallback: true }))).toBe("Only reads: runs in Plan");
+  expect(candidateStatus(candidate("reviewer", { interaction: "plan", fallback: true }))).toBe("Only reads: runs in Plan");
   expect(candidateStatus(candidate("codex", {}, false))).toBe("Unavailable: adapter unavailable");
 });
 
@@ -95,9 +96,9 @@ test("the notice says why the chosen harness will not run what the session asks"
   expect(modeNotice(decide("builtin", builtinAuto), auto)).toBe(
     "builtin can't run Auto, so turns here run at Approval required.",
   );
-  const reviewer = candidate("claude-code", { interaction: "plan", fallback: true });
-  expect(modeNotice(decide("claude-code", reviewer), { ...unset, preference: "claude-code" })).toBe(
-    "claude-code only reads, so turns here run in Plan.",
+  const reviewer = candidate("reviewer", { interaction: "plan", fallback: true });
+  expect(modeNotice(decide("reviewer", reviewer), { ...unset, preference: "reviewer" })).toBe(
+    "reviewer only reads, so turns here run in Plan.",
   );
   // A session that asks for plan is not falling back when its harness only reads.
   expect(modeNotice(decide("builtin", candidate("builtin", { interaction: "plan" })), { ...unset, interaction_mode: "plan" })).toBe(null);
@@ -123,9 +124,9 @@ test("the notice says why routing passed over the harness the session prefers, a
   expect(modeNotice(decide("builtin", builtin), codex)).toBe(
     "codex can't run (disabled or no longer exists), so turns here run on builtin at Full access.",
   );
-  const reviewer = candidate("claude-code", { interaction: "plan", fallback: true });
-  expect(modeNotice(decide("claude-code", reviewer, lapsed), codex)).toBe(
-    "codex can't run (not signed in), so turns here run on claude-code at Plan · Full access.",
+  const reviewer = candidate("reviewer", { interaction: "plan", fallback: true });
+  expect(modeNotice(decide("reviewer", reviewer, lapsed), codex)).toBe(
+    "codex can't run (not signed in), so turns here run on reviewer at Plan · Full access.",
   );
   const runs = candidate("codex", { runtime: "auto-accept-edits" });
   expect(modeNotice(decide("codex", builtin, runs), codex)).toBe(null);
