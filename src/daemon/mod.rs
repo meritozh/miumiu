@@ -1,4 +1,5 @@
 pub mod client;
+mod desktop_layout;
 pub mod harness;
 pub mod r#loop;
 mod memories;

@@ -2526,6 +2526,7 @@ impl ChatServer {
             .merge(super::harness::routes())
             .merge(super::memories::routes())
             .merge(super::purge::routes())
+            .merge(super::desktop_layout::routes())
             .route("/health", get(health_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
