@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn narrow_enforces_monotonic_scope_tools_and_external_limits() {
         let mut g = grant_with(true, None, None);
-        let (builtin, review) = (&crate::harness::builtin::TRAITS, &crate::harness::drivers::PINNED_REVIEW);
+        let (builtin, review) = (&crate::harness::builtin::TRAITS, &crate::harness::fake::TRAITS);
         assert!(g.narrow(&candidate("w", false, None, None), builtin, false).is_err());
         g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), builtin, false).unwrap();
         assert_eq!(g.tools.as_ref().unwrap().len(), 2);
@@ -422,7 +422,7 @@ mod tests {
     /// it needs; only a pinned checkout narrows the tools.
     #[test]
     fn narrow_requires_a_read_only_grant_of_a_driver_outside_the_daemon() {
-        let open = DriverTraits { workspace: WorkspaceNeed::Optional, ..crate::harness::drivers::PINNED_REVIEW };
+        let open = DriverTraits { workspace: WorkspaceNeed::Optional, ..crate::harness::fake::TRAITS };
         let refused = grant_with(false, None, None).narrow(&candidate("open", false, None, None), &open, false).unwrap_err();
         assert_eq!(refused.to_string(), "target cannot enforce inherited budget or access scope");
         let mut g = grant_with(true, None, None);

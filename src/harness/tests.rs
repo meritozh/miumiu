@@ -1643,22 +1643,19 @@ fn routed_with(
     harness
 }
 
-/// The compiled external drivers: Codex, whose executable is missing, so its
-/// probe never starts the owner's Codex, and the Claude reviewer, its native
-/// state under `state`.
-fn external_drivers(dir: &Path, state: std::path::PathBuf) -> Vec<Arc<dyn super::HarnessDriver>> {
-    let missing = dir.join("no-codex").display().to_string();
-    let codex = super::AgentProcess::new(&missing, Vec::new(), &[], Vec::new(), None);
+/// Resolve both launch-held drivers to missing executables. Routing never
+/// probes the owner's installed CLIs.
+fn external_drivers(dir: &Path) -> Vec<Arc<dyn super::HarnessDriver>> {
+    use plugin_config::{HarnessEntry, LaunchHeld};
+    let config = |id: &str| LaunchHeld { command: Some(dir.join(format!("no-{id}")).display().to_string()), ..Default::default() };
     let sandbox = crate::tools::sandbox::Sandbox::new(dir.to_owned(), Default::default()).unwrap();
-    vec![Arc::new(super::CodexDriver::new(Box::new(codex), sandbox)), Arc::new(super::ClaudeSdkDriver::new(state))]
+    let env = super::drivers::Env { vars: vec![], home: None };
+    [("codex", HarnessEntry::Codex(config("codex"))), ("claude", HarnessEntry::Claude(config("claude")))]
+        .into_iter().map(|(id, entry)| super::drivers::driver_for(id, &entry, &env, &sandbox)).collect()
 }
 
-/// `routed_over` the compiled external drivers, the Claude reviewer's native
-/// state under `dir/state`.
 fn routed(dir: &Path, budget: bool) -> Arc<super::AttemptCoordinator> {
-    let state = dir.join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    routed_over(dir, budget, external_drivers(dir, state))
+    routed_over(dir, budget, external_drivers(dir))
 }
 
 /// Each candidate as the decision records it, without the time it was probed.
@@ -1675,8 +1672,8 @@ fn recorded(decision: &RoutingDecision) -> Vec<serde_json::Value> {
 fn traits_of(id: &str) -> super::driver::DriverTraits {
     match id {
         "builtin" => super::builtin::TRAITS,
-        "codex" => super::drivers::CODEX_TRAITS,
-        "claude-code" => super::drivers::PINNED_REVIEW,
+        "codex" => super::driver::DriverTraits { needs_shell: true, ..OUTSIDE_AGENT },
+        "claude" => OUTSIDE_AGENT,
         _ => panic!("{id} is no built-in driver"),
     }
 }
@@ -1773,34 +1770,16 @@ fn builtin_admitted(asks: Asks, approve_writes: bool, workspace: &Path) -> serde
     })
 }
 
-/// A reviewer's candidate for a turn that `asks` whose probe found no Git
-/// checkout to pin; no process started.
-fn no_checkout(id: &str, version: &str, asks: Asks) -> serde_json::Value {
+fn missing_cli(dir: &Path, id: &str, asks: Asks) -> serde_json::Value {
+    let traits = traits_of(id);
     serde_json::json!({
-        "driver": id, "traits": traits_of(id), "mode": mode_for(&traits_of(id), asks),
+        "driver": id, "traits": traits, "mode": mode_for(&traits, asks),
         "checkout_revision": null, "model": null, "profile": null, "profile_id": id,
-        "version": version, "profile_rev": "",
-        "available": false, "reason": "unavailable", "detail": "a fixed readable Git checkout is required",
-    })
-}
-
-/// Codex's candidate for a turn that `asks`, once admitted: the stand-in's
-/// executable under `dir` is missing, so its probe starts no Codex.
-fn codex_missing(dir: &Path, asks: Asks) -> serde_json::Value {
-    let traits = traits_of("codex");
-    serde_json::json!({
-        "driver": "codex", "traits": traits, "mode": mode_for(&traits, asks),
-        "checkout_revision": null, "model": null, "profile": null, "profile_id": "codex",
         "version": "unknown", "profile_rev": "",
-        "available": false, "reason": "unavailable", "detail": format!("{} is not an executable file", dir.join("no-codex").display()),
+        "available": false, "reason": "unavailable", "detail": format!("{} is not an executable file", dir.join(format!("no-{id}")).display()),
     })
 }
 
-/// Routing admits each driver by the scope it can enforce and records every
-/// candidate it weighed: the builtin runs a chat turn on the chat route, and
-/// a plan turn on any directory it names; the Claude reviewer needs an
-/// explicit Git checkout, Codex any workspace, neither a hard model budget,
-/// and each is probed only once admitted.
 #[tokio::test]
 async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
@@ -1808,11 +1787,10 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let chat = routed(dir.path(), false).candidates(&HarnessSelection::default()).await;
     let root = workspace.canonicalize().unwrap();
     assert_eq!((chat.selected.as_deref(), chat.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
-    let review_only = "external review needs an explicit checkout";
     assert_eq!(recorded(&chat), [
         builtin_admitted(CHAT, false, &root),
-        excluded("claude-code", CHAT, "insufficient_isolation", review_only),
-        codex_missing(dir.path(), CHAT),
+        missing_cli(dir.path(), "claude", CHAT),
+        missing_cli(dir.path(), "codex", CHAT),
     ]);
 
     // A read-only review of a directory that is no Git checkout: the builtin
@@ -1823,8 +1801,8 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     assert_eq!(decision.workspace, Some(root.join("review")));
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.358", CHAT_PLAN),
-        codex_missing(dir.path(), CHAT_PLAN),
+        missing_cli(dir.path(), "claude", CHAT_PLAN),
+        missing_cli(dir.path(), "codex", CHAT_PLAN),
     ]);
 
     // Under a hard model budget no reviewer is admitted, so none is probed.
@@ -1832,7 +1810,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let decision = routed(dir.path(), true).candidates(&review).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
-        excluded("claude-code", CHAT_PLAN, "budget_unenforceable", unenforceable),
+        excluded("claude", CHAT_PLAN, "budget_unenforceable", unenforceable),
         excluded("codex", CHAT_PLAN, "budget_unenforceable", unenforceable),
     ]);
 }
@@ -1868,12 +1846,6 @@ async fn a_session_update_checks_only_the_profile_it_names() {
     assert_eq!(harness.session_harness("preferring").unwrap(), saved, "a refused update changes nothing");
 }
 
-/// A Work round is admitted by the same rules, read in order. Coding Work
-/// goes to the builtin: a reviewer only plans, and no plan can make the code
-/// change. A read-only round needs no explicit
-/// checkout from a reviewer; its exclusion, or before that a hard budget,
-/// keeps the reviewers out unprobed, and without either they are probed. A
-/// round without an authorized root resolves no workspace.
 #[tokio::test]
 async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
@@ -1887,12 +1859,12 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     let no_mutation = "a read-only reviewer cannot provide the required coding Work mutation and evidence";
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND, false, &root),
-        excluded("claude-code", ROUND, "scope_unavailable", no_mutation),
+        excluded("claude", ROUND, "scope_unavailable", no_mutation),
         excluded("codex", ROUND, "scope_unavailable", no_mutation),
     ]);
     let read_checkout = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..checkout };
     let decision = harness.registry.evaluate(&read_checkout, round_asks(Some(&root), true, false, Some(coding))).await;
-    assert_eq!(recorded(&decision), ["builtin", "claude-code", "codex"].map(|id| excluded(id, ROUND_PLAN, "scope_unavailable", no_mutation)));
+    assert_eq!(recorded(&decision), ["builtin", "claude", "codex"].map(|id| excluded(id, ROUND_PLAN, "scope_unavailable", no_mutation)));
 
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
     let grants = "review and artifact grants are required";
@@ -1900,44 +1872,36 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND_PLAN, false, &root),
-        excluded("claude-code", ROUND_PLAN, "scope_unavailable", grants),
+        excluded("claude", ROUND_PLAN, "scope_unavailable", grants),
         excluded("codex", ROUND_PLAN, "scope_unavailable", grants),
     ]);
     let unenforceable = "this adapter cannot enforce hard model limits";
     let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, true, Some(grants))).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND_PLAN, false, &root),
-        excluded("claude-code", ROUND_PLAN, "budget_unenforceable", unenforceable),
+        excluded("claude", ROUND_PLAN, "budget_unenforceable", unenforceable),
         excluded("codex", ROUND_PLAN, "budget_unenforceable", unenforceable),
     ]);
     let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, None)).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND_PLAN, false, &root),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.358", ROUND_PLAN),
-        codex_missing(dir.path(), ROUND_PLAN),
+        missing_cli(dir.path(), "claude", ROUND_PLAN),
+        missing_cli(dir.path(), "codex", ROUND_PLAN),
     ]);
 
     let rootless = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let unresolved = "checkout does not resolve inside the authorized root";
     let decision = harness.registry.evaluate(&rootless, round_asks(None, false, false, None)).await;
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
-    assert_eq!(recorded(&decision), ["builtin", "claude-code", "codex"].map(|id| excluded(id, ROUND_PLAN, "workspace_unavailable", unresolved)));
+    assert_eq!(recorded(&decision), ["builtin", "claude", "codex"].map(|id| excluded(id, ROUND_PLAN, "workspace_unavailable", unresolved)));
 }
 
-/// A chat turn's own scope decides the rest, in order: a workspace that does
-/// not resolve keeps every driver out; the reviewer needs an explicit
-/// checkout even for a read-only turn; Codex needs a call that grants a
-/// shell; a writable turn on a narrower checkout needs a mode that asks
-/// before commands; a non-text input keeps only the external drivers out,
-/// and only once they would otherwise be probed, after a hard budget; and a
-/// bundle without workspace reads admits no read-only turn.
 #[tokio::test]
 async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
     let harness = routed(dir.path(), false);
     let root = dir.path().join("workspace").canonicalize().unwrap();
-    let review_only = "external review needs an explicit checkout";
-    let ids = ["builtin", "claude-code", "codex"];
+    let ids = ["builtin", "claude", "codex"];
 
     let missing = HarnessSelection { workspace: Some("missing".into()), ..Default::default() };
     let unresolved = "checkout does not resolve inside the authorized root";
@@ -1949,8 +1913,8 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let decision = harness.registry.evaluate(&read_only, chat_asks(false, None)).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root),
-        excluded("claude-code", CHAT_PLAN, "insufficient_isolation", review_only),
-        codex_missing(dir.path(), CHAT_PLAN),
+        missing_cli(dir.path(), "claude", CHAT_PLAN),
+        missing_cli(dir.path(), "codex", CHAT_PLAN),
     ]);
 
     // Codex runs the commands it trusts without asking, which nothing can
@@ -1970,8 +1934,8 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, Some(root.join("review").as_path())));
     assert_eq!(recorded(&decision), [
         excluded("builtin", CHAT, "insufficient_isolation", unapproved),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.358", CHAT),
-        codex_missing(dir.path(), CHAT),
+        missing_cli(dir.path(), "claude", CHAT),
+        missing_cli(dir.path(), "codex", CHAT),
     ]);
     let approved = HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..narrower.clone() };
     let decision = harness.registry.evaluate(&approved, chat_asks(false, None)).await;
@@ -1984,20 +1948,20 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let decision = harness.registry.evaluate(&HarnessSelection::default(), chat_asks(false, Some(unsupported))).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT, false, &root),
-        excluded("claude-code", CHAT, "insufficient_isolation", review_only),
+        excluded("claude", CHAT, "scope_unavailable", unsupported),
         excluded("codex", CHAT, "scope_unavailable", unsupported),
     ]);
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
     let decision = harness.registry.evaluate(&review, chat_asks(false, Some(unsupported))).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
-        excluded("claude-code", CHAT_PLAN, "scope_unavailable", unsupported),
+        excluded("claude", CHAT_PLAN, "scope_unavailable", unsupported),
         excluded("codex", CHAT_PLAN, "scope_unavailable", unsupported),
     ]);
     let unenforceable = "this adapter cannot enforce hard model limits";
     let decision = harness.registry.evaluate(&review, chat_asks(true, Some(unsupported))).await;
     assert_eq!(recorded(&decision)[1..], [
-        excluded("claude-code", CHAT_PLAN, "budget_unenforceable", unenforceable),
+        excluded("claude", CHAT_PLAN, "budget_unenforceable", unenforceable),
         excluded("codex", CHAT_PLAN, "budget_unenforceable", unenforceable),
     ]);
 
@@ -2005,8 +1969,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let store = Arc::new(RuntimeStore::open(dir.path().join("unread")).unwrap());
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
-    let state = dir.path().join("state");
-    let reviewers = external_drivers(dir.path(), state);
+    let reviewers = external_drivers(dir.path());
     let drivers = test_drivers(&ledger, capture_router(model), reviewers);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, RuntimeMode::FullAccess, String::new());
     let no_reads = "this bundle has no workspace read grant";
@@ -2097,7 +2060,7 @@ async fn a_chat_turn_asks_for_its_sessions_modes() {
 /// fallback for it, and its recent success still picks it.
 #[tokio::test]
 async fn a_reviewer_runs_a_writable_turn_only_when_chosen() {
-    let reviewer = super::drivers::PINNED_REVIEW;
+    let reviewer = super::fake::TRAITS;
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> { vec![Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })] };
     let dir = tempfile::tempdir().unwrap();
     let harness = routed_over(dir.path(), false, declared());
@@ -2193,7 +2156,7 @@ async fn an_agent_outside_the_daemon_runs_a_narrower_checkout_only_below_auto() 
 #[tokio::test]
 async fn the_advisor_hands_a_writable_turn_to_no_reviewer() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
-    let reviewer = super::drivers::PINNED_REVIEW;
+    let reviewer = super::fake::TRAITS;
     let declared: Vec<Arc<dyn super::HarnessDriver>> = vec![Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })];
     let suggestion = r#"{"candidate_id": "declared-review", "reason": "it reviews"}"#;
     let advice = || vec![MockStreamEvent::text(suggestion), MockStreamEvent::final_response_with_default_usage()];
@@ -2380,7 +2343,7 @@ async fn routing_reads_each_declared_trait_on_its_own() {
     ]);
 }
 
-/// The registry refuses a driver, the builtin, an enabled or a disabled one,
+/// The registry refuses a driver, including the builtin,
 /// whose traits disagree on where it runs: in the daemon but given only
 /// disclosed text or continuing a native thread; outside it but given the
 /// session window or metered by the daemon; or reading a pinned checkout
@@ -2389,7 +2352,7 @@ async fn routing_reads_each_declared_trait_on_its_own() {
 #[test]
 fn the_registry_refuses_a_driver_whose_traits_disagree() {
     use super::driver::{DriverInputKind, DriverTraits, WorkspaceNeed};
-    let (local, remote) = (super::builtin::TRAITS, super::drivers::PINNED_REVIEW);
+    let (local, remote) = (super::builtin::TRAITS, super::fake::TRAITS);
     let driver = |id: &'static str, traits: DriverTraits| -> Arc<dyn super::HarnessDriver> { Arc::new(DeclaredDriver { id, traits }) };
     let refused = |result: anyhow::Result<super::Drivers>| result.err().expect("contradictory traits were accepted").to_string();
     let contradictions = [

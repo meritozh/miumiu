@@ -2,7 +2,7 @@
 mod calls;
 mod client;
 mod harnesses;
-pub(super) mod launch;
+mod launch;
 #[cfg(test)]
 pub(crate) mod peer;
 mod session;

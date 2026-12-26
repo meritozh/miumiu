@@ -75,7 +75,7 @@ const AGENT_ENV: [&str; 7] = ["HOME", "PATH", "LANG", "TMPDIR", "USER", "LOGNAME
 /// Where `command` resolves: itself if absolute, else the first executable
 /// file of that name on `path`, then in the owner's `~/.local/bin`, then
 /// `/opt/homebrew/bin` and `/usr/local/bin`.
-pub(in crate::harness::drivers) fn resolve(
+fn resolve(
     command: &str,
     path: Option<&OsStr>,
     home: Option<&Path>,
@@ -112,7 +112,7 @@ fn executable_file(path: &Path) -> bool {
 
 /// The variables of `daemon` an agent inherits: `AGENT_ENV` and the names in
 /// `extra`, with the directory of `executable` added to the end of `PATH`.
-pub(in crate::harness::drivers) fn environment(
+fn environment(
     daemon: Vec<(OsString, OsString)>,
     extra: &[String],
     executable: Option<&Path>,

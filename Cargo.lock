@@ -3565,7 +3565,6 @@ dependencies = [
  "nsh-platform-macos",
  "plugin-config",
  "predicates",
- "process-wrap",
  "reqwest",
  "rmcp",
  "semver",

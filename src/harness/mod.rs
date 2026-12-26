@@ -20,7 +20,7 @@ pub use coordinator::AttemptCoordinator;
 pub(crate) use projection_retry::{HeldProjection, StoppedWaiting};
 pub(crate) use driver::{Drivers, HarnessDriver};
 #[cfg(test)]
-pub(crate) use drivers::{AcpDriver, AgentProcess, ClaudeSdkDriver, CodexDriver};
+pub(crate) use drivers::AcpDriver;
 pub(crate) use coordinator::{TurnParent, TurnRequest};
 pub use routing::{Candidate, HarnessProfile, HarnessSelection, ModelBinding, RoutingDecision};
 

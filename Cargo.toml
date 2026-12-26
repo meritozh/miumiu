@@ -109,7 +109,6 @@ mmdb = { workspace = true }
 acp-core = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
 acp-router = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
 semver = "1"
-process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # MCP
 rmcp = { version = "3.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
@@ -148,7 +147,7 @@ chrono = { version = "0.4", features = ["serde"] }
 
 # Streaming
 tokio-stream = "0.1"
-tokio-util = { version = "0.7", features = ["rt", "compat"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 
 # Utilities
 dirs = "7"
