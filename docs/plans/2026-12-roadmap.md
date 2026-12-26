@@ -574,7 +574,7 @@ Phase 0 护栏 → Phase 1 止血 → Phase 2 删除 ─┬─ MMDB：M2 轮次 
 ### Phase 0 护栏
 
 - **CI（macOS）**：
-  - `rustup toolchain install 1.99.1 --profile minimal`；
+  - `rustup toolchain install`（按 `rust-toolchain.toml`，2026-12-26 起是 `stable`）；
   - 联网 `cargo fetch --locked`（验证脚本固定用 `--offline`）；
   - `bash tools/verify-architecture.sh desktop minimal research`；
   - `nsh check && nsh test`；
