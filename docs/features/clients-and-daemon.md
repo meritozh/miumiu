@@ -58,11 +58,9 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
     "decayAfterDays": 90
   },
   "harnessAdvisor": false,
-  "codexAppServer": { "command": null },
-  "claudeCode": { "enabled": true },
   "maxRuntimeMode": "full-access",
   "shellEnv": [],
-  "acpAgents": {},
+  "harnesses": {},
   "shadowPlannerEnabled": false,
   "mcp": { "servers": {} },
   "skills": { "roots": [] },
@@ -79,29 +77,26 @@ MiuMiu 以单个本地 daemon 作为每个数据根目录的唯一所有权进�
 - `llm.routing` 必须有 `chat` 与 `general`；`topic_router`（话题路由）与 `memory`（记忆提炼）可选，缺省时走 `general`。这两类后台请求带会话内容，只发给可信的 provider：路由链（含回退）上的每个 provider 都是 `chat` 路由的 provider，或列在 `llm.memoryInference.trustedProviders` 里。
 - `maxRuntimeMode`（默认 `full-access`，可取 `approval-required`、`auto-accept-edits`、`auto`）是任何 harness 尝试的运行模式上限：要求更宽模式的轮次与 Work 回合被拒绝，没有要求的降到它；每次派发都按当前的值重新检查。
 - `shellEnv`（默认空）列出 shell 另外从 daemon 继承的环境变量名，例如 `["GITHUB_TOKEN"]`；每项必须是变量名（字母、数字与 `_`，不以数字开头），加载配置时校验，修改后需重启 daemon。除此之外 shell 只继承 `HOME`、`USER`、`LOGNAME`、`SHELL`、`PATH`、`LANG`、`LC_*`、`TERM`、`TMPDIR` 与 `SSH_AUTH_SOCK`。shell 以登录 shell（`/bin/sh -lc`）运行，你的 profile 文件里导出的变量不受这份名单限制。
-- `codexAppServer`（默认没有）打开 Codex harness：有这一项（哪怕是 `{}`）Codex 才参加路由，`command` 是 `codex` 可执行文件的绝对路径或名字（缺省为 `codex`，查找顺序同 `acpAgents` 的 `command`，启动时找一次），修改后需重启 daemon。Codex 以 `codex app-server --stdio` 运行，用你平常的 `~/.codex`（`CODEX_HOME` 照样透传），要求 0.179.0 或更新；它用自己的命令沙箱，不在 MiuMiu 的 `sandbox-exec` 下运行，读得到这个数据目录（见 [harness 与模型](harnesses-and-models.md)）。
-- `claudeCode.enabled`（默认 `true`）为 `false` 时关掉 Claude Code harness；为 `true` 时它在找得到 SDK、Node.js 与 `ANTHROPIC_API_KEY` 时可用，与以前一样。
-- `disabledHarnesses` 已不再读取：写了 harness 名字的列表在加载配置时报错并指明替代写法（Codex 不写 `codexAppServer` 就是关着，Claude Code 用 `claudeCode.enabled: false`，ACP agent 去掉它的条目）；空列表照常加载，启动时记一条警告，可以删掉。
-- `acpAgents`（默认空）按 harness id 列出以 ACP 驱动的外部 agent，每个条目注册一个同名的 harness，修改后需重启 daemon。例如 Antigravity：
+- `harnesses` 默认为空。键是你给 harness 取的 id，值里的 `kind` 决定用哪个适配器。加上条目即启用，删除即停用，修改后重启 daemon。只保留你要用的条目。下例中 `modes` 右侧的值是示例，使用前请按本机 agent 实际提供的会话模式填写。
 
   ```json
-  "acpAgents": {
-    "agy": {
-      "command": "agy",
-      "args": ["acp", "--disable-telemetry"],
-      "modes": { "plan": "plan", "approval-required": "default", "auto-accept-edits": "default", "auto": "auto", "full-access": "auto" }
+  {
+    "harnesses": {
+      "codex": { "kind": "codex" },
+      "claude": { "kind": "claude" },
+      "agy": { "kind": "antigravity", "modes": { "plan": "plan", "approval-required": "default", "auto-accept-edits": "default" } },
+      "grok": { "kind": "grok", "modes": { "approval-required": "default" } },
+      "reviewer": { "kind": "acp", "command": "my-agent", "args": ["acp"], "modes": { "plan": "read-only" } }
     }
   }
   ```
 
-  - id 与自定义 profile 的 id 同样只用小写字母、数字与 `-`，不能是 `builtin`、`codex`、`claude-code`，也不能是已保存的自定义 profile 的 id（daemon 启动时报错）。去掉条目就是关掉它。
-  - `command` 是绝对路径，或在 daemon 的 `PATH`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 里找的名字，启动时找一次；找不到时 harness 仍然列出，候选写明原因。`args` 是参数。
-  - agent 进程只继承 `HOME`、`PATH`（再加上命令所在的目录）、`LANG`、`TMPDIR`、`USER`、`LOGNAME`、`SHELL`，以及 `env` 列出的变量名。
-  - `model`（可选）是 agent 的模型选项要设的值，agent 不提供这个值时尝试不运行。
-  - `modes` 必填，把 MiuMiu 的模式（`plan` 与四档运行模式）对应到 agent 的会话模式 id，至少写一项。尝试在它的模式对应的会话模式下运行；条目没写的运行模式按 `approval-required` 运行（记为回退；那一项也没写时不能用），没写 `plan` 时计划模式的轮次不能用它。agent 不提供某个会话模式时，计划以外的尝试改用 `approval-required` 那一项、按它判定请求，那一项也没有就不运行。
-  - agent 请求的每个权限由 MiuMiu 回答：按尝试的模式直接放行或拒绝一次，或者等你在审批卡片、`miumiu approvals` 里决定；你选「本会话内同意」后，这个会话里同样的请求直接放行。回答只用「允许一次」与「拒绝一次」，不替 agent 存下长期规则。agent 的工具调用、上下文大小与这些回答记在尝试的事件里（`miumiu harness events <run>`）。agent 自己决定哪些操作要请求权限：它不请求就做的（例如 agy 在 `default` 下的一些编辑），不会到 MiuMiu、也不会到你这里，MiuMiu 只在事后记下它报告的工具调用；这是你已接受的风险（见[执行 Harness](harnesses-and-models.md)）。
-  - 重启时，计划模式下的 ACP 尝试结束为中断，其余的等你核对（MiuMiu 看不到 agent 改了什么）。
-  - ACP agent 不跑 Work 回合：它的候选对每个 Work 回合都不可用（`an ACP agent runs no Work round`）。规格固定它的研究回合在路由被挡，只是偏好它的由别的 harness 跑（见[执行 Harness](harnesses-and-models.md)）。
+  - id 由 1 至 64 个小写 ASCII 字母、数字或 `-` 组成。不能与 `builtin` 或已保存的本地 profile 重名。可以为同一种适配器配置多个不同 id。条目内写错字段会导致配置加载失败。
+  - `command` 可以是绝对路径或可执行文件名。四种已知适配器默认依次使用 `codex`、`claude`、`agy`、`grok`。daemon 启动时依次在 `PATH`、`~/.local/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 查找。找不到时仍列出候选并说明原因。自定义 `acp` 接入通过标准输入输出通信的 ACP v1 agent，由适配器转换为 v2。必须写 `command`，只有它接受 `args`。
+  - 子进程的环境清空后只传入 `HOME`、`PATH`（追加命令所在目录）、`LANG`、`TMPDIR`、`USER`、`LOGNAME`、`SHELL` 及 `env` 列出的变量。写变量名即可，无需把值放进配置。Codex 另传 `CODEX_HOME`。Claude Code 使用本机已有的登录，无需为 MiuMiu 设置 API key。
+  - `model` 可选。Codex 和 Claude Code 在启动时选模型，另外三类在会话打开后选择模型选项，无法确认该值时不发送问题。
+  - Antigravity、Grok 和自定义 ACP 必须用 `modes` 把至少一种 MiuMiu 模式映射到 agent 的会话模式 id。可用键为 `plan`、`approval-required`、`auto-accept-edits`、`auto`、`full-access`。仅配置 `plan` 的条目只跑计划。缺少 `plan` 映射的条目不能跑计划。其他模式缺少映射或 agent 没有提供对应选项时，尝试回退到 `approval-required`，仍无法设置就不发送问题。
+  - 每次授权只答允许一次、拒绝一次或取消。选择「本会话内同意」的记录由 MiuMiu 保存。agent 自行执行、没有请求权限的操作只能依据它事后报告的工具调用查看。可用 `miumiu harness events <run>` 查看调用、审批和上下文用量。授权范围与中断后的处理见[执行 Harness](harnesses-and-models.md)。
 - `memory` 管记忆的后台维护（见[上下文与记忆](context-and-memory.md)），加载配置时校验，不接受未知键，修改后需重启 daemon：
   - `distill.enabled`（默认 `true`）：是否从聊天会话提炼记忆；
   - `distill.idleMinutes`（默认 `10`，`1..=10080`）：会话闲置这么多分钟后提炼；
@@ -169,7 +164,7 @@ MiuMiu Desktop 仅面向 macOS，基于标准 **NSH (`0.11.0`)** 项目布局（
 - **悬浮输入框（Composer）**：支持可关闭的 **Reply-to-topic** 引用胶囊（向 `/chat` 发送 `topicId` / `replyToItemId`）、文件附件选择（`+`）、实时 **Model + `ReasoningEffort`** 选择器（面向支持推理的模型展示 `Low | Medium | High | Max`）以及发送/停止按钮。模型选择器左边是会话的两项 harness 设置，写进 `POST /v1/sessions/{id}/harness`，对会话里没指定的轮次生效：
   - **模式**：「默认」（交给各 harness 自己的默认：内置 `full-access`、外部 agent `auto-accept-edits`，清除会话的设置，不等于「完全访问」）与四档运行模式「需要审批 / 自动接受编辑 / 自动 / 完全访问」，每档注明它在什么之前询问；另有「计划」开关，开着时轮次只读。各档的提示说的是 MiuMiu 怎样回答，选择器最下面另有一句不点名 harness 的脚注：在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样；MiuMiu 只回答它问的，按选的模式，其余的不会到你这里（例如 agy 在 `default` 下的一些编辑，见[执行 Harness](harnesses-and-models.md)）。
   - **Harness**：「自动选择」（清除偏好，由路由每轮选择）与 `/v1/harness/candidates` 按会话当前设置列出的每个 harness：可用、改按哪一档运行或只读，不可用的写明原因、不能选。
-  - 路由按会话的设置选中的 harness 跑不了要的模式时，输入框下方说明原因（例如「builtin 跑不了「自动」，这里的轮次按「需要审批」运行。」、只读的审阅驱动「只读，这里的轮次在计划模式下运行」）；会话偏好的 harness 跑不了、路由改选了别的时，说明原因与改选的 harness 按哪一档运行（例如「codex 无法运行（…），这里的轮次改由 builtin 按「完全访问」运行。」：内置 harness 的默认是完全访问，比外部 agent 的默认少问；停用了的写「已停用或不存在」）；会话指定了设置而没有 harness 能跑时（例如模式高于 `maxRuntimeMode`），写明原因。打开选择器不改任何设置；每次改动之后、打开 harness 选择器时重读候选。会话的设置在别处（`miumiu session mode`、`miumiu harness prefer`）改了，按会话流的 `harness_changed` 跟着变。
+  - 路由按会话的设置选中的 harness 跑不了要的模式时，输入框下方说明原因（例如「builtin 跑不了「自动」，这里的轮次按「需要审批」运行。」、只配置了计划模式的 agent「只读，这里的轮次在计划模式下运行」）；会话偏好的 harness 跑不了、路由改选了别的时，说明原因与改选的 harness 按哪一档运行（例如「codex 无法运行（…），这里的轮次改由 builtin 按「完全访问」运行。」：内置 harness 的默认是完全访问，比外部 agent 的默认少问；停用了的写「已停用或不存在」）；会话指定了设置而没有 harness 能跑时（例如模式高于 `maxRuntimeMode`），写明原因。打开选择器不改任何设置；每次改动之后、打开 harness 选择器时重读候选。会话的设置在别处（`miumiu session mode`、`miumiu harness prefer`）改了，按会话流的 `harness_changed` 跟着变。
 - **右侧 Inspector 抽屉**：默认收起，可从右上角切换展开，包含：
   - **Topics**：通过 SSE `topic_updated` 实时更新，显示状态（`Active` / `Needs reply` / `Suspended` / `Resolved`）、待决关注与关联 `Work`，支持过滤、定向回复、挂起/恢复及单话题工作区覆盖。
   - **Artifacts**：当前会话产物列表。

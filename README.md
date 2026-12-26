@@ -22,7 +22,7 @@ cargo build --locked --bin miumiu            # nsh run 拉起 daemon 时需要�
 nsh run                                      # 启动桌面端（会自动发现或拉起本地 daemon）
 ```
 
-模型 provider 在桌面端的引导页或设置页配置，也可以直接编辑 `~/.miumiu/config.json`（`miumiu config` 打印它的路径和内容）。桌面端界面有简体中文与英文，默认跟随系统语言，可在设置页切换；文案在 `locales/`。轮次要你同意时，桌面端在对话里显示审批卡片，侧边栏的「待处理」数出所有会话里等你回答的请求；输入框旁可以设置会话的运行模式（含只读的「计划」）与偏好的 harness；重启打断、结果说不清的轮次在对话里等你核对并记下它最后怎样了。外部 agent（例如 Antigravity 的 `agy acp`）可以作为 harness 接入：在 `config.json` 的 `acpAgents` 里加一个条目（见[客户端与 daemon](docs/features/clients-and-daemon.md)），它在受约束的进程里运行，请求的权限按会话的运行模式由 MiuMiu 放行、拒绝或交给你决定。`miumiu --help` 列出全部 CLI 子命令。
+模型 provider 在桌面端的引导页或设置页配置，也可以直接编辑 `~/.miumiu/config.json`（`miumiu config` 打印它的路径和内容）。桌面端界面有简体中文与英文，默认跟随系统语言，可在设置页切换；文案在 `locales/`。轮次要你同意时，桌面端在对话里显示审批卡片，侧边栏的「待处理」数出所有会话里等你回答的请求；输入框旁可以设置会话的运行模式（含只读的「计划」）与偏好的 harness；重启打断、结果说不清的轮次在对话里等你核对并记下它最后怎样了。默认只启用 `builtin`。要接入 Codex、Claude Code、Antigravity、Grok 或自定义 ACP agent，在 `config.json` 的 `harnesses` 里加一个条目并重启 daemon（见[客户端与 daemon](docs/features/clients-and-daemon.md)）。MiuMiu 根据会话模式放行或拒绝 agent 发来的权限请求，也可以交给你决定。`miumiu --help` 列出全部 CLI 子命令。
 
 ## 文档
 

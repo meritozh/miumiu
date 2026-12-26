@@ -45,7 +45,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 | Embedded MMDB (`crates/mmdb`) & External Adapters                 |
 |   - `state-v2/runtime-context-v1` (`StateStore`, execution state) |
 |   - `state-v2/content-v2` (`Database`, context & memories)        |
-|   - Native LLM HTTP/SSE, Codex / Claude SDK stdio, MCP transports |
+|   - Native LLM HTTP/SSE, ACP v2 harnesses, MCP transports         |
 +-------------------------------------------------------------------+
 ```
 
