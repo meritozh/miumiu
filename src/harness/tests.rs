@@ -3633,6 +3633,50 @@ async fn an_answer_saved_by_the_last_allowed_try_is_not_given_up() {
     assert_eq!(unprojectable_notices(&f.context, "last-try").await, 0);
 }
 
+/// A saved answer whose turn's close keeps failing counts no more failed
+/// tries: once a try got past the acknowledgement, only the close is left,
+/// which saves nothing, so the hold never reads as more tries failing than
+/// are allowed (before, the card and `miumiu chat` said "13 of 12 tries
+/// failed" of an answer already in the conversation). Here the last
+/// allowed try saves the answer and its close fails, and so does the close
+/// tried on schedule ten minutes later; the owner who stops waiting finds
+/// the answer saved.
+#[tokio::test]
+async fn a_saved_answer_whose_close_keeps_failing_counts_no_more_tries() {
+    use super::StoppedWaiting;
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("closing").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    // The next start's replay fails too, leaving one allowed try.
+    let ledger = f.harness.ledger();
+    while ledger.projection_failures(&key).unwrap().expect("the projection is pending") < 10 {
+        ledger.projection_failed(&key).unwrap();
+    }
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(restarted.ledger().projection_failures(&key).unwrap(), Some(11));
+    put_back_run_record(&f, &run, record);
+    // The last try's close fails, the next close too, and the owner's try.
+    f.context.fail_next_closes(3);
+
+    let last = Instant::now() + Duration::from_secs(31);
+    restarted.retry_projections(last).await;
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty(), "the answer was saved");
+    assert!(restarted.hurry_projection(&run, last), "its close is still held");
+    let held = restarted.awaited_projection(&run).expect("named once hurried");
+    assert_eq!((held.failed, held.allowed, held.abandoning), (11, 12, false), "the try that saved it did not count");
+
+    restarted.retry_projections(last + Duration::from_secs(10 * 60 + 1)).await;
+    assert_eq!(turn_end_of(&f.context, "closing", &run).await, None, "the close failed again");
+    let held = restarted.awaited_projection(&run).expect("its close is still held");
+    assert_eq!((held.failed, held.abandoning), (11, false), "nor did the close on schedule");
+
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), Some(StoppedWaiting::Saved));
+    assert_eq!(turn_end_of(&f.context, "closing", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "closing").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+}
+
 /// The owner hands a turn from a driver outside the daemon to the builtin:
 /// the driver's stop is cancelled, and the builtin answers in a second
 /// attempt whose model sees the handoff record and that starts from what the

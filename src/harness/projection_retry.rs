@@ -469,10 +469,13 @@ impl AttemptCoordinator {
     /// Tries one projection, and returns what its next try needs while it is
     /// still held. A projection that can never be made, or whose `TRIES`th
     /// try on schedule failed, ends its run without the outcome, unless its
-    /// turn already closed with it (`abandon_owed`); one whose try got past
-    /// the acknowledgement keeps its outcome, and only its turn's close is
-    /// tried again. A hurried try that fails counts for nothing and leaves
-    /// the schedule as it was.
+    /// turn already closed with it (`abandon_owed`). Only a try that leaves
+    /// the outcome owed counts: one whose try got past the acknowledgement
+    /// keeps its outcome, and only its turn's close is tried again, at the
+    /// wait the tries that failed before reached, so it never reads as more
+    /// tries failing than are allowed; so is one whose ledger cannot be
+    /// read. A hurried try that fails counts for nothing and leaves the
+    /// schedule as it was.
     async fn retry_once(&self, due: &Due, now: Instant) -> Option<Next> {
         let key = &due.key;
         let (failed, reason) = match &due.stage {
@@ -486,8 +489,13 @@ impl AttemptCoordinator {
                     return Some(Next { scheduled: due.scheduled, failed: due.failed, stage: Stage::Projecting, error });
                 }
                 Err(error) => {
-                    let (failed, error) = (self.note_failure(key, due.failed), format!("{error:#}"));
-                    if failed < TRIES || !self.known_owed(key) {
+                    let error = format!("{error:#}");
+                    if !self.known_owed(key) {
+                        tracing::warn!(attempt_id = %key.attempt_id, %error, "a saved outcome's turn did not close; retrying");
+                        return Some(Next { scheduled: now + backoff(due.failed), failed: due.failed, stage: Stage::Projecting, error });
+                    }
+                    let failed = self.note_failure(key, due.failed);
+                    if failed < TRIES {
                         tracing::warn!(attempt_id = %key.attempt_id, failed, %error, "harness projection failed; retrying");
                         return Some(Next { scheduled: now + backoff(failed), failed, stage: Stage::Projecting, error });
                     }
@@ -511,15 +519,15 @@ impl AttemptCoordinator {
         }
     }
 
-    /// Notes a failed try of `key`'s projection, `failed` tries having
-    /// failed before as far as known, and returns how many have failed. The
-    /// ledger counts them across starts while the projection is pending;
-    /// once only the turn's close is left, or when the ledger cannot note
-    /// it, they count here.
+    /// Notes a failed try of `key`'s projection, still owed, `failed` tries
+    /// having failed before as far as known, and returns how many have
+    /// failed. The ledger counts them across starts while the projection is
+    /// pending; when it cannot note one, it counts here, and one no longer
+    /// pending by then is not counted.
     fn note_failure(&self, key: &AttemptKey, failed: u32) -> u32 {
         match self.ledger().projection_failed(key) {
             Ok(Some(total)) => total,
-            Ok(None) => failed + 1,
+            Ok(None) => failed,
             Err(error) => {
                 tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not note a failed harness projection");
                 failed + 1
