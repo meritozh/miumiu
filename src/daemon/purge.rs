@@ -160,7 +160,11 @@ mod tests {
         let harness = runtime.context.database.context(runtime.context.access(None, mmdb::Actor::System)).unwrap();
         let body = MemoryBody { class: mmdb::context::MemoryClass::Personal, text: "banks in Lyon".into(), origin: MemoryOrigin::Distilled };
         let distilled = harness.save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: vec![turn.user.pin.clone()] }).unwrap().pin;
-        let mine = client.add_memory(&NewMemoryRequest { class: MemoryClass::Personal, text: "I am vegetarian".into(), operation_id: None }).await.unwrap();
+        let mine = if runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY) {
+            Some(client.add_memory(&NewMemoryRequest { class: MemoryClass::Personal, text: "I am vegetarian".into(), operation_id: None }).await.unwrap())
+        } else {
+            None
+        };
 
         // A running turn blocks the purge.
         let open = client.purge_preview("purge-me").await.unwrap();
@@ -193,11 +197,16 @@ mod tests {
         assert_eq!(receipt.memories_erased, 1);
         let rows: Vec<_> = state.scan_prefix("memory.distill_v1", b"", 10).unwrap().into_iter().map(|e| String::from_utf8(e.key).unwrap()).collect();
         assert_eq!(rows, ["watermark/other"]);
-        for gone in [client.session("purge-me").await.err(), client.purge_preview("purge-me").await.err(), client.memory(&distilled.record.id.to_string()).await.err()] {
+        for gone in [client.session("purge-me").await.err(), client.purge_preview("purge-me").await.err()] {
             assert!(gone.expect("refused").to_string().contains("404"));
         }
         assert!(runtime.store.list_chat_sessions(100).await.unwrap().iter().all(|s| s.session_id != "purge-me"));
-        assert_eq!(client.memory(&mine.id).await.unwrap().memory.text, "I am vegetarian");
+        if let Some(mine) = mine {
+            assert!(client.memory(&distilled.record.id.to_string()).await.unwrap_err().to_string().contains("404"));
+            assert_eq!(client.memory(&mine.id).await.unwrap().memory.text, "I am vegetarian");
+        } else {
+            assert!(runtime.context.memory_detail(&distilled.record.id.to_string()).await.is_err());
+        }
         assert!(runtime.store.state().get("runtime.chat_sessions", "purge-me").unwrap().is_none());
         let listing = crate::runtime::context::ContextReadRequest::History { session: "purge-me".into(), after: 0, limit: 10 };
         let refused = client.post_json::<serde_json::Value, _>("/context/read", &listing).await.unwrap_err().to_string();
