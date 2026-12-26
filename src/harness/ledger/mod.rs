@@ -535,6 +535,14 @@ impl AttemptRecord {
         self.scope.root_session.as_deref().unwrap_or(&self.session_id)
     }
 
+    /// Whether the attempt still waits for a reconciliation to decide it,
+    /// no handoff having taken it over: the one a reconciliation from the
+    /// ends of its actions closes (`reconcile_from_ends`), and the one that
+    /// holds its lease, and its checkout, until then.
+    pub(crate) fn awaits_reconciliation(&self) -> bool {
+        self.phase == AttemptPhase::NeedsReconciliation && self.handoff.is_none()
+    }
+
     fn note_effect(&mut self, id: &str, outcome: &str) -> Result<()> {
         self.completed_effects = self
             .completed_effects

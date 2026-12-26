@@ -210,10 +210,7 @@ impl AttemptLedger {
         evidence: String,
         actor: &str,
     ) -> Result<ControlCommand> {
-        ensure!(
-            a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none(),
-            "the attempt awaits no reconciliation"
-        );
+        ensure!(a.awaits_reconciliation(), "the attempt awaits no reconciliation");
         let ended: BTreeSet<&str> = ends.iter().map(|end| end.action.as_str()).collect();
         let awaited: BTreeSet<&str> = a.pending_actions.iter().map(String::as_str).collect();
         ensure!(

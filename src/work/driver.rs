@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     harness::{
-        ledger::{AttemptPhase, AttemptRecord, ControlStatus},
+        ledger::{AttemptRecord, ControlStatus},
         AttemptCoordinator,
     },
     runtime::{
@@ -657,7 +657,7 @@ impl WorkDriver {
                 .harness
                 .ledger()
                 .current(&step.call.run)
-                .map(|a| a.is_some_and(|a| a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none()));
+                .map(|a| a.is_some_and(|a| a.awaits_reconciliation()));
             let asked = match waiting {
                 Ok(true) => self.runtime.ask_step(work, step),
                 Ok(false) => continue,
@@ -691,9 +691,7 @@ impl WorkDriver {
         };
         let ledger = self.harness.ledger();
         let waiting = || -> anyhow::Result<Option<AttemptRecord>> {
-            Ok(ledger
-                .current(&call.run)?
-                .filter(|a| a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none()))
+            Ok(ledger.current(&call.run)?.filter(AttemptRecord::awaits_reconciliation))
         };
         let Some(attempt) = waiting()? else {
             return Ok(true);
