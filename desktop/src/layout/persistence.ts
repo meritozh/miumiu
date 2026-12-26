@@ -11,7 +11,7 @@ export function layoutPersistence(
   let readiness: "loading" | "ready" | "failed" = "loading";
   let generation = 0;
   let revision = 0;
-  let saved = "";
+  let saved: string | null = null;
   let timer: number | null = null;
   let writing = false;
   let deleting = false;
@@ -28,7 +28,7 @@ export function layoutPersistence(
     if (writing || pending || deleting) return;
     const current = ++generation;
     readiness = "loading";
-    let doc = defaultLayout(features());
+    let doc: LayoutDoc;
     try {
       const record = await bridge.readLayout();
       if (current !== generation) return;
@@ -39,9 +39,14 @@ export function layoutPersistence(
       readiness = "ready";
     } catch (error) {
       if (current !== generation) return;
-      revision = 0;
       readiness = httpStatus(error) === 404 ? "ready" : "failed";
-      if (readiness === "failed") report(error);
+      if (readiness === "failed") {
+        report(error);
+        // Only startup needs a fallback. A refresh must preserve local edits.
+        if (saved !== null) return;
+      }
+      revision = 0;
+      doc = defaultLayout(features());
     }
     saved = JSON.stringify(doc);
     adopt(doc);
