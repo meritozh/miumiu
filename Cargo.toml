@@ -3,10 +3,10 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.dependencies]
-nsh-core = "=0.10.0"
-nsh-base = "=0.10.0"
-nsh-bundler = "=0.10.0"
-nsh-engine = "=0.10.0"
+nsh-core = "=0.11.0"
+nsh-base = "=0.11.0"
+nsh-bundler = "=0.11.0"
+nsh-engine = "=0.11.0"
 mmdb = { path = "crates/mmdb" }
 fjall = "3.1"
 ulid = { version = "3", features = ["serde"] }
@@ -164,7 +164,7 @@ nsh-core = { workspace = true, optional = true }
 nsh-engine = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "=0.10.0", optional = true }
+nsh-platform-macos = { version = "=0.11.0", optional = true }
 
 [dev-dependencies]
 # Paused virtual time for timeout tests.

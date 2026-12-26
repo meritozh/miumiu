@@ -13,8 +13,7 @@ use daemon::{
     DaemonHttpClient,
 };
 pub use host::LocalDaemonHost;
-use nsh_core::element::{open_path as nsh_open_path, pick_paths, reveal_path, set_clipboard_text};
-use nsh_core::file_dialog::OpenDialog;
+use nsh_core::element::{file_dialog, open_path as nsh_open_path, reveal_path, set_clipboard_text};
 use nsh_core::prelude::*;
 pub use plugin_config::DesktopLanguage;
 use miumiu_contracts::approval::ApprovalAnswer;
@@ -339,10 +338,12 @@ impl MiuMiuNative {
     /// Opens the native file picker and returns JSON-encoded `AttachmentRef[]`.
     pub fn pick_files(multiple: bool) -> Later<String> {
         Later::new(async move {
-            let refs = match pick_paths(OpenDialog::files().multiple(multiple)).await? {
-                Some(paths) => attachments_from_paths(paths),
-                None => Vec::new(),
+            let paths = if multiple {
+                file_dialog().open_files().await?
+            } else {
+                file_dialog().open_file().await?.into_iter().collect()
             };
+            let refs = attachments_from_paths(paths);
             serde_json::to_string(&refs).map_err(|e| e.to_string())
         })
     }
@@ -350,12 +351,8 @@ impl MiuMiuNative {
     /// Opens the native folder picker and resolves to the chosen path (or `null` when cancelled).
     pub fn pick_folder() -> Later<Option<String>> {
         Later::new(async move {
-            let picked = pick_paths(OpenDialog::folders()).await?;
-            Ok::<_, String>(
-                picked
-                    .and_then(|mut paths| paths.drain(..).next())
-                    .map(|p| p.to_string_lossy().into_owned()),
-            )
+            let picked = file_dialog().open_folder().await?;
+            Ok::<_, String>(picked.map(|p| p.to_string_lossy().into_owned()))
         })
     }
 

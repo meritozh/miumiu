@@ -30,6 +30,6 @@ nsh-base.workspace = true
 # tests/desktop_locales.rs reads locales/ with the build's own reader and checks.
 nsh-bundler = { workspace = true, features = ["bundle"] }
 nsh-engine.workspace = true
-nsh-testing = { version = "=0.10.0", features = ["bundle"] }
+nsh-testing = { version = "=0.11.0", features = ["bundle"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
