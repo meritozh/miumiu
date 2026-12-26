@@ -753,7 +753,7 @@ async fn an_observation_projects_a_held_rounds_outcome_itself() {
     let workspace = _dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let drivers = test_drivers(&ledger, router, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let rounds = Arc::new(FakeRounds::default());
     harness.restore(&context, Some(rounds.clone() as Arc<dyn Rounds>)).await.unwrap();
@@ -927,7 +927,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     let coord = crate::harness::AttemptCoordinator::new(
         env._store.clone(),
         ledger.clone(),
-        test_drivers(&ledger, capture_router(model), Vec::new(), &[]),
+        test_drivers(&ledger, capture_router(model), Vec::new()),
         default_ws.clone(),
         &crate::features::standard_snapshot(),
         false,
@@ -1149,7 +1149,7 @@ async fn chat_sessions_with(
         .collect();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), budget, sandbox));
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let drivers = test_drivers(&ledger, router.clone(), others, &[]);
+    let drivers = test_drivers(&ledger, router.clone(), others);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router.clone(), tools.clone(), features, false);
@@ -1175,7 +1175,7 @@ async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -
     let store = f.context.runtime.clone();
     let ledger = AttemptLedger::new(store.shared_state(), None);
     crate::composition::bundle::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
-    let drivers = test_drivers(&ledger, f.router.clone(), others, &[]);
+    let drivers = test_drivers(&ledger, f.router.clone(), others);
     let workspace = f._dir.path().join("workspace");
     let features = crate::features::standard_snapshot();
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
@@ -1597,28 +1597,27 @@ async fn a_plan_turn_sees_no_tool_that_would_ask() {
 }
 
 /// The drivers a test daemon routes over: the builtin running attempts of
-/// `ledger` on `models`, then `others` unless `disabled`.
+/// `ledger` on `models`, then `others`.
 fn test_drivers(
     ledger: &AttemptLedger,
     models: Arc<crate::llm::router::LlmRouter>,
     others: Vec<Arc<dyn super::HarnessDriver>>,
-    disabled: &[String],
 ) -> super::Drivers {
     let builtin = super::BuiltinDriver::new(ledger.clone(), models, &crate::features::standard_snapshot());
-    super::Drivers::new(Arc::new(builtin), others, disabled).unwrap()
+    super::Drivers::new(Arc::new(builtin), others).unwrap()
 }
 
 /// A coordinator routing over the builtin, resolving models on
-/// `capture_router`, and `others` except `disabled`. Chat turns run under a
+/// `capture_router`, and `others`. Chat turns run under a
 /// hard model budget when `budget`. Its workspace, `dir/workspace` with a
 /// `review` directory, is no Git checkout.
-fn routed_over(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
-    routed_capped(dir, budget, others, disabled, RuntimeMode::FullAccess)
+fn routed_over(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>) -> Arc<super::AttemptCoordinator> {
+    routed_capped(dir, budget, others, RuntimeMode::FullAccess)
 }
 
 /// `routed_over` a daemon whose `maxRuntimeMode` is `ceiling`.
-fn routed_capped(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>, disabled: &[String], ceiling: RuntimeMode) -> Arc<super::AttemptCoordinator> {
-    routed_with(dir, budget, others, disabled, ceiling, None)
+fn routed_capped(dir: &Path, budget: bool, others: Vec<Arc<dyn super::HarnessDriver>>, ceiling: RuntimeMode) -> Arc<super::AttemptCoordinator> {
+    routed_with(dir, budget, others, ceiling, None)
 }
 
 /// `routed_capped` whose `harnessAdvisor` is on and answers with `advisor`'s
@@ -1627,7 +1626,6 @@ fn routed_with(
     dir: &Path,
     budget: bool,
     others: Vec<Arc<dyn super::HarnessDriver>>,
-    disabled: &[String],
     ceiling: RuntimeMode,
     advisor: Option<crate::llm::providers::mock::MockModel>,
 ) -> Arc<super::AttemptCoordinator> {
@@ -1639,7 +1637,7 @@ fn routed_with(
     let model = Arc::new(advisor.unwrap_or_else(|| crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let router = capture_router(model);
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let drivers = test_drivers(&ledger, router.clone(), others, disabled);
+    let drivers = test_drivers(&ledger, router.clone(), others);
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, budget, ceiling, String::new());
     harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, advise);
     harness
@@ -1657,10 +1655,10 @@ fn external_drivers(dir: &Path, state: std::path::PathBuf) -> Vec<Arc<dyn super:
 
 /// `routed_over` the compiled external drivers, the Claude reviewer's native
 /// state under `dir/state`.
-fn routed(dir: &Path, budget: bool, disabled: &[String]) -> Arc<super::AttemptCoordinator> {
+fn routed(dir: &Path, budget: bool) -> Arc<super::AttemptCoordinator> {
     let state = dir.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    routed_over(dir, budget, external_drivers(dir, state), disabled)
+    routed_over(dir, budget, external_drivers(dir, state))
 }
 
 /// Each candidate as the decision records it, without the time it was probed.
@@ -1807,7 +1805,7 @@ fn codex_missing(dir: &Path, asks: Asks) -> serde_json::Value {
 async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
-    let chat = routed(dir.path(), false, &[]).candidates(&HarnessSelection::default()).await;
+    let chat = routed(dir.path(), false).candidates(&HarnessSelection::default()).await;
     let root = workspace.canonicalize().unwrap();
     assert_eq!((chat.selected.as_deref(), chat.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
     let review_only = "external review needs an explicit checkout";
@@ -1820,7 +1818,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     // A read-only review of a directory that is no Git checkout: the builtin
     // reads it as it is now, and the reviewer's probe finds no checkout.
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let decision = routed(dir.path(), false, &[]).candidates(&review).await;
+    let decision = routed(dir.path(), false).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
     assert_eq!(decision.workspace, Some(root.join("review")));
     assert_eq!(recorded(&decision), [
@@ -1831,7 +1829,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
 
     // Under a hard model budget no reviewer is admitted, so none is probed.
     let unenforceable = "this adapter cannot enforce hard model limits";
-    let decision = routed(dir.path(), true, &[]).candidates(&review).await;
+    let decision = routed(dir.path(), true).candidates(&review).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
         excluded("claude-code", CHAT_PLAN, "budget_unenforceable", unenforceable),
@@ -1839,22 +1837,15 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     ]);
 }
 
-/// A disabled driver is never a candidate, and its id stays reserved: no
-/// custom profile may take it.
 #[tokio::test]
-async fn a_disabled_driver_keeps_its_id_from_custom_profiles() {
+async fn removing_a_driver_releases_its_id_for_saved_profiles() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed(dir.path(), false, &["codex".into(), "claude-code".into()]);
-    let ids = |decision: RoutingDecision| decision.candidates.into_iter().map(|c| c.profile_id).collect::<Vec<_>>();
-    assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin"]);
-    for id in ["builtin", "codex", "claude-code"] {
-        let profile = serde_json::from_value(serde_json::json!({"id": id, "revision": 0})).unwrap();
-        let refused = harness.save_profile(profile).unwrap_err().to_string();
-        assert_eq!(refused, "invalid custom profile id", "{id}");
-    }
-    let reviewer = serde_json::from_value(serde_json::json!({"id": "reviewer", "revision": 0})).unwrap();
-    harness.save_profile(reviewer).unwrap();
-    assert_eq!(ids(harness.candidates(&HarnessSelection::default()).await), ["builtin", "reviewer"]);
+    let harness = routed_over(dir.path(), false, Vec::new());
+    let profile = serde_json::from_value(serde_json::json!({"id": "codex", "revision": 0})).unwrap();
+    harness.save_profile(profile).unwrap();
+    let decision = harness.candidates(&HarnessSelection::default()).await;
+    assert_eq!(decision.candidates[1].profile_id, "codex");
+    assert_eq!(decision.candidates[1].driver, "builtin");
 }
 
 /// A session update checks only the profile it names: once the driver the
@@ -1866,9 +1857,9 @@ async fn a_session_update_checks_only_the_profile_it_names() {
     use miumiu_contracts::harness::{SessionHarness, SessionHarnessUpdate};
     let dir = tempfile::tempdir().unwrap();
     let prefer = SessionHarnessUpdate { preference: Some(Some("codex".into())), ..Default::default() };
-    routed(dir.path(), false, &[]).update_session_harness("preferring", prefer.clone()).unwrap();
+    routed(dir.path(), false).update_session_harness("preferring", prefer.clone()).unwrap();
 
-    let harness = routed(dir.path(), false, &["codex".into()]);
+    let harness = routed_over(dir.path(), false, Vec::new());
     let modes = SessionHarnessUpdate { runtime_mode: Some(Some(RuntimeMode::ApprovalRequired)), ..Default::default() };
     let saved = harness.update_session_harness("preferring", modes).unwrap();
     assert_eq!(saved, SessionHarness { preference: Some("codex".into()), runtime_mode: Some(RuntimeMode::ApprovalRequired), interaction_mode: None });
@@ -1886,7 +1877,7 @@ async fn a_session_update_checks_only_the_profile_it_names() {
 #[tokio::test]
 async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed(dir.path(), false, &[]);
+    let harness = routed(dir.path(), false);
     let root = dir.path().join("workspace").canonicalize().unwrap();
 
     let coding = "coding Work requires environment-specific evidence and scoped mutation tools";
@@ -1943,7 +1934,7 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
 #[tokio::test]
 async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed(dir.path(), false, &[]);
+    let harness = routed(dir.path(), false);
     let root = dir.path().join("workspace").canonicalize().unwrap();
     let review_only = "external review needs an explicit checkout";
     let ids = ["builtin", "claude-code", "codex"];
@@ -2016,7 +2007,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let state = dir.path().join("state");
     let reviewers = external_drivers(dir.path(), state);
-    let drivers = test_drivers(&ledger, capture_router(model), reviewers, &[]);
+    let drivers = test_drivers(&ledger, capture_router(model), reviewers);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, RuntimeMode::FullAccess, String::new());
     let no_reads = "this bundle has no workspace read grant";
     let decision = unread.registry.evaluate(&read_only, chat_asks(false, None)).await;
@@ -2031,7 +2022,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
 async fn the_builtin_runs_auto_as_approval_required() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed(dir.path(), false, &[]);
+    let harness = routed(dir.path(), false);
     let asked = HarnessSelection { runtime_mode: Some(RuntimeMode::Auto), ..Default::default() };
     let decision = harness.registry.evaluate(&asked, chat_asks(false, None)).await;
     assert_eq!(decision.selected.as_deref(), Some("builtin"));
@@ -2049,7 +2040,7 @@ async fn the_builtin_runs_auto_as_approval_required() {
 async fn the_ceiling_lowers_a_default_and_refuses_a_wider_request() {
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed_capped(dir.path(), false, Vec::new(), &[], RuntimeMode::AutoAcceptEdits);
+    let harness = routed_capped(dir.path(), false, Vec::new(), RuntimeMode::AutoAcceptEdits);
     let decision = harness.registry.evaluate(&HarnessSelection::default(), chat_asks(false, None)).await;
     assert_eq!(decision.selected.as_deref(), Some("builtin"));
     assert_eq!(recorded(&decision)[0]["mode"], serde_json::to_value(mode_for(&super::builtin::TRAITS, ROUND)).unwrap());
@@ -2109,7 +2100,7 @@ async fn a_reviewer_runs_a_writable_turn_only_when_chosen() {
     let reviewer = super::drivers::PINNED_REVIEW;
     let declared = || -> Vec<Arc<dyn super::HarnessDriver>> { vec![Arc::new(DeclaredDriver { id: "declared-review", traits: reviewer })] };
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed_over(dir.path(), false, declared(), &[]);
+    let harness = routed_over(dir.path(), false, declared());
     let recently = || super::routing::Requirements { recent_success: Some("declared-review"), ..chat_asks(false, None) };
     let picked = |decision: &RoutingDecision| (decision.selected.clone(), decision.reason.clone());
     let picks = |id: Option<&str>, reason: &str| (id.map(str::to_owned), reason.to_owned());
@@ -2153,7 +2144,7 @@ const OUTSIDE_AGENT: super::driver::DriverTraits = super::driver::DriverTraits {
 #[tokio::test]
 async fn routing_holds_an_agent_outside_the_daemon_to_what_the_call_reaches() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })], &[]);
+    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })]);
     let auto = HarnessSelection { fixed: Some("declared-agent".into()), runtime_mode: Some(RuntimeMode::Auto), ..Default::default() };
     let picked = |decision: &RoutingDecision| {
         let candidate = decision.candidates.iter().find(|c| c.profile_id == "declared-agent").unwrap();
@@ -2175,7 +2166,7 @@ async fn routing_holds_an_agent_outside_the_daemon_to_what_the_call_reaches() {
 #[tokio::test]
 async fn an_agent_outside_the_daemon_runs_a_narrower_checkout_only_below_auto() {
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })], &[]);
+    let harness = routed_over(dir.path(), false, vec![Arc::new(DeclaredDriver { id: "declared-agent", traits: OUTSIDE_AGENT })]);
     let narrower = HarnessSelection { fixed: Some("declared-agent".into()), workspace: Some("review".into()), ..Default::default() };
     let at = |selection: &HarnessSelection, runtime| HarnessSelection { runtime_mode: Some(runtime), ..selection.clone() };
     let admitted = |decision: &RoutingDecision| {
@@ -2208,7 +2199,7 @@ async fn the_advisor_hands_a_writable_turn_to_no_reviewer() {
     let advice = || vec![MockStreamEvent::text(suggestion), MockStreamEvent::final_response_with_default_usage()];
     let advisor = MockModel::from_stream_turns([advice(), advice()]);
     let dir = tempfile::tempdir().unwrap();
-    let harness = routed_with(dir.path(), false, declared, &[], RuntimeMode::FullAccess, Some(advisor.clone()));
+    let harness = routed_with(dir.path(), false, declared, RuntimeMode::FullAccess, Some(advisor.clone()));
     let advised = |selection: HarnessSelection| {
         let harness = harness.clone();
         async move {
@@ -2308,7 +2299,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
     });
     let dir = tempfile::tempdir().unwrap();
 
-    let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    let chat = routed_over(dir.path(), false, declared()).candidates(&HarnessSelection::default()).await;
     let review_only = "external review needs an explicit checkout";
     assert_eq!(recorded(&chat)[1..], [
         probed("declared-local", local, CHAT),
@@ -2316,12 +2307,12 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
     ]);
 
     let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let decision = routed_over(dir.path(), false, declared(), &[]).candidates(&review).await;
+    let decision = routed_over(dir.path(), false, declared()).candidates(&review).await;
     assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
     assert_eq!(recorded(&decision)[1..], [probed("declared-local", local, CHAT_PLAN), probed("declared-review", reviewer, CHAT_PLAN)]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
-    let harness = routed_over(dir.path(), true, declared(), &[]);
+    let harness = routed_over(dir.path(), true, declared());
     let decision = harness.candidates(&review).await;
     assert_eq!(recorded(&decision)[2], excluded_as("declared-review", reviewer, CHAT_PLAN, "budget_unenforceable", unenforceable));
     for id in ["declared-local", "declared-review"] {
@@ -2370,19 +2361,19 @@ async fn routing_reads_each_declared_trait_on_its_own() {
         "available": true, "reason": null, "detail": null,
     });
     let dir = tempfile::tempdir().unwrap();
-    let chat = routed_over(dir.path(), false, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    let chat = routed_over(dir.path(), false, declared()).candidates(&HarnessSelection::default()).await;
     assert_eq!(recorded(&chat)[1..], [probed("declared-open-review", open_review, CHAT), probed("declared-unmetered", unmetered, CHAT)]);
     let read_only = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
-    let review = routed_over(dir.path(), false, declared(), &[]).candidates(&read_only).await;
+    let review = routed_over(dir.path(), false, declared()).candidates(&read_only).await;
     assert_eq!(recorded(&review)[1..], [probed("declared-open-review", open_review, CHAT_PLAN), probed("declared-unmetered", unmetered, CHAT_PLAN)]);
 
     let unenforceable = "this adapter cannot enforce hard model limits";
-    let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&HarnessSelection::default()).await;
+    let budgeted = routed_over(dir.path(), true, declared()).candidates(&HarnessSelection::default()).await;
     assert_eq!(recorded(&budgeted)[1..], [
         excluded_as("declared-open-review", open_review, CHAT, "budget_unenforceable", unenforceable),
         excluded_as("declared-unmetered", unmetered, CHAT, "budget_unenforceable", unenforceable),
     ]);
-    let budgeted = routed_over(dir.path(), true, declared(), &[]).candidates(&read_only).await;
+    let budgeted = routed_over(dir.path(), true, declared()).candidates(&read_only).await;
     assert_eq!(recorded(&budgeted)[1..], [
         excluded_as("declared-open-review", open_review, CHAT_PLAN, "budget_unenforceable", unenforceable),
         excluded_as("declared-unmetered", unmetered, CHAT_PLAN, "budget_unenforceable", unenforceable),
@@ -2409,13 +2400,12 @@ fn the_registry_refuses_a_driver_whose_traits_disagree() {
         (DriverTraits { workspace: WorkspaceNeed::PinnedCheckout, ..local }, "harness driver odd reads a pinned checkout, so it runs only in plan"),
     ];
     for (traits, reason) in contradictions {
-        assert_eq!(refused(super::Drivers::new(driver("odd", traits), [], &[])), reason);
-        assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &[])), reason);
-        assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)], &["odd".into()])), reason);
+        assert_eq!(refused(super::Drivers::new(driver("odd", traits), [])), reason);
+        assert_eq!(refused(super::Drivers::new(driver("builtin", local), [driver("odd", traits)])), reason);
     }
-    assert!(super::Drivers::new(driver("builtin", local), [driver("reviewer", remote)], &[]).is_ok());
+    assert!(super::Drivers::new(driver("builtin", local), [driver("reviewer", remote)]).is_ok());
     let asking = DriverTraits { modes: local.modes, workspace: WorkspaceNeed::Optional, ..remote };
-    assert!(super::Drivers::new(driver("builtin", local), [driver("agent", asking)], &[]).is_ok());
+    assert!(super::Drivers::new(driver("builtin", local), [driver("agent", asking)]).is_ok());
 }
 
 /// A chat session whose turns may run on `fake`, beside the builtin answering
@@ -3268,7 +3258,7 @@ async fn the_projection_retry_leaves_a_rounds_attempt_to_its_owner() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let drivers = test_drivers(&ledger, router, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     let decide = |run: &RunContext| {
@@ -3321,7 +3311,7 @@ async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let drivers = test_drivers(&ledger, router, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     for (session, retried) in [("observed-again", false), ("closed-by-retry", true)] {
@@ -3373,7 +3363,7 @@ async fn bare_harness() -> Bare {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let drivers = test_drivers(&ledger, router, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     Bare { _dir: dir, store, context, ledger, runs, harness, features }

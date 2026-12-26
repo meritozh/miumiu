@@ -4,21 +4,49 @@ use crate::harness::{
     driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
     permission::ModeRow,
 };
+use acp_core::{schema as v2, PermissionMode};
 use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
-use plugin_config::{AcpAgentConfig, AcpModes};
+use plugin_config::{AcpModes, HarnessEntry};
 use std::path::Path;
+
+pub(super) enum ModeHold {
+    Launch(fn(ModeRow) -> PermissionMode),
+    Session(AcpModes),
+}
+
+impl ModeHold {
+    pub fn table(&self) -> Option<&AcpModes> {
+        match self {
+            Self::Launch(_) => None,
+            Self::Session(modes) => Some(modes),
+        }
+    }
+
+    pub fn permission(&self, row: ModeRow) -> PermissionMode {
+        match self {
+            Self::Launch(map) => map(row),
+            Self::Session(_) => PermissionMode::Ask,
+        }
+    }
+}
+
+/// Metadata extensions may report totals for this attempt or the entire session.
+pub(super) type UsageReader = fn(&v2::Meta, bool) -> Option<(u64, u64)>;
 
 pub(super) struct AgentSpec {
     pub id: String,
-    pub modes: AcpModes,
-    pub model: Option<String>,
+    pub hold: ModeHold,
+    pub session_model: Option<String>,
     pub traits: DriverTraits,
+    pub work_rounds: bool,
+    pub fresh_plan: bool,
+    pub usage: Option<UsageReader>,
     entry: String,
 }
 
 impl AgentSpec {
-    pub fn new(id: String, config: AcpAgentConfig) -> Self {
-        let entry = hash(serde_json::to_vec(&("acp-v2", &id, &config)).expect("an ACP entry serializes"));
+    pub fn new(id: &str, config: &HarnessEntry, hold: ModeHold) -> Self {
+        let entry = hash(serde_json::to_vec(&("acp-v2", id, config)).expect("an ACP entry serializes"));
         let traits = DriverTraits {
             in_process: false,
             observable: false,
@@ -26,15 +54,21 @@ impl AgentSpec {
             input: DriverInputKind::DisclosedText,
             workspace: WorkspaceNeed::Optional,
             resumes_native_thread: true,
-            modes: driver_modes(&config.modes),
+            modes: hold
+                .table()
+                .map(driver_modes)
+                .unwrap_or(DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL))),
             needs_shell: false,
         };
         Self {
-            id,
-            modes: config.modes,
-            model: config.model,
+            id: id.to_owned(),
+            hold,
+            session_model: None,
             traits,
             entry,
+            work_rounds: false,
+            fresh_plan: false,
+            usage: None,
         }
     }
 

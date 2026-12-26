@@ -108,6 +108,7 @@ mmdb = { workspace = true }
 # ACP v2 agents and router.
 acp-core = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
 acp-router = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
+semver = "1"
 process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # MCP

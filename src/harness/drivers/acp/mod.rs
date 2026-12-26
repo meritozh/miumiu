@@ -1,19 +1,15 @@
-//! Agents run over the Agent Client Protocol (ACP), one confined process per
-//! attempt: each `acpAgents` entry registers a driver of its id. An attempt
-//! runs in the agent's session mode that the entry's table maps the
-//! attempt's mode to (D1), and every permission the agent asks for is
-//! answered by `permission::agent_disposition` at that mode: allowed once,
-//! refused once, or put to the owner.
+//! One ACP v2 attempt protocol for every configured external harness.
 mod calls;
+mod client;
+mod harnesses;
+pub(super) mod launch;
 #[cfg(test)]
 pub(crate) mod peer;
 mod session;
+mod spec;
 #[cfg(test)]
 mod tests;
 
-mod client;
-pub(crate) mod launch;
-mod spec;
 use super::{NativeBinding, Stamp};
 use crate::harness::{
     driver::{DriverInput, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget},
@@ -23,9 +19,11 @@ use crate::harness::{
 };
 use crate::tools::sandbox::Sandbox;
 use anyhow::{ensure, Context, Result};
+pub(crate) use harnesses::driver_for;
 use launch::Connect;
+pub(crate) use launch::Env;
 use miumiu_contracts::permission::EffectiveMode;
-use plugin_config::AcpAgentConfig;
+
 use spec::{row_name, session_mode, AgentSpec};
 use std::{
     path::{Path, PathBuf},
@@ -38,9 +36,7 @@ pub(crate) struct AcpDriver {
     spec: AgentSpec,
     connect: Box<dyn Connect>,
     sandbox: Arc<Sandbox>,
-    /// The name and version the agent's executable last gave at
-    /// `initialize`, by the stamp it had then: probes read it and start no
-    /// process.
+    /// The version verified at probe or received during initialize, by executable stamp.
     introduced: Mutex<Option<(Stamp, String)>>,
 }
 
@@ -59,13 +55,23 @@ struct Prepared<'a> {
 }
 
 impl AcpDriver {
-    pub(crate) fn new(id: String, config: AcpAgentConfig, connect: Box<dyn Connect>, sandbox: Arc<Sandbox>) -> Self {
+    fn from_spec(spec: AgentSpec, connect: Box<dyn Connect>, sandbox: Arc<Sandbox>) -> Self {
         Self {
-            spec: AgentSpec::new(id, config),
+            spec,
             connect,
             sandbox,
             introduced: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
+        id: String,
+        config: plugin_config::CustomAgent,
+        connect: Box<peer::ScriptedConnector>,
+        sandbox: Arc<Sandbox>,
+    ) -> Self {
+        Self::from_spec(harnesses::custom_spec(&id, &config), connect, sandbox)
     }
 
     /// Whether an attempt at `mode` can run in `workspace`, and what it runs
@@ -74,8 +80,8 @@ impl AcpDriver {
     fn ready(&self, workspace: Option<&Path>, mode: &EffectiveMode) -> Result<Ready<'_>> {
         let row = ModeRow::of(mode);
         ensure!(
-            session_mode(&self.spec.modes, row).is_some(),
-            "acpAgents.{} maps no session mode to {}",
+            self.spec.hold.table().is_none_or(|modes| session_mode(modes, row).is_some()),
+            "harnesses.{} maps no session mode to {}",
             self.spec.id,
             row_name(row)
         );
@@ -88,7 +94,6 @@ impl AcpDriver {
             "the workspace {} is in a protected directory",
             workspace.display()
         );
-        ensure!(self.sandbox.confines_processes(), "process confinement unavailable");
         let executable = self.connect.executable()?;
         Ok(Ready { workspace, executable })
     }
@@ -101,6 +106,18 @@ impl AcpDriver {
             .as_ref()
             .filter(|(seen, _)| seen == stamp)
             .map(|(_, introduced)| introduced.clone())
+    }
+
+    async fn version(&self, stamp: Stamp) -> Result<String> {
+        if let Some(known) = self.introduction(&stamp) {
+            return Ok(known);
+        }
+        let Some(check) = self.connect.version() else {
+            return Ok("not started yet".into());
+        };
+        let version = check.await?;
+        self.keep(stamp, version.clone());
+        Ok(version)
     }
 
     fn keep(&self, stamp: Stamp, introduced: String) {
@@ -132,26 +149,36 @@ impl HarnessDriver for AcpDriver {
         &self.spec.traits
     }
 
-    /// Resolves nothing but files: the version is what the executable said
-    /// at its last attempt's `initialize`, until it changes. It refuses every
-    /// Work round: a round runs in plan, and an agent's plan mode may answer
-    /// with a plan that waits for confirmation instead of the round's report
-    /// (agy's does).
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
-        let probed = (|| {
-            ensure!(!target.is_work, "an ACP agent runs no Work round");
+        let probed = async {
+            ensure!(!target.is_work || self.spec.work_rounds, "an ACP agent runs no Work round");
+            ensure!(
+                !target.is_work || ModeRow::of(&target.mode) == ModeRow::Plan,
+                "an external Work round requires plan"
+            );
             let ready = self.ready(target.workspace, &target.mode)?;
             let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
-            let version = self.introduction(&stamp).unwrap_or_else(|| "not started yet".into());
-            anyhow::Ok((self.spec.revision(&ready.workspace), version))
-        })();
+            let version = self.version(stamp).await?;
+            let checkout = if target.is_work {
+                Some(
+                    target
+                        .pinned_checkout
+                        .context("a Work round needs a pinned Git checkout")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            anyhow::Ok((self.spec.revision(&ready.workspace), version, checkout))
+        }
+        .await;
         match probed {
-            Ok((profile_rev, version)) => Probe {
+            Ok((profile_rev, version, checkout_rev)) => Probe {
                 available: true,
                 reason: None,
                 version,
                 profile_rev,
-                checkout_rev: None,
+                checkout_rev,
                 model: None,
             },
             Err(error) => Probe {
@@ -179,7 +206,14 @@ impl HarnessDriver for AcpDriver {
                 })
             }
         };
-        let agent = match self.connect.connect(&ready.workspace, &self.sandbox) {
+        // A binary replaced after admission must still pass its version gate.
+        if let Err(error) = self.version(stamp.clone()).await {
+            return Ok(DriverOutcome::NotStarted {
+                reason: format!("{error:#}"),
+            });
+        }
+        let row = ModeRow::of(&turn.mode);
+        let agent = match self.connect.connect(&ready.workspace, row, self.spec.hold.permission(row)) {
             Ok(agent) => agent,
             Err(error) => {
                 return Ok(DriverOutcome::NotStarted {
@@ -189,7 +223,7 @@ impl HarnessDriver for AcpDriver {
         };
         // A session opened under another revision (another workspace) is not continued.
         let resume = resume
-            .filter(|binding| binding.profile_rev == revision)
+            .filter(|binding| binding.profile_rev == revision && !(self.spec.fresh_plan && row == ModeRow::Plan))
             .map(|binding| binding.native_thread_id);
         let bind = |session: &str| NativeBinding {
             native_thread_id: session.to_owned(),
@@ -204,20 +238,21 @@ impl HarnessDriver for AcpDriver {
             agent: &self.spec.id,
             attempt_id: &turn.key.attempt_id,
             cwd: &ready.workspace,
-            modes: Some(&self.spec.modes),
+            modes: self.spec.hold.table(),
+            usage: self.spec.usage,
             mode: turn.mode,
             reach,
             jail: crate::harness::permission::Jail {
                 roots: &roots,
                 protects: &protects,
             },
-            model: self.spec.model.as_deref(),
+            model: self.spec.session_model.as_deref(),
             resume: resume.as_deref(),
             prompt: &package.prompt,
             bind: &bind,
         };
         let ended = session::run(agent, &attempt, &turn.stop, &turn.events).await;
-        if let Some(introduced) = ended.introduced {
+        if let Some(introduced) = ended.introduced.filter(|_| self.connect.version().is_none()) {
             self.keep(stamp, introduced);
         }
         Ok(ended.outcome)

@@ -83,7 +83,7 @@ pub(super) fn dispatch_guard(
 impl AttemptCoordinator {
     fn validate_profile(&self, profile: &HarnessProfile) -> Result<()> {
         ensure!(
-            is_profile_id(&profile.id) && !self.registry.drivers.reserves(&profile.id),
+            is_profile_id(&profile.id) && !self.registry.drivers.routes(&profile.id),
             "invalid custom profile id"
         );
         let components = self

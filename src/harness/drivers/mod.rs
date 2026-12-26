@@ -12,7 +12,9 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use acp::{AcpDriver, launch::Command};
+pub(crate) use acp::{driver_for, Env};
+#[cfg(test)]
+pub(crate) use acp::AcpDriver;
 pub(crate) use agent_process::AgentProcess;
 #[cfg(test)]
 pub(crate) use acp::peer as acp_peer;
@@ -288,7 +290,7 @@ fn revision(name: &str, profile: &str, checkout: &Checkout) -> Result<String> {
 /// and the times its content and its inode last changed. A package manager
 /// may restore an archive's modification time, but replacing or rewriting
 /// the file always moves the inode change time.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamped {
     path: PathBuf,
     inode: u64,
@@ -298,7 +300,7 @@ struct Stamped {
 
 /// The files a reviewer's process starts from, as the file system names
 /// them now.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Stamp(Vec<Stamped>);
 
 impl Stamp {

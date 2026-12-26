@@ -467,46 +467,15 @@ async fn start_services<B: Bundle>(
 
 
     let budget = &config.agents.run_budget;
-    // The harness drivers this daemon was built with: the builtin, Codex
-    // and the Claude reviewer, each off unless its switch turns it on
-    // (`codexAppServer`, `claudeCode.enabled`) though its id stays reserved,
-    // and an ACP driver for each `acpAgents` entry. An agent's command
-    // resolves, and what it inherits of the daemon's environment is picked,
-    // once, here.
-    let state_dir = PathBuf::from(&paths.state_dir);
-    let daemon_environment: Vec<_> = std::env::vars_os().collect();
-    let home = dirs::home_dir();
-    // Codex runs in the owner's ~/.codex (O3), or wherever CODEX_HOME says,
-    // in its own command sandbox rather than MiuMiu's (O5).
-    let codex_command = config.codex_app_server.as_ref().and_then(|codex| codex.command.as_deref()).unwrap_or("codex");
-    let codex: Arc<dyn crate::harness::HarnessDriver> = Arc::new(crate::harness::CodexDriver::new(
-        Box::new(crate::harness::AgentProcess::new(
-            codex_command,
-            vec!["app-server".into(), "--stdio".into()],
-            &["CODEX_HOME".into()],
-            daemon_environment.clone(),
-            home.as_deref(),
-        )),
-        sandbox.clone(),
-    ));
-    let claude: Arc<dyn crate::harness::HarnessDriver> = Arc::new(crate::harness::ClaudeSdkDriver::new(state_dir));
-    let switched_off: Vec<String> = [(codex.id(), config.codex_app_server.is_some()), (claude.id(), config.claude_code.enabled)]
-        .into_iter()
-        .filter(|(_, on)| !on)
-        .map(|(id, _)| id.to_owned())
-        .collect();
-    let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
-        let launcher = crate::harness::drivers::Command::new(id.clone(), &agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
-        Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
-    });
+    let env = crate::harness::drivers::Env { vars: std::env::vars_os().collect(), home: dirs::home_dir() };
+    let external = config.harnesses.iter().map(|(id, entry)| crate::harness::drivers::driver_for(id, entry, &env, &sandbox));
     let drivers = crate::harness::Drivers::new(
         Arc::new(crate::harness::BuiltinDriver::new(
             ledger.clone(),
             llm_router.clone(),
             agents.default_features(),
         )),
-        [codex, claude].into_iter().chain(acp_agents),
-        &switched_off,
+        external,
     )?;
     let harness = crate::harness::AttemptCoordinator::new(
         store.clone(),
@@ -526,8 +495,8 @@ async fn start_services<B: Bundle>(
     );
     // Saving a custom profile refuses a driver's id, but one saved before an
     // ACP agent took that id would be routed as the agent.
-    if let Some(taken) = harness.profiles()?.into_iter().find(|profile| config.acp_agents.contains_key(&profile.id)) {
-        anyhow::bail!("acpAgents.{0} takes the id of the saved harness profile {0}; give the agent another id", taken.id);
+    if let Some(taken) = harness.profiles()?.into_iter().find(|profile| config.harnesses.contains_key(&profile.id)) {
+        anyhow::bail!("harnesses.{0} takes the id of the saved harness profile {0}; give the agent another id", taken.id);
     }
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
@@ -1483,15 +1452,14 @@ mod tests {
         composition.shutdown().await.unwrap();
     }
 
-    /// Codex and the Claude reviewer each follow their switch: Codex runs
-    /// only where `codexAppServer` is set, Claude Code unless
-    /// `claudeCode.enabled` is false. A driver switched off is no candidate,
-    /// and its id stays reserved for it.
     #[tokio::test]
-    async fn the_external_drivers_follow_their_switches() {
+    async fn only_configured_harness_ids_are_reserved_and_routed() {
         let switched = [
-            (json!({}), vec!["builtin", "claude-code"]),
-            (json!({ "codexAppServer": { "command": "/nonexistent/codex" }, "claudeCode": { "enabled": false } }), vec!["builtin", "codex"]),
+            (json!({}), vec!["builtin"]),
+            (json!({ "harnesses": {
+                "codex": { "kind":"codex", "command": "/nonexistent/codex" },
+                "other": { "kind":"claude", "command": "/nonexistent/claude" }
+            }}), vec!["builtin", "codex", "other"]),
         ];
         for (switches, routed) in switched {
             let temp = tempfile::tempdir().unwrap();
@@ -1516,7 +1484,7 @@ mod tests {
             let ids: Vec<String> = decision.candidates.into_iter().map(|candidate| candidate.profile_id).collect();
             assert_eq!(ids, routed, "{switches}");
             let taken = serde_json::from_value(json!({ "id": "codex", "revision": 0 })).unwrap();
-            assert!(harness.save_profile(taken).is_err(), "codex stays reserved: {switches}");
+            assert_eq!(harness.save_profile(taken).is_err(), routed.contains(&"codex"), "{switches}");
             composition.shutdown().await.unwrap();
         }
     }

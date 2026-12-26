@@ -40,6 +40,7 @@ pub(super) struct Attempt<'a> {
     pub cwd: &'a Path,
     /// The agent's session mode for each of MiuMiu's modes.
     pub modes: Option<&'a AcpModes>,
+    pub usage: Option<super::spec::UsageReader>,
     /// The mode the attempt runs at; the entry maps it to a session mode.
     pub mode: EffectiveMode,
     /// What the call's features let the agent do beyond reading.
@@ -340,6 +341,8 @@ struct Turn<'a> {
     oversized: bool,
     foreground: Foreground,
     context: (Option<u64>, Option<u64>),
+    usage_reader: Option<super::spec::UsageReader>,
+    resumed: bool,
 }
 
 async fn drain(
@@ -359,6 +362,8 @@ async fn drain(
         oversized: false,
         foreground: Foreground::Accepted,
         context: (None, None),
+        usage_reader: attempt.usage,
+        resumed: attempt.resume == Some(&held.id.0),
     };
     let mut deadline = None;
     let reason = 'draining: loop {
@@ -529,6 +534,16 @@ impl Turn<'_> {
     }
 
     async fn usage(&mut self, usage: v2::UsageUpdate, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+        if let Some((input_tokens, output_tokens)) = self.usage_reader.and_then(|read| read(usage.meta.value()?, self.resumed)) {
+            emit(
+                events,
+                DriverEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                },
+            )
+            .await?;
+        }
         let previous = self.context;
         if !usage.used.is_undefined() {
             self.context.0 = usage.used.take();

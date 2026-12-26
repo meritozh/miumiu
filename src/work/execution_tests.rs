@@ -134,7 +134,7 @@ where
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let builder = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(crate::features::standard_snapshot()), Default::default(), work.sandbox().clone()));
     let builtin = crate::harness::BuiltinDriver::new(ledger.clone(), router.clone(), &crate::features::standard_snapshot());
-    let drivers = crate::harness::Drivers::new(Arc::new(builtin), others, &[]).unwrap();
+    let drivers = crate::harness::Drivers::new(Arc::new(builtin), others).unwrap();
     let harness = crate::harness::AttemptCoordinator::new(f.runtime.clone(), ledger, drivers, f.dir.path().to_owned(), &crate::features::standard_snapshot(), false, miumiu_contracts::permission::RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(RunEngine::new(f.runtime.clone()));
     harness.configure(router, tools, crate::features::standard_snapshot(), false);

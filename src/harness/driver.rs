@@ -14,7 +14,7 @@ use miumiu_contracts::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -233,42 +233,26 @@ pub(crate) trait HarnessDriver: Send + Sync {
     async fn observe(&self, attempt: &AttemptRecord) -> Option<DriverOutcome>;
 }
 
-/// The drivers this daemon was built with. Each id is reserved for its
-/// driver whether or not it is enabled; a disabled driver is never routed
-/// to.
+/// The builtin and one external driver per configured id.
 pub(crate) struct Drivers {
     builtin: Arc<dyn HarnessDriver>,
     enabled: BTreeMap<String, Arc<dyn HarnessDriver>>,
-    reserved: BTreeSet<String>,
 }
 
 impl Drivers {
-    /// `builtin` runs every custom profile and cannot be disabled; any of
-    /// `others` named in `disabled` is. Refuses a driver, enabled or not,
-    /// whose traits disagree.
     pub(crate) fn new(
         builtin: Arc<dyn HarnessDriver>,
         others: impl IntoIterator<Item = Arc<dyn HarnessDriver>>,
-        disabled: &[String],
     ) -> Result<Self> {
         check(builtin.id(), builtin.traits())?;
-        let mut reserved = BTreeSet::from([builtin.id().to_owned()]);
         let mut enabled = BTreeMap::new();
         for driver in others {
             let id = driver.id().to_owned();
             check(&id, driver.traits())?;
-            ensure!(reserved.insert(id.clone()), "two harness drivers share the id {id}");
-            if !disabled.contains(&id) {
-                enabled.insert(id, driver);
-            }
+            ensure!(id != builtin.id() && !enabled.contains_key(&id), "two harness drivers share the id {id}");
+            enabled.insert(id, driver);
         }
-        Ok(Self { builtin, enabled, reserved })
-    }
-
-    /// Whether `id` names a driver, enabled or not: no custom profile may
-    /// take it.
-    pub(crate) fn reserves(&self, id: &str) -> bool {
-        self.reserved.contains(id)
+        Ok(Self { builtin, enabled })
     }
 
     /// The ids of the drivers routing weighs, the builtin first.
@@ -282,9 +266,7 @@ impl Drivers {
     }
 
     /// The driver that runs profile `id`: the enabled driver of that id, or
-    /// else the builtin, which every custom profile configures. A disabled
-    /// driver's id resolves to the builtin too, so an attempt it ran is not
-    /// observed while it stays disabled.
+    /// else the builtin, which every custom profile configures.
     pub(crate) fn for_profile(&self, id: &str) -> &dyn HarnessDriver {
         self.enabled.get(id).unwrap_or(&self.builtin).as_ref()
     }

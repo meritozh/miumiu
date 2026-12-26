@@ -10,13 +10,13 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::{chat_runtime::SessionAgent, conversation::ConversationItemContent, conversation::ConversationStatus};
 use acp_core::schema as v2;
 use miumiu_contracts::permission::{ApprovalDecision, InteractionMode, RequestKind, RuntimeMode};
-use plugin_config::{AcpAgentConfig, AcpModes};
+use plugin_config::{CustomAgent, AcpModes};
 use std::sync::Arc;
 
-/// The driver of `acpAgents.agy` with agy's table (D1), starting `agent`.
+/// The driver of `harnesses.agy` with agy's table (D1), starting `agent`.
 fn agy(agent: &ScriptedConnector) -> Arc<dyn crate::harness::HarnessDriver> {
     let mode = |id: &str| Some(id.to_owned());
-    let entry = AcpAgentConfig {
+    let entry = CustomAgent {
         command: "agy".into(),
         args: vec!["acp".into()],
         env: Vec::new(),

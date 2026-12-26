@@ -1,8 +1,8 @@
-//! Resolve a command and restrict what the adapter may inherit.
-use crate::tools::sandbox::Sandbox;
+//! Resolve executables and prepare the only environment an adapter may inherit.
+use crate::{harness::permission::ModeRow, tools::sandbox::Sandbox};
 use acp_core::{
-    acp::{AcpAgentConfig, Client, DynConnectTo},
-    HarnessConfig, NativeAcpBridge,
+    acp::{Client, DynConnectTo},
+    HarnessConfig, PermissionMode,
 };
 use anyhow::{anyhow, Result};
 use std::{
@@ -11,61 +11,60 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) trait Connect: Send + Sync {
-    fn executable(&self) -> Result<&Path>;
-    fn connect(&self, cwd: &Path, sandbox: &Sandbox) -> Result<DynConnectTo<Client>>;
+pub(crate) struct Env {
+    pub vars: Vec<(OsString, OsString)>,
+    pub home: Option<PathBuf>,
 }
 
-pub(crate) struct Command {
-    executable: std::result::Result<PathBuf, String>,
-    config: HarnessConfig,
-    id: String,
+pub(super) enum Containment {
+    Profile,
+    OwnSandbox,
 }
+
+pub(super) type Agent = DynConnectTo<Client>;
+pub(super) trait Connect: Send + Sync {
+    fn executable(&self) -> Result<&Path>;
+    fn connect(&self, cwd: &Path, row: ModeRow, permission: PermissionMode) -> Result<Agent>;
+    fn version(&self) -> Option<futures::future::BoxFuture<'_, Result<String>>> {
+        None
+    }
+}
+
+pub(super) struct Command {
+    executable: std::result::Result<PathBuf, String>,
+    pub config: HarnessConfig,
+}
+
 impl Command {
-    pub fn new(
-        id: String,
-        command: &str,
-        args: Vec<String>,
-        env: &[String],
-        daemon: Vec<(OsString, OsString)>,
-        home: Option<&Path>,
-    ) -> Self {
-        let path = daemon
+    pub fn new(command: &str, extra: &[String], env: &Env, containment: Containment, sandbox: &Sandbox) -> Self {
+        let path = env
+            .vars
             .iter()
             .find(|(name, _)| name == "PATH")
             .map(|(_, value)| value.as_os_str());
-        let executable = resolve(command, path, home);
-        let env = environment(daemon, env, executable.as_deref().ok())
-            .into_iter()
-            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .collect();
-        Self {
-            id,
-            executable,
-            config: HarnessConfig {
-                extra_args: args,
-                env,
-                clear_env: true,
-                ..Default::default()
-            },
+        let mut executable = resolve(command, path, env.home.as_deref());
+        let mut config = HarnessConfig::new().with_clear_env(true);
+        if let Ok(binary) = &executable {
+            config.binary_path = Some(binary.clone());
         }
-    }
-}
-impl Connect for Command {
-    fn executable(&self) -> Result<&Path> {
-        self.executable.as_deref().map_err(|error| anyhow!("{error}"))
+        for (key, value) in environment(env.vars.clone(), extra, executable.as_deref().ok()) {
+            let Ok(value) = value.into_string() else {
+                executable = Err(format!("non-UTF-8 environment value for {key:?}"));
+                break;
+            };
+            config.env.insert(key.to_string_lossy().into_owned(), value);
+        }
+        if matches!(containment, Containment::Profile) {
+            match sandbox.agent_confinement().and_then(|p| p.argv()) {
+                Ok(wrapper) => config.command_wrapper = wrapper,
+                Err(error) => executable = Err(format!("{error:#}")),
+            }
+        }
+        Self { executable, config }
     }
 
-    fn connect(&self, cwd: &Path, sandbox: &Sandbox) -> Result<DynConnectTo<Client>> {
-        let config = self
-            .config
-            .clone()
-            .with_cwd(cwd)
-            .with_command_wrapper(sandbox.agent_confinement()?.argv()?);
-        let agent = AcpAgentConfig::new(self.executable()?).args(config.extra_args.iter().cloned());
-        Ok(DynConnectTo::new(
-            NativeAcpBridge::custom(&self.id, agent).with_launch_options((&config).into()),
-        ))
+    pub fn executable(&self) -> Result<&Path> {
+        self.executable.as_deref().map_err(|error| anyhow!("{error}"))
     }
 }
 

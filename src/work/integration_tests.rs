@@ -762,7 +762,7 @@ fn acp_agy(f: &Fixture, answer: &'static str) -> (Arc<dyn crate::harness::Harnes
     use crate::harness::drivers::acp_peer::{Prompted, Script, ScriptedConnector};
     let agent = ScriptedConnector::new(Script::answering([Prompted::Answer { chunks: vec![answer], stop: acp_core::schema::StopReason::EndTurn }]));
     let mode = |id: &str| Some(id.to_owned());
-    let entry = plugin_config::AcpAgentConfig {
+    let entry = plugin_config::CustomAgent {
         command: "agy".into(),
         args: Vec::new(),
         env: Vec::new(),

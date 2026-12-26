@@ -17,7 +17,7 @@ use miumiu_contracts::{
     harness::NativeBinding,
     permission::{EffectiveMode, InteractionMode, RuntimeMode},
 };
-use plugin_config::{AcpAgentConfig, AcpModes};
+use plugin_config::{AcpModes, CustomAgent};
 use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,9 +26,9 @@ const ASKED: &str = "{\"task\":\"review this change\"}";
 
 /// An entry with agy's table (D1): plan to `plan`, approval-required and
 /// auto-accept-edits to `default`, auto and full access to `auto`.
-fn entry(model: Option<&str>) -> AcpAgentConfig {
+fn entry(model: Option<&str>) -> CustomAgent {
     let mode = |id: &str| Some(id.to_owned());
-    AcpAgentConfig {
+    CustomAgent {
         command: "scripted".into(),
         args: Vec::new(),
         env: Vec::new(),
@@ -113,7 +113,7 @@ enum Stopping {
 }
 
 impl Rig {
-    fn new(script: Script, entry: AcpAgentConfig) -> Self {
+    fn new(script: Script, entry: CustomAgent) -> Self {
         let workspace = tempfile::tempdir().unwrap();
         let agent = ScriptedConnector::new(script);
         let sandbox = Sandbox::new(workspace.path().to_owned(), Default::default()).unwrap();
@@ -583,7 +583,7 @@ async fn each_mode_holds_the_session_to_the_agents_mode_its_table_maps() {
     }
     let plan_only = Rig::new(
         Script::answering([]),
-        AcpAgentConfig {
+        CustomAgent {
             modes: AcpModes {
                 plan: Some("plan".into()),
                 ..Default::default()
@@ -976,7 +976,7 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
         refused.reason
     );
 
-    let unmapped = AcpAgentConfig {
+    let unmapped = CustomAgent {
         modes: AcpModes {
             auto: Some("auto".into()),
             ..Default::default()
@@ -986,7 +986,7 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     let rig = Rig::new(Script::answering([]), unmapped);
     assert_eq!(
         rig.probe().await.reason.as_deref(),
-        Some("acpAgents.scripted maps no session mode to plan")
+        Some("harnesses.scripted maps no session mode to plan")
     );
 }
 

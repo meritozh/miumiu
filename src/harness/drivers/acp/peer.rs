@@ -1,6 +1,6 @@
 //! Scripted in-process ACP v2 backend for offline driver and host tests.
 use super::launch::Connect;
-use crate::tools::sandbox::Sandbox;
+use crate::harness::permission::ModeRow;
 use acp_core::{
     acp::{self, Client, DynConnectTo},
     schema as v2, AgentBackend, BackendAgent, SessionContext,
@@ -194,7 +194,7 @@ impl Connect for ScriptedConnector {
     fn executable(&self) -> Result<&Path> {
         Ok(&self.file)
     }
-    fn connect(&self, _: &Path, _: &Sandbox) -> Result<DynConnectTo<Client>> {
+    fn connect(&self, _: &Path, _: ModeRow, _: acp_core::PermissionMode) -> Result<DynConnectTo<Client>> {
         Ok(DynConnectTo::new(BackendAgent::new(ScriptedBackend {
             agent: self.clone(),
             cancelled: Notify::new(),
