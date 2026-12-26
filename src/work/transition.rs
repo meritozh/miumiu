@@ -606,6 +606,20 @@ pub(crate) fn internal(
             change.state.recovery.insert(*reason);
             request_stop(&mut change)?;
         }
+        InternalAction::AskChildDecision {
+            child,
+            question,
+            choices,
+        } => {
+            require_open(&change.state)?;
+            if !change.state.can_run() {
+                return Err(WorkError::Blocked("work is not ready to ask"));
+            }
+            // The kind a round's question arrives under: event kinds are
+            // stored, so asking outside a round has none of its own.
+            change.event = WorkEventKind::ReportProposed;
+            ask(&mut change, Some(child.clone()), question.clone(), choices.clone())?;
+        }
         InternalAction::FinishRound { .. } => {
             unreachable!("handled before other internal commands")
         }

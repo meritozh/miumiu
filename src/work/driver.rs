@@ -550,6 +550,7 @@ impl WorkDriver {
                         && !slots.contains(work.work_id)
                         && self.session_free(&work).await?
                         && self.release_answered_steps(&work).await?
+                        && self.ask_steps_in_doubt(&work).await
                     {
                         return Ok(Some(work));
                     }
@@ -625,6 +626,56 @@ impl WorkDriver {
             }
         }
         Ok(true)
+    }
+
+    /// Asks the owner, before the ready `work`'s next round opens, about a
+    /// delegated step in doubt that its graph waits on while the step's own
+    /// attempt still awaits reconciliation, holding the Work's checkout,
+    /// where the round would be refused (`workspace_busy`) before its model
+    /// call, so it could never resume the graph and ask. The round's
+    /// question about the step is held when a pause or a stop cut the round
+    /// off (`FinishRound` applies no report then), and gone when a revision
+    /// superseded it; either way the Work has none. The decision becomes
+    /// the Work's question, as the round's would have, its topic hears of
+    /// it, and the owner's answer then closes the step's attempt
+    /// (`release_answered_steps`). Read from the graphs and the ledger each
+    /// time; nothing here fails the pass: a read or a refused question is
+    /// logged and the round goes on, to be refused visibly. Whether the
+    /// round may open now: not once a question is asked, nor while the
+    /// Work changed since it was read, which a later pass sees again.
+    async fn ask_steps_in_doubt(&self, work: &WorkState) -> bool {
+        let steps = match self.runtime.steps_in_doubt(work) {
+            Ok(steps) => steps,
+            Err(error) => {
+                tracing::warn!(work_id = %work.work_id, %error, "could not read the Work's graphs for a step in doubt");
+                return true;
+            }
+        };
+        for step in steps {
+            let execution_id = step.decision.execution_id.clone();
+            let waiting = self
+                .harness
+                .ledger()
+                .current(&step.call.run)
+                .map(|a| a.is_some_and(|a| a.phase == AttemptPhase::NeedsReconciliation && a.handoff.is_none()));
+            let asked = match waiting {
+                Ok(true) => self.runtime.ask_step(work, step),
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(work_id = %work.work_id, %execution_id, %error, "could not read the attempt of a step in doubt");
+                    continue;
+                }
+            };
+            match asked {
+                Ok(_) => {
+                    self.notify_attention_return(work.work_id).await;
+                    return false;
+                }
+                Err(WorkError::RevisionConflict { .. }) => return false,
+                Err(error) => tracing::warn!(work_id = %work.work_id, %execution_id, %error, "could not ask about a step in doubt"),
+            }
+        }
+        true
     }
 
     /// Closes the attempt of the answered `step` of the Work `work`, when

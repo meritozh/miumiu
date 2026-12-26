@@ -608,3 +608,39 @@ fn an_unfinished_work_names_the_chat_session_that_authorized_it() {
     assert_eq!(f.view(id).phase, WorkPhase::EndedWithoutDelivery);
     assert!(f.work.unfinished_authorized_by("front").unwrap().is_empty());
 }
+
+/// Work asks for a graph's decision outside a round only while it is ready
+/// for a round: not paused, waiting on no other question, no round running.
+/// The question waits for the owner as a round's would.
+#[test]
+fn a_child_decision_is_asked_only_of_a_work_ready_for_a_round() {
+    let f = Fixture::new();
+    let id = f.create(CompletionPolicy::HumanReview);
+    let child = ChildDecision {
+        run_id: "wg-step".into(),
+        plan_revision: 1,
+        execution_id: "step-1".into(),
+        reason: miumiu_contracts::graph::model::GraphSuspensionReason::EffectUnknown,
+    };
+    let ask = || InternalAction::AskChildDecision {
+        child: child.clone(),
+        question: "did the step happen?".into(),
+        choices: vec!["确认已发生".into(), "确认未发生".into()],
+    };
+    f.command(id, WorkUserAction::Pause).unwrap();
+    assert!(matches!(f.internal(id, ask()), Err(WorkError::Blocked(_))));
+    f.command(id, WorkUserAction::Resume).unwrap();
+    let round = f.start(id);
+    assert!(matches!(f.internal(id, ask()), Err(WorkError::Blocked(_))));
+    f.finish(&round, RoundOutcome::Interrupted).unwrap();
+    f.command(id, WorkUserAction::Retry).unwrap();
+
+    f.internal(id, ask()).unwrap();
+    let view = f.view(id);
+    assert_eq!(view.phase, WorkPhase::NeedsAnswer);
+    let WorkQueryResult::Attention(page) = f.work.query(WorkQuery::Attention { work_id: id, after: 0, limit: 8 }).unwrap() else { panic!() };
+    let asked = &page.items[0];
+    assert_eq!((asked.id, asked.child.as_ref(), asked.question.as_str(), asked.status.clone()), (view.attention.unwrap(), Some(&child), "did the step happen?", AttentionStatus::Pending));
+    assert_eq!(asked.spec_revision, view.spec.revision);
+    assert!(matches!(f.internal(id, ask()), Err(WorkError::Blocked(_))), "it already asks");
+}

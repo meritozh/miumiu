@@ -2546,4 +2546,358 @@ mod b1 {
         release_and_stop(&model, &driver).await;
         drop(sessions);
     }
+
+    /// The model of a coding Work whose first round delegates a step that
+    /// runs `sleep 5` in the Work's shell, long enough to be cut off, and
+    /// whose later rounds take `next`.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn delegated_shell_turns(next: impl IntoIterator<Item = Vec<MockStreamEvent>>) -> MockModel {
+        let first = [
+            vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "wait it out", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": "sleep 5", "timeoutSecs": 30})), MockStreamEvent::final_response_with_default_usage()],
+        ];
+        MockModel::from_stream_turns(first.into_iter().chain(next))
+    }
+
+    /// How a delegated step's running shell is cut off
+    /// (`cut_off_a_delegated_shell`).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cut {
+        /// The owner pauses the Work.
+        Pause,
+        /// The daemon stops (`WorkDriver::stop`, as `miumiu service stop`
+        /// does).
+        Stop,
+    }
+
+    /// What a coding Work's first round leaves once its delegated step's
+    /// shell was cut off (`cut_off_a_delegated_shell`).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    struct CutOff {
+        id: WorkId,
+        driver: Arc<WorkDriver>,
+        /// The driver's sessions, whose harness the step's agent call ran
+        /// through (it binds once, so they stay alive with the test).
+        sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
+        ledger: crate::harness::ledger::AttemptLedger,
+        /// The step's agent call.
+        call: miumiu_contracts::harness::ChildCall,
+        /// The decision the step's graph waits for.
+        decision: crate::work::ChildDecision,
+    }
+
+    /// `cut_off_work` over a new coding Work on a host whose graphs' model
+    /// calls reach `inner` (`graph_host`).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    async fn cut_off_a_delegated_shell<M>(f: &mut Fixture, inner: MockModel, model: M, cut: Cut) -> CutOff
+    where
+        M: ModelClient + Clone + 'static,
+    {
+        let rt = graph_host(f, inner);
+        let id = rt.create(crate::features::standard_snapshot(), graph_request(f, Some(true), Default::default())).unwrap().work_id;
+        cut_off_work(f, id, model, cut).await
+    }
+
+    /// Starts a driver over the coding Work `id` on `f`, whose rounds' model
+    /// calls reach `model`, and once its first round's delegated step runs
+    /// its shell (`delegated_shell_turns`), cuts it off by `cut`. Waits until
+    /// the round settles and checks what it leaves: the stop ends the shell,
+    /// so the step is in doubt; its attempt awaits reconciliation in the
+    /// Work's checkout, its node and graph are effect-unknown, and the Work
+    /// asks nothing.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    async fn cut_off_work<M>(f: &Fixture, id: WorkId, model: M, cut: Cut) -> CutOff
+    where
+        M: ModelClient + Clone + 'static,
+    {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::{GraphRunStatus, GraphSuspensionReason, NodeExecutionStatus}, GraphStore};
+        let rt = runtime(f);
+        let cycle = rt.store.work(id).unwrap().cycle_no;
+        let (ledger, registry) = (super::execution_tests::ledger(f), Arc::new(ToolRegistry::new()));
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
+        let runs = Arc::new(RunEngine::new(f.runtime.clone()));
+        let driver = WorkDriver::start_with_limits(1, true, rt.clone(), runs, sessions.clone(), registry, sessions.harness().clone()).await.unwrap();
+        let store = GraphStore::new(f.runtime.clone());
+        // The step's shell runs once the Work marks its cycle as written
+        // outside its tools, just before the command starts: the shell's
+        // intent alone is recorded before the checks a stop fails with no
+        // effect.
+        let running = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let Some(graph) = store.work_children(id, cycle).unwrap().pop() else { continue };
+                let Some(call) = store.list_node_executions(&graph.run_id).unwrap().pop().and_then(|e| e.value.child) else { continue };
+                if rt.store.has_external_write(id, cycle).unwrap() {
+                    return call;
+                }
+            }
+        };
+        let call = tokio::time::timeout(Duration::from_secs(30), running).await.expect("the step's shell runs");
+        let view = match cut {
+            Cut::Pause => {
+                f.command(id, WorkUserAction::Pause).unwrap();
+                wait_for(f, id, WorkPhase::Paused).await
+            }
+            Cut::Stop => {
+                driver.stop(Duration::from_secs(20)).await.unwrap();
+                f.view(id)
+            }
+        };
+        assert!(view.active_run.is_none(), "{cut:?}: the round settled: {view:?}");
+        let expected: &[RecoveryReason] = if cut == Cut::Pause { &[] } else { &[RecoveryReason::AwaitingResume] };
+        assert!(expected.iter().all(|r| view.recovery.contains(r)) && !view.recovery.contains(&RecoveryReason::UnknownEffects), "{cut:?}: {:?}", view.recovery);
+        assert!(view.attention.is_none(), "{cut:?}: the Work asks nothing: {view:?}");
+        let graph = store.work_children(id, cycle).unwrap().remove(0);
+        let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
+        assert_eq!((graph.status, execution.status, execution.child.as_ref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some(&call)), "{cut:?}");
+        let child = ledger.current(&call.run).unwrap().unwrap();
+        assert_eq!((child.phase, child.pending_actions.len()), (AttemptPhase::NeedsReconciliation, 1), "{cut:?}: {:?}", child.pending_actions);
+        let checkout = rt.environment(id).unwrap().expect("the Work's checkout").directory.canonicalize().unwrap();
+        assert_eq!(child.scope.workspace.as_deref(), Some(checkout.as_path()), "{cut:?}: the step's attempt holds the checkout");
+        let decision = crate::work::ChildDecision {
+            run_id: graph.run_id.clone(),
+            plan_revision: graph.active_plan_revision,
+            execution_id: execution.execution_id.clone(),
+            reason: GraphSuspensionReason::EffectUnknown,
+        };
+        CutOff { id, driver, sessions, ledger, call, decision }
+    }
+
+    /// The ledger of the next start, which recovers the stores, graphs
+    /// included, before Work starts.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    async fn next_start(f: &Fixture) -> crate::harness::ledger::AttemptLedger {
+        use crate::runtime::graph::{GraphEngine, GraphStore, RuntimeGraphExecutor};
+        let (ledger, runs) = (super::execution_tests::ledger(f), RunEngine::new(f.runtime.clone()));
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        crate::composition::bundle::recover_executions(&ledger, &runs, &context).await.unwrap();
+        let executor = RuntimeGraphExecutor::new(
+            Arc::new(ToolRegistry::new()), super::execution_tests::router(MockModel::default()), crate::features::FeatureScopeId::GLOBAL,
+            Arc::new(crate::features::standard_snapshot()), String::new(), Default::default(),
+        );
+        let calls = crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs };
+        GraphEngine::new(GraphStore::new(f.runtime.clone()), Arc::new(executor)).recover_incomplete(&calls).await.unwrap();
+        ledger
+    }
+
+    /// The question `number` of the Work `id`.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn question(f: &Fixture, id: WorkId, number: u64) -> Attention {
+        let WorkQueryResult::Attention(page) = runtime(f).query(WorkQuery::Attention { work_id: id, after: number - 1, limit: 1 }).unwrap() else { panic!() };
+        page.items[0].clone()
+    }
+
+    /// The owner's command `action` to the Work `id`, saying `text`, as the
+    /// daemon takes it (which wakes the driver).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn owner_command(f: &Fixture, id: WorkId, action: WorkUserAction, text: &str) {
+        let request = WorkCommandRequest { operation_id: OperationId::new(), expected_revision: f.view(id).revision, text: text.into(), action };
+        runtime(f).command(crate::features::standard_snapshot(), id, request).unwrap();
+    }
+
+    /// The owner answers the question `asked` with `text`.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn answer(f: &Fixture, id: WorkId, asked: &Attention, text: &str) {
+        owner_command(f, id, WorkUserAction::Answer { attention: asked.id, expected_attention_revision: asked.revision }, text);
+    }
+
+    /// Checks that the Work `id` asks, with no recovery pending, the
+    /// question of the delegated step `held` cut off, and returns it.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    async fn asked_about_the_step(f: &Fixture, held: &CutOff) -> Attention {
+        let view = wait_for(f, held.id, WorkPhase::NeedsAnswer).await;
+        assert!(view.recovery.is_empty(), "{:?}", view.recovery);
+        let asked = question(f, held.id, view.attention.unwrap());
+        assert_eq!(asked.child.as_ref(), Some(&held.decision));
+        assert_eq!(asked.choices, ["确认已发生", "确认未发生"]);
+        assert!(asked.question.contains("这一步的尝试若还在等核对，回答也会了结它"), "{}", asked.question);
+        let child = held.ledger.current(&held.call.run).unwrap().unwrap();
+        assert_eq!(child.phase, crate::harness::ledger::AttemptPhase::NeedsReconciliation, "nothing closes the step before the answer");
+        asked
+    }
+
+    /// Checks that the attempt of the delegated step `held` cut off was
+    /// closed on the owner's answer: `Interrupted`, by `work`.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn released_by_work(held: &CutOff) {
+        let released = held.ledger.current(&held.call.run).unwrap().unwrap();
+        let note = released.report.as_ref().and_then(|r| r.reconciliation.as_ref()).expect("the step's attempt was reconciled");
+        assert_eq!((released.phase, note.actor.as_str()), (crate::harness::ledger::AttemptPhase::Interrupted, "work"));
+    }
+
+    /// A coding Work's round delegates a step whose shell is running when
+    /// the owner pauses the Work, or when the daemon stops normally
+    /// (`WorkDriver::stop`) and starts again. The stop ends the shell, so
+    /// the step is in doubt: its attempt awaits reconciliation, holding the
+    /// checkout, and its graph waits for the owner's decision. The round's
+    /// question about it is held, as any report of a round a pause or stop
+    /// cut off is (`FinishRound`). Once the owner resumes the Work, the
+    /// driver asks that question before any round opens; the owner answers,
+    /// which closes the step's attempt (actor `work`), and the next round
+    /// runs. Before, every round was refused (`workspace_busy`) before its
+    /// model call, so its graph was never resumed and nothing asked.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_delegated_step_cut_off_by_a_pause_or_stop_is_asked_about_once_resumed() {
+        for cut in [Cut::Pause, Cut::Stop] {
+            let mut f = Fixture::new();
+            // The round after the answer takes the Work's instruction and
+            // the answer, and asks a question of its own.
+            let model = delegated_shell_turns([decision_turn(vec![1, 2])]);
+            let held = cut_off_a_delegated_shell(&mut f, model.clone(), model.clone(), cut).await;
+            let id = held.id;
+            let driver = match cut {
+                Cut::Pause => held.driver.clone(),
+                Cut::Stop => restart_driver(&f, true, &next_start(&f).await, model.clone()).await,
+            };
+            assert_eq!(model.request_count(), 2, "{cut:?}: the round and its step");
+
+            owner_command(&f, id, WorkUserAction::Resume, "resume");
+            let asked = asked_about_the_step(&f, &held).await;
+            assert_eq!(model.request_count(), 2, "{cut:?}: asked before any round");
+
+            // The owner answers; the step's attempt is released, and the next
+            // round runs, asking nothing more about the step.
+            answer(&f, id, &asked, "确认未发生");
+            let next = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+            assert!(next.recovery.is_empty(), "{cut:?}: {:?}", next.recovery);
+            assert_eq!(model.request_count(), 3, "{cut:?}: the next round ran");
+            assert_eq!(question(&f, id, next.attention.unwrap()).child, None, "{cut:?}: the round's own question");
+            released_by_work(&held);
+            driver.stop(Duration::from_secs(5)).await.unwrap();
+            drop(held);
+        }
+    }
+
+    /// A revision supersedes the Work's question about a delegated step in
+    /// doubt, but not the doubt: the graph still waits, and the step's
+    /// attempt still holds the checkout. So before the next round the
+    /// driver asks again, under the new revision, and the owner's answer
+    /// closes the step's attempt; the next round then runs. Before, the
+    /// round was refused (`workspace_busy`) and only the CLI could close
+    /// the step's attempt.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_revision_before_the_answer_asks_about_the_step_again() {
+        let mut f = Fixture::new();
+        // The round after the answer takes the Work's instruction, the
+        // revision's and the answer.
+        let model = delegated_shell_turns([decision_turn(vec![1, 2, 3])]);
+        let held = cut_off_a_delegated_shell(&mut f, model.clone(), model.clone(), Cut::Pause).await;
+        let id = held.id;
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        let first = asked_about_the_step(&f, &held).await;
+
+        let mut spec = create_request(&f).spec;
+        spec.directories.clear();
+        spec.coding = Some(CodingProject { repository: f.dir.path().canonicalize().unwrap().join("sample"), base: "HEAD".into(), shell: true });
+        spec.goal = "Compare the supplied source again".into();
+        owner_command(&f, id, WorkUserAction::Revise { spec }, "revise the goal");
+        assert_eq!(question(&f, id, first.id).status, AttentionStatus::Superseded);
+        let again = asked_about_the_step(&f, &held).await;
+        assert!(again.id > first.id && again.spec_revision > first.spec_revision, "{again:?}");
+        assert_eq!(model.request_count(), 2, "asked again before any round");
+
+        answer(&f, id, &again, "确认已发生");
+        let next = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+        assert!(next.recovery.is_empty(), "{:?}", next.recovery);
+        assert_eq!(model.request_count(), 3, "the next round ran");
+        assert_eq!(question(&f, id, next.attention.unwrap()).child, None, "the round's own question");
+        released_by_work(&held);
+        held.driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The question the driver asks before a round reaches the Work's
+    /// topic, as a question a settled slot posts does: the topic's pending
+    /// attention names the Work.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_question_asked_before_a_round_reaches_the_works_topic() {
+        use crate::daemon::testing::human_turn_with_topic;
+        use crate::work::intake::{IntakeAction, IntakeItem, IntakeOutcome, IntakeProposal, WorkIntake};
+        use miumiu_contracts::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+        use miumiu_contracts::topic::TopicRouteSource;
+        let mut f = Fixture::new();
+        let model = delegated_shell_turns([]);
+        let rt = graph_host(&mut f, model.clone());
+        let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
+        let topics = crate::runtime::topic::TopicRegistry::new(f.runtime.shared_state());
+        context.attach_topics(topics.clone());
+        let topic = topics.create_topic("front", "Wait it out".into(), None, None, TopicRouteSource::ColdStart).unwrap();
+        let intake = WorkIntake::new(rt.clone(), context.clone());
+        // Created in the topic from a chat attempt that runs commands
+        // unasked, the only one that may grant a Work its shell.
+        let request = graph_request(&f, Some(true), Default::default());
+        let repository = request.spec.coding.as_ref().unwrap().repository.clone();
+        let human = human_turn_with_topic(&context, "front", Some(topic.topic_id), &format!("Wait it out in `{}`", repository.display()), &crate::features::standard_snapshot(), crate::features::FeatureScopeId::GLOBAL).await;
+        let item = IntakeItem {
+            basis: "The human explicitly asked to wait it out".into(),
+            action: IntakeAction::Create { spec: request.spec, related_work: None, related_artifacts: vec![] },
+            work_id: None,
+            expected_revision: None,
+        };
+        let unasked = EffectiveMode { runtime: RuntimeMode::FullAccess, interaction: InteractionMode::Default, requested: Some(RuntimeMode::FullAccess), fallback: false };
+        let created = intake.submit_from(human.turn.user_turn().unwrap(), IntakeProposal { items: vec![item] }, Some(unasked)).await.unwrap();
+        let IntakeOutcome::Succeeded { receipt, .. } = &created[0] else { panic!("{created:?}") };
+        let id = receipt.work_id;
+        drop(human);
+
+        let held = cut_off_work(&f, id, model, Cut::Pause).await;
+        held.driver.attach_intake(intake.clone()).await;
+        let pending = || topics.get_topic("front", topic.topic_id).unwrap().unwrap().pending_attention;
+        assert_eq!(pending(), None, "the paused Work asks nothing");
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        asked_about_the_step(&f, &held).await;
+        let heard = async {
+            loop {
+                if let Some(attention) = pending() {
+                    return attention;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let attention = tokio::time::timeout(Duration::from_secs(5), heard).await.expect("the topic hears of the question");
+        assert_eq!(attention.work_id, Some(id));
+        assert!(attention.prompt.contains("效果未知"), "{}", attention.prompt);
+        held.driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// The driver asks before a round only about a step whose own attempt
+    /// still awaits reconciliation: once the owner reconciled the step's
+    /// attempt before resuming the Work (in the Work's session, or with
+    /// `miumiu harness … reconcile`), nothing holds the checkout, so the
+    /// next round opens with no question asked, and the owner's record
+    /// stands. The graph still waits for its decision; a round that resumes
+    /// it asks, as it did before.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_step_whose_attempt_the_owner_settled_is_not_asked_about_before_the_round() {
+        use crate::harness::ledger::{AttemptPhase, ControlAction, ControlCommand};
+        let mut f = Fixture::new();
+        let inner = delegated_shell_turns([]);
+        let model = gated(inner.clone());
+        model.release.add_permits(2);
+        let held = cut_off_a_delegated_shell(&mut f, inner, model.clone(), Cut::Pause).await;
+        let child = held.ledger.current(&held.call.run).unwrap().unwrap();
+        let action = ControlAction::Reconcile { outcome: AttemptPhase::Failed, evidence: "the wait changed nothing".into(), actor: "owner".into() };
+        let command = ControlCommand { command_id: "reconcile-step".into(), control_revision: child.control_revision, action };
+        held.sessions.harness().control(&child.key, &command).await.unwrap();
+
+        owner_command(&f, held.id, WorkUserAction::Resume, "resume");
+        let next_round = async {
+            while model.calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), next_round).await.expect("the next round opens");
+        let view = f.view(held.id);
+        assert!(view.attention.is_none() && view.recovery.is_empty(), "{view:?}");
+        let settled = held.ledger.current(&held.call.run).unwrap().unwrap();
+        let note = settled.report.as_ref().and_then(|r| r.reconciliation.as_ref()).expect("the owner's reconciliation");
+        assert_eq!((settled.phase, note.actor.as_str()), (AttemptPhase::Failed, "owner"));
+        release_and_stop(&model, &held.driver).await;
+    }
 }

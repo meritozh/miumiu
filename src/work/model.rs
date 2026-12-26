@@ -104,6 +104,14 @@ pub(crate) enum InternalAction {
     RequireRecovery {
         reason: RecoveryReason,
     },
+    /// Asks the owner, before the next round, for the decision `child`
+    /// that one of the Work's graphs waits for and no question of the Work
+    /// carries (`WorkDriver::ask_steps_in_doubt`).
+    AskChildDecision {
+        child: ChildDecision,
+        question: String,
+        choices: Vec<String>,
+    },
 }
 
 #[cfg_attr(not(feature = "feature-work"), allow(dead_code))]

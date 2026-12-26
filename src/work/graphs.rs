@@ -786,6 +786,52 @@ impl WorkRuntime {
             .get_node_execution(&step.decision.run_id, &step.decision.execution_id)?
             .and_then(|stored| stored.value.child))
     }
+
+    /// The delegated steps in doubt that the graphs of `work`'s cycle wait
+    /// on: each graph not ended whose decision is whether a step that made
+    /// an agent call happened.
+    pub(super) fn steps_in_doubt(&self, work: &WorkState) -> anyhow::Result<Vec<StepInDoubt>> {
+        let store = GraphStore::new(self.runtime.clone());
+        let mut steps = Vec::new();
+        for graph in self.active_children(work.work_id, work.cycle_no)? {
+            let Some(decision) = pending_decision(&graph).filter(|d| d.reason == GraphSuspensionReason::EffectUnknown) else {
+                continue;
+            };
+            let Some(call) = store.get_node_execution(&decision.run_id, &decision.execution_id)?.and_then(|stored| stored.value.child) else {
+                continue;
+            };
+            let (question, choices) = self.child_question(&graph, &decision)?;
+            steps.push(StepInDoubt { decision, call, question, choices });
+        }
+        Ok(steps)
+    }
+
+    /// Makes the question of the delegated `step` in doubt the question of
+    /// the Work `work`, as it stood when read: it waits for its owner's
+    /// answer before any round. Fails with a revision conflict when the
+    /// Work changed since.
+    pub(super) fn ask_step(&self, work: &WorkState, step: StepInDoubt) -> WorkResult<WorkReceipt> {
+        let decision = &step.decision;
+        self.internal(
+            work.work_id,
+            work.revision,
+            super::context::operation(&format!("ask/{}/{}/{}", decision.run_id, decision.execution_id, work.revision)),
+            InternalAction::AskChildDecision { child: step.decision, question: step.question, choices: step.choices },
+        )
+    }
+}
+
+/// A delegated step of one of a Work's graphs whose effect is in doubt,
+/// which the graph waits on (`WorkRuntime::steps_in_doubt`).
+pub(super) struct StepInDoubt {
+    /// The decision the graph waits for.
+    pub(super) decision: ChildDecision,
+    /// The agent call the step made, whose attempt may still await
+    /// reconciliation.
+    pub(super) call: miumiu_contracts::harness::ChildCall,
+    /// What asks the owner about it (`child_question`).
+    question: String,
+    choices: Vec<String>,
 }
 
 pub(super) fn read_decision(
