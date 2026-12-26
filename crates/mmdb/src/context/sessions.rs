@@ -243,7 +243,7 @@ impl ContextStore<'_> {
             start.extend_from_slice(&cursor.history_after.to_be_bytes());
             cursor.history_done = true;
             for entry in self.parts.meta.range(start.clone()..) {
-                let (order, reference) = entry?;
+                let (order, reference) = entry.into_inner()?;
                 if !order.starts_with(&prefix) {
                     break;
                 }
@@ -274,7 +274,7 @@ impl ContextStore<'_> {
                 .meta
                 .prefix(meta_key(TAG_SESSION_CHECKPOINT, &session_key(owner, session)))
             {
-                let (index, reference) = entry?;
+                let (index, reference) = entry.into_inner()?;
                 if budget == 0 {
                     done = false;
                     break;
@@ -302,7 +302,7 @@ impl ContextStore<'_> {
         let prefix = meta_key(TAG_SESSION_SWEEP, &owner_key(&self.access.owner));
         let mut sessions = Vec::new();
         for entry in self.parts.meta.prefix(prefix.clone()) {
-            let (key, _) = entry?;
+            let key = entry.key()?;
             let corrupt = || ContextError::Corrupt("invalid sweep cursor key".into());
             let tail = key.get(prefix.len()..).ok_or_else(corrupt)?;
             let length = tail.get(..4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes).ok_or_else(corrupt)?;
@@ -317,7 +317,7 @@ impl ContextStore<'_> {
     /// Erases the text a purged session's history record carries outside its
     /// payload: the error a turn closed with, in every revision of the record
     /// and in the turn's summary.
-    fn scrub_headers(&self, batch: &mut fjall::Batch, session: &str, record: &ContextRef) -> ContextResult<()> {
+    fn scrub_headers(&self, batch: &mut fjall::OwnedWriteBatch, session: &str, record: &ContextRef) -> ContextResult<()> {
         let Some(head) = self.db.records.head(table_key(record))? else {
             return Ok(());
         };
@@ -346,9 +346,9 @@ impl ContextStore<'_> {
     }
 
     /// Deletes every payload revision of one record.
-    pub(crate) fn delete_payloads(&self, batch: &mut fjall::Batch, record: &ContextRef) -> ContextResult<()> {
+    pub(crate) fn delete_payloads(&self, batch: &mut fjall::OwnedWriteBatch, record: &ContextRef) -> ContextResult<()> {
         for entry in self.db.records.payloads.prefix(table_key(record).into_bytes()) {
-            batch.remove(&self.db.records.payloads, entry?.0);
+            batch.remove(&self.db.records.payloads, entry.key()?);
         }
         Ok(())
     }

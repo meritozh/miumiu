@@ -1,6 +1,6 @@
 use crate::database::{open_partition, DatabaseError, Result};
 use crate::{RecordState, Scope};
-use fjall::{Batch, Keyspace, PartitionHandle};
+use fjall::{Keyspace, OwnedWriteBatch};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -41,13 +41,13 @@ pub(crate) struct Head {
 }
 
 pub(crate) struct RecordTable {
-    revisions: PartitionHandle,
-    pub(crate) heads: PartitionHandle,
-    pub(crate) payloads: PartitionHandle,
+    revisions: Keyspace,
+    pub(crate) heads: Keyspace,
+    pub(crate) payloads: Keyspace,
 }
 
 impl RecordTable {
-    pub(crate) fn open(keyspace: &Keyspace) -> Result<Self> {
+    pub(crate) fn open(keyspace: &fjall::Database) -> Result<Self> {
         Ok(Self {
             revisions: open_partition(keyspace, "record_revisions_v1")?,
             heads: open_partition(keyspace, "record_heads_v1")?,
@@ -69,7 +69,7 @@ impl RecordTable {
 
     pub(crate) fn write<T: Serialize>(
         &self,
-        batch: &mut Batch,
+        batch: &mut OwnedWriteBatch,
         key: RecordKey,
         revision: u64,
         value: &T,
@@ -89,7 +89,7 @@ impl RecordTable {
 
     fn read<T: DeserializeOwned>(
         &self,
-        partition: &PartitionHandle,
+        partition: &Keyspace,
         key: Vec<u8>,
     ) -> Result<Option<T>> {
         partition

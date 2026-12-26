@@ -6,14 +6,14 @@ use crate::store_format::{
     require_managed_store, StoreEraId, StoreFormatError, StoreLease, StoreManifest,
 };
 use crate::EraId;
-use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
+use fjall::{KeyspaceCreateOptions, PersistMode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
 use ulid::Ulid;
 
 /// The on-disk format of the context database.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v5";
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v6";
 
 /// The database era and digest key, kept in `context_meta_v1`.
 pub(crate) const DATABASE_METADATA_KEY: [u8; 1] = [TAG_DATABASE_METADATA];
@@ -88,7 +88,7 @@ impl Database {
         let era_ulid = outer_store_era_id.parse::<Ulid>().map_err(|error| {
             DatabaseError::Corrupt(format!("outer store era is not a ULID: {error}"))
         })?;
-        let keyspace = Config::new(managed.canonical_root())
+        let keyspace = fjall::Database::builder(managed.canonical_root())
             .open()
             .map_err(|error| DatabaseError::Storage(error.to_string()))?;
         let context = ContextPartitions::open(&keyspace)?;
@@ -125,7 +125,7 @@ impl Database {
 }
 
 pub(crate) struct Storage {
-    pub(crate) keyspace: Keyspace,
+    pub(crate) keyspace: fjall::Database,
     pub(crate) context: ContextPartitions,
     pub(crate) records: RecordTable,
     pub(crate) search: SearchIndex,
@@ -136,7 +136,7 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
-    pub(crate) fn durable_batch(&self) -> fjall::Batch {
+    pub(crate) fn durable_batch(&self) -> fjall::OwnedWriteBatch {
         self.keyspace.batch().durability(Some(PersistMode::SyncAll))
     }
 }
@@ -146,8 +146,8 @@ fn storage_error(error: fjall::Error) -> DatabaseError {
 }
 
 fn load_or_create_metadata(
-    keyspace: &Keyspace,
-    meta: &PartitionHandle,
+    keyspace: &fjall::Database,
+    meta: &fjall::Keyspace,
     outer_store_era_id: &str,
     allow_initialization: bool,
 ) -> Result<DatabaseMetadata> {
@@ -188,9 +188,9 @@ fn root_contains_only_outer_manifest(root: &Path) -> Result<bool> {
     )
 }
 
-pub(crate) fn open_partition(keyspace: &Keyspace, name: &str) -> Result<PartitionHandle> {
+pub(crate) fn open_partition(keyspace: &fjall::Database, name: &str) -> Result<fjall::Keyspace> {
     keyspace
-        .open_partition(name, PartitionCreateOptions::default())
+        .keyspace(name, KeyspaceCreateOptions::default)
         .map_err(|error| DatabaseError::Storage(error.to_string()))
 }
 
@@ -255,7 +255,7 @@ mod tests {
                 .append_history(OperationId::new(), input, b"metadata".as_slice())
                 .unwrap();
         }
-        let ks = Config::new(&root).open().unwrap();
+        let ks = fjall::Database::builder(&root).open().unwrap();
         let meta = open_partition(&ks, "context_meta_v1").unwrap();
         let foreign = DatabaseMetadata { store_era_id: Ulid::generate().to_string(), digest_key: [7; 32] };
         meta.insert(DATABASE_METADATA_KEY, serde_json::to_vec(&foreign).unwrap()).unwrap();
@@ -263,7 +263,7 @@ mod tests {
         drop((meta, ks));
         assert!(matches!(Database::open(&root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
 
-        let ks = Config::new(&root).open().unwrap();
+        let ks = fjall::Database::builder(&root).open().unwrap();
         let meta = open_partition(&ks, "context_meta_v1").unwrap();
         meta.remove(DATABASE_METADATA_KEY).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();

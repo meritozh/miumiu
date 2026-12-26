@@ -3,7 +3,7 @@ use crate::store_format::{
     inspect_store_root, require_managed_store, StoreFormatDescriptor, StoreFormatError, StoreLease,
     StoreRootState,
 };
-use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
+use fjall::{KeyspaceCreateOptions, PersistMode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,8 +65,8 @@ struct StoredValue {
 
 pub struct StateStore {
     tenant: u32,
-    keyspace: Keyspace,
-    partition: PartitionHandle,
+    keyspace: fjall::Database,
+    partition: fjall::Keyspace,
     write_lock: Mutex<()>,
     _lease: Option<StoreLease>,
 }
@@ -93,11 +93,11 @@ impl StateStore {
             Err(error) => return Err(Error::Io(error)),
         }
         let managed = require_managed_store(path, format.format_id()).map_err(fmt_err)?;
-        let keyspace = Config::new(managed.canonical_root())
+        let keyspace = fjall::Database::builder(managed.canonical_root())
             .open()
             .map_err(|e| Error::Storage(e.to_string()))?;
         let partition = keyspace
-            .open_partition(PART_STATE, PartitionCreateOptions::default())
+            .keyspace(PART_STATE, KeyspaceCreateOptions::default)
             .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(Self { tenant, keyspace, partition, write_lock: Mutex::new(()), _lease: Some(lease) })
     }
@@ -196,7 +196,7 @@ impl StateStore {
 
         let mut page = StatePage { entries: Vec::new(), next_after: None, examined: 0 };
         for item in self.partition.range(start..) {
-            let (key, value) = item.map_err(|e| Error::Storage(e.to_string()))?;
+            let (key, value) = item.into_inner().map_err(|e| Error::Storage(e.to_string()))?;
             if !key.starts_with(&storage_prefix) {
                 break;
             }

@@ -117,7 +117,7 @@ impl ContextStore<'_> {
         if state == RecordState::Purged {
             let prefix = table_key(&pin.record).into_bytes();
             for entry in self.db.records.payloads.prefix(prefix) {
-                batch.remove(&self.db.records.payloads, entry?.0);
+                batch.remove(&self.db.records.payloads, entry.key()?);
             }
         }
         self.commit_operation(

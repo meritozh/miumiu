@@ -437,7 +437,7 @@ impl ContextStore<'_> {
             .meta
             .prefix(prefix)
             .next()
-            .map(|entry| decode(&entry?.1))
+            .map(|entry| decode(&entry.value()?))
             .transpose()
     }
 
@@ -721,7 +721,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn invalidate_message(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
         history: &HistoryEntry,
     ) -> ContextResult<()> {
         let Some(id) = history_message_id(&history.kind) else {
@@ -870,7 +870,7 @@ impl ContextStore<'_> {
         start.extend_from_slice(&after_sequence.to_be_bytes());
         let mut entries = Vec::new();
         for entry in self.parts.meta.range(start.clone()..) {
-            let (key, reference) = entry?;
+            let (key, reference) = entry.into_inner()?;
             if !key.starts_with(&prefix) {
                 break;
             }

@@ -3,7 +3,7 @@ use crate::database::{open_partition, DatabaseError, Result};
 use crate::lexical::tokenize;
 use crate::record_table::RecordKey;
 use crate::Scope;
-use fjall::{Batch, Keyspace, PartitionHandle};
+use fjall::{Keyspace, OwnedWriteBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -45,13 +45,13 @@ struct Term {
 /// One lexical index for recallable records. An owner and scope are part of
 /// every stream prefix, so ineligible records cannot consume the query budget.
 pub(crate) struct SearchIndex {
-    postings: PartitionHandle,
-    documents: PartitionHandle,
+    postings: Keyspace,
+    documents: Keyspace,
     key: [u8; 32],
 }
 
 impl SearchIndex {
-    pub(crate) fn open(keyspace: &Keyspace, key: [u8; 32]) -> Result<Self> {
+    pub(crate) fn open(keyspace: &fjall::Database, key: [u8; 32]) -> Result<Self> {
         Ok(Self {
             postings: open_partition(keyspace, "memory_postings_v1")?,
             documents: open_partition(keyspace, "memory_documents_v1")?,
@@ -61,7 +61,7 @@ impl SearchIndex {
 
     pub(crate) fn replace(
         &self,
-        batch: &mut Batch,
+        batch: &mut OwnedWriteBatch,
         key: RecordKey,
         input: Option<IndexedText<'_>>,
     ) -> Result<()> {
@@ -129,7 +129,7 @@ impl SearchIndex {
                         matches.truncated = true;
                         return Ok(matches);
                     }
-                    let (_, value) = row.map_err(storage_error)?;
+                    let value = row.value().map_err(storage_error)?;
                     let record: RecordPin = serde_json::from_slice(&value)?;
                     matches.examined += 1;
                     let hit = matches.records.entry(record).or_default();
@@ -154,7 +154,7 @@ impl SearchIndex {
                 .prefix(term_prefix(stream, term))
                 .take(limit)
             {
-                row.map_err(storage_error)?;
+                row.key().map_err(storage_error)?;
                 count += 1;
             }
             sampled += count;

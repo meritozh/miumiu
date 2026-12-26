@@ -126,7 +126,7 @@ impl ContextStore<'_> {
         let mut seen: Option<(Vec<u8>, bool)> = None;
         'sessions: loop {
             for entry in self.parts.meta.range(start.clone()..) {
-                let (key, reference) = entry?;
+                let (key, reference) = entry.into_inner()?;
                 if !key.starts_with(&prefix) {
                     break 'sessions;
                 }

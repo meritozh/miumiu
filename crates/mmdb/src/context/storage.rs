@@ -107,7 +107,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> ContextResult<Vec<u8>> {
 }
 
 pub(crate) fn paginate_prefix<K, T>(
-    partition: &PartitionHandle,
+    partition: &Keyspace,
     prefix: &[u8],
     start: Vec<u8>,
     skip_start: bool,
@@ -122,7 +122,7 @@ pub(crate) fn paginate_prefix<K, T>(
     let mut items = Vec::new();
     let mut next = None;
     for (scanned, entry) in partition.range(start.clone()..).enumerate() {
-        let (key, value) = entry?;
+        let (key, value) = entry.into_inner()?;
         if !key.starts_with(prefix) {
             break;
         }
@@ -465,7 +465,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn commit_operation(
         &self,
-        mut batch: fjall::Batch,
+        mut batch: fjall::OwnedWriteBatch,
         operation: OperationId,
         digest: [u8; 32],
         receipt: WriteReceipt,
@@ -494,7 +494,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn put_header(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
         header: &RecordHeader,
     ) -> ContextResult<()> {
         let head = Head {
@@ -510,7 +510,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn write_chunk(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
         pin: &RecordPin,
         chunk: u64,
         bytes: &[u8],
@@ -521,7 +521,7 @@ impl ContextStore<'_> {
         batch.insert(&self.db.records.payloads, payload_key(pin, chunk), value);
     }
 
-    pub(crate) fn put_payload(&self, batch: &mut fjall::Batch, pin: &RecordPin, bytes: &[u8]) {
+    pub(crate) fn put_payload(&self, batch: &mut fjall::OwnedWriteBatch, pin: &RecordPin, bytes: &[u8]) {
         for (chunk, bytes) in bytes.chunks(PAYLOAD_CHUNK_BYTES).enumerate() {
             self.write_chunk(batch, pin, chunk as u64, bytes);
         }

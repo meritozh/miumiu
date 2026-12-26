@@ -28,7 +28,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn advance_availability_epoch(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
     ) -> ContextResult<u64> {
         let next = self
             .availability_epoch_locked()?
@@ -44,7 +44,7 @@ impl ContextStore<'_> {
 
     pub(crate) fn invalidate_checkpoint_payloads(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
         epoch: u64,
     ) -> ContextResult<()> {
         batch.insert(

@@ -20,7 +20,7 @@ pub use types::*;
 
 use crate::database::{self, open_partition, Storage};
 use crate::{Database, DatabaseError, OperationId};
-use fjall::{Keyspace, PartitionHandle};
+use fjall::Keyspace;
 
 pub const PAYLOAD_CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_PAYLOAD_PAGE_BYTES: usize = 1024 * 1024;
@@ -95,13 +95,13 @@ impl From<fjall::Error> for ContextError {
 pub type ContextResult<T> = Result<T, ContextError>;
 
 pub(crate) struct ContextPartitions {
-    pub(crate) meta: PartitionHandle,
+    pub(crate) meta: Keyspace,
     #[cfg(test)]
     pub(crate) fail_commit_ack: std::sync::atomic::AtomicBool,
 }
 
 impl ContextPartitions {
-    pub(crate) fn open(keyspace: &Keyspace) -> database::Result<Self> {
+    pub(crate) fn open(keyspace: &fjall::Database) -> database::Result<Self> {
         Ok(Self {
             meta: open_partition(keyspace, "context_meta_v1")?,
             #[cfg(test)]

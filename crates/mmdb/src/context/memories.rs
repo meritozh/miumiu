@@ -214,9 +214,9 @@ impl ContextStore<'_> {
 
     /// Purges, inside a session's tombstone batch, every memory any revision
     /// of which took a source from that session.
-    pub(crate) fn purge_session_memories(&self, batch: &mut fjall::Batch, session: &str) -> ContextResult<()> {
+    pub(crate) fn purge_session_memories(&self, batch: &mut fjall::OwnedWriteBatch, session: &str) -> ContextResult<()> {
         for entry in self.parts.meta.prefix(source_session_prefix(&self.access.owner, session)) {
-            let memory: ContextRef = decode(&entry?.1)?;
+            let memory: ContextRef = decode(&entry.value()?)?;
             let head = self.head_locked(&memory)?;
             if head.state != RecordState::Purged {
                 self.purge_memory_locked(batch, &head)?;
@@ -448,7 +448,7 @@ impl ContextStore<'_> {
     }
 
     /// Marks a memory purged in a new revision and erases what it said.
-    fn purge_memory_locked(&self, batch: &mut fjall::Batch, head: &RecordHeader) -> ContextResult<RecordPin> {
+    fn purge_memory_locked(&self, batch: &mut fjall::OwnedWriteBatch, head: &RecordHeader) -> ContextResult<RecordPin> {
         let class = match head.state {
             RecordState::Active => Some(self.memory_body_locked(head)?.class),
             _ => None,
@@ -462,7 +462,7 @@ impl ContextStore<'_> {
     /// listing and the lexical index. `class` is given while it is still listed.
     fn memory_tombstone(
         &self,
-        batch: &mut fjall::Batch,
+        batch: &mut fjall::OwnedWriteBatch,
         head: &RecordHeader,
         class: Option<MemoryClass>,
         state: RecordState,
