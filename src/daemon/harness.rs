@@ -534,7 +534,8 @@ async fn withdraw(
 ) -> Result<impl IntoResponse, ApiError> {
     use crate::harness::inbox::{self, Delivery};
     let state = runtime.store.shared_state();
-    let (input, text) = inbox::sent(&state, &session, &message).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "message not found"))?;
+    let sent = inbox::sent(&state, &session, &message).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "message not found"))?;
+    let input = &sent.receipt;
     let withdrawn = input.delivery == Delivery::Pending && inbox::withdraw(&state, &session, &input.request_id).map_err(internal)?;
     if withdrawn {
         // The input's own wait for its turn reads its session again and ends.
@@ -546,7 +547,7 @@ async fn withdraw(
         "sessionId": session,
         "messageId": message,
         "status": if withdrawn { "withdrawn" } else { "idle" },
-        "text": withdrawn.then_some(text),
+        "text": withdrawn.then(|| crate::llm::types::content_parts_text(&sent.canonical)),
     })))
 }
 

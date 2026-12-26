@@ -157,13 +157,21 @@ pub(crate) fn receipt(state: &StateStore, session: &str, id: &str) -> Result<Opt
     Ok(read(state, session, id)?.map(|(r, _)| r.receipt))
 }
 
-/// The input `id` of `session` as its sender sent it: its receipt and the
-/// text it carries; `None` when the session has no such input. Withdrawing
-/// an input, and the end of the turn it started, clear its text.
-pub(crate) fn sent(state: &StateStore, session: &str, id: &str) -> Result<Option<(InputReceipt, String)>> {
-    Ok(read(state, session, id)?.map(|(r, _)| {
-        let text = content_parts_text(&r.canonical);
-        (r.receipt, text)
+/// An input as its sender sent it (`sent`): the content it was enqueued
+/// with, as its sender laid it out.
+pub(crate) struct SentInput {
+    pub receipt: InputReceipt,
+    /// What the conversation records of it.
+    pub canonical: Vec<ChatContentPart>,
+}
+
+/// The input `id` of `session` as its sender sent it; `None` when the
+/// session has no such input. Withdrawing an input, and the end of the turn
+/// it started, clear its content.
+pub(crate) fn sent(state: &StateStore, session: &str, id: &str) -> Result<Option<SentInput>> {
+    Ok(read(state, session, id)?.map(|(r, _)| SentInput {
+        receipt: r.receipt,
+        canonical: r.canonical,
     }))
 }
 
