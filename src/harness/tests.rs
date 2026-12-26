@@ -2701,9 +2701,17 @@ async fn a_queued_message_withdrawn_while_its_session_cannot_be_read_ends_at_onc
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!waiting.is_finished(), "the message waits behind the open turn");
 
-    f.context.fail_next_open_runs(usize::MAX);
+    // Its waiter reads the session again and fails, at least once, before
+    // the withdrawal.
+    const FAILING: usize = 100;
+    f.context.fail_next_open_runs(FAILING);
     session.wake_input_waiters();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let failed_read = async {
+        while f.context.open_runs_failures_left() == FAILING {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), failed_read).await.expect("the waiter reads its session again");
     assert!(!waiting.is_finished(), "a failed read leaves the message its waiter");
     assert_eq!(session.cancel_input_request("req-next").unwrap(), "withdrawn");
     let ended = tokio::time::timeout(Duration::from_secs(5), waiting).await.expect("the withdrawal ends the wait at once");
@@ -3594,6 +3602,39 @@ async fn an_owner_who_stops_waiting_keeps_an_answer_whose_close_failed() {
     assert_eq!(run_record(&f, &run), (RunStatus::Completed, None));
     assert!(restarted.ledger().pending_projections().unwrap().is_empty());
     assert_eq!(unprojectable_notices(&f.context, "closed-late").await, 0);
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), None);
+}
+
+/// An owner who stops waiting for an answer that the stop's own try saves
+/// gets the error when the turn's close then fails, and fails again when
+/// tried once more: the turn stays open, nothing is given up, the run keeps
+/// its answer, and the hold stays projecting, its close the retry's, which
+/// the owner may still hurry. Stopping again closes the turn, saved.
+#[tokio::test]
+async fn an_owner_whose_stop_cannot_close_a_saved_answers_turn_may_stop_again() {
+    use super::StoppedWaiting;
+    use crate::runtime::conversation::ConversationStatus;
+    use crate::runtime::run::RunStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::Instant;
+    let (fake, f, attempt, record) = unprojected_review("closed-later").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    put_back_run_record(&f, &run, record);
+    // The try's own close fails, and so does the close tried again.
+    f.context.fail_next_closes(2);
+
+    restarted.stop_waiting(&key, str::to_owned).await.expect_err("the turn could not be closed");
+    assert_eq!(turn_end_of(&f.context, "closed-later", &run).await, None, "the turn stays open");
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty(), "the answer was saved");
+    assert_eq!(run_record(&f, &run), (RunStatus::Completed, None));
+    assert!(restarted.hurry_held_projection(&key, Instant::now()), "its close is still held");
+    assert!(!restarted.awaited_projection(&run).expect("named once hurried").abandoning, "nothing is being given up");
+
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), Some(StoppedWaiting::Saved));
+    assert_eq!(turn_end_of(&f.context, "closed-later", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "closed-later").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert_eq!(unprojectable_notices(&f.context, "closed-later").await, 0);
     assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), None);
 }
 

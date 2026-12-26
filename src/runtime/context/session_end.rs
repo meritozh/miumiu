@@ -52,6 +52,13 @@ impl ContextCoordinator {
         self.failing_open_runs.store(reads, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// How many of the reads `fail_next_open_runs` set to fail are still to
+    /// fail.
+    #[cfg(test)]
+    pub(crate) fn open_runs_failures_left(&self) -> usize {
+        self.failing_open_runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether this read of a session's open turns is to fail
     /// (`fail_next_open_runs`).
     #[cfg(test)]
