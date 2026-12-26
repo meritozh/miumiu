@@ -1,5 +1,5 @@
 use crate::context::RecordPin;
-use crate::database::{open_partition, DatabaseError, Result};
+use crate::database::{open_keyspace, DatabaseError, Result};
 use crate::lexical::tokenize;
 use crate::record_table::RecordKey;
 use crate::Scope;
@@ -51,10 +51,10 @@ pub(crate) struct SearchIndex {
 }
 
 impl SearchIndex {
-    pub(crate) fn open(keyspace: &fjall::Database, key: [u8; 32]) -> Result<Self> {
+    pub(crate) fn open(engine: &fjall::Database, key: [u8; 32]) -> Result<Self> {
         Ok(Self {
-            postings: open_partition(keyspace, "memory_postings_v1")?,
-            documents: open_partition(keyspace, "memory_documents_v1")?,
+            postings: open_keyspace(engine, "memory_postings_v1")?,
+            documents: open_keyspace(engine, "memory_documents_v1")?,
             key,
         })
     }

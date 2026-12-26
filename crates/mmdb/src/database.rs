@@ -1,5 +1,5 @@
 use crate::context::storage::TAG_DATABASE_METADATA;
-use crate::context::ContextPartitions;
+use crate::context::ContextKeyspaces;
 use crate::record_table::RecordTable;
 use crate::search_index::SearchIndex;
 use crate::store_format::{
@@ -88,12 +88,12 @@ impl Database {
         let era_ulid = outer_store_era_id.parse::<Ulid>().map_err(|error| {
             DatabaseError::Corrupt(format!("outer store era is not a ULID: {error}"))
         })?;
-        let keyspace = fjall::Database::builder(managed.canonical_root())
+        let engine = fjall::Database::builder(managed.canonical_root())
             .open()
             .map_err(|error| DatabaseError::Storage(error.to_string()))?;
-        let context = ContextPartitions::open(&keyspace)?;
+        let context = ContextKeyspaces::open(&engine)?;
         let metadata = load_or_create_metadata(
-            &keyspace,
+            &engine,
             &context.meta,
             &outer_store_era_id,
             allow_metadata_initialization,
@@ -104,10 +104,10 @@ impl Database {
                 metadata.store_era_id
             )));
         }
-        let records = RecordTable::open(&keyspace)?;
-        let search = SearchIndex::open(&keyspace, metadata.digest_key)?;
+        let records = RecordTable::open(&engine)?;
+        let search = SearchIndex::open(&engine, metadata.digest_key)?;
         let storage = Storage {
-            keyspace,
+            engine,
             context,
             records,
             search,
@@ -125,8 +125,8 @@ impl Database {
 }
 
 pub(crate) struct Storage {
-    pub(crate) keyspace: fjall::Database,
-    pub(crate) context: ContextPartitions,
+    pub(crate) engine: fjall::Database,
+    pub(crate) context: ContextKeyspaces,
     pub(crate) records: RecordTable,
     pub(crate) search: SearchIndex,
     pub(crate) era_id: EraId,
@@ -137,7 +137,7 @@ pub(crate) struct Storage {
 
 impl Storage {
     pub(crate) fn durable_batch(&self) -> fjall::OwnedWriteBatch {
-        self.keyspace.batch().durability(Some(PersistMode::SyncAll))
+        self.engine.batch().durability(Some(PersistMode::SyncAll))
     }
 }
 
@@ -146,7 +146,7 @@ fn storage_error(error: fjall::Error) -> DatabaseError {
 }
 
 fn load_or_create_metadata(
-    keyspace: &fjall::Database,
+    engine: &fjall::Database,
     meta: &fjall::Keyspace,
     outer_store_era_id: &str,
     allow_initialization: bool,
@@ -171,7 +171,7 @@ fn load_or_create_metadata(
         store_era_id: outer_store_era_id.to_owned(),
         digest_key,
     };
-    let mut batch = keyspace.batch().durability(Some(PersistMode::SyncAll));
+    let mut batch = engine.batch().durability(Some(PersistMode::SyncAll));
     batch.insert(meta, DATABASE_METADATA_KEY, serde_json::to_vec(&metadata)?);
     batch.commit().map_err(storage_error)?;
     Ok(metadata)
@@ -188,8 +188,8 @@ fn root_contains_only_outer_manifest(root: &Path) -> Result<bool> {
     )
 }
 
-pub(crate) fn open_partition(keyspace: &fjall::Database, name: &str) -> Result<fjall::Keyspace> {
-    keyspace
+pub(crate) fn open_keyspace(engine: &fjall::Database, name: &str) -> Result<fjall::Keyspace> {
+    engine
         .keyspace(name, KeyspaceCreateOptions::default)
         .map_err(|error| DatabaseError::Storage(error.to_string()))
 }
@@ -256,7 +256,7 @@ mod tests {
                 .unwrap();
         }
         let ks = fjall::Database::builder(&root).open().unwrap();
-        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        let meta = open_keyspace(&ks, "context_meta_v1").unwrap();
         let foreign = DatabaseMetadata { store_era_id: Ulid::generate().to_string(), digest_key: [7; 32] };
         meta.insert(DATABASE_METADATA_KEY, serde_json::to_vec(&foreign).unwrap()).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
@@ -264,7 +264,7 @@ mod tests {
         assert!(matches!(Database::open(&root), Err(DatabaseError::Corrupt(m)) if m.contains("database metadata era")));
 
         let ks = fjall::Database::builder(&root).open().unwrap();
-        let meta = open_partition(&ks, "context_meta_v1").unwrap();
+        let meta = open_keyspace(&ks, "context_meta_v1").unwrap();
         meta.remove(DATABASE_METADATA_KEY).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((meta, ks));

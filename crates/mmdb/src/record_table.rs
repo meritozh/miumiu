@@ -1,4 +1,4 @@
-use crate::database::{open_partition, DatabaseError, Result};
+use crate::database::{open_keyspace, DatabaseError, Result};
 use crate::{RecordState, Scope};
 use fjall::{Keyspace, OwnedWriteBatch};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -47,11 +47,11 @@ pub(crate) struct RecordTable {
 }
 
 impl RecordTable {
-    pub(crate) fn open(keyspace: &fjall::Database) -> Result<Self> {
+    pub(crate) fn open(engine: &fjall::Database) -> Result<Self> {
         Ok(Self {
-            revisions: open_partition(keyspace, "record_revisions_v1")?,
-            heads: open_partition(keyspace, "record_heads_v1")?,
-            payloads: open_partition(keyspace, "record_payloads_v1")?,
+            revisions: open_keyspace(engine, "record_revisions_v1")?,
+            heads: open_keyspace(engine, "record_heads_v1")?,
+            payloads: open_keyspace(engine, "record_payloads_v1")?,
         })
     }
 
@@ -89,10 +89,10 @@ impl RecordTable {
 
     fn read<T: DeserializeOwned>(
         &self,
-        partition: &Keyspace,
+        keyspace: &Keyspace,
         key: Vec<u8>,
     ) -> Result<Option<T>> {
-        partition
+        keyspace
             .get(key)
             .map_err(|error| DatabaseError::Storage(error.to_string()))?
             .map(|bytes| {

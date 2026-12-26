@@ -254,9 +254,9 @@ fn database_era_and_digest_key_live_in_context_meta_and_survive_reopen() {
     // Chunk checksums are keyed by the digest key, so the read proves it survived.
     assert_eq!(store.read_payload(&pin, 0, 64).unwrap().bytes, b"kept bytes");
     assert!(store.parts.meta.get(crate::database::DATABASE_METADATA_KEY).unwrap().is_some());
-    // The evidence-memory and ontology partitions are gone from the format.
+    // The evidence-memory and ontology keyspaces are gone from the format.
     for retired in ["memory_metadata_v1", "context_adjacency_v1", "artifact_snapshot_blobs_v1"] {
-        assert!(!store.db.keyspace.keyspace_exists(retired), "{retired}");
+        assert!(!store.db.engine.keyspace_exists(retired), "{retired}");
     }
 }
 

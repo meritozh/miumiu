@@ -107,7 +107,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> ContextResult<Vec<u8>> {
 }
 
 pub(crate) fn paginate_prefix<K, T>(
-    partition: &Keyspace,
+    keyspace: &Keyspace,
     prefix: &[u8],
     start: Vec<u8>,
     skip_start: bool,
@@ -121,7 +121,7 @@ pub(crate) fn paginate_prefix<K, T>(
     }
     let mut items = Vec::new();
     let mut next = None;
-    for (scanned, entry) in partition.range(start.clone()..).enumerate() {
+    for (scanned, entry) in keyspace.range(start.clone()..).enumerate() {
         let (key, value) = entry.into_inner()?;
         if !key.starts_with(prefix) {
             break;

@@ -18,7 +18,7 @@ mod tests;
 
 pub use types::*;
 
-use crate::database::{self, open_partition, Storage};
+use crate::database::{self, open_keyspace, Storage};
 use crate::{Database, DatabaseError, OperationId};
 use fjall::Keyspace;
 
@@ -94,16 +94,16 @@ impl From<fjall::Error> for ContextError {
 
 pub type ContextResult<T> = Result<T, ContextError>;
 
-pub(crate) struct ContextPartitions {
+pub(crate) struct ContextKeyspaces {
     pub(crate) meta: Keyspace,
     #[cfg(test)]
     pub(crate) fail_commit_ack: std::sync::atomic::AtomicBool,
 }
 
-impl ContextPartitions {
-    pub(crate) fn open(keyspace: &fjall::Database) -> database::Result<Self> {
+impl ContextKeyspaces {
+    pub(crate) fn open(engine: &fjall::Database) -> database::Result<Self> {
         Ok(Self {
-            meta: open_partition(keyspace, "context_meta_v1")?,
+            meta: open_keyspace(engine, "context_meta_v1")?,
             #[cfg(test)]
             fail_commit_ack: std::sync::atomic::AtomicBool::new(false),
         })
@@ -112,7 +112,7 @@ impl ContextPartitions {
 
 pub struct ContextStore<'a> {
     pub(crate) db: &'a Storage,
-    pub(crate) parts: &'a ContextPartitions,
+    pub(crate) parts: &'a ContextKeyspaces,
     pub(crate) access: ContextAccess,
 }
 

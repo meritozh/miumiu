@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::{fs, io};
 
-const PART_STATE: &str = "app_state_v1";
+const STATE_KEYSPACE: &str = "app_state_v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StateEntry {
@@ -37,7 +37,7 @@ pub enum StateMutation {
 }
 
 /// One state mutation together with its namespace.
-/// Committed as one fjall transaction across namespaces.
+/// Committed as one fjall write batch across namespaces.
 #[derive(Debug, Clone)]
 pub struct NamespacedStateMutation {
     namespace: String,
@@ -65,8 +65,8 @@ struct StoredValue {
 
 pub struct StateStore {
     tenant: u32,
-    keyspace: fjall::Database,
-    partition: fjall::Keyspace,
+    engine: fjall::Database,
+    keyspace: fjall::Keyspace,
     write_lock: Mutex<()>,
     _lease: Option<StoreLease>,
 }
@@ -93,13 +93,13 @@ impl StateStore {
             Err(error) => return Err(Error::Io(error)),
         }
         let managed = require_managed_store(path, format.format_id()).map_err(fmt_err)?;
-        let keyspace = fjall::Database::builder(managed.canonical_root())
+        let engine = fjall::Database::builder(managed.canonical_root())
             .open()
             .map_err(|e| Error::Storage(e.to_string()))?;
-        let partition = keyspace
-            .keyspace(PART_STATE, KeyspaceCreateOptions::default)
+        let keyspace = engine
+            .keyspace(STATE_KEYSPACE, KeyspaceCreateOptions::default)
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(Self { tenant, keyspace, partition, write_lock: Mutex::new(()), _lease: Some(lease) })
+        Ok(Self { tenant, engine, keyspace, write_lock: Mutex::new(()), _lease: Some(lease) })
     }
 
     pub fn get(&self, namespace: &str, key: impl AsRef<[u8]>) -> Result<Option<StateEntry>> {
@@ -140,7 +140,7 @@ impl StateStore {
 
     pub fn confirm_durable(&self) -> Result<()> {
         let _guard = self.write_lock.lock();
-        self.keyspace
+        self.engine
             .persist(PersistMode::SyncAll)
             .map_err(|e| Error::Storage(e.to_string()))
     }
@@ -195,7 +195,7 @@ impl StateStore {
         let start = after_storage.clone().unwrap_or_else(|| storage_prefix.clone());
 
         let mut page = StatePage { entries: Vec::new(), next_after: None, examined: 0 };
-        for item in self.partition.range(start..) {
+        for item in self.keyspace.range(start..) {
             let (key, value) = item.into_inner().map_err(|e| Error::Storage(e.to_string()))?;
             if !key.starts_with(&storage_prefix) {
                 break;
@@ -293,7 +293,7 @@ impl StateStore {
 
         let now = crate::now_ms();
         let mut last_revision = 0;
-        let mut batch = self.keyspace.batch().durability(Some(PersistMode::SyncAll));
+        let mut batch = self.engine.batch().durability(Some(PersistMode::SyncAll));
         for (storage_key, current, mutation) in prepared {
             let revision = current.map_or(1, |e| e.revision.saturating_add(1));
             last_revision = revision;
@@ -302,7 +302,7 @@ impl StateStore {
                 StateMutation::Delete { .. } => (Value::Null, true),
             };
             batch.insert(
-                &self.partition,
+                &self.keyspace,
                 storage_key,
                 serde_json::to_vec(&StoredValue { value, revision, updated_at_ms: now, deleted })?,
             );
@@ -312,7 +312,7 @@ impl StateStore {
     }
 
     fn get_stored(&self, key: &[u8]) -> Result<Option<StoredValue>> {
-        self.partition
+        self.keyspace
             .get(key)
             .map_err(|e| Error::Storage(e.to_string()))?
             .map(|value| serde_json::from_slice(&value).map_err(Into::into))
