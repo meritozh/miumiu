@@ -9,3 +9,12 @@ updates:
       # The nsh-* crates must match the nsh CLI pinned in mise.toml (`nsh check`
       # rewrites the native crate to the CLI's version); bump them together by hand.
       - dependency-name: "nsh-*"
+      # MiuMiu names sse-stream's types only to implement rmcp's HTTP client
+      # trait, so it must stay on the version rmcp itself depends on.
+      - dependency-name: "sse-stream"
+
+  # The actions CI uses (checkout, rust-cache, mise-action).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

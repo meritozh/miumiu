@@ -18,7 +18,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the Rust toolchain from rust-toolchain.toml
         run: rustup toolchain install
@@ -33,7 +33,7 @@ jobs:
         run: tools/verify-architecture.sh desktop minimal research
 
       # Installs the nsh CLI version pinned in mise.toml.
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@v5
 
       - name: Desktop app check and tests
         run: |
