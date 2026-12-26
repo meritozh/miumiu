@@ -385,7 +385,12 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 | 权限策略 | `src/harness/permission.rs:381` | builtin_gate | 更新模式映射 | 纯函数 |
 | 存储 | MMDB | — | — | 固定，不设存储 trait |
 
-Provider 包装已合并到 `ModelClient`，由 `src/llm/providers/mod.rs:108` 的表生成编译清单。原 AgentLoop 钩子已删除。接入步骤见[扩展指南](../architectures/extending.md)。
+Provider 统一通过 `ModelClient` 调用，`src/llm/providers/mod.rs:108` 的表生成 `COMPILED_PROVIDERS`。原 AgentLoop 钩子已删除。接入步骤见[扩展指南](../architectures/extending.md)。
+
+以下扩展仍涉及散弹式修改，后续要收拢：
+- 新增 provider 时，Minimal 和 Research 各自维护 `compiled_providers` 列表（`src/composition/bundle.rs:111-112`、`src/composition/bundle.rs:137-138`）。
+- 桌面端的 `fallback_setup_providers` 另存了一份 provider 元数据（`crates/miumiu-native/src/host.rs:298-309`）。
+- 调整 Work 工具时，`pin_work_read` 的白名单（`src/tools/registry.rs:134-145`）和交接时的报告权限检查（`src/harness/handoff.rs:156`）都写死了工具名。
 
 ## 3. 权限模型（参照 T3 Code）
 
