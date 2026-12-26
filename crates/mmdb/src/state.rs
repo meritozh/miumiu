@@ -116,11 +116,15 @@ impl StateStore {
     }
 
     pub fn put(&self, namespace: &str, key: impl AsRef<[u8]>, value: Value) -> Result<u64> {
+        self.apply_one(namespace, StateMutation::Put {
+            key: key.as_ref().to_vec(), value, expected_revision: None,
+        })
+    }
+
+    /// Return the committed revision, including for deletes and creates after a tombstone.
+    pub fn apply_one(&self, namespace: &str, mutation: StateMutation) -> Result<u64> {
         let _guard = self.write_lock.lock();
-        self.apply_namespaced_locked(vec![NamespacedStateMutation::new(
-            namespace,
-            StateMutation::Put { key: key.as_ref().to_vec(), value, expected_revision: None },
-        )])
+        self.apply_namespaced_locked(vec![NamespacedStateMutation::new(namespace, mutation)])
     }
 
     pub fn apply(&self, namespace: &str, mutations: Vec<StateMutation>) -> Result<()> {
@@ -389,7 +393,7 @@ mod tests {
         let put = |expected| StateMutation::Put { key: b"absent".to_vec(), value: json!("v"), expected_revision: expected };
         state.apply("cas", vec![put(Some(0))]).unwrap();
         state.apply("cas", vec![StateMutation::Delete { key: b"absent".to_vec(), expected_revision: Some(1) }]).unwrap();
-        state.apply("cas", vec![put(Some(0))]).unwrap();
+        assert_eq!(state.apply_one("cas", put(Some(0))).unwrap(), 3);
         assert_eq!(state.get("cas", b"absent").unwrap().unwrap().revision, 3);
         assert!(state.apply("cas", vec![put(Some(1))]).unwrap_err().to_string().contains("revision conflict"));
         state.apply("cas", vec![put(Some(3))]).unwrap();
