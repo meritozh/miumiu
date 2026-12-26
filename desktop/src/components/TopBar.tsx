@@ -14,7 +14,7 @@ import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon, TrashIcon } from "./I
 
 export function TopBar() {
   const barHeight = () => Math.max(44, titleBar().height);
-  const collapsedLeftInset = () => Math.max(76, titleBar().left + 10);
+  const leftInset = () => Math.max(76, titleBar().left + 10);
   const titleText = () => {
     if (mainPanel() === "settings") return t("settings.title");
     if (mainPanel() === "memories") return t("memories.title");
@@ -24,12 +24,11 @@ export function TopBar() {
   return (
     <View
       class="flex-row items-center justify-between pr-3 bg-background"
-      style={{ height: barHeight() }}
+      style={{ height: barHeight(), paddingLeft: leftInset() }}
     >
-      <If when={!sidebarOpen()}>
+      <If when={!sidebarOpen() && mainPanel() !== "settings"}>
         <View
           class="flex-row items-center gap-1 pr-2"
-          style={{ paddingLeft: collapsedLeftInset() }}
         >
           <View
             testID="sidebar-expand-btn"
@@ -81,19 +80,21 @@ export function TopBar() {
             </View>
           )}
         </If>
-        <View
-          testID="inspector-toggle-btn"
-          role="button"
-          accessibilityLabel={t("topBar.toggleInspector")}
-          class={`p-1.5 rounded-md ${
-            inspectorOpen()
-              ? "bg-secondary"
-              : "hover:bg-secondary active:bg-secondary"
-          }`}
-          onPress={() => void toggleInspector()}
-        >
-          <InspectorIcon size={16} />
-        </View>
+        <If when={mainPanel() !== "settings"}>
+          <View
+            testID="inspector-toggle-btn"
+            role="button"
+            accessibilityLabel={t("topBar.toggleInspector")}
+            class={`p-1.5 rounded-md ${
+              inspectorOpen()
+                ? "bg-secondary"
+                : "hover:bg-secondary active:bg-secondary"
+            }`}
+            onPress={() => void toggleInspector()}
+          >
+            <InspectorIcon size={16} />
+          </View>
+        </If>
       </View>
     </View>
   );

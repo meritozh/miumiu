@@ -175,6 +175,14 @@ export const sidebarOpen = signal(true);
 export const inspectorOpen = signal(false);
 export const mainPanel = signal<MainPanel>("chat");
 
+export function resetLayout(): void {
+  batch(() => {
+    sidebarOpen.set(true);
+    inspectorOpen.set(false);
+    mainPanel.set("chat");
+  });
+}
+
 /** Opens `panel`, or goes back to the chat when it is already open. */
 export function toggleMainPanel(panel: Exclude<MainPanel, "chat">): void {
   mainPanel.update((open) => (open === panel ? "chat" : panel));

@@ -1,5 +1,4 @@
 import { Scroll, Text, View } from "nsh";
-import { titleBar } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activeSessionId,
@@ -15,7 +14,6 @@ import {
   selectSession,
   sessions,
   sidebarOpen,
-  toggleMainPanel,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -28,7 +26,6 @@ import {
   MemoryIcon,
   MoreIcon,
   PlusIcon,
-  SettingsIcon,
   SidebarIcon,
 } from "./Icons";
 import { IconButton } from "./ui";
@@ -123,15 +120,12 @@ function ProjectGroup(props: { project: ProjectRecord }) {
 }
 
 export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () => void }) {
-  const barHeight = () => Math.max(44, titleBar().height);
-  const leftInset = () => Math.max(76, titleBar().left + 10);
   const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
 
   return (
     <View class="w-[250px] h-full bg-sidebar border-r border-sidebar-border flex-col">
       <View
-        class="flex-row items-center justify-between pr-3"
-        style={{ height: barHeight(), paddingLeft: leftInset() }}
+        class="flex-row items-center justify-between px-3 h-[44px]"
       >
         <IconButton
           testID="sidebar-collapse-btn"
@@ -233,20 +227,6 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
             <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
           </View>
         </If>
-        <View
-          testID="settings-btn"
-          role="button"
-          accessibilityLabel={t("sidebar.settings")}
-          class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-            mainPanel() === "settings"
-              ? "bg-sidebar-accent"
-              : "hover:bg-sidebar-accent active:bg-sidebar-accent"
-          }`}
-          onPress={() => toggleMainPanel("settings")}
-        >
-          <SettingsIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.settings")}</Text>
-        </View>
       </View>
     </View>
   );

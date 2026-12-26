@@ -1157,8 +1157,8 @@ fn the_saved_language_shows_at_launch_and_the_setting_switches_it_through_the_na
 
     h.app.press("id:settings-btn").unwrap();
     h.app.wait_press("id:language-en");
-    h.app.wait_for("New Project").unwrap();
-    assert!(h.app.screen().shows("Language") && !h.app.screen().shows("新建项目"));
+    h.app.wait_for("Appearance").unwrap();
+    assert!(h.app.screen().shows("Language") && !h.app.screen().shows("外观"));
     h.app.wait_until("language saved", Duration::from_secs(3), |_| h.state.lock().unwrap().language == DesktopLanguage::En).unwrap();
 
     h.app.press("id:language-zh").unwrap();
@@ -1297,7 +1297,7 @@ fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native
     h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
     assert!(!h.app.screen().matches("id:queued-input").unwrap(), "the message this window streams shows no queued row");
     h.app.type_text("id:composer-input", "A new thought").unwrap();
-    h.app.press("id:stop-btn").unwrap();
+    h.app.press("id:host-stop-btn").unwrap();
     let both = format!("A new thought\n\n{SENT}");
     h.app.wait_until("the withdrawn text is back after the draft", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(both.as_str())).unwrap();
     assert!(!h.app.screen().shows("cancelled before queued input started"));

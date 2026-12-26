@@ -37,6 +37,13 @@ errors:
   memoryPageRepeated: "the daemon repeated a memory page"
   memoryChanged: "This memory was just changed. The latest version is shown; try again."
 
+attention:
+  approvals: "Approvals %{count}"
+  queue: "Queued %{count}"
+  reconcile: "Reconcile %{count}"
+  projection: "Unsaved replies %{count}"
+  reset: "Reset layout"
+
 panel:
   failed: "Panel failed to load"
   reset: "Reset panel"

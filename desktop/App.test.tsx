@@ -903,6 +903,7 @@ test("on a Chinese system the desktop is in Chinese: sidebar, settings, memories
     expect(app.texts()).toContain(text);
   }
 
+  await app.press("id:settings-back-btn");
   await app.press("id:memories-btn");
   await app.waitFor("id:memory-m3");
   expect(app.texts()).toContain("个人（2）");
@@ -925,13 +926,13 @@ test("the language setting overrides the system's, switches in place and is save
   await app.waitFor("id:language-en");
   await app.press("id:language-en");
   await app.waitFor("Language");
-  expect(app.texts()).toContain("New Project");
-  expect(app.texts()).not.toContain("新建项目");
+  expect(app.texts()).toContain("Appearance");
+  expect(app.texts()).not.toContain("外观");
 
   await app.press("id:language-zh");
-  await app.waitFor("新建项目");
+  await app.waitFor("外观");
   await app.press("id:language-system");
-  await app.waitFor("New Project");
+  await app.waitFor("Appearance");
   expect(stubs.getSettingsUpdates().map((u) => u.language)).toEqual(["en", "zh", "system"]);
 
   // Saving the settings page keeps the language it shows.
@@ -971,6 +972,27 @@ const otherChat = {
   updated_at_ts: 0,
   project_id: null,
 };
+
+test("host approvals reach the waiting chat from Settings with the sidebar hidden", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    extraSessions: [otherChat],
+    approvals: [commandRequest("ccccccccccc3", "sess-2", "shell · cargo test")],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.press("id:sidebar-collapse-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:settings-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  expect(app.texts()).toContain("Approvals 1");
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-ccccccccccc3");
+  expect(app.shows("id:settings-back-btn")).toBe(false);
+  await app.press("id:approval-decline-ccccccccccc3");
+  await app.waitFor("id:attention-approvals", { state: "gone" });
+  await app.press("id:reset-layout-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+});
 
 test("the open session's requests show as cards answered by their id, and the sidebar counts them all", async () => {
   const { stubs, app } = await openApp({
@@ -1126,6 +1148,7 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
     awaitingReconciliation: [{ key, child: false }],
   });
   await app.waitFor("id:reconcile-card");
+  expect(app.texts()).toContain("Reconcile 1");
   expect(app.texts()).toContain("How did this turn end?");
   // Nothing is recorded without what the owner checked.
   expect(app.enabled("id:reconcile-failed")).toBe(false);
@@ -1213,6 +1236,8 @@ const queuedBefore = {
 test("a previous reply that waits to be saved shows a card that tries it now or stops waiting by its key", async () => {
   const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
   await app.waitFor("id:projection-card");
+  expect(app.texts()).toContain("Unsaved replies 1");
+  expect(app.texts()).toContain("Queued 1");
   expect(app.texts()).toContain("The previous reply isn't saved yet");
   expect(app.texts().some((text) => text.includes("3 of 12 tries failed"))).toBe(true);
   expect(app.texts()).toContain("Last error: harness run record missing at <path>");

@@ -3,6 +3,7 @@ import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { PANELS, available, type PanelKind } from "./src/panels/registry";
 import type { PanelContext } from "./src/panels/context";
+import { AttentionStrip } from "./src/components/AttentionStrip";
 import { ProjectModal } from "./src/components/ProjectModal";
 import { PurgeDialog } from "./src/components/PurgeDialog";
 import { SettingsView } from "./src/components/SettingsView";
@@ -168,28 +169,25 @@ function MainWorkspace() {
       <If when={sidebarOpen()}>
         <Panel kind="sessions" />
       </If>
-
-      <View class="flex-1 flex-col bg-background">
-        <TopBar />
-
-        <If when={toastError()}>
-          {(err) => (
-            <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />
-          )}
-        </If>
-
-        <If when={mainPanel() === "chat"}>
-          <Panel kind="chat" />
-        </If>
-        <If when={mainPanel() === "settings"}>
-          <SettingsView />
-        </If>
-        <If when={mainPanel() === "memories" && cx.memoriesEnabled()}>
-          <Panel kind="memories" />
-        </If>
-      </View>
-
+      <If when={mainPanel() === "memories" && cx.memoriesEnabled()} else={<Panel kind="chat" />}>
+        <Panel kind="memories" />
+      </If>
       <Panel kind="inspector" />
+    </View>
+  );
+}
+
+function HostFrame() {
+  return (
+    <View class="flex-1 bg-background">
+      <TopBar />
+      <AttentionStrip />
+      <If when={toastError()}>
+        {(err) => <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />}
+      </If>
+      <If when={mainPanel() === "settings"} else={<MainWorkspace />}>
+        <SettingsView />
+      </If>
       <ProjectModal />
       <PurgeDialog />
     </View>
@@ -235,7 +233,7 @@ export function App() {
         </If>
 
         <If when={phase() === "ready"}>
-          <MainWorkspace />
+          <HostFrame />
         </If>
       </View>
     </ErrorBoundary>
