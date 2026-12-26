@@ -195,7 +195,7 @@ impl MiuMiuNative {
         })
     }
 
-    /// Executes an authenticated JSON request (`GET`/`POST`/`PATCH`/`DELETE`) against a relative daemon path.
+    /// Executes an authenticated JSON request (`GET`/`POST`/`PUT`/`PATCH`/`DELETE`) against a relative daemon path.
     pub fn daemon_request(
         method: String,
         path: String,
@@ -541,8 +541,8 @@ pub(crate) mod tests {
         assert!(resolve_confined_open_path(img.to_str().unwrap(), ws).is_ok());
         assert!(resolve_confined_open_path(outside_img.to_str().unwrap(), ws).is_err());
 
-        for m in ["PUT", "HEAD", "get"] { assert!(parse_http_method(m).is_err()); }
-        for m in ["GET", "POST", "PATCH", "DELETE"] { assert!(parse_http_method(m).is_ok()); }
+        for m in ["HEAD", "get"] { assert!(parse_http_method(m).is_err()); }
+        for m in ["GET", "POST", "PUT", "PATCH", "DELETE"] { assert!(parse_http_method(m).is_ok()); }
         for bad in ["v1/projects", "//evil.example/x", "/v1/../secret", "/v1/%2e%2e/secret", "/v1/./secret", "http://127.0.0.1/x", "/v1/x y", "/v1/x\\y", "/v1/x#frag"] {
             assert!(validate_daemon_path(bad).is_err(), "{bad} should fail");
         }

@@ -542,6 +542,7 @@ export type DaemonEventPayload =
   | { event: "approval_resolved"; value: ApprovalResolution }
   | { event: "approvals_changed" }
   | { event: "harness_changed"; value: SessionHarnessView }
+  | { event: "desktop_layout_changed"; value: { revision: number } }
   | { event: "resync_required" }
   | { event: string; value?: unknown };
 

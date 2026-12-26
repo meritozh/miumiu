@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
+  layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
   needsSetup: boolean;
   compiledFeatures?: string[];
   unconfigured?: boolean;
@@ -199,6 +200,10 @@ function createNativeStubs(opts: StubOptions) {
 
   const daemonRequest = (method: string, path: string, payloadJson?: string | null) => {
     const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
+    if (path.startsWith("/v1/desktop/layout")) {
+      if (opts.layoutRequest) return opts.layoutRequest(method, path, body);
+      throw new Error("HTTP 404: layout absent");
+    }
     if (method === "GET" && path === "/v1/bootstrap") {
       return JSON.stringify(bootstrap);
     }
@@ -484,6 +489,7 @@ function createNativeStubs(opts: StubOptions) {
 async function openApp(opts: StubOptions) {
   const stubs = createNativeStubs(opts);
   const app = await open("./App.tsx", {
+    clock: opts.layoutRequest ? {} : undefined,
     width: 1280,
     height: 800,
     platform: "macos",
@@ -1321,4 +1327,76 @@ test("the approval strip selects chat behind the memories tab", async () => {
   await app.waitFor("id:approval-card-aaaaaaaaaaa1");
   await app.press("id:tab-memories");
   await app.waitFor("id:memories-back-btn");
+});
+
+test("layout 404 stays unwritten, restart restores the edit, and conflict adopts the server", async () => {
+  let record: Record<string, unknown> | null = null;
+  const reviseElsewhere = () => { record = { ...record, revision: 2 }; };
+  const requests: string[] = [];
+  const opts: StubOptions = {
+    needsSetup: false,
+    layoutRequest(method, path, body) {
+      requests.push(method);
+      if (method === "GET") {
+        if (!record) throw new Error("HTTP 404: absent");
+        return JSON.stringify(record);
+      }
+      if (method === "DELETE") {
+        expect(path).toBe("/v1/desktop/layout?expectedRevision=2");
+        record = null;
+        return JSON.stringify({ revision: 3 });
+      }
+      if (body.expectedRevision !== (record?.revision ?? 0)) throw new Error("HTTP 409: stale");
+      expect(body.format).toBe("miumiu.desktop.layout.v1");
+      record = { format: body.format, value: body.value, revision: 1 };
+      return JSON.stringify({ revision: 1 });
+    },
+  };
+  const first = await openApp(opts);
+  await first.app.waitFor("id:sidebar-collapse-btn");
+  await first.app.wait(600);
+  expect(requests).toEqual(["GET"]);
+  await first.app.press("id:sidebar-collapse-btn");
+  await first.app.wait(450);
+  expect(requests).toEqual(["GET"]);
+  await first.app.wait(100);
+  expect(requests).toEqual(["GET", "PUT"]);
+
+  const { app } = await openApp(opts);
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.wait(600);
+  expect(requests).toEqual(["GET", "PUT", "GET"]);
+  reviseElsewhere();
+  await app.press("id:sidebar-expand-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+  await app.wait(600);
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.wait(600);
+  expect(requests).toEqual(["GET", "PUT", "GET", "PUT", "GET"]);
+  await app.press("id:reset-layout-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+  expect(requests.at(-1)).toBe("DELETE");
+  expect(record).toBe(null);
+});
+
+test("failed reads inhibit writes and a future format waits for an edit", async () => {
+  for (const failed of [true, false]) {
+    const requests: string[] = [];
+    const { app } = await openApp({
+      needsSetup: false,
+      layoutRequest(method, _path, body) {
+        requests.push(method);
+        if (failed) throw new Error("HTTP 503: offline");
+        if (method === "GET") return JSON.stringify({ revision: 9, format: "future", value: {} });
+        expect(body.expectedRevision).toBe(9);
+        return JSON.stringify({ revision: 10 });
+      },
+    });
+    await app.waitFor("id:sidebar-collapse-btn");
+    await app.wait(600);
+    expect(requests).toEqual(["GET"]);
+    await app.press("id:sidebar-collapse-btn");
+    await app.wait(600);
+    expect(requests).toEqual(failed ? ["GET"] : ["GET", "PUT"]);
+  }
 });

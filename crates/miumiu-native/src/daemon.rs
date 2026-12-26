@@ -87,6 +87,7 @@ pub(crate) fn parse_http_method(method: &str) -> anyhow::Result<reqwest::Method>
     match method {
         "GET" => Ok(reqwest::Method::GET),
         "POST" => Ok(reqwest::Method::POST),
+        "PUT" => Ok(reqwest::Method::PUT),
         "PATCH" => Ok(reqwest::Method::PATCH),
         "DELETE" => Ok(reqwest::Method::DELETE),
         _ => anyhow::bail!("unsupported daemon HTTP method `{method}`"),

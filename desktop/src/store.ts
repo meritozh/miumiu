@@ -1,3 +1,4 @@
+import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
@@ -177,7 +178,15 @@ export const inspectorOpen = computed(() => visible(layout(), "inspector"));
 export const memoriesOpen = computed(() => visible(layout(), "memories"));
 export const chatOpen = computed(() => visible(layout(), "chat"));
 
+const persistence = layoutPersistence(bridge, compiledFeatures, adoptLayout, showError);
+
 export function changeLayout(next: LayoutDoc): void {
+  if (JSON.stringify(next) === JSON.stringify(layout())) return;
+  adoptLayout(next);
+  persistence.edit(next);
+}
+
+function adoptLayout(next: LayoutDoc): void {
   const loadMemory = !memoriesOpen() && visible(next, "memories");
   const loadFiles = !inspectorOpen() && visible(next, "inspector");
   layout.set(next);
@@ -187,7 +196,8 @@ export function changeLayout(next: LayoutDoc): void {
 
 export function resetLayout(): void {
   settingsOpen.set(false);
-  changeLayout(defaultLayout(compiledFeatures()));
+  adoptLayout(defaultLayout(compiledFeatures()));
+  persistence.reset();
 }
 
 export function showChat(): void {
@@ -513,7 +523,9 @@ function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): v
   const payload = msg.data?.payload;
   if (!payload) return;
 
-  if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
+  if (payload.event === "desktop_layout_changed") {
+    void persistence.read();
+  } else if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
     projects.set(sortProjects(payload.value as ProjectRecord[]));
   } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
     const listed = payload.value as ChatSessionSummary[];
@@ -540,6 +552,7 @@ function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): v
     const view = harnessView(payload.value);
     if (view && sessionId === activeSessionId()) applySessionHarness(sessionId, view);
   } else if (payload.event === "resync_required") {
+    void persistence.read();
     // A stream that fell behind may have missed approval events too.
     void loadApprovals();
     const sid = activeSessionId();
@@ -793,6 +806,7 @@ async function followUnlistedSession(sessionId: string): Promise<void> {
 }
 
 export function cleanupStore(): void {
+  persistence.dispose();
   stopElapsedTicker();
   stopEventStream?.();
   stopEventStream = null;
@@ -836,7 +850,6 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     sessions.set(sortedSessions);
     activeSessionId.set(initialSessionId);
     settingsOpen.set(false);
-    phase.set("ready");
   });
 
   if (initialSessionId) {
@@ -845,6 +858,8 @@ export async function connectAndLoadWorkspace(): Promise<void> {
       handleRuntimeBridgeEvent(initialSessionId, msg),
     );
   }
+  await persistence.read();
+  phase.set("ready");
   void loadApprovals();
   if (initialSessionId) await loadSessionView(initialSessionId);
 }
