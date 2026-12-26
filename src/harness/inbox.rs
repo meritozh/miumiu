@@ -163,6 +163,8 @@ pub(crate) struct SentInput {
     pub receipt: InputReceipt,
     /// What the conversation records of it.
     pub canonical: Vec<ChatContentPart>,
+    /// What the model is given.
+    pub model: Vec<ChatContentPart>,
 }
 
 /// The input `id` of `session` as its sender sent it; `None` when the
@@ -172,6 +174,7 @@ pub(crate) fn sent(state: &StateStore, session: &str, id: &str) -> Result<Option
     Ok(read(state, session, id)?.map(|(r, _)| SentInput {
         receipt: r.receipt,
         canonical: r.canonical,
+        model: r.model,
     }))
 }
 

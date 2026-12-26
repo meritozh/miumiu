@@ -2334,6 +2334,41 @@ fn error_event(message: impl Into<String>) -> Event {
     ))
 }
 
+/// How the text part a non-image attachment of a chat message becomes
+/// starts (`attached_file_part`), so that `sent_message` tells it from text
+/// the owner typed.
+const ATTACHED_FILE: &str = "[Attached file: ";
+
+/// The text part a non-image attachment of a chat message becomes: the
+/// model opens the file by its path.
+fn attached_file_part(name: &str, path: &str) -> ChatContentPart {
+    ChatContentPart::text(format!("{ATTACHED_FILE}{name} ({path})]"))
+}
+
+fn is_attached_file(text: &str) -> bool {
+    text.starts_with(ATTACHED_FILE) && text.ends_with(")]")
+}
+
+/// What the owner sent in a chat message, read back from the parts
+/// `chat_handler` enqueued it with: the text they typed, and whether
+/// attachments came with it. The typed text leads `canonical` when there is
+/// any, and the conversation then keeps only the message's images; a
+/// message with no text keeps every attachment there instead. `model`
+/// carries every attachment either way. Nothing keeps the typed text apart,
+/// so a typed line shaped exactly like an attached file reads as one.
+pub(super) fn sent_message(canonical: &[ChatContentPart], model: &[ChatContentPart]) -> (String, bool) {
+    let typed = canonical.iter().find_map(|part| match part {
+        ChatContentPart::Text { text } if !is_attached_file(text) => Some(text.clone()),
+        _ => None,
+    });
+    let attached = model.iter().any(|part| match part {
+        ChatContentPart::Image { .. } => true,
+        ChatContentPart::Text { text } => is_attached_file(text),
+        _ => false,
+    });
+    (typed.unwrap_or_default(), attached)
+}
+
 fn resolve_chat_attachments(
     raw: &[crate::runtime::conversation::AttachmentRef],
 ) -> Result<(Vec<crate::runtime::conversation::AttachmentRef>, Vec<ChatContentPart>), String> {
@@ -2380,7 +2415,7 @@ fn resolve_chat_attachments(
                 alt: Some(name.clone()),
             });
         } else {
-            parts.push(ChatContentPart::text(format!("[Attached file: {name} ({canonical_path})]")));
+            parts.push(attached_file_part(&name, &canonical_path));
         }
         resolved.push(crate::runtime::conversation::AttachmentRef {
             path: canonical_path,

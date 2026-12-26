@@ -524,10 +524,11 @@ async fn receipt(
 
 /// Withdraws the message `message` of `session` (the id its sender gave it,
 /// which the view's `queued[].receipt.messageId` names) while it still waits
-/// to start a turn: it starts none, and the text it carried comes back
-/// (`text`), for a client to put back where it was written. `idle` when it
-/// no longer waits (its turn started, or it was withdrawn): a running turn
-/// is not cancelled here. 404 when the session has no such message.
+/// to start a turn: it starts none, and what its sender typed comes back
+/// (`text`), for a client to put back where it was written. Its attachments
+/// do not come back; `hadAttachments` says it had some. `idle` when it no
+/// longer waits (its turn started, or it was withdrawn): a running turn is
+/// not cancelled here. 404 when the session has no such message.
 async fn withdraw(
     State(runtime): State<Arc<Runtime>>,
     Path((session, message)): Path<(String, String)>,
@@ -535,7 +536,7 @@ async fn withdraw(
     use crate::harness::inbox::{self, Delivery};
     let state = runtime.store.shared_state();
     let sent = inbox::sent(&state, &session, &message).map_err(internal)?.ok_or_else(|| fail(StatusCode::NOT_FOUND, "message not found"))?;
-    let input = &sent.receipt;
+    let (input, (typed, attached)) = (&sent.receipt, super::server::sent_message(&sent.canonical, &sent.model));
     let withdrawn = input.delivery == Delivery::Pending && inbox::withdraw(&state, &session, &input.request_id).map_err(internal)?;
     if withdrawn {
         // The input's own wait for its turn reads its session again and ends.
@@ -547,7 +548,8 @@ async fn withdraw(
         "sessionId": session,
         "messageId": message,
         "status": if withdrawn { "withdrawn" } else { "idle" },
-        "text": withdrawn.then(|| crate::llm::types::content_parts_text(&sent.canonical)),
+        "text": withdrawn.then_some(typed),
+        "hadAttachments": withdrawn && attached,
     })))
 }
 
@@ -1988,7 +1990,10 @@ mod tests {
             async move { client.post_json::<Value, _>(&path, &json!({})).await }
         };
         let withdrawn = withdraw(&submission.message_id).await.unwrap();
-        assert_eq!((withdrawn["status"].as_str(), withdrawn["text"].as_str()), (Some("withdrawn"), Some("and now?")));
+        assert_eq!(
+            (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["hadAttachments"]),
+            (Some("withdrawn"), Some("and now?"), &json!(false))
+        );
         let state = runtime.store.shared_state();
         assert_eq!(inbox::receipt(&state, &session, "msg-next").unwrap().unwrap().delivery, Delivery::Withdrawn);
         pushed_view(&mut events, |pushed| pushed.queued.is_empty()).await;
@@ -1996,6 +2001,70 @@ mod tests {
         assert_eq!((again["status"].as_str(), &again["text"]), (Some("idle"), &Value::Null));
         let missing = withdraw("msg-never-sent").await.unwrap_err().to_string();
         assert!(missing.contains("HTTP 404"), "{missing}");
+
+        events.shutdown().await;
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A withdrawn message gives back only what its sender typed: no line for
+    /// an image or a file it carried, and no text at all for a message that
+    /// was only a file. `hadAttachments` says it had some, since they do not
+    /// come back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_withdrawn_message_gives_back_what_was_typed_without_its_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = standard_runtime(&dir).await;
+        let server = TestServer::start(runtime.clone()).await;
+        let session = runtime.default_session().await.unwrap().session_id().to_owned();
+        let ledger = runtime.harness().ledger();
+        let mut events = server.client.runtime_events(&session).await.unwrap();
+        let (_held, mut run, key) = queued_turn(&runtime, &session, "msg-held").await;
+        ledger.action_started(&key, "call-write", "digest", None).unwrap();
+        assert_eq!(ledger.finish(&key, AttemptPhase::Failed, AttemptReport::default()).unwrap().phase, AttemptPhase::NeedsReconciliation);
+        run.fail(crate::runtime::run::StopCause::Failed, "needs_reconciliation").await.unwrap();
+
+        let files = tempfile::tempdir().unwrap();
+        let attachment = |name: &str, bytes: &[u8]| {
+            let path = files.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            crate::runtime::conversation::AttachmentRef {
+                path: path.to_string_lossy().into_owned(),
+                name: name.to_owned(),
+                mime_type: None,
+                size_bytes: None,
+                is_image: false,
+            }
+        };
+        let (screenshot, report) = (attachment("screenshot.png", b"\x89PNG\r\n\x1a\n"), attachment("report.pdf", b"%PDF-1.4\n"));
+        let sent = [
+            ("msg-image", "what is this?", screenshot),
+            ("msg-file", "", report.clone()),
+            ("msg-text-file", "sum it up", report),
+        ];
+        for (message_id, text, attached) in &sent {
+            let submission = crate::daemon::client::ChatSubmission {
+                message_id: (*message_id).into(),
+                attachments: vec![attached.clone()],
+                ..crate::daemon::client::ChatSubmission::new((*text).into(), (*text).into())
+            };
+            server.client.admit_chat(&session, &submission).await.unwrap();
+        }
+        pushed_view(&mut events, |pushed| pushed.queued.len() == sent.len()).await;
+
+        for (message_id, text, _) in &sent {
+            let path = format!(
+                "/v1/sessions/{}/receipts/{message_id}/withdraw",
+                crate::daemon::protocol::path_segment(&session).unwrap()
+            );
+            let withdrawn = server.client.post_json::<Value, _>(&path, &json!({})).await.unwrap();
+            assert_eq!(
+                (withdrawn["status"].as_str(), withdrawn["text"].as_str(), &withdrawn["hadAttachments"]),
+                (Some("withdrawn"), Some(*text), &json!(true)),
+                "{message_id}"
+            );
+        }
+        pushed_view(&mut events, |pushed| pushed.queued.is_empty()).await;
 
         events.shutdown().await;
         drop(server);

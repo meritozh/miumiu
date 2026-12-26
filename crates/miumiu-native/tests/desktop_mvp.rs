@@ -548,7 +548,7 @@ async fn withdraw_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Axum
     let at = s.queued.iter().position(|(queued, _)| *queued == message);
     let text = at.map(|at| s.queued.remove(at).1);
     let status = if text.is_some() { "withdrawn" } else { "idle" };
-    Json(json!({ "sessionId": session_id, "messageId": message, "status": status, "text": text }))
+    Json(json!({ "sessionId": session_id, "messageId": message, "status": status, "text": text, "hadAttachments": false }))
 }
 
 /// As the daemon's cancel: a message still queued is withdrawn (`withdrawn` once, `idle` after),
