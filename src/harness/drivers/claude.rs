@@ -8,7 +8,7 @@ use std::{path::Path, time::Duration};
 use tokio::time::{timeout, Instant};
 use uuid::Uuid;
 
-pub(super) const VERSION: &str = "claude-agent-sdk/0.3.322";
+pub(super) const VERSION: &str = "claude-agent-sdk/0.3.358";
 const ADAPTER: &str = include_str!("claude-sdk/adapter.mjs");
 /// The installed SDK's manifest, under the adapter directory.
 pub(super) const MANIFEST: &str = "node_modules/@anthropic-ai/claude-agent-sdk/package.json";
@@ -22,7 +22,7 @@ fn sdk_root() -> Result<PathBuf> {
     ensure!(path.is_absolute(), "Claude SDK directory must be absolute");
     ensure!(
         path.join(MANIFEST).is_file(),
-        "pinned @anthropic-ai/claude-agent-sdk 0.3.322 is not installed in the adapter directory"
+        "pinned @anthropic-ai/claude-agent-sdk 0.3.358 is not installed in the adapter directory"
     );
     path.canonicalize()
         .context("Claude SDK directory unavailable")
@@ -122,7 +122,7 @@ impl Session {
             .await
             .context("Claude SDK probe timed out")??;
         ensure!(
-            ready["kind"] == "ready" && ready["sdk"] == "0.3.322" && ready["cli"] == "2.1.322",
+            ready["kind"] == "ready" && ready["sdk"] == "0.3.358" && ready["cli"] == "2.1.358",
             "Claude SDK read-only handshake failed"
         );
         Ok(Self {

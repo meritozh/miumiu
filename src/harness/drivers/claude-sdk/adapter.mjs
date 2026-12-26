@@ -10,7 +10,7 @@ const root = process.argv[1];
 const name = '@anthropic-ai/claude-agent-sdk';
 const sdkRoot = join(root, 'node_modules', name);
 const manifest = JSON.parse(await readFile(join(sdkRoot, 'package.json'), 'utf8'));
-if (manifest.version !== '0.3.322') throw Error('SDK version mismatch');
+if (manifest.version !== '0.3.358') throw Error('SDK version mismatch');
 const require = createRequire(join(root, 'package.json'));
 const sdk = await import(pathToFileURL(require.resolve(name)));
 const { z } = require('zod');
@@ -82,9 +82,9 @@ async function initialize(msg) {
     }
   });
   const init = await query.initializationResult();
-  if (init.claude_code_version !== '2.1.322') throw Error('CLI version mismatch');
+  if (init.claude_code_version !== '2.1.358') throw Error('CLI version mismatch');
   const mounts = await query.mcpServerStatus();
-  if (mounts.some(m => m.name !== 'workspace' || m.config?.type !== 'sdk')) throw Error('Unexpected MCP server');
+  if (mounts.some(m => m.name !== 'workspace' || m.source !== 'sdk')) throw Error('Unexpected MCP server');
   await send({ kind: 'ready', sdk: manifest.version, cli: init.claude_code_version });
 }
 

@@ -19,14 +19,14 @@ fn the_claude_sdk_version_is_read_from_its_manifest() {
         std::fs::write(&manifest, package.to_string()).unwrap();
     };
 
-    install("0.3.322");
+    install("0.3.358");
     claude::installed(sdk).unwrap();
     install("0.3.346");
     let refused = claude::installed(sdk).unwrap_err();
     assert!(refused.downcast_ref::<Incompatible>().is_some(), "{refused:?}");
     assert_eq!(
         refused.to_string(),
-        "Claude Agent SDK 0.3.322 is required for the read-only profile; this one reports `0.3.346`"
+        "Claude Agent SDK 0.3.358 is required for the read-only profile; this one reports `0.3.346`"
     );
     std::fs::write(&manifest, "{").unwrap();
     let unreadable = claude::installed(sdk).unwrap_err();

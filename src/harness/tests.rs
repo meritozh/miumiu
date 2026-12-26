@@ -1825,7 +1825,7 @@ async fn routing_admits_each_driver_by_the_scope_it_enforces() {
     assert_eq!(decision.workspace, Some(root.join("review")));
     assert_eq!(recorded(&decision), [
         builtin_admitted(CHAT_PLAN, false, &root.join("review")),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.322", CHAT_PLAN),
+        no_checkout("claude-code", "claude-agent-sdk/0.3.358", CHAT_PLAN),
         codex_missing(dir.path(), CHAT_PLAN),
     ]);
 
@@ -1922,7 +1922,7 @@ async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
     let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, None)).await;
     assert_eq!(recorded(&decision), [
         builtin_admitted(ROUND_PLAN, false, &root),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.322", ROUND_PLAN),
+        no_checkout("claude-code", "claude-agent-sdk/0.3.358", ROUND_PLAN),
         codex_missing(dir.path(), ROUND_PLAN),
     ]);
 
@@ -1979,7 +1979,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, Some(root.join("review").as_path())));
     assert_eq!(recorded(&decision), [
         excluded("builtin", CHAT, "insufficient_isolation", unapproved),
-        no_checkout("claude-code", "claude-agent-sdk/0.3.322", CHAT),
+        no_checkout("claude-code", "claude-agent-sdk/0.3.358", CHAT),
         codex_missing(dir.path(), CHAT),
     ]);
     let approved = HarnessSelection { runtime_mode: Some(RuntimeMode::ApprovalRequired), ..narrower.clone() };
