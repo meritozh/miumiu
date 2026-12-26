@@ -1,14 +1,11 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { Composer } from "./src/components/Composer";
-import { InspectorDrawer } from "./src/components/InspectorDrawer";
-import { MemoriesView } from "./src/components/MemoriesView";
-import { MessageList } from "./src/components/MessageList";
+import { PANELS, available, type PanelKind } from "./src/panels/registry";
+import type { PanelContext } from "./src/panels/context";
 import { ProjectModal } from "./src/components/ProjectModal";
 import { PurgeDialog } from "./src/components/PurgeDialog";
 import { SettingsView } from "./src/components/SettingsView";
-import { Sidebar } from "./src/components/Sidebar";
 import { TopBar } from "./src/components/TopBar";
 import {
   Button,
@@ -21,6 +18,8 @@ import {
 import {
   bootError,
   cleanupStore,
+  compiledFeatures,
+  toggleMemoriesPanel,
   completeOnboarding,
   dataRoot,
   dismissError,
@@ -137,11 +136,37 @@ function OnboardingScreen() {
   );
 }
 
+const cx: PanelContext = {
+  t,
+  memoriesEnabled: () => available("memories", compiledFeatures()),
+  toggleMemories: () => void toggleMemoriesPanel(),
+  showChat: () => mainPanel.set("chat"),
+};
+
+function Panel(props: { kind: PanelKind }) {
+  const Render = () => PANELS[props.kind].render(cx);
+  return (
+    <ErrorBoundary
+      fallback={(error, reset) => (
+        <CenteredErrorView
+          title={cx.t("panel.failed")}
+          message={String(error)}
+          buttonLabel={cx.t("panel.reset")}
+          accessibilityLabel={cx.t("panel.reset")}
+          onRetry={reset}
+        />
+      )}
+    >
+      <Render />
+    </ErrorBoundary>
+  );
+}
+
 function MainWorkspace() {
   return (
     <View class="flex-1 flex-row bg-background">
       <If when={sidebarOpen()}>
-        <Sidebar />
+        <Panel kind="sessions" />
       </If>
 
       <View class="flex-1 flex-col bg-background">
@@ -154,20 +179,17 @@ function MainWorkspace() {
         </If>
 
         <If when={mainPanel() === "chat"}>
-          <View class="flex-1 flex-col">
-            <MessageList />
-            <Composer />
-          </View>
+          <Panel kind="chat" />
         </If>
         <If when={mainPanel() === "settings"}>
           <SettingsView />
         </If>
-        <If when={mainPanel() === "memories"}>
-          <MemoriesView />
+        <If when={mainPanel() === "memories" && cx.memoriesEnabled()}>
+          <Panel kind="memories" />
         </If>
       </View>
 
-      <InspectorDrawer />
+      <Panel kind="inspector" />
       <ProjectModal />
       <PurgeDialog />
     </View>

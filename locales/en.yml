@@ -37,6 +37,10 @@ errors:
   memoryPageRepeated: "the daemon repeated a memory page"
   memoryChanged: "This memory was just changed. The latest version is shown; try again."
 
+panel:
+  failed: "Panel failed to load"
+  reset: "Reset panel"
+
 app:
   starting: "Starting MiuMiu..."
   crashed:

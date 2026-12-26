@@ -16,7 +16,6 @@ import {
   sessions,
   sidebarOpen,
   toggleMainPanel,
-  toggleMemoriesPanel,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -123,7 +122,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
   );
 }
 
-export function Sidebar() {
+export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () => void }) {
   const barHeight = () => Math.max(44, titleBar().height);
   const leftInset = () => Math.max(76, titleBar().left + 10);
   const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
@@ -218,20 +217,22 @@ export function Sidebar() {
             </Text>
           </View>
         </If>
-        <View
-          testID="memories-btn"
-          role="button"
-          accessibilityLabel={t("sidebar.memories")}
-          class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-            mainPanel() === "memories"
-              ? "bg-sidebar-accent"
-              : "hover:bg-sidebar-accent active:bg-sidebar-accent"
-          }`}
-          onPress={() => void toggleMemoriesPanel()}
-        >
-          <MemoryIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
-        </View>
+        <If when={props.memoriesEnabled}>
+          <View
+            testID="memories-btn"
+            role="button"
+            accessibilityLabel={t("sidebar.memories")}
+            class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
+              mainPanel() === "memories"
+                ? "bg-sidebar-accent"
+                : "hover:bg-sidebar-accent active:bg-sidebar-accent"
+            }`}
+            onPress={props.toggleMemories}
+          >
+            <MemoryIcon size={15} />
+            <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
+          </View>
+        </If>
         <View
           testID="settings-btn"
           role="button"

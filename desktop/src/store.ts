@@ -168,6 +168,8 @@ export const pendingAttachments = signal<AttachmentRef[]>([]);
 export const editingRunId = signal<string | null>(null);
 export const editingText = signal("");
 
+export const compiledFeatures = signal<readonly string[]>([]);
+
 // Layout & drawers
 export const sidebarOpen = signal(true);
 export const inspectorOpen = signal(false);
@@ -410,6 +412,7 @@ function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnap
     if (settings?.workspaceRoot || bootstrap.workspaceRoot) {
       workspaceRoot.set(settings?.workspaceRoot || bootstrap.workspaceRoot);
     }
+    compiledFeatures.set(bootstrap.compiledFeatures);
     providers.set(bootstrap.providers ?? []);
     models.set(bootstrap.models ?? []);
     chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);

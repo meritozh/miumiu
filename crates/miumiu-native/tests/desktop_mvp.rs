@@ -242,6 +242,7 @@ async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> 
         json!({ "id": pid, "keySource": p["keySource"], "enabled": p["enabled"], "authenticated": p["authenticated"], "modelCount": model_count })
     }).collect();
     Json(json!({
+        "bundleName": "standard", "compiledFeatures": ["knowledge/memory"],
         "dataRoot": s.data_root, "workspaceRoot": s.workspace_root, "defaultSessionId": s.default_session,
         "projects": s.projects, "sessions": s.sessions, "providers": providers, "models": s.models, "chatRoute": s.chat_route,
     }))

@@ -5,6 +5,13 @@ export RUSTUP_AUTO_INSTALL=0
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+# Panel adapters get actions and projections from the host, including for
+# multiline imports, dynamic imports and re-exports.
+if grep -rEn "['\"]([^'\"]*/)?(bridge|store)(\.tsx?)?['\"]" desktop/src/panels; then
+  echo "Panels must use PanelContext instead of importing bridge or store" >&2
+  exit 1
+fi
+
 # The harness builds the same with or without Work: the task that owns a
 # round reaches it only through the ports in src/harness/round.rs.
 echo "=== harness boundary ==="

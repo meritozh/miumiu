@@ -37,6 +37,10 @@ errors:
   memoryPageRepeated: "daemon 重复返回了同一页记忆"
   memoryChanged: "这条记忆刚刚被改过，已显示最新的内容，请再试一次。"
 
+panel:
+  failed: "面板加载失败"
+  reset: "重置面板"
+
 app:
   starting: "正在启动 MiuMiu…"
   crashed:

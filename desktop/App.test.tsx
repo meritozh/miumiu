@@ -2,6 +2,7 @@ import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
   needsSetup: boolean;
+  compiledFeatures?: string[];
   unconfigured?: boolean;
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
@@ -147,6 +148,8 @@ function createNativeStubs(opts: StubOptions) {
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
   const bootstrap = {
+    bundleName: "standard",
+    compiledFeatures: opts.compiledFeatures ?? ["knowledge/memory"],
     dataRoot: "/tmp/miumiu-test",
     workspaceRoot: "/tmp/miumiu-ws",
     defaultSessionId: "sess-1",
@@ -522,6 +525,12 @@ test("ready workspace renders sidebar, toggles inspector, and opens settings", a
   await app.press("id:settings-btn");
   await app.waitFor("Appearance");
   expect(app.shows("id:settings-back-btn")).toBe(true);
+});
+
+test("a bundle without memory has no Memories entry", async () => {
+  const { app } = await openApp({ needsSetup: false, compiledFeatures: [] });
+  await app.waitFor("id:new-chat-btn");
+  expect(app.shows("id:memories-btn")).toBe(false);
 });
 
 test("initializes model selector from live bootstrap chatRoute and preserves it across settings saves", async () => {
