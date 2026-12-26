@@ -133,13 +133,36 @@ fn parse_loose_frontmatter(raw: &str) -> (LooseSkillFrontmatter, &str) {
     (LooseSkillFrontmatter::default(), raw)
 }
 
+#[cfg(feature = "feature-skills")]
+const SKILL_READ_NAME: &str = "skill_read";
+
+#[cfg(feature = "feature-skills")]
+pub(crate) fn guidance(packages: &[SkillPackage]) -> String {
+    const BUDGET_BYTES: usize = 4096;
+    let mut text = format!("Available skills. Call {SKILL_READ_NAME}(name) for instructions before use.");
+    for package in packages {
+        let description = package.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let entry = format!("\n- {}: {}", package.name, description);
+        let remaining = BUDGET_BYTES - text.len();
+        if entry.len() > remaining {
+            if remaining >= package.name.len() + 8 {
+                text.push_str(&entry[..entry.floor_char_boundary(remaining - 3)]);
+                text.push('…');
+            }
+            break;
+        }
+        text.push_str(&entry);
+    }
+    text
+}
+
 pub(crate) struct SkillRead(BTreeMap<String, String>);
 
 impl SkillRead {
     #[cfg(feature = "feature-skills")]
     pub(crate) fn tool(self) -> Tool {
         Tool {
-            name: "skill_read".into(),
+            name: SKILL_READ_NAME.into(),
             description: "Read a loaded skill's instructions by exact name.".into(),
             input_schema: serde_json::json!({
                 "type":"object", "properties":{"name":{"type":"string"}},

@@ -883,26 +883,6 @@ async fn start_graph(
 }
 
 #[cfg(feature = "feature-skills")]
-fn skill_guidance(packages: &[SkillPackage]) -> String {
-    const BUDGET_BYTES: usize = 4096;
-    let mut text = String::from("Available skills. Call skill_read(name) for instructions before use.");
-    for package in packages {
-        let description = package.description.split_whitespace().collect::<Vec<_>>().join(" ");
-        let entry = format!("\n- {}: {}", package.name, description);
-        let remaining = BUDGET_BYTES - text.len();
-        if entry.len() > remaining {
-            if remaining >= package.name.len() + 8 {
-                text.push_str(&entry[..entry.floor_char_boundary(remaining - 3)]);
-                text.push('…');
-            }
-            break;
-        }
-        text.push_str(&entry);
-    }
-    text
-}
-
-#[cfg(feature = "feature-skills")]
 async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
@@ -925,7 +905,7 @@ async fn start_skills(
         return Ok(packages);
     }
     let reader = instructions.tool();
-    let guidance = skill_guidance(&packages);
+    let guidance = crate::skills::guidance(&packages);
     prompts.add(
         "feature/skills",
         25,
