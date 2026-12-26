@@ -111,7 +111,7 @@ agent-client-protocol = { version = "=5.10.0", default-features = false }
 process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # MCP
-rmcp = { version = "1.5", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3.17", features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 http = "1"
 sse-stream = "0.2"
 
