@@ -1,3 +1,4 @@
+import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
@@ -56,8 +57,6 @@ import type {
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
-/** What the main area shows beside the sidebar. */
-export type MainPanel = "chat" | "settings" | "memories";
 
 /**
  * A purge the owner is confirming: the session's preview once fetched, and
@@ -171,22 +170,35 @@ export const editingText = signal("");
 export const compiledFeatures = signal<readonly string[]>([]);
 
 // Layout & drawers
-export const sidebarOpen = signal(true);
-export const inspectorOpen = signal(false);
-export const mainPanel = signal<MainPanel>("chat");
+export const layout = signal(defaultLayout([]));
+export const settingsOpen = signal(false);
+export const sidebarOpen = computed(() => visible(layout(), "sessions"));
+export const inspectorOpen = computed(() => visible(layout(), "inspector"));
+export const memoriesOpen = computed(() => visible(layout(), "memories"));
+export const chatOpen = computed(() => visible(layout(), "chat"));
+
+export function changeLayout(next: LayoutDoc): void {
+  const loadMemory = !memoriesOpen() && visible(next, "memories");
+  const loadFiles = !inspectorOpen() && visible(next, "inspector");
+  layout.set(next);
+  if (loadMemory) void loadMemories();
+  if (loadFiles) void refreshWorkspaceFiles();
+}
 
 export function resetLayout(): void {
-  batch(() => {
-    sidebarOpen.set(true);
-    inspectorOpen.set(false);
-    mainPanel.set("chat");
-  });
+  settingsOpen.set(false);
+  changeLayout(defaultLayout(compiledFeatures()));
 }
 
-/** Opens `panel`, or goes back to the chat when it is already open. */
-export function toggleMainPanel(panel: Exclude<MainPanel, "chat">): void {
-  mainPanel.update((open) => (open === panel ? "chat" : panel));
+export function showChat(): void {
+  settingsOpen.set(false);
+  changeLayout(openPanel(layout(), "chat", compiledFeatures()));
 }
+
+export function toggleSidebar(): void {
+  changeLayout(togglePanel(layout(), "sessions", compiledFeatures()));
+}
+
 export const projectModal = signal<ProjectModalState>(null);
 export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 
@@ -823,7 +835,7 @@ export async function connectAndLoadWorkspace(): Promise<void> {
     projects.set(sortedProjects);
     sessions.set(sortedSessions);
     activeSessionId.set(initialSessionId);
-    mainPanel.set("chat");
+    settingsOpen.set(false);
     phase.set("ready");
   });
 
@@ -864,7 +876,7 @@ export async function selectSession(sessionId: string): Promise<void> {
   const changed = activeSessionId() !== sessionId;
   batch(() => {
     activeSessionId.set(sessionId);
-    mainPanel.set("chat");
+    showChat();
     editingRunId.set(null);
     editingText.set("");
     if (changed) {
@@ -993,9 +1005,9 @@ export async function confirmPurge(): Promise<void> {
 }
 
 /** Opens the memories view with the memories as they are now, or closes it. */
-export async function toggleMemoriesPanel(): Promise<void> {
-  toggleMainPanel("memories");
-  if (mainPanel() === "memories") await loadMemories();
+export function toggleMemoriesPanel(): void {
+  if (memoriesOpen() && !chatOpen()) return showChat();
+  changeLayout(togglePanel(layout(), "memories", compiledFeatures()));
 }
 
 /** Fetches every memory not forgotten, page by page. */
@@ -1416,10 +1428,8 @@ export async function copyMessageText(id: string, text: string): Promise<void> {
 export const openArtifact = (path: string, reveal = false) =>
   withErrorToast(() => bridge.openPath(path, reveal, activeWorkspaceRoot()));
 
-export async function toggleInspector(): Promise<void> {
-  const next = !inspectorOpen();
-  inspectorOpen.set(next);
-  if (next) await refreshWorkspaceFiles();
+export function toggleInspector(): void {
+  changeLayout(togglePanel(layout(), "inspector", compiledFeatures()));
 }
 
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {

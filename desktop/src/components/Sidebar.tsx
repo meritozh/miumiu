@@ -10,10 +10,11 @@ import {
   pendingApprovalCount,
   projectModal,
   projects,
-  mainPanel,
+  chatOpen,
+  memoriesOpen,
   selectSession,
   sessions,
-  sidebarOpen,
+  toggleSidebar,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -31,7 +32,7 @@ import {
 import { IconButton } from "./ui";
 
 function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) {
-  const isSelected = () => mainPanel() === "chat" && activeSessionId() === props.session.session_id;
+  const isSelected = () => chatOpen() && activeSessionId() === props.session.session_id;
   return (
     <View
       testID={`session-row-${props.session.session_id}`}
@@ -123,7 +124,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
   const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
 
   return (
-    <View class="w-[250px] h-full bg-sidebar border-r border-sidebar-border flex-col">
+    <View class="flex-1 h-full bg-sidebar border-r border-sidebar-border flex-col">
       <View
         class="flex-row items-center justify-between px-3 h-[44px]"
       >
@@ -131,7 +132,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
           testID="sidebar-collapse-btn"
           accessibilityLabel={t("sidebar.hide")}
           class={topBtnCls}
-          onPress={() => sidebarOpen.set(false)}
+          onPress={toggleSidebar}
         >
           <SidebarIcon size={16} />
         </IconButton>
@@ -217,7 +218,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
             role="button"
             accessibilityLabel={t("sidebar.memories")}
             class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-              mainPanel() === "memories"
+              memoriesOpen()
                 ? "bg-sidebar-accent"
                 : "hover:bg-sidebar-accent active:bg-sidebar-accent"
             }`}

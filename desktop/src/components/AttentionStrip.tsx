@@ -6,12 +6,12 @@ import {
   awaitingReconciliation,
   cancelActiveRun,
   isStreamingActive,
-  mainPanel,
+  showChat,
   openPendingSession,
   pendingApprovalCount,
   resetLayout,
   sessionQueue,
-  toggleMainPanel,
+  settingsOpen,
 } from "../store";
 import { type AttentionTarget, revealAttention } from "./attention";
 import { Button } from "./ui";
@@ -38,7 +38,7 @@ export function AttentionStrip() {
 
   const show = (kind: AttentionTarget) => {
     batch(() => {
-      mainPanel.set("chat");
+      showChat();
       if (kind === "approvals" && !activeApprovals().length) void openPendingSession();
       request.set({ kind });
     });
@@ -79,7 +79,7 @@ export function AttentionStrip() {
         <Action id="host-stop-btn" label={t("composer.stop")} onPress={() => void cancelActiveRun()} />
       </If>
       <Action id="reset-layout-btn" label={t("attention.reset")} onPress={resetLayout} />
-      <Action id="settings-btn" label={t("sidebar.settings")} onPress={() => toggleMainPanel("settings")} />
+      <Action id="settings-btn" label={t("sidebar.settings")} onPress={() => settingsOpen.update(open => !open)} />
     </View>
   );
 }

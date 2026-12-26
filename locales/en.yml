@@ -45,6 +45,7 @@ attention:
   reset: "Reset layout"
 
 panel:
+  chat: "Chat"
   failed: "Panel failed to load"
   reset: "Reset panel"
 

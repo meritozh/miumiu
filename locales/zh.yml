@@ -45,6 +45,7 @@ attention:
   reset: "重置布局"
 
 panel:
+  chat: "对话"
   failed: "面板加载失败"
   reset: "重置面板"
 

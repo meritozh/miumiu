@@ -9,7 +9,7 @@ import {
   LANGUAGE_SETTINGS,
   language,
   saveSettingsPatch,
-  mainPanel,
+  settingsOpen,
   settingsSnapshot,
   updateAppearance,
   updateLanguage,
@@ -126,7 +126,7 @@ export function SettingsView() {
             label={t("common.backToChat")}
             class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
             textClass="text-[13px] font-medium text-foreground"
-            onPress={() => mainPanel.set("chat")}
+            onPress={() => settingsOpen.set(false)}
           />
         </View>
 

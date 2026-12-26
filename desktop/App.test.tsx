@@ -1307,3 +1307,18 @@ test("a message withdrawn while a draft is in the composer comes back after the 
   await app.waitFor("id:queued-input", { state: "gone" });
   expect(app.value("id:composer-input")).toBe("A new thought\n\nWhat about the second file?");
 });
+
+test("the approval strip selects chat behind the memories tab", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memories-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  await app.press("id:tab-memories");
+  await app.waitFor("id:memories-back-btn");
+});

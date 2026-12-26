@@ -1,5 +1,6 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import * as adapters from "./src/panels/adapters";
+import { DockArea, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { PANELS, available, type PanelKind } from "./src/panels/registry";
 import type { PanelContext } from "./src/panels/context";
@@ -27,8 +28,10 @@ import {
   initApp,
   phase,
   setupProviders,
-  mainPanel,
-  sidebarOpen,
+  settingsOpen,
+  layout,
+  changeLayout,
+  showChat,
   skipOnboarding,
   toastError,
 } from "./src/store";
@@ -141,11 +144,11 @@ const cx: PanelContext = {
   t,
   memoriesEnabled: () => available("memories", compiledFeatures()),
   toggleMemories: () => void toggleMemoriesPanel(),
-  showChat: () => mainPanel.set("chat"),
+  showChat,
 };
 
 function Panel(props: { kind: PanelKind }) {
-  const Render = () => PANELS[props.kind].render(cx);
+  const Render = () => adapters[props.kind](cx);
   return (
     <ErrorBoundary
       fallback={(error, reset) => (
@@ -165,15 +168,18 @@ function Panel(props: { kind: PanelKind }) {
 
 function MainWorkspace() {
   return (
-    <View class="flex-1 flex-row bg-background">
-      <If when={sidebarOpen()}>
-        <Panel kind="sessions" />
-      </If>
-      <If when={mainPanel() === "memories" && cx.memoriesEnabled()} else={<Panel kind="chat" />}>
-        <Panel kind="memories" />
-      </If>
-      <Panel kind="inspector" />
-    </View>
+    <DockArea
+      class="flex-1 bg-background"
+      layout={layout().dock}
+      onLayoutChange={({ layout }) => changeLayout({ dock: layout })}
+      panels={Object.values(PANELS).map(({ kind, closable }) => ({ id: kind, closable }))}
+      renderPanel={({ id }) => <Panel kind={id as PanelKind} />}
+      renderTab={({ panel, active }) => (
+        <Text testID={`tab-${panel}`} class={`px-3 py-1 text-[12px] ${active ? "text-primary" : "text-muted-foreground"}`}>
+          {t(PANELS[panel as PanelKind].titleKey)}
+        </Text>
+      )}
+    />
   );
 }
 
@@ -185,7 +191,7 @@ function HostFrame() {
       <If when={toastError()}>
         {(err) => <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />}
       </If>
-      <If when={mainPanel() === "settings"} else={<MainWorkspace />}>
+      <If when={settingsOpen()} else={<MainWorkspace />}>
         <SettingsView />
       </If>
       <ProjectModal />
