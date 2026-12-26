@@ -2900,4 +2900,57 @@ mod b1 {
         assert_eq!((settled.phase, note.actor.as_str()), (AttemptPhase::Failed, "owner"));
         release_and_stop(&model, &held.driver).await;
     }
+
+    /// Asking about a delegated step in doubt and releasing its attempt
+    /// once answered need no slot: while another Work's round holds the
+    /// only one, the resumed Work is asked, and the owner's answer closes
+    /// the step's attempt (actor `work`), with no round of its own. Before,
+    /// a full set of slots kept the driver from looking at ready Works at
+    /// all, so the question waited for a slot, and a restart meanwhile left
+    /// the Work at `EnvironmentChanged`.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_step_in_doubt_is_asked_about_and_released_while_every_slot_runs() {
+        use crate::harness::ledger::AttemptPhase;
+        let mut f = Fixture::new();
+        // The other Work's round asks a question of its own once let
+        // through, and so does the next round of the Work in doubt.
+        let inner = delegated_shell_turns([decision_turn(vec![1]), decision_turn(vec![1, 2])]);
+        let model = gated(inner.clone());
+        model.release.add_permits(2);
+        let held = cut_off_a_delegated_shell(&mut f, inner, model.clone(), Cut::Pause).await;
+        let id = held.id;
+        // The driver runs one round at a time; the other Work's round takes
+        // the slot and waits in its model call. It reads a directory apart
+        // from the checkout, which the step's attempt holds.
+        let mut request = create_request(&f);
+        let apart = f.dir.path().canonicalize().unwrap().join("apart");
+        fs::create_dir(&apart).unwrap();
+        request.spec.directories = vec![apart];
+        let other = runtime(&f).create(crate::features::standard_snapshot(), request).unwrap().work_id;
+        let holds_the_slot = async {
+            while model.calls.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), holds_the_slot).await.unwrap_or_else(|_| panic!("the other Work's round starts: {:?}", f.view(other)));
+        assert!(f.view(other).active_run.is_some());
+
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        let asked = asked_about_the_step(&f, &held).await;
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3, "asked with no round of its own");
+        assert!(f.view(other).active_run.is_some(), "the other Work's round still holds the slot");
+
+        answer(&f, id, &asked, "确认未发生");
+        let released = async {
+            while held.ledger.current(&held.call.run).unwrap().unwrap().phase == AttemptPhase::NeedsReconciliation {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), released).await.expect("the answer releases the step's attempt");
+        released_by_work(&held);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 3, "released with no round of its own");
+        assert!(f.view(other).active_run.is_some(), "the other Work's round still holds the slot");
+        release_and_stop(&model, &held.driver).await;
+    }
 }

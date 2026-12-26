@@ -516,6 +516,8 @@ impl WorkDriver {
                     slots.start(self.clone(), work.work_id);
                     continue;
                 }
+            } else if !stopping {
+                self.clear_steps_while_full(slots).await?;
             }
             tokio::select! {
                 Some(result) = slots.tasks.join_next_with_id(), if !slots.owners.is_empty() => {
@@ -549,8 +551,7 @@ impl WorkDriver {
                     if work.answer_priority == priority
                         && !slots.contains(work.work_id)
                         && self.session_free(&work).await?
-                        && self.release_answered_steps(&work).await?
-                        && self.ask_steps_in_doubt(&work).await
+                        && self.steps_clear(&work).await?
                     {
                         return Ok(Some(work));
                     }
@@ -562,6 +563,37 @@ impl WorkDriver {
             }
         }
         Ok(None)
+    }
+
+    /// Clears the delegated steps of each ready Work no slot runs while
+    /// every slot runs a round (`steps_clear`): releasing a step the owner
+    /// answered for and asking about one in doubt need no slot, and a
+    /// question that waited for one would wait as long as the slots' rounds
+    /// run, or past a restart, which leaves a ready Work whose graph waits
+    /// with no resume point at `EnvironmentChanged`. The session's open turn
+    /// does not hold them back either. Made again at each pass while the
+    /// slots stay full, so a release that keeps failing is logged each time
+    /// until a slot frees and its round is refused visibly.
+    async fn clear_steps_while_full(&self, slots: &Slots) -> WorkResult<()> {
+        let mut after = None;
+        loop {
+            let page = self.runtime.store.ready(after.as_deref(), 8)?;
+            for work in page.items.iter().filter(|work| !slots.contains(work.work_id)) {
+                self.steps_clear(work).await?;
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Whether the ready `work`'s delegated steps leave its next round free
+    /// to open: the attempts of the steps the owner answered for are
+    /// released first (`release_answered_steps`), then a step still in doubt
+    /// is asked about instead of opening the round (`ask_steps_in_doubt`).
+    async fn steps_clear(&self, work: &WorkState) -> WorkResult<bool> {
+        Ok(self.release_answered_steps(work).await? && self.ask_steps_in_doubt(work).await)
     }
 
     /// Whether the next round of the ready `work` can open its turn in the
