@@ -427,7 +427,7 @@ async fn start_services<B: Bundle>(
     #[cfg(feature = "feature-skills")]
     let skills = if compiled.contains(&crate::features::EXTENSION_SKILLS) {
         Arc::new(
-            start_skills(paths, &config, &tools, &sandbox, cleanup).await?,
+            start_skills(paths, &config, &tools, &prompts, &sandbox, cleanup).await?,
         )
     } else {
         Arc::new(Vec::new())
@@ -883,10 +883,31 @@ async fn start_graph(
 }
 
 #[cfg(feature = "feature-skills")]
+fn skill_guidance(packages: &[SkillPackage]) -> String {
+    const BUDGET_BYTES: usize = 4096;
+    let mut text = String::from("Available skills. Call skill_read(name) for instructions before use.");
+    for package in packages {
+        let description = package.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let entry = format!("\n- {}: {}", package.name, description);
+        let remaining = BUDGET_BYTES - text.len();
+        if entry.len() > remaining {
+            if remaining >= package.name.len() + 8 {
+                text.push_str(&entry[..entry.floor_char_boundary(remaining - 3)]);
+                text.push('…');
+            }
+            break;
+        }
+        text.push_str(&entry);
+    }
+    text
+}
+
+#[cfg(feature = "feature-skills")]
 async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
     tools: &ToolRegistry,
+    prompts: &PromptRuntime,
     sandbox: &Arc<crate::tools::sandbox::Sandbox>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<Vec<SkillPackage>> {
@@ -895,11 +916,24 @@ async fn start_skills(
     } else {
         config.skills.roots.clone()
     };
-    let report = crate::skills::load_skill_roots(&roots);
+    let (report, instructions) = crate::skills::load_with_instructions(&roots);
     for diagnostic in &report.diagnostics {
         tracing::warn!(path = %diagnostic.path, "skill package diagnostic: {}", diagnostic.error);
     }
     let packages = report.packages;
+    if packages.is_empty() {
+        return Ok(packages);
+    }
+    let reader = instructions.tool();
+    let guidance = skill_guidance(&packages);
+    prompts.add(
+        "feature/skills",
+        25,
+        PromptTarget::System,
+        Some(reader.feature.clone()),
+        move |_| guidance.clone(),
+    )?;
+    cleanup.tool_registrations.push(tools.register_scoped(FeatureScopeId::GLOBAL, reader)?);
     cleanup
         .tool_registrations
         .extend(crate::skills::register_skill_tools(
@@ -1096,6 +1130,51 @@ mod tests {
     use miumiu_contracts::prompt::PromptRequest;
     use miumiu_contracts::tool::ToolEffectContract;
     use serde_json::json;
+
+    #[cfg(feature = "feature-skills")]
+    #[tokio::test]
+    async fn skills_disclose_metadata_and_read_only_loaded_instructions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(&paths.config, r#"{"llm":{"providers":{},"routing":{}}}"#).unwrap();
+        let plugin_config::LoadConfigResult::Ok(config) = plugin_config::load_config(&paths).unwrap()
+        else { panic!("expected a loaded config") };
+        let sandbox = crate::tools::sandbox::Sandbox::new(tmp.path().into(), Default::default()).unwrap();
+        let tools = ToolRegistry::new();
+        let prompts = PromptRuntime::new();
+        let mut cleanup = CompositionCleanup::new();
+        let features = crate::features::standard_snapshot();
+        let scope = FeatureScopeId::GLOBAL;
+        let request = PromptRequest { session_id: "skills".into(), topic_id: None };
+        start_skills(&paths, &config, &tools, &prompts, &sandbox, &mut cleanup).await.unwrap();
+        assert!(prompts.render(&features, &request).system.is_empty());
+        assert!(tools.snapshot(scope, &features).get("skill_read").is_none());
+
+        let root = Path::new(&paths.skills_dir);
+        for (id, description) in [("Demo", "Demo skill".into()), ("Other", "文".repeat(5000))] {
+            std::fs::create_dir(root.join(id)).unwrap();
+            std::fs::write(
+                root.join(id).join("SKILL.md"),
+                format!("---\r\nname: {id}\r\ndescription: {description}\r\n---\r\nprivate instructions"),
+            ).unwrap();
+        }
+        start_skills(&paths, &config, &tools, &prompts, &sandbox, &mut cleanup).await.unwrap();
+        let system = prompts.render(&features, &request).system;
+        assert!(system.len() <= 4096 && system.contains("skill_read(name)"));
+        assert!(system.contains("Demo: Demo skill") && system.contains("Other: 文"));
+        assert!(!system.contains("private instructions"));
+
+        std::fs::write(root.join("Demo/SKILL.md"), "replacement").unwrap();
+        let snapshot = tools.snapshot(scope, &features);
+        let context = ToolInvocationContext::new(scope, &features);
+        assert_eq!(snapshot.get("skill_read").unwrap().effect, ToolEffectContract::read_only());
+        let result = snapshot.execute("skill_read", &json!({"name":"Demo"}), &context).await;
+        assert_eq!(result.output, json!({"body":"private instructions"}));
+        for name in ["missing", "../Demo", "Demo/SKILL.md"] {
+            assert!(!snapshot.execute("skill_read", &json!({"name":name}), &context).await.success);
+        }
+    }
 
     struct Echo;
     #[async_trait::async_trait]
