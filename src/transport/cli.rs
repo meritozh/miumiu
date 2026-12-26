@@ -118,11 +118,16 @@ pub enum SessionCommands {
     Mode {
         session: String,
         /// How far a turn acts before it asks; `default` leaves it to each
-        /// harness (the builtin runs full access, an outside agent
-        /// auto-accept-edits).
+        /// harness (the builtin runs full access, an external agent
+        /// auto-accept-edits). An external agent decides which of its
+        /// actions to ask about and may edit files or run commands without
+        /// asking, in any mode; MiuMiu answers only what it asks, by this
+        /// mode.
         #[arg(value_enum)]
         mode: SessionModeArg,
-        /// Only read and plan: change nothing.
+        /// Only read and plan: MiuMiu refuses every change it is asked
+        /// about. An external agent may still edit files or run commands
+        /// without asking, even with --plan.
         #[arg(long)]
         plan: bool,
     },
@@ -537,6 +542,18 @@ mod tests {
         }
         for invalid in [&["miumiu", "session", "mode", "s1", "plan"][..], &["miumiu", "session", "mode", "s1"], &["miumiu", "session", "mode", "s1", "full_access"]] {
             assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+        }
+    }
+
+    /// The CLI's mode picker says what the desktop's does: MiuMiu's rule
+    /// binds only what an external agent asks, in the mode and with --plan.
+    #[test]
+    fn session_mode_help_says_an_external_agent_may_act_without_asking() {
+        let cli = Cli::command();
+        let mode = cli.find_subcommand("session").and_then(|s| s.find_subcommand("mode")).unwrap();
+        for id in ["mode", "plan"] {
+            let help = mode.get_arguments().find(|a| a.get_id() == id).and_then(|a| a.get_help()).unwrap().to_string();
+            assert!(help.contains("An external agent") && help.contains("without asking"), "{id}: {help}");
         }
     }
 
