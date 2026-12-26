@@ -2552,11 +2552,17 @@ mod b1 {
     /// whose later rounds take `next`.
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
     fn delegated_shell_turns(next: impl IntoIterator<Item = Vec<MockStreamEvent>>) -> MockModel {
-        let first = [
+        MockModel::from_stream_turns(delegating("sleep 5").into_iter().chain(next))
+    }
+
+    /// The model turns of a round that delegates a step, and of the step,
+    /// which runs `command` in the Work's shell.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn delegating(command: &str) -> [Vec<MockStreamEvent>; 2] {
+        [
             vec![MockStreamEvent::tool_call("hand-off", "delegate", json!({"request": {"task": "wait it out", "tools": ["shell"]}})), MockStreamEvent::final_response_with_default_usage()],
-            vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": "sleep 5", "timeoutSecs": 30})), MockStreamEvent::final_response_with_default_usage()],
-        ];
-        MockModel::from_stream_turns(first.into_iter().chain(next))
+            vec![MockStreamEvent::tool_call("wait-it", "shell", json!({"command": command, "timeoutSecs": 30})), MockStreamEvent::final_response_with_default_usage()],
+        ]
     }
 
     /// How a delegated step's running shell is cut off
@@ -2596,41 +2602,65 @@ mod b1 {
     {
         let rt = graph_host(f, inner);
         let id = rt.create(crate::features::standard_snapshot(), graph_request(f, Some(true), Default::default())).unwrap().work_id;
-        cut_off_work(f, id, model, cut).await
+        cut_off_work(f, id, model, cut, None).await
     }
 
     /// Starts a driver over the coding Work `id` on `f`, whose rounds' model
     /// calls reach `model`, and once its first round's delegated step runs
-    /// its shell (`delegated_shell_turns`), cuts it off by `cut`. Waits until
-    /// the round settles and checks what it leaves: the stop ends the shell,
-    /// so the step is in doubt; its attempt awaits reconciliation in the
-    /// Work's checkout, its node and graph are effect-unknown, and the Work
-    /// asks nothing.
+    /// its shell (`delegated_shell_turns`), cuts it off by `cut`
+    /// (`cut_the_running_step`, `started` as it says).
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
-    async fn cut_off_work<M>(f: &Fixture, id: WorkId, model: M, cut: Cut) -> CutOff
+    async fn cut_off_work<M>(f: &Fixture, id: WorkId, model: M, cut: Cut, started: Option<&str>) -> CutOff
     where
         M: ModelClient + Clone + 'static,
     {
-        use crate::harness::ledger::AttemptPhase;
-        use crate::runtime::graph::{model::{GraphRunStatus, GraphSuspensionReason, NodeExecutionStatus}, GraphStore};
         let rt = runtime(f);
-        let cycle = rt.store.work(id).unwrap().cycle_no;
         let (ledger, registry) = (super::execution_tests::ledger(f), Arc::new(ToolRegistry::new()));
         let context = ContextCoordinator::new(f.db.clone(), f.runtime.clone()).unwrap();
         let sessions = super::execution_tests::sessions(f, &rt, context, registry.clone(), ledger.clone(), model).await;
         let runs = Arc::new(RunEngine::new(f.runtime.clone()));
         let driver = WorkDriver::start_with_limits(1, true, rt.clone(), runs, sessions.clone(), registry, sessions.harness().clone()).await.unwrap();
+        let (call, decision) = cut_the_running_step(f, id, &driver, &ledger, cut, started).await;
+        CutOff { id, driver, sessions, ledger, call, decision }
+    }
+
+    /// Once a delegated step of the Work `id`'s cycle runs its shell on
+    /// `driver`, cuts it off by `cut`, and returns the step's agent call
+    /// and the decision its graph waits for. The shell runs once the step's
+    /// command wrote the file `started` names into the checkout; with none,
+    /// once the Work marks its cycle as written outside its tools, just
+    /// before the command starts (the shell's intent alone is recorded
+    /// before the checks a stop fails with no effect), which only the
+    /// cycle's first command can tell. Waits until the round settles and
+    /// checks what it leaves: the stop ends the shell, so the step is in
+    /// doubt; its attempt awaits reconciliation in the Work's checkout, its
+    /// node and graph are effect-unknown, and the Work asks nothing.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    async fn cut_the_running_step(
+        f: &Fixture,
+        id: WorkId,
+        driver: &WorkDriver,
+        ledger: &crate::harness::ledger::AttemptLedger,
+        cut: Cut,
+        started: Option<&str>,
+    ) -> (miumiu_contracts::harness::ChildCall, crate::work::ChildDecision) {
+        use crate::harness::ledger::AttemptPhase;
+        use crate::runtime::graph::{model::{GraphRunStatus, GraphSuspensionReason, NodeExecutionStatus}, GraphStore};
+        let rt = runtime(f);
+        let cycle = rt.store.work(id).unwrap().cycle_no;
         let store = GraphStore::new(f.runtime.clone());
-        // The step's shell runs once the Work marks its cycle as written
-        // outside its tools, just before the command starts: the shell's
-        // intent alone is recorded before the checks a stop fails with no
-        // effect.
+        let child = |graph: &crate::runtime::graph::model::GraphRun| store.list_node_executions(&graph.run_id).unwrap().pop().and_then(|e| e.value.child);
         let running = async {
             loop {
                 tokio::time::sleep(Duration::from_millis(20)).await;
-                let Some(graph) = store.work_children(id, cycle).unwrap().pop() else { continue };
-                let Some(call) = store.list_node_executions(&graph.run_id).unwrap().pop().and_then(|e| e.value.child) else { continue };
-                if rt.store.has_external_write(id, cycle).unwrap() {
+                // A step the owner answered for closed its graph.
+                let open = store.work_children(id, cycle).unwrap().into_iter().filter(|g| !matches!(g.status, GraphRunStatus::Completed | GraphRunStatus::Failed | GraphRunStatus::Cancelled));
+                let Some(call) = open.filter_map(|g| child(&g)).last() else { continue };
+                let runs = match started {
+                    Some(file) => rt.environment(id).unwrap().is_some_and(|env| env.directory.join(file).exists()),
+                    None => rt.store.has_external_write(id, cycle).unwrap(),
+                };
+                if runs {
                     return call;
                 }
             }
@@ -2650,20 +2680,20 @@ mod b1 {
         let expected: &[RecoveryReason] = if cut == Cut::Pause { &[] } else { &[RecoveryReason::AwaitingResume] };
         assert!(expected.iter().all(|r| view.recovery.contains(r)) && !view.recovery.contains(&RecoveryReason::UnknownEffects), "{cut:?}: {:?}", view.recovery);
         assert!(view.attention.is_none(), "{cut:?}: the Work asks nothing: {view:?}");
-        let graph = store.work_children(id, cycle).unwrap().remove(0);
+        let graph = store.work_children(id, cycle).unwrap().into_iter().find(|g| child(g).as_ref() == Some(&call)).expect("the step's graph");
         let execution = store.list_node_executions(&graph.run_id).unwrap().remove(0).value;
         assert_eq!((graph.status, execution.status, execution.child.as_ref()), (GraphRunStatus::EffectUnknown, NodeExecutionStatus::EffectUnknown, Some(&call)), "{cut:?}");
-        let child = ledger.current(&call.run).unwrap().unwrap();
-        assert_eq!((child.phase, child.pending_actions.len()), (AttemptPhase::NeedsReconciliation, 1), "{cut:?}: {:?}", child.pending_actions);
+        let attempt = ledger.current(&call.run).unwrap().unwrap();
+        assert_eq!((attempt.phase, attempt.pending_actions.len()), (AttemptPhase::NeedsReconciliation, 1), "{cut:?}: {:?}", attempt.pending_actions);
         let checkout = rt.environment(id).unwrap().expect("the Work's checkout").directory.canonicalize().unwrap();
-        assert_eq!(child.scope.workspace.as_deref(), Some(checkout.as_path()), "{cut:?}: the step's attempt holds the checkout");
+        assert_eq!(attempt.scope.workspace.as_deref(), Some(checkout.as_path()), "{cut:?}: the step's attempt holds the checkout");
         let decision = crate::work::ChildDecision {
             run_id: graph.run_id.clone(),
             plan_revision: graph.active_plan_revision,
             execution_id: execution.execution_id.clone(),
             reason: GraphSuspensionReason::EffectUnknown,
         };
-        CutOff { id, driver, sessions, ledger, call, decision }
+        (call, decision)
     }
 
     /// The ledger of the next start, which recovers the stores, graphs
@@ -2845,7 +2875,7 @@ mod b1 {
         let id = receipt.work_id;
         drop(human);
 
-        let held = cut_off_work(&f, id, model, Cut::Pause).await;
+        let held = cut_off_work(&f, id, model, Cut::Pause, None).await;
         held.driver.attach_intake(intake.clone()).await;
         let pending = || topics.get_topic("front", topic.topic_id).unwrap().unwrap().pending_attention;
         assert_eq!(pending(), None, "the paused Work asks nothing");
@@ -2952,5 +2982,67 @@ mod b1 {
         assert_eq!(model.calls.load(Ordering::SeqCst), 3, "released with no round of its own");
         assert!(f.view(other).active_run.is_some(), "the other Work's round still holds the slot");
         release_and_stop(&model, &held.driver).await;
+    }
+
+    /// A new coding Work on a host whose graphs' model calls reach `inner`
+    /// (`graph_host`), whose repository ignores `*.mark` files: a step's
+    /// command can mark that it runs without changing what the checkout
+    /// holds.
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    fn coding_work_ignoring_marks(f: &mut Fixture, inner: MockModel) -> WorkId {
+        let rt = graph_host(f, inner);
+        let request = graph_request(f, Some(true), Default::default());
+        let repository = request.spec.coding.as_ref().unwrap().repository.clone();
+        fs::write(repository.join(".gitignore"), "*.mark\n").unwrap();
+        git(&repository, &["add", ".gitignore"]);
+        git(&repository, &["commit", "-qm", "ignore marks"]);
+        rt.create(crate::features::standard_snapshot(), request).unwrap().work_id
+    }
+
+    /// Two delegated steps of one cycle in doubt, one after the other: a
+    /// pause cuts off the first step's command, the driver asks about it
+    /// once the owner resumes, and the answer releases its attempt; the
+    /// next round runs and delegates a second step, whose command a pause
+    /// cuts off too. Once resumed, the driver asks about the second step
+    /// before any model call, the first step's graph and question in the
+    /// same cycle notwithstanding, and the answer releases it; the next
+    /// round runs. The commands write only ignored files, so the checkout
+    /// stays as last confirmed (a tracked file written is another matter:
+    /// a known limit). Two steps are never in doubt at once on one
+    /// checkout: a step in doubt ends its round, and its attempt holds the
+    /// checkout against any other step's (`workspace_busy`).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_second_step_in_doubt_in_a_cycle_is_asked_about_before_any_round() {
+        let mut f = Fixture::new();
+        // The round after the second answer takes the Work's instruction
+        // and both answers, and asks a question of its own.
+        let turns = delegating("touch first.mark && sleep 5").into_iter().chain(delegating("touch second.mark && sleep 5")).chain([decision_turn(vec![1, 2, 3])]);
+        let model = MockModel::from_stream_turns(turns);
+        let id = coding_work_ignoring_marks(&mut f, model.clone());
+        let first = cut_off_work(&f, id, model.clone(), Cut::Pause, Some("first.mark")).await;
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        let asked = asked_about_the_step(&f, &first).await;
+        assert_eq!(model.request_count(), 2, "asked before any round");
+
+        answer(&f, id, &asked, "确认未发生");
+        let (call, decision) = cut_the_running_step(&f, id, &first.driver, &first.ledger, Cut::Pause, Some("second.mark")).await;
+        released_by_work(&first);
+        assert_ne!(call, first.call, "a second step");
+        assert_eq!(model.request_count(), 4, "the next round and its step");
+        let second = CutOff { id, driver: first.driver.clone(), sessions: first.sessions.clone(), ledger: first.ledger.clone(), call, decision };
+
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        let again = asked_about_the_step(&f, &second).await;
+        assert!(again.id > asked.id, "{again:?}");
+        assert_eq!(model.request_count(), 4, "asked before any model call");
+
+        answer(&f, id, &again, "确认已发生");
+        let next = wait_for(&f, id, WorkPhase::NeedsAnswer).await;
+        assert!(next.recovery.is_empty(), "{:?}", next.recovery);
+        assert_eq!(model.request_count(), 5, "the next round ran");
+        assert_eq!(question(&f, id, next.attention.unwrap()).child, None, "the round's own question");
+        released_by_work(&second);
+        first.driver.stop(Duration::from_secs(5)).await.unwrap();
     }
 }
