@@ -1214,6 +1214,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     pub(crate) session_runtime: Arc<SessionRuntime>,
+    pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     #[cfg(feature = "feature-work")]
     work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
@@ -1345,6 +1346,7 @@ impl Runtime {
             metrics,
             sessions,
             session_sweeper,
+            desktop_layout,
             control_events,
             graph,
             skills,
@@ -1384,6 +1386,7 @@ impl Runtime {
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             queue_recovered: Default::default(),
             queue_stop: tokio_util::sync::CancellationToken::new(),
+            desktop_layout,
             control_events,
             distill_enabled,
         };

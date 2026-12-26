@@ -405,6 +405,7 @@ pub enum DaemonEventPayload {
     Conversation(ConversationEvent),
     TopicUpdated(TopicUpdatedEvent),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
+    DesktopLayoutChanged { revision: u64 },
     ProjectsChanged(Vec<ProjectRecord>),
     SessionsChanged(Vec<ChatSessionSummary>),
     /// A request waits for the owner in the session the stream follows (or

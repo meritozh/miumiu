@@ -260,6 +260,7 @@ pub struct CoreComposition {
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) metrics: Arc<crate::runtime::metrics::Metrics>,
     pub(crate) sessions: Arc<SessionRuntime>,
+    pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     pub(crate) control_events: crate::runtime::control_events::ControlEvents,
     pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
@@ -322,6 +323,10 @@ async fn start_services<B: Bundle>(
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     context.attach_topics(topics.clone());
     let control_events = crate::runtime::control_events::ControlEvents::new(store.clone());
+
+    let desktop_layout = crate::runtime::desktop_layout::DesktopLayoutStore::new(
+        store.shared_state(), control_events.clone(),
+    );
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
@@ -588,6 +593,7 @@ async fn start_services<B: Bundle>(
         metrics,
         sessions,
         session_sweeper,
+        desktop_layout,
         control_events,
         graph,
         skills,

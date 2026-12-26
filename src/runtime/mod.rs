@@ -6,6 +6,7 @@ pub mod config;
 pub mod context;
 pub mod control_events;
 pub mod conversation;
+pub(crate) mod desktop_layout;
 pub(crate) mod execution;
 pub mod graph;
 pub mod metrics;
