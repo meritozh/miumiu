@@ -124,7 +124,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 # Default features resolve external `$ref`s over HTTP and from files; tool schemas come
 # from MCP servers, so schema compilation must never reach the network or disk.
-jsonschema = { version = "0.33", default-features = false }
+jsonschema = { version = "0.67", default-features = false }
 glob = "0.3"
 
 # Error handling

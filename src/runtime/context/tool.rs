@@ -88,7 +88,7 @@ pub(super) fn normalize(input: &Value) -> anyhow::Result<Value> {
         jsonschema::validator_for(&input_schema()).expect("context tool schema must be valid")
     });
     if let Err(error) = validator.validate(input) {
-        anyhow::bail!("invalid context request at {}: {error}", error.instance_path);
+        anyhow::bail!("invalid context request at {}: {error}", error.instance_path());
     }
     Ok(request.clone())
 }

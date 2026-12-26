@@ -49,7 +49,7 @@ fn violations(name: &str, value: &Value, reading: Reading) -> Vec<String> {
         "allOf": [{"$ref": format!("#/definitions/{name}")}],
     });
     let validator = jsonschema::validator_for(&root).unwrap();
-    validator.iter_errors(value).map(|e| format!("{}: {e}", e.instance_path)).collect()
+    validator.iter_errors(value).map(|e| format!("{}: {e}", e.instance_path())).collect()
 }
 
 fn lookup<'a>(definitions: &'a Value, name: &str) -> Option<&'a Value> {
