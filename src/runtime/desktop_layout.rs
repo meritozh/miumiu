@@ -4,16 +4,19 @@ use crate::daemon::protocol::DaemonEventPayload;
 use miumiu_contracts::desktop_layout::{DesktopLayout, LayoutFormat, PutDesktopLayout};
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 
 const NAMESPACE: &str = "runtime.desktop_layout_v1";
 const KEY: &[u8] = b"main";
 const MAX_VALUE_BYTES: usize = 256 * 1024;
+// Leave room under serde_json's recursion limit for both the layout and MMDB envelopes.
+const MAX_VALUE_DEPTH: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct StoredLayout {
     format: LayoutFormat,
-    value: serde_json::Value,
+    value: Value,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,10 +27,27 @@ pub(crate) enum LayoutError {
     Conflict(u64),
     #[error("desktop layout exceeds 256 KiB")]
     TooLarge,
+    #[error("desktop layout exceeds {MAX_VALUE_DEPTH} nested containers")]
+    TooDeep,
     #[error(transparent)]
     Storage(#[from] mmdb::core::Error),
     #[error(transparent)]
     Encoding(#[from] serde_json::Error),
+}
+
+fn validate_depth(value: &Value) -> Result<(), LayoutError> {
+    let mut pending = vec![(value, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth == MAX_VALUE_DEPTH && (node.is_array() || node.is_object()) {
+            return Err(LayoutError::TooDeep);
+        }
+        match node {
+            Value::Array(items) => pending.extend(items.iter().map(|item| (item, depth + 1))),
+            Value::Object(fields) => pending.extend(fields.values().map(|item| (item, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -52,6 +72,7 @@ impl DesktopLayoutStore {
         if serde_json::to_vec(&value)?.len() > MAX_VALUE_BYTES {
             return Err(LayoutError::TooLarge);
         }
+        validate_depth(&value)?;
         self.commit(StateMutation::Put {
             key: KEY.to_vec(),
             value: serde_json::to_value(StoredLayout { format, value })?,

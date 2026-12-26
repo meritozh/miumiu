@@ -34,6 +34,7 @@ async fn access<T: Send + 'static>(
                 StatusCode::CONFLICT,
                 json!(DesktopLayoutRevision { revision }),
             ),
+            LayoutError::TooDeep => ApiError::bad_request(error.to_string()),
             LayoutError::TooLarge => ApiError(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": error.to_string()}),
@@ -139,7 +140,11 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE,
         )
         .await;
+        let nested = |depth| (0..depth).fold(Value::Null, |child, _| Value::Array(vec![child]));
+        response(put(0, nested(126)), StatusCode::BAD_REQUEST).await;
+        response(put(0, json!({"dock":nested(64)})), StatusCode::BAD_REQUEST).await;
         assert!(events.is_empty());
+        response(request(Method::GET), StatusCode::NOT_FOUND).await;
 
         let value = json!({"dock":{"center":{"panels":["chat"]}}});
         assert_eq!(
@@ -151,7 +156,7 @@ mod tests {
             json!({"format":"miumiu.desktop.layout.v1", "revision":1, "value":value})
         );
         assert_eq!(
-            response(put(1, json!([])), StatusCode::OK).await,
+            response(put(1, nested(64)), StatusCode::OK).await,
             json!({"revision":2})
         );
         assert_eq!(
