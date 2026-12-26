@@ -6,6 +6,7 @@ MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用
 
 | 文档 | 内容 |
 | --- | --- |
+| [扩展指南](extending.md) | 配置、编译期接口、面板隔离与 hook 前提 |
 | [组合根与契约边界](composition-and-contracts.md) | `CoreComposition` 启停生命周期、`miumiu-core` / `miumiu-contracts` 契约、`FeatureSnapshot`、`ToolRegistry`、`PromptRuntime`、`AgentFactory` |
 | [Daemon 协议与客户端架构](daemon-and-clients.md) | 控制面 HTTP/SSE 路由、鉴权与能力令牌、引导与热重载、macOS NSH 桌面端与 `miumiu-native` 桥接 |
 | [运行时与存储架构](runtime-and-storage.md) | 磁盘目录与 MMDB 双存储、上下文与话题运行时、`SessionRuntime`、`RunEngine`、`GraphEngine`、`Work` 引擎与记忆的提炼和过期 |
