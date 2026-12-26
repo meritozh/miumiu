@@ -1109,7 +1109,7 @@ function handleChatStreamEvent(ev: ChatStreamEvent): void {
 // Set once the daemon has accepted the current turn (request_started or replay); until
 // then a failure leaves the user's draft in place.
 let streamAdmitted = false;
-// Set when the owner stops the streaming message: whether that withdrew it before its turn
+// Set when the owner stops the streaming message: whether any press withdrew it before its turn
 // started. A withdrawn message comes back into the composer, and its stream's end (the
 // daemon's "cancelled before queued input started") is no error.
 let stopping: Promise<boolean> | null = null;
@@ -1265,16 +1265,20 @@ function attach(items: AttachmentRef[]): void {
 
 /**
  * Stops the streaming message: cancels its turn, or withdraws it while it still waits in the
- * session's queue, which puts its text back in the composer.
+ * session's queue, which puts its text back in the composer. Every press sends its cancel; once
+ * one withdrew the message, a later press (answered "idle", since nothing waits any more) does
+ * not undo that.
  */
 export async function cancelActiveRun(): Promise<void> {
   const sid = streamingSessionId();
   if (!sid) return;
   const cancel = bridge.cancelTurn(sid, activeRequestId());
-  stopping = cancel.then(
+  const withdrew = cancel.then(
     (status) => status === "withdrawn",
     () => false,
   );
+  const earlier = stopping;
+  stopping = earlier ? Promise.all([earlier, withdrew]).then(([before, now]) => before || now) : withdrew;
   await withErrorToast(() => cancel);
 }
 

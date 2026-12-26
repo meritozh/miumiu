@@ -143,6 +143,11 @@ struct MockDaemonState {
     withdrawals: Vec<String>,
     /// Ends the stream of a message the chat holds in the queue, once the owner stops it.
     held_stream: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Keeps that stream open past the cancel that withdraws its message, until the next cancel:
+    /// a second Stop press lands before the stream's end reaches the app.
+    held_stream_ends_late: bool,
+    /// What each `POST /chat/{id}/cancel` answered.
+    cancels: Vec<&'static str>,
 }
 
 impl MockDaemonState {
@@ -194,6 +199,8 @@ impl MockDaemonState {
             projection_actions: vec![],
             withdrawals: vec![],
             held_stream: None,
+            held_stream_ends_late: false,
+            cancels: vec![],
         }
     }
 
@@ -544,15 +551,21 @@ async fn withdraw_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, Axum
     Json(json!({ "sessionId": session_id, "messageId": message, "status": status, "text": text }))
 }
 
-/// As the daemon's cancel: a message still queued is withdrawn, and its held stream ends.
+/// As the daemon's cancel: a message still queued is withdrawn (`withdrawn` once, `idle` after),
+/// and its held stream ends, at this cancel or, with `held_stream_ends_late`, at the next.
 async fn chat_cancel_handler(State(state): State<Arc<Mutex<MockDaemonState>>>, AxumPath(session_id): AxumPath<String>) -> Json<Value> {
     let mut s = state.lock().unwrap();
-    let held = s.held_stream.take();
-    let status = if held.is_some() { "withdrawn" } else { "idle" };
-    if let Some(end) = held {
+    let withdrew = s.held_stream.is_some() && !s.queued.is_empty();
+    let status = if withdrew { "withdrawn" } else { "idle" };
+    if withdrew {
         s.queued.clear();
-        let _ = end.send(());
     }
+    if !(withdrew && s.held_stream_ends_late) {
+        if let Some(end) = s.held_stream.take() {
+            let _ = end.send(());
+        }
+    }
+    s.cancels.push(status);
     Json(json!({ "ok": true, "sessionId": session_id, "status": status }))
 }
 
@@ -1323,4 +1336,29 @@ fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native
     let s = h.state.lock().unwrap();
     assert_eq!(s.projection_actions, [("abandon", key)]);
     assert_eq!(s.withdrawals, ["msg-earlier".to_owned()]);
+}
+
+#[test]
+fn a_second_stop_press_keeps_a_withdrawn_message() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let held = AttemptKey { run_id: "run-held".into(), attempt_id: "a-1".into(), fence: 2 };
+    let mut h = spawn_configured_test_app(false, false, move |s| {
+        s.awaiting_projection = Some(held);
+        s.held_stream_ends_late = true;
+    });
+    h.app.wait_for("id:projection-card").unwrap();
+    h.app.wait_until("the app follows the event stream", Duration::from_secs(3), |_| h.state.lock().unwrap().events.receiver_count() > 0).unwrap();
+
+    // The first press withdraws the queued message; the second lands before its stream's end
+    // reaches the app, and the daemon answers it "idle". The message still comes back, with no error.
+    const SENT: &str = "Then look behind the held reply";
+    h.app.wait_type("id:composer-input", SENT);
+    h.app.press("id:send-btn").unwrap();
+    h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
+    h.app.press("id:stop-btn").unwrap();
+    h.app.wait_until("the daemon withdrew the message", Duration::from_secs(3), |_| h.state.lock().unwrap().cancels.len() == 1).unwrap();
+    h.app.press("id:stop-btn").unwrap();
+    h.app.wait_until("the withdrawn text is back", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(SENT)).unwrap();
+    assert!(!h.app.screen().shows("cancelled before queued input started"));
+    assert_eq!(h.state.lock().unwrap().cancels, ["withdrawn", "idle"]);
 }
