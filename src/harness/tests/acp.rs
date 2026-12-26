@@ -1,20 +1,20 @@
 //! An ACP agent through the session entry: routed, pumped, settled and
 //! projected as every driver is, against a scripted agent on a duplex.
 use super::{chat_sessions_over, decide, pending_approval, ChatSessions};
-use crate::harness::drivers::acp_peer::{Asking, Prompted, Script, ScriptedAgent};
+use crate::harness::drivers::acp_peer::{Asking, Prompted, Script, ScriptedConnector};
 use crate::harness::{
     ledger::{AttemptEffects, AttemptPhase, ApprovalPhase},
     HarnessSelection,
 };
 use crate::llm::types::ChatContentPart;
 use crate::runtime::{chat_runtime::SessionAgent, conversation::ConversationItemContent, conversation::ConversationStatus};
-use agent_client_protocol::v1::schema as v1;
+use acp_core::schema as v2;
 use miumiu_contracts::permission::{ApprovalDecision, InteractionMode, RequestKind, RuntimeMode};
 use plugin_config::{AcpAgentConfig, AcpModes};
 use std::sync::Arc;
 
 /// The driver of `acpAgents.agy` with agy's table (D1), starting `agent`.
-fn agy(agent: &ScriptedAgent) -> Arc<dyn crate::harness::HarnessDriver> {
+fn agy(agent: &ScriptedConnector) -> Arc<dyn crate::harness::HarnessDriver> {
     let mode = |id: &str| Some(id.to_owned());
     let entry = AcpAgentConfig {
         command: "agy".into(),
@@ -78,10 +78,10 @@ async fn an_acp_agent_answers_a_chat_turn_and_continues_its_session() {
         replay: vec!["the agent's review"],
         ..Script::answering([Prompted::Held { chunk: "the agent's review", release: release.clone() }, Prompted::Answer {
             chunks: vec!["a second look"],
-            stop: agent_client_protocol::v1::schema::StopReason::EndTurn,
+            stop: acp_core::schema::StopReason::EndTurn,
         }])
     };
-    let agent = ScriptedAgent::new(script);
+    let agent = ScriptedConnector::new(script);
     let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("acp").await.unwrap();
 
@@ -127,12 +127,12 @@ async fn an_acp_agent_answers_a_chat_turn_and_continues_its_session() {
 /// and every answer.
 #[tokio::test]
 async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_again() {
-    let agent = ScriptedAgent::new(Script::answering([]));
+    let agent = ScriptedConnector::new(Script::answering([]));
     let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("asks").await.unwrap();
     let outside = f._dir.path().canonicalize().unwrap().join("outside.txt");
     for _ in 0..4 {
-        agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside])]));
+        agent.then(Prompted::Ask(vec![Asking::about("edit-1", v2::ToolKind::Edit, &[&outside])]));
     }
 
     let mut asked = Vec::new();
@@ -144,8 +144,8 @@ async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_
     let (ran, ()) = ask_agy_beside(&session, "edit the note again", async {}).await;
     ran.unwrap();
 
-    let allowed = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-1"));
-    let rejected = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-2"));
+    let allowed = v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("option-1"));
+    let rejected = v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("option-2"));
     assert_eq!(agent.seen.lock().unwrap().permissions, [allowed.clone(), rejected, allowed.clone(), allowed]);
     assert!(asked.iter().all(|approval| approval.kind == RequestKind::FileChange && approval.subject == asked[0].subject), "{asked:?}");
     assert!(asked[0].subject.starts_with("agy:edit:") && asked[0].description.contains("outside.txt"), "{:?}", asked[0]);
@@ -169,12 +169,12 @@ async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_
 /// command as its input is answered by the grant.
 #[tokio::test]
 async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
-    let agent = ScriptedAgent::new(Script::answering([]));
+    let agent = ScriptedConnector::new(Script::answering([]));
     let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("commands").await.unwrap();
     let command = |input: Option<serde_json::Value>| {
-        let fields = v1::ToolCallUpdateFields::new().kind(v1::ToolKind::Execute).title("Run command".to_owned()).raw_input(input);
-        Asking { before: Vec::new(), request: v1::ToolCallUpdate::new("run-1".to_owned(), fields), options: crate::harness::drivers::acp_peer::every_option(), after: Vec::new() }
+        let fields = v2::ToolCallUpdate::new("run-1").kind(v2::ToolKind::Execute).title("Run command".to_owned()).raw_input(input);
+        Asking { before: Vec::new(), request: fields, options: crate::harness::drivers::acp_peer::every_option(), after: Vec::new() }
     };
     for input in [None, None, Some(serde_json::json!({})), Some(serde_json::json!({"command": "ls"})), Some(serde_json::json!({"command": "ls"}))] {
         agent.then(Prompted::Ask(vec![command(input)]));
@@ -189,8 +189,8 @@ async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
     let (ran, ()) = ask_agy_beside(&session, "run it again", async {}).await;
     ran.unwrap();
 
-    let allowed = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-1"));
-    let rejected = v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new("option-2"));
+    let allowed = v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("option-1"));
+    let rejected = v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new("option-2"));
     assert_eq!(agent.seen.lock().unwrap().permissions, [allowed.clone(), rejected, allowed.clone(), allowed.clone(), allowed]);
     assert!(asked.iter().all(|approval| approval.kind == RequestKind::Command && approval.subject.starts_with("agy:execute:")), "{asked:?}");
     assert!(asked[0].subject != asked[1].subject && asked[1].subject != asked[2].subject, "{asked:?}");
@@ -206,16 +206,16 @@ async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
 async fn a_handoff_from_a_writing_acp_attempt_tells_the_successor_its_effects_are_unknown() {
     use crate::harness::ledger::{ControlAction, ControlStatus};
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
-    let agent = ScriptedAgent::new(Script::answering([]));
+    let agent = ScriptedConnector::new(Script::answering([]));
     let model = MockModel::from_stream_turns([vec![MockStreamEvent::text("the builtin's answer"), MockStreamEvent::final_response_with_default_usage()]]);
     let f = chat_sessions_over(Arc::new(model.clone()), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("handed").await.unwrap();
     let dir = f._dir.path().canonicalize().unwrap();
     let (outside, also) = (dir.join("outside.txt"), dir.join("also-outside.txt"));
     agent.then(Prompted::Ask(vec![
-        Asking::about("read-1", v1::ToolKind::Read, &[&outside]),
-        Asking::about("edit-1", v1::ToolKind::Edit, &[&outside]),
-        Asking::about("edit-2", v1::ToolKind::Edit, &[&also]),
+        Asking::about("read-1", v2::ToolKind::Read, &[&outside]),
+        Asking::about("edit-1", v2::ToolKind::Edit, &[&outside]),
+        Asking::about("edit-2", v2::ToolKind::Edit, &[&also]),
     ]));
     let hand_off = async {
         decides(&f, ApprovalDecision::Accept).await;
@@ -244,15 +244,15 @@ async fn a_handoff_from_a_writing_acp_attempt_tells_the_successor_its_effects_ar
 /// its turn end cancelled.
 #[tokio::test]
 async fn the_owner_cancelling_a_request_cancels_the_agents_turn() {
-    let agent = ScriptedAgent::new(Script::answering([]));
+    let agent = ScriptedConnector::new(Script::answering([]));
     let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("cancels").await.unwrap();
     let outside = f._dir.path().canonicalize().unwrap().join("outside.txt");
-    agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside])]));
+    agent.then(Prompted::Ask(vec![Asking::about("edit-1", v2::ToolKind::Edit, &[&outside])]));
     let (ran, _) = ask_agy_beside(&session, "edit the note", decides(&f, ApprovalDecision::Cancel)).await;
     assert!(ran.is_err());
     let seen = agent.seen.lock().unwrap();
-    assert_eq!((seen.permissions.as_slice(), seen.cancels), ([v1::RequestPermissionOutcome::Cancelled].as_slice(), 1));
+    assert_eq!((seen.permissions.as_slice(), seen.cancels), ([v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())].as_slice(), 1));
     let run = f.runs.list_runs(1).unwrap().remove(0);
     let attempt = f.harness.ledger().current(&run.run_id).unwrap().unwrap();
     assert_eq!(attempt.phase, AttemptPhase::Cancelled);
@@ -264,7 +264,7 @@ async fn the_owner_cancelling_a_request_cancels_the_agents_turn() {
 /// leaves it for the owner rather than ending it as a plan attempt would.
 #[tokio::test]
 async fn an_agent_widening_its_mode_leaves_its_attempt_for_the_owner_across_a_restart() {
-    let agent = ScriptedAgent::new(Script::answering([Prompted::Widen("auto")]));
+    let agent = ScriptedConnector::new(Script::answering([Prompted::Widen("auto")]));
     let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())), vec![agy(&agent)]).await;
     let session = f.sessions.try_create_session("widens").await.unwrap();
     let prepared = turn_on_agy(&session, "review this change", false);

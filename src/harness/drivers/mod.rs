@@ -12,7 +12,7 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use acp::AcpDriver;
+pub(crate) use acp::{AcpDriver, launch::Command};
 pub(crate) use agent_process::AgentProcess;
 #[cfg(test)]
 pub(crate) use acp::peer as acp_peer;

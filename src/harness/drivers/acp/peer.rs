@@ -1,8 +1,10 @@
-//! A scripted ACP agent on an in-memory duplex, the second adapter of
-//! `Launch`: tests run attempts on the real driver and its real ACP client,
-//! with no process behind them.
-use crate::harness::drivers::agent_process::{Containment, Launch, Launched, Stop};
-use agent_client_protocol::{self as acp, schema::ProtocolVersion, v1::schema as v1, Agent, ByteStreams};
+//! Scripted in-process ACP v2 backend for offline driver and host tests.
+use super::launch::Connect;
+use crate::tools::sandbox::Sandbox;
+use acp_core::{
+    acp::{self, Client, DynConnectTo},
+    schema as v2, AgentBackend, BackendAgent, SessionContext,
+};
 use anyhow::Result;
 use std::{
     collections::VecDeque,
@@ -10,15 +12,22 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::Notify;
-use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 /// How the agent offers its session modes.
 #[derive(Clone)]
 pub(crate) enum Modes {
     /// As session modes: the current one and those it offers.
-    Session { current: &'static str, offered: Vec<&'static str> },
+    Session {
+        current: &'static str,
+        offered: Vec<&'static str>,
+    },
     /// As select options of category `mode` and `model`.
-    Options { mode: String, modes: Vec<&'static str>, model: String, models: Vec<&'static str> },
+    Options {
+        mode: String,
+        modes: Vec<&'static str>,
+        model: String,
+        models: Vec<&'static str>,
+    },
     None,
 }
 
@@ -26,33 +35,48 @@ pub(crate) enum Modes {
 #[derive(Clone)]
 pub(crate) struct Asking {
     /// What it reports of the tool call before it asks, in order.
-    pub before: Vec<v1::SessionUpdate>,
+    pub before: Vec<v2::SessionUpdate>,
     /// What the request says of the tool call.
-    pub request: v1::ToolCallUpdate,
+    pub request: v2::ToolCallUpdate,
     /// The options it offers, in order.
-    pub options: Vec<v1::PermissionOption>,
+    pub options: Vec<v2::PermissionOption>,
     /// What it reports of the tool call once answered, in order.
-    pub after: Vec<v1::SessionUpdate>,
+    pub after: Vec<v2::SessionUpdate>,
 }
 
 impl Asking {
     /// A request about the tool call `id` of `kind` on `paths`, offering
     /// every option, reported in full in the request itself.
-    pub(crate) fn about(id: &str, kind: v1::ToolKind, paths: &[&std::path::Path]) -> Self {
-        let locations = paths.iter().map(|path| v1::ToolCallLocation::new(path.to_path_buf())).collect::<Vec<_>>();
-        let fields = v1::ToolCallUpdateFields::new().kind(kind).title(format!("{kind:?} {id}")).locations(locations);
-        Self { before: Vec::new(), request: v1::ToolCallUpdate::new(id.to_owned(), fields), options: every_option(), after: Vec::new() }
+    pub(crate) fn about(id: &str, kind: v2::ToolKind, paths: &[&std::path::Path]) -> Self {
+        let locations = paths
+            .iter()
+            .map(|path| v2::ToolCallLocation::new(path.to_path_buf()))
+            .collect::<Vec<_>>();
+        let fields = v2::ToolCallUpdate::new(id.to_owned())
+            .kind(kind.clone())
+            .title(format!("{kind:?} {id}"))
+            .locations(locations);
+        Self {
+            before: Vec::new(),
+            request: fields,
+            options: every_option(),
+            after: Vec::new(),
+        }
     }
 }
 
 /// Options of `kinds`, in order, the one at `at` named `option-<at>`.
-pub(crate) fn offering(kinds: &[v1::PermissionOptionKind]) -> Vec<v1::PermissionOption> {
-    kinds.iter().enumerate().map(|(at, kind)| v1::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), *kind)).collect()
+pub(crate) fn offering(kinds: &[v2::PermissionOptionKind]) -> Vec<v2::PermissionOption> {
+    kinds
+        .iter()
+        .enumerate()
+        .map(|(at, kind)| v2::PermissionOption::new(format!("option-{at}"), format!("{kind:?}"), kind.clone()))
+        .collect()
 }
 
 /// Every kind of option, the standing ones first.
-pub(crate) fn every_option() -> Vec<v1::PermissionOption> {
-    use v1::PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
+pub(crate) fn every_option() -> Vec<v2::PermissionOption> {
+    use v2::PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
     offering(&[AllowAlways, AllowOnce, RejectOnce, RejectAlways])
 }
 
@@ -60,7 +84,10 @@ pub(crate) fn every_option() -> Vec<v1::PermissionOption> {
 #[derive(Clone)]
 pub(crate) enum Prompted {
     /// Streams each chunk as the answer's text, then ends its turn so.
-    Answer { chunks: Vec<&'static str>, stop: v1::StopReason },
+    Answer {
+        chunks: Vec<&'static str>,
+        stop: v2::StopReason,
+    },
     /// Makes each request in turn, waiting for each answer, then answers
     /// "asked". A request answered `Cancelled` ends its turn cancelled once
     /// the client cancels it, as the protocol has it.
@@ -69,7 +96,7 @@ pub(crate) enum Prompted {
     /// answer at all once a request is refused, as agy 1.6.4 did.
     AskUntilRefused(Vec<Asking>),
     /// Sends each update, then answers "reported".
-    Report(Vec<v1::SessionUpdate>),
+    Report(Vec<v2::SessionUpdate>),
     /// Reports the session in `mode`, the way it offers its modes, then
     /// ends its turn once cancelled.
     Widen(&'static str),
@@ -85,17 +112,15 @@ pub(crate) enum Prompted {
 /// The agent's behavior across the connections it is launched for.
 pub(crate) struct Script {
     pub name: &'static str,
-    pub load_session: bool,
-    /// Whether it answers `session/load` with an error, as for a session it
+    /// Whether it answers `session/resume` with an error, as for a session it
     /// no longer has.
     pub refuses_load: bool,
+    pub refuses_prompt: bool,
     pub modes: Modes,
-    /// What a loaded session replays as the agent's messages before `session/load` answers.
+    /// What a loaded session replays as the agent's messages before `session/resume` answers.
     pub replay: Vec<&'static str>,
     /// What each prompt does, in order, across connections.
     pub prompts: VecDeque<Prompted>,
-    /// What the agent writes to stderr.
-    pub stderr: &'static str,
 }
 
 impl Script {
@@ -104,12 +129,14 @@ impl Script {
     pub(crate) fn answering(prompts: impl IntoIterator<Item = Prompted>) -> Self {
         Self {
             name: "scripted-agent",
-            load_session: true,
             refuses_load: false,
-            modes: Modes::Session { current: "default", offered: vec!["default", "plan", "auto"] },
+            refuses_prompt: false,
+            modes: Modes::Session {
+                current: "default",
+                offered: vec!["default", "plan", "auto"],
+            },
             replay: Vec::new(),
             prompts: prompts.into_iter().collect(),
-            stderr: "",
         }
     }
 }
@@ -123,14 +150,14 @@ pub(crate) struct Seen {
     pub options_set: Vec<(String, String)>,
     pub prompts: Vec<String>,
     pub cancels: usize,
-    pub permissions: Vec<v1::RequestPermissionOutcome>,
+    pub permissions: Vec<v2::RequestPermissionOutcome>,
     /// Connections that ended because the client closed its side.
     pub closed: usize,
 }
 
 /// The agent; its clones share its script and what it saw.
 #[derive(Clone)]
-pub(crate) struct ScriptedAgent {
+pub(crate) struct ScriptedConnector {
     /// Holds the file the agent starts from: the driver keys what the agent
     /// said of itself by its stamp.
     _dir: Arc<tempfile::TempDir>,
@@ -139,12 +166,17 @@ pub(crate) struct ScriptedAgent {
     pub seen: Arc<Mutex<Seen>>,
 }
 
-impl ScriptedAgent {
+impl ScriptedConnector {
     pub(crate) fn new(script: Script) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("agent");
         std::fs::write(&file, "scripted agent").unwrap();
-        Self { _dir: Arc::new(dir), file, script: Arc::new(Mutex::new(script)), seen: Arc::default() }
+        Self {
+            _dir: Arc::new(dir),
+            file,
+            script: Arc::new(Mutex::new(script)),
+            seen: Arc::default(),
+        }
     }
 
     /// The file the agent starts from; replacing it installs another agent.
@@ -156,277 +188,201 @@ impl ScriptedAgent {
     pub(crate) fn then(&self, prompted: Prompted) {
         self.script.lock().unwrap().prompts.push_back(prompted);
     }
-
 }
 
-#[async_trait::async_trait]
-impl Launch for ScriptedAgent {
-    fn executable(&self) -> std::result::Result<&Path, &str> {
+impl Connect for ScriptedConnector {
+    fn executable(&self) -> Result<&Path> {
         Ok(&self.file)
     }
-
-    /// An ACP agent always runs under MiuMiu's profile (D2).
-    async fn launch(&self, _cwd: &Path, containment: Containment<'_>) -> Result<Launched> {
-        assert!(matches!(containment, Containment::Profile(_)), "an ACP agent ran outside MiuMiu's profile");
-        let (client, agent) = tokio::io::duplex(1 << 16);
-        let (client_reads, client_writes) = tokio::io::split(client);
-        let (agent_reads, agent_writes) = tokio::io::split(agent);
-        let connection = Arc::new(Connection { script: self.script.clone(), seen: self.seen.clone(), cancelled: Notify::new() });
-        let served = tokio::spawn(connection.serve(ByteStreams::new(agent_writes.compat_write(), agent_reads.compat())));
-        let stderr = self.script.lock().unwrap().stderr;
-        Ok(Launched { stdin: Box::new(client_writes.compat_write()), stdout: Box::new(client_reads.compat()), process: Box::new(Served { served, stderr }) })
+    fn connect(&self, _: &Path, _: &Sandbox) -> Result<DynConnectTo<Client>> {
+        Ok(DynConnectTo::new(BackendAgent::new(ScriptedBackend {
+            agent: self.clone(),
+            cancelled: Notify::new(),
+            options: Mutex::new(offered(&self.script.lock().unwrap().modes)),
+        })))
     }
 }
 
-struct Served {
-    served: tokio::task::JoinHandle<()>,
-    stderr: &'static str,
+struct ScriptedBackend {
+    agent: ScriptedConnector,
+    cancelled: Notify,
+    options: Mutex<Vec<v2::SessionConfigOption>>,
+}
+
+pub(super) fn offered(modes: &Modes) -> Vec<v2::SessionConfigOption> {
+    let select = |id: &str, category, current: &str, values: &[&str]| {
+        let options: Vec<_> = values
+            .iter()
+            .map(|value| v2::SessionConfigSelectOption::new(value.to_string(), value.to_string()))
+            .collect();
+        v2::SessionConfigOption::select(id.to_owned(), id.to_owned(), current.to_owned(), options).category(category)
+    };
+    use v2::SessionConfigOptionCategory::{Mode, Model};
+    match modes {
+        Modes::Session { current, offered } => vec![select("mode", Mode, current, offered)],
+        Modes::Options {
+            mode,
+            modes,
+            model,
+            models,
+        } => vec![select("mode", Mode, mode, modes), select("model", Model, model, models)],
+        Modes::None => vec![],
+    }
+}
+
+impl ScriptedBackend {
+    fn change(&self, id: &str, value: &str) -> Vec<v2::SessionConfigOption> {
+        let mut options = self.options.lock().unwrap();
+        let option = options.iter_mut().find(|o| &*o.config_id.0 == id).unwrap();
+        let v2::SessionConfigKind::Select(select) = &mut option.kind else {
+            unreachable!()
+        };
+        select.current_value = value.to_owned().into();
+        options.clone()
+    }
+
+    async fn ask(
+        &self,
+        session: &v2::SessionId,
+        cx: &SessionContext,
+        asking: Asking,
+    ) -> acp::Result<v2::RequestPermissionOutcome> {
+        for update in asking.before {
+            cx.send_update(session, update)?;
+        }
+        let subject = v2::RequestPermissionSubject::from(asking.request);
+        let request = v2::RequestPermissionRequest::new(session.clone(), "tool", asking.options).subject(subject);
+        let response = cx.request_permission(request).await?;
+        self.agent.seen.lock().unwrap().permissions.push(response.outcome.clone());
+        for update in asking.after {
+            cx.send_update(session, update)?;
+        }
+        Ok(response.outcome)
+    }
 }
 
 #[async_trait::async_trait]
-impl Stop for Served {
-    async fn stop(self: Box<Self>) -> String {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.served).await;
-        self.stderr.into()
+impl AgentBackend for ScriptedBackend {
+    fn info(&self) -> v2::Implementation {
+        v2::Implementation::new(self.agent.script.lock().unwrap().name, "1.0")
     }
-}
 
-/// One connection's view of the agent.
-struct Connection {
-    script: Arc<Mutex<Script>>,
-    seen: Arc<Mutex<Seen>>,
-    cancelled: Notify,
-}
+    async fn shutdown(&self) {
+        self.agent.seen.lock().unwrap().closed += 1;
+    }
 
-fn chunk(session: &v1::SessionId, text: &str) -> v1::SessionNotification {
-    let content = v1::ContentChunk::new(v1::ContentBlock::Text(v1::TextContent::new(text)));
-    v1::SessionNotification::new(session.clone(), v1::SessionUpdate::AgentMessageChunk(content))
-}
+    async fn new_session(&self, req: v2::NewSessionRequest, _: SessionContext) -> acp::Result<v2::NewSessionResponse> {
+        let mut seen = self.agent.seen.lock().unwrap();
+        seen.new_sessions.push(req.cwd.into_inner());
+        Ok(v2::NewSessionResponse::new(format!("session-{}", seen.new_sessions.len()))
+            .config_options(self.options.lock().unwrap().clone()))
+    }
 
-fn mode_update(session: &v1::SessionId, mode: impl Into<v1::SessionModeId>) -> v1::SessionNotification {
-    v1::SessionNotification::new(session.clone(), v1::SessionUpdate::CurrentModeUpdate(v1::CurrentModeUpdate::new(mode)))
-}
-
-fn options_update(session: &v1::SessionId, options: Vec<v1::SessionConfigOption>) -> v1::SessionNotification {
-    v1::SessionNotification::new(session.clone(), v1::SessionUpdate::ConfigOptionUpdate(v1::ConfigOptionUpdate::new(options)))
-}
-
-/// What a session response carries of `modes`.
-fn offered(modes: &Modes) -> (Option<v1::SessionModeState>, Option<Vec<v1::SessionConfigOption>>) {
-    let select = |id: &str, category, current: &str, values: &[&str]| {
-        let options: Vec<_> = values.iter().map(|value| v1::SessionConfigSelectOption::new(value.to_string(), value.to_string())).collect();
-        v1::SessionConfigOption::select(id.to_owned(), id.to_owned(), current.to_owned(), options).category(category)
-    };
-    match modes {
-        Modes::Session { current, offered } => {
-            let offered = offered.iter().map(|id| v1::SessionMode::new(id.to_string(), id.to_string())).collect();
-            (Some(v1::SessionModeState::new(current.to_string(), offered)), None)
+    async fn resume_session(&self, req: v2::ResumeSessionRequest, cx: SessionContext) -> acp::Result<v2::ResumeSessionResponse> {
+        self.agent.seen.lock().unwrap().loaded.push(req.session_id.to_string());
+        let script = self.agent.script.lock().unwrap();
+        if script.refuses_load {
+            return Err(acp::Error::invalid_params().data("no such session"));
         }
-        Modes::Options { mode, modes, model, models } => (
-            None,
-            Some(vec![select("mode", v1::SessionConfigOptionCategory::Mode, mode, modes), select("model", v1::SessionConfigOptionCategory::Model, model, models)]),
-        ),
-        Modes::None => (None, None),
-    }
-}
-
-impl Connection {
-    /// Serves the connection as the script says until the client closes its side.
-    async fn serve(self: Arc<Self>, transport: ByteStreams<impl futures::AsyncWrite + Send + 'static, impl futures::AsyncRead + Send + 'static>) {
-        let peer = || self.clone();
-        let agent = Agent
-            .v1()
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |_: v1::InitializeRequest, responder, _cx| {
-                        let (name, load_session) = {
-                            let script = peer.script.lock().unwrap();
-                            (script.name, script.load_session)
-                        };
-                        let capabilities = v1::AgentCapabilities::new().load_session(load_session);
-                        responder.respond(v1::InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(capabilities).agent_info(v1::Implementation::new(name, "1.0")))
-                    }
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |request: v1::NewSessionRequest, responder, _cx| {
-                        let number = {
-                            let mut seen = peer.seen.lock().unwrap();
-                            seen.new_sessions.push(request.cwd.clone());
-                            seen.new_sessions.len()
-                        };
-                        let (modes, options) = offered(&peer.script.lock().unwrap().modes);
-                        responder.respond(v1::NewSessionResponse::new(format!("session-{number}")).modes(modes).config_options(options))
-                    }
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |request: v1::LoadSessionRequest, responder, cx| {
-                        peer.seen.lock().unwrap().loaded.push(request.session_id.to_string());
-                        let (refuses, replay, (modes, options)) = {
-                            let script = peer.script.lock().unwrap();
-                            (script.refuses_load, script.replay.clone(), offered(&script.modes))
-                        };
-                        if refuses {
-                            return responder.respond_with_error(acp::Error::new(acp::ErrorCode::RESOURCE_NOT_FOUND, "no such session"));
-                        }
-                        for text in replay {
-                            cx.send_notification(chunk(&request.session_id, text))?;
-                        }
-                        responder.respond(v1::LoadSessionResponse::new().modes(modes).config_options(options))
-                    }
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |request: v1::SetSessionModeRequest, responder, cx| {
-                        peer.seen.lock().unwrap().modes_set.push(request.mode_id.to_string());
-                        cx.send_notification(mode_update(&request.session_id, request.mode_id.clone()))?;
-                        responder.respond(v1::SetSessionModeResponse::new())
-                    }
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |request: v1::SetSessionConfigOptionRequest, responder, cx| {
-                        let value = request.value.as_value_id().map(ToString::to_string).unwrap_or_default();
-                        peer.seen.lock().unwrap().options_set.push((request.config_id.to_string(), value.clone()));
-                        let options = {
-                            let mut script = peer.script.lock().unwrap();
-                            if let Modes::Options { mode, model, .. } = &mut script.modes {
-                                *if &*request.config_id.0 == "mode" { mode } else { model } = value;
-                            }
-                            offered(&script.modes).1.unwrap_or_default()
-                        };
-                        cx.send_notification(options_update(&request.session_id, options.clone()))?;
-                        responder.respond(v1::SetSessionConfigOptionResponse::new(options))
-                    }
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let peer = peer();
-                    async move |request: v1::PromptRequest, responder, cx| peer.prompted(request, responder, cx)
-                },
-                acp::on_receive_request!(),
-            )
-            .on_receive_notification(
-                {
-                    let peer = peer();
-                    async move |_: v1::CancelNotification, _cx| {
-                        peer.seen.lock().unwrap().cancels += 1;
-                        peer.cancelled.notify_one();
-                        Ok(())
-                    }
-                },
-                acp::on_receive_notification!(),
-            );
-        if agent.connect_to(transport).await.is_ok() {
-            self.seen.lock().unwrap().closed += 1;
+        for text in &script.replay {
+            cx.send_text_chunk(&req.session_id, *text)?;
         }
+        Ok(v2::ResumeSessionResponse::new().config_options(self.options.lock().unwrap().clone()))
     }
 
-    /// Plays the script's next prompt. What waits on the client runs in a
-    /// task of its own, so the agent's dispatch loop goes on.
-    fn prompted(self: &Arc<Self>, request: v1::PromptRequest, responder: acp::v1::Responder<v1::PromptResponse>, cx: acp::v1::ConnectionTo<acp::Client>) -> acp::Result<()> {
-        let text = match request.prompt.first() {
-            Some(v1::ContentBlock::Text(text)) => text.text.clone(),
-            _ => String::new(),
-        };
-        self.seen.lock().unwrap().prompts.push(text);
-        let prompted = self.script.lock().unwrap().prompts.pop_front().expect("the script has a prompt left");
-        let session = request.session_id;
-        let quits_when_refused = matches!(prompted, Prompted::AskUntilRefused(_));
-        let peer = self.clone();
-        let once_cancelled = |responder: acp::v1::Responder<v1::PromptResponse>| async move {
-            peer.cancelled.notified().await;
-            responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled))
-        };
+    async fn set_config_option(
+        &self,
+        req: v2::SetSessionConfigOptionRequest,
+        cx: SessionContext,
+    ) -> acp::Result<v2::SetSessionConfigOptionResponse> {
+        let value = req.value.as_id().unwrap().to_string();
+        let mut seen = self.agent.seen.lock().unwrap();
+        if &*req.config_id.0 == "mode" {
+            seen.modes_set.push(value.clone());
+        }
+        seen.options_set.push((req.config_id.to_string(), value.clone()));
+        let options = self.change(&req.config_id.0, &value);
+        cx.send_config_options(&req.session_id, options.clone())?;
+        Ok(v2::SetSessionConfigOptionResponse::new(options))
+    }
+
+    async fn cancel(&self, _: v2::CancelSessionNotification) -> acp::Result<()> {
+        self.agent.seen.lock().unwrap().cancels += 1;
+        self.cancelled.notify_one();
+        Ok(())
+    }
+
+    fn validate_prompt(&self, _: &v2::PromptRequest) -> acp::Result<()> {
+        if self.agent.script.lock().unwrap().refuses_prompt {
+            return Err(acp::Error::invalid_params().data("prompt refused"));
+        }
+        Ok(())
+    }
+
+    async fn prompt(&self, req: v2::PromptRequest, cx: SessionContext) -> acp::Result<v2::StopReason> {
+        self.agent
+            .seen
+            .lock()
+            .unwrap()
+            .prompts
+            .push(acp_core::flatten_content_blocks(&req.prompt));
+        let prompted = self
+            .agent
+            .script
+            .lock()
+            .unwrap()
+            .prompts
+            .pop_front()
+            .expect("the script has a prompt left");
+        let session = req.session_id;
+        let quits = matches!(prompted, Prompted::AskUntilRefused(_));
         match prompted {
             Prompted::Answer { chunks, stop } => {
                 for text in chunks {
-                    cx.send_notification(chunk(&session, text))?;
+                    cx.send_text_chunk(&session, text)?;
                 }
-                responder.respond(v1::PromptResponse::new(stop))
+                return Ok(stop);
             }
             Prompted::Ask(requests) | Prompted::AskUntilRefused(requests) => {
-                use v1::PermissionOptionKind::{RejectAlways, RejectOnce};
-                let (asking, peer) = (cx.clone(), self.clone());
-                cx.spawn(async move {
-                    for Asking { before, request, options, after } in requests {
-                        for update in before {
-                            asking.send_notification(v1::SessionNotification::new(session.clone(), update))?;
-                        }
-                        let refusing: Vec<_> = options.iter().filter(|option| matches!(option.kind, RejectOnce | RejectAlways)).map(|option| option.option_id.clone()).collect();
-                        let answered = asking.send_request(v1::RequestPermissionRequest::new(session.clone(), request, options)).block_task().await?;
-                        let cancelled = answered.outcome == v1::RequestPermissionOutcome::Cancelled;
-                        let refused = matches!(&answered.outcome, v1::RequestPermissionOutcome::Selected(picked) if refusing.contains(&picked.option_id));
-                        peer.seen.lock().unwrap().permissions.push(answered.outcome);
-                        for update in after {
-                            asking.send_notification(v1::SessionNotification::new(session.clone(), update))?;
-                        }
-                        if cancelled {
-                            peer.cancelled.notified().await;
-                            return responder.respond(v1::PromptResponse::new(v1::StopReason::Cancelled));
-                        }
-                        if refused && quits_when_refused {
-                            return responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn));
-                        }
+                for asking in requests {
+                    let reject = asking
+                        .options
+                        .iter()
+                        .find(|o| o.kind == v2::PermissionOptionKind::RejectOnce)
+                        .map(|o| o.option_id.clone());
+                    let outcome = self.ask(&session, &cx, asking).await?;
+                    if matches!(outcome, v2::RequestPermissionOutcome::Cancelled(_)) {
+                        self.cancelled.notified().await;
+                        return Ok(v2::StopReason::Cancelled);
                     }
-                    asking.send_notification(chunk(&session, "asked"))?;
-                    responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
-                })
+                    if quits
+                        && matches!(outcome, v2::RequestPermissionOutcome::Selected(s) if Some(&s.option_id) == reject.as_ref())
+                    {
+                        return Ok(v2::StopReason::EndTurn);
+                    }
+                }
+                cx.send_text_chunk(&session, "asked")?;
             }
             Prompted::Report(updates) => {
                 for update in updates {
-                    cx.send_notification(v1::SessionNotification::new(session.clone(), update))?;
+                    cx.send_update(&session, update)?;
                 }
-                cx.send_notification(chunk(&session, "reported"))?;
-                responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
+                cx.send_text_chunk(&session, "reported")?;
             }
             Prompted::Widen(mode) => {
-                cx.send_notification(self.leaving(&session, mode))?;
-                cx.spawn(once_cancelled(responder))
+                cx.send_config_options(&session, self.change("mode", mode))?;
+                self.cancelled.notified().await;
             }
-            Prompted::UntilCancelled { chunk: text } => {
-                cx.send_notification(chunk(&session, text))?;
-                cx.spawn(once_cancelled(responder))
+            Prompted::UntilCancelled { chunk } => {
+                cx.send_text_chunk(&session, chunk)?;
+                self.cancelled.notified().await;
             }
-            Prompted::Held { chunk: text, release } => {
-                cx.send_notification(chunk(&session, text))?;
-                cx.spawn(async move {
-                    release.notified().await;
-                    responder.respond(v1::PromptResponse::new(v1::StopReason::EndTurn))
-                })
+            Prompted::Held { chunk, release } => {
+                cx.send_text_chunk(&session, chunk)?;
+                release.notified().await;
             }
-            Prompted::Never => cx.spawn(async move {
-                std::future::pending::<()>().await;
-                drop(responder);
-                Ok(())
-            }),
+            Prompted::Never => return std::future::pending().await,
         }
-    }
-
-    /// The update reporting the session in `mode`: a mode update, or the
-    /// options with the mode option set to it.
-    fn leaving(&self, session: &v1::SessionId, mode: &str) -> v1::SessionNotification {
-        let mut script = self.script.lock().unwrap();
-        let Modes::Options { mode: current, .. } = &mut script.modes else {
-            return mode_update(session, mode.to_owned());
-        };
-        *current = mode.to_owned();
-        options_update(session, offered(&script.modes).1.unwrap_or_default())
+        Ok(v2::StopReason::EndTurn)
     }
 }

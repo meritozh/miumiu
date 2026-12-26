@@ -1,0 +1,105 @@
+//! MiuMiu's ACP endpoint. Callbacks enqueue synchronously in wire order, so
+//! an approval always sees the tool updates that preceded it.
+use super::calls::{self, Responder};
+use crate::harness::driver::Verdict;
+use acp_core::{
+    acp::{self, schema::ProtocolVersion, Agent, Client, ConnectTo},
+    acp_v2::{ConnectionTo, InitializeOutcome},
+    schema as v2,
+};
+use anyhow::{bail, Context, Result};
+use std::{future::Future, time::Duration};
+use tokio::sync::mpsc;
+
+const SETUP_LIMIT: Duration = Duration::from_secs(30);
+pub(super) type Connection = ConnectionTo<Agent>;
+pub(super) type Inbox = mpsc::UnboundedReceiver<Inbound>;
+
+pub(super) enum Inbound {
+    Update(v2::UpdateSessionNotification),
+    Permission(v2::RequestPermissionRequest, Responder),
+}
+
+impl Inbound {
+    pub fn before_prompt(self) -> Option<v2::UpdateSessionNotification> {
+        match self {
+            Self::Update(update) => Some(update),
+            Self::Permission(request, responder) => {
+                calls::answer(responder, &request.options, Verdict::Cancel);
+                None
+            }
+        }
+    }
+}
+
+pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
+    agent: impl ConnectTo<Client>,
+    run: impl FnOnce(Connection, Inbox) -> F + Send,
+) -> Result<T> {
+    let (send, inbox) = mpsc::unbounded_channel();
+    let updates = send.clone();
+    let (client_end, agent_end) = acp::Channel::duplex();
+    let client = Client
+        .v2()
+        .name("miumiu")
+        .on_receive_notification(
+            async move |update: v2::UpdateSessionNotification, _: Connection| {
+                let _ = updates.send(Inbound::Update(update));
+                Ok(())
+            },
+            acp::on_receive_notification!(),
+        )
+        .on_receive_request(
+            async move |request: v2::RequestPermissionRequest, responder: Responder, _: Connection| {
+                if let Err(error) = send.send(Inbound::Permission(request, responder)) {
+                    error.0.before_prompt();
+                }
+                Ok(())
+            },
+            acp::on_receive_request!(),
+        )
+        .connect_with(client_end, async move |cx: Connection| Ok(run(cx, inbox).await));
+    // Returning from connect_with alone may drop the transport before shutdown.
+    let (result, closed) = tokio::join!(client, agent.connect_to(agent_end));
+    let outcome = result.context("ACP connection failed")??;
+    closed.context("ACP agent shutdown failed")?;
+    Ok(outcome)
+}
+
+pub(super) async fn initialize(cx: &Connection, inbox: &mut Inbox) -> Result<String> {
+    let init = v2::InitializeRequest::new(
+        ProtocolVersion::V2,
+        v2::Implementation::new("miumiu", env!("CARGO_PKG_VERSION")),
+    )
+    .capabilities(v2::ClientCapabilities::default());
+    match opening(inbox, "initialize", cx.send_initialize(init).block_task()).await?? {
+        InitializeOutcome::Initialized(response) => Ok(format!("{} {}", response.info.name, response.info.version)),
+        _ => bail!("the agent did not negotiate ACP v2"),
+    }
+}
+
+/// A backend may replay history or wait for a permission before it answers.
+/// Neither belongs to the new turn.
+pub(super) async fn opening<T>(
+    inbox: &mut Inbox,
+    what: &str,
+    request: impl Future<Output = acp::Result<T>>,
+) -> Result<acp::Result<T>> {
+    let reply = timed(what, request);
+    tokio::pin!(reply);
+    loop {
+        tokio::select! {
+            result = &mut reply => {
+                while let Ok(frame) = inbox.try_recv() { frame.before_prompt(); }
+                return result;
+            }
+            Some(frame) = inbox.recv() => { frame.before_prompt(); }
+        }
+    }
+}
+
+pub(super) async fn timed<T>(what: &str, request: impl Future<Output = acp::Result<T>>) -> Result<acp::Result<T>> {
+    tokio::time::timeout(SETUP_LIMIT, request)
+        .await
+        .with_context(|| format!("the agent did not answer {what} within {} s", SETUP_LIMIT.as_secs()))
+}

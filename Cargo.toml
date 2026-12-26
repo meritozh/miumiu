@@ -105,9 +105,9 @@ reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 # Embedded state and agent memory
 mmdb = { workspace = true }
 
-# ACP: the client side of the Agent Client Protocol, and the process group an
-# agent runs in. rmcp still brings process-wrap 9; the two merge when rmcp moves.
-agent-client-protocol = { version = "=5.10.0", default-features = false }
+# ACP v2 agents and router.
+acp-core = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
+acp-router = { git = "https://github.com/meritozh/acp-universe", rev = "39eee3d2d6f4b88b713afb22ed25d2dc2699ee5f" }
 process-wrap = { version = "=11.1.0", default-features = false, features = ["tokio1", "process-group", "kill-on-drop"] }
 
 # MCP

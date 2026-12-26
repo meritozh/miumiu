@@ -15,7 +15,7 @@ use crate::harness::{
     driver::{AskedApproval, DriverEvent, ToolActivity, Verdict},
     permission::{agent_disposition, canonical, Disposition, ModeRow, Operation, OperationKind},
 };
-use agent_client_protocol::{self as acp, v1::schema as v1};
+use acp_core::{acp_v2, schema as v2};
 use anyhow::{Context, Result};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use miumiu_contracts::permission::{EffectiveMode, RequestKind};
@@ -29,48 +29,54 @@ const SHOWN: usize = 512;
 const RECORDED_LOCATIONS: usize = 32;
 
 /// The responder of a permission request the agent waits on.
-pub(super) type Responder = acp::v1::Responder<v1::RequestPermissionResponse>;
+pub(super) type Responder = acp_v2::Responder<v2::RequestPermissionResponse>;
 
 /// What has been reported of one tool call so far.
 #[derive(Default)]
 struct Call {
-    kind: Option<v1::ToolKind>,
+    kind: Option<v2::ToolKind>,
     title: String,
-    status: Option<v1::ToolCallStatus>,
+    status: Option<v2::ToolCallStatus>,
     locations: Vec<PathBuf>,
     raw_input: Option<Value>,
 }
 
 impl Call {
-    fn merge(&mut self, fields: &v1::ToolCallUpdateFields) {
-        if let Some(kind) = fields.kind {
-            self.kind = Some(kind);
+    fn merge(&mut self, fields: v2::ToolCallUpdate) {
+        if !fields.kind.is_undefined() {
+            self.kind = fields.kind.take();
         }
-        if let Some(status) = fields.status {
-            self.status = Some(status);
+        if !fields.status.is_undefined() {
+            self.status = fields.status.take();
         }
-        if let Some(title) = &fields.title {
-            self.title.clone_from(title);
+        if !fields.title.is_undefined() {
+            self.title = fields.title.take().unwrap_or_default();
         }
-        if let Some(locations) = &fields.locations {
-            self.locations = locations.iter().map(|location| location.path.clone()).collect();
+        if !fields.locations.is_undefined() {
+            self.locations = fields
+                .locations
+                .take()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|location| location.path.into_inner())
+                .collect();
         }
-        if let Some(raw_input) = &fields.raw_input {
-            self.raw_input = Some(raw_input.clone());
+        if !fields.raw_input.is_undefined() {
+            self.raw_input = fields.raw_input.take();
         }
     }
 
-    fn kind(&self) -> v1::ToolKind {
-        self.kind.unwrap_or_default()
+    fn kind(&self) -> v2::ToolKind {
+        self.kind.clone().unwrap_or_default()
     }
 
     /// How the host records the call.
-    fn activity(&self, id: &v1::ToolCallId) -> ToolActivity {
+    fn activity(&self, id: &v2::ToolCallId) -> ToolActivity {
         ToolActivity {
             id: shown(&id.0),
             kind: name(self.kind()),
             title: shown(&self.title),
-            status: self.status.map(name).unwrap_or_else(|| "pending".into()),
+            status: self.status.as_ref().map(name).unwrap_or_else(|| "pending".into()),
             locations: self.locations.iter().take(RECORDED_LOCATIONS).cloned().collect(),
         }
     }
@@ -79,7 +85,7 @@ impl Call {
 /// A request the owner decides, and how its agent waits.
 struct Held {
     responder: Responder,
-    options: Vec<v1::PermissionOption>,
+    options: Vec<v2::PermissionOption>,
 }
 
 pub(super) struct Calls<'a> {
@@ -87,10 +93,10 @@ pub(super) struct Calls<'a> {
     /// The mode requests are judged at: the attempt's, or approval-required
     /// when the agent did not offer the session mode it maps to.
     judged: EffectiveMode,
-    session: &'a v1::SessionId,
-    merged: HashMap<v1::ToolCallId, Call>,
+    session: &'a v2::SessionId,
+    merged: HashMap<v2::ToolCallId, Call>,
     /// What was last recorded of each call.
-    recorded: HashMap<v1::ToolCallId, ToolActivity>,
+    recorded: HashMap<v2::ToolCallId, ToolActivity>,
     held: HashMap<String, Held>,
     verdicts: FuturesUnordered<BoxFuture<'static, (String, Verdict)>>,
     /// How many requests were put to the owner, which numbers the next.
@@ -106,7 +112,7 @@ pub(super) struct Calls<'a> {
 }
 
 impl<'a> Calls<'a> {
-    pub(super) fn new(attempt: &'a Attempt<'a>, judged: EffectiveMode, session: &'a v1::SessionId) -> Self {
+    pub(super) fn new(attempt: &'a Attempt<'a>, judged: EffectiveMode, session: &'a v2::SessionId) -> Self {
         Self {
             attempt,
             judged,
@@ -122,23 +128,8 @@ impl<'a> Calls<'a> {
         }
     }
 
-    /// Takes in a new tool call, and records it.
-    pub(super) async fn call(&mut self, call: v1::ToolCall, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
-        let fields = v1::ToolCallUpdateFields::new()
-            .kind(call.kind)
-            .status(call.status)
-            .title(call.title)
-            .locations(call.locations)
-            .raw_input(call.raw_input);
-        self.merge(call.tool_call_id, &fields, events).await
-    }
-
-    /// Takes in an update of a tool call, and records what changed.
-    pub(super) async fn update(&mut self, update: v1::ToolCallUpdate, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
-        self.merge(update.tool_call_id, &update.fields, events).await
-    }
-
-    async fn merge(&mut self, id: v1::ToolCallId, fields: &v1::ToolCallUpdateFields, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+    pub(super) async fn update(&mut self, fields: v2::ToolCallUpdate, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+        let id = fields.tool_call_id.clone();
         let call = self.merged.entry(id.clone()).or_default();
         call.merge(fields);
         let activity = call.activity(&id);
@@ -146,25 +137,58 @@ impl<'a> Calls<'a> {
             return Ok(());
         }
         self.recorded.insert(id, activity.clone());
-        events.send(DriverEvent::Activity { call: activity }).await.context("the host stopped listening")
+        events
+            .send(DriverEvent::Activity { call: activity })
+            .await
+            .context("the host stopped listening")
     }
 
     /// Answers the agent's request for permission: at once when the mode
     /// decides it, or once the owner does.
-    pub(super) async fn request(&mut self, request: v1::RequestPermissionRequest, responder: Responder, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+    pub(super) async fn request(
+        &mut self,
+        request: v2::RequestPermissionRequest,
+        responder: Responder,
+        events: &mpsc::Sender<DriverEvent>,
+    ) -> Result<()> {
         if self.cancelled || request.session_id != *self.session {
             answer(responder, &request.options, Verdict::Cancel);
             return Ok(());
         }
-        let id = request.tool_call.tool_call_id.clone();
-        self.merge(id.clone(), &request.tool_call.fields, events).await?;
+        let update = match request.subject {
+            Some(v2::RequestPermissionSubject::ToolCall(subject)) => subject.tool_call,
+            Some(v2::RequestPermissionSubject::Command(command)) => {
+                let id = command
+                    .tool_call_id
+                    .clone()
+                    .unwrap_or_else(|| v2::ToolCallId::new(uuid::Uuid::new_v4().to_string()));
+                v2::ToolCallUpdate::new(id)
+                    .kind(v2::ToolKind::Execute)
+                    .title(command.command.clone())
+                    .locations(vec![v2::ToolCallLocation::new(command.cwd.clone())])
+                    .raw_input(json!(command))
+            }
+            _ => {
+                self.cancels_turn = answer(responder, &request.options, Verdict::Cancel);
+                return Ok(());
+            }
+        };
+        let id = update.tool_call_id.clone();
+        self.update(update, events).await?;
         let call = &self.merged[&id];
         let attempt = self.attempt;
-        let operation = Operation { kind: kind_of(call.kind()), locations: &call.locations, target: switch_target(attempt, call) };
+        let operation = Operation {
+            kind: kind_of(call.kind()),
+            locations: &call.locations,
+            target: switch_target(attempt, call),
+        };
         let description = describe(call);
         match agent_disposition(&operation, &self.judged, attempt.reach, &attempt.jail) {
             Disposition::Allow => self.decide(responder, &request.options, &id, description, true, events).await,
-            Disposition::Deny => self.decide(responder, &request.options, &id, description, false, events).await,
+            Disposition::Deny => {
+                self.decide(responder, &request.options, &id, description, false, events)
+                    .await
+            }
             Disposition::Ask => {
                 self.asked += 1;
                 let request_id = format!("acp-{}-{}", self.asked, &blake3::hash(id.0.as_bytes()).to_hex()[..16]);
@@ -177,18 +201,43 @@ impl<'a> Calls<'a> {
                 };
                 let (tell, verdict) = tokio::sync::oneshot::channel();
                 let key = asked.id.clone();
-                events.send(DriverEvent::Approval { request: asked, answer: tell }).await.context("the host stopped listening")?;
-                self.held.insert(key.clone(), Held { responder, options: request.options });
-                self.verdicts.push(async move { (key, verdict.await.unwrap_or(Verdict::Cancel)) }.boxed());
+                events
+                    .send(DriverEvent::Approval {
+                        request: asked,
+                        answer: tell,
+                    })
+                    .await
+                    .context("the host stopped listening")?;
+                self.held.insert(
+                    key.clone(),
+                    Held {
+                        responder,
+                        options: request.options,
+                    },
+                );
+                self.verdicts
+                    .push(async move { (key, verdict.await.unwrap_or(Verdict::Cancel)) }.boxed());
                 Ok(())
             }
         }
     }
 
-    async fn decide(&mut self, responder: Responder, options: &[v1::PermissionOption], id: &v1::ToolCallId, description: String, allowed: bool, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+    async fn decide(
+        &mut self,
+        responder: Responder,
+        options: &[v2::PermissionOption],
+        id: &v2::ToolCallId,
+        description: String,
+        allowed: bool,
+        events: &mpsc::Sender<DriverEvent>,
+    ) -> Result<()> {
         self.cancels_turn |= answer(responder, options, if allowed { Verdict::Allow } else { Verdict::Reject });
         self.refused |= !allowed;
-        let decided = DriverEvent::Decided { id: shown(&id.0), description, allowed };
+        let decided = DriverEvent::Decided {
+            id: shown(&id.0),
+            description,
+            allowed,
+        };
         events.send(decided).await.context("the host stopped listening")
     }
 
@@ -237,43 +286,43 @@ impl<'a> Calls<'a> {
 /// (never `AllowAlways`), `RejectOnce` to refuse. When the agent offers no
 /// such option, or the turn is cancelled, the request is answered
 /// `Cancelled`; whether it was.
-pub(super) fn answer(responder: Responder, options: &[v1::PermissionOption], verdict: Verdict) -> bool {
+pub(super) fn answer(responder: Responder, options: &[v2::PermissionOption], verdict: Verdict) -> bool {
     let wanted = match verdict {
-        Verdict::Allow => Some(v1::PermissionOptionKind::AllowOnce),
-        Verdict::Reject => Some(v1::PermissionOptionKind::RejectOnce),
+        Verdict::Allow => Some(v2::PermissionOptionKind::AllowOnce),
+        Verdict::Reject => Some(v2::PermissionOptionKind::RejectOnce),
         Verdict::Cancel => None,
     };
     let option = wanted.and_then(|kind| options.iter().find(|option| option.kind == kind));
     let outcome = match option {
-        Some(option) => v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(option.option_id.clone())),
-        None => v1::RequestPermissionOutcome::Cancelled,
+        Some(option) => v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(option.option_id.clone())),
+        None => v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new()),
     };
-    let cancelled = outcome == v1::RequestPermissionOutcome::Cancelled;
-    if let Err(error) = responder.respond(v1::RequestPermissionResponse::new(outcome)) {
+    let cancelled = option.is_none();
+    if let Err(error) = responder.respond(v2::RequestPermissionResponse::new(outcome)) {
         tracing::debug!(%error, "the agent's permission request could not be answered");
     }
     cancelled
 }
 
-fn kind_of(kind: v1::ToolKind) -> OperationKind {
+fn kind_of(kind: v2::ToolKind) -> OperationKind {
     match kind {
-        v1::ToolKind::Read => OperationKind::Read,
-        v1::ToolKind::Search => OperationKind::Search,
-        v1::ToolKind::Think => OperationKind::Think,
-        v1::ToolKind::Edit => OperationKind::Edit,
-        v1::ToolKind::Delete => OperationKind::Delete,
-        v1::ToolKind::Move => OperationKind::Move,
-        v1::ToolKind::Execute => OperationKind::Execute,
-        v1::ToolKind::Fetch => OperationKind::Fetch,
-        v1::ToolKind::SwitchMode => OperationKind::SwitchMode,
+        v2::ToolKind::Read => OperationKind::Read,
+        v2::ToolKind::Search => OperationKind::Search,
+        v2::ToolKind::Think => OperationKind::Think,
+        v2::ToolKind::Edit => OperationKind::Edit,
+        v2::ToolKind::Delete => OperationKind::Delete,
+        v2::ToolKind::Move => OperationKind::Move,
+        v2::ToolKind::Execute => OperationKind::Execute,
+        v2::ToolKind::Fetch => OperationKind::Fetch,
+        v2::ToolKind::SwitchMode => OperationKind::SwitchMode,
         _ => OperationKind::Other,
     }
 }
 
-fn request_kind(kind: v1::ToolKind) -> RequestKind {
+fn request_kind(kind: v2::ToolKind) -> RequestKind {
     match kind {
-        v1::ToolKind::Edit | v1::ToolKind::Delete | v1::ToolKind::Move => RequestKind::FileChange,
-        v1::ToolKind::Execute => RequestKind::Command,
+        v2::ToolKind::Edit | v2::ToolKind::Delete | v2::ToolKind::Move => RequestKind::FileChange,
+        v2::ToolKind::Execute => RequestKind::Command,
         _ => RequestKind::Permission,
     }
 }
@@ -281,24 +330,30 @@ fn request_kind(kind: v1::ToolKind) -> RequestKind {
 /// For a mode switch, the narrowest row the entry maps the agent's target
 /// mode from, when its input names the target.
 fn switch_target(attempt: &Attempt<'_>, call: &Call) -> Option<ModeRow> {
-    if call.kind() != v1::ToolKind::SwitchMode {
+    if call.kind() != v2::ToolKind::SwitchMode {
         return None;
     }
     let input = call.raw_input.as_ref()?;
-    let target = ["modeId", "mode_id", "mode"].iter().find_map(|key| input.get(key).and_then(Value::as_str))?;
-    super::narrowest_row(attempt.modes, target)
+    let target = ["modeId", "mode_id", "mode"]
+        .iter()
+        .find_map(|key| input.get(key).and_then(Value::as_str))?;
+    super::spec::narrowest_row(attempt.modes?, target)
 }
 
 /// The call's locations, each as it resolves where it can, sorted.
 fn resolved(call: &Call) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = call.locations.iter().map(|path| canonical(path).unwrap_or_else(|| path.clone())).collect();
+    let mut paths: Vec<PathBuf> = call
+        .locations
+        .iter()
+        .map(|path| canonical(path).unwrap_or_else(|| path.clone()))
+        .collect();
     paths.sort();
     paths
 }
 
 /// The digest of the exact operation a request releases: in this session,
 /// this tool call, of this kind, on these paths, with this input.
-fn digest(session: &v1::SessionId, id: &v1::ToolCallId, call: &Call) -> String {
+fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call) -> String {
     let fact = json!([session.0, id.0, name(call.kind()), resolved(call), call.raw_input]);
     blake3::hash(fact.to_string().as_bytes()).to_hex().to_string()
 }
@@ -317,7 +372,12 @@ fn subject(attempt: &Attempt<'_>, request: &str, call: &Call) -> String {
         true => json!([attempt.cwd, resolved(call), call.raw_input, call.title]),
         false => json!(["itself", attempt.attempt_id, request]),
     };
-    format!("{}:{}:{}", attempt.agent, name(call.kind()), blake3::hash(fact.to_string().as_bytes()).to_hex())
+    format!(
+        "{}:{}:{}",
+        attempt.agent,
+        name(call.kind()),
+        blake3::hash(fact.to_string().as_bytes()).to_hex()
+    )
 }
 
 /// Whether a request says what it acts on, so that a consent to it may
@@ -334,7 +394,10 @@ fn identifies(call: &Call) -> bool {
         Value::Bool(_) | Value::Number(_) => true,
     });
     let by_paths = !call.locations.is_empty()
-        && matches!(call.kind(), v1::ToolKind::Read | v1::ToolKind::Search | v1::ToolKind::Edit | v1::ToolKind::Delete | v1::ToolKind::Move);
+        && matches!(
+            call.kind(),
+            v2::ToolKind::Read | v2::ToolKind::Search | v2::ToolKind::Edit | v2::ToolKind::Delete | v2::ToolKind::Move
+        );
     input || by_paths
 }
 
@@ -342,7 +405,11 @@ fn identifies(call: &Call) -> bool {
 fn describe(call: &Call) -> String {
     let mut parts = vec![call.title.clone(), name(call.kind())];
     parts.extend(call.locations.iter().map(|path| path.display().to_string()));
-    let described = parts.into_iter().filter(|part| !part.trim().is_empty()).collect::<Vec<_>>().join(" · ");
+    let described = parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
     shown(&described)
 }
 
@@ -353,5 +420,8 @@ fn shown(text: &str) -> String {
 
 /// How the protocol names a kind or a status.
 fn name(value: impl serde::Serialize) -> String {
-    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
 }

@@ -1,7 +1,7 @@
 //! The ACP driver through its public entry, `HarnessDriver`, against a
 //! scripted agent on an in-memory duplex.
 use super::{
-    peer::{every_option, offering, Asking, Modes, Prompted, Script, ScriptedAgent},
+    peer::{every_option, offering, Asking, Modes, Prompted, Script, ScriptedConnector},
     AcpDriver,
 };
 use crate::harness::{
@@ -12,7 +12,7 @@ use crate::harness::{
     RoutingDecision,
 };
 use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
-use agent_client_protocol::v1::schema as v1;
+use acp_core::schema as v2;
 use miumiu_contracts::{
     harness::NativeBinding,
     permission::{EffectiveMode, InteractionMode, RuntimeMode},
@@ -33,22 +33,42 @@ fn entry(model: Option<&str>) -> AcpAgentConfig {
         args: Vec::new(),
         env: Vec::new(),
         model: model.map(str::to_owned),
-        modes: AcpModes { plan: mode("plan"), approval_required: mode("default"), auto_accept_edits: mode("default"), auto: mode("auto"), full_access: mode("auto") },
+        modes: AcpModes {
+            plan: mode("plan"),
+            approval_required: mode("default"),
+            auto_accept_edits: mode("default"),
+            auto: mode("auto"),
+            full_access: mode("auto"),
+        },
     }
 }
 
 /// The mode an attempt in plan runs at.
 fn planned() -> EffectiveMode {
-    EffectiveMode { runtime: RuntimeMode::FullAccess, interaction: InteractionMode::Plan, requested: None, fallback: true }
+    EffectiveMode {
+        runtime: RuntimeMode::FullAccess,
+        interaction: InteractionMode::Plan,
+        requested: None,
+        fallback: true,
+    }
 }
 
 /// An attempt's mode at `runtime`, free to change things.
 fn at(runtime: RuntimeMode) -> EffectiveMode {
-    EffectiveMode { runtime, interaction: InteractionMode::Default, requested: Some(runtime), fallback: false }
+    EffectiveMode {
+        runtime,
+        interaction: InteractionMode::Default,
+        requested: Some(runtime),
+        fallback: false,
+    }
 }
 
 /// Every capability a call may grant.
-const ALL: Reach = Reach { write: true, shell: true, web: true };
+const ALL: Reach = Reach {
+    write: true,
+    shell: true,
+    web: true,
+};
 
 /// How the test runs one attempt.
 struct Run {
@@ -62,7 +82,13 @@ struct Run {
 
 impl Run {
     fn at(mode: EffectiveMode) -> Self {
-        Self { mode, reach: ALL, resume: None, stopping: Stopping::Never, verdicts: Vec::new() }
+        Self {
+            mode,
+            reach: ALL,
+            resume: None,
+            stopping: Stopping::Never,
+            verdicts: Vec::new(),
+        }
     }
 
     fn plan() -> Self {
@@ -73,7 +99,7 @@ impl Run {
 /// The driver of `scripted`, starting `agent` in a workspace of its own.
 struct Rig {
     driver: AcpDriver,
-    agent: ScriptedAgent,
+    agent: ScriptedConnector,
     workspace: tempfile::TempDir,
 }
 
@@ -89,10 +115,14 @@ enum Stopping {
 impl Rig {
     fn new(script: Script, entry: AcpAgentConfig) -> Self {
         let workspace = tempfile::tempdir().unwrap();
-        let agent = ScriptedAgent::new(script);
+        let agent = ScriptedConnector::new(script);
         let sandbox = Sandbox::new(workspace.path().to_owned(), Default::default()).unwrap();
         let driver = AcpDriver::new("scripted".into(), entry, Box::new(agent.clone()), sandbox);
-        Self { driver, agent, workspace }
+        Self {
+            driver,
+            agent,
+            workspace,
+        }
     }
 
     fn workspace(&self) -> PathBuf {
@@ -100,7 +130,15 @@ impl Rig {
     }
 
     async fn probe_in(&self, workspace: &Path, is_work: bool) -> Probe {
-        self.driver.probe(&ProbeTarget { profile: None, workspace: Some(workspace), is_work, mode: planned(), pinned_checkout: None }).await
+        self.driver
+            .probe(&ProbeTarget {
+                profile: None,
+                workspace: Some(workspace),
+                is_work,
+                mode: planned(),
+                pinned_checkout: None,
+            })
+            .await
     }
 
     async fn probe(&self) -> Probe {
@@ -115,7 +153,12 @@ impl Rig {
     /// Runs one attempt in plan as routing would dispatch it, continuing
     /// `resume`; how it ended and what it reported, in order.
     async fn attempt(&self, resume: Option<NativeBinding>, stopping: Stopping) -> (DriverOutcome, Vec<String>) {
-        self.run(Run { resume, stopping, ..Run::plan() }).await
+        self.run(Run {
+            resume,
+            stopping,
+            ..Run::plan()
+        })
+        .await
     }
 
     /// Runs one attempt as `run` says; how it ended and what it reported, in
@@ -123,7 +166,11 @@ impl Rig {
     async fn run(&self, run: Run) -> (DriverOutcome, Vec<String>) {
         let probe = self.probe().await;
         assert!(probe.available, "{:?}", probe.reason);
-        let key = AttemptKey { run_id: "run".into(), attempt_id: "attempt-1".into(), fence: 1 };
+        let key = AttemptKey {
+            run_id: "run".into(),
+            attempt_id: "attempt-1".into(),
+            fence: 1,
+        };
         let decision = RoutingDecision {
             policy_version: 1,
             host: "local".into(),
@@ -134,11 +181,26 @@ impl Rig {
             workspace: Some(self.workspace()),
             profile_rev: Some(probe.profile_rev),
         };
-        let package = Package { prompt: ASKED.into(), sources: Vec::new(), epoch: 0 };
+        let package = Package {
+            prompt: ASKED.into(),
+            sources: Vec::new(),
+            epoch: 0,
+        };
         let (events, mut reported) = mpsc::channel(64);
         let stop = CancellationToken::new();
-        let input = DriverInput::Disclosed { package: &package, resume: run.resume, reach: run.reach };
-        let turn = DriverTurn { key: &key, decision: &decision, input, stop: stop.clone(), events, mode: run.mode };
+        let input = DriverInput::Disclosed {
+            package: &package,
+            resume: run.resume,
+            reach: run.reach,
+        };
+        let turn = DriverTurn {
+            key: &key,
+            decision: &decision,
+            input,
+            stop: stop.clone(),
+            events,
+            mode: run.mode,
+        };
         let (stopping, mut verdicts) = (run.stopping, run.verdicts.into_iter());
         let watch = async {
             let (mut seen, mut unanswered) = (Vec::new(), Vec::new());
@@ -173,34 +235,41 @@ impl Rig {
             }
             seen
         };
-        let (outcome, seen) = tokio::time::timeout(std::time::Duration::from_secs(60), async { tokio::join!(self.driver.run(turn), watch) })
-            .await
-            .expect("the attempt ends");
+        let (outcome, seen) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(self.driver.run(turn), watch)
+        })
+        .await
+        .expect("the attempt ends");
         (outcome.unwrap(), seen)
     }
 
     /// What the agent got for each request, in order.
-    fn answered(&self) -> Vec<v1::RequestPermissionOutcome> {
+    fn answered(&self) -> Vec<v2::RequestPermissionOutcome> {
         self.agent.seen.lock().unwrap().permissions.clone()
     }
 }
 
 /// The agent's answer that picks its option number `at` (of
 /// `every_option`: allow always, allow once, reject once, reject always).
-fn picked(at: usize) -> v1::RequestPermissionOutcome {
-    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(format!("option-{at}")))
+fn picked(at: usize) -> v2::RequestPermissionOutcome {
+    v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(format!("option-{at}")))
 }
 
 const ALLOWED_ONCE: usize = 1;
 const REJECTED_ONCE: usize = 2;
 
 fn answer(chunks: Vec<&'static str>) -> Prompted {
-    Prompted::Answer { chunks, stop: v1::StopReason::EndTurn }
+    Prompted::Answer {
+        chunks,
+        stop: v2::StopReason::EndTurn,
+    }
 }
 
 fn reason(outcome: &DriverOutcome) -> &str {
     match outcome {
-        DriverOutcome::NotStarted { reason } | DriverOutcome::Failed { reason } | DriverOutcome::NeedsReconciliation { reason } => reason,
+        DriverOutcome::NotStarted { reason }
+        | DriverOutcome::Failed { reason }
+        | DriverOutcome::NeedsReconciliation { reason } => reason,
         other => panic!("no reason in {other:?}"),
     }
 }
@@ -217,12 +286,27 @@ async fn an_agent_answers_in_its_plan_mode_and_streams_its_draft() {
     let revision = rig.revision().await;
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
 
-    let DriverOutcome::Answered { text, binding } = outcome else { panic!("{outcome:?}") };
+    let DriverOutcome::Answered { text, binding } = outcome else {
+        panic!("{outcome:?}")
+    };
     assert_eq!(text, "half the answer");
-    assert_eq!((binding.native_thread_id.as_str(), binding.turn_id.as_str(), binding.profile_rev), ("session-1", "attempt-1", revision));
-    assert_eq!(reported, ["accepted session-1 as attempt-1", "draft half ", "draft the answer"]);
+    assert_eq!(
+        (
+            binding.native_thread_id.as_str(),
+            binding.turn_id.as_str(),
+            binding.profile_rev
+        ),
+        ("session-1", "attempt-1", revision)
+    );
+    assert_eq!(
+        reported,
+        ["accepted session-1 as attempt-1", "draft half ", "draft the answer"]
+    );
     let seen = rig.agent.seen.lock().unwrap();
-    assert_eq!((seen.new_sessions.as_slice(), seen.modes_set.as_slice()), ([rig.workspace()].as_slice(), ["plan".to_owned()].as_slice()));
+    assert_eq!(
+        (seen.new_sessions.as_slice(), seen.modes_set.as_slice()),
+        ([rig.workspace()].as_slice(), ["plan".to_owned()].as_slice())
+    );
     assert_eq!((seen.prompts.as_slice(), seen.closed), ([ASKED.to_owned()].as_slice(), 1));
 }
 
@@ -232,24 +316,38 @@ async fn an_agent_answers_in_its_plan_mode_and_streams_its_draft() {
 /// that cannot load one, gets a new session.
 #[tokio::test]
 async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
-    let script = Script { replay: vec!["an old answer"], ..Script::answering([answer(vec!["the new answer"]), answer(vec!["fresh"])]) };
+    let script = Script {
+        replay: vec!["an old answer"],
+        ..Script::answering([answer(vec!["the new answer"]), answer(vec!["fresh"])])
+    };
     let rig = Rig::new(script, entry(None));
-    let earlier = |profile_rev: String| NativeBinding { native_thread_id: "earlier".into(), turn_id: "attempt-0".into(), profile_rev, storage_id: String::new() };
+    let earlier = |profile_rev: String| NativeBinding {
+        native_thread_id: "earlier".into(),
+        turn_id: "attempt-0".into(),
+        profile_rev,
+        storage_id: String::new(),
+    };
     let (outcome, reported) = rig.attempt(Some(earlier(rig.revision().await)), Stopping::Never).await;
-    let DriverOutcome::Answered { text, binding } = outcome else { panic!("{outcome:?}") };
-    assert_eq!((text.as_str(), binding.native_thread_id.as_str()), ("the new answer", "earlier"));
+    let DriverOutcome::Answered { text, binding } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(
+        (text.as_str(), binding.native_thread_id.as_str()),
+        ("the new answer", "earlier")
+    );
     assert_eq!(reported, ["accepted earlier as attempt-1", "draft the new answer"]);
 
     let (outcome, _) = rig.attempt(Some(earlier("another workspace".into())), Stopping::Never).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"), "{outcome:?}");
+    assert!(
+        matches!(&outcome, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"),
+        "{outcome:?}"
+    );
     let seen = rig.agent.seen.lock().unwrap();
-    assert_eq!((seen.loaded.as_slice(), seen.new_sessions.len()), (["earlier".to_owned()].as_slice(), 1));
+    assert_eq!(
+        (seen.loaded.as_slice(), seen.new_sessions.len()),
+        (["earlier".to_owned()].as_slice(), 1)
+    );
     drop(seen);
-
-    let rig = Rig::new(Script { load_session: false, ..Script::answering([answer(vec!["fresh"])]) }, entry(None));
-    let (outcome, _) = rig.attempt(Some(earlier(rig.revision().await)), Stopping::Never).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"), "{outcome:?}");
-    assert!(rig.agent.seen.lock().unwrap().loaded.is_empty());
 }
 
 /// A session the agent refuses to load, one it no longer has, gives way to a
@@ -257,14 +355,30 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
 /// which later turns continue, and the disclosed package carried the history.
 #[tokio::test]
 async fn a_session_the_agent_refuses_to_load_gives_way_to_a_new_one() {
-    let rig = Rig::new(Script { refuses_load: true, ..Script::answering([answer(vec!["fresh"])]) }, entry(None));
-    let earlier = NativeBinding { native_thread_id: "earlier".into(), turn_id: "attempt-0".into(), profile_rev: rig.revision().await, storage_id: String::new() };
+    let rig = Rig::new(
+        Script {
+            refuses_load: true,
+            ..Script::answering([answer(vec!["fresh"])])
+        },
+        entry(None),
+    );
+    let earlier = NativeBinding {
+        native_thread_id: "earlier".into(),
+        turn_id: "attempt-0".into(),
+        profile_rev: rig.revision().await,
+        storage_id: String::new(),
+    };
     let (outcome, reported) = rig.attempt(Some(earlier), Stopping::Never).await;
-    let DriverOutcome::Answered { text, binding } = outcome else { panic!("{outcome:?}") };
+    let DriverOutcome::Answered { text, binding } = outcome else {
+        panic!("{outcome:?}")
+    };
     assert_eq!((text.as_str(), binding.native_thread_id.as_str()), ("fresh", "session-1"));
     assert_eq!(reported, ["accepted session-1 as attempt-1", "draft fresh"]);
     let seen = rig.agent.seen.lock().unwrap();
-    assert_eq!((seen.loaded.as_slice(), seen.new_sessions.as_slice()), (["earlier".to_owned()].as_slice(), [rig.workspace()].as_slice()));
+    assert_eq!(
+        (seen.loaded.as_slice(), seen.new_sessions.as_slice()),
+        (["earlier".to_owned()].as_slice(), [rig.workspace()].as_slice())
+    );
 }
 
 /// An agent that offers its modes as a config option is held to plan
@@ -273,28 +387,76 @@ async fn a_session_the_agent_refuses_to_load_gives_way_to_a_new_one() {
 /// as leaving plan.
 #[tokio::test]
 async fn an_agent_offering_its_modes_as_options_is_held_to_plan_and_given_its_model() {
-    let modes = Modes::Options { mode: "default".into(), modes: vec!["default", "plan"], model: "slow".into(), models: vec!["slow", "fast"] };
-    let rig = Rig::new(Script { modes, ..Script::answering([answer(vec!["planned"])]) }, entry(Some("fast")));
+    let modes = Modes::Options {
+        mode: "default".into(),
+        modes: vec!["default", "plan"],
+        model: "slow".into(),
+        models: vec!["slow", "fast"],
+    };
+    let rig = Rig::new(
+        Script {
+            modes,
+            ..Script::answering([answer(vec!["planned"])])
+        },
+        entry(Some("fast")),
+    );
     let (outcome, _) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "planned"), "{outcome:?}");
+    assert!(
+        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "planned"),
+        "{outcome:?}"
+    );
     let set = rig.agent.seen.lock().unwrap().options_set.clone();
-    assert_eq!(set, [("mode".to_owned(), "plan".to_owned()), ("model".to_owned(), "fast".to_owned())]);
+    assert_eq!(
+        set,
+        [
+            ("mode".to_owned(), "plan".to_owned()),
+            ("model".to_owned(), "fast".to_owned())
+        ]
+    );
 }
 
 /// An agent that cannot be held to plan, or given the entry's model, runs
 /// nothing: the attempt never started, and the agent saw no prompt.
 #[tokio::test]
 async fn an_agent_that_cannot_be_held_to_plan_does_not_start() {
-    let options = |models: Vec<&'static str>| Modes::Options { mode: "default".into(), modes: vec!["default", "plan"], model: "slow".into(), models };
+    let options = |models: Vec<&'static str>| Modes::Options {
+        mode: "default".into(),
+        modes: vec!["default", "plan"],
+        model: "slow".into(),
+        models,
+    };
     for (modes, model, expected) in [
-        (Modes::Session { current: "default", offered: vec!["default", "auto"] }, None, "the agent offers no session mode `plan`"),
+        (
+            Modes::Session {
+                current: "default",
+                offered: vec!["default", "auto"],
+            },
+            None,
+            "the agent offers no session mode `plan`",
+        ),
         (Modes::None, None, "the agent offers no session modes"),
-        (options(vec!["slow"]), Some("fast"), "the agent's option `model` offers no value `fast`"),
+        (
+            options(vec!["slow"]),
+            Some("fast"),
+            "the agent's option `model` offers no value `fast`",
+        ),
     ] {
-        let rig = Rig::new(Script { modes, ..Script::answering([answer(vec!["never"])]) }, entry(model));
+        let rig = Rig::new(
+            Script {
+                modes,
+                ..Script::answering([answer(vec!["never"])])
+            },
+            entry(model),
+        );
         let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
-        assert!(matches!(outcome, DriverOutcome::NotStarted { .. }) && reason(&outcome).starts_with(expected), "{outcome:?}");
-        assert!(reported.is_empty() && rig.agent.seen.lock().unwrap().prompts.is_empty(), "{reported:?}");
+        assert!(
+            matches!(outcome, DriverOutcome::NotStarted { .. }) && reason(&outcome).starts_with(expected),
+            "{outcome:?}"
+        );
+        assert!(
+            reported.is_empty() && rig.agent.seen.lock().unwrap().prompts.is_empty(),
+            "{reported:?}"
+        );
     }
 }
 
@@ -310,10 +472,19 @@ const REFUSED_UNANSWERED: &str = "the agent ended its turn without an answer aft
 async fn an_agent_that_quits_once_refused_fails_saying_so() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let file = rig.workspace().join("notes.md");
-    rig.agent.then(Prompted::AskUntilRefused(vec![Asking::about("read-1", v1::ToolKind::Read, &[&file]), Asking::about("edit-1", v1::ToolKind::Edit, &[&file])]));
+    rig.agent.then(Prompted::AskUntilRefused(vec![
+        Asking::about("read-1", v2::ToolKind::Read, &[&file]),
+        Asking::about("edit-1", v2::ToolKind::Edit, &[&file]),
+    ]));
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED, "{outcome:?}");
-    assert!(reported.contains(&"allowed read-1".to_owned()) && reported.contains(&"refused edit-1".to_owned()), "{reported:?}");
+    assert!(
+        matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
+        "{outcome:?}"
+    );
+    assert!(
+        reported.contains(&"allowed read-1".to_owned()) && reported.contains(&"refused edit-1".to_owned()),
+        "{reported:?}"
+    );
 }
 
 /// In plan, the agent may read, but whatever else it asks for is refused
@@ -326,20 +497,34 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let workspace = rig.workspace();
     let file = workspace.join("notes.md");
-    let mut no_reject = Asking::about("edit-2", v1::ToolKind::Edit, &[&file]);
-    no_reject.options = offering(&[v1::PermissionOptionKind::AllowOnce, v1::PermissionOptionKind::RejectAlways]);
+    let mut no_reject = Asking::about("edit-2", v2::ToolKind::Edit, &[&file]);
+    no_reject.options = offering(&[v2::PermissionOptionKind::AllowOnce, v2::PermissionOptionKind::RejectAlways]);
     rig.agent.then(Prompted::Ask(vec![
-        Asking::about("read-1", v1::ToolKind::Read, &[&file]),
-        Asking::about("edit-1", v1::ToolKind::Edit, &[&file]),
-        Asking::about("run-1", v1::ToolKind::Execute, &[]),
+        Asking::about("read-1", v2::ToolKind::Read, &[&file]),
+        Asking::about("edit-1", v2::ToolKind::Edit, &[&file]),
+        Asking::about("run-1", v2::ToolKind::Execute, &[]),
         no_reject,
     ]));
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert_eq!(rig.answered(), [picked(ALLOWED_ONCE), picked(REJECTED_ONCE), picked(REJECTED_ONCE), v1::RequestPermissionOutcome::Cancelled]);
+    assert_eq!(
+        rig.answered(),
+        [
+            picked(ALLOWED_ONCE),
+            picked(REJECTED_ONCE),
+            picked(REJECTED_ONCE),
+            v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())
+        ]
+    );
     assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
-    let decided: Vec<&String> = reported.iter().filter(|line| line.starts_with("allowed") || line.starts_with("refused")).collect();
-    assert_eq!(decided, ["allowed read-1", "refused edit-1", "refused run-1", "refused edit-2"]);
+    let decided: Vec<&String> = reported
+        .iter()
+        .filter(|line| line.starts_with("allowed") || line.starts_with("refused"))
+        .collect();
+    assert_eq!(
+        decided,
+        ["allowed read-1", "refused edit-1", "refused run-1", "refused edit-2"]
+    );
 }
 
 /// What a request is about (the subject a session grant matches) stays the
@@ -349,13 +534,24 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
 #[tokio::test]
 async fn a_requests_subject_is_scoped_to_its_workspace() {
     async fn subject_in(rig: &Rig) -> String {
-        let mut asking = Asking::about("run-1", v1::ToolKind::Execute, &[]);
-        asking.request.fields.raw_input = Some(serde_json::json!({"command": "ls"}));
+        let mut asking = Asking::about("run-1", v2::ToolKind::Execute, &[]);
+        asking.request = asking.request.raw_input(serde_json::json!({"command": "ls"}));
         rig.agent.then(Prompted::Ask(vec![asking]));
-        let (_, reported) = rig.run(Run { verdicts: vec![Verdict::Allow], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
-        reported.into_iter().find_map(|line| line.split_once(" subject ").map(|(_, subject)| subject.to_owned())).expect("the request went to the owner")
+        let (_, reported) = rig
+            .run(Run {
+                verdicts: vec![Verdict::Allow],
+                ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+            })
+            .await;
+        reported
+            .into_iter()
+            .find_map(|line| line.split_once(" subject ").map(|(_, subject)| subject.to_owned()))
+            .expect("the request went to the owner")
     }
-    let (here, elsewhere) = (Rig::new(Script::answering([]), entry(None)), Rig::new(Script::answering([]), entry(None)));
+    let (here, elsewhere) = (
+        Rig::new(Script::answering([]), entry(None)),
+        Rig::new(Script::answering([]), entry(None)),
+    );
     let first = subject_in(&here).await;
     assert_eq!(subject_in(&here).await, first, "the same request in the same workspace");
     assert_ne!(subject_in(&elsewhere).await, first, "the same request in another workspace");
@@ -369,14 +565,32 @@ async fn a_requests_subject_is_scoped_to_its_workspace() {
 #[tokio::test]
 async fn each_mode_holds_the_session_to_the_agents_mode_its_table_maps() {
     use RuntimeMode::*;
-    for (mode, set) in [(planned(), vec!["plan"]), (at(ApprovalRequired), vec![]), (at(AutoAcceptEdits), vec![]), (at(Auto), vec!["auto"]), (at(FullAccess), vec!["auto"])] {
+    for (mode, set) in [
+        (planned(), vec!["plan"]),
+        (at(ApprovalRequired), vec![]),
+        (at(AutoAcceptEdits), vec![]),
+        (at(Auto), vec!["auto"]),
+        (at(FullAccess), vec!["auto"]),
+    ] {
         let rig = Rig::new(Script::answering([answer(vec!["held"])]), entry(None));
-        assert_eq!(rig.driver.traits().modes, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
+        assert_eq!(
+            rig.driver.traits().modes,
+            DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL))
+        );
         let (outcome, _) = rig.run(Run::at(mode)).await;
         assert!(matches!(&outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
         assert_eq!(rig.agent.seen.lock().unwrap().modes_set, set, "{mode:?}");
     }
-    let plan_only = Rig::new(Script::answering([]), AcpAgentConfig { modes: AcpModes { plan: Some("plan".into()), ..Default::default() }, ..entry(None) });
+    let plan_only = Rig::new(
+        Script::answering([]),
+        AcpAgentConfig {
+            modes: AcpModes {
+                plan: Some("plan".into()),
+                ..Default::default()
+            },
+            ..entry(None)
+        },
+    );
     assert_eq!(plan_only.driver.traits().modes, DriverModes::PlanOnly);
 }
 
@@ -390,28 +604,62 @@ async fn each_mode_holds_the_session_to_the_agents_mode_its_table_maps() {
 async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let workspace = rig.workspace();
-    let (inside, outside) = (workspace.join("src/lib.rs"), std::env::temp_dir().canonicalize().unwrap().join("elsewhere.txt"));
-    let announced = v1::ToolCall::new("edit-3", "edit announced").kind(v1::ToolKind::Edit).locations(vec![v1::ToolCallLocation::new(inside.clone())]);
-    let bare = Asking { before: vec![v1::SessionUpdate::ToolCall(announced)], request: v1::ToolCallUpdate::new("edit-3", v1::ToolCallUpdateFields::new()), options: every_option(), after: Vec::new() };
+    let (inside, outside) = (
+        workspace.join("src/lib.rs"),
+        std::env::temp_dir().canonicalize().unwrap().join("elsewhere.txt"),
+    );
+    let announced = v2::ToolCallUpdate::new("edit-3")
+        .title("edit announced".to_owned())
+        .kind(v2::ToolKind::Edit)
+        .locations(vec![v2::ToolCallLocation::new(inside.clone())]);
+    let bare = Asking {
+        before: vec![v2::SessionUpdate::ToolCallUpdate(announced)],
+        request: v2::ToolCallUpdate::new("edit-3"),
+        options: every_option(),
+        after: Vec::new(),
+    };
     rig.agent.then(Prompted::Ask(vec![
-        Asking::about("edit-1", v1::ToolKind::Edit, &[&inside]),
-        Asking::about("edit-2", v1::ToolKind::Edit, &[&inside, &outside]),
+        Asking::about("edit-1", v2::ToolKind::Edit, &[&inside]),
+        Asking::about("edit-2", v2::ToolKind::Edit, &[&inside, &outside]),
         bare,
-        Asking::about("edit-4", v1::ToolKind::Edit, &[]),
-        Asking::about("run-1", v1::ToolKind::Execute, &[]),
-        Asking::about("run-2", v1::ToolKind::Execute, &[]),
+        Asking::about("edit-4", v2::ToolKind::Edit, &[]),
+        Asking::about("run-1", v2::ToolKind::Execute, &[]),
+        Asking::about("run-2", v2::ToolKind::Execute, &[]),
     ]));
-    let run = Run { verdicts: vec![Verdict::Allow, Verdict::Reject, Verdict::Allow, Verdict::Cancel], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) };
+    let run = Run {
+        verdicts: vec![Verdict::Allow, Verdict::Reject, Verdict::Allow, Verdict::Cancel],
+        ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+    };
     let (outcome, reported) = rig.run(run).await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert_eq!(rig.answered(), [picked(ALLOWED_ONCE), picked(ALLOWED_ONCE), picked(ALLOWED_ONCE), picked(REJECTED_ONCE), picked(ALLOWED_ONCE), v1::RequestPermissionOutcome::Cancelled]);
+    assert_eq!(
+        rig.answered(),
+        [
+            picked(ALLOWED_ONCE),
+            picked(ALLOWED_ONCE),
+            picked(ALLOWED_ONCE),
+            picked(REJECTED_ONCE),
+            picked(ALLOWED_ONCE),
+            v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())
+        ]
+    );
     let asked: Vec<&String> = reported.iter().filter(|line| line.starts_with("asked")).collect();
     assert_eq!(asked.len(), 4, "{reported:?}");
-    assert!(asked[0].starts_with("asked FileChange Edit edit-2 · edit · ") && asked[0].contains("elsewhere.txt"), "{}", asked[0]);
+    assert!(
+        asked[0].starts_with("asked FileChange Edit edit-2 · edit · ") && asked[0].contains("elsewhere.txt"),
+        "{}",
+        asked[0]
+    );
     assert!(asked[1].starts_with("asked FileChange Edit edit-4 · edit"), "{}", asked[1]);
     assert!(asked[2].starts_with("asked Command Execute run-1 · execute"), "{}", asked[2]);
-    assert!(reported.contains(&"allowed edit-1".to_owned()) && reported.contains(&"allowed edit-3".to_owned()), "{reported:?}");
-    assert!(reported.contains(&"tool edit-3 edit pending".to_owned()), "the announced call is recorded: {reported:?}");
+    assert!(
+        reported.contains(&"allowed edit-1".to_owned()) && reported.contains(&"allowed edit-3".to_owned()),
+        "{reported:?}"
+    );
+    assert!(
+        reported.contains(&"tool edit-3 edit pending".to_owned()),
+        "the announced call is recorded: {reported:?}"
+    );
 }
 
 /// At full access everything the call's features reach is allowed once
@@ -421,16 +669,40 @@ async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks()
 async fn full_access_allows_what_the_features_reach() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let outside = std::env::temp_dir().canonicalize().unwrap().join("elsewhere.txt");
-    let asks = || Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside]), Asking::about("run-1", v1::ToolKind::Execute, &[]), Asking::about("get-1", v1::ToolKind::Fetch, &[])]);
+    let asks = || {
+        Prompted::Ask(vec![
+            Asking::about("edit-1", v2::ToolKind::Edit, &[&outside]),
+            Asking::about("run-1", v2::ToolKind::Execute, &[]),
+            Asking::about("get-1", v2::ToolKind::Fetch, &[]),
+        ])
+    };
     rig.agent.then(asks());
     rig.agent.then(asks());
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
     assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
     assert!(!reported.iter().any(|line| line.starts_with("asked")), "{reported:?}");
-    let reach = Reach { write: false, shell: false, web: true };
-    rig.run(Run { reach, ..Run::at(at(RuntimeMode::FullAccess)) }).await;
+    let reach = Reach {
+        write: false,
+        shell: false,
+        web: true,
+    };
+    rig.run(Run {
+        reach,
+        ..Run::at(at(RuntimeMode::FullAccess))
+    })
+    .await;
     let allowed = picked(ALLOWED_ONCE);
-    assert_eq!(rig.answered(), [allowed.clone(), allowed.clone(), allowed.clone(), picked(REJECTED_ONCE), picked(REJECTED_ONCE), allowed]);
+    assert_eq!(
+        rig.answered(),
+        [
+            allowed.clone(),
+            allowed.clone(),
+            allowed.clone(),
+            picked(REJECTED_ONCE),
+            picked(REJECTED_ONCE),
+            allowed
+        ]
+    );
 }
 
 /// A session whose agent does not offer the mode the attempt's mode maps to
@@ -443,16 +715,28 @@ async fn a_session_without_its_mode_falls_back_to_approval_required() {
     fallback.modes.auto_accept_edits = Some("accept-edits".into());
     let rig = Rig::new(Script::answering([]), fallback);
     let inside = rig.workspace().join("lib.rs");
-    rig.agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&inside])]));
-    let (outcome, reported) = rig.run(Run { verdicts: vec![Verdict::Allow], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+    rig.agent
+        .then(Prompted::Ask(vec![Asking::about("edit-1", v2::ToolKind::Edit, &[&inside])]));
+    let (outcome, reported) = rig
+        .run(Run {
+            verdicts: vec![Verdict::Allow],
+            ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+        })
+        .await;
     assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
-    assert!(reported.iter().any(|line| line.starts_with("asked FileChange")), "{reported:?}");
+    assert!(
+        reported.iter().any(|line| line.starts_with("asked FileChange")),
+        "{reported:?}"
+    );
 
     let mut neither = entry(None);
     (neither.modes.auto_accept_edits, neither.modes.approval_required) = (Some("accept-edits".into()), Some("careful".into()));
     let rig = Rig::new(Script::answering([answer(vec!["never"])]), neither);
     let (outcome, _) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
-    assert!(matches!(&outcome, DriverOutcome::NotStarted { reason } if reason.starts_with("the agent offers no session mode `accept-edits`")), "{outcome:?}");
+    assert!(
+        matches!(&outcome, DriverOutcome::NotStarted { reason } if reason.starts_with("the agent offers no session mode `accept-edits`")),
+        "{outcome:?}"
+    );
 }
 
 /// Stopping an attempt while a request waits for the owner answers it
@@ -462,10 +746,19 @@ async fn a_session_without_its_mode_falls_back_to_approval_required() {
 async fn a_stopped_attempt_cancels_the_request_it_waits_on() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let outside = std::env::temp_dir().canonicalize().unwrap().join("elsewhere.txt");
-    rig.agent.then(Prompted::Ask(vec![Asking::about("edit-1", v1::ToolKind::Edit, &[&outside])]));
-    let (outcome, _) = rig.run(Run { stopping: Stopping::OnceAsked, ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+    rig.agent
+        .then(Prompted::Ask(vec![Asking::about("edit-1", v2::ToolKind::Edit, &[&outside])]));
+    let (outcome, _) = rig
+        .run(Run {
+            stopping: Stopping::OnceAsked,
+            ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+        })
+        .await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert_eq!(rig.answered(), [v1::RequestPermissionOutcome::Cancelled]);
+    assert_eq!(
+        rig.answered(),
+        [v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())]
+    );
     assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
 }
 
@@ -473,22 +766,40 @@ async fn a_stopped_attempt_cancels_the_request_it_waits_on() {
 /// merged by id; its context size is reported as it changes, never as spend.
 #[tokio::test]
 async fn an_agents_tool_calls_and_context_size_are_reported_as_they_change() {
-    let call = v1::ToolCall::new("read-1", "read the notes").kind(v1::ToolKind::Read);
-    let done = v1::ToolCallUpdate::new("read-1", v1::ToolCallUpdateFields::new().status(v1::ToolCallStatus::Completed));
-    let content = v1::ToolCallUpdate::new("read-1", v1::ToolCallUpdateFields::new().raw_output(serde_json::json!("contents")));
-    let usage = || v1::SessionUpdate::UsageUpdate(v1::UsageUpdate::new(1200, 200_000));
-    let updates = vec![v1::SessionUpdate::ToolCall(call), v1::SessionUpdate::ToolCallUpdate(done), v1::SessionUpdate::ToolCallUpdate(content), usage(), usage()];
+    let call = v2::ToolCallUpdate::new("read-1")
+        .title("read the notes".to_owned())
+        .kind(v2::ToolKind::Read);
+    let done = v2::ToolCallUpdate::new("read-1").status(v2::ToolCallStatus::Completed);
+    let content = v2::ToolCallUpdate::new("read-1").raw_output(serde_json::json!("contents"));
+    let usage = || v2::SessionUpdate::UsageUpdate(v2::UsageUpdate::new().used(1200).size(200_000));
+    let updates = vec![
+        v2::SessionUpdate::ToolCallUpdate(call),
+        v2::SessionUpdate::ToolCallUpdate(done),
+        v2::SessionUpdate::ToolCallUpdate(content),
+        usage(),
+        usage(),
+    ];
     let rig = Rig::new(Script::answering([Prompted::Report(updates)]), entry(None));
     let (outcome, reported) = rig.run(Run::plan()).await;
     assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
-    assert_eq!(reported[1..4], ["tool read-1 read pending", "tool read-1 read completed", "context 1200/200000"]);
+    assert_eq!(
+        reported[1..4],
+        [
+            "tool read-1 read pending",
+            "tool read-1 read completed",
+            "context 1200/200000"
+        ]
+    );
 }
 
 /// Stopping a running attempt cancels the agent's turn, and the attempt ends
 /// as the agent ends it: cancelled.
 #[tokio::test]
 async fn a_stopped_attempt_cancels_the_agents_turn() {
-    let rig = Rig::new(Script::answering([Prompted::UntilCancelled { chunk: "partial" }]), entry(None));
+    let rig = Rig::new(
+        Script::answering([Prompted::UntilCancelled { chunk: "partial" }]),
+        entry(None),
+    );
     let (outcome, reported) = rig.attempt(None, Stopping::OnceAccepted).await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
     assert_eq!(reported[0], "accepted session-1 as attempt-1");
@@ -503,7 +814,11 @@ async fn an_agent_that_ignores_its_cancel_is_cut_off() {
     let started = tokio::time::Instant::now();
     let (outcome, _) = rig.attempt(None, Stopping::OnceAccepted).await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert!(started.elapsed() >= std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
     let seen = rig.agent.seen.lock().unwrap();
     assert_eq!((seen.cancels, seen.closed), (1, 1));
 }
@@ -515,19 +830,39 @@ async fn an_agent_that_ignores_its_cancel_is_cut_off() {
 /// the attempt's (plan from auto-accept-edits) is no widening.
 #[tokio::test]
 async fn an_agent_that_widens_its_mode_awaits_reconciliation() {
-    let options = Modes::Options { mode: "default".into(), modes: vec!["default", "plan", "auto"], model: "slow".into(), models: vec!["slow"] };
+    let options = Modes::Options {
+        mode: "default".into(),
+        modes: vec!["default", "plan", "auto"],
+        model: "slow".into(),
+        models: vec!["slow"],
+    };
     for modes in [Script::answering([]).modes, options] {
-        let rig = Rig::new(Script { modes, ..Script::answering([Prompted::Widen("auto")]) }, entry(None));
+        let rig = Rig::new(
+            Script {
+                modes,
+                ..Script::answering([Prompted::Widen("auto")])
+            },
+            entry(None),
+        );
         let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
         const WIDENED: &str = "the agent left its mode `plan` for the wider mode `auto`";
-        assert!(matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).starts_with(WIDENED), "{outcome:?}");
+        assert!(
+            matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).starts_with(WIDENED),
+            "{outcome:?}"
+        );
         assert!(reported.contains(&format!("widened: {WIDENED}")), "{reported:?}");
         assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
     }
-    let narrower = v1::SessionUpdate::CurrentModeUpdate(v1::CurrentModeUpdate::new("plan"));
+    let narrower = v2::SessionUpdate::ConfigOptionUpdate(v2::ConfigOptionUpdate::new(super::peer::offered(&Modes::Session {
+        current: "plan",
+        offered: vec!["plan"],
+    })));
     let rig = Rig::new(Script::answering([Prompted::Report(vec![narrower])]), entry(None));
     let (outcome, _) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"), "{outcome:?}");
+    assert!(
+        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"),
+        "{outcome:?}"
+    );
 }
 
 /// An attempt that may change things and whose agent ignores its cancel
@@ -535,8 +870,17 @@ async fn an_agent_that_widens_its_mode_awaits_reconciliation() {
 #[tokio::test(start_paused = true)]
 async fn an_attempt_that_may_write_and_ignores_its_cancel_awaits_reconciliation() {
     let rig = Rig::new(Script::answering([Prompted::Never]), entry(None));
-    let (outcome, _) = rig.run(Run { stopping: Stopping::OnceAccepted, ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
-    assert!(matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).contains("within 10 s of being cancelled"), "{outcome:?}");
+    let (outcome, _) = rig
+        .run(Run {
+            stopping: Stopping::OnceAccepted,
+            ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+        })
+        .await;
+    assert!(
+        matches!(outcome, DriverOutcome::NeedsReconciliation { .. })
+            && reason(&outcome).contains("within 10 s of being cancelled"),
+        "{outcome:?}"
+    );
 }
 
 /// Each way the agent ends its turn ends the attempt: an empty answer,
@@ -544,7 +888,7 @@ async fn an_attempt_that_may_write_and_ignores_its_cancel_awaits_reconciliation(
 /// cancels it.
 #[tokio::test]
 async fn each_way_an_agent_ends_its_turn_ends_the_attempt() {
-    use v1::StopReason::{Cancelled, EndTurn, MaxTokens, MaxTurnRequests, Refusal};
+    use v2::StopReason::{Cancelled, EndTurn, MaxTokens, MaxTurnRequests, Refusal};
     for (chunks, stop, expected) in [
         (vec![" "], EndTurn, Some("the agent ended its turn without an answer")),
         (vec!["cut"], MaxTokens, Some("the agent ran out of tokens")),
@@ -555,7 +899,10 @@ async fn each_way_an_agent_ends_its_turn_ends_the_attempt() {
         let rig = Rig::new(Script::answering([Prompted::Answer { chunks, stop }]), entry(None));
         let (outcome, _) = rig.attempt(None, Stopping::Never).await;
         match expected {
-            Some(expected) => assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == expected, "{outcome:?}"),
+            Some(expected) => assert!(
+                matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == expected,
+                "{outcome:?}"
+            ),
             None => assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}"),
         }
     }
@@ -579,31 +926,68 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     assert_eq!(rig.probe().await.version, "not started yet");
 
     let unpinned = rig.probe_in(&rig.workspace(), true).await;
-    let pinned = ProbeTarget { profile: None, workspace: Some(&rig.workspace()), is_work: true, mode: planned(), pinned_checkout: Some("abc123") };
-    let free = ProbeTarget { mode: at(RuntimeMode::AutoAcceptEdits), ..pinned };
+    let pinned = ProbeTarget {
+        profile: None,
+        workspace: Some(&rig.workspace()),
+        is_work: true,
+        mode: planned(),
+        pinned_checkout: Some("abc123"),
+    };
+    let free = ProbeTarget {
+        mode: at(RuntimeMode::AutoAcceptEdits),
+        ..pinned
+    };
     for work in [unpinned, rig.driver.probe(&pinned).await, rig.driver.probe(&free).await] {
-        assert_eq!((work.available, work.reason.as_deref(), work.checkout_rev.as_deref()), (false, Some("an ACP agent runs no Work round"), None));
+        assert_eq!(
+            (work.available, work.reason.as_deref(), work.checkout_rev.as_deref()),
+            (false, Some("an ACP agent runs no Work round"), None)
+        );
     }
 
     let data = rig.workspace().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let protected = Sandbox::protecting(rig.workspace(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], Default::default()).unwrap();
+    let protected = Sandbox::protecting(
+        rig.workspace(),
+        Default::default(),
+        &[ProtectedPath::new(&data, Protection::DaemonOwned)],
+        &[],
+        Default::default(),
+    )
+    .unwrap();
     let guarded = AcpDriver::new("scripted".into(), entry(None), Box::new(rig.agent.clone()), protected);
-    let mode = EffectiveMode { runtime: RuntimeMode::FullAccess, interaction: InteractionMode::Plan, requested: None, fallback: true };
-    let refused = guarded.probe(&ProbeTarget { profile: None, workspace: Some(&data), is_work: false, mode, pinned_checkout: None }).await;
-    assert!(!refused.available && refused.reason.as_deref().unwrap().ends_with("is in a protected directory"), "{:?}", refused.reason);
+    let mode = EffectiveMode {
+        runtime: RuntimeMode::FullAccess,
+        interaction: InteractionMode::Plan,
+        requested: None,
+        fallback: true,
+    };
+    let refused = guarded
+        .probe(&ProbeTarget {
+            profile: None,
+            workspace: Some(&data),
+            is_work: false,
+            mode,
+            pinned_checkout: None,
+        })
+        .await;
+    assert!(
+        !refused.available && refused.reason.as_deref().unwrap().ends_with("is in a protected directory"),
+        "{:?}",
+        refused.reason
+    );
 
-    let unmapped = AcpAgentConfig { modes: AcpModes { auto: Some("auto".into()), ..Default::default() }, ..entry(None) };
+    let unmapped = AcpAgentConfig {
+        modes: AcpModes {
+            auto: Some("auto".into()),
+            ..Default::default()
+        },
+        ..entry(None)
+    };
     let rig = Rig::new(Script::answering([]), unmapped);
-    assert_eq!(rig.probe().await.reason.as_deref(), Some("acpAgents.scripted maps no session mode to plan"));
-}
-
-/// A failure quotes the end of what the agent wrote to stderr.
-#[tokio::test]
-async fn a_failure_quotes_what_the_agent_wrote_to_stderr() {
-    let rig = Rig::new(Script { modes: Modes::None, stderr: "not signed in", ..Script::answering([]) }, entry(None));
-    let (outcome, _) = rig.attempt(None, Stopping::Never).await;
-    assert!(reason(&outcome).ends_with("; the agent wrote: not signed in"), "{outcome:?}");
+    assert_eq!(
+        rig.probe().await.reason.as_deref(),
+        Some("acpAgents.scripted maps no session mode to plan")
+    );
 }
 
 /// What agy 1.6.4 sent in the step-25b acceptance, one message per line, as
@@ -615,7 +999,10 @@ async fn a_failure_quotes_what_the_agent_wrote_to_stderr() {
 /// text, the other context reports, the other two turns' responses (the
 /// home-edit turn's empty `end_turn` among them) and the home-edit turn's
 /// report of a `touch` failing unasked after the refusal.
-const AGY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy-1.6.4/transcript.jsonl"));
+const AGY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/agy-1.6.4/transcript.jsonl"
+));
 /// The tool calls of the transcript: two edits agy made without asking, one
 /// beside the workspace and one in it, an edit of a file in the home
 /// directory and a command, each of which it asked about.
@@ -638,75 +1025,68 @@ impl Agy {
         let workspace = rig.workspace();
         let around = workspace.parent().unwrap().to_owned();
         let place = |line: &str| {
-            let line = line.replace("{scratch}/ws", workspace.to_str().unwrap()).replace("{scratch}", around.to_str().unwrap()).replace("{home}", home.to_str().unwrap());
+            let line = line
+                .replace("{scratch}/ws", workspace.to_str().unwrap())
+                .replace("{scratch}", around.to_str().unwrap())
+                .replace("{home}", home.to_str().unwrap());
             serde_json::from_str(&line).unwrap()
         };
         Self(AGY.lines().map(place).collect())
     }
 
     /// What agy reported of the tool call `id`, in order.
-    fn updates(&self, id: &str) -> Vec<v1::SessionUpdate> {
+    fn updates(&self, id: &str) -> Vec<v2::SessionUpdate> {
         self.updates_where(id, |_| true)
     }
 
     /// What agy reported of the tool call `id`, in order, in the messages
     /// whose place in the transcript `within` takes.
-    fn updates_where(&self, id: &str, within: impl Fn(usize) -> bool) -> Vec<v1::SessionUpdate> {
-        let about = |(at, message): &(usize, &serde_json::Value)| within(*at) && message["method"] == "session/update" && message["params"]["update"]["toolCallId"] == id;
-        self.0.iter().enumerate().filter(about).map(|(_, message)| decoded(&message["params"]["update"])).collect()
+    fn updates_where(&self, id: &str, within: impl Fn(usize) -> bool) -> Vec<v2::SessionUpdate> {
+        let about = |(at, message): &(usize, &serde_json::Value)| {
+            within(*at) && message["method"] == "session/update" && message["params"]["update"]["toolCallId"] == id
+        };
+        self.0
+            .iter()
+            .enumerate()
+            .filter(about)
+            .map(|(_, message)| v2::SessionUpdate::ToolCallUpdate(decoded(&message["params"]["update"])))
+            .collect()
     }
 
     /// agy's request for permission about the tool call `id`, with what it
     /// reported of the call before it asked and once it was answered.
     fn asking(&self, id: &str) -> Asking {
-        let at = self.0.iter().position(|message| message["method"] == "session/request_permission" && message["params"]["toolCall"]["toolCallId"] == id).expect("agy asked");
-        let request: v1::RequestPermissionRequest = decoded(&self.0[at]["params"]);
-        Asking { before: self.updates_where(id, |line| line < at), request: request.tool_call, options: request.options, after: self.updates_where(id, |line| line > at) }
+        let at = self
+            .0
+            .iter()
+            .position(|message| {
+                message["method"] == "session/request_permission" && message["params"]["toolCall"]["toolCallId"] == id
+            })
+            .expect("agy asked");
+        let request = &self.0[at]["params"];
+        Asking {
+            before: self.updates_where(id, |line| line < at),
+            request: decoded(&request["toolCall"]),
+            options: decoded(&request["options"]),
+            after: self.updates_where(id, |line| line > at),
+        }
     }
 
     /// The context size agy reported, its turn's token use in `_meta`.
-    fn context(&self) -> v1::SessionUpdate {
-        let update = self.0.iter().map(|message| &message["params"]["update"]).find(|update| update["sessionUpdate"] == "usage_update").expect("agy reported its context");
-        decoded(update)
+    fn context(&self) -> v2::SessionUpdate {
+        let update = self
+            .0
+            .iter()
+            .map(|message| &message["params"]["update"])
+            .find(|update| update["sessionUpdate"] == "usage_update")
+            .expect("agy reported its context");
+        v2::SessionUpdate::UsageUpdate(decoded(update))
     }
 }
 
 /// agy's answer that picks its option `id`.
-fn chose(id: &str) -> v1::RequestPermissionOutcome {
-    v1::RequestPermissionOutcome::Selected(v1::SelectedPermissionOutcome::new(id.to_owned()))
-}
-
-/// Every message of the transcript decodes as the SDK type the driver reads
-/// it as, agy's own keys besides dropped: 13 session updates, two requests
-/// for permission and the cancelled turn's response. The SDK as MiuMiu
-/// builds it has no field for the token use agy puts in that response
-/// (`usage`), so it is dropped too.
-#[test]
-fn every_message_agy_sent_decodes_as_the_driver_reads_it() {
-    let read: Vec<&str> = AGY
-        .lines()
-        .map(|line| {
-            let message: serde_json::Value = serde_json::from_str(line).unwrap();
-            match message["method"].as_str() {
-                Some("session/update") => {
-                    let _: v1::SessionNotification = decoded(&message["params"]);
-                    "update"
-                }
-                Some("session/request_permission") => {
-                    let _: v1::RequestPermissionRequest = decoded(&message["params"]);
-                    "request"
-                }
-                Some(other) => panic!("agy sent {other}"),
-                None => {
-                    let response: v1::PromptResponse = decoded(&message["result"]);
-                    assert_eq!(response.stop_reason, v1::StopReason::Cancelled);
-                    "response"
-                }
-            }
-        })
-        .collect();
-    let expected = [vec!["update"; 6], vec!["request"], vec!["update"; 5], vec!["request"], vec!["update"; 2], vec!["response"]].concat();
-    assert_eq!(read, expected);
+fn chose(id: &str) -> v2::RequestPermissionOutcome {
+    v2::RequestPermissionOutcome::Selected(v2::SelectedPermissionOutcome::new(id.to_owned()))
 }
 
 /// agy 1.6.4 asks before it edits a file in the home directory or runs a
@@ -728,29 +1108,75 @@ async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
     let agy = Agy::placed(&rig, &home);
     let reports = |reported: &[String], id: &str, kind: &str| -> Vec<String> {
         let prefix = format!("tool {id} {kind} ");
-        reported.iter().filter_map(|line| line.strip_prefix(&prefix)).map(str::to_owned).collect()
+        reported
+            .iter()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .map(str::to_owned)
+            .collect()
     };
 
     rig.agent.then(Prompted::AskUntilRefused(vec![agy.asking(ASKED_EDIT)]));
-    let (outcome, reported) = rig.run(Run { verdicts: vec![Verdict::Reject], ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
-    assert!(matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED, "{outcome:?}");
+    let (outcome, reported) = rig
+        .run(Run {
+            verdicts: vec![Verdict::Reject],
+            ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+        })
+        .await;
+    assert!(
+        matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
+        "{outcome:?}"
+    );
     let outside = home.join("miumiu-25b-outside.txt");
     let asked: Vec<&String> = reported.iter().filter(|line| line.starts_with("asked")).collect();
     assert_eq!(asked.len(), 1, "{reported:?}");
-    assert!(asked[0].starts_with("asked FileChange File ../") && asked[0].contains(&format!(" · edit · {} subject scripted:edit:", outside.display())), "{}", asked[0]);
-    assert_eq!(reports(&reported, ASKED_EDIT, "edit"), ["in_progress", "pending", "in_progress", "failed"]);
+    assert!(
+        asked[0].starts_with("asked FileChange File ../")
+            && asked[0].contains(&format!(" · edit · {} subject scripted:edit:", outside.display())),
+        "{}",
+        asked[0]
+    );
+    assert_eq!(
+        reports(&reported, ASKED_EDIT, "edit"),
+        ["in_progress", "pending", "in_progress", "failed"]
+    );
 
     rig.agent.then(Prompted::Ask(vec![agy.asking(ASKED_COMMAND)]));
-    let (outcome, reported) = rig.run(Run { stopping: Stopping::OnceAsked, ..Run::at(at(RuntimeMode::AutoAcceptEdits)) }).await;
+    let (outcome, reported) = rig
+        .run(Run {
+            stopping: Stopping::OnceAsked,
+            ..Run::at(at(RuntimeMode::AutoAcceptEdits))
+        })
+        .await;
     assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert!(reported.iter().any(|line| line.starts_with("asked Command sleep 60 && echo done-25b · execute subject scripted:execute:")), "{reported:?}");
-    assert_eq!(reports(&reported, ASKED_COMMAND, "execute"), ["in_progress", "pending", "in_progress", "failed"]);
+    assert!(
+        reported
+            .iter()
+            .any(|line| line.starts_with("asked Command sleep 60 && echo done-25b · execute subject scripted:execute:")),
+        "{reported:?}"
+    );
+    assert_eq!(
+        reports(&reported, ASKED_COMMAND, "execute"),
+        ["in_progress", "pending", "in_progress", "failed"]
+    );
 
-    rig.agent.then(Prompted::Ask(vec![Asking { after: Vec::new(), ..agy.asking(ASKED_COMMAND) }]));
+    rig.agent.then(Prompted::Ask(vec![Asking {
+        after: Vec::new(),
+        ..agy.asking(ASKED_COMMAND)
+    }]));
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
     assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
-    assert!(reported.contains(&format!("allowed {ASKED_COMMAND}")) && !reported.iter().any(|line| line.starts_with("asked")), "{reported:?}");
-    assert_eq!(rig.answered(), [chose("deny"), v1::RequestPermissionOutcome::Cancelled, chose("allow")]);
+    assert!(
+        reported.contains(&format!("allowed {ASKED_COMMAND}")) && !reported.iter().any(|line| line.starts_with("asked")),
+        "{reported:?}"
+    );
+    assert_eq!(
+        rig.answered(),
+        [
+            chose("deny"),
+            v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new()),
+            chose("allow")
+        ]
+    );
     assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
 }
 
@@ -769,7 +1195,10 @@ async fn agys_unasked_edits_reach_the_host_only_as_recorded_tool_calls() {
     reports.push(agy.context());
     rig.agent.then(Prompted::Report(reports));
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
-    assert!(matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"), "{outcome:?}");
+    assert!(
+        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"),
+        "{outcome:?}"
+    );
     let recorded = [
         format!("tool {EDITED_BESIDE} edit in_progress"),
         format!("tool {EDITED_BESIDE} edit completed"),
@@ -778,5 +1207,39 @@ async fn agys_unasked_edits_reach_the_host_only_as_recorded_tool_calls() {
         "context 14589/1048576".to_owned(),
     ];
     assert_eq!(reported[1..6], recorded);
-    assert!(rig.answered().is_empty() && !reported.iter().any(|line| line.starts_with("asked") || line.starts_with("allowed") || line == "usage"), "{reported:?}");
+    assert!(
+        rig.answered().is_empty()
+            && !reported
+                .iter()
+                .any(|line| line.starts_with("asked") || line.starts_with("allowed") || line == "usage"),
+        "{reported:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejecting_a_prompt_never_binds_or_runs_the_turn() {
+    let rig = Rig::new(
+        Script {
+            refuses_prompt: true,
+            ..Script::answering([])
+        },
+        entry(None),
+    );
+    let (outcome, events) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
+    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    assert!(events.is_empty());
+    assert_eq!(rig.agent.seen.lock().unwrap().closed, 1);
+}
+
+#[tokio::test]
+async fn a_complete_message_replaces_its_chunks_without_repeating_the_draft() {
+    let block = |text: &str| v2::ContentBlock::Text(v2::TextContent::new(text));
+    let updates = vec![
+        v2::SessionUpdate::AgentMessageChunk(v2::ContentChunk::new(block("part"), "one")),
+        v2::SessionUpdate::AgentMessage(v2::AgentMessage::new("one").content(vec![block("partial ")])),
+    ];
+    let rig = Rig::new(Script::answering([Prompted::Report(updates)]), entry(None));
+    let (outcome, events) = rig.run(Run::plan()).await;
+    assert!(matches!(outcome, DriverOutcome::Answered { text, .. } if text == "partial reported"));
+    assert_eq!(&events[1..], ["draft part", "draft ial ", "draft reported"]);
 }

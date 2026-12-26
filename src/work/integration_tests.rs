@@ -758,9 +758,9 @@ async fn a_rounds_active_time_stops_a_driver_outside_the_daemon() {
 
 /// An ACP agent named `agy` whose scripted agent answers `answer`, and the
 /// agent, to see what it was asked.
-fn acp_agy(f: &Fixture, answer: &'static str) -> (Arc<dyn crate::harness::HarnessDriver>, crate::harness::drivers::acp_peer::ScriptedAgent) {
-    use crate::harness::drivers::acp_peer::{Prompted, Script, ScriptedAgent};
-    let agent = ScriptedAgent::new(Script::answering([Prompted::Answer { chunks: vec![answer], stop: agent_client_protocol::v1::schema::StopReason::EndTurn }]));
+fn acp_agy(f: &Fixture, answer: &'static str) -> (Arc<dyn crate::harness::HarnessDriver>, crate::harness::drivers::acp_peer::ScriptedConnector) {
+    use crate::harness::drivers::acp_peer::{Prompted, Script, ScriptedConnector};
+    let agent = ScriptedConnector::new(Script::answering([Prompted::Answer { chunks: vec![answer], stop: acp_core::schema::StopReason::EndTurn }]));
     let mode = |id: &str| Some(id.to_owned());
     let entry = plugin_config::AcpAgentConfig {
         command: "agy".into(),

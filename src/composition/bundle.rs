@@ -496,7 +496,7 @@ async fn start_services<B: Bundle>(
         .map(|(id, _)| id.to_owned())
         .collect();
     let acp_agents = config.acp_agents.iter().map(|(id, agent)| {
-        let launcher = crate::harness::AgentProcess::new(&agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
+        let launcher = crate::harness::drivers::Command::new(id.clone(), &agent.command, agent.args.clone(), &agent.env, daemon_environment.clone(), home.as_deref());
         Arc::new(crate::harness::AcpDriver::new(id.clone(), agent.clone(), Box::new(launcher), sandbox.clone())) as Arc<dyn crate::harness::HarnessDriver>
     });
     let drivers = crate::harness::Drivers::new(

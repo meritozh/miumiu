@@ -175,6 +175,12 @@ pub struct Confinement {
 }
 
 impl Confinement {
+    /// Launcher prefix for adapters which own their child process.
+    pub(crate) fn argv(&self) -> anyhow::Result<Vec<String>> {
+        let launcher = self.launcher.to_str().ok_or_else(|| anyhow::anyhow!("invalid launcher path"))?;
+        Ok(vec![launcher.to_owned(), "-p".into(), self.profile.clone()])
+    }
+
     /// The profile text, as the launcher receives it.
     pub fn profile(&self) -> &str {
         &self.profile
