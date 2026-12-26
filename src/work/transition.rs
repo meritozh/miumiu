@@ -1132,22 +1132,7 @@ fn apply_report(
             if child.is_none() && change.state.pending_inputs > 0 {
                 change.state.ready = true;
             } else {
-                change.state.attention_sequence = next(change.state.attention_sequence)?;
-                let id = change.state.attention_sequence;
-                change.state.attention = Some(id);
-                change.state.ready = false;
-                change.attention = Some(id);
-                change.records.push(RecordChange::Attention(Attention {
-                    child: child.clone(),
-                    child_answer: None,
-                    id,
-                    revision: 1,
-                    cycle_no: change.state.cycle_no,
-                    spec_revision: change.state.spec_revision,
-                    question: question.clone(),
-                    choices: choices.clone(),
-                    status: AttentionStatus::Pending,
-                }));
+                ask(change, child.clone(), question.clone(), choices.clone())?;
             }
         }
         ReportNext::Deliver => {
@@ -1180,5 +1165,33 @@ fn apply_report(
             }
         }
     }
+    Ok(())
+}
+
+/// Makes `question`, offering `choices`, the Work's question, about the
+/// decision `child` one of its graphs waits for when there is one: the
+/// Work waits for its owner's answer.
+fn ask(
+    change: &mut Change,
+    child: Option<ChildDecision>,
+    question: String,
+    choices: Vec<String>,
+) -> WorkResult<()> {
+    change.state.attention_sequence = next(change.state.attention_sequence)?;
+    let id = change.state.attention_sequence;
+    change.state.attention = Some(id);
+    change.state.ready = false;
+    change.attention = Some(id);
+    change.records.push(RecordChange::Attention(Attention {
+        child,
+        child_answer: None,
+        id,
+        revision: 1,
+        cycle_no: change.state.cycle_no,
+        spec_revision: change.state.spec_revision,
+        question,
+        choices,
+        status: AttentionStatus::Pending,
+    }));
     Ok(())
 }

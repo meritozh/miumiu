@@ -535,6 +535,55 @@ impl WorkRuntime {
     ) -> anyhow::Result<Value> {
         let binding = input.run.work.expect("work input");
         let identity = format!("tool/{}/{invocation}", input.run.run_id);
+        let (question, choices) = self.child_question(run, &child)?;
+        let save = |key: &str, body: String| -> anyhow::Result<_> {
+            Ok(self
+                .context
+                .save(super::context::SaveContent {
+                    identity: format!("{identity}/{key}"),
+                    work_id: Some(binding.work_id),
+                    binding: Some(binding),
+                    run_id: Some(input.run.run_id.clone()),
+                    kind: super::ContentKind::Report,
+                    body,
+                    sources: vec![],
+                })?
+                .pin)
+        };
+        let body = save(
+            "body",
+            format!("子执行 {} 正在等待人工核对。", child.execution_id),
+        )?;
+        let state = self.store.work(binding.work_id)?;
+        self.internal(
+            binding.work_id,
+            state.revision,
+            super::context::operation(&identity),
+            InternalAction::Report {
+                binding,
+                run_id: input.run.run_id.clone(),
+                proposal: ReportDraft {
+                    report: body,
+                    processed_inputs: vec![],
+                    artifacts: vec![],
+                    new_sources: vec![],
+                    next: ReportNext::NeedDecision {
+                        child: Some(child),
+                        question,
+                        choices,
+                    },
+                },
+            },
+        )?;
+        self.wake.notify_one();
+        Ok(child_result(run))
+    }
+
+    /// The question that asks the Work's owner for the decision `child`
+    /// the graph `run` waits for, with the choices it offers, which
+    /// `read_decision` reads back: whether to approve an approval step, or
+    /// whether a step whose effect is in doubt happened.
+    fn child_question(&self, run: &GraphRun, child: &ChildDecision) -> anyhow::Result<(String, Vec<String>)> {
         let (question, choices) = if child.reason == GraphSuspensionReason::Approval {
             (
                 format!(
@@ -566,48 +615,7 @@ impl WorkRuntime {
                 ["确认已发生", "确认未发生"],
             )
         };
-        let save = |key: &str, body: String| -> anyhow::Result<_> {
-            Ok(self
-                .context
-                .save(super::context::SaveContent {
-                    identity: format!("{identity}/{key}"),
-                    work_id: Some(binding.work_id),
-                    binding: Some(binding),
-                    run_id: Some(input.run.run_id.clone()),
-                    kind: super::ContentKind::Report,
-                    body,
-                    sources: vec![],
-                })?
-                .pin)
-        };
-        let choices: Vec<String> = choices.into_iter().map(Into::into).collect();
-        let body = save(
-            "body",
-            format!("子执行 {} 正在等待人工核对。", child.execution_id),
-        )?;
-        let state = self.store.work(binding.work_id)?;
-        self.internal(
-            binding.work_id,
-            state.revision,
-            super::context::operation(&identity),
-            InternalAction::Report {
-                binding,
-                run_id: input.run.run_id.clone(),
-                proposal: ReportDraft {
-                    report: body,
-                    processed_inputs: vec![],
-                    artifacts: vec![],
-                    new_sources: vec![],
-                    next: ReportNext::NeedDecision {
-                        child: Some(child),
-                        question,
-                        choices,
-                    },
-                },
-            },
-        )?;
-        self.wake.notify_one();
-        Ok(child_result(run))
+        Ok((question, choices.into_iter().map(Into::into).collect()))
     }
 }
 
