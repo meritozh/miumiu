@@ -37,7 +37,7 @@ pub(crate) struct Asking {
     /// What it reports of the tool call before it asks, in order.
     pub before: Vec<v2::SessionUpdate>,
     /// What the request says of the tool call.
-    pub request: v2::ToolCallUpdate,
+    pub request: v2::RequestPermissionSubject,
     /// The options it offers, in order.
     pub options: Vec<v2::PermissionOption>,
     /// What it reports of the tool call once answered, in order.
@@ -58,7 +58,7 @@ impl Asking {
             .locations(locations);
         Self {
             before: Vec::new(),
-            request: fields,
+            request: fields.into(),
             options: every_option(),
             after: Vec::new(),
         }
@@ -250,8 +250,7 @@ impl ScriptedBackend {
         for update in asking.before {
             cx.send_update(session, update)?;
         }
-        let subject = v2::RequestPermissionSubject::from(asking.request);
-        let request = v2::RequestPermissionRequest::new(session.clone(), "tool", asking.options).subject(subject);
+        let request = v2::RequestPermissionRequest::new(session.clone(), "tool", asking.options).subject(asking.request);
         let response = cx.request_permission(request).await?;
         self.agent.seen.lock().unwrap().permissions.push(response.outcome.clone());
         for update in asking.after {

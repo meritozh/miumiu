@@ -68,7 +68,7 @@ impl AcpDriver {
     pub(crate) fn new(
         id: String,
         config: plugin_config::CustomAgent,
-        connect: Box<peer::ScriptedConnector>,
+        connect: Box<dyn Connect>,
         sandbox: Arc<Sandbox>,
     ) -> Self {
         Self::from_spec(harnesses::custom_spec(&id, &config), connect, sandbox)
@@ -252,7 +252,7 @@ impl HarnessDriver for AcpDriver {
             bind: &bind,
         };
         let ended = session::run(agent, &attempt, &turn.stop, &turn.events).await;
-        if let Some(introduced) = ended.introduced.filter(|_| self.connect.version().is_none()) {
+        if let Some(introduced) = ended.introduced.filter(|_| self.introduction(&stamp).is_none()) {
             self.keep(stamp, introduced);
         }
         Ok(ended.outcome)

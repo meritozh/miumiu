@@ -535,7 +535,7 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
 async fn a_requests_subject_is_scoped_to_its_workspace() {
     async fn subject_in(rig: &Rig) -> String {
         let mut asking = Asking::about("run-1", v2::ToolKind::Execute, &[]);
-        asking.request = asking.request.raw_input(serde_json::json!({"command": "ls"}));
+        asking.request = v2::CommandPermissionSubject::new("ls", rig.workspace()).into();
         rig.agent.then(Prompted::Ask(vec![asking]));
         let (_, reported) = rig
             .run(Run {
@@ -614,7 +614,7 @@ async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks()
         .locations(vec![v2::ToolCallLocation::new(inside.clone())]);
     let bare = Asking {
         before: vec![v2::SessionUpdate::ToolCallUpdate(announced)],
-        request: v2::ToolCallUpdate::new("edit-3"),
+        request: v2::ToolCallUpdate::new("edit-3").into(),
         options: every_option(),
         after: Vec::new(),
     };
@@ -660,6 +660,35 @@ async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks()
         reported.contains(&"tool edit-3 edit pending".to_owned()),
         "the announced call is recorded: {reported:?}"
     );
+}
+
+/// A command's working directory and its previously announced targets
+/// both count, even at full access.
+#[tokio::test]
+async fn a_command_cannot_replace_a_protected_target_with_its_cwd() {
+    let mut rig = Rig::new(Script::answering([]), entry(None));
+    let data = rig.workspace().join("data");
+    std::fs::create_dir(&data).unwrap();
+    rig.driver.sandbox = Sandbox::protecting(
+        rig.workspace(), Default::default(), &[ProtectedPath::new(&data, Protection::DaemonOwned)], &[], Default::default(),
+    ).unwrap();
+    let ask = |id: &'static str, cwd: PathBuf, target: PathBuf| Asking {
+        before: vec![v2::SessionUpdate::ToolCallUpdate(
+            v2::ToolCallUpdate::new(id).locations(vec![v2::ToolCallLocation::new(target)]),
+        )],
+        request: v2::CommandPermissionSubject::new("ls", cwd).tool_call_id(v2::ToolCallId::new(id)).into(),
+        options: every_option(),
+        after: vec![],
+    };
+    rig.agent.then(Prompted::Ask(vec![
+        ask("target", rig.workspace(), data.clone()),
+        ask("cwd", data, rig.workspace()),
+        ask("safe", rig.workspace(), rig.workspace()),
+    ]));
+    let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
+    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert_eq!(rig.answered(), [picked(REJECTED_ONCE), picked(REJECTED_ONCE), picked(ALLOWED_ONCE)]);
+    assert!(reported.iter().any(|line| line == "tool safe execute pending"));
 }
 
 /// At full access everything the call's features reach is allowed once
@@ -1066,7 +1095,7 @@ impl Agy {
         let request = &self.0[at]["params"];
         Asking {
             before: self.updates_where(id, |line| line < at),
-            request: decoded(&request["toolCall"]),
+            request: decoded::<v2::ToolCallUpdate>(&request["toolCall"]).into(),
             options: decoded(&request["options"]),
             after: self.updates_where(id, |line| line > at),
         }
@@ -1242,4 +1271,28 @@ async fn a_complete_message_replaces_its_chunks_without_repeating_the_draft() {
     let (outcome, events) = rig.run(Run::plan()).await;
     assert!(matches!(outcome, DriverOutcome::Answered { text, .. } if text == "partial reported"));
     assert_eq!(&events[1..], ["draft part", "draft ial ", "draft reported"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_attempt_still_shuts_down_the_backend() {
+    use tokio::time::{sleep, timeout, Duration};
+
+    let rig = Rig::new(Script::answering([Prompted::Never]), entry(None));
+    assert!(timeout(Duration::from_secs(1), rig.run(Run::plan())).await.is_err());
+    assert_eq!(rig.agent.seen.lock().unwrap().prompts.len(), 1);
+    timeout(Duration::from_secs(1), async {
+        while rig.agent.seen.lock().unwrap().closed == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the peer finishes shutdown independently");
+}
+
+#[tokio::test]
+async fn an_oversized_message_is_neither_previewed_nor_settled() {
+    let block = v2::ContentBlock::Text(v2::TextContent::new("x".repeat(1024 * 1024 + 1)));
+    let update = v2::SessionUpdate::AgentMessage(v2::AgentMessage::new("one").content(vec![block]));
+    let rig = Rig::new(Script::answering([Prompted::Report(vec![update])]), entry(None));
+    let (outcome, events) = rig.run(Run::plan()).await;
+    assert!(matches!(outcome, DriverOutcome::Failed { reason } if reason.contains("1 MiB")));
+    assert_eq!(events, ["accepted session-1 as attempt-1"]);
 }

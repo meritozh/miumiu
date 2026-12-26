@@ -22,7 +22,7 @@ pub(super) enum Containment {
 }
 
 pub(super) type Agent = DynConnectTo<Client>;
-pub(super) trait Connect: Send + Sync {
+pub(crate) trait Connect: Send + Sync {
     fn executable(&self) -> Result<&Path>;
     fn connect(&self, cwd: &Path, row: ModeRow, permission: PermissionMode) -> Result<Agent>;
     fn version(&self) -> Option<futures::future::BoxFuture<'_, Result<String>>> {

@@ -468,7 +468,9 @@ impl Turn<'_> {
         use v2::SessionUpdate::*;
         match update {
             StateUpdate(v2::StateUpdate::Running(_)) => self.foreground = Foreground::Running,
-            StateUpdate(v2::StateUpdate::RequiresAction(_)) => self.foreground = Foreground::WaitingForPermission,
+            StateUpdate(v2::StateUpdate::RequiresAction(_)) if self.foreground == Foreground::Running => {
+                self.foreground = Foreground::WaitingForPermission;
+            }
             StateUpdate(v2::StateUpdate::Idle(idle)) if self.foreground != Foreground::Accepted => {
                 return Ok(Some(
                     idle.stop_reason.context("the agent ended its turn without a stop reason")?,

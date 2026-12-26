@@ -59,8 +59,11 @@ pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
             acp::on_receive_request!(),
         )
         .connect_with(client_end, async move |cx: Connection| Ok(run(cx, inbox).await));
-    // Returning from connect_with alone may drop the transport before shutdown.
-    let (result, closed) = tokio::join!(client, agent.connect_to(agent_end));
+    // Closing the client drops its channel. The peer must finish shutdown
+    // even if the caller drops this future midway through a turn.
+    let peer = tokio::spawn(agent.connect_to(agent_end));
+    let result = client.await;
+    let closed = peer.await.context("ACP agent task failed")?;
     let outcome = result.context("ACP connection failed")??;
     closed.context("ACP agent shutdown failed")?;
     Ok(outcome)

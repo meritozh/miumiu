@@ -162,11 +162,18 @@ impl<'a> Calls<'a> {
                     .tool_call_id
                     .clone()
                     .unwrap_or_else(|| v2::ToolCallId::new(uuid::Uuid::new_v4().to_string()));
+                // The cwd adds a location. It cannot erase a protected
+                // target announced by an earlier update for this call.
+                let mut paths = self.merged.get(&id).map(|call| call.locations.clone()).unwrap_or_default();
+                let cwd = command.cwd.into_inner();
+                if !paths.contains(&cwd) {
+                    paths.push(cwd.clone());
+                }
                 v2::ToolCallUpdate::new(id)
                     .kind(v2::ToolKind::Execute)
                     .title(command.command.clone())
-                    .locations(vec![v2::ToolCallLocation::new(command.cwd.clone())])
-                    .raw_input(json!(command))
+                    .locations(paths.into_iter().map(v2::ToolCallLocation::new).collect::<Vec<_>>())
+                    .raw_input(json!({"command": command.command, "cwd": cwd}))
             }
             _ => {
                 self.cancels_turn = answer(responder, &request.options, Verdict::Cancel);
@@ -236,7 +243,7 @@ impl<'a> Calls<'a> {
         let decided = DriverEvent::Decided {
             id: shown(&id.0),
             description,
-            allowed,
+            allowed: allowed && !self.cancels_turn,
         };
         events.send(decided).await.context("the host stopped listening")
     }

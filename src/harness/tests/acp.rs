@@ -174,7 +174,7 @@ async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
     let session = f.sessions.try_create_session("commands").await.unwrap();
     let command = |input: Option<serde_json::Value>| {
         let fields = v2::ToolCallUpdate::new("run-1").kind(v2::ToolKind::Execute).title("Run command".to_owned()).raw_input(input);
-        Asking { before: Vec::new(), request: fields, options: crate::harness::drivers::acp_peer::every_option(), after: Vec::new() }
+        Asking { before: Vec::new(), request: fields.into(), options: crate::harness::drivers::acp_peer::every_option(), after: Vec::new() }
     };
     for input in [None, None, Some(serde_json::json!({})), Some(serde_json::json!({"command": "ls"})), Some(serde_json::json!({"command": "ls"}))] {
         agent.then(Prompted::Ask(vec![command(input)]));
