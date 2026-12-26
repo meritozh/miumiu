@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mmdb::context::SessionState;
-use mmdb::{StateMutation, StateStore};
+use mmdb::StateMutation;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +27,7 @@ use crate::runtime::session_purge::{Expiry, SessionExpirer};
 use crate::runtime::store::RuntimeStore;
 use crate::tools::registry::ToolRegistry;
 
-const NS: &str = "memory.distill_v1";
+use super::distill_state::{forget_session, plan_key, watermark_key, NS};
 const TICK: Duration = Duration::from_secs(60);
 /// The window's record texts together.
 const WINDOW_TEXT_BYTES: usize = 32 * 1024;
@@ -67,28 +67,6 @@ impl Plan {
 #[derive(Debug, Serialize, Deserialize)]
 struct Watermark {
     through: u64,
-}
-
-fn plan_key(session: &str) -> Vec<u8> {
-    format!("plan/{session}").into_bytes()
-}
-
-fn watermark_key(session: &str) -> Vec<u8> {
-    format!("watermark/{session}").into_bytes()
-}
-
-/// Deletes a purged session's plan and watermark. Repeating it does nothing.
-pub(crate) fn forget_session(state: &StateStore, session: &str) -> anyhow::Result<()> {
-    let mut mutations = Vec::new();
-    for key in [plan_key(session), watermark_key(session)] {
-        if state.get(NS, &key)?.is_some() {
-            mutations.push(StateMutation::Delete { key, expected_revision: None });
-        }
-    }
-    if !mutations.is_empty() {
-        state.apply(NS, mutations)?;
-    }
-    Ok(())
 }
 
 /// What one round did.

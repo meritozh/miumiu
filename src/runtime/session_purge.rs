@@ -189,8 +189,7 @@ impl SessionCopies {
         self.topics.clear_session(session)?;
         #[cfg(feature = "feature-work")]
         crate::work::intake::forget_session(state, session)?;
-        #[cfg(feature = "feature-memory")]
-        crate::memory::upkeep::forget_session(state, session)?;
+        crate::memory::distill_state::forget_session(state, session)?;
         GraphStore::new(self.store.clone()).forget_session(session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
         self.store.forget_chat_session(session)
