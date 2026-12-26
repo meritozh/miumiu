@@ -3760,6 +3760,85 @@ async fn a_saved_answer_whose_close_keeps_failing_counts_no_more_tries() {
     assert_eq!(answered_in(&f, "closing").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
 }
 
+/// A saved answer whose turn's close keeps failing is closed again on a
+/// schedule that backs off, though its failed closes count for nothing:
+/// each doubles the wait from where the counted tries left it, as each
+/// counted try does. Before, the close was tried again at the wait the
+/// counted tries had reached for as long as it failed: every 30 s for a
+/// live call's hold, which counts none. Here one try counted (the last
+/// start's replay), so the wait goes 2 minutes, then 4, and the hold never
+/// reads as more tries failing or as being given up.
+#[tokio::test]
+async fn a_saved_answers_close_that_keeps_failing_waits_longer_each_time() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("closing-later").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(restarted.ledger().projection_failures(&key).unwrap(), Some(1), "the start's replay failed");
+    put_back_run_record(&f, &run, record);
+    // Named from now on; hurried only now, so every try below is on schedule.
+    assert!(restarted.hurry_projection(&run, Instant::now()));
+    let held = |restarted: &super::AttemptCoordinator| {
+        let held = restarted.awaited_projection(&run).expect("its close is still held");
+        (held.failed, held.abandoning)
+    };
+    f.context.fail_next_closes(2);
+
+    let saved = Instant::now() + Duration::from_secs(31);
+    restarted.retry_projections(saved).await;
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty(), "the answer was saved");
+    assert_eq!(held(&restarted), (1, false), "the try that saved it did not count");
+    let closed_again = saved + Duration::from_secs(2 * 60);
+    restarted.retry_projections(closed_again - Duration::from_secs(1)).await;
+    restarted.retry_projections(closed_again).await;
+    assert_eq!(turn_end_of(&f.context, "closing-later", &run).await, None, "the close failed again");
+    assert_eq!(held(&restarted), (1, false), "nor did the close");
+
+    let closed = closed_again + Duration::from_secs(4 * 60);
+    restarted.retry_projections(closed - Duration::from_secs(1)).await;
+    assert_eq!(turn_end_of(&f.context, "closing-later", &run).await, None, "the wait doubled again");
+    restarted.retry_projections(closed).await;
+    assert_eq!(turn_end_of(&f.context, "closing-later", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "closing-later").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+    assert!(restarted.awaited_projection(&run).is_none(), "the retry let it go");
+}
+
+/// A projection whose try on schedule fails while the ledger cannot say
+/// whether its outcome is still owed is kept, not counted and not given
+/// up, and tried again at a wait that still doubles: before, it was tried
+/// at the wait the counted tries had reached for as long as the ledger
+/// could not be read. Once the ledger reads again, the next try projects
+/// the answer.
+#[tokio::test]
+async fn a_projection_whose_ledger_cannot_be_read_waits_longer_each_time() {
+    use crate::runtime::conversation::ConversationStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::{Duration, Instant};
+    let (fake, f, attempt, record) = unprojected_review("unread").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    assert_eq!(restarted.ledger().projection_failures(&key).unwrap(), Some(1), "the start's replay failed");
+    put_back_run_record(&f, &run, record);
+    assert!(restarted.hurry_projection(&run, Instant::now()));
+    let head = restarted.ledger().plant_run_head(&run, serde_json::json!("not a head")).unwrap();
+
+    let unread = Instant::now() + Duration::from_secs(31);
+    restarted.retry_projections(unread).await;
+    let held = restarted.awaited_projection(&run).expect("it is still held");
+    assert_eq!((held.failed, held.abandoning), (1, false), "a try the ledger cannot place does not count");
+    restarted.ledger().plant_run_head(&run, head).unwrap();
+    assert_eq!(restarted.ledger().projection_failures(&key).unwrap(), Some(1));
+
+    let next = unread + Duration::from_secs(2 * 60);
+    restarted.retry_projections(next - Duration::from_secs(1)).await;
+    assert_eq!(turn_end_of(&f.context, "unread", &run).await, None, "the wait doubled");
+    restarted.retry_projections(next).await;
+    assert_eq!(turn_end_of(&f.context, "unread", &run).await, Some(TurnStatus::Completed));
+    assert_eq!(answered_in(&f, "unread").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
+}
+
 /// An observation the owner asks for (`miumiu harness observe`) leaves an
 /// outcome the projection retry holds to the retry, hurried, rather than
 /// projecting it beside the hold. Here the retry is giving the run up: the

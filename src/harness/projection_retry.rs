@@ -25,10 +25,10 @@ use std::{collections::BTreeMap, sync::{Arc, Mutex}, time::Duration};
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-/// The wait before the first retry in a process; each try that fails
-/// doubles it, up to `LONGEST`. With `TRIES`, the last retry of a process
-/// that lives through them all comes about 85 minutes after the first
-/// failure.
+/// The wait before the first retry in a process; each try on schedule that
+/// fails doubles it, up to `LONGEST`, counted or not (`FailedTries`). With
+/// `TRIES`, the last retry of a process that lives through them all comes
+/// about 85 minutes after the first failure.
 const FIRST: Duration = Duration::from_secs(30);
 const LONGEST: Duration = Duration::from_secs(10 * 60);
 /// How many tries of a projection may fail before its run is ended without
@@ -76,11 +76,32 @@ struct Retry {
     /// queued before it after handing the retry its holds), so whoever
     /// names the hold checks that an input still waits.
     awaited: bool,
-    /// How many of its tries failed, as the ledger last counted them.
-    failed: u32,
+    /// How many of its tries on schedule failed.
+    failed: FailedTries,
     /// The error its last try failed with.
     error: Option<String>,
     stage: Stage,
+}
+
+/// How many tries on schedule of a held projection failed. Each lengthens
+/// the wait before the next; only those that leave its outcome owed count
+/// toward `TRIES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FailedTries {
+    /// Those that count toward `TRIES`: as the ledger last counted them,
+    /// across starts, or counted here when it could not note one.
+    counted: u32,
+    /// Those in this process that did not count: the outcome was saved and
+    /// only its turn's close failed, or the ledger could not say whether
+    /// the outcome is still owed.
+    uncounted: u32,
+}
+
+impl FailedTries {
+    /// The wait before the next try on schedule.
+    fn wait(self) -> Duration {
+        backoff(self.counted.saturating_add(self.uncounted))
+    }
 }
 
 /// Where the retry of one projection is.
@@ -99,7 +120,7 @@ enum Stage {
 struct Due {
     key: AttemptKey,
     stage: Stage,
-    failed: u32,
+    failed: FailedTries,
     scheduled: Instant,
     /// The try is its schedule's, not a hurried one.
     on_schedule: bool,
@@ -107,7 +128,7 @@ struct Due {
 
 /// A held projection as the owner's stop reads it.
 struct Held {
-    failed: u32,
+    failed: FailedTries,
     scheduled: Instant,
     stage: Stage,
 }
@@ -115,7 +136,7 @@ struct Held {
 /// What a try that failed leaves to the next one.
 struct Next {
     scheduled: Instant,
-    failed: u32,
+    failed: FailedTries,
     stage: Stage,
     error: String,
 }
@@ -184,7 +205,7 @@ impl ProjectionRetry {
             in_flight: false,
             rerun: None,
             awaited: false,
-            failed,
+            failed: FailedTries { counted: failed, uncounted: 0 },
             error: None,
             stage: Stage::Projecting,
         });
@@ -290,7 +311,7 @@ impl ProjectionRetry {
         let due = self.due.lock().unwrap();
         due.values().find(|r| r.key.run_id == run_id && r.awaited).map(|r| HeldProjection {
             key: r.key.clone(),
-            failed: r.failed,
+            failed: r.failed.counted,
             allowed: TRIES,
             next_try_at_ms: r.at_ms,
             tried_at_ms: r.tried.map(|(_, ms)| ms),
@@ -412,7 +433,7 @@ impl AttemptCoordinator {
     /// (`abandon_owed`), and lets the retry go of it; `failed` of its tries
     /// failed. One it cannot end it goes on ending at its next try,
     /// `LONGEST` from now. Returns whether the run was given up.
-    async fn end_held(&self, key: &AttemptKey, reason: &str, failed: u32) -> Result<bool> {
+    async fn end_held(&self, key: &AttemptKey, reason: &str, failed: FailedTries) -> Result<bool> {
         let ended = self.abandon_owed(key, reason).await;
         let now = Instant::now();
         let next = ended.as_ref().err().map(|error| Next {
@@ -498,14 +519,15 @@ impl AttemptCoordinator {
 
     /// Tries one projection, and returns what its next try needs while it is
     /// still held. A projection that can never be made, or whose `TRIES`th
-    /// try on schedule failed, ends its run without the outcome, unless its
-    /// turn already closed with it (`abandon_owed`). Only a try that leaves
-    /// the outcome owed counts: one whose try got past the acknowledgement
-    /// keeps its outcome, and only its turn's close is tried again, at the
-    /// wait the tries that failed before reached, so it never reads as more
-    /// tries failing than are allowed; so is one whose ledger cannot be
-    /// read. A hurried try that fails counts for nothing and leaves the
-    /// schedule as it was.
+    /// counted try failed, ends its run without the outcome, unless its turn
+    /// already closed with it (`abandon_owed`). Only a try on schedule that
+    /// leaves the outcome owed counts (`count_failure`): one whose try got
+    /// past the acknowledgement keeps its outcome, and only its turn's close
+    /// is tried again, so it never reads as more tries failing than are
+    /// allowed; nor does one whose ledger cannot be read. Each try on
+    /// schedule that fails still doubles the wait, so a close or a ledger
+    /// that keeps failing is tried no more often than any other. A hurried
+    /// try that fails counts for nothing and leaves the schedule as it was.
     async fn retry_once(&self, due: &Due, now: Instant) -> Option<Next> {
         let key = &due.key;
         let (failed, reason) = match &due.stage {
@@ -520,14 +542,14 @@ impl AttemptCoordinator {
                 }
                 Err(error) => {
                     let error = format!("{error:#}");
-                    if !self.known_owed(key) {
-                        tracing::warn!(attempt_id = %key.attempt_id, %error, "a saved outcome's turn did not close; retrying");
-                        return Some(Next { scheduled: now + backoff(due.failed), failed: due.failed, stage: Stage::Projecting, error });
-                    }
-                    let failed = self.note_failure(key, due.failed);
-                    if failed < TRIES {
-                        tracing::warn!(attempt_id = %key.attempt_id, failed, %error, "harness projection failed; retrying");
-                        return Some(Next { scheduled: now + backoff(failed), failed, stage: Stage::Projecting, error });
+                    let Some(counted) = self.count_failure(key, due.failed.counted, &error) else {
+                        let failed = FailedTries { uncounted: due.failed.uncounted.saturating_add(1), ..due.failed };
+                        return Some(Next { scheduled: now + failed.wait(), failed, stage: Stage::Projecting, error });
+                    };
+                    let failed = FailedTries { counted, ..due.failed };
+                    if counted < TRIES {
+                        tracing::warn!(attempt_id = %key.attempt_id, failed = counted, %error, "harness projection failed; retrying");
+                        return Some(Next { scheduled: now + failed.wait(), failed, stage: Stage::Projecting, error });
                     }
                     (failed, error)
                 }
@@ -549,6 +571,28 @@ impl AttemptCoordinator {
         }
     }
 
+    /// Counts toward `TRIES` the try on schedule of `key`'s projection that
+    /// failed with `error`, `failed` counted ones having failed before, and
+    /// returns how many counted ones have failed now. `None`, with the
+    /// reason in the log, when it does not count: the try got past the
+    /// acknowledgement and only the turn's close failed, or the ledger
+    /// cannot say whether the outcome is still owed (nothing is given up
+    /// then).
+    fn count_failure(&self, key: &AttemptKey, failed: u32, error: &str) -> Option<u32> {
+        match self.ledger().owed_projection(key) {
+            Ok(Some(_)) => Some(self.note_failure(key, failed)),
+            Ok(None) => {
+                tracing::warn!(attempt_id = %key.attempt_id, %error, "a saved outcome's turn did not close; retrying");
+                None
+            }
+            Err(unread) => {
+                let unread = format!("{unread:#}");
+                tracing::warn!(attempt_id = %key.attempt_id, %error, %unread, "harness projection failed, and whether its outcome is still owed could not be read; retrying");
+                None
+            }
+        }
+    }
+
     /// Notes a failed try of `key`'s projection, still owed, `failed` tries
     /// having failed before as far as known, and returns how many have
     /// failed. The ledger counts them across starts while the projection is
@@ -563,17 +607,6 @@ impl AttemptCoordinator {
                 failed + 1
             }
         }
-    }
-
-    /// Whether the ledger reads that the harness still owes the run of `key`
-    /// its outcome: one whose try got past the acknowledgement has nothing
-    /// left to give up, only its turn's close. Not while the ledger cannot
-    /// be read, so nothing is given up then.
-    fn known_owed(&self, key: &AttemptKey) -> bool {
-        self.ledger().owed_projection(key).unwrap_or_else(|error| {
-            tracing::warn!(attempt_id = %key.attempt_id, error = %format!("{error:#}"), "could not read whether a projection is still owed");
-            None
-        }).is_some()
     }
 
     /// Projects the outcome of `key` and ends its turn, while its run is the
@@ -621,7 +654,7 @@ mod tests {
         retry.hand(&key(), 3, now);
         assert!(retry.awaited("run").is_none(), "no input waits behind it yet");
         let due = retry.take_due(now + FIRST);
-        assert_eq!((due.len(), due[0].failed), (1, 3));
+        assert_eq!((due.len(), due[0].failed), (1, FailedTries { counted: 3, uncounted: 0 }));
         assert!(due[0].on_schedule);
         assert!(retry.take_due(now + FIRST).is_empty(), "a try under way is not taken again");
         assert_eq!(retry.next(), None, "nor waited for");
@@ -631,7 +664,7 @@ mod tests {
         assert!(held.tried_at_ms.is_some() && held.last_error.is_none());
 
         let scheduled = now + FIRST + backoff(4);
-        let failed = |error: &str| Some(Next { scheduled, failed: 4, stage: Stage::Projecting, error: error.into() });
+        let failed = |error: &str| Some(Next { scheduled, failed: FailedTries { counted: 4, uncounted: 0 }, stage: Stage::Projecting, error: error.into() });
         retry.settle(&key(), failed("the store is busy"), now + FIRST);
         assert_eq!(retry.next(), Some(now + FIRST + HURRY_GAP), "the hurry asked for another try");
         let held = retry.awaited("run").unwrap();

@@ -1844,6 +1844,15 @@ impl AttemptLedger {
         Ok(())
     }
 
+    /// Puts `head` where the head of run `run_id` is kept, as a store
+    /// holding something else there would, and returns what was there.
+    pub(crate) fn plant_run_head(&self, run_id: &str, head: Value) -> Result<Value> {
+        let key = head_key(run_id);
+        let held = self.state.get(NS, &key)?.context("the run has a head")?.value;
+        self.state.put(NS, &key, head)?;
+        Ok(held)
+    }
+
     /// Loses the stored text of the artifact `pin`, as a store that lost it
     /// would: reading it fails from now on.
     pub(crate) fn plant_lost_artifact(&self, pin: &ArtifactRef) -> Result<()> {
