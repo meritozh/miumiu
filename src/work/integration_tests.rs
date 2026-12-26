@@ -3007,8 +3007,8 @@ mod b1 {
     /// before any model call, the first step's graph and question in the
     /// same cycle notwithstanding, and the answer releases it; the next
     /// round runs. The commands write only ignored files, so the checkout
-    /// stays as last confirmed (a tracked file written is another matter:
-    /// a known limit). Two steps are never in doubt at once on one
+    /// stays as last confirmed (a tracked file written is another matter,
+    /// the next test). Two steps are never in doubt at once on one
     /// checkout: a step in doubt ends its round, and its attempt holds the
     /// checkout against any other step's (`workspace_busy`).
     #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
@@ -3044,5 +3044,33 @@ mod b1 {
         assert_eq!(question(&f, id, next.attention.unwrap()).child, None, "the round's own question");
         released_by_work(&second);
         first.driver.stop(Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// A known limit, pinned (G3 found it; unfixed): a pause cuts off a
+    /// delegated step whose command wrote a tracked file, a change never
+    /// confirmed (`confirm_effect` runs only once a command succeeds). The
+    /// owner answers that the step happened, which releases its attempt,
+    /// yet the next round fails before its model call, preparing a checkout
+    /// that differs from its last confirmed version, and the Work waits at
+    /// `EnvironmentChanged`, which only cancelling ends. Output the
+    /// repository ignores does not count (the test before this one).
+    #[cfg(all(feature = "feature-work-graph", feature = "feature-delegate", feature = "feature-shell"))]
+    #[tokio::test]
+    async fn a_step_cut_off_after_writing_a_tracked_file_leaves_its_work_at_environment_changed() {
+        let mut f = Fixture::new();
+        let model = MockModel::from_stream_turns(delegating("echo changed > value.txt && touch wrote.mark && sleep 5"));
+        let id = coding_work_ignoring_marks(&mut f, model.clone());
+        let held = cut_off_work(&f, id, model.clone(), Cut::Pause, Some("wrote.mark")).await;
+        let checkout = runtime(&f).environment(id).unwrap().unwrap().directory;
+        assert_eq!(fs::read_to_string(checkout.join("value.txt")).unwrap(), "changed\n", "the command wrote the tracked file");
+        owner_command(&f, id, WorkUserAction::Resume, "resume");
+        let asked = asked_about_the_step(&f, &held).await;
+
+        answer(&f, id, &asked, "确认已发生");
+        let view = wait_for(&f, id, WorkPhase::NeedsRecovery).await;
+        assert!(view.recovery.contains(&RecoveryReason::EnvironmentChanged), "{:?}", view.recovery);
+        released_by_work(&held);
+        assert_eq!(model.request_count(), 2, "the next round failed before its model call");
+        held.driver.stop(Duration::from_secs(5)).await.unwrap();
     }
 }
