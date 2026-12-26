@@ -525,7 +525,7 @@ impl RuntimeStore {
         anyhow::ensure!(!trimmed_name.is_empty(), "project name must not be empty");
         let now = now_u64();
         let project = ProjectRecord {
-            id: format!("proj-{}", ulid::Ulid::new()),
+            id: format!("proj-{}", ulid::Ulid::generate()),
             name: trimmed_name,
             workspace_root: normalize_project_workspace_root(workspace_root)?,
             instructions: normalize_optional_block_text(instructions),

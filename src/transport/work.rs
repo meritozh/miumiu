@@ -591,7 +591,7 @@ async fn export(
             }
         }
         anyhow::ensure!(
-            offset == expected_bytes && format!("{:x}", hash.finalize()) == expected_hash,
+            offset == expected_bytes && hex::encode(hash.finalize()) == expected_hash,
             "artifact digest mismatch"
         );
         file.flush().await?;

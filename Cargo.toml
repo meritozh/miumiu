@@ -9,7 +9,7 @@ nsh-bundler = "=0.10.0"
 nsh-engine = "=0.10.0"
 mmdb = { path = "crates/mmdb" }
 fjall = "2.4"
-ulid = { version = "1.1", features = ["serde"] }
+ulid = { version = "3", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 parking_lot = "0.13"
@@ -133,8 +133,9 @@ thiserror = "2"
 
 # UUID
 uuid = { version = "1", features = ["v4", "serde"] }
-ulid = { version = "1", features = ["serde"] }
-sha2 = "0.10.9"
+ulid = { version = "3", features = ["serde"] }
+sha2 = "0.11"
+hex = "0.4"
 blake3 = "1"
 
 # Logging
@@ -152,7 +153,7 @@ tokio-util = { version = "0.7", features = ["rt", "compat"] }
 dirs = "7"
 nix = { version = "0.32", features = ["signal", "process"] }
 libc = "0.2"
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3"
 
 # Native desktop (macOS-only; enabled by `--features desktop`)

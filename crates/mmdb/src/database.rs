@@ -162,8 +162,8 @@ fn load_or_create_metadata(
             "database metadata is missing from a non-pristine store".into(),
         ));
     }
-    let first = Ulid::new().0.to_be_bytes();
-    let second = Ulid::new().0.to_be_bytes();
+    let first = Ulid::generate().0.to_be_bytes();
+    let second = Ulid::generate().0.to_be_bytes();
     let mut digest_key = [0_u8; 32];
     digest_key[..16].copy_from_slice(&first);
     digest_key[16..].copy_from_slice(&second);
@@ -257,7 +257,7 @@ mod tests {
         }
         let ks = Config::new(&root).open().unwrap();
         let meta = open_partition(&ks, "context_meta_v1").unwrap();
-        let foreign = DatabaseMetadata { store_era_id: Ulid::new().to_string(), digest_key: [7; 32] };
+        let foreign = DatabaseMetadata { store_era_id: Ulid::generate().to_string(), digest_key: [7; 32] };
         meta.insert(DATABASE_METADATA_KEY, serde_json::to_vec(&foreign).unwrap()).unwrap();
         ks.persist(PersistMode::SyncAll).unwrap();
         drop((meta, ks));

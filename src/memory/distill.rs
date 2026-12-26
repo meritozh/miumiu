@@ -378,7 +378,7 @@ mod tests {
                 era: mmdb::EraId::new(),
                 owner: "local-user".into(),
                 kind: mmdb::context::RecordKind::History,
-                id: ulid::Ulid::new(),
+                id: ulid::Ulid::generate(),
             },
             revision: 1,
         };

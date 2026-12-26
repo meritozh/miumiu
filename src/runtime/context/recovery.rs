@@ -656,7 +656,7 @@ impl ContextCoordinator {
             "cannot fork while a selected turn is still running"
         );
 
-        let fork_tag = &ulid::Ulid::new().to_string()[..12];
+        let fork_tag = &ulid::Ulid::generate().to_string()[..12];
         let topics_reg = self
             .topics()
             .cloned()

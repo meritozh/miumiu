@@ -247,7 +247,7 @@ mod tests {
         assert_eq!(forgotten.state, MemoryState::Forgotten);
         assert_eq!(client.memories(&MemoryListQuery::default()).await.unwrap().memories.len(), 1);
 
-        let missing = client.memory(&ulid::Ulid::new().to_string()).await.unwrap_err().to_string();
+        let missing = client.memory(&ulid::Ulid::generate().to_string()).await.unwrap_err().to_string();
         assert!(missing.contains("404"), "{missing}");
         let invalid = client.memory("not-a-memory").await.unwrap_err().to_string();
         assert!(invalid.contains("400"), "{invalid}");

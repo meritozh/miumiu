@@ -257,7 +257,7 @@ impl ContextTurn {
                 self.close_message(&mut state, MessageStatus::Interrupted, Value::Null).await?;
                 state.model_draft = draft_id.is_some();
                 let id = draft_id.unwrap_or_else(|| {
-                    format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::new())
+                    format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::generate())
                 });
                 state.active_message = Some(id.clone());
                 state.next_fragment = 0;
@@ -267,7 +267,7 @@ impl ContextTurn {
                 let id = match &state.active_message {
                     Some(id) => id.clone(),
                     None => {
-                        let id = format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::new());
+                        let id = format!("{}:assistant:{}", self.run.run_id, ulid::Ulid::generate());
                         self.coordinator
                             .append(
                                 &self.run,

@@ -166,7 +166,7 @@ impl ContextStore<'_> {
                 era: self.db.era_id,
                 owner: self.access.owner.clone(),
                 kind,
-                id: Ulid::new(),
+                id: Ulid::generate(),
             },
             revision: 1,
         }

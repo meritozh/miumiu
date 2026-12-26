@@ -19,7 +19,7 @@ macro_rules! id_type {
 
         impl $name {
             pub fn new() -> Self {
-                Self(ulid::Ulid::new())
+                Self(ulid::Ulid::generate())
             }
 
             pub fn as_ulid(self) -> ulid::Ulid {

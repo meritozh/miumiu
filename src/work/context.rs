@@ -441,7 +441,7 @@ pub(super) fn operation(identity: &str) -> OperationId {
     OperationId(ulid::Ulid::from_bytes(bytes))
 }
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn owner_key(work: WorkId, pin: &RecordPin) -> WorkResult<String> {
     Ok(format!("owner/{work}/{}", hash(&serde_json::to_vec(pin)?)))

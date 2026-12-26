@@ -179,7 +179,7 @@ impl SessionRuntime {
                 return Ok(id);
             }
         }
-        let id = format!("chat-{}", ulid::Ulid::new());
+        let id = format!("chat-{}", ulid::Ulid::generate());
         self.store.ensure_chat_session(&id, "chat").await?;
         state.put(NS_DEFAULT_SESSION, CURRENT_DEFAULT_SESSION, serde_json::Value::String(id.clone()))?;
         state.confirm_durable()?;

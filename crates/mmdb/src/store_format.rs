@@ -39,7 +39,7 @@ pub struct StoreEraId(String);
 
 impl StoreEraId {
     pub fn new() -> Self {
-        Self(Ulid::new().to_string())
+        Self(Ulid::generate().to_string())
     }
 
     pub fn parse(value: impl Into<String>) -> StoreFormatResult<Self> {

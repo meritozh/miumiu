@@ -7,7 +7,7 @@ description = "MiuMiu NSH TSX native module bridge and local daemon host"
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.22"
+base64 = "0.23"
 futures = "0.3"
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-core.workspace = true

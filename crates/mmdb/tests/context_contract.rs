@@ -70,7 +70,7 @@ fn history_sources_stay_within_their_owner_and_scope() {
     ));
 
     // Private sources cannot leak into Personal records.
-    let private = Scope::Session(ulid::Ulid::new());
+    let private = Scope::Session(ulid::Ulid::generate());
     let mut permitted = access("alice");
     permitted.scopes.push(private.clone());
     let all = db.context(permitted).unwrap();
