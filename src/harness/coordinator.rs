@@ -396,7 +396,7 @@ impl AttemptCoordinator {
                 },
             };
             if let Some(previous) = &prior {
-                let note = package.transfer(&self.ledger, previous, &decision, traits.input)?;
+                let note = package.transfer(&self.ledger, previous, traits.input)?;
                 match traits.input {
                     DriverInputKind::DisclosedText => package.prompt.push_str(&note),
                     DriverInputKind::SessionWindow => {
@@ -575,8 +575,7 @@ impl AttemptCoordinator {
     }
 
     /// Takes in one report of the running driver: records its acceptance,
-    /// keeps a page of evidence before the driver may read it, adds to the
-    /// draft while the attempt is not stopping, keeps the latest usage,
+    /// appends to the live draft until stopped, keeps the latest usage,
     /// records its tool calls, context size and the requests it answered,
     /// puts what it asks to the owner, and records a widened mode.
     fn take_in(
@@ -590,19 +589,6 @@ impl AttemptCoordinator {
     ) -> Result<()> {
         match event {
             DriverEvent::Accepted { binding } => self.ledger.accepted(at.key, Some(binding)).map(drop),
-            DriverEvent::Evidence { path, commit, blob, offset, text, ack } => {
-                let saved = (|| -> Result<()> {
-                    ensure!(at.candidate().and_then(|c| c.checkout_revision.as_ref()) == Some(&commit), "evidence outside frozen checkout");
-                    ensure!(!self.should_stop(at.req, at.key)?, "evidence release stopped");
-                    validate_guard(&at.req.context.coordinator, Some(&at.req.run), &at.package.sources, Some(at.package.epoch))?;
-                    let name = format!("git-{}", blake3::hash(&serde_json::to_vec(&(&path, &blob, offset))?).to_hex());
-                    let content = serde_json::to_string(&json!({"path": path, "commit": commit, "blob": blob, "offset": offset, "text": text}))?;
-                    self.ledger.artifact(at.key, &name, &content)?;
-                    Ok(())
-                })();
-                let _ = ack.send(saved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
-                saved
-            }
             DriverEvent::Draft { text } => {
                 if !stop.is_cancelled() {
                     draft.append(&text);

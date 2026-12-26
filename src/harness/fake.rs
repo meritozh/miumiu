@@ -1,4 +1,4 @@
-//! A scripted harness driver, the fourth adapter of `HarnessDriver`: tests run
+//! A scripted harness driver, a test implementation of `HarnessDriver`: tests run
 //! attempts through the coordinator on it, with no process behind it.
 use super::{
     driver::{DriverEvent, DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
@@ -38,9 +38,6 @@ pub(crate) enum Step {
     Usage { input_tokens: u64, output_tokens: u64 },
     /// Reports more of the answer's text, for the turn's live preview.
     Draft(String),
-    /// Hands the host `text` as a page of `PAGE_PATH` at `commit` that it is
-    /// about to read, and waits for the host's answer (`Ran::evidence`).
-    Evidence { commit: String, text: String },
     /// Tells the test it got here (`reached`), then waits for `resume`.
     Pause,
     /// Waits until the host cancels the attempt's stop.
@@ -56,16 +53,11 @@ pub(crate) enum Ending {
     Outcome(DriverOutcome),
 }
 
-/// The file every page of evidence the fake hands the host is read from.
-pub(crate) const PAGE_PATH: &str = "value.txt";
-
 /// What the fake was given and saw of one attempt it ran.
 pub(crate) struct Ran {
     pub prompt: String,
     /// Whether the host had cancelled the attempt's stop when it ended.
     pub stopped: bool,
-    /// What the host answered to each page of evidence, in order.
-    pub evidence: Vec<std::result::Result<(), String>>,
 }
 
 pub(crate) struct FakeDriver {
@@ -152,18 +144,11 @@ impl HarnessDriver for FakeDriver {
         let script = self.scripts.lock().unwrap().pop_front().context("the fake has no script left")?;
         let binding = Self::binding(turn.key, turn.decision);
         let report = |event| async { events.send(event).await.map_err(|_| anyhow!("the host stopped listening")) };
-        let mut evidence = Vec::new();
         for step in script.steps {
             match step {
                 Step::Accept => report(DriverEvent::Accepted { binding: binding.clone() }).await?,
                 Step::Usage { input_tokens, output_tokens } => report(DriverEvent::Usage { input_tokens, output_tokens }).await?,
                 Step::Draft(text) => report(DriverEvent::Draft { text }).await?,
-                Step::Evidence { commit, text } => {
-                    let (ack, answer) = tokio::sync::oneshot::channel();
-                    let page = DriverEvent::Evidence { path: PAGE_PATH.into(), commit, blob: "fake-blob".into(), offset: 0, text, ack };
-                    report(page).await?;
-                    evidence.push(answer.await.context("the host dropped the page")?);
-                }
                 Step::Pause => {
                     self.reached.notify_one();
                     self.resume.notified().await;
@@ -172,7 +157,7 @@ impl HarnessDriver for FakeDriver {
                 Step::Act(act) => act(),
             }
         }
-        self.runs.lock().unwrap().push(Ran { prompt: package.prompt.clone(), stopped: stop.is_cancelled(), evidence });
+        self.runs.lock().unwrap().push(Ran { prompt: package.prompt.clone(), stopped: stop.is_cancelled() });
         Ok(match script.ending {
             Ending::Answer(text) => DriverOutcome::Answered { text, binding },
             Ending::Outcome(outcome) => outcome,

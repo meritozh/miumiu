@@ -231,9 +231,8 @@ impl Admission<'_> {
         if plan && req.needs_work_mutation {
             return Err(("scope_unavailable", "a read-only reviewer cannot provide the required coding Work mutation and evidence"));
         }
-        let pinned = traits.workspace == WorkspaceNeed::PinnedCheckout;
-        if pinned && (a.workspace.is_none() || selection.workspace.is_none() && !req.is_work) {
-            return Err(("insufficient_isolation", "external review needs an explicit checkout"));
+        if traits.workspace == WorkspaceNeed::Directory && a.workspace.is_none() {
+            return Err(("workspace_unavailable", "an external agent needs a workspace directory"));
         }
         if !traits.meters_model_calls && req.hard_model_budget {
             return Err(("budget_unenforceable", "this adapter cannot enforce hard model limits"));
@@ -245,11 +244,6 @@ impl Admission<'_> {
             if let Some(reason) = req.external_exclusion {
                 return Err(("scope_unavailable", reason));
             }
-        }
-        // A driver that pins the checkout itself opens it in its probe; the
-        // rules below govern the host's own review and write jail.
-        if pinned {
-            return Ok(());
         }
         if plan && req.is_work && selection.workspace.is_some() && a.pinned_checkout.is_none() {
             return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
@@ -293,11 +287,10 @@ impl HarnessRouter {
                 };
             }
         };
-        // A driver outside the daemon reads a Work round's checkout in plan,
-        // at the commit pinned here.
-        let probe_git = selection.workspace.is_some()
+        // Only Work settles reports against a Git baseline. Chat uses the live directory.
+        let probe_git = req.is_work && selection.workspace.is_some()
             && (selection.asks_plan()
-                || req.is_work && req.external_exclusion.is_none()
+                || req.external_exclusion.is_none()
                 || profiles.iter().any(|(id, p)| {
                     p.interaction_mode == InteractionMode::Plan && fixed.is_none_or(|f| f == id)
                 }));

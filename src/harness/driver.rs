@@ -31,10 +31,7 @@ pub(crate) use miumiu_contracts::harness::{DriverInputKind, DriverModes, DriverT
 /// it. The coordinator hands a driver its input by `input` but tells by
 /// `in_process` whether a failed dispatch had an effect and whether a
 /// restart left the attempt running, so traits that disagree would misjudge
-/// either without a word. A driver that reads a pinned checkout never
-/// writes, so it runs only in plan. A driver outside the daemon that runs
-/// other modes asks the host for what its mode does not allow by itself
-/// (`DriverEvent::Approval`).
+/// either without a word.
 fn check(id: &str, traits: &DriverTraits) -> Result<()> {
     ensure!(
         traits.in_process == (traits.input == DriverInputKind::SessionWindow),
@@ -48,10 +45,6 @@ fn check(id: &str, traits: &DriverTraits) -> Result<()> {
         traits.in_process || !traits.meters_model_calls,
         "harness driver {id} runs outside the daemon, so no daemon meter sees its model calls"
     );
-    ensure!(
-        traits.workspace != WorkspaceNeed::PinnedCheckout || traits.modes == DriverModes::PlanOnly,
-        "harness driver {id} reads a pinned checkout, so it runs only in plan"
-    );
     Ok(())
 }
 
@@ -62,7 +55,7 @@ pub(crate) struct ProbeTarget<'a> {
     pub is_work: bool,
     /// The mode the candidate's attempt would run at.
     pub mode: EffectiveMode,
-    /// The commit of `workspace` the host pinned for a read-only review.
+    /// The Git baseline used to settle a Work round, if any.
     pub pinned_checkout: Option<&'a str>,
 }
 
@@ -123,17 +116,6 @@ pub(crate) enum DriverEvent {
     Draft { text: String },
     /// The tokens the attempt used so far.
     Usage { input_tokens: u64, output_tokens: u64 },
-    /// A page of the pinned checkout the driver is about to read. The host
-    /// commits it as the attempt's evidence and only then answers `ack`, so
-    /// the driver never reads a page the host did not keep.
-    Evidence {
-        path: String,
-        commit: String,
-        blob: String,
-        offset: u64,
-        text: String,
-        ack: tokio::sync::oneshot::Sender<std::result::Result<(), String>>,
-    },
     /// A tool call of the native turn, as it stands now: the host records
     /// it on the attempt; the session's history keeps only MiuMiu's own
     /// conversation.

@@ -214,7 +214,6 @@ impl Rig {
                     }
                     DriverEvent::Draft { text } => format!("draft {text}"),
                     DriverEvent::Usage { .. } => "usage".into(),
-                    DriverEvent::Evidence { .. } => "evidence".into(),
                     DriverEvent::Activity { call } => format!("tool {} {} {}", call.id, call.kind, call.status),
                     DriverEvent::ContextUsage { used, size } => format!("context {used}/{size}"),
                     DriverEvent::Decided { id, allowed, .. } => format!("{} {id}", if allowed { "allowed" } else { "refused" }),

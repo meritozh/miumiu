@@ -109,7 +109,8 @@ impl ReadEvidence {
                 let turn = reader.turn(index).await?;
                 if turn.disposition == ConversationDisposition::Visible && turn.run_id != user.run().run_id {
                     if let Some(record) = host.ledger().current(&turn.run_id)?.filter(|r| {
-                        r.phase == AttemptPhase::Settled && r.artifacts.iter().any(|a| a.id.starts_with("git-"))
+                        r.phase == AttemptPhase::Settled && r.scope.mode.interaction == miumiu_contracts::permission::InteractionMode::Plan
+                            && r.artifacts.iter().any(|a| a.id == "answer")
                     }) {
                         found = Some(record);
                         break;
@@ -136,15 +137,7 @@ impl ReadEvidence {
                     }
                     Ok(json!({ "reference": pin, "text": &raw[req.offset..end], "next_offset": (end < raw.len()).then_some(end) }))
                 } else {
-                    let mut material = Vec::new();
-                    for pin in &record.artifacts {
-                        if pin.id.starts_with("git-") {
-                            let blob: Value = serde_json::from_str(&ledger.read_artifact(pin)?)?;
-                            material.push(json!({ "reference": pin, "path": blob["path"], "commit": blob["commit"], "blob": blob["blob"], "offset": blob["offset"] }));
-                        } else {
-                            material.push(json!({ "reference": pin }));
-                        }
-                    }
+                    let material: Vec<_> = record.artifacts.iter().map(|pin| json!({ "reference": pin })).collect();
                     Ok(json!({ "attempt": record.key, "artifacts": material }))
                 }
             })
@@ -171,7 +164,7 @@ impl AttemptCoordinator {
     pub(crate) fn evidence_tool(self: &Arc<Self>) -> Tool {
         Tool {
             name: "review_evidence".into(),
-            description: "Read the saved report and actual Git excerpts from a completed review in this conversation. Omit parameters to list the latest review; pass run and artifact for an exact immutable page.".into(),
+            description: "Read a saved report from this conversation. Omit parameters to list the latest completed plan, or pass run and artifact for an immutable page.".into(),
             input_schema: json!({"type":"object","properties":{"run":{"type":"string"},"attempt":{"type":"object","required":["run_id","attempt_id","fence"],"properties":{"run_id":{"type":"string"},"attempt_id":{"type":"string"},"fence":{"type":"integer","minimum":1}}},"artifact":{"type":"string"},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}),
             output_schema: json!({"type":"object"}),
             feature: crate::features::FeatureId::new(crate::features::WORKSPACE_READ).expect("static feature"),

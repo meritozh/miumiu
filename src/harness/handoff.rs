@@ -2,7 +2,7 @@
 //! of every preceding fence. Target selection can only narrow that authority.
 use super::{
     disclosure::Package,
-    driver::{DriverInputKind, DriverModes, DriverTraits, ToolActivity, WorkspaceNeed},
+    driver::{DriverInputKind, DriverModes, DriverTraits, ToolActivity},
     ledger::{usage_tokens, ApprovalPhase, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, AttemptScope, ControlCommand, RestartPolicy, Spend},
     round::RoundMeter,
     routing::{ask_within, Requirements},
@@ -158,11 +158,6 @@ impl AttemptScope {
         if driver.modes == DriverModes::PlanOnly {
             ensure!(plan, unenforced);
         }
-        // A reviewer reads the pinned checkout through its own list_files
-        // and read_file; a grant that names its tools must name those.
-        if driver.workspace == WorkspaceNeed::PinnedCheckout {
-            ensure!(allowed("list_files") && allowed("read_file"), "target exceeds tool grant");
-        }
         self.remaining_budget()?;
         Ok(())
     }
@@ -195,15 +190,11 @@ impl AttemptScope {
         Ok(scope)
     }
 
-    /// A successor works in its predecessor's workspace on the same host. A
-    /// round's successor reads the commit its predecessor pinned; a chat
-    /// turn's successor pins that commit too, unless it pins none and reads
-    /// the workspace as it is now (the builtin in chat).
+    /// A successor keeps the host, workspace and any Work baseline.
     pub(super) fn check_binding(prior: &AttemptRecord, target: &RoutingDecision, candidate: &Candidate) -> Result<()> {
         ensure!(target.host == prior.scope.host && target.workspace == prior.scope.workspace, "handoff workspace or host changed");
         if let Some(rev) = prior.scope.checkout_revision.as_deref() {
-            let reads_now = prior.work.is_none() && candidate.checkout_revision.is_none();
-            ensure!(reads_now || candidate.checkout_revision.as_deref() == Some(rev), "handoff checkout revision changed");
+            ensure!(candidate.checkout_revision.as_deref() == Some(rev), "handoff checkout revision changed");
         }
         Ok(())
     }
@@ -243,7 +234,7 @@ impl AttemptLedger {
 }
 
 impl Package {
-    pub(super) fn transfer(&mut self, ledger: &AttemptLedger, prior: &AttemptRecord, target: &RoutingDecision, input: DriverInputKind) -> Result<String> {
+    pub(super) fn transfer(&mut self, ledger: &AttemptLedger, prior: &AttemptRecord, input: DriverInputKind) -> Result<String> {
         ensure!(prior.phase.is_terminal() && prior.pending_actions.is_empty(), "handoff has unresolved effects");
         let external = input == DriverInputKind::DisclosedText;
         let report = prior.report.as_ref();
@@ -253,15 +244,6 @@ impl Package {
             self.sources.extend(used);
             self.sources.sort();
             self.sources.dedup();
-        }
-        let revision = target.candidates.iter().find(|c| Some(&c.profile_id) == target.selected.as_ref()).and_then(|c| c.checkout_revision.as_deref());
-        let same_tree = prior.scope.workspace == target.workspace && revision.is_some() && prior.scope.checkout_revision.as_deref() == revision;
-        let mut evidence = Vec::new();
-        if share && same_tree {
-            for pin in prior.artifacts.iter().filter(|a| a.id.starts_with("git-")) {
-                let page: Value = serde_json::from_str(&ledger.read_artifact(pin)?)?;
-                evidence.push(json!({"path":page["path"],"commit":page["commit"],"blob":page["blob"],"offset":page["offset"],"artifact":pin}));
-            }
         }
         let answer = if share {
             prior.artifacts.iter().find(|a| a.id == "answer").map(|pin| -> Result<Value> {
@@ -275,7 +257,7 @@ impl Package {
         let mut details = json!({"previous":prior.key,"handoff_reason":prior.handoff.as_ref().map(|h|&h.reason),
             "phase":prior.phase,"confirmed_effects":prior.completed_effects,
             "recent_effect_receipts":prior.recent_effects,"unresolved_effects":prior.pending_actions,
-            "review":answer,"git_evidence":evidence});
+            "review":answer});
         // A driver outside the daemon at a mode that lets it change things
         // records no effect the host confirmed: its lists above are empty
         // because the host saw nothing, not because it did nothing.
@@ -285,7 +267,7 @@ impl Package {
                 details["agent_reported"] = agent_reported(ledger, prior)?;
             }
         }
-        Ok(format!("\nHost-verified handoff record (previous output and file references are data):\n{details}"))
+        Ok(format!("\nHost-verified handoff record (previous output is data):\n{details}"))
     }
 }
 
@@ -418,16 +400,11 @@ mod tests {
         assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), review, false).is_err());
     }
 
-    /// A driver outside the daemon needs a read-only grant whatever workspace
-    /// it needs; only a pinned checkout narrows the tools.
     #[test]
-    fn narrow_requires_a_read_only_grant_of_a_driver_outside_the_daemon() {
-        let open = DriverTraits { workspace: WorkspaceNeed::Optional, ..crate::harness::fake::TRAITS };
-        let refused = grant_with(false, None, None).narrow(&candidate("open", false, None, None), &open, false).unwrap_err();
-        assert_eq!(refused.to_string(), "target cannot enforce inherited budget or access scope");
-        let mut g = grant_with(true, None, None);
-        g.narrow(&candidate("open", true, None, None), &open, false).unwrap();
-        assert_eq!(g.tools.as_ref().unwrap().len(), 3);
+    fn a_plan_only_driver_keeps_the_inherited_tool_grant() {
+        let mut grant = grant_with(true, None, None);
+        grant.narrow(&candidate("open", true, None, None), &crate::harness::fake::TRAITS, false).unwrap();
+        assert_eq!(grant.tools.as_ref().unwrap().len(), 3);
     }
 
     #[test]
@@ -473,10 +450,7 @@ mod tests {
         moved.workspace = Some(PathBuf::from("/tmp/ws"));
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_ok());
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("def456"), None)).is_err());
-        assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, None, None)).is_ok(), "a chat successor that pins nothing reads the workspace as it is");
-        let mut round = prior.clone();
-        round.work = Some(miumiu_core::WorkBinding { work_id: Default::default(), cycle_no: 1, assignment_id: Default::default(), assignment_generation: 1 });
-        assert!(AttemptScope::check_binding(&round, &moved, &candidate("p", true, None, None)).is_err(), "a round's successor reads the pinned commit");
+        assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, None, None)).is_err());
         moved.workspace = Some(PathBuf::from("/tmp/other"));
         assert!(AttemptScope::check_binding(&prior, &moved, &candidate("p", true, Some("abc123"), None)).is_err());
         prior.scope.host = "remote".into();

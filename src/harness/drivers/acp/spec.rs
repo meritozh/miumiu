@@ -52,7 +52,7 @@ impl AgentSpec {
             observable: false,
             meters_model_calls: false,
             input: DriverInputKind::DisclosedText,
-            workspace: WorkspaceNeed::Optional,
+            workspace: WorkspaceNeed::Directory,
             resumes_native_thread: true,
             modes: hold
                 .table()

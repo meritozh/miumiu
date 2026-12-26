@@ -59,9 +59,8 @@ pub const UNKNOWN_PROFILE: &str = "unknown_profile";
 /// candidate did.
 pub const MODE_REFUSED: &str = "mode_refused";
 
-/// Whether `id` takes the form every harness id takes, a saved profile's,
-/// an `acpAgents` entry's and a built-in driver's alike: 1 to 64 lowercase
-/// ASCII letters, digits or '-'.
+/// All harness and profile ids contain 1 to 64 lowercase ASCII letters,
+/// digits or '-'.
 pub fn is_profile_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -189,9 +188,8 @@ pub enum DriverInputKind {
 pub enum WorkspaceNeed {
     /// Runs with or without one.
     Optional,
-    /// Only reads a fixed Git commit of an explicit workspace, so it never
-    /// writes.
-    PinnedCheckout,
+    /// The process runs in the authorized workspace directory.
+    Directory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +344,7 @@ mod tests {
     /// built-in drivers' ids take that form too.
     #[test]
     fn a_harness_id_is_lowercase_letters_digits_and_dashes() {
-        for id in [BUILTIN, "codex", "claude-code", "agy", "my-2nd-agent", &"a".repeat(64)] {
+        for id in [BUILTIN, "codex", "claude", "agy", "my-2nd-agent", &"a".repeat(64)] {
             assert!(is_profile_id(id), "{id}");
         }
         for id in ["", "Codex", "my_agent", "my agent", "agent/1", "ägent", &"a".repeat(65)] {
