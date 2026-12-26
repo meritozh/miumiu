@@ -931,13 +931,14 @@ impl AttemptCoordinator {
     /// which ends the turn later, whether it failed before the projection's
     /// acknowledgement or at the close after it; the error still reaches the
     /// caller. It runs between the retry's passes. An outcome the retry
-    /// holds already (an observation of an attempt whose projection failed,
-    /// say) is the retry's: it is tried now, by the retry, at the stage the
-    /// retry is at, so a run being given up is given up rather than shown
-    /// here with nothing left owed.
+    /// holds and projects already (an observation of an attempt whose
+    /// projection failed, say) is the retry's: it is tried now, by the
+    /// retry, at the stage the retry is at (`leave_to_retry`), so a run
+    /// being given up is given up rather than shown here with nothing left
+    /// owed.
     pub(super) async fn project_reconciliation(&self, key: &AttemptKey) -> Result<()> {
         let _pass = self.projections.pass().await;
-        if self.projections.hurry_held(key, tokio::time::Instant::now()) {
+        if self.leave_to_retry(key, tokio::time::Instant::now())? {
             return Ok(());
         }
         let projected = self.project_decided(key).await;

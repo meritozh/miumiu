@@ -201,10 +201,9 @@ impl ProjectionRetry {
     }
 
     /// Has the projection held for exactly `key` tried at `now`, as `hurry`
-    /// does, without taking it that an input waits behind its turn: what
-    /// would project the outcome beside the retry leaves it to the retry
-    /// (`project_reconciliation`). Returns whether it is held.
-    pub(super) fn hurry_held(&self, key: &AttemptKey, now: Instant) -> bool {
+    /// does, without taking it that an input waits behind its turn
+    /// (`AttemptCoordinator::leave_to_retry`). Returns whether it is held.
+    fn hurry_held(&self, key: &AttemptKey, now: Instant) -> bool {
         self.sooner(now, false, |held| held == key)
     }
 
@@ -439,6 +438,22 @@ impl AttemptCoordinator {
         });
         self.projections.settle(key, next, Instant::now());
         closed
+    }
+
+    /// Leaves the decided outcome of `key` to the projection retry when the
+    /// retry holds it and projects it, the harness's to project: has the
+    /// retry try it now, at the stage it is at, and returns true. One the
+    /// retry does not hold, or holds without projecting it (a round's,
+    /// whose owner projects it; the retry lets it go at its first try), is
+    /// left to the caller. Whatever would project a decided outcome beside
+    /// the retry asks this first, under the pass lock
+    /// (`project_reconciliation`), so a run being given up is not shown
+    /// beside the retry, with nothing left owed.
+    pub(super) fn leave_to_retry(&self, key: &AttemptKey, now: Instant) -> Result<bool> {
+        if self.projections.held(key).is_none() || self.ledger().decided_for_harness(key)?.is_none() {
+            return Ok(false);
+        }
+        Ok(self.projections.hurry_held(key, now))
     }
 
     /// What the projection retry holds of run `run_id`'s outcome once an

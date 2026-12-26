@@ -671,12 +671,20 @@ impl Rounds for FakeRounds {
     }
 }
 
-/// When a reconciliation decides a round's attempt, the ledger projects the
-/// outcome into the run record and hands the round to its owner before the
-/// attempt's turn may end; with no owner the projection stays pending for the
-/// owner to pick up at startup.
-#[tokio::test]
-async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
+/// A round's attempt on fresh stores whose effect was in doubt, decided
+/// by the owner's reconciliation in the ledger: its projection is pending,
+/// for the round's owner to take.
+struct ReconciledRound {
+    _dir: TempDir,
+    store: Arc<RuntimeStore>,
+    context: Arc<crate::runtime::context::ContextCoordinator>,
+    ledger: AttemptLedger,
+    runs: crate::runtime::run::RunEngine,
+    run: RunContext,
+    attempt: super::ledger::AttemptRecord,
+}
+
+async fn reconciled_round() -> ReconciledRound {
     let dir = tempfile::tempdir().unwrap();
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
     let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
@@ -710,7 +718,16 @@ async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
         })
         .unwrap();
     assert_eq!(receipt.status, ControlStatus::Accepted);
+    ReconciledRound { _dir: dir, store, context, ledger, runs, run, attempt: a }
+}
 
+/// When a reconciliation decides a round's attempt, the ledger projects the
+/// outcome into the run record and hands the round to its owner before the
+/// attempt's turn may end; with no owner the projection stays pending for the
+/// owner to pick up at startup.
+#[tokio::test]
+async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
+    let ReconciledRound { _dir, context, ledger, runs, run, attempt: a, .. } = reconciled_round().await;
     let error = ledger.project_control(&runs, &context, None, &a.key).await.unwrap_err();
     assert!(error.to_string().contains("Work owner unavailable"));
     assert!(ledger.pending_projections().unwrap().iter().any(|p| p.key == a.key));
@@ -721,6 +738,31 @@ async fn a_reconciled_round_attempt_is_handed_to_the_round_owner() {
     assert!(ledger.pending_projections().unwrap().is_empty());
     let projected = runs.get_run(&run.run_id).unwrap().unwrap();
     assert_eq!(projected.status, crate::runtime::run::RunStatus::Failed);
+}
+
+/// An observation projects a round's decided outcome itself though the
+/// projection retry holds it (as a projection of it that failed hands it
+/// over): the retry projects only the harness's outcomes, and lets a
+/// round's go at its first try, so leaving it to the retry would project
+/// nothing. The round's owner takes the outcome and the projection is
+/// done. Only an outcome the retry holds and projects is left to it.
+#[tokio::test]
+async fn an_observation_projects_a_held_rounds_outcome_itself() {
+    let ReconciledRound { _dir, store, context, ledger, runs, run, attempt } = reconciled_round().await;
+    let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
+    let workspace = _dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let features = crate::features::standard_snapshot();
+    let drivers = test_drivers(&ledger, router, Vec::new(), &[]);
+    let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
+    let rounds = Arc::new(FakeRounds::default());
+    harness.restore(&context, Some(rounds.clone() as Arc<dyn Rounds>)).await.unwrap();
+    harness.hold_projection(&attempt.key, None);
+
+    assert_eq!(harness.refresh_observation(&attempt.key).await.unwrap(), AttemptPhase::Failed);
+    assert_eq!(*rounds.reconciled.lock().unwrap(), [attempt.key.clone()], "the round's owner took the outcome");
+    assert!(ledger.pending_projections().unwrap().is_empty());
+    assert_eq!(runs.get_run(&run.run_id).unwrap().unwrap().status, crate::runtime::run::RunStatus::Failed);
 }
 
 #[test]
