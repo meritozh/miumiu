@@ -12,11 +12,19 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Drop DWARF debuginfo in CI dev/test builds to shrink caches and speed up
+  # compilation and macOS linking (panic file:line info is still preserved).
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
 jobs:
-  macos:
-    # The desktop feature and the NSH app build only on macOS.
+  # Core Rust crates and bundle profiles run on macOS because confinement tests
+  # exercise `/usr/bin/sandbox-exec`, but exclude `miumiu-native` so they avoid
+  # compiling the NSH stack and share unified features with minimal/research.
+  rust:
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -24,13 +32,45 @@ jobs:
         run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
 
       # tools/verify-architecture.sh runs cargo with --offline.
       - name: Fetch Cargo dependencies
         run: cargo fetch --locked
 
-      - name: Rust tests (workspace with desktop, minimal and research bundles)
-        run: tools/verify-architecture.sh desktop minimal research
+      - name: Rust tests (core workspace, minimal and research bundles)
+        run: tools/verify-architecture.sh core minimal research
+
+  # Desktop app verification runs in parallel with `rust`. `nsh test` executes
+  # all `miumiu-native` Rust tests once alongside the headless TSX suite, and
+  # `.nsh/` build artifacts are cached alongside root `target/`.
+  desktop:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ hashFiles('nsh.json', 'nsh.lock', 'mise.toml') }}
+          cache-on-failure: true
+          cache-all-crates: true
+          env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
+          cache-directories: |
+            .nsh/rust/target
+            .nsh/rust/Cargo.lock
+            .nsh/rust-describe/target
+            .nsh/rust-describe/Cargo.lock
+            ~/.nsh/nshms
+            ~/Library/Caches/nsh
+
+      - name: Fetch Cargo dependencies
+        run: cargo fetch --locked
 
       # Installs the nsh CLI version pinned in mise.toml.
       - uses: jdx/mise-action@v5
@@ -39,3 +79,6 @@ jobs:
         run: |
           nsh check
           nsh test
+
+      - name: Check desktop Cargo target
+        run: cargo check --locked --offline -p miumiu --features desktop --bins --tests

@@ -42,6 +42,10 @@ for suite in "${suites[@]}"; do
       echo "=== mmdb ==="
       cargo test --locked --offline -p mmdb
       ;;
+    core)
+      echo "=== core ==="
+      cargo test --locked --offline --workspace --exclude miumiu-native
+      ;;
     workspace)
       echo "=== workspace ==="
       cargo test --locked --offline --workspace
@@ -55,7 +59,7 @@ for suite in "${suites[@]}"; do
       cargo test --locked --offline --no-default-features --features "bundle-$suite" --lib composition::bundle::tests
       ;;
     *)
-      echo "Unknown suite: $suite (use mmdb, workspace, desktop, minimal, research)" >&2
+      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, minimal, research)" >&2
       exit 2
       ;;
   esac
