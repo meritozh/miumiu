@@ -390,12 +390,19 @@ async fn drain(
             biased;
             _ = stop.cancelled(), if deadline.is_none() => {}
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break None,
-            _ = cx.incoming_closed() => bail!("the agent disconnected during its turn"),
             (id, verdict) = turn.calls.verdict() => turn.calls.answer(&id, verdict),
             incoming = inbox.recv() => {
                 if let Some(reason) = turn.take(incoming.context("ACP inbox closed")?, events, progress).await? {
                     break Some(reason);
                 }
+            }
+            _ = cx.incoming_closed() => {
+                while let Ok(frame) = inbox.try_recv() {
+                    if let Some(reason) = turn.take(frame, events, progress).await? {
+                        break 'draining Some(reason);
+                    }
+                }
+                bail!("the agent disconnected during its turn");
             }
         }
     };

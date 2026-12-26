@@ -63,9 +63,13 @@ pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
     // even if the caller drops this future midway through a turn.
     let peer = tokio::spawn(agent.connect_to(agent_end));
     let result = client.await;
-    let closed = peer.await.context("ACP agent task failed")?;
+    let closed = peer.await.context("ACP agent task failed");
     let outcome = result.context("ACP connection failed")??;
-    closed.context("ACP agent shutdown failed")?;
+    match closed {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!(error = %error, "ACP agent shutdown failed after turn completed"),
+        Err(error) => tracing::warn!(error = %error, "ACP agent task failed after turn completed"),
+    }
     Ok(outcome)
 }
 

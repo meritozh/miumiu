@@ -47,7 +47,7 @@ struct Ready<'a> {
 }
 
 /// What `run` starts the agent with: the attempt's needs, the revision it is
-/// bound to, the stamp of the executable and the agent's confinement.
+/// bound to, and the stamp of the executable.
 struct Prepared<'a> {
     ready: Ready<'a>,
     revision: String,

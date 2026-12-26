@@ -472,6 +472,9 @@ fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
 fn validate_harnesses(agents: &BTreeMap<String, HarnessEntry>) -> Result<(), ConfigError> {
     let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("harnesses.{id}: {reason}")));
     for (id, agent) in agents {
+        if id == miumiu_contracts::harness::BUILTIN {
+            return invalid(id, "builtin is reserved for the built-in harness");
+        }
         if !miumiu_contracts::harness::is_profile_id(id) {
             return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
         }
@@ -787,6 +790,13 @@ pub fn load_config_for_profile(
     };
 
     let llm = load_llm_config(&parsed).map_err(|e| ConfigError::LlmConfig(e.to_string()))?;
+    for legacy in ["acpAgents", "codexAppServer", "claudeCode", "disabledHarnesses"] {
+        if parsed.get(legacy).is_some() {
+            return Err(ConfigError::Validation(format!(
+                "`{legacy}` was removed; configure external agents under `harnesses` instead"
+            )));
+        }
+    }
     let read_warnings = read_older_profile_features(&mut parsed)?;
     let raw_cfg: RawAppConfig = serde_json::from_value(parsed).map_err(|e| ConfigError::InvalidJson {
         path: paths.config.clone(),
@@ -1217,6 +1227,7 @@ mod tests {
             entry
         };
         for (agents, expected) in [
+            (serde_json::json!({"builtin":{"kind":"claude"}}), "harnesses.builtin: builtin is reserved"),
             (serde_json::json!({"a":{"kind":"claude","model":"a\0"}}), "harnesses.a: model"),
             (serde_json::json!({"a":{"kind":"codex","command":" "}}), "harnesses.a: command"),
             (serde_json::json!({"a":{"kind":"grok","modes":{}}}), "harnesses.a: modes"),
@@ -1239,6 +1250,13 @@ mod tests {
         ] {
             let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), "harnesses": agents })).unwrap_err();
             assert!(matches!(&error, ConfigError::InvalidJson { .. }), "{error}");
+        }
+        for legacy in ["acpAgents", "codexAppServer", "claudeCode", "disabledHarnesses"] {
+            let error = load(serde_json::json!({ "llm": base_llm_json("testprov", "sk-test"), legacy: {} })).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Validation(msg) if msg.contains(legacy) && msg.contains("harnesses")),
+                "{legacy}: {error}"
+            );
         }
     }
 

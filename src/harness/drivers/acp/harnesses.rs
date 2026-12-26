@@ -76,12 +76,14 @@ pub(crate) fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Ar
             let mut spec = AgentSpec::new(id, entry, ModeHold::Launch(claude_mode));
             spec.work_rounds = true;
             spec.usage = Some(result_usage);
+            let mut extra = c.env.clone();
+            extra.push("CLAUDE_CONFIG_DIR".into());
             let binary = c.command.as_deref().unwrap_or(HarnessKind::Claude.default_binary());
             let mut adapter = create(
                 binary,
-                &c.env,
+                &extra,
                 Containment::Profile,
-                Box::new(|base, _| Agent::new(UniverseAgent::Claude(ClaudeAgent::new(ClaudeConfig::from(base))))),
+                Box::new(|base, row| Agent::new(UniverseAgent::Claude(ClaudeAgent::new(claude_config(base, row))))),
             );
             adapter.command.config.model = c.model.clone();
             (spec, adapter)
@@ -164,6 +166,19 @@ fn claude_mode(row: ModeRow) -> PermissionMode {
     }
 }
 
+/// In plan mode, disable user MCP servers and setting sources (hooks and
+/// pre-approved allow rules) so every non-read action still routes through
+/// MiuMiu's host disposition.
+fn claude_config(base: HarnessConfig, row: ModeRow) -> ClaudeConfig {
+    let mut config = ClaudeConfig::from(base);
+    if row == ModeRow::Plan {
+        config.base.extra_args.push("--strict-mcp-config".into());
+        config.base.extra_args.push("--setting-sources".into());
+        config.base.extra_args.push(String::new());
+    }
+    config
+}
+
 async fn codex_version(config: &HarnessConfig) -> Result<String> {
     let health = HarnessRegistry::probe(HarnessKind::Codex, config).await;
     let line = health
@@ -218,6 +233,10 @@ mod tests {
         ] {
             assert_eq!((codex_mode(row), claude_mode(row)), (codex, claude));
         }
+        let plan = claude_config(HarnessConfig::new(), ModeRow::Plan);
+        assert_eq!(plan.base.extra_args, ["--strict-mcp-config", "--setting-sources", ""]);
+        let edits = claude_config(HarnessConfig::new(), ModeRow::Runtime(AutoAcceptEdits));
+        assert!(edits.base.extra_args.is_empty());
     }
 
     #[test]
