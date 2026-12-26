@@ -197,11 +197,26 @@ impl ProjectionRetry {
     /// is tried again then, once that try ends. The caller knows an input
     /// waits behind the run's turn. Returns whether any is held.
     pub(super) fn hurry(&self, run_id: &str, now: Instant) -> bool {
+        self.sooner(now, true, |key| key.run_id == run_id)
+    }
+
+    /// Has the projection held for exactly `key` tried at `now`, as `hurry`
+    /// does, without taking it that an input waits behind its turn: what
+    /// would project the outcome beside the retry leaves it to the retry
+    /// (`project_reconciliation`). Returns whether it is held.
+    pub(super) fn hurry_held(&self, key: &AttemptKey, now: Instant) -> bool {
+        self.sooner(now, false, |held| held == key)
+    }
+
+    /// Has the projections held for the keys `matches` takes tried at
+    /// `now`, as `hurry` says, noting that an input waits behind their turns
+    /// when `awaited`. Returns whether any is held.
+    fn sooner(&self, now: Instant, awaited: bool, matches: impl Fn(&AttemptKey) -> bool) -> bool {
         let mut due = self.due.lock().unwrap();
         let mut held = false;
-        for retry in due.values_mut().filter(|r| r.key.run_id == run_id) {
+        for retry in due.values_mut().filter(|r| matches(&r.key)) {
             held = true;
-            retry.awaited = true;
+            retry.awaited |= awaited;
             let soonest = retry.tried.map_or(now, |(tried, _)| now.max(tried + HURRY_GAP));
             if retry.in_flight {
                 retry.rerun = Some(retry.rerun.map_or(soonest, |rerun| rerun.min(soonest)));

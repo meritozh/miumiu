@@ -3677,6 +3677,52 @@ async fn a_saved_answer_whose_close_keeps_failing_counts_no_more_tries() {
     assert_eq!(answered_in(&f, "closing").await, (vec!["the recovered review".to_owned()], ConversationStatus::Completed));
 }
 
+/// An observation the owner asks for (`miumiu harness observe`) leaves an
+/// outcome the projection retry holds to the retry, hurried, rather than
+/// projecting it beside the hold. Here the retry is giving the run up: the
+/// owner stopped waiting, and giving the run up failed, its record
+/// unreadable. By the observation the record reads again, and the turn's
+/// next close fails. Before, the observation wrote the answer in and
+/// acknowledged it, the close failed, and the hold, still being given up
+/// with nothing left owed, would have answered the owner's next stop
+/// "given up" while closing the turn with the answer. Now the observation
+/// projects nothing, and the hurried retry gives the run up: the turn ends
+/// failed without the answer, for the owner's stop.
+#[tokio::test]
+async fn an_observation_leaves_a_held_outcome_to_the_projection_retry() {
+    use crate::runtime::conversation::ConversationStatus;
+    use crate::runtime::run::RunStatus;
+    use mmdb::context::TurnStatus;
+    use tokio::time::Instant;
+    let (fake, f, attempt, record) = unprojected_review("observed-held").await;
+    let (key, run) = (attempt.key.clone(), attempt.key.run_id.clone());
+    let restarted = restart(&f, vec![fake.clone()]).await;
+    let mut unreadable = record.clone();
+    unreadable["startedAtTs"] = serde_json::json!("not a time");
+    put_back_run_record(&f, &run, unreadable);
+    restarted.stop_waiting(&key, str::to_owned).await.expect_err("the run could not be given up");
+    put_back_run_record(&f, &run, record);
+    f.context.fail_next_closes(1);
+
+    assert_eq!(restarted.refresh_observation(&key).await.unwrap(), AttemptPhase::Settled);
+    assert_eq!(turn_end_of(&f.context, "observed-held", &run).await, None);
+    assert!(answered_in(&f, "observed-held").await.0.is_empty(), "the observation projected nothing");
+    assert!(restarted.ledger().pending_projections().unwrap().iter().any(|a| a.key == key), "the run is still owed its outcome");
+    assert!(restarted.hurry_projection(&run, Instant::now()));
+    assert!(restarted.awaited_projection(&run).expect("named once hurried").abandoning, "still being given up");
+    f.context.fail_next_closes(0);
+
+    restarted.retry_projections(Instant::now()).await;
+    assert_eq!(turn_end_of(&f.context, "observed-held", &run).await, Some(TurnStatus::Failed));
+    assert_eq!(answered_in(&f, "observed-held").await, (Vec::new(), ConversationStatus::Failed));
+    let (status, error) = run_record(&f, &run);
+    assert_eq!(status, RunStatus::Failed);
+    assert!(error.is_some_and(|e| e.contains("the owner stopped waiting for it")));
+    assert!(restarted.ledger().pending_projections().unwrap().is_empty());
+    assert_eq!(unprojectable_notices(&f.context, "observed-held").await, 1);
+    assert_eq!(restarted.stop_waiting(&key, str::to_owned).await.unwrap(), None, "the retry let it go");
+}
+
 /// The owner hands a turn from a driver outside the daemon to the builtin:
 /// the driver's stop is cancelled, and the builtin answers in a second
 /// attempt whose model sees the handoff record and that starts from what the
