@@ -76,6 +76,7 @@ impl Store for FaultStore {
 }
 
 mod approvals;
+mod cancel;
 mod children;
 mod compaction;
 mod control;
