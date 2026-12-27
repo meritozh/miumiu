@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::time::{timeout, Duration};
 
 #[derive(Default)]
-struct Family(Echo);
+pub(super) struct Family(Echo);
 
 #[async_trait::async_trait]
 impl ToolHost for Family {

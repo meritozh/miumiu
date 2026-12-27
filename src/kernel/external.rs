@@ -8,11 +8,14 @@ use super::{
 use futures::FutureExt;
 use miumiu_contracts::harness::NativeBinding;
 use miumiu_core::{
-    brief::{brief, Bounds, Brief, Disclosure, Goal},
+    brief::{brief, Bounds, Brief, Disclosure, Export, Goal, Purpose, SourcePin},
     decide::{Event, ExternalResult, Rejection, SessionView},
-    entry::{Execution, ExternalUpdate, Intent, Outcome, ResourceClaim, ToolPolicy, Usage},
+    entry::{
+        Author, Entry, Execution, ExternalUpdate, Intent, Outcome, Part, ResourceClaim, ToolPolicy,
+        Usage,
+    },
     permission::{acts_unasked, InteractionMode, Reach},
-    session::{AgentRef, BlobRef, CallId, Digest, EffectKey, SessionSpec, Turn},
+    session::{AgentRef, BlobRef, CallId, Digest, EffectKey, SessionKind, SessionSpec, Turn},
     EffectClass,
 };
 use mmdb::CommitCursor;
@@ -38,25 +41,84 @@ pub(super) struct Worker {
     deadline: Option<u64>,
 }
 
-fn owner_brief(view: &SessionView) -> Result<Disclosure> {
-    let spec = &view.head.spec;
-    let visible = &view.window[view.window.partition_point(|r| r.seq < spec.visible_from)..];
+fn package(view: &SessionView, spec: &SessionSpec, task: Option<Export<'_>>) -> Result<Disclosure> {
+    let visible = &view.window[view
+        .window
+        .partition_point(|r| r.seq < view.head.spec.visible_from)..];
+    let grants = task.map(|e| e.pin.clone());
     Ok(brief(
         Brief {
-            goal: Goal::Owner,
+            goal: task.map_or(Goal::Owner, Goal::Delegated),
             output_contract: "Report findings, evidence, observed effects and caveats.",
             bounds: Bounds {
                 cwd: &spec.cwd,
                 mode: spec.mode_ceiling,
                 forbidden: &[],
             },
-            grants: &[],
+            grants: grants.as_slice(),
             excerpts: &[],
             max_owner_quotes: 0,
         },
         visible,
     )
     .map_err(anyhow::Error::from)?)
+}
+
+/// A model proposal does not authorize exporting arbitrary prose. The
+/// initial grant is limited to a verbatim part of the current Owner task.
+pub(super) fn child_brief(parent: &SessionView, spec: &SessionSpec, task: &str) -> Result<String> {
+    let (seq, parts) = parent
+        .window
+        .iter()
+        .rev()
+        .take_while(|r| r.turn == parent.state.last_turn && r.seq >= parent.head.spec.visible_from)
+        .find_map(|r| match &r.entry {
+            Entry::Input {
+                author: Author::Owner,
+                parts,
+                ..
+            } => Some((r.seq, parts)),
+            _ => None,
+        })
+        .ok_or(Rejection::Denied)?;
+    let text = parts
+        .iter()
+        .find_map(|part| match part {
+            Part::Text(text) if text == task => Some(text),
+            _ => None,
+        })
+        .ok_or(Rejection::Denied)?;
+    let pin = SourcePin {
+        source: format!("{}:{seq}", parent.head.spec.id.0),
+        purpose: Purpose::Task,
+        content: BlobRef::of(text.as_bytes()),
+    };
+    package(parent, spec, Some(Export { pin: &pin, text }))
+        .map(|d| d.prompt)
+        .map_err(|_| Rejection::Denied.into())
+}
+
+fn first_prompt(view: &SessionView) -> Result<Disclosure> {
+    if !matches!(view.head.spec.kind, SessionKind::Child { .. }) {
+        return package(view, &view.head.spec, None);
+    }
+    // Reuse the committed Child bytes. The child's delivery cursor is local.
+    let input = view.window.last().ok_or(Rejection::InvalidInput)?;
+    let Entry::Input {
+        author: Author::ChildBrief,
+        parts,
+        ..
+    } = &input.entry
+    else {
+        return Err(Rejection::InvalidInput.into());
+    };
+    let [Part::Text(prompt)] = parts.as_slice() else {
+        return Err(Rejection::InvalidInput.into());
+    };
+    Ok(Disclosure {
+        prompt: prompt.clone(),
+        through: input.seq,
+    })
 }
 
 impl Worker {
@@ -74,7 +136,7 @@ impl Worker {
         Self {
             session: view.head.spec.clone(),
             turn: turn.id,
-            input: owner_brief(view),
+            input: first_prompt(view),
             agent,
             mailbox,
             visibility,

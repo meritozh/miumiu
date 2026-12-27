@@ -246,3 +246,105 @@ async fn purge_revokes_live_disclosure_and_forbids_answer_publication() {
     assert_eq!(agent.seen.lock().unwrap().cancels, 1);
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
+    use crate::llm::providers::mock::MockStreamEvent as Mock;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut drivers, agent) = peer(dir.path(), Script::answering([answer("result")]));
+    let delegate = |task| {
+        Mock::tool_call(
+            "child",
+            "delegate",
+            serde_json::json!({"task":task,"harness":"peer","plan":true}),
+        )
+    };
+    drivers.tools = Arc::new(children::Family::default());
+    drivers.model = Arc::new(MockModel::from_stream_turns([
+        vec![delegate("private wake")],
+        vec![Mock::text("refused")],
+        vec![delegate("review")],
+        vec![Mock::text("done")],
+    ]));
+    let store = FaultStore {
+        inner: mmdb::Store::create(dir.path().join("store")).unwrap(),
+        fail: Box::new(|changes| {
+            if changes
+                .iter()
+                .flat_map(|c| &c.entries)
+                .any(|r| matches!(r.entry, Entry::ChildEnd { .. }))
+            {
+                assert!(matches!(
+                    changes[0].entries.last().unwrap().entry,
+                    Entry::TurnEnd {
+                        outcome: Outcome::Completed,
+                        ..
+                    }
+                ));
+                assert!(matches!(
+                    changes[1].entries[0].entry,
+                    Entry::ChildEnd { .. }
+                ));
+            }
+            false
+        }),
+        after_write: false,
+    };
+    let kernel = Kernel::start(store, drivers).unwrap();
+    let mut open = control::required(dir.path());
+    open.owner_card = Some("private wake".into());
+    let id = kernel.open(open).await.unwrap();
+    let mut watch = kernel.watch(id, None);
+    kernel
+        .submit(id, input("review", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let denied = through_turn(&mut watch, 1).await;
+    assert!(!denied
+        .iter()
+        .any(|r| matches!(r.entry, Entry::Child { .. })));
+    assert!(agent.seen.lock().unwrap().prompts.is_empty());
+    kernel
+        .submit(id, input("review", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let records = through_turn(&mut watch, 2).await;
+    let (child, blob) = records
+        .iter()
+        .find_map(|r| match r.entry {
+            Entry::Child { session, brief, .. } => Some((session, brief)),
+            _ => None,
+        })
+        .unwrap();
+    let prompt = kernel
+        .reader
+        .read(move |db| {
+            assert_eq!(db.blob_refcount(blob)?, 2);
+            Ok(db.blob(blob)?.unwrap())
+        })
+        .await
+        .unwrap();
+    let text = String::from_utf8(prompt).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["goal"]["text"], "review");
+    assert_eq!(value["goal"]["pin"]["purpose"], "Task");
+    assert!(!text.contains("private wake"));
+    assert_eq!(agent.seen.lock().unwrap().prompts, [text]);
+    assert!(records.iter().any(|r|matches!(&r.entry,Entry::ChildEnd {summary,..} if summary=="Unverified external report\nresult")));
+    let page = kernel.watch(child, None).next().await.unwrap();
+    assert!(page
+        .records
+        .iter()
+        .any(|r| matches!(r.entry, Entry::ExternalPrompt {package,..} if package==blob)));
+    let report = kernel.purge(id, None).await.unwrap();
+    kernel.purge(id, Some(report.digest)).await.unwrap();
+    assert_eq!(
+        kernel
+            .reader
+            .read(move |db| Ok(db.blob_refcount(blob)?))
+            .await
+            .unwrap(),
+        0
+    );
+    kernel.shutdown().await.unwrap();
+}

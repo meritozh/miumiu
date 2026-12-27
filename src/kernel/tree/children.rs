@@ -31,8 +31,8 @@ impl Tree {
         let AgentRef::Builtin { route } = &spec.agent else {
             return Err(Rejection::Denied.into());
         };
+        let external = request.harness.filter(|name| name != route);
         if matches!(spec.kind, SessionKind::Child { .. })
-            || request.harness.as_ref().is_some_and(|h| h != route)
             || request.task.trim().is_empty()
             || request.task.len() > miumiu_core::brief::MAX_BYTES
         {
@@ -55,7 +55,19 @@ impl Tree {
         };
         spec.forked_from = None;
         spec.visible_from = 1;
-        let head = Kernel::open_head(&self.drivers, spec, caller.head.system(), None)?;
+        let (input, system) = if let Some(profile) = external {
+            if !self.drivers.external.contains_key(&profile) {
+                return Err(Rejection::Denied.into());
+            }
+            spec.agent = AgentRef::External { profile };
+            (
+                external::child_brief(&caller.view, &spec, &request.task)?,
+                String::new(),
+            )
+        } else {
+            (request.task, caller.head.system())
+        };
+        let head = Kernel::open_head(&self.drivers, spec, system, None)?;
         let env = Supplied {
             now_ms: self.drivers.clock.now_ms(),
             ids: Ids {
@@ -67,7 +79,7 @@ impl Tree {
             &caller.view,
             dispatch.intent,
             &head,
-            request.task,
+            input,
             ReceiptId(Uuid::now_v7()),
             &env,
         )
@@ -106,8 +118,10 @@ impl Tree {
 
     pub(super) async fn observe(&mut self, id: SessionId, mut obs: Observation) -> Result<()> {
         let session = self.sessions.get_mut(&id).unwrap();
-        let (SessionKind::Child { parent, .. }, Event::Finish(_, usage)) =
-            (session.head.spec().kind, &obs.event)
+        let (
+            SessionKind::Child { parent, .. },
+            Event::Finish(_, usage) | Event::ExternalEnd(_, usage),
+        ) = (session.head.spec().kind, &obs.event)
         else {
             return session.observed(obs).await;
         };

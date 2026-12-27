@@ -141,6 +141,9 @@ pub fn return_child(
 
 fn summary(child: &SessionView, outcome: &Outcome) -> String {
     let mut text = match outcome {
+        Outcome::Completed if matches!(child.head.spec.agent, AgentRef::External { .. }) => {
+            "Unverified external report\n".to_owned()
+        }
         Outcome::Completed => String::new(),
         other => format!("Child ended: {other:?}"),
     };
