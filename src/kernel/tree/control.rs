@@ -22,16 +22,15 @@ impl Tree {
             return self.open_child(id, dispatch).await;
         }
         let policy = &dispatch.intent.policy;
-        let bytes = serde_json::to_vec(policy).map_err(anyhow::Error::from)?;
-        let subject = *blake3::hash(&bytes).as_bytes();
-        let consent = session.consent(call, subject)?
-            || self.sessions[&self.root]
-                .view
-                .state
-                .grants
-                .contains(&subject);
+        let subject = policy.subject();
+        let root = &self.sessions[&self.root].view.state;
+        let consent = session.consent(call, subject)? || root.grants.contains(&subject);
         let mode = &session.head.spec().mode_ceiling;
-        match builtin_gate(&dispatch.effect, mode, consent) {
+        let gate = match builtin_gate(&dispatch.effect, mode, consent) {
+            Gate::Allow if !consent && root.reapproval.contains(&subject) => Gate::Ask,
+            gate => gate,
+        };
+        match gate {
             Gate::Refuse => Err(Rejection::Denied.into()),
             Gate::Allow => {
                 self.sessions
@@ -49,6 +48,24 @@ impl Tree {
                 self.sessions.get_mut(&id).unwrap().ask(turn, ask).await
             }
         }
+    }
+
+    pub(super) async fn resolve(
+        &mut self,
+        id: SessionId,
+        gate: GateId,
+        evidence: String,
+        resolution: Resolution,
+    ) -> Result<()> {
+        let session = &self.sessions[&id];
+        let mut batch = vec![session.decide(Command::Resolve(gate, evidence, resolution))?];
+        if resolution == Resolution::Absent && self.root != id {
+            if let Some(subject) = session.view.confirmation_subject(gate) {
+                let root = self.session(self.root).await?;
+                batch.push(root.decide(Command::RequireApproval(subject))?);
+            }
+        }
+        self.commit(batch).await
     }
 
     pub(super) async fn answer(

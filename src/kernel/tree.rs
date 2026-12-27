@@ -220,12 +220,7 @@ impl Tree {
                     let _ = reply.send(s.apply(Command::Withdraw(receipt)).await.map(drop));
                 }
                 Action::Resolve(gate, evidence, resolution, reply) => {
-                    let s = self.sessions.get_mut(&id).unwrap();
-                    let _ = reply.send(
-                        s.apply(Command::Resolve(gate, evidence, resolution))
-                            .await
-                            .map(drop),
-                    );
+                    let _ = reply.send(self.resolve(id, gate, evidence, resolution).await);
                 }
                 Action::Generate(turn, maintain, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();

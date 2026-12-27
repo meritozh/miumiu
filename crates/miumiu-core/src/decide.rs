@@ -94,6 +94,8 @@ pub struct SessionState {
     pub last_turn: Turn,
     pub queue: VecDeque<Submission>,
     pub grants: BTreeSet<Digest>,
+    /// Absence is evidence about the past, never permission to retry.
+    pub reapproval: BTreeSet<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +131,7 @@ pub enum Command {
     Stop,
     Recover,
     Grant(Digest),
+    RequireApproval(Digest),
     Answer(GateId, GateRevision, Answer),
     Resolve(GateId, String, Resolution),
     Observed(Observation),
@@ -313,11 +316,12 @@ pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<Change
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
+        Command::RequireApproval(subject) => decision.change.state.require_approval(subject),
         Command::Grant(subject) => {
             if matches!(view.head.spec.kind, SessionKind::Child { .. }) {
                 return Err(Rejection::Denied);
             }
-            decision.change.state.grants.insert(subject);
+            decision.change.state.grant(subject);
         }
         Command::Recover => decision.recover()?,
         Command::Stop => decision.stop()?,

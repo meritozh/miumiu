@@ -28,7 +28,7 @@ use miumiu_core::{
     EffectClass, RunContext, RunKind,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc};
+use std::{collections::BTreeMap, ops::ControlFlow, panic::AssertUnwindSafe, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -45,7 +45,7 @@ impl Worker {
     pub async fn run(self) {
         let mut usage = None;
         let outcome = match self.run_steps(&mut usage).await {
-            Ok(()) => Outcome::Completed,
+            Ok(outcome) => outcome,
             Err(Error::Stopped) if self.reader.supervisor.root.is_cancelled() => return,
             Err(Error::Stopped) => Outcome::Cancelled,
             Err(error) => Outcome::Failed(error.to_string()),
@@ -62,7 +62,7 @@ impl Worker {
         }
     }
 
-    async fn run_steps(&self, usage: &mut Option<Usage>) -> Result<()> {
+    async fn run_steps(&self, usage: &mut Option<Usage>) -> Result<Outcome> {
         loop {
             let plan = match self.mailbox.generate(self.turn, true).await? {
                 Generation::Reply(plan) => plan,
@@ -87,14 +87,16 @@ impl Worker {
             self.mailbox.report(self.turn, event).await?;
             *usage = Some(usage.map_or(spent, |prior| add(prior, spent)));
             match reason {
-                StopReason::Stop if calls.is_empty() => return Ok(()),
+                StopReason::Stop if calls.is_empty() => return Ok(Outcome::Completed),
                 StopReason::ToolCalls if !calls.is_empty() => {}
                 _ => return Err(anyhow::anyhow!("model stopped: {reason}").into()),
             }
             // Serial dispatch is also the publication order. No generation
             // can overtake a missing outcome, even on a preflight refusal.
             for call in calls {
-                self.tool(call, usage).await?;
+                if let ControlFlow::Break(outcome) = self.tool(call, usage).await? {
+                    return Ok(outcome);
+                }
             }
         }
     }
@@ -157,7 +159,7 @@ impl Worker {
         anyhow::bail!("model stream ended without a completed response")
     }
 
-    async fn tool(&self, call: CallId, usage: &mut Option<Usage>) -> Result<()> {
+    async fn tool(&self, call: CallId, usage: &mut Option<Usage>) -> Result<ControlFlow<Outcome>> {
         let (attempt, completion) = loop {
             match self.mailbox.dispatch(self.turn, call).await {
                 Ok(Next::Invoke(dispatch)) => {
@@ -171,7 +173,7 @@ impl Worker {
                     if self.stop.is_cancelled() {
                         return Err(Error::Stopped);
                     }
-                    return Ok(());
+                    return Ok(ControlFlow::Continue(()));
                 }
                 Ok(Next::Waiting(verdict)) => {
                     tokio::select! {
@@ -186,6 +188,10 @@ impl Worker {
                 Err(error) => return Err(error),
             }
         };
+        let next = match &completion {
+            Completion::EffectUnknown => ControlFlow::Break(Outcome::Interrupted),
+            _ => ControlFlow::Continue(()),
+        };
         self.mailbox
             .report(
                 self.turn,
@@ -195,7 +201,8 @@ impl Worker {
                     completion,
                 },
             )
-            .await
+            .await?;
+        Ok(next)
     }
 
     async fn invoke(&self, dispatch: Dispatch) -> Completion {

@@ -229,3 +229,73 @@ async fn stopping_or_timing_out_a_live_write_waits_for_physical_settlement() {
         kernel.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn an_absent_effect_requires_fresh_authority_even_after_a_grant_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let echo = Arc::new(Echo::default());
+    let uncertain = || Mock::tool_call("u", "echo", json!({"text":"uncertain"}));
+    let model = MockModel::from_stream_turns([
+        vec![
+            uncertain(),
+            Mock::tool_call("later", "echo", json!({"text":"never"})),
+        ],
+        vec![uncertain()],
+        vec![Mock::text("declined")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        Drivers {
+            tools: echo.clone(),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let id = kernel.open(required(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("go", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, _) = approval(&mut kernel.inbox(None)).await;
+    kernel
+        .answer(gate, 1, Answer::AcceptForSession)
+        .await
+        .unwrap();
+    let records = through_turn(&mut kernel.watch(id, None), 1).await;
+    assert!(matches!(
+        records.last().unwrap().entry,
+        Entry::TurnEnd {
+            outcome: Outcome::Interrupted,
+            ..
+        }
+    ));
+    assert!(records.iter().any(|r| matches!(
+        r.entry,
+        Entry::Outcome {
+            attempt: 0,
+            result: ToolResult::Interrupted,
+            ..
+        }
+    )));
+    let (review, _) = approval(&mut kernel.inbox(None)).await;
+    kernel
+        .resolve(review, "no effect found".into(), Resolution::Absent)
+        .await
+        .unwrap();
+    let kernel = kernel.reopen(path).await.unwrap();
+    assert_eq!(model.request_count(), 1);
+    kernel
+        .submit(id, input("again", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (retry, row) = approval(&mut kernel.inbox(None)).await;
+    assert!(matches!(
+        row.gate.ask,
+        miumiu_core::entry::Ask::Approval { .. }
+    ));
+    kernel.answer(retry, 1, Answer::Decline).await.unwrap();
+    through_turn(&mut kernel.watch(id, None), 2).await;
+    assert_eq!(echo.calls.lock().unwrap().as_slice(), ["uncertain"]);
+    kernel.shutdown().await.unwrap();
+}

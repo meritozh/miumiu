@@ -1,5 +1,43 @@
 use super::*;
 
+impl ToolPolicy {
+    pub fn subject(&self) -> Digest {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, self).expect("typed tool policy");
+        *hash.finalize().as_bytes()
+    }
+}
+
+impl SessionState {
+    pub(super) fn grant(&mut self, subject: Digest) {
+        self.reapproval.remove(&subject);
+        self.grants.insert(subject);
+    }
+
+    pub(super) fn require_approval(&mut self, subject: Digest) {
+        self.grants.remove(&subject);
+        self.reapproval.insert(subject);
+    }
+}
+
+impl SessionView {
+    pub fn confirmation_subject(&self, gate: GateId) -> Option<Digest> {
+        let gate = self.gates.get(&gate)?;
+        let Ask::ConfirmEffect { call, .. } = gate.ask else {
+            return None;
+        };
+        self.window
+            .iter()
+            .rev()
+            .find_map(|record| match &record.entry {
+                Entry::Intent(intent) if record.turn == gate.turn && intent.call == call => {
+                    Some(intent.policy.subject())
+                }
+                _ => None,
+            })
+    }
+}
+
 impl Decision<'_> {
     pub(super) fn waiting(&self) -> bool {
         self.view
@@ -51,7 +89,7 @@ impl Decision<'_> {
                 Answer::AcceptForSession,
             ) => {
                 if !matches!(self.view.head.spec.kind, SessionKind::Child { .. }) {
-                    self.change.state.grants.insert(*subject);
+                    self.change.state.grant(*subject);
                 }
             }
             (Ask::Question { .. }, Answer::Text(text)) if !text.trim().is_empty() => {}
@@ -69,6 +107,13 @@ impl Decision<'_> {
     ) -> Result<(), Rejection> {
         if !matches!(self.open(id)?.ask, Ask::ConfirmEffect { .. }) || evidence.trim().is_empty() {
             return Err(Rejection::InvalidAnswer);
+        }
+        if resolution == Resolution::Absent
+            && !matches!(self.view.head.spec.kind, SessionKind::Child { .. })
+        {
+            if let Some(subject) = self.view.confirmation_subject(id) {
+                self.change.state.require_approval(subject);
+            }
         }
         self.verdict(
             id,

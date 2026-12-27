@@ -160,6 +160,9 @@ impl ToolHost for Echo {
     async fn invoke(&self, call: Invocation<'_>, stop: CancellationToken) -> Completion {
         let text = call.arguments["text"].as_str().unwrap().to_string();
         self.calls.lock().unwrap().push(text.clone());
+        if text == "uncertain" {
+            return Completion::EffectUnknown;
+        }
         if text == "drain" {
             self.entered.notify_one();
             stop.cancelled().await;
