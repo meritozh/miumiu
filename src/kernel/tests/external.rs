@@ -8,7 +8,7 @@ use miumiu_core::entry::{ExternalUpdate, Outcome, ToolResult};
 use plugin_config::{AcpModes, CustomAgent};
 use tokio::time::{timeout, Duration};
 
-fn peer(cwd: &Path, script: Script) -> (Drivers, ScriptedConnector) {
+pub(super) fn peer(cwd: &Path, script: Script) -> (Drivers, ScriptedConnector) {
     let agent = ScriptedConnector::new(script);
     let driver = AcpDriver::new(
         "peer".into(),
@@ -32,7 +32,7 @@ fn peer(cwd: &Path, script: Script) -> (Drivers, ScriptedConnector) {
     (drivers, agent)
 }
 
-fn expert(cwd: &Path) -> OpenSession {
+pub(super) fn expert(cwd: &Path) -> OpenSession {
     let mut open = control::required(cwd);
     open.agent = AgentRef::External {
         profile: "peer".into(),
@@ -41,7 +41,7 @@ fn expert(cwd: &Path) -> OpenSession {
     open
 }
 
-fn answer(text: &'static str) -> Prompted {
+pub(super) fn answer(text: &'static str) -> Prompted {
     Prompted::Answer {
         chunks: vec![text],
         stop: v2::StopReason::EndTurn,

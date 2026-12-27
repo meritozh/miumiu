@@ -79,10 +79,12 @@ mod approvals;
 mod children;
 mod compaction;
 mod control;
+mod crash;
 mod external;
 mod history;
 mod inbox;
 mod recovery;
+mod restart;
 mod turns;
 
 use miumiu_core::{
