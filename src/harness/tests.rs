@@ -3597,7 +3597,20 @@ async fn a_disclosure_that_changed_stops_the_driver_it_was_given_to() {
 }
 
 fn committed_checkout(f: &ChatSessions) -> std::path::PathBuf {
-    use crate::tools::pinned_checkout::tests::git;
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(cwd)
+            .args(["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"])
+            .args(["-c", "user.name=local", "-c", "user.email=test@invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
     let repo = f._dir.path().canonicalize().unwrap().join("workspace/checkout");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q"]);

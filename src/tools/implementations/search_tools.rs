@@ -11,111 +11,94 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const MAX_SEARCH_RESULTS: usize = 8;
 
-#[derive(Default)]
-struct SafeHttpClient {
-    origins: Option<std::collections::BTreeSet<String>>,
+async fn get_text(url: Url, max_bytes: usize) -> anyhow::Result<FetchedText> {
+    get_text_using(url, max_bytes, |url| async move {
+        resolve_public_address(&url).await
+    })
+    .await
 }
 
-impl SafeHttpClient {
-    fn authorize(&self, url: &Url) -> anyhow::Result<()> {
-        let origin = web_origin(url)?;
-        if let Some(origins) = &self.origins {
-            anyhow::ensure!(
-                origins.contains(&origin),
-                "URL origin is outside the work mandate"
-            );
-        }
-        Ok(())
-    }
-    async fn get_text(&self, url: Url, max_bytes: usize) -> anyhow::Result<FetchedText> {
-        self.get_text_using(url, max_bytes, |url| async move {
-            resolve_public_address(&url).await
-        })
-        .await
-    }
-    async fn get_text_using<F, Fut>(
-        &self,
-        mut url: Url,
-        max_bytes: usize,
-        resolve: F,
-    ) -> anyhow::Result<FetchedText>
-    where
-        F: Fn(Url) -> Fut,
-        Fut: std::future::Future<Output = anyhow::Result<(String, std::net::SocketAddr)>>,
-    {
-        for _ in 0..=MAX_REDIRECTS {
-            self.authorize(&url)?;
-            let (host, address) = resolve(url.clone()).await?;
-            let client = reqwest::Client::builder()
-                // A system proxy could resolve the target again, bypassing our pin.
-                .no_proxy()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve(&host, address)
-                .build()?;
-            let response = client
-                .get(url.clone())
-                .header(header::USER_AGENT, "miumiu/0.1 (+local personal agent)")
-                .header(
-                    header::ACCEPT,
-                    "text/html,application/json,text/plain,application/xml;q=0.9,*/*;q=0.1",
-                )
-                .send()
-                .await?;
+async fn get_text_using<F, Fut>(
+    mut url: Url,
+    max_bytes: usize,
+    resolve: F,
+) -> anyhow::Result<FetchedText>
+where
+    F: Fn(Url) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<(String, std::net::SocketAddr)>>,
+{
+    for _ in 0..=MAX_REDIRECTS {
+        web_origin(&url)?;
+        let (host, address) = resolve(url.clone()).await?;
+        let client = reqwest::Client::builder()
+            // A system proxy could resolve the target again, bypassing our pin.
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(&host, address)
+            .build()?;
+        let response = client
+            .get(url.clone())
+            .header(header::USER_AGENT, "miumiu/0.1 (+local personal agent)")
+            .header(
+                header::ACCEPT,
+                "text/html,application/json,text/plain,application/xml;q=0.9,*/*;q=0.1",
+            )
+            .send()
+            .await?;
 
-            if response.status().is_redirection() {
-                let location = response
-                    .headers()
-                    .get(header::LOCATION)
-                    .and_then(|value| value.to_str().ok())
-                    .ok_or_else(|| anyhow::anyhow!("redirect response omitted Location"))?;
-                url = url.join(location)?;
-                continue;
-            }
-
-            let status = response.status();
-            if !status.is_success() {
-                anyhow::bail!("HTTP request failed with status {status}");
-            }
-            let content_type = response
+        if response.status().is_redirection() {
+            let location = response
                 .headers()
-                .get(header::CONTENT_TYPE)
+                .get(header::LOCATION)
                 .and_then(|value| value.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-            if !is_text_content_type(&content_type) {
-                anyhow::bail!("unsupported response content type: {content_type}");
-            }
-
-            let mut bytes = Vec::new();
-            let mut stream = response.bytes_stream();
-            let mut truncated = false;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                let remaining = max_bytes.saturating_sub(bytes.len());
-                if chunk.len() > remaining {
-                    bytes.extend_from_slice(&chunk[..remaining]);
-                    truncated = true;
-                    break;
-                }
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() >= max_bytes {
-                    truncated = true;
-                    break;
-                }
-            }
-
-            return Ok(FetchedText {
-                url: url.to_string(),
-                status,
-                content_type,
-                content: String::from_utf8_lossy(&bytes).into_owned(),
-                truncated,
-            });
+                .ok_or_else(|| anyhow::anyhow!("redirect response omitted Location"))?;
+            url = url.join(location)?;
+            continue;
         }
-        anyhow::bail!("too many redirects")
+
+        let status = response.status();
+        if !status.is_success() {
+            anyhow::bail!("HTTP request failed with status {status}");
+        }
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        if !is_text_content_type(&content_type) {
+            anyhow::bail!("unsupported response content type: {content_type}");
+        }
+
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        let mut truncated = false;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            let remaining = max_bytes.saturating_sub(bytes.len());
+            if chunk.len() > remaining {
+                bytes.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() >= max_bytes {
+                truncated = true;
+                break;
+            }
+        }
+
+        return Ok(FetchedText {
+            url: url.to_string(),
+            status,
+            content_type,
+            content: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+        });
     }
+    anyhow::bail!("too many redirects")
 }
 
 struct FetchedText {
@@ -126,9 +109,7 @@ struct FetchedText {
     truncated: bool,
 }
 
-struct WebSearchHandler {
-    http: Arc<SafeHttpClient>,
-}
+struct WebSearchHandler;
 
 #[async_trait::async_trait]
 impl ToolHandler for WebSearchHandler {
@@ -147,7 +128,7 @@ impl ToolHandler for WebSearchHandler {
 
         let mut url = Url::parse("https://html.duckduckgo.com/html/")?;
         url.query_pairs_mut().append_pair("q", query);
-        let page = self.http.get_text(url, DEFAULT_MAX_BYTES).await?;
+        let page = get_text(url, DEFAULT_MAX_BYTES).await?;
         let results = parse_duckduckgo_results(&page.content, MAX_SEARCH_RESULTS);
         Ok(serde_json::json!({
             "query": query,
@@ -159,9 +140,7 @@ impl ToolHandler for WebSearchHandler {
     }
 }
 
-struct WebFetchHandler {
-    http: Arc<SafeHttpClient>,
-}
+struct WebFetchHandler;
 
 #[async_trait::async_trait]
 impl ToolHandler for WebFetchHandler {
@@ -180,7 +159,7 @@ impl ToolHandler for WebFetchHandler {
             .map(|value| value as usize)
             .unwrap_or(DEFAULT_MAX_BYTES)
             .clamp(1, MAX_BYTES);
-        let fetched = self.http.get_text(url, max_bytes).await?;
+        let fetched = get_text(url, max_bytes).await?;
         Ok(serde_json::json!({
             "url": fetched.url,
             "status": fetched.status.as_u16(),
@@ -193,21 +172,6 @@ impl ToolHandler for WebFetchHandler {
 
 /// Register network-backed search and fetch tools.
 pub fn search_tools() -> Vec<Tool> {
-    tools_with_client(Arc::new(SafeHttpClient::default()))
-}
-
-/// Every redirect is checked against this exact origin set before DNS or I/O.
-pub(crate) fn scoped_search_tools(origins: std::collections::BTreeSet<String>) -> Vec<Tool> {
-    let search = origins.contains("https://html.duckduckgo.com");
-    tools_with_client(Arc::new(SafeHttpClient {
-        origins: Some(origins),
-    }))
-    .into_iter()
-    .filter(|tool| search || tool.name != "web_search")
-    .collect()
-}
-
-fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
     vec![
         Tool {
             name: "web_search".into(),
@@ -229,7 +193,7 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             distillable: true,
-            handler: Arc::new(WebSearchHandler { http: http.clone() }),
+            handler: Arc::new(WebSearchHandler),
         },
         Tool {
             name: "web_fetch".into(),
@@ -260,14 +224,13 @@ fn tools_with_client(http: Arc<SafeHttpClient>) -> Vec<Tool> {
             feature: FeatureId::new(NETWORK_WEB).expect("static feature id is valid"),
             effect: ToolEffectContract::read_only(),
             distillable: true,
-            handler: Arc::new(WebFetchHandler { http }),
+            handler: Arc::new(WebFetchHandler),
         },
     ]
 }
 
-/// Shared by work admission and every outbound hop. Keep the URL handed to
-/// reqwest identical to the host used for DNS pinning. Reject trailing dots
-/// rather than granting a second spelling of an authorized origin.
+/// Validate each outbound hop before DNS lookup. A trailing dot would
+/// give the same host a second spelling when pinning the connection.
 pub fn web_origin(url: &Url) -> anyhow::Result<String> {
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https"),
@@ -481,31 +444,6 @@ fn decode_html_entities(text: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn scoped_origins_reject_redirect_destinations_and_search_is_explicit() {
-        let client = SafeHttpClient {
-            origins: Some(["https://example.com".into()].into_iter().collect()),
-        };
-        let initial = Url::parse("https://example.com/start").unwrap();
-        assert!(client.authorize(&initial).is_ok());
-        for location in [
-            "https://other.example/path",
-            "//other.example/path",
-            "http://example.com/path",
-            "https://example.com:444/path",
-        ] {
-            assert!(client.authorize(&initial.join(location).unwrap()).is_err());
-        }
-        assert!(client.authorize(&initial.join("/next").unwrap()).is_ok());
-        let tools = scoped_search_tools(["https://example.com".into()].into_iter().collect());
-        assert!(tools.iter().all(|t| t.name != "web_search"));
-        assert!(
-            scoped_search_tools(["https://html.duckduckgo.com".into()].into_iter().collect())
-                .iter()
-                .any(|t| t.name == "web_search")
-        );
-    }
-
     #[tokio::test]
     async fn fetch_connects_only_to_the_pinned_peer_on_each_redirect() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -540,14 +478,13 @@ mod tests {
             });
             let calls = AtomicUsize::new(0);
             let url = Url::parse(&format!("http://first.invalid:{}/start", a.port())).unwrap();
-            let result = SafeHttpClient::default()
-                .get_text_using(url, 100, |url| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let host = url.host_str().unwrap().to_owned();
-                    let addr = if host == "first.invalid" { a } else { b };
-                    std::future::ready(Ok((host, addr)))
-                })
-                .await;
+            let result = get_text_using(url, 100, |url| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let host = url.host_str().unwrap().to_owned();
+                let addr = if host == "first.invalid" { a } else { b };
+                std::future::ready(Ok((host, addr)))
+            })
+            .await;
             one.await.unwrap();
             if dotted {
                 assert!(result.err().unwrap().to_string().contains("trailing dot"));
@@ -566,31 +503,9 @@ mod tests {
         for scheme in ["http", "https"] {
             let base = Url::parse(&format!("{scheme}://fixture.invalid/start")).unwrap();
             let dotted = base.join("//fixture.invalid./next").unwrap();
-            let listed = SafeHttpClient {
-                origins: Some(
-                    [
-                        base.origin().ascii_serialization(),
-                        dotted.origin().ascii_serialization(),
-                    ]
-                    .into_iter()
-                    .collect(),
-                ),
-            };
-            for http in [SafeHttpClient::default(), listed] {
-                assert!(http.authorize(&base).is_ok());
-                assert!(http
-                    .authorize(&dotted)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("trailing dot"));
-                assert!(http
-                    .get_text(dotted.clone(), 100)
-                    .await
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("trailing dot"));
-            }
+            assert!(web_origin(&base).is_ok());
+            assert!(web_origin(&dotted).unwrap_err().to_string().contains("trailing dot"));
+            assert!(get_text(dotted, 100).await.err().unwrap().to_string().contains("trailing dot"));
         }
     }
 

@@ -216,9 +216,8 @@ impl Sandbox {
 
     /// The confinement for a shell command: every protected path denied as its
     /// `Protection` says for a shell, and every exempt directory open, as to the file
-    /// tools. `opened` is a directory the shell reads and writes even though it lies
-    /// in a protected one (a coding Work's worktree in the data root); a workspace
-    /// outside every protected path, or exempt, needs no opening.
+    /// tools. An explicitly opened directory is writable even under a protected root.
+    /// Other protected paths remain denied.
     /// The shell starts with the daemon's allowlisted environment.
     pub fn shell_confinement(&self, opened: Option<&Path>) -> anyhow::Result<Confinement> {
         let processes = &self.policy.processes;
@@ -227,11 +226,8 @@ impl Sandbox {
         Ok(profile.confine(launcher, processes.shell_environment()))
     }
 
-    /// The confinement for a program the daemon runs with none of its environment:
-    /// a shell's profile, with `opened` open for its access even though it lies in a
-    /// protected directory (a skill script reads its package; Git reads and writes a
-    /// coding Work's worktree), and an empty environment. The caller sets what the
-    /// program needs.
+    /// A program starts with an empty environment and the shell's path restrictions.
+    /// A skill script may additionally read its own package.
     pub fn program_confinement(&self, opened: Option<(&Path, Access)>) -> anyhow::Result<Confinement> {
         let launcher = self.policy.processes.launcher()?;
         let profile = self.profile(Protection::shell_denies, opened)?;
@@ -490,7 +486,7 @@ mod tests {
     async fn a_worktree_opened_in_the_data_root_works_while_the_rest_of_it_stays_denied() {
         let tmp = tempfile::tempdir().unwrap();
         let (home, protected) = owner_home(tmp.path());
-        write(&tmp.path().join("data/work-environments/other/secret.txt"), "other-secret");
+        write(&tmp.path().join("data/checkouts/other/secret.txt"), "other-secret");
         let repo = tmp.path().join("repo");
         write(&repo.join("README"), "readme");
         let git = |dir: &Path, args: &[&str]| {
@@ -500,7 +496,7 @@ mod tests {
         git(&repo, &["init", "-q"]);
         git(&repo, &["add", "README"]);
         git(&repo, &["commit", "-qm", "base"]);
-        let worktree = tmp.path().join("data/work-environments/w1");
+        let worktree = tmp.path().join("data/checkouts/w1");
         git(&repo, &["worktree", "add", "-q", "--detach", worktree.to_str().unwrap()]);
 
         let shell = sandbox(&home, &protected).shell_confinement(Some(&worktree)).unwrap();
@@ -549,7 +545,7 @@ mod tests {
         // The opening comes after the denials, and a later rule wins: without the
         // second denial the opened worktree would expose the credential inside it.
         let tmp = tempfile::tempdir().unwrap();
-        let worktree = tmp.path().join("data/work-environments/w1");
+        let worktree = tmp.path().join("data/checkouts/w1");
         write(&worktree.join("src/main.rs"), "fn main() {}");
         write(&worktree.join(".secrets/token"), "token-secret");
         write(&worktree.join(".ssh/id_test"), "ssh-key");

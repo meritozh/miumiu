@@ -171,23 +171,11 @@ pub async fn run_program(
     timeout: Duration,
     stopped: impl Fn() -> bool,
 ) -> anyhow::Result<serde_json::Value> {
-    let output = run_spawned(program, cwd, timeout, stopped, |_| Ok(())).await?;
+    let output = run_spawned(program, cwd, timeout, stopped).await?;
     if let Some(reason) = output["stop_reason"].as_str() {
         anyhow::bail!("command {reason}; process group terminated and leader reaped");
     }
     Ok(output)
-}
-
-pub async fn run_observed(
-    command: &str,
-    confinement: Confinement,
-    cwd: &Path,
-    timeout: Duration,
-    stopped: impl Fn() -> bool,
-    started: impl FnOnce(i32) -> anyhow::Result<()>,
-) -> anyhow::Result<serde_json::Value> {
-    let program = Program { invocation: Invocation::Shell(command), confinement };
-    run_spawned(program, cwd, timeout, stopped, started).await
 }
 
 async fn run_spawned(
@@ -195,7 +183,6 @@ async fn run_spawned(
     cwd: &Path,
     timeout: Duration,
     stopped: impl Fn() -> bool,
-    started: impl FnOnce(i32) -> anyhow::Result<()>,
 ) -> anyhow::Result<serde_json::Value> {
     anyhow::ensure!(!stopped(), "execution revoked before spawn");
     let command = program.label();
@@ -221,7 +208,6 @@ async fn run_spawned(
         child,
         leader: Some(leader),
     };
-    started(leader.as_raw())?;
     let (mut out, mut err) = (Capture::default(), Capture::default());
     let stdout = group.child.stdout.take().expect("stdout pipe");
     let stderr = group.child.stderr.take().expect("stderr pipe");
@@ -298,13 +284,14 @@ mod tests {
         assert_eq!(output["stderr_bytes"], 400000);
         assert_eq!(output["stdout_truncated"], true);
         assert!(output["stdout"].as_str().unwrap().len() <= RETAIN_BYTES + 32);
-        let output = run_observed(
-            "trap '' TERM; sleep 15 & echo $! > child; wait",
-            shell(d.path()),
+        let output = run_spawned(
+            Program {
+                invocation: Invocation::Shell("trap '' TERM; sleep 15 & echo $! > child; wait"),
+                confinement: shell(d.path()),
+            },
             d.path(),
             Duration::from_secs(1),
             || false,
-            |_| Ok(()),
         )
         .await
         .unwrap();
