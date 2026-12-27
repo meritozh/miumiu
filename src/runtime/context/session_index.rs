@@ -71,8 +71,7 @@ fn record_end(history: &HistoryEntry, starts_row: bool) -> Option<TurnOutcome> {
 fn opening_run_kind(history: &HistoryEntry) -> RunKind {
     match &history.turn {
         TurnMark::Open { kind } | TurnMark::Once { kind, .. } => match kind {
-            TurnKind::Work => RunKind::Work,
-            TurnKind::Delegated | TurnKind::Agent => RunKind::Subagent,
+            TurnKind::Agent => RunKind::Subagent,
             TurnKind::Chat | TurnKind::Tool | TurnKind::Control | TurnKind::Notice => RunKind::Chat,
         },
         TurnMark::Continue | TurnMark::Close { .. } => RunKind::Chat,

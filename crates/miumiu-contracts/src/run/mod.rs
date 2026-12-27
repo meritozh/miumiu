@@ -34,8 +34,6 @@ pub struct RunRecord {
     pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
     pub kind: RunKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work: Option<miumiu_core::WorkBinding>,
     pub profile_id: String,
     pub profile_revision: u64,
     pub feature_digest: String,
@@ -63,7 +61,6 @@ impl RunRecord {
             feature_digest: self.feature_digest.clone(),
             attempt: self.attempt,
             kind: self.kind,
-            work: self.work,
         }
     }
 }

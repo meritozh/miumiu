@@ -1,23 +1,5 @@
 use crate::EffectClass;
 
-/// Persisted with a work-scoped tool's effect contract. This describes effects
-/// for delegation and restart; possession of a role by itself grants nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkToolRole {
-    Local,
-    Source,
-    ChildExecution,
-    ExternalWrite,
-    #[serde(other)]
-    Unknown,
-}
-impl WorkToolRole {
-    pub fn delegatable(self) -> bool {
-        matches!(self, Self::Source | Self::ExternalWrite)
-    }
-}
-
 /// What asking the owner before a tool's effect would be about, declared
 /// where the tool is registered. A tool whose effect is `Pure` or `ReadOnly`
 /// never asks, whatever its class.
@@ -26,7 +8,7 @@ impl WorkToolRole {
 pub enum ApprovalClass {
     /// Edits files inside the workspace.
     WorkspaceEdit,
-    /// Starts a child call or a graph, which gate their own effects.
+    /// Starts a child call that gates its own effects.
     Child,
     /// Writes only what MiuMiu itself records.
     Internal,
@@ -44,8 +26,6 @@ pub enum ApprovalClass {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolEffectContract {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub work_role: Option<WorkToolRole>,
     pub effect_class: EffectClass,
     pub approval: ApprovalClass,
     /// Opt-in for independent reads which may overlap other declared reads.
@@ -68,7 +48,6 @@ impl ToolEffectContract {
             concurrent_read: false,
             cooperative_cancel: false,
             max_duration_ms: None,
-            work_role: None,
             supports_idempotency_key: false,
         }
     }

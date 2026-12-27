@@ -364,7 +364,6 @@ impl ContextCoordinator {
         };
         if meta.session_id != session
             || meta.kind != RunKind::Chat
-            || meta.work.is_some()
             || meta.parent_run_id.is_some()
         {
             return Ok(None);
@@ -515,7 +514,6 @@ fn chat_sources(
             };
             if Some(&run.session_id) != access.session.as_ref()
                 || run.kind != RunKind::Chat
-                || run.work.is_some()
                 || run.parent_run_id.is_some()
             {
                 return Ok(false);

@@ -1559,11 +1559,9 @@ mod tests {
         session: &str,
         id: &str,
         text: &str,
-        kind: RunKind,
     ) -> crate::harness::inbox::InputEnvelope {
         let parts = vec![ChatContentPart::text(text)];
-        let mut run = RunContext::chat(session, runtime.feature_snapshot());
-        run.kind = kind;
+        let run = RunContext::chat(session, runtime.feature_snapshot());
         let admission = crate::runtime::chat_requests::ChatRequestReceipt {
             schema_version: 1,
             session_id: session.into(),
@@ -1590,15 +1588,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&temp).await;
         let session = test_session(&runtime, "s", MockMode::Ok { emit_tools: false, capture_prompt: None, answer: None });
-        // RunEngine::begin refuses a Work-kind run, after the input has been claimed.
-        let failing = queued_input(&runtime, "s", "1", "first", RunKind::Work);
-        let next = queued_input(&runtime, "s", "2", "second", RunKind::Chat);
+        let failing = queued_input(&runtime, "s", "1", "first");
+        let next = queued_input(&runtime, "s", "2", "second");
         let stop = tokio_util::sync::CancellationToken::new();
-        let run = |input: crate::harness::inbox::InputEnvelope| {
-            session.run_queued(session.restore_queued(&input), input, stop.clone(), session.subscribe_queue())
-        };
-        assert!(run(failing).await.is_err());
-        tokio::time::timeout(std::time::Duration::from_secs(20), run(next))
+        // A stale start targeting an already claimed child session fails in
+        // RunEngine::begin, after the queue has handed over its head.
+        let mut prepared = session.restore_queued(&failing);
+        prepared.context.session_id = runtime.store.child_session("parent", "run", "call").unwrap().session;
+        let error = session.run_queued(prepared, failing, stop.clone(), session.subscribe_queue()).await.unwrap_err();
+        assert!(error.is::<crate::runtime::store::ChildSession>(), "{error}");
+        let run = session.run_queued(session.restore_queued(&next), next, stop, session.subscribe_queue());
+        tokio::time::timeout(std::time::Duration::from_secs(20), run)
             .await
             .expect("the failed request kept the head of the queue")
             .unwrap();
@@ -1608,7 +1608,7 @@ mod tests {
     async fn inputs_queued_before_a_restart_are_withdrawn_with_a_notice_not_run() {
         let temp = tempfile::tempdir().unwrap();
         let runtime = Arc::new(build_runtime(&temp).await);
-        let input = queued_input(&runtime, "s", "1", "left behind", RunKind::Chat);
+        let input = queued_input(&runtime, "s", "1", "left behind");
         runtime.recover_chat_queue().await.unwrap();
         let state = runtime.store.shared_state();
         let receipt = crate::harness::inbox::receipt(&state, "s", &input.receipt.message_id).unwrap().unwrap();
@@ -1632,13 +1632,13 @@ mod tests {
             let run = RunContext::chat(session, runtime.feature_snapshot());
             runtime.context.append_once(&run, format!("{session}-said"), mmdb::context::HistoryKind::Notice, serde_json::json!({"said": session})).await.unwrap();
         }
-        let queued = queued_input(&runtime, "half-purged", "1", "queued before the purge", RunKind::Chat);
+        let queued = queued_input(&runtime, "half-purged", "1", "queued before the purge");
         // "half-purged" stopped right after mmdb's purge; "raced" was purged and swept
         // completely before an input admitted alongside the purge arrived.
         runtime.context.purge_session("half-purged").await.unwrap();
         runtime.context.purge_session("raced").await.unwrap();
         while runtime.context.sweep_batch("raced").await.unwrap() == mmdb::context::SweepProgress::More {}
-        let raced = queued_input(&runtime, "raced", "2", "admitted during the purge", RunKind::Chat);
+        let raced = queued_input(&runtime, "raced", "2", "admitted during the purge");
         runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
         drop(runtime);
 
@@ -1664,7 +1664,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let runtime = build_runtime(&temp).await;
         let session = test_session(&runtime, "s", MockMode::Ok { emit_tools: false, capture_prompt: None, answer: None });
-        let input = queued_input(&runtime, "s", "1", "parked", RunKind::Chat);
+        let input = queued_input(&runtime, "s", "1", "parked");
         let held = session.lock_operation().await;
         let parked = session.run_queued(
             session.restore_queued(&input),

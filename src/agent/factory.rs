@@ -84,7 +84,6 @@ impl AgentFactory {
                 run_budget,
                 feature_scope: self.tools.allocate_scope(),
                 feature_snapshot,
-                execution: None,
                 workspace_policy: Some(self.workspace_policy.clone()),
             },
         )

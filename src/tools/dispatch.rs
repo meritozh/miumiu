@@ -153,7 +153,6 @@ pub async fn dispatch_tool_call(dispatch: ToolCallDispatch<'_>) -> anyhow::Resul
 
     let mut ctx =
         ToolInvocationContext::from_snapshot(snapshot.scope(), snapshot.feature_digest())
-            .with_execution(snapshot.execution().cloned())
             .with_invocation_id(call_id.clone());
     ctx.attempt_abort = abort;
     ctx.run_control = control;

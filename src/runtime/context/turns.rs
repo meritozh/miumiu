@@ -12,8 +12,6 @@ const RESTART_INTERRUPTION: &str = "turn interrupted by process restart";
 /// never opened one, use this mapping.
 pub(crate) fn opening_kind(run: &RunContext) -> TurnKind {
     match run.kind {
-        RunKind::Work => TurnKind::Work,
-        RunKind::Subagent if run.work.is_some() => TurnKind::Delegated,
         RunKind::Chat if run.parent_run_id.is_none() => TurnKind::Chat,
         _ => TurnKind::Agent,
     }
@@ -362,10 +360,8 @@ impl ContextCoordinator {
     /// the turn), or a decided one whose outcome the startup replay could not
     /// project (the projection retry, handed it by the harness's `restore`,
     /// projects it and closes the turn). Every other open turn was cut off by
-    /// the restart and ends now: with its attempt's decided outcome (a round's
-    /// attempt whose projection its owner still has to take, too), else its
-    /// run record's terminal status, else Interrupted (a run without a record:
-    /// a graph node's execution, a direct tool call).
+    /// the restart. Use the decided outcome, then the run's terminal status,
+    /// and finally Interrupted when neither is available.
     pub(super) fn restart_end(
         &self,
         attempt: crate::harness::ledger::RunAttempt,

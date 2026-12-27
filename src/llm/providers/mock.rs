@@ -1,4 +1,4 @@
-//! Test double implementing `ModelClient` for agent loop, context, and work tests.
+//! Test double implementing `ModelClient` for agent loop and context tests.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

@@ -13,7 +13,7 @@ use std::{fs, io, path::Path};
 use ulid::Ulid;
 
 /// The on-disk format of the context database.
-pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v6";
+pub const DATABASE_FORMAT_ID: &str = "mmdb-content-v7";
 
 /// The database era and digest key, kept in `context_meta_v1`.
 pub(crate) const DATABASE_METADATA_KEY: [u8; 1] = [TAG_DATABASE_METADATA];

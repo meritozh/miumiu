@@ -41,8 +41,7 @@ impl HumanInputReceipt {
                 && run.session_id == self.receipt.session_id
                 && run.feature_digest == self.receipt.run.feature_digest
                 && run.kind == crate::runtime::run::RunKind::Chat
-                && run.parent_run_id.is_none()
-                && run.work.is_none(),
+                && run.parent_run_id.is_none(),
             "human input does not belong to this root chat"
         );
         let entry = lookup(

@@ -91,14 +91,7 @@ async fn run_one(
     let name = &call.name;
     let args = serde_json::to_string(&call.arguments)?;
     let tool = snapshot.get(name);
-    let reported = params.control.execution.as_ref().and_then(|e| e.stopped())
-        == Some(crate::runtime::execution::ExecutionStop::Reported);
-    let denial = if reported {
-        Some((
-            "execution_reported",
-            "the execution has already submitted its report",
-        ))
-    } else if params.control.external_stop(hook.aborted()).is_some() {
+    let denial = if params.control.external_stop(hook.aborted()).is_some() {
         Some(("cancelled", "the attempt stopped before tool dispatch"))
     } else if tool.is_none() {
         Some((

@@ -366,10 +366,6 @@ impl ContextCoordinator {
         turn: ConversationTurnRecord,
         events: Option<broadcast::Sender<ConversationEvent>>,
     ) -> anyhow::Result<Arc<ContextTurn>> {
-        anyhow::ensure!(
-            run.work.is_none() && run.kind != crate::runtime::run::RunKind::Work,
-            "work input requires its authority"
-        );
         self.runtime.claim_chat_session(&run.session_id)?;
         let parts = self.snapshot_parts(parts).await?;
         let payload = serde_json::to_value(UserHistory {
@@ -409,7 +405,6 @@ impl ContextCoordinator {
             .ok_or_else(|| anyhow::anyhow!("session '{}' is no child session", run.session_id))?;
         anyhow::ensure!(
             run.kind == crate::runtime::run::RunKind::Subagent
-                && run.work.is_none()
                 && run.parent_run_id.as_deref() == Some(child.parent_run.as_str()),
             "a child turn is the subagent run of the call its session was made for"
         );

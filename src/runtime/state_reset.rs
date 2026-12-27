@@ -69,6 +69,20 @@ mod tests {
     use mmdb::{StateStore, StoreFormatDescriptor};
 
     #[test]
+    fn previous_context_format_requires_reset_even_with_a_current_runtime_store() {
+        use mmdb::store_format::{StoreEraId, StoreManifest};
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        drop(crate::runtime::store::open_state_store(&paths.runtime_store_dir).unwrap());
+        std::fs::create_dir_all(&paths.memory_store_dir).unwrap();
+        StoreManifest::new("mmdb-content-v6", StoreEraId::new()).unwrap().write_new(&paths.memory_store_dir).unwrap();
+        let error = check_store_formats(&paths).unwrap_err().to_string();
+        assert!(error.contains("mmdb-content-v6") && error.contains(mmdb::DATABASE_FORMAT_ID), "{error}");
+        assert!(error.contains(RESET_COMMAND), "{error}");
+    }
+
+    #[test]
     fn a_store_in_another_format_is_refused_until_the_state_is_retired() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
@@ -79,12 +93,12 @@ mod tests {
         drop(crate::runtime::context::open_database(&paths.memory_store_dir).unwrap());
         check_store_formats(&paths).unwrap();
 
-        // A runtime store in the previous format, which still held the M2 caches.
+        // The last runtime format still supported Work turns.
         std::fs::remove_dir_all(&paths.runtime_store_dir).unwrap();
-        let old = StoreFormatDescriptor::new("miumiu-runtime-v2").unwrap();
+        let old = StoreFormatDescriptor::new("miumiu-runtime-v6").unwrap();
         let held = StateStore::open_path(&paths.runtime_store_dir, 0, &old).unwrap();
         let error = check_store_formats(&paths).unwrap_err().to_string();
-        assert!(error.contains("format `miumiu-runtime-v2`"), "{error}");
+        assert!(error.contains("format `miumiu-runtime-v6`"), "{error}");
         assert!(error.contains(RESET_COMMAND), "{error}");
 
         // A daemon holding a store blocks the reset and changes nothing.

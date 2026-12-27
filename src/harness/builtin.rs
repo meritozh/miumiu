@@ -168,7 +168,7 @@ impl HarnessDriver for BuiltinDriver {
             // Personal memories go only where this turn's model may take
             // session content: a profile can pin one on another provider.
             let pinned = selected.profile.as_ref().and_then(|p| p.model.as_ref());
-            let personal = self.models.agent_route_trusted(false, pinned);
+            let personal = self.models.agent_route_trusted(pinned);
             let query = crate::llm::types::content_parts_text(req.canonical);
             if let Some(memories) = req.context.coordinator.memory_prefix(&query, personal).await? {
                 prefixes.push(ChatContentPart::text(memories));

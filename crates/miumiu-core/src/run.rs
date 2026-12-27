@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{FeatureSnapshot, TopicId, WorkBinding};
+use crate::{FeatureSnapshot, TopicId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -8,7 +8,6 @@ pub enum RunKind {
     Chat,
     Subagent,
     Task,
-    Work,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +34,6 @@ pub struct RunContext {
     pub feature_digest: String,
     pub attempt: u32,
     pub kind: RunKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work: Option<WorkBinding>,
 }
 
 impl RunContext {
@@ -47,7 +44,6 @@ impl RunContext {
         parent_run_id: Option<String>,
         kind: RunKind,
         features: &FeatureSnapshot,
-        work: Option<WorkBinding>,
     ) -> Self {
         Self {
             run_id,
@@ -60,7 +56,6 @@ impl RunContext {
             feature_digest: features.digest.clone(),
             attempt: 1,
             kind,
-            work,
         }
     }
 
@@ -72,7 +67,6 @@ impl RunContext {
             None,
             kind,
             features,
-            None,
         )
     }
 
@@ -92,7 +86,6 @@ impl RunContext {
             None,
             RunKind::Task,
             features,
-            None,
         )
     }
 
@@ -104,13 +97,10 @@ impl RunContext {
             Some(self.run_id.clone()),
             kind,
             features,
-            self.work,
         )
     }
 
-    /// The run `run_id` of an agent call this run makes in the call's own
-    /// session: a subagent run under this one, on no topic and outside any
-    /// Work.
+    /// A subagent runs under its caller in a separate session with no topic.
     pub fn in_child_session(
         &self,
         session_id: impl Into<String>,
@@ -124,7 +114,6 @@ impl RunContext {
             Some(self.run_id.clone()),
             RunKind::Subagent,
             features,
-            None,
         )
     }
 
@@ -165,9 +154,9 @@ mod tests {
     /// memory kinds nothing produced are gone.
     #[test]
     fn run_kinds_keep_their_persisted_names() {
-        let kinds = [RunKind::Chat, RunKind::Subagent, RunKind::Task, RunKind::Work];
-        assert_eq!(serde_json::to_value(kinds).unwrap(), serde_json::json!(["chat", "subagent", "task", "work"]));
-        for gone in ["workflow", "memory"] {
+        let kinds = [RunKind::Chat, RunKind::Subagent, RunKind::Task];
+        assert_eq!(serde_json::to_value(kinds).unwrap(), serde_json::json!(["chat", "subagent", "task"]));
+        for gone in ["workflow", "memory", "work"] {
             assert!(serde_json::from_value::<RunKind>(serde_json::json!(gone)).is_err(), "{gone}");
         }
     }

@@ -29,22 +29,11 @@ use crate::tools::registry::ToolRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlledStop {
-    Reported,
     Cancelled,
     Stalled,
     IterationLimit,
     TokenBudget,
     Deadline,
-}
-
-impl From<crate::runtime::execution::ExecutionStop> for ControlledStop {
-    fn from(stop: crate::runtime::execution::ExecutionStop) -> Self {
-        match stop {
-            crate::runtime::execution::ExecutionStop::Reported => Self::Reported,
-            crate::runtime::execution::ExecutionStop::Budget => Self::TokenBudget,
-            _ => Self::Cancelled,
-        }
-    }
 }
 
 enum Response {
@@ -91,7 +80,6 @@ impl Response {
 impl ControlledStop {
     pub(crate) fn stop_reason(self) -> Option<StopReason> {
         match self {
-            Self::Reported => Some(StopReason::Stop),
             Self::IterationLimit => Some(StopReason::IterationLimit),
             Self::TokenBudget => Some(StopReason::TokenBudget),
             Self::Deadline => Some(StopReason::Deadline),
@@ -101,7 +89,6 @@ impl ControlledStop {
 
     pub(crate) fn message(self) -> &'static str {
         match self {
-            Self::Reported => "execution report submitted",
             Self::Cancelled => "aborted by caller",
             Self::Stalled => "agent loop stalled on repetitive tool calls",
             Self::IterationLimit => "model iteration budget exhausted",
@@ -120,7 +107,6 @@ impl std::fmt::Display for ControlledStop {
 impl std::error::Error for ControlledStop {}
 
 pub(crate) struct AgentRunControl {
-    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
     budget: AgentRunBudget,
     started_at: tokio::time::Instant,
     model_iterations: AtomicUsize,
@@ -152,7 +138,6 @@ impl std::fmt::Debug for AgentRunControl {
 impl AgentRunControl {
     pub(crate) fn new(budget: AgentRunBudget) -> Self {
         Self {
-            execution: None,
             budget,
             started_at: tokio::time::Instant::now(),
             model_iterations: AtomicUsize::new(0),
@@ -162,45 +147,12 @@ impl AgentRunControl {
         }
     }
 
-    pub(crate) fn with_execution(
-        budget: AgentRunBudget,
-        execution: Option<crate::runtime::execution::ExecutionHandle>,
-    ) -> Self {
-        let mut control = Self::new(budget);
-        control.execution = execution;
-        control
-    }
-
-    pub(crate) async fn admit_model(
-        &self,
-        kind: crate::runtime::execution::ModelCallKind,
-        input: u64,
-        output: u64,
-        request_id: Option<String>,
-    ) -> anyhow::Result<Option<crate::runtime::execution::ModelPermit>> {
-        let Some(execution) = &self.execution else {
-            return Ok(None);
-        };
-        let permit = match request_id {
-            Some(id) => execution.reserve_call(id, kind, input, output).await?,
-            None => {
-                execution
-                    .model_call(self.model_iterations(), kind, input, output)
-                    .await?
-            }
-        };
-        Ok(Some(permit))
-    }
-
     /// Check a model boundary without consuming an iteration. Checkpoint
     /// generation uses the same policy as ordinary task completions.
     pub(crate) fn check_before_completion(
         &self,
         aborted: bool,
     ) -> std::result::Result<(), ControlledStop> {
-        if let Some(stop) = self.execution.as_ref().and_then(|e| e.stopped()) {
-            return Err(self.stop(stop.into()));
-        }
         if let Some(stop) = self.external_stop(aborted) {
             return Err(stop);
         }
@@ -407,9 +359,6 @@ where
             if let Some(reason) = control.external_stop(aborted.load(Ordering::SeqCst)) {
                 break reason;
             }
-            if let Some(reason) = control.execution.as_ref().and_then(|e| e.stopped()) {
-                break control.stop(reason.into());
-            }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     };
@@ -523,36 +472,6 @@ impl AgentRunParams {
         serde_json::to_writer(&mut scope, &(epoch, root, &run.profile_id, run.profile_revision, &run.feature_digest))?;
         Ok(Some(*scope.finalize().as_bytes()))
     }
-
-    pub(crate) fn validate_execution(&self) -> anyhow::Result<()> {
-        match (&self.control.execution, &self.run_context) {
-            (Some(execution), Some(run)) => {
-                execution.validate_run(run)?;
-                anyhow::ensure!(
-                    self.feature_scope == execution.scope()
-                        && self.feature_snapshot.as_ref() == execution.features().as_ref(),
-                    "model request uses another execution scope"
-                );
-                let context = self.context.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("work model request requires durable context")
-                })?;
-                execution.validate_identity(&context.run)?;
-            }
-            (None, run)
-                if !run.as_ref().is_some_and(|r| {
-                    r.kind == crate::runtime::run::RunKind::Work || r.work.is_some()
-                }) =>
-            {
-                anyhow::ensure!(
-                    !self.context.as_ref().is_some_and(|c| c.run.work.is_some()
-                        || c.run.kind == crate::runtime::run::RunKind::Work),
-                    "work context lacks authority"
-                );
-            }
-            _ => anyhow::bail!("work model request lacks its owning authority"),
-        }
-        Ok(())
-    }
 }
 
 /// What the agent loop produced for one turn.
@@ -577,7 +496,6 @@ pub(crate) async fn run_agent_turn(
     model: Arc<dyn ModelClient>,
     params: AgentRunParams,
 ) -> Result<AgentRunOutput> {
-    params.validate_execution()?;
     let guard = params.replay_guard.clone();
     BoundTurn::run(model, params).await.map_err(|error| {
         if guard.load(Ordering::SeqCst) {
@@ -717,19 +635,6 @@ impl BoundTurn {
         )
         .await?;
         cursor.history.push(ModelMessage::User { content: results });
-        let reported = self
-            .params
-            .control
-            .execution
-            .as_ref()
-            .and_then(|e| e.stopped())
-            == Some(crate::runtime::execution::ExecutionStop::Reported);
-        if reported {
-            return cursor
-                .finish(&self.params, ControlledStop::Reported)
-                .await
-                .map(TurnState::Finished);
-        }
         Ok(TurnState::Model(cursor))
     }
 
@@ -783,9 +688,7 @@ impl BoundTurn {
             } else {
                 None
             };
-            let snapshot = if let Some(execution) = &params.control.execution {
-                params.registry.execution_snapshot(execution)
-            } else if let Some(handle) = params.context.as_ref().and_then(|c| c.user_turn()) {
+            let snapshot = if let Some(handle) = params.context.as_ref().and_then(|c| c.user_turn()) {
                 params.registry.snapshot_for_user(
                     params.feature_scope,
                     &params.feature_snapshot,
@@ -868,7 +771,7 @@ impl BoundTurn {
         };
         cursor.epoch_iterations += 1;
         // Even a persisted message start blocks whole-run retry/fallback.
-        if params.context.is_some() || params.control.execution.is_some() {
+        if params.context.is_some() {
             params.replay_guard.store(true, Ordering::SeqCst);
         }
         if !params
@@ -897,11 +800,7 @@ impl BoundTurn {
             .map_or(params.model_output_limit as u64, |b| b.output_tokens as u64);
         // A coordinated attempt promises a pre-dispatch upper bound. Standalone
         // Agent callers retain their established stop-at-reported-usage budget.
-        let governed = params.control.execution.is_some()
-            || params
-                .context
-                .as_ref()
-                .is_some_and(|c| c.native_attempt().is_some());
+        let governed = params.context.as_ref().is_some_and(|c| c.native_attempt().is_some());
         let output_bound = if governed {
             match params.control.output_bound(estimated_input, output_bound) {
                 Ok(bound) => bound,
@@ -909,16 +808,6 @@ impl BoundTurn {
             }
         } else {
             output_bound
-        };
-        let kind = if params
-            .control
-            .execution
-            .as_ref()
-            .is_some_and(|h| h.run().kind == crate::runtime::run::RunKind::Subagent)
-        {
-            crate::runtime::execution::ModelCallKind::Delegate
-        } else {
-            crate::runtime::execution::ModelCallKind::Task
         };
         let mut obs = ObsGuard {
             inner: match (&params.context, budget) {
@@ -960,7 +849,7 @@ impl BoundTurn {
                 FrozenStep::capture(
                     ctx,
                     params.binding.as_ref(),
-                    kind,
+                    crate::runtime::execution::ModelCallKind::Task,
                     turn,
                     &request,
                     estimated_input,
@@ -971,20 +860,8 @@ impl BoundTurn {
             None => None,
         };
         let mut ordinal = 1;
-        let (response, meaningful, permit, request_receipt) = loop {
-            let permit = params
-                .control
-                .admit_model(
-                    kind,
-                    estimated_input,
-                    output_bound,
-                    frozen.as_ref().map(|f| f.id(ordinal)),
-                )
-                .await?;
-            let prepared = async {
-                let Some((frozen, ctx)) = frozen.as_ref().zip(params.context.as_ref()) else {
-                    return Ok(None);
-                };
+        let (response, meaningful, request_receipt) = loop {
+            let receipt = if let Some((frozen, ctx)) = frozen.as_ref().zip(params.context.as_ref()) {
                 let claims = if ordinal == 1 {
                     ctx.take_step_input_mutations()?
                 } else {
@@ -996,18 +873,9 @@ impl BoundTurn {
                 }
                 ctx.start_model_draft(turn, frozen.id(ordinal)).await?;
                 let _ = params.events.send(AgentEvent::TurnStart { turn });
-                anyhow::Ok(Some(receipt))
-            }
-            .await;
-            let receipt = match prepared {
-                Ok(receipt) => receipt,
-                Err(error) => {
-                    // Nothing was sent: the reservation costs nothing.
-                    if let Some(permit) = permit {
-                        permit.release().await?;
-                    }
-                    return Err(error);
-                }
+                Some(receipt)
+            } else {
+                None
             };
             let dispatched = request::stream_response(
                 model.as_ref(),
@@ -1018,7 +886,7 @@ impl BoundTurn {
             )
             .await;
             match dispatched {
-                Ok((response, meaningful)) => break (response, meaningful, permit, receipt),
+                Ok((response, meaningful)) => break (response, meaningful, receipt),
                 Err(request::StreamFailure::Persistence(error)) => return Err(error),
                 Err(request::StreamFailure::Provider(stage, error)) => {
                     let error: anyhow::Error = error.into();
@@ -1031,9 +899,6 @@ impl BoundTurn {
                         if let Some(ctx) = &params.context {
                             ctx.interrupt_draft().await?;
                         }
-                    }
-                    if let Some(permit) = permit {
-                        permit.settle(None).await?;
                     }
                     // A retry owns a new draft on the frozen request. No
                     // committed response, tool batch or whole run is replayed.
@@ -1064,10 +929,6 @@ impl BoundTurn {
                     return Err(error);
                 }
                 Err(request::StreamFailure::Stopped(stop)) => {
-                    // The request may have been sent and partly answered: its usage is unknown.
-                    if let Some(permit) = permit {
-                        permit.settle(None).await?;
-                    }
                     if let Some(ctx) = params.context.as_ref().filter(|_| frozen.is_some()) {
                         ctx.interrupt_draft().await?;
                     }
@@ -1082,9 +943,6 @@ impl BoundTurn {
             .as_ref()
             .and(actual_usage.as_ref())
             .and_then(|usage| serde_json::to_value(usage).ok());
-        if let Some(permit) = permit {
-            permit.settle(actual_usage.clone()).await?;
-        }
         let reported_usage = actual_usage.clone();
         if let Some(tokens) = actual_usage {
             cursor.last_output_tokens = tokens.output_tokens;
@@ -1262,7 +1120,7 @@ async fn emit_progress(params: &AgentRunParams, epoch: u64, compacted_messages: 
 fn dispatch_status(stop: ControlledStop) -> crate::runtime::context::working::DispatchStatus {
     use crate::runtime::context::working::DispatchStatus;
     match stop {
-        ControlledStop::Reported | ControlledStop::Cancelled => DispatchStatus::Cancelled,
+        ControlledStop::Cancelled => DispatchStatus::Cancelled,
         ControlledStop::Deadline | ControlledStop::TokenBudget | ControlledStop::IterationLimit => {
             DispatchStatus::BudgetExceeded
         }

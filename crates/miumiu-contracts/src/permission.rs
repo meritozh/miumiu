@@ -54,8 +54,7 @@ impl Default for EffectiveMode {
     }
 }
 
-/// What one call asks for: chat input, Work specs, delegate and graph agent
-/// nodes. Each field left out takes the caller's default.
+/// Chat and delegate selections inherit the caller's defaults for omitted fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallSelection {

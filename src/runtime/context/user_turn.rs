@@ -83,8 +83,7 @@ impl UserTurnHandle {
                 && run.session_id == self.run.session_id
                 && run.feature_digest == self.run.feature_digest
                 && run.kind == RunKind::Chat
-                && run.parent_run_id.is_none()
-                && run.work.is_none(),
+                && run.parent_run_id.is_none(),
             "human turn scope mismatch"
         );
         let coordinator = self.coordinator.upgrade().ok_or_else(|| anyhow::anyhow!("context closed"))?;

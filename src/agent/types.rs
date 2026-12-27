@@ -5,7 +5,6 @@ pub use miumiu_contracts::llm::{AgentTool, TokenUsage};
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
-    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
     pub system_prompt: String,
     pub run_budget: AgentRunBudget,
     /// Process-local feature scope used to resolve this agent's capabilities.
@@ -22,7 +21,6 @@ pub use miumiu_contracts::llm::AgentRunBudget;
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            execution: None,
             system_prompt: String::new(),
             run_budget: AgentRunBudget::default(),
             feature_scope: crate::features::FeatureScopeId::GLOBAL,

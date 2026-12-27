@@ -12,7 +12,7 @@ use miumiu_contracts::model::ModelError;
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
 /// A stream that delivers no bytes for this long is treated as stalled. Providers send
 /// keep-alive events well within it; without a bound a hung connection would block a
-/// background run (Work, delegate) until its deadline, or forever without one.
+/// delegated run until its deadline, or forever without one.
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

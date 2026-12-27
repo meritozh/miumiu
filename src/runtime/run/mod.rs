@@ -66,15 +66,7 @@ impl RunEngine {
     }
 
     pub async fn begin(&self, context: RunContext) -> anyhow::Result<RunGuard> {
-        anyhow::ensure!(
-            context.work.is_none() && context.kind != RunKind::Work,
-            "work runs require a durable reservation and execution authority"
-        );
         self.store.claim_chat_session(&context.session_id)?;
-        anyhow::ensure!(
-            self.get_run(&context.run_id)?.is_none_or(|r| r.work.is_none()),
-            "ordinary run cannot replace a work run"
-        );
         let record = initial_record(&context);
         self.put_run(&record)?;
         Ok(RunGuard {
@@ -93,10 +85,7 @@ impl RunEngine {
     /// begun and gets `None`, its record left as the call that began it
     /// keeps it.
     pub async fn begin_child(&self, context: RunContext) -> anyhow::Result<Option<RunGuard>> {
-        anyhow::ensure!(
-            context.work.is_none() && context.kind == RunKind::Subagent,
-            "a child run is a subagent run outside any Work"
-        );
+        anyhow::ensure!(context.kind == RunKind::Subagent, "a child run must be a subagent run");
         let child = self
             .store
             .child_of(&context.session_id)?
@@ -416,7 +405,6 @@ fn initial_record(context: &RunContext) -> RunRecord {
         topic_id: context.topic_id,
         parent_run_id: context.parent_run_id.clone(),
         kind: context.kind,
-        work: context.work,
         profile_id: context.profile_id.clone(),
         profile_revision: context.profile_revision,
         feature_digest: context.feature_digest.clone(),

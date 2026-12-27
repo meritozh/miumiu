@@ -245,14 +245,6 @@ impl Agent {
         let model_user_message = ChatMessage::UserParts(model_parts);
         let canonical_user_message = ChatMessage::UserParts(input.canonical_parts);
 
-        match (&self.config.execution, &run_context) {
-            (Some(execution), Some(run)) => execution.validate_run(run)?,
-            (None, run)
-                if !run.as_ref().is_some_and(|r| {
-                    r.work.is_some() || r.kind == crate::runtime::run::RunKind::Work
-                }) => {}
-            _ => anyhow::bail!("work execution requires its owning authority"),
-        }
         let convert_msg = |msg: &ChatMessage| match ModelMessage::from_chat_message(msg) {
             Ok(message) => Ok(message),
             Err(error) => {
@@ -274,9 +266,6 @@ impl Agent {
 
         let system_prompt = &self.config.system_prompt;
         let model_prompt_value = serde_json::to_value(&prompt)?;
-        let child = run_context.as_ref().is_some_and(|run| {
-            run.work.is_some() && run.kind == crate::runtime::run::RunKind::Subagent
-        });
         let budget = match context.as_ref().and_then(|ctx| ctx.native_attempt()) {
             Some(attempt) => attempt.grant.remaining_budget()?,
             None => self.config.run_budget.clone(),
@@ -290,10 +279,7 @@ impl Agent {
             prompt,
             canonical_prompt: canonical_prompt.clone(),
             registry: self.registry.clone(),
-            control: Arc::new(AgentRunControl::with_execution(
-                budget,
-                self.config.execution.clone(),
-            )),
+            control: Arc::new(AgentRunControl::new(budget)),
             max_context_messages: MAX_CONTEXT_MESSAGES,
             aborted: turn.aborted.clone(),
             events: turn.event_sender.clone(),
@@ -326,9 +312,6 @@ impl Agent {
                     }
                 }
                 let incomplete = match output.stop_reason {
-                    ref reason if child && *reason != crate::llm::types::StopReason::Stop => {
-                        Some("delegate ended without a complete response")
-                    }
                     crate::llm::types::StopReason::ToolCalls => Some("iteration limit reached"),
                     crate::llm::types::StopReason::IterationLimit => {
                         Some("model iteration budget exhausted")

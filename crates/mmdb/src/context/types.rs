@@ -132,12 +132,8 @@ pub struct MessageState {
 pub enum TurnKind {
     /// A human message to a root chat run.
     Chat,
-    /// A model turn the harness started for a child run, such as a graph agent node.
+    /// A child run's model turn.
     Agent,
-    /// The execution input of a Work round.
-    Work,
-    /// A task a Work round delegated to its child run.
-    Delegated,
     /// A direct tool invocation outside any model turn.
     Tool,
     /// A change to how the session is viewed: clearing it or a turn's disposition.

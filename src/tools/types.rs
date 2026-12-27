@@ -21,8 +21,6 @@ pub struct ToolInvocationContext {
     pub(crate) attempt_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[serde(skip)]
     pub(crate) user_turn: Option<crate::runtime::context::UserTurnHandle>,
-    #[serde(skip)]
-    pub(crate) execution: Option<crate::runtime::execution::ExecutionHandle>,
     /// The harness attempt that dispatched the call, if one did.
     #[serde(skip)]
     pub(crate) attempt: Option<crate::harness::native::DispatchAttempt>,
@@ -66,7 +64,6 @@ impl ToolInvocationContext {
         Self {
             feature_scope: scope,
             attempt_abort: None,
-            execution: None,
             attempt: None,
             call_record: None,
             run_control: None,
@@ -99,14 +96,6 @@ impl ToolInvocationContext {
         self
     }
 
-    pub(crate) fn with_execution(
-        mut self,
-        execution: Option<crate::runtime::execution::ExecutionHandle>,
-    ) -> Self {
-        self.execution = execution;
-        self
-    }
-
     pub fn with_invocation_id(mut self, id: impl Into<String>) -> Self {
         self.invocation_id = Some(id.into());
         self
@@ -121,10 +110,6 @@ impl ToolInvocationContext {
         self.attempt_abort
             .as_ref()
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))
-            || self
-                .execution
-                .as_ref()
-                .is_some_and(|lease| lease.stopped().is_some())
     }
 
     pub fn run_id(&self) -> Option<&str> {

@@ -743,7 +743,7 @@ fn a_session_holds_one_open_turn_at_a_time_and_recovery_lists_them_across_sessio
     // While one run's turn is open, no other run opens one in the session,
     // not even a child of the open turn's run; the refused open leaves no turn.
     let busy = TurnViolation::SessionBusy { open_run: "first".into() };
-    assert_eq!(violation(write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work)))), busy);
+    assert_eq!(violation(write(&second, turn_record("second:tool", HistoryKind::Notice, open(TurnKind::Tool)))), busy);
     assert_eq!(violation(write(&agent, turn_record("agent:user", HistoryKind::UserMessage, open(TurnKind::Agent)))), busy);
     assert!(second.turn("turns", "second").unwrap().is_none());
     // The open turn's own run still hears that it is open, before the session is busy.
@@ -752,7 +752,7 @@ fn a_session_holds_one_open_turn_at_a_time_and_recovery_lists_them_across_sessio
     write(&second, turn_record("second:notice", HistoryKind::Notice, TurnMark::once(TurnKind::Notice))).unwrap();
     write(&first, turn_record("first:step", HistoryKind::Notice, TurnMark::Continue)).unwrap();
     // Other sessions open turns of their own meanwhile.
-    write(&second, in_session("elsewhere", turn_record("second:elsewhere", HistoryKind::Notice, open(TurnKind::Work)))).unwrap();
+    write(&second, in_session("elsewhere", turn_record("second:elsewhere", HistoryKind::Notice, open(TurnKind::Tool)))).unwrap();
     write(&agent, in_session("third", turn_record("agent:third", HistoryKind::UserMessage, open(TurnKind::Agent)))).unwrap();
 
     let runs = |session: &str| -> Vec<_> {
@@ -772,7 +772,7 @@ fn a_session_holds_one_open_turn_at_a_time_and_recovery_lists_them_across_sessio
 
     // Once the open turn closes, the next run opens its turn there.
     write(&first, turn_record("first:close", HistoryKind::Notice, close(TurnStatus::Interrupted))).unwrap();
-    write(&second, turn_record("second:work", HistoryKind::Notice, open(TurnKind::Work))).unwrap();
+    write(&second, turn_record("second:tool", HistoryKind::Notice, open(TurnKind::Tool))).unwrap();
     assert!(matches!(first.turn("turns", "first").unwrap(), Some(TurnState::Closed(_))));
     assert!(matches!(first.turn("turns", "second").unwrap(), Some(TurnState::Open(_))));
     assert!(first.turn("turns", "never").unwrap().is_none());

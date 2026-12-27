@@ -107,14 +107,10 @@ pub struct ToolSetSnapshot {
     generation: u64,
     feature_digest: String,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
-    execution: Option<crate::runtime::execution::ExecutionHandle>,
     user_turn: Option<crate::runtime::context::UserTurnHandle>,
 }
 
 impl ToolSetSnapshot {
-    pub(crate) fn execution(&self) -> Option<&crate::runtime::execution::ExecutionHandle> {
-        self.execution.as_ref()
-    }
     pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
         Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
     }
@@ -186,8 +182,7 @@ impl ToolSetSnapshot {
                     if expected.message_id() == actual.message_id()
                         && expected.run().run_id == actual.run().run_id
                         && context.tool_snapshot().is_none()
-                        && context.graph.is_none()
-                        && context.execution.is_none() =>
+                        && context.graph.is_none() =>
                 {
                     actual.validate(self.scope, context.run.as_ref()).await
                 }
@@ -198,24 +193,6 @@ impl ToolSetSnapshot {
             if let Err(error) = authorization {
                 return ToolResult::rejected(error.to_string());
             }
-        }
-        let admission = match (&self.execution, &context.execution, &context.run) {
-            (Some(expected), Some(actual), Some(run)) if expected.same_authority(actual) => {
-                expected.admit_tool(run, tool_name, input).await
-            }
-            (None, None, run)
-                if !run.as_ref().is_some_and(|run| {
-                    run.work.is_some() || run.kind == crate::runtime::run::RunKind::Work
-                }) =>
-            {
-                Ok(())
-            }
-            _ => Err(anyhow::anyhow!(
-                "work tool dispatch requires its owning execution authority"
-            )),
-        };
-        if let Err(error) = admission {
-            return ToolResult::rejected(error.to_string());
         }
         if context.stopped() {
             return ToolResult::rejected("attempt cancelled before dispatch");
@@ -243,34 +220,6 @@ impl ToolRegistry {
             .checked_add(1)
             .expect("feature scope space exhausted");
         FeatureScopeId::new(state.next_scope)
-    }
-
-    pub(crate) fn execution_snapshot(
-        &self,
-        execution: &crate::runtime::execution::ExecutionHandle,
-    ) -> ToolSetSnapshot {
-        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
-        let tools = state
-            .tools
-            .iter()
-            .filter(|((scope, name), entry)| {
-                *scope == execution.scope()
-                    && !entry.tool.handler.requires_user_turn()
-                    && execution.permits_tool(name)
-                    && execution
-                        .features()
-                        .contains_feature_id(entry.tool.feature.as_str())
-            })
-            .map(|((_, name), entry)| (name.clone(), entry.clone()))
-            .collect();
-        ToolSetSnapshot {
-            scope: execution.scope(),
-            generation: state.next_generation,
-            feature_digest: execution.features().digest.clone(),
-            tools: Arc::new(tools),
-            execution: Some(execution.clone()),
-            user_turn: None,
-        }
     }
 
     pub fn register_scoped(
@@ -436,7 +385,6 @@ impl ToolRegistry {
             generation: state.next_generation,
             feature_digest: features.digest.clone(),
             tools: Arc::new(tools),
-            execution: None,
             user_turn: user_turn.cloned(),
         }
     }

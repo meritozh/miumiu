@@ -120,42 +120,6 @@ impl LlmRouter {
         complete_chat(connect, &route, &key, request).await
     }
 
-    /// One admitted request, one provider attempt. A lost reply leaves usage
-    /// unknown and cannot be retried through an unmetered fallback route.
-    pub(crate) async fn work_chat(
-        &self,
-        lease: &crate::runtime::execution::ExecutionHandle,
-        kind: crate::runtime::execution::ModelCallKind,
-        id: String,
-        request: ChatRequest,
-    ) -> anyhow::Result<AssistantMessage> {
-        let max = request
-            .max_tokens
-            .ok_or_else(|| anyhow::anyhow!("bounded work output required"))?;
-        let (routed, key) = require_keyed_route(&self.registry, request.task_type)?;
-        let connect = self
-            .providers
-            .get(&routed.provider.id)
-            .ok_or_else(|| anyhow::anyhow!("missing work model adapter"))?;
-        let permit = lease
-            .reserve_call(
-                id,
-                kind,
-                serde_json::to_vec(&request)?.len() as u64,
-                u64::from(max),
-            )
-            .await?;
-        let response = tokio::select! {
-            biased;
-            reply=complete_chat(connect,&routed,&key,request)=>reply,
-            stopped=lease.stopped_signal()=>Err(stopped.into()),
-        };
-        permit
-            .settle(response.as_ref().ok().and_then(|r| r.usage.clone()))
-            .await?;
-        response
-    }
-
     pub fn new(
         registry: Arc<Registry>,
         providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
@@ -172,18 +136,15 @@ impl LlmRouter {
         &self.registry
     }
 
-    /// Whether an agent turn routes through providers allowed to receive
-    /// session content. The turn takes the route `run_current_route` does: the
-    /// model its harness profile `pinned`, else its task's route, a governed
-    /// execution's (Work) or chat's.
+    /// Whether the profile's pinned model or the default chat route is
+    /// trusted to receive personal memories.
     pub(crate) fn agent_route_trusted(
         &self,
-        governed: bool,
         pinned: Option<&miumiu_contracts::harness::ModelBinding>,
     ) -> bool {
         match pinned {
             Some(binding) => self.registry.chain_trusted(&binding.route()),
-            None => self.registry.route_trusted(agent_task(governed)),
+            None => self.registry.route_trusted(TaskType::Chat),
         }
     }
 
@@ -224,16 +185,6 @@ pub(crate) fn is_transient_error(err: &anyhow::Error) -> bool {
 pub trait LlmRouterTrait: Send + Sync {
     async fn chat(&self, request: ChatRequest) -> anyhow::Result<AssistantMessage>;
     async fn run_agent(&self, params: AgentRunParams) -> anyhow::Result<AgentRunOutput>;
-}
-
-/// The task an agent turn routes on: a governed execution (Work) on `General`,
-/// everything else on `Chat`.
-fn agent_task(governed: bool) -> TaskType {
-    if governed {
-        TaskType::General
-    } else {
-        TaskType::Chat
-    }
 }
 
 // ── Route resolution helpers ──────────────────────────────────────────
@@ -431,8 +382,7 @@ impl LlmRouter {
         &self,
         params: AgentRunParams,
     ) -> anyhow::Result<AgentRunOutput> {
-        params.validate_execution()?;
-        let task = agent_task(params.control.execution.is_some());
+        let task = TaskType::Chat;
 
         // Resolve primary route.
         let profile_model = params
