@@ -2,6 +2,7 @@
 //! mailbox. A worker drives a turn through typed requests to that mailbox.
 mod children;
 mod control;
+use super::compaction::{self, Generation};
 use super::supervisor::SessionTasks;
 use super::{builtin, store::Reader, Committer, Drivers, Error, Result};
 use super::{history, PreviewDigest, PurgeReport};
@@ -11,7 +12,7 @@ use miumiu_core::{
         Submission, Supplied, TurnState, WhenBusy,
     },
     entry::{Answer, Ask, Entry, ModelItem, Outcome, Part, Resolution},
-    render::{render, RequestPlan},
+    render::render,
     session::{
         AgentRef, CallId, Digest, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId,
         Turn,
@@ -41,7 +42,7 @@ enum Action {
     Submit(Submission, Reply<Receipt>),
     Withdraw(ReceiptId, Reply<()>),
     Resolve(GateId, String, Resolution, Reply<()>),
-    Generate(Turn, Reply<RequestPlan>),
+    Generate(Turn, bool, Reply<Generation>),
     Dispatch(Turn, CallId, Reply<Next>),
     Observed(Observation, Reply<()>),
 }
@@ -97,8 +98,9 @@ impl Mailbox {
             .await
     }
 
-    pub async fn generate(&self, turn: Turn) -> Result<RequestPlan> {
-        self.request(|reply| Action::Generate(turn, reply)).await
+    pub async fn generate(&self, turn: Turn, maintain: bool) -> Result<Generation> {
+        self.request(|reply| Action::Generate(turn, maintain, reply))
+            .await
     }
 
     pub async fn dispatch(&self, turn: Turn, call: CallId) -> Result<Next> {
@@ -225,9 +227,9 @@ impl Tree {
                             .map(drop),
                     );
                 }
-                Action::Generate(turn, reply) => {
+                Action::Generate(turn, maintain, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();
-                    let _ = reply.send(s.generate(turn).await);
+                    let _ = reply.send(s.generate(turn, maintain).await);
                 }
                 Action::Dispatch(turn, call, reply) => {
                     let _ = reply.send(self.dispatch(id, turn, call).await);
@@ -289,7 +291,7 @@ impl Action {
             | Self::Observed(_, tx) => {
                 let _ = tx.send(Err(error));
             }
-            Self::Generate(_, tx) => {
+            Self::Generate(_, _, tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Dispatch(_, _, tx) => {
@@ -395,7 +397,27 @@ impl Session {
     async fn observed(&mut self, mut obs: Observation) -> Result<()> {
         self.reconcile_stop(&mut obs);
         let finished = matches!(obs.event, Event::Finish(..));
+        let checkpoint = matches!(obs.event, Event::Compact(_));
         self.apply(Command::Observed(obs)).await?;
+        if checkpoint {
+            let expected = self
+                .view
+                .window
+                .last()
+                .expect("committed checkpoint")
+                .clone();
+            let id = self.head.spec().id;
+            self.reader
+                .read(move |db| {
+                    if db.records(id, expected.seq - 1).next().transpose()? != Some(expected) {
+                        return Err(
+                            mmdb::StoreError::Corrupt("checkpoint readback mismatch").into()
+                        );
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
         if !finished {
             return Ok(());
         }
@@ -408,7 +430,7 @@ impl Session {
         Ok(())
     }
 
-    async fn generate(&mut self, turn: Turn) -> Result<RequestPlan> {
+    async fn generate(&mut self, turn: Turn, maintain: bool) -> Result<Generation> {
         if self.view.active().map(|t| t.id) != Some(turn) {
             return Err(Rejection::Stale.into());
         }
@@ -426,7 +448,14 @@ impl Session {
             event: Event::ReserveModel { metered: true },
         })
         .await?;
-        Ok(render(&self.head, &self.view.window))
+        let plan = render(&self.head, &self.view.window);
+        let remaining = self.view.active().ok_or(Rejection::NotRunning)?.budget;
+        compaction::prepare(
+            plan,
+            &self.view,
+            self.drivers.input_tokens,
+            maintain && remaining.calls != Some(0),
+        )
     }
 
     fn proposal(&self, turn: Turn, call: CallId) -> Result<builtin::Dispatch> {

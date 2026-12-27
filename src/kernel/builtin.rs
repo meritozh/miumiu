@@ -1,6 +1,7 @@
 //! A supervised turn worker. All mutations (including model reservations)
 //! go back through the tree. Only completed model items enter the prompt.
 use super::{
+    compaction::{Generation, Job},
     ports::{Invocation, ToolOffer},
     store::Reader,
     tree::{Mailbox, Next},
@@ -63,7 +64,17 @@ impl Worker {
 
     async fn run_steps(&self, usage: &mut Option<Usage>) -> Result<()> {
         loop {
-            let plan = self.mailbox.generate(self.turn).await?;
+            let plan = match self.mailbox.generate(self.turn, true).await? {
+                Generation::Reply(plan) => plan,
+                Generation::Summarize(job) => {
+                    self.maintain(job, usage).await?;
+                    let Generation::Reply(plan) = self.mailbox.generate(self.turn, false).await?
+                    else {
+                        return Err(Rejection::InvalidCompaction.into());
+                    };
+                    plan
+                }
+            };
             let request = model_request(plan, &self.head.spec().model, &self.reader).await?;
             let response = tokio::select! {
                 biased;
@@ -86,6 +97,39 @@ impl Worker {
                 self.tool(call, usage).await?;
             }
         }
+    }
+
+    async fn maintain(&self, job: Job, usage: &mut Option<Usage>) -> Result<()> {
+        let mut request = model_request(job.request, &self.head.spec().model, &self.reader).await?;
+        request.max_tokens = Some(job.max_tokens as u64);
+        request.cache_scope = None;
+        let response = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err(Error::Stopped),
+            response = AssertUnwindSafe(self.drivers.model.complete(request)).catch_unwind() => response,
+        };
+        let (proposal, spent) = match response {
+            Ok(Ok(response)) => {
+                let summary = job.anchor.propose(&response);
+                (summary, model_usage(&response))
+            }
+            _ => (None, Usage::default()),
+        };
+        self.mailbox
+            .report(self.turn, Event::Maintenance(spent))
+            .await?;
+        *usage = Some(usage.map_or(spent, |prior| add(prior, spent)));
+        if let Some(proposal) = proposal {
+            match self
+                .mailbox
+                .report(self.turn, Event::Compact(proposal))
+                .await
+            {
+                Ok(()) | Err(Error::Rejected(Rejection::InvalidCompaction)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     async fn stream(&self, request: ModelRequest) -> anyhow::Result<ModelResponse> {
@@ -304,9 +348,10 @@ fn add(a: Usage, b: Usage) -> Usage {
     }
 }
 
-fn model_event(response: ModelResponse) -> (Event, Vec<CallId>, Usage) {
-    let usage = response
+fn model_usage(response: &ModelResponse) -> Usage {
+    response
         .usage
+        .as_ref()
         .map(|u| Usage {
             input_tokens: Some(u.input_tokens),
             output_tokens: Some(u.output_tokens),
@@ -315,7 +360,11 @@ fn model_event(response: ModelResponse) -> (Event, Vec<CallId>, Usage) {
             cache_write_tokens: u.cache_write_tokens,
             reasoning_tokens: u.reasoning_tokens,
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn model_event(response: ModelResponse) -> (Event, Vec<CallId>, Usage) {
+    let usage = model_usage(&response);
     let mut calls = Vec::new();
     let items = response
         .content

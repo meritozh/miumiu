@@ -171,6 +171,8 @@ pub enum Event {
         summary: String,
         artifacts: Vec<BlobRef>,
     },
+    /// Settle a reserved maintenance call even when the summary is rejected.
+    Maintenance(Usage),
     Compact(Compaction),
     Finish(Outcome, Usage),
 }
@@ -432,6 +434,14 @@ impl Decision<'_> {
                 summary,
                 artifacts,
             } => self.child_end(call, session, outcome, summary, artifacts),
+            Event::Maintenance(usage) => {
+                if !turn.generating {
+                    return Err(Rejection::Stale);
+                }
+                turn.generating = false;
+                turn.budget.charge(usage.total_tokens);
+                Ok(())
+            }
             Event::Compact(proposal) => {
                 self.ready()?;
                 let entry = proposal

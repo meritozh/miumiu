@@ -1,6 +1,7 @@
 //! Session-tree execution on the single MMDB commit line.
 mod builtin;
 mod committer;
+mod compaction;
 mod history;
 pub mod ports;
 mod recovery;
@@ -69,6 +70,8 @@ pub struct Drivers {
     pub tools: Arc<dyn ToolHost>,
     pub model: Arc<dyn ModelClient>,
     pub clock: Arc<dyn Clock>,
+    /// Usable input window of the bound model, after reserving output space.
+    pub input_tokens: usize,
 }
 
 pub struct Kernel {
