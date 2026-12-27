@@ -8,7 +8,6 @@ pub mod control_events;
 pub mod conversation;
 pub(crate) mod desktop_layout;
 pub(crate) mod execution;
-pub mod graph;
 pub mod metrics;
 pub mod run;
 pub mod session_pool;

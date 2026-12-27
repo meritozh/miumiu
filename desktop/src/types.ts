@@ -299,9 +299,10 @@ export interface SessionFork {
 }
 
 /** What must end before a session can be purged. */
-export type PurgeBlocker =
-  | { kind: "open_turn"; run_id: string }
-  | { kind: "graph_run"; run_id: string };
+export interface PurgeBlocker {
+  kind: "open_turn";
+  run_id: string;
+}
 
 export interface SessionPurgePreview {
   sessionId: string;

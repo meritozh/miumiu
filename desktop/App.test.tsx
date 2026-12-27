@@ -806,6 +806,19 @@ test("a session that cannot be purged yet says why and offers no confirmation", 
   expect(app.shows("id:session-row-sess-1")).toBe(true);
 });
 
+test("open turns in a session and its children share one purge warning in Chinese", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    locale: "zh-CN",
+    purgeBlockers: [{ kind: "open_turn", run_id: "run-live" }, { kind: "open_turn", run_id: "run-child" }],
+  });
+  await app.press("id:purge-session-btn");
+  await app.waitFor("id:purge-blockers");
+  const warning = "这个会话还有正在进行的回复，结束后再清除。";
+  expect(app.texts().filter((text) => text === warning)).toEqual([warning]);
+  expect(app.enabled("id:purge-confirm-btn")).toBe(false);
+});
+
 test("the memories view lists every page, and adds, edits, forgets and traces memories", async () => {
   const { stubs, app } = await openApp({ needsSetup: false });
   expect(stubs.getMemoryRequests().length).toBe(0);

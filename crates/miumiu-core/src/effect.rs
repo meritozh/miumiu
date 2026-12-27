@@ -12,9 +12,3 @@ pub enum EffectClass {
     IdempotentWrite,
     NonIdempotentWrite,
 }
-
-impl EffectClass {
-    pub const fn is_write(self) -> bool {
-        matches!(self, Self::IdempotentWrite | Self::NonIdempotentWrite)
-    }
-}

@@ -1,6 +1,6 @@
 import { Overlay, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { memoryClassLabel, purgeBlockerText } from "../memoryLabels";
+import { memoryClassLabel } from "../memoryLabels";
 import { closePurgeConfirmation, confirmPurge, purgeConfirmation } from "../store";
 import type { PurgeConfirmation } from "../store";
 import { CloseIcon } from "./Icons";
@@ -61,9 +61,7 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
           <If when={p().blockers.length > 0}>
             <View testID="purge-blockers" class="gap-1 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2">
               <Text class="text-[12px] font-medium text-destructive">{t("purge.blocked")}</Text>
-              <Each of={p().blockers} key={(b) => JSON.stringify(b)}>
-                {(b) => <Text class="text-[12px] text-destructive">{purgeBlockerText(b())}</Text>}
-              </Each>
+              <Text class="text-[12px] text-destructive">{t("purge.blocker.openTurn")}</Text>
             </View>
           </If>
         </View>

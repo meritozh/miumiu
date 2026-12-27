@@ -385,7 +385,6 @@ purge:
   blocked: "Can't purge yet:"
   blocker:
     openTurn: "This session still has a reply in progress; purge it once that ends."
-    graphRun: "Workflow %{id} in this session hasn't ended yet."
   confirm: "Purge"
   confirmA11y: "Confirm purging the session"
   purging: "Purging…"

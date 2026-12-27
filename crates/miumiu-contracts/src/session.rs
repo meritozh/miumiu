@@ -607,9 +607,6 @@ pub enum PurgeBlocker {
     /// A turn is still open in the session, or in a child session of it (an
     /// agent call made in one of its turns; `run_id` is the call's run).
     OpenTurn { run_id: String },
-    /// An unfinished workflow graph run of this session (or of a child
-    /// session of it).
-    GraphRun { run_id: String },
 }
 
 /// `POST /v1/sessions/{id}/purge`.

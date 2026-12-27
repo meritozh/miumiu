@@ -7,7 +7,6 @@ pub mod daemon;
 pub mod desktop_layout;
 pub mod execution;
 pub mod extensions;
-pub mod graph;
 pub mod harness;
 pub mod llm;
 pub mod log;

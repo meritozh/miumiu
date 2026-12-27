@@ -16,7 +16,6 @@ use crate::runtime::chat_runtime::SessionRuntime;
 use crate::runtime::context::ContextCoordinator;
 #[cfg(feature = "feature-memory")]
 use crate::runtime::control_events::ControlEvents;
-use crate::runtime::graph::GraphStore;
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::runtime::topic::TopicRegistry;
@@ -33,7 +32,7 @@ pub enum PurgeRefusal {
     Busy,
     #[error("the session changed since the preview; preview it again")]
     PreviewChanged,
-    #[error("the session cannot be purged until its turns and workflows end")]
+    #[error("the session cannot be purged while it or a child session has an open turn")]
     Blocked(Vec<PurgeBlocker>),
 }
 
@@ -46,10 +45,9 @@ fn confirmation_digest(session: &str, position: u64, memories: &[MemoryView]) ->
     blake3::hash(facts.to_string().as_bytes()).to_hex().to_string()
 }
 
-/// Purge and expiry wait for open turns and unfinished workflow runs
-/// in the session and each child. A child call's turn stays open while
-/// its attempt is in doubt. The default session can end too. The next
-/// request for it gets a fresh one.
+/// Purge and expiry wait for open turns in the session and each child.
+/// A child call's turn stays open while its attempt is in doubt. The
+/// default session can end too. The next request gets a fresh one.
 pub(crate) struct SessionEndGuard {
     context: Arc<ContextCoordinator>,
     store: Arc<RuntimeStore>,
@@ -70,16 +68,8 @@ impl SessionEndGuard {
     }
 
     async fn blockers_in(&self, session: &str) -> anyhow::Result<Vec<PurgeBlocker>> {
-        let mut blockers: Vec<PurgeBlocker> = self
-            .context
-            .open_runs(session)
-            .await?
-            .into_iter()
-            .map(|run_id| PurgeBlocker::OpenTurn { run_id })
-            .collect();
-        let graphs = GraphStore::new(self.store.clone()).unfinished_runs(session)?;
-        blockers.extend(graphs.into_iter().map(|run| PurgeBlocker::GraphRun { run_id: run.run_id }));
-        Ok(blockers)
+        let runs = self.context.open_runs(session).await?;
+        Ok(runs.into_iter().map(|run_id| PurgeBlocker::OpenTurn { run_id }).collect())
     }
 }
 
@@ -162,7 +152,7 @@ impl SessionCopies {
     /// Deletes a purged session's copies: its queued inputs and the ledger's
     /// projections first (a restart would replay them into the session), then
     /// the ledger's answers, its topics, the distiller's plan and
-    /// watermark, finished workflow runs, run records and the session record.
+    /// watermark, run records and the session record.
     /// Repeating it does nothing more.
     pub(crate) fn forget(&self, session: &str) -> anyhow::Result<()> {
         let state = self.store.state();
@@ -170,7 +160,6 @@ impl SessionCopies {
         self.ledger.forget_session(session)?;
         self.topics.clear_session(session)?;
         crate::memory::distill_state::forget_session(state, session)?;
-        GraphStore::new(self.store.clone()).forget_session(session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
         self.store.forget_chat_session(session)
     }
