@@ -468,3 +468,109 @@ fn a_handoff_from_a_writing_acp_attempt_tells_the_successor_its_effects_are_unkn
         kernel.shutdown().await.unwrap();
     });
 }
+
+#[tokio::test]
+async fn widened_plan_quarantine_coexists_with_another_tree_live_and_at_recovery() {
+    for interrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let other = dir.path().join("other");
+        let cwd = dir.path().join("plan");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::create_dir(&cwd).unwrap();
+        let (drivers, agent) = peer(
+            dir.path(),
+            Script::answering([
+                Prompted::Widen("auto"),
+                Prompted::Widen("auto"),
+                answer("safe now"),
+            ]),
+        );
+        // Cut just before settlement, after the mode change is durable.
+        let store = FaultStore {
+            inner: mmdb::Store::create(&path).unwrap(),
+            fail: Box::new(move |batch| {
+                interrupt
+                    && batch.iter().flat_map(|c| c.gates.values()).any(|gate| {
+                        matches!(
+                            gate.ask,
+                            Ask::ConfirmEffect {
+                                claim: ResourceClaim::Unknown,
+                                ..
+                            }
+                        )
+                    })
+            }),
+            after_write: false,
+        };
+        let kernel = Kernel::start(store, drivers).unwrap();
+        let held = kernel.open(expert(&other)).await.unwrap();
+        kernel
+            .submit(held, input("work", WhenBusy::Reject))
+            .await
+            .unwrap();
+        ended(
+            &through_turn(&mut kernel.watch(held, None), 1).await,
+            Outcome::Interrupted,
+        );
+        let widened = kernel.open(plan(&cwd)).await.unwrap();
+        kernel
+            .submit(widened, input("plan", WhenBusy::Reject))
+            .await
+            .unwrap();
+        if interrupt {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                kernel.supervisor.root.cancelled(),
+            )
+            .await
+            .unwrap();
+        } else {
+            ended(
+                &through_turn(&mut kernel.watch(widened, None), 1).await,
+                Outcome::Interrupted,
+            );
+        }
+        let kernel = kernel.reopen(path.clone()).await.unwrap();
+        let inbox = kernel.inbox(None).next().await.unwrap();
+        assert_eq!(inbox.gates.len(), 2);
+        let gate = |id| {
+            inbox
+                .gates
+                .iter()
+                .find(|(_, row)| row.session == id)
+                .unwrap()
+                .0
+        };
+        assert_eq!(
+            kernel
+                .reader
+                .read(|db| Ok(db.claims().count()))
+                .await
+                .unwrap(),
+            2
+        );
+        kernel
+            .resolve(gate(held), "checked".into(), Resolution::Applied)
+            .await
+            .unwrap();
+        let kernel = kernel.reopen(path).await.unwrap();
+        let writer = kernel.open(expert(&cwd)).await.unwrap();
+        kernel
+            .submit(writer, input("blocked", WhenBusy::Reject))
+            .await
+            .unwrap();
+        let rows = through_turn(&mut kernel.watch(writer, None), 1).await;
+        assert!(!rows.iter().any(|r| matches!(r.entry, Entry::Intent(_))));
+        assert_eq!(agent.seen.lock().unwrap().prompts.len(), 2);
+        kernel
+            .resolve(gate(widened), "checked".into(), Resolution::Applied)
+            .await
+            .unwrap();
+        assert_eq!(
+            answers(&submit(&kernel, writer, "retry", 2).await),
+            ["safe now"]
+        );
+        kernel.shutdown().await.unwrap();
+    }
+}

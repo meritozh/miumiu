@@ -1,7 +1,7 @@
 use super::{blobs::References, *};
 use miumiu_core::{
-    decide::{ChangeSet, Receipt, ReceiptStatus, TurnRecord},
-    entry::Ask,
+    decide::{ChangeSet, PendingCall, Receipt, ReceiptStatus, TurnRecord},
+    entry::{Ask, Entry},
     session::SessionKind,
 };
 
@@ -149,6 +149,13 @@ impl Spaces {
     }
 }
 
+enum Hold {
+    Acquire,
+    Quarantine,
+    ReturnLoan,
+    Release,
+}
+
 impl Storage {
     fn stage(
         &self,
@@ -215,16 +222,36 @@ impl Storage {
         if let Some(prior) = &previous {
             for resource in &prior.claims {
                 if prior.id != turn.id || !turn.claims.contains(resource) {
-                    self.claim(tx, resource, change.session, prior.id, -1)?;
+                    self.claim(tx, resource, change.session, prior.id, Hold::Release)?;
                 }
             }
         }
+        // A child can finish while an unrelated ACP turn widens. Returning
+        // the original loan performs no I/O on the resource. Every later
+        // dispatch must still pass check_available, even for a retained hold.
+        let pending = previous.as_ref().and_then(|t| t.pending.front());
+        let returned = match (pending, change.entries.as_slice()) {
+            (Some(PendingCall::Child { call, lent, .. }), [row]) if matches!(&row.entry, Entry::ChildEnd { call: id, .. } if id == call) => {
+                Some(lent)
+            }
+            _ => None,
+        };
         for resource in &turn.claims {
             if !previous
                 .as_ref()
                 .is_some_and(|t| t.id == turn.id && t.claims.contains(resource))
             {
-                self.claim(tx, resource, change.session, turn.id, 1)?;
+                let hold = if returned.is_some_and(|lent| lent.contains(resource)) {
+                    Hold::ReturnLoan
+                } else {
+                    Hold::Acquire
+                };
+                self.claim(tx, resource, change.session, turn.id, hold)?;
+            } else if change.entries.iter().any(
+                |row| matches!(&row.entry, Entry::Intent(i) if i.claim.as_ref() == Some(resource)),
+            ) {
+                // A newly discovered quarantine can overlap an earlier hold.
+                self.check_available(tx, resource, change.session, turn.id)?;
             }
         }
         tx.insert(
@@ -245,8 +272,8 @@ impl Storage {
         for (id, gate) in &change.gates {
             let key = id.0.as_bytes();
             let previous: Option<GateProjection> = get(tx, &self.spaces.gates, key)?;
-            let delta = match previous {
-                None if gate.revision == 1 && gate.answer.is_none() => 1,
+            let hold = match previous {
+                None if gate.revision == 1 && gate.answer.is_none() => Hold::Quarantine,
                 Some(old)
                     if old.session == change.session
                         && old.gate.answer.is_none()
@@ -255,12 +282,12 @@ impl Storage {
                         && old.gate.ask == gate.ask
                         && old.gate.revision.checked_add(1) == Some(gate.revision) =>
                 {
-                    -1
+                    Hold::Release
                 }
                 _ => return Err(StoreError::StaleGate),
             };
             if let Ask::ConfirmEffect { claim, .. } = &gate.ask {
-                self.claim(tx, claim, change.session, gate.turn, delta)?;
+                self.claim(tx, claim, change.session, gate.turn, hold)?;
             }
             let projection = GateProjection {
                 session: change.session,
@@ -276,34 +303,52 @@ impl Storage {
     // Read our own writes, including earlier transfers in this same tree
     // batch. BTreeSet iteration fixes the acquisition order. The overlap
     // rule itself is shared with core's unresolved-effect check.
+    fn check_available(
+        &self,
+        tx: &Tx<'_>,
+        resource: &ResourceClaim,
+        session: SessionId,
+        turn: Turn,
+    ) -> Result<()> {
+        for item in tx.iter(&self.spaces.claims) {
+            let other = decode::<HeldClaim>(&item.value()?)?.holder;
+            if (other.session, other.turn) != (session, turn) && resource.overlaps(&other.resource)
+            {
+                return Err(StoreError::ClaimConflict);
+            }
+        }
+        Ok(())
+    }
+
     fn claim(
         &self,
         tx: &mut Tx<'_>,
         resource: &ResourceClaim,
         session: SessionId,
         turn: Turn,
-        delta: i64,
+        hold: Hold,
     ) -> Result<()> {
-        let key = blake3::keyed_hash(&self.identity.digest_key, &serde_json::to_vec(resource)?);
+        // An observed effect is a fact, not a request for permission. A
+        // widened ACP turn may have no prior claim. Record each holder
+        // independently, even when another turn quarantines the same target.
+        let delta = match hold {
+            Hold::Acquire => {
+                self.check_available(tx, resource, session, turn)?;
+                1
+            }
+            Hold::Quarantine | Hold::ReturnLoan => 1,
+            Hold::Release => -1,
+        };
         let space = &self.spaces.claims;
         let holder = Claim {
             resource: resource.clone(),
             session,
             turn,
         };
+        let key = blake3::keyed_hash(&self.identity.digest_key, &serde_json::to_vec(&holder)?);
         let previous: Option<HeldClaim> = get(tx, space, key.as_bytes())?;
         if previous.as_ref().is_some_and(|row| row.holder != holder) {
-            return Err(StoreError::ClaimConflict);
-        }
-        if delta > 0 && previous.is_none() {
-            for item in tx.iter(space) {
-                let other = decode::<HeldClaim>(&item.value()?)?.holder;
-                if (other.session, other.turn) != (session, turn)
-                    && resource.overlaps(&other.resource)
-                {
-                    return Err(StoreError::ClaimConflict);
-                }
-            }
+            return Err(StoreError::Corrupt("claim identity mismatch"));
         }
         let holds = previous
             .map_or(0, |row| row.holds)

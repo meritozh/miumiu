@@ -120,3 +120,66 @@ async fn reopen_pairs_a_durable_intent_without_dispatch_and_quarantines_only_wri
         kernel.shutdown().await.unwrap();
     }
 }
+
+struct RefuseTree {
+    inner: mmdb::Store,
+    root: SessionId,
+}
+
+impl Store for RefuseTree {
+    fn snapshot(&self) -> mmdb::ReadView {
+        self.inner.snapshot()
+    }
+
+    fn commit_tree(&self, batch: &[ChangeSet]) -> Result<CommitCursor, StoreError> {
+        if batch.iter().any(|change| change.session == self.root) {
+            return Err(StoreError::ClaimConflict);
+        }
+        self.inner.commit_tree(batch)
+    }
+
+    fn purge(&self, sessions: &[(SessionId, u64)]) -> Result<CommitCursor, StoreError> {
+        self.inner.purge(sessions)
+    }
+}
+
+#[tokio::test]
+async fn recovery_fences_only_the_refused_tree_and_retries_on_reopen() {
+    use miumiu_core::decide::{decide, Command, Supplied};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let drivers = drivers(dir.path(), MockModel::default());
+    let kernel = Kernel::start(mmdb::Store::create(&path).unwrap(), drivers.clone()).unwrap();
+    let root = kernel.open(chat(dir.path())).await.unwrap();
+    let other = kernel.open(chat(dir.path())).await.unwrap();
+    kernel.shutdown().await.unwrap();
+    let inner = mmdb::Store::open(&path).unwrap();
+    for id in [root, other] {
+        let view = inner.snapshot().session(id).unwrap().unwrap();
+        let start = decide(
+            &view,
+            Command::Submit(input("work", WhenBusy::Reject)),
+            &Supplied {
+                now_ms: 1,
+                ids: Default::default(),
+            },
+        )
+        .unwrap();
+        inner.commit(&start).unwrap();
+    }
+    let before = inner.snapshot().cursor().unwrap();
+    let kernel = Kernel::start(RefuseTree { inner, root }, drivers).unwrap();
+    let page = kernel.watch(other, None).next().await.unwrap();
+    assert_eq!(page.cursor.0, before.0 + 1);
+    delegation::ended(&page.records, Outcome::Interrupted);
+    assert!(matches!(kernel.stop(root).await, Err(Error::RecoveryBlocked(id)) if id == root));
+    assert_eq!(
+        kernel.watch(root, None).next().await.unwrap().records.len(),
+        1
+    );
+    let kernel = kernel.reopen(path).await.unwrap();
+    let page = kernel.watch(root, None).next().await.unwrap();
+    assert_eq!(page.cursor.0, before.0 + 2);
+    delegation::ended(&page.records, Outcome::Interrupted);
+    kernel.shutdown().await.unwrap();
+}

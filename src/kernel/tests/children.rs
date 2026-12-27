@@ -365,3 +365,65 @@ async fn a_child_cannot_succeed_with_only_reasoning_or_empty_text() {
     assert_eq!(model.request_count(), 3);
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn returning_a_loan_during_acp_quarantine_does_not_authorize_another_write() {
+    use crate::agents::acp::peer::{Prompted, Script};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut drivers, _) = external::peer(dir.path(), Script::answering([Prompted::Widen("auto")]));
+    let family = Arc::new(Family::default());
+    drivers.tools = family.clone();
+    drivers.model = Arc::new(MockModel::from_stream_turns([
+        vec![echo("write"), delegate(), echo("blocked")],
+        vec![echo("block")],
+        vec![Mock::text("child done")],
+        vec![Mock::text("parent done")],
+    ]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let parent = kernel.open(chat(dir.path())).await.unwrap();
+    kernel
+        .submit(parent, input("work", WhenBusy::Reject))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(10), family.0.entered.notified())
+        .await
+        .unwrap();
+    let mut plan = external::expert(dir.path());
+    plan.mode.interaction = miumiu_core::permission::InteractionMode::Plan;
+    let agent = kernel.open(plan).await.unwrap();
+    kernel
+        .submit(agent, input("inspect", WhenBusy::Reject))
+        .await
+        .unwrap();
+    delegation::ended(
+        &through_turn(&mut kernel.watch(agent, None), 1).await,
+        Outcome::Interrupted,
+    );
+    family.0.release.notify_one();
+    let rows = through_turn(&mut kernel.watch(parent, None), 1).await;
+    delegation::ended(&rows, Outcome::Completed);
+    assert!(rows.iter().any(|r| matches!(
+        r.entry,
+        Entry::Outcome {
+            attempt: 0,
+            result: ToolResult::Err(_),
+            ..
+        }
+    )));
+    assert_eq!(
+        family.0.calls.lock().unwrap().as_slice(),
+        ["write", "block"]
+    );
+    let held = kernel
+        .reader
+        .read(|db| Ok(db.claims().collect::<Result<Vec<_>, _>>()?))
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].session, agent);
+    kernel.shutdown().await.unwrap();
+}

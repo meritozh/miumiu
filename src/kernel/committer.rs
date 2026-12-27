@@ -26,6 +26,7 @@ enum Write {
 #[derive(Clone)]
 pub(super) struct Committer {
     tx: mpsc::Sender<Write>,
+    pub fenced: Arc<std::collections::BTreeSet<SessionId>>,
     pub published: watch::Receiver<CommitCursor>,
     pub visibility: watch::Receiver<CommitCursor>,
     stop: CancellationToken,
@@ -46,12 +47,12 @@ impl Committer {
             .name("miumiu-committer".into())
             .spawn(move || {
                 // Do not accept commands or expose a cursor until recovery is durable.
-                let cursor = super::recovery::recover(&*store, &drivers);
+                let recovery = super::recovery::recover(&*store, &drivers);
                 drop(drivers);
-                match cursor {
-                    Ok(cursor) => {
+                match recovery {
+                    Ok(super::recovery::Recovery { cursor, fenced }) => {
                         let (notify, published) = watch::channel(cursor);
-                        if ready.send(Ok(published)).is_ok() {
+                        if ready.send(Ok((published, fenced))).is_ok() {
                             write_loop(store, rx, notify, changed, shutdown);
                         }
                     }
@@ -61,7 +62,7 @@ impl Committer {
                 }
             })
             .map_err(StoreError::Io)?;
-        let published = match opened.recv().unwrap_or(Err(Error::Stopped)) {
+        let (published, fenced) = match opened.recv().unwrap_or(Err(Error::Stopped)) {
             Ok(published) => published,
             Err(error) => {
                 let _ = thread.join();
@@ -71,6 +72,7 @@ impl Committer {
         Ok((
             Self {
                 tx,
+                fenced: Arc::new(fenced),
                 published,
                 visibility,
                 stop,

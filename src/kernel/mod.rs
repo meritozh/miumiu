@@ -37,6 +37,8 @@ pub use watch::{Draft, Inbox, InboxPage, Page, Watch};
 pub enum Error {
     #[error("kernel stopped, reopen the store before continuing")]
     Stopped,
+    #[error("session tree {0:?} could not be recovered, reopen before continuing")]
+    RecoveryBlocked(SessionId),
     #[error("unknown or retired session")]
     NotFound,
     #[error(transparent)]

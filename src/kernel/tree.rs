@@ -151,6 +151,9 @@ impl Trees {
         let root = reader
             .read(move |db| db.actor_root(id)?.ok_or(Error::NotFound))
             .await?;
+        if writer.fenced.contains(&root) {
+            return Err(Error::RecoveryBlocked(root));
+        }
         let mut routes = self.routes.lock().unwrap();
         let tree = routes.entry(root).or_insert_with(|| {
             let (tx, rx) = mpsc::channel(32);

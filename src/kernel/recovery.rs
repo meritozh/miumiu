@@ -10,11 +10,16 @@ use miumiu_core::{
     restart::{on_restart, RestartDecision},
     session::{GateId, SessionId},
 };
-use mmdb::{CommitCursor, ReadView};
-use std::collections::BTreeMap;
+use mmdb::{CommitCursor, ReadView, StoreError};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-pub(super) fn recover(store: &dyn Store, drivers: &Drivers) -> Result<CommitCursor> {
+pub(super) struct Recovery {
+    pub cursor: CommitCursor,
+    pub fenced: BTreeSet<SessionId>,
+}
+
+pub(super) fn recover(store: &dyn Store, drivers: &Drivers) -> Result<Recovery> {
     let db = store.snapshot();
     let mut trees = BTreeMap::<_, Vec<_>>::new();
     for row in db.unfinished() {
@@ -22,34 +27,64 @@ pub(super) fn recover(store: &dyn Store, drivers: &Drivers) -> Result<CommitCurs
         trees.entry(root).or_default().push(session);
     }
     let mut cursor = db.cursor()?;
-    for (_, ids) in trees {
-        let mut batch = vec![];
-        let mut pending = ids
-            .into_iter()
-            .map(|id| Ok((id, db.session(id)?.ok_or(Error::NotFound)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut settled = BTreeMap::new();
-        while let Some(id) = pending.keys().next().copied() {
-            let mut leaf = id;
-            // A valid tree is acyclic. Fail closed on a damaged lineage.
-            for _ in 0..pending.len() {
-                let Some(PendingCall::Child { session, .. }) =
-                    pending[&leaf].active().and_then(|t| t.pending.front())
-                else {
-                    break;
-                };
-                if !pending.contains_key(session) {
-                    break;
-                }
-                leaf = *session;
+    let mut fenced = BTreeSet::new();
+    for (root, ids) in trees {
+        match recover_tree(&db, ids, drivers, store) {
+            Ok(next) => cursor = next,
+            // A definite refusal leaves this tree unchanged. Keep its claims
+            // and reject mutations until reopen. Ambiguous failures and
+            // damaged storage still prevent publication of the entire kernel.
+            Err(
+                error @ (Error::Rejected(_)
+                | Error::Store(
+                    StoreError::ClaimConflict
+                    | StoreError::Stale
+                    | StoreError::StaleGate
+                    | StoreError::ReceiptConflict
+                    | StoreError::Gone
+                    | StoreError::Invalid(_),
+                )),
+            ) => {
+                tracing::error!(?root, %error, "tree recovery refused, blocking commands until reopen");
+                fenced.insert(root);
             }
-            let mut view = pending.remove(&leaf).unwrap();
-            recover_session(&db, &mut view, &settled, drivers, &mut batch)?;
-            settled.insert(leaf, view);
+            Err(error) => return Err(error),
         }
-        cursor = store.commit_tree(&batch)?;
     }
-    Ok(cursor)
+    Ok(Recovery { cursor, fenced })
+}
+
+fn recover_tree(
+    db: &ReadView,
+    ids: Vec<SessionId>,
+    drivers: &Drivers,
+    store: &dyn Store,
+) -> Result<CommitCursor> {
+    let mut batch = vec![];
+    let mut pending = ids
+        .into_iter()
+        .map(|id| Ok((id, db.session(id)?.ok_or(Error::NotFound)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut settled = BTreeMap::new();
+    while let Some(id) = pending.keys().next().copied() {
+        let mut leaf = id;
+        // A valid tree is acyclic. Fail closed on a damaged lineage.
+        for _ in 0..pending.len() {
+            let Some(PendingCall::Child { session, .. }) =
+                pending[&leaf].active().and_then(|t| t.pending.front())
+            else {
+                break;
+            };
+            if !pending.contains_key(session) {
+                break;
+            }
+            leaf = *session;
+        }
+        let mut view = pending.remove(&leaf).unwrap();
+        recover_session(db, &mut view, &settled, drivers, &mut batch)?;
+        settled.insert(leaf, view);
+    }
+    Ok(store.commit_tree(&batch)?)
 }
 
 fn recover_session(
