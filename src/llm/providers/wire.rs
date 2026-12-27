@@ -1,12 +1,12 @@
 //! Shared prefix assertions against both production encoders.
 use super::{anthropic::AnthropicModel, openai_responses::OpenAiResponsesModel};
-use miumiu_contracts::model::ModelRequest;
+use miumiu_contracts::model::{ModelMessage, ModelRequest};
 use serde_json::{json, Value};
 
 // The JSON envelope isn't itself appendable. Compare all fixed fields and the
 // serialized input sequence. Check BP2 and BP3 before removing these wire
 // markers, which advance at turn and step boundaries respectively.
-fn prefix(mut body: Value, field: &str, history_len: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+fn prefix(mut body: Value, field: &str, history: &[ModelMessage]) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut items = body.as_object_mut().unwrap().remove(field).unwrap();
     let items = items.as_array_mut().unwrap();
     if field == "messages" {
@@ -22,9 +22,14 @@ fn prefix(mut body: Value, field: &str, history_len: usize) -> (Vec<u8>, Vec<Vec
                 Some(json!({"type":"ephemeral"}))
             );
         };
-        // Generated prior turns alternate user and assistant messages.
-        if history_len > 0 {
-            check_marker(history_len - 1);
+        // Anthropic puts consecutive tool results in one user message.
+        // BP2 is at the end of the last historical role group, even
+        // when the core projected several results as separate messages.
+        let groups = history
+            .chunk_by(|a, b| std::mem::discriminant(a) == std::mem::discriminant(b))
+            .count();
+        if groups > 0 {
+            check_marker(groups - 1);
         }
         let last = body_len - 1;
         check_marker(last);
@@ -52,7 +57,7 @@ fn check_wire(requests: &[ModelRequest], field: &str, render: impl Fn(&ModelRequ
             prefix(
                 serde_json::from_slice(&bytes).unwrap(),
                 field,
-                request.history_len,
+                &request.messages[..request.history_len],
             )
         })
         .collect();

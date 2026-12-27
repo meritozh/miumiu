@@ -3,6 +3,7 @@ use miumiu_core::profiles::standard_snapshot;
 use mmdb::CommitCursor;
 use std::path::Path;
 
+mod wire;
 mod writer;
 
 fn chat(cwd: &Path) -> OpenSession {
