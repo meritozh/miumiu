@@ -1,16 +1,12 @@
-//! The ACP driver through its public entry, `HarnessDriver`, against a
+//! The ACP driver through its public entry, `ExternalAgent`, against a
 //! scripted agent on an in-memory duplex.
 use super::{
     peer::{every_option, offering, Asking, Modes, Prompted, Script, ScriptedConnector},
     AcpDriver,
 };
-use crate::harness::{
-    disclosure::Package,
-    driver::{DriverEvent, DriverInput, DriverModes, DriverOutcome, DriverTurn, HarnessDriver, Probe, ProbeTarget, Verdict},
-    ledger::AttemptKey,
-    permission::Reach,
-    RoutingDecision,
-};
+use crate::kernel::ports::{Observed, ExternalAgent, ExternalEnd, ExternalTarget, ExternalSpec, Probe, Verdict};
+use miumiu_core::{brief::Disclosure, session::EffectKey, permission::Reach};
+use miumiu_contracts::harness::DriverModes;
 use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
 use acp_core::schema as v2;
 use miumiu_contracts::{
@@ -129,28 +125,23 @@ impl Rig {
         self.workspace.path().canonicalize().unwrap()
     }
 
-    async fn probe_in(&self, workspace: &Path) -> Probe {
-        self.driver
-            .probe(&ProbeTarget {
-                profile: None,
-                workspace: Some(workspace),
-                mode: planned(),
-            })
-            .await
+    async fn probe_in(&self, workspace: &Path) -> anyhow::Result<Probe> {
+        self.driver.probe(&ExternalTarget {
+            profile: "scripted".into(), cwd: workspace.to_owned(), mode: planned()
+        }).await
     }
 
     async fn probe(&self) -> Probe {
-        self.probe_in(&self.workspace()).await
+        self.probe_in(&self.workspace()).await.unwrap()
     }
 
-    /// The revision an attempt in the rig's workspace is bound to.
     async fn revision(&self) -> String {
         self.probe().await.profile_rev
     }
 
     /// Runs one attempt in plan as routing would dispatch it, continuing
     /// `resume`; how it ended and what it reported, in order.
-    async fn attempt(&self, resume: Option<NativeBinding>, stopping: Stopping) -> (DriverOutcome, Vec<String>) {
+    async fn attempt(&self, resume: Option<NativeBinding>, stopping: Stopping) -> (ExternalEnd, Vec<String>) {
         self.run(Run {
             resume,
             stopping,
@@ -161,61 +152,35 @@ impl Rig {
 
     /// Runs one attempt as `run` says; how it ended and what it reported, in
     /// order.
-    async fn run(&self, run: Run) -> (DriverOutcome, Vec<String>) {
-        let probe = self.probe().await;
-        assert!(probe.available, "{:?}", probe.reason);
-        let key = AttemptKey {
-            run_id: "run".into(),
-            attempt_id: "attempt-1".into(),
-            fence: 1,
-        };
-        let decision = RoutingDecision {
-            policy_version: 1,
-            host: "local".into(),
-            advice: None,
-            selected: Some("scripted".into()),
-            reason: "fixed".into(),
-            candidates: Vec::new(),
-            workspace: Some(self.workspace()),
-            profile_rev: Some(probe.profile_rev),
-        };
-        let package = Package {
-            prompt: ASKED.into(),
-            sources: Vec::new(),
-            epoch: 0,
-        };
-        let (events, mut reported) = mpsc::channel(64);
-        let stop = CancellationToken::new();
-        let input = DriverInput::Disclosed {
-            package: &package,
-            resume: run.resume,
+    async fn run(&self, run: Run) -> (ExternalEnd, Vec<String>) {
+        let spec = ExternalSpec {
+            target: ExternalTarget {profile: "scripted".into(), cwd: self.workspace(), mode: run.mode},
+            probe: self.probe().await,
+            key: EffectKey(uuid::Uuid::from_u128(1)),
             reach: run.reach,
         };
-        let turn = DriverTurn {
-            key: &key,
-            decision: &decision,
-            input,
-            stop: stop.clone(),
-            events,
-            mode: run.mode,
-        };
+        let input = Disclosure {prompt: ASKED.into(), through: 1};
+        let (events, mut reported) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+        let turn = self.driver.prompt(&spec, run.resume.as_ref(), input, events, stop.clone());
         let (stopping, mut verdicts) = (run.stopping, run.verdicts.into_iter());
         let watch = async {
             let (mut seen, mut unanswered) = (Vec::new(), Vec::new());
             while let Some(event) = reported.recv().await {
                 seen.push(match event {
-                    DriverEvent::Accepted { binding } => {
+                    Observed::Accepted { binding, message_id } => {
+                        assert!(!message_id.is_empty());
                         if stopping == Stopping::OnceAccepted {
                             stop.cancel();
                         }
                         format!("accepted {} as {}", binding.native_thread_id, binding.turn_id)
                     }
-                    DriverEvent::Draft { text } => format!("draft {text}"),
-                    DriverEvent::Usage { .. } => "usage".into(),
-                    DriverEvent::Activity { call } => format!("tool {} {} {}", call.id, call.kind, call.status),
-                    DriverEvent::ContextUsage { used, size } => format!("context {used}/{size}"),
-                    DriverEvent::Decided { id, allowed, .. } => format!("{} {id}", if allowed { "allowed" } else { "refused" }),
-                    DriverEvent::Approval { request, answer } => {
+                    Observed::Draft { text } => format!("draft {text}"),
+                    Observed::Usage { .. } => "usage".into(),
+                    Observed::Activity { call } => format!("tool {} {} {}", call.id, call.kind, call.status),
+                    Observed::ContextUsage { used, size } => format!("context {used}/{size}"),
+                    Observed::Decided { id, allowed, .. } => format!("{} {id}", if allowed { "allowed" } else { "refused" }),
+                    Observed::Permission { ask: request, answer } => {
                         let line = format!("asked {:?} {} subject {}", request.kind, request.description, request.subject);
                         match (stopping, verdicts.next()) {
                             (Stopping::OnceAsked, _) => {
@@ -227,13 +192,13 @@ impl Rig {
                         }
                         line
                     }
-                    DriverEvent::Widened { reason } => format!("widened: {reason}"),
+                    Observed::Widened { reason } => format!("widened: {reason}"),
                 });
             }
             seen
         };
         let (outcome, seen) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-            tokio::join!(self.driver.run(turn), watch)
+            tokio::join!(turn, watch)
         })
         .await
         .expect("the attempt ends");
@@ -262,11 +227,11 @@ fn answer(chunks: Vec<&'static str>) -> Prompted {
     }
 }
 
-fn reason(outcome: &DriverOutcome) -> &str {
+fn reason(outcome: &ExternalEnd) -> &str {
     match outcome {
-        DriverOutcome::NotStarted { reason }
-        | DriverOutcome::Failed { reason }
-        | DriverOutcome::NeedsReconciliation { reason } => reason,
+        ExternalEnd::NotStarted { reason }
+        | ExternalEnd::Failed { reason }
+        | ExternalEnd::NeedsReconciliation { reason } => reason,
         other => panic!("no reason in {other:?}"),
     }
 }
@@ -283,7 +248,7 @@ async fn an_agent_answers_in_its_plan_mode_and_streams_its_draft() {
     let revision = rig.revision().await;
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
 
-    let DriverOutcome::Answered { text, binding } = outcome else {
+    let ExternalEnd::Answered { text, binding } = outcome else {
         panic!("{outcome:?}")
     };
     assert_eq!(text, "half the answer");
@@ -293,11 +258,11 @@ async fn an_agent_answers_in_its_plan_mode_and_streams_its_draft() {
             binding.turn_id.as_str(),
             binding.profile_rev
         ),
-        ("session-1", "attempt-1", revision)
+        ("session-1", "00000000-0000-0000-0000-000000000001", revision)
     );
     assert_eq!(
         reported,
-        ["accepted session-1 as attempt-1", "draft half ", "draft the answer"]
+        ["accepted session-1 as 00000000-0000-0000-0000-000000000001", "draft half ", "draft the answer"]
     );
     let seen = rig.agent.seen.lock().unwrap();
     assert_eq!(
@@ -324,19 +289,19 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
         storage_id: String::new(),
     };
     let (outcome, reported) = rig.attempt(Some(earlier(rig.revision().await)), Stopping::Never).await;
-    let DriverOutcome::Answered { text, binding } = outcome else {
+    let ExternalEnd::Answered { text, binding } = outcome else {
         panic!("{outcome:?}")
     };
     assert_eq!(
         (text.as_str(), binding.native_thread_id.as_str()),
         ("the new answer", "earlier")
     );
-    assert_eq!(reported, ["accepted earlier as attempt-1", "draft the new answer"]);
+    assert_eq!(reported, ["accepted earlier as 00000000-0000-0000-0000-000000000001", "draft the new answer"]);
 
     let (outcome, _) = rig.attempt(Some(earlier("another workspace".into())), Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::NotStarted { .. }), "{outcome:?}");
     let (fresh, _) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(&fresh, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"));
+    assert!(matches!(&fresh, ExternalEnd::Answered { binding, .. } if binding.native_thread_id == "session-1"));
     let seen = rig.agent.seen.lock().unwrap();
     assert_eq!(
         (seen.loaded.as_slice(), seen.new_sessions.len()),
@@ -363,18 +328,18 @@ async fn a_refused_resume_never_dispatches_the_delta_to_a_new_session() {
         storage_id: String::new(),
     };
     let (outcome, reported) = rig.attempt(Some(earlier), Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::ResumeRefused { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::ResumeRefused { .. }), "{outcome:?}");
     assert!(reported.is_empty());
     {
         let seen = rig.agent.seen.lock().unwrap();
         assert!(seen.prompts.is_empty() && seen.new_sessions.is_empty());
     }
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
-    let DriverOutcome::Answered { text, binding } = outcome else {
+    let ExternalEnd::Answered { text, binding } = outcome else {
         panic!("{outcome:?}")
     };
     assert_eq!((text.as_str(), binding.native_thread_id.as_str()), ("fresh", "session-1"));
-    assert_eq!(reported, ["accepted session-1 as attempt-1", "draft fresh"]);
+    assert_eq!(reported, ["accepted session-1 as 00000000-0000-0000-0000-000000000001", "draft fresh"]);
     let seen = rig.agent.seen.lock().unwrap();
     assert_eq!(
         (seen.loaded.as_slice(), seen.new_sessions.as_slice()),
@@ -403,7 +368,7 @@ async fn an_agent_offering_its_modes_as_options_is_held_to_plan_and_given_its_mo
     );
     let (outcome, _) = rig.attempt(None, Stopping::Never).await;
     assert!(
-        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "planned"),
+        matches!(&outcome, ExternalEnd::Answered { text, .. } if text == "planned"),
         "{outcome:?}"
     );
     let set = rig.agent.seen.lock().unwrap().options_set.clone();
@@ -451,7 +416,7 @@ async fn an_agent_that_cannot_be_held_to_plan_does_not_start() {
         );
         let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
         assert!(
-            matches!(outcome, DriverOutcome::NotStarted { .. }) && reason(&outcome).starts_with(expected),
+            matches!(outcome, ExternalEnd::NotStarted { .. }) && reason(&outcome).starts_with(expected),
             "{outcome:?}"
         );
         assert!(
@@ -479,7 +444,7 @@ async fn an_agent_that_quits_once_refused_fails_saying_so() {
     ]));
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
     assert!(
-        matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
+        matches!(outcome, ExternalEnd::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
         "{outcome:?}"
     );
     assert!(
@@ -507,7 +472,7 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
         no_reject,
     ]));
     let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
     assert_eq!(
         rig.answered(),
         [
@@ -582,7 +547,7 @@ async fn approval_keeps_unresolved_locations_alongside_canonical_ones() {
             ..Run::at(at(RuntimeMode::FullAccess))
         })
         .await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     let subjects: Vec<_> = reported
         .iter()
         .filter_map(|line| line.split_once(" subject ").map(|(_, subject)| subject))
@@ -613,7 +578,7 @@ async fn each_mode_holds_the_session_to_the_agents_mode_its_table_maps() {
             DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL))
         );
         let (outcome, _) = rig.run(Run::at(mode)).await;
-        assert!(matches!(&outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+        assert!(matches!(&outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
         assert_eq!(rig.agent.seen.lock().unwrap().modes_set, set, "{mode:?}");
     }
     let plan_only = Rig::new(
@@ -666,7 +631,7 @@ async fn at_auto_accept_edits_edits_inside_the_workspace_run_and_the_rest_asks()
         ..Run::at(at(RuntimeMode::AutoAcceptEdits))
     };
     let (outcome, reported) = rig.run(run).await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
     assert_eq!(
         rig.answered(),
         [
@@ -721,7 +686,7 @@ async fn a_command_cannot_replace_a_protected_target_with_its_cwd() {
         ask("safe", rig.workspace(), rig.workspace()),
     ]));
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     assert_eq!(rig.answered(), [picked(REJECTED_ONCE), picked(REJECTED_ONCE), picked(ALLOWED_ONCE)]);
     assert!(reported.iter().any(|line| line == "tool safe execute pending"));
 }
@@ -743,7 +708,7 @@ async fn full_access_allows_what_the_features_reach() {
     rig.agent.then(asks());
     rig.agent.then(asks());
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     assert!(!reported.iter().any(|line| line.starts_with("asked")), "{reported:?}");
     let reach = Reach {
         write: false,
@@ -787,7 +752,7 @@ async fn a_session_without_its_mode_falls_back_to_approval_required() {
             ..Run::at(at(RuntimeMode::AutoAcceptEdits))
         })
         .await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     assert!(
         reported.iter().any(|line| line.starts_with("asked FileChange")),
         "{reported:?}"
@@ -798,7 +763,7 @@ async fn a_session_without_its_mode_falls_back_to_approval_required() {
     let rig = Rig::new(Script::answering([answer(vec!["never"])]), neither);
     let (outcome, _) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
     assert!(
-        matches!(&outcome, DriverOutcome::NotStarted { reason } if reason.starts_with("the agent offers no session mode `accept-edits`")),
+        matches!(&outcome, ExternalEnd::NotStarted { reason } if reason.starts_with("the agent offers no session mode `accept-edits`")),
         "{outcome:?}"
     );
 }
@@ -818,7 +783,7 @@ async fn a_stopped_attempt_cancels_the_request_it_waits_on() {
             ..Run::at(at(RuntimeMode::AutoAcceptEdits))
         })
         .await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
     assert_eq!(
         rig.answered(),
         [v2::RequestPermissionOutcome::Cancelled(v2::CancelledPermissionOutcome::new())]
@@ -845,7 +810,7 @@ async fn an_agents_tool_calls_and_context_size_are_reported_as_they_change() {
     ];
     let rig = Rig::new(Script::answering([Prompted::Report(updates)]), entry(None));
     let (outcome, reported) = rig.run(Run::plan()).await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     assert_eq!(
         reported[1..4],
         [
@@ -865,8 +830,8 @@ async fn a_stopped_attempt_cancels_the_agents_turn() {
         entry(None),
     );
     let (outcome, reported) = rig.attempt(None, Stopping::OnceAccepted).await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
-    assert_eq!(reported[0], "accepted session-1 as attempt-1");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
+    assert_eq!(reported[0], "accepted session-1 as 00000000-0000-0000-0000-000000000001");
     assert_eq!(rig.agent.seen.lock().unwrap().cancels, 1);
 }
 
@@ -877,7 +842,7 @@ async fn an_agent_that_ignores_its_cancel_is_cut_off() {
     let rig = Rig::new(Script::answering([Prompted::Never]), entry(None));
     let started = tokio::time::Instant::now();
     let (outcome, _) = rig.attempt(None, Stopping::OnceAccepted).await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
     assert!(
         started.elapsed() >= std::time::Duration::from_secs(10),
         "{:?}",
@@ -911,7 +876,7 @@ async fn an_agent_that_widens_its_mode_awaits_reconciliation() {
         let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
         const WIDENED: &str = "the agent left its mode `plan` for the wider mode `auto`";
         assert!(
-            matches!(outcome, DriverOutcome::NeedsReconciliation { .. }) && reason(&outcome).starts_with(WIDENED),
+            matches!(outcome, ExternalEnd::NeedsReconciliation { .. }) && reason(&outcome).starts_with(WIDENED),
             "{outcome:?}"
         );
         assert!(reported.contains(&format!("widened: {WIDENED}")), "{reported:?}");
@@ -924,7 +889,7 @@ async fn an_agent_that_widens_its_mode_awaits_reconciliation() {
     let rig = Rig::new(Script::answering([Prompted::Report(vec![narrower])]), entry(None));
     let (outcome, _) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
     assert!(
-        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"),
+        matches!(&outcome, ExternalEnd::Answered { text, .. } if text == "reported"),
         "{outcome:?}"
     );
 }
@@ -941,7 +906,7 @@ async fn an_attempt_that_may_write_and_ignores_its_cancel_awaits_reconciliation(
         })
         .await;
     assert!(
-        matches!(outcome, DriverOutcome::NeedsReconciliation { .. })
+        matches!(outcome, ExternalEnd::NeedsReconciliation { .. })
             && reason(&outcome).contains("within 10 s of being cancelled"),
         "{outcome:?}"
     );
@@ -964,10 +929,10 @@ async fn each_way_an_agent_ends_its_turn_ends_the_attempt() {
         let (outcome, _) = rig.attempt(None, Stopping::Never).await;
         match expected {
             Some(expected) => assert!(
-                matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == expected,
+                matches!(outcome, ExternalEnd::Failed { .. }) && reason(&outcome) == expected,
                 "{outcome:?}"
             ),
-            None => assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}"),
+            None => assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}"),
         }
     }
 }
@@ -977,14 +942,12 @@ async fn replacing_the_workspace_invalidates_its_native_session() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let dir = rig.workspace().join("project");
     std::fs::create_dir(&dir).unwrap();
-    let first = rig.probe_in(&dir).await;
-    assert!(first.available);
+    let first = rig.probe_in(&dir).await.unwrap();
     std::fs::write(dir.join("note"), "edit").unwrap();
-    assert_eq!(rig.probe_in(&dir).await.profile_rev, first.profile_rev);
+    assert_eq!(rig.probe_in(&dir).await.unwrap().profile_rev, first.profile_rev);
     std::fs::rename(&dir, rig.workspace().join("old")).unwrap();
     std::fs::create_dir(&dir).unwrap();
-    let replacement = rig.probe_in(&dir).await;
-    assert!(replacement.available);
+    let replacement = rig.probe_in(&dir).await.unwrap();
     assert_ne!(replacement.profile_rev, first.profile_rev);
 }
 
@@ -995,7 +958,7 @@ async fn replacing_the_workspace_invalidates_its_native_session() {
 async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     let rig = Rig::new(Script::answering([answer(vec!["done"])]), entry(None));
     let probe = rig.probe().await;
-    assert!(probe.available && probe.checkout_rev.is_none(), "{:?}", probe.reason);
+    assert!(probe.checkout_rev.is_none());
     assert_eq!(probe.version, "not started yet");
     assert!(rig.agent.seen.lock().unwrap().new_sessions.is_empty());
     rig.attempt(None, Stopping::Never).await;
@@ -1026,17 +989,13 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
         fallback: true,
     };
     let refused = guarded
-        .probe(&ProbeTarget {
-            profile: None,
-            workspace: Some(&data),
+        .probe(&ExternalTarget {
+            profile: "scripted".into(),
+            cwd: data,
             mode,
         })
-        .await;
-    assert!(
-        !refused.available && refused.reason.as_deref().unwrap().ends_with("is in a protected directory"),
-        "{:?}",
-        refused.reason
-    );
+        .await.unwrap_err();
+    assert!(refused.to_string().ends_with("is in a protected directory"), "{refused:?}");
 
     let unmapped = CustomAgent {
         modes: AcpModes {
@@ -1047,8 +1006,8 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     };
     let rig = Rig::new(Script::answering([]), unmapped);
     assert_eq!(
-        rig.probe().await.reason.as_deref(),
-        Some("harnesses.scripted maps no session mode to plan")
+        rig.probe_in(&rig.workspace()).await.unwrap_err().to_string(),
+        "harnesses.scripted maps no session mode to plan"
     );
 }
 
@@ -1185,7 +1144,7 @@ async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
         })
         .await;
     assert!(
-        matches!(outcome, DriverOutcome::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
+        matches!(outcome, ExternalEnd::Failed { .. }) && reason(&outcome) == REFUSED_UNANSWERED,
         "{outcome:?}"
     );
     let outside = home.join("miumiu-25b-outside.txt");
@@ -1209,7 +1168,7 @@ async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
             ..Run::at(at(RuntimeMode::AutoAcceptEdits))
         })
         .await;
-    assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Cancelled), "{outcome:?}");
     assert!(
         reported
             .iter()
@@ -1226,7 +1185,7 @@ async fn agys_real_requests_reach_the_owner_and_get_its_answer() {
         ..agy.asking(ASKED_COMMAND)
     }]));
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
-    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::Answered { .. }), "{outcome:?}");
     assert!(
         reported.contains(&format!("allowed {ASKED_COMMAND}")) && !reported.iter().any(|line| line.starts_with("asked")),
         "{reported:?}"
@@ -1258,7 +1217,7 @@ async fn agys_unasked_edits_reach_the_host_only_as_recorded_tool_calls() {
     rig.agent.then(Prompted::Report(reports));
     let (outcome, reported) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
     assert!(
-        matches!(&outcome, DriverOutcome::Answered { text, .. } if text == "reported"),
+        matches!(&outcome, ExternalEnd::Answered { text, .. } if text == "reported"),
         "{outcome:?}"
     );
     let recorded = [
@@ -1288,7 +1247,7 @@ async fn rejecting_a_prompt_never_binds_or_runs_the_turn() {
         entry(None),
     );
     let (outcome, events) = rig.run(Run::at(at(RuntimeMode::AutoAcceptEdits))).await;
-    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    assert!(matches!(outcome, ExternalEnd::NotStarted { .. }), "{outcome:?}");
     assert!(events.is_empty());
     assert_eq!(rig.agent.seen.lock().unwrap().closed, 1);
 }
@@ -1302,7 +1261,7 @@ async fn a_complete_message_replaces_its_chunks_without_repeating_the_draft() {
     ];
     let rig = Rig::new(Script::answering([Prompted::Report(updates)]), entry(None));
     let (outcome, events) = rig.run(Run::plan()).await;
-    assert!(matches!(outcome, DriverOutcome::Answered { text, .. } if text == "partial reported"));
+    assert!(matches!(outcome, ExternalEnd::Answered { text, .. } if text == "partial reported"));
     assert_eq!(&events[1..], ["draft part", "draft ial ", "draft reported"]);
 }
 
@@ -1326,6 +1285,6 @@ async fn an_oversized_message_is_neither_previewed_nor_settled() {
     let update = v2::SessionUpdate::AgentMessage(v2::AgentMessage::new("one").content(vec![block]));
     let rig = Rig::new(Script::answering([Prompted::Report(vec![update])]), entry(None));
     let (outcome, events) = rig.run(Run::plan()).await;
-    assert!(matches!(outcome, DriverOutcome::Failed { reason } if reason.contains("1 MiB")));
-    assert_eq!(events, ["accepted session-1 as attempt-1"]);
+    assert!(matches!(outcome, ExternalEnd::Failed { reason } if reason.contains("1 MiB")));
+    assert_eq!(events, ["accepted session-1 as 00000000-0000-0000-0000-000000000001"]);
 }

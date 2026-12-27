@@ -1,7 +1,7 @@
 //! MiuMiu's ACP endpoint. Callbacks enqueue synchronously in wire order, so
 //! an approval always sees the tool updates that preceded it.
 use super::calls::{self, Responder};
-use crate::harness::driver::Verdict;
+use crate::kernel::ports::Verdict;
 use acp_core::{
     acp::{self, schema::ProtocolVersion, Agent, Client, ConnectTo},
     acp_v2::{ConnectionTo, InitializeOutcome},

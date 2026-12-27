@@ -10,19 +10,23 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-use crate::harness::drivers::{NativeBinding, Stamp};
-use crate::harness::{
-    driver::{DriverInput, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget},
-    ledger::AttemptRecord,
-    permission::ModeRow,
-    RoutingDecision,
+use crate::kernel::ports::{
+    ExternalAgent, ExternalEnd, ExternalSpec, ExternalTarget, Observed, Probe,
 };
 use crate::tools::sandbox::Sandbox;
 use anyhow::{ensure, Context, Result};
-pub(crate) use harnesses::driver_for;
+pub use harnesses::driver_for;
 use launch::Connect;
-pub(crate) use launch::Env;
+pub use launch::Env;
+use miumiu_contracts::harness::{DriverTraits, NativeBinding};
 use miumiu_contracts::permission::EffectiveMode;
+use miumiu_core::{
+    brief::Disclosure,
+    permission::{Jail, ModeRow},
+};
+use std::{os::unix::fs::MetadataExt, time::SystemTime};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use spec::{row_name, session_mode, AgentSpec};
 use std::{
@@ -32,7 +36,7 @@ use std::{
 
 /// The longest prompt disclosed to an agent, as to every external driver.
 const PROMPT_LIMIT: usize = 512 * 1024;
-pub(crate) struct AcpDriver {
+pub struct AcpDriver {
     spec: AgentSpec,
     connect: Box<dyn Connect>,
     sandbox: Arc<Sandbox>,
@@ -77,15 +81,17 @@ impl AcpDriver {
     /// Whether an attempt at `mode` can run in `workspace`, and what it runs
     /// with. The entry must map the attempt's mode to a session mode of the
     /// agent.
-    fn ready(&self, workspace: Option<&Path>, mode: &EffectiveMode) -> Result<Ready<'_>> {
+    fn ready(&self, workspace: &Path, mode: &EffectiveMode) -> Result<Ready<'_>> {
         let row = ModeRow::of(mode);
         ensure!(
-            self.spec.hold.table().is_none_or(|modes| session_mode(modes, row).is_some()),
+            self.spec
+                .hold
+                .table()
+                .is_none_or(|modes| session_mode(modes, row).is_some()),
             "harnesses.{} maps no session mode to {}",
             self.spec.id,
             row_name(row)
         );
-        let workspace = workspace.context("an ACP agent needs a workspace directory")?;
         let workspace = workspace
             .canonicalize()
             .with_context(|| format!("the workspace {} cannot be resolved", workspace.display()))?;
@@ -95,7 +101,10 @@ impl AcpDriver {
             workspace.display()
         );
         let executable = self.connect.executable()?;
-        Ok(Ready { workspace, executable })
+        Ok(Ready {
+            workspace,
+            executable,
+        })
     }
 
     /// The name and version the executable stamped `stamp` gave, if it is
@@ -124,100 +133,112 @@ impl AcpDriver {
         *self.introduced.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, introduced));
     }
 
-    /// What `run` needs before it starts the agent for `decision` at `mode`,
-    /// or why it cannot.
-    fn prepare(&self, decision: &RoutingDecision, prompt: &str, mode: &EffectiveMode) -> Result<Prepared<'_>> {
-        let ready = self.ready(decision.workspace.as_deref(), mode)?;
+    /// Verify the probe against the executable and workspace at dispatch.
+    fn prepare(&self, spec: &ExternalSpec, prompt: &str) -> Result<Prepared<'_>> {
+        ensure!(
+            spec.target.profile == self.spec.id,
+            "wrong external profile"
+        );
+        let ready = self.ready(&spec.target.cwd, &spec.target.mode)?;
         let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
         let revision = self.spec.revision(&ready.workspace, &stamp)?;
         ensure!(
-            decision.profile_rev.as_deref() == Some(revision.as_str()),
+            spec.probe.profile_rev == revision,
             "the agent's entry, executable or workspace changed since routing"
         );
-        ensure!(prompt.len() <= PROMPT_LIMIT, "external prompt exceeds disclosure limit");
-        Ok(Prepared { ready, revision, stamp })
+        ensure!(
+            prompt.len() <= PROMPT_LIMIT,
+            "external prompt exceeds disclosure limit"
+        );
+        Ok(Prepared {
+            ready,
+            revision,
+            stamp,
+        })
+    }
+}
+
+impl AcpDriver {
+    pub(crate) fn id(&self) -> &str {
+        &self.spec.id
+    }
+
+    pub(crate) fn traits(&self) -> &DriverTraits {
+        &self.spec.traits
+    }
+
+    pub(crate) fn resumes_in(&self, mode: &EffectiveMode) -> bool {
+        self.spec.traits.resumes_native_thread
+            && !(self.spec.fresh_plan && ModeRow::of(mode) == ModeRow::Plan)
     }
 }
 
 #[async_trait::async_trait]
-impl HarnessDriver for AcpDriver {
-    fn id(&self) -> &str {
-        &self.spec.id
+impl ExternalAgent for AcpDriver {
+    async fn probe(&self, target: &ExternalTarget) -> Result<Probe> {
+        ensure!(target.profile == self.spec.id, "wrong external profile");
+        let ready = self.ready(&target.cwd, &target.mode)?;
+        let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
+        Ok(Probe {
+            profile_rev: self.spec.revision(&ready.workspace, &stamp)?,
+            version: self.version(stamp).await?,
+            checkout_rev: None,
+        })
     }
 
-    fn traits(&self) -> &DriverTraits {
-        &self.spec.traits
-    }
-
-    fn resumes_in(&self, mode: &EffectiveMode) -> bool {
-        self.spec.traits.resumes_native_thread && !(self.spec.fresh_plan && ModeRow::of(mode) == ModeRow::Plan)
-    }
-
-    async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
-        let probed = async {
-            let ready = self.ready(target.workspace, &target.mode)?;
-            let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
-            let revision = self.spec.revision(&ready.workspace, &stamp)?;
-            let version = self.version(stamp).await?;
-            anyhow::Ok((revision, version))
-        }
-        .await;
-        match probed {
-            Ok((profile_rev, version)) => Probe {
-                available: true,
-                reason: None,
-                version,
-                profile_rev,
-                checkout_rev: None,
-                model: None,
-            },
-            Err(error) => Probe {
-                available: false,
-                reason: Some(format!("{error:#}")),
-                version: "unknown".into(),
-                profile_rev: String::new(),
-                checkout_rev: None,
-                model: None,
-            },
-        }
-    }
-
-    async fn run(&self, turn: DriverTurn<'_>) -> Result<DriverOutcome> {
-        let DriverInput::Disclosed { package, resume, reach } = turn.input else {
-            return Ok(DriverOutcome::NotStarted {
-                reason: "an ACP agent takes only disclosed text".into(),
-            });
-        };
-        let Prepared { ready, revision, stamp } = match self.prepare(turn.decision, &package.prompt, &turn.mode) {
+    async fn prompt(
+        &self,
+        spec: &ExternalSpec,
+        resume: Option<&NativeBinding>,
+        input: Disclosure,
+        events: mpsc::Sender<Observed>,
+        stop: CancellationToken,
+    ) -> Result<ExternalEnd> {
+        let mode = spec.target.mode;
+        let attempt_id = spec.key.0.to_string();
+        let Prepared {
+            ready,
+            revision,
+            stamp,
+        } = match self.prepare(spec, &input.prompt) {
             Ok(prepared) => prepared,
             Err(error) => {
-                return Ok(DriverOutcome::NotStarted {
+                return Ok(ExternalEnd::NotStarted {
                     reason: format!("{error:#}"),
                 })
             }
         };
-        if resume.as_ref().is_some_and(|binding| binding.profile_rev != revision || !self.resumes_in(&turn.mode)) {
-            return Ok(DriverOutcome::NotStarted { reason: "the native session no longer matches the admitted turn".into() });
+        if resume
+            .as_ref()
+            .is_some_and(|binding| binding.profile_rev != revision || !self.resumes_in(&mode))
+        {
+            return Ok(ExternalEnd::NotStarted {
+                reason: "the native session no longer matches the admitted turn".into(),
+            });
         }
         // Verify the executable before connecting.
         if let Err(error) = self.version(stamp.clone()).await {
-            return Ok(DriverOutcome::NotStarted {
+            return Ok(ExternalEnd::NotStarted {
                 reason: format!("{error:#}"),
             });
         }
-        let row = ModeRow::of(&turn.mode);
-        let agent = match self.connect.connect(&ready.workspace, row, self.spec.hold.permission(row)) {
-            Ok(agent) => agent,
-            Err(error) => {
-                return Ok(DriverOutcome::NotStarted {
-                    reason: format!("{error:#}"),
-                })
-            }
-        };
-        let resume = resume.map(|binding| binding.native_thread_id);
+        let row = ModeRow::of(&mode);
+        let agent =
+            match self
+                .connect
+                .connect(&ready.workspace, row, self.spec.hold.permission(row))
+            {
+                Ok(agent) => agent,
+                Err(error) => {
+                    return Ok(ExternalEnd::NotStarted {
+                        reason: format!("{error:#}"),
+                    })
+                }
+            };
+        let resume = resume.map(|binding| binding.native_thread_id.as_str());
         let bind = |session: &str| NativeBinding {
             native_thread_id: session.to_owned(),
-            turn_id: turn.key.attempt_id.clone(),
+            turn_id: attempt_id.clone(),
             profile_rev: revision.clone(),
             storage_id: String::new(),
         };
@@ -226,30 +247,65 @@ impl HarnessDriver for AcpDriver {
         let roots = [ready.workspace.clone()];
         let attempt = session::Attempt {
             agent: &self.spec.id,
-            attempt_id: &turn.key.attempt_id,
+            attempt_id: &attempt_id,
             cwd: &ready.workspace,
             modes: self.spec.hold.table(),
             usage: self.spec.usage,
-            mode: turn.mode,
-            reach,
-            jail: crate::harness::permission::Jail {
+            mode,
+            reach: spec.reach,
+            jail: Jail {
                 roots: &roots,
                 protects: &protects,
             },
             model: self.spec.session_model.as_deref(),
-            resume: resume.as_deref(),
-            prompt: &package.prompt,
+            resume,
+            prompt: &input.prompt,
             bind: &bind,
         };
-        let ended = session::run(agent, &attempt, &turn.stop, &turn.events).await;
-        if let Some(introduced) = ended.introduced.filter(|_| self.introduction(&stamp).is_none()) {
+        let ended = session::run(agent, &attempt, &stop, &events).await;
+        if let Some(introduced) = ended
+            .introduced
+            .filter(|_| self.introduction(&stamp).is_none())
+        {
             self.keep(stamp, introduced);
         }
         Ok(ended.outcome)
     }
+}
 
-    /// Never asked: an ACP agent is not observable.
-    async fn observe(&self, _attempt: &AttemptRecord) -> Option<DriverOutcome> {
-        None
+fn hash(data: impl AsRef<[u8]>) -> String {
+    blake3::hash(data.as_ref()).to_hex().to_string()
+}
+
+/// One file a driver's process starts from: its canonical path, inode,
+/// and the times its content and its inode last changed. A package manager
+/// may restore an archive's modification time, but replacing or rewriting
+/// the file always moves the inode change time.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct Stamped {
+    path: PathBuf,
+    inode: u64,
+    modified: SystemTime,
+    changed: (i64, i64),
+}
+
+/// The files a driver's process starts from, as the file system names
+/// them now.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct Stamp(Vec<Stamped>);
+
+impl Stamp {
+    fn of(files: Vec<PathBuf>) -> Result<Self> {
+        let stamped = files.into_iter().map(|file| {
+            let path = file.canonicalize()?;
+            let meta = path.metadata()?;
+            anyhow::Ok(Stamped {
+                inode: meta.ino(),
+                modified: meta.modified()?,
+                changed: (meta.ctime(), meta.ctime_nsec()),
+                path,
+            })
+        });
+        Ok(Self(stamped.collect::<Result<_>>()?))
     }
 }

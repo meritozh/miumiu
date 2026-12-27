@@ -10,12 +10,11 @@ use super::{
 use anyhow::{ensure, Result};
 use miumiu_contracts::{
     harness::NativeBinding,
-    permission::{EffectiveMode, RequestKind},
+    permission::EffectiveMode,
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -134,49 +133,7 @@ pub(crate) enum DriverEvent {
     Widened { reason: String },
 }
 
-/// A tool call of a native turn, merged from every report of it so far.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ToolActivity {
-    /// The tool call's id in the native session.
-    pub id: String,
-    /// The kind the native protocol names it by.
-    pub kind: String,
-    pub title: String,
-    pub status: String,
-    pub locations: Vec<PathBuf>,
-}
-
-impl ToolActivity {
-    /// Whether the call may have changed something: of any kind but the
-    /// protocol's read, search and think.
-    pub(crate) fn may_change(&self) -> bool {
-        !matches!(self.kind.as_str(), "read" | "search" | "think")
-    }
-}
-
-/// What a driver asks the owner to decide: the request `id` (unique within
-/// the attempt), the digest of the exact operation it releases, what it is
-/// about across the session (`subject`, which a session grant matches), and
-/// how the owner sees it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AskedApproval {
-    pub id: String,
-    pub digest: String,
-    pub kind: RequestKind,
-    pub subject: String,
-    pub description: String,
-}
-
-/// How the host answers a driver's request for the owner's decision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Verdict {
-    /// Accepted, once or for the session: allow it once.
-    Allow,
-    /// Declined, or expired unanswered: refuse it once.
-    Reject,
-    /// The owner cancelled the attempt, or it stopped or moved on.
-    Cancel,
-}
+pub(crate) use crate::kernel::ports::{AskedApproval, ToolActivity, Verdict};
 
 /// How an attempt ended, as its driver tells it.
 #[derive(Debug, Clone)]

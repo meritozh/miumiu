@@ -5,10 +5,8 @@ use super::{
     client::{self, Connection, Inbound, Inbox},
     spec::{narrowest_row, session_mode},
 };
-use crate::harness::{
-    driver::{DriverEvent, DriverOutcome},
-    permission::{Jail, ModeRow, Reach},
-};
+use crate::kernel::ports::{Observed, ExternalEnd};
+use miumiu_core::permission::{Jail, ModeRow, Reach};
 use acp_core::{
     acp::{self, Client, ConnectTo},
     schema as v2,
@@ -61,7 +59,7 @@ pub(super) struct Attempt<'a> {
 /// answered `initialize` in protocol v2 (the SDK refuses any other).
 pub(super) struct Ended {
     pub introduced: Option<String>,
-    pub outcome: DriverOutcome,
+    pub outcome: ExternalEnd,
 }
 
 /// How far the attempt got, which decides what a failure means: before the
@@ -80,16 +78,16 @@ struct Progress {
 
 impl Progress {
     /// The outcome of an attempt that failed with `reason`.
-    fn failed(&self, reason: String) -> DriverOutcome {
+    fn failed(&self, reason: String) -> ExternalEnd {
         match (&self.widened, self.prompted) {
-            (Some(widened), _) => DriverOutcome::NeedsReconciliation {
+            (Some(widened), _) => ExternalEnd::NeedsReconciliation {
                 reason: format!("{widened}: {reason}"),
             },
-            (None, false) => DriverOutcome::NotStarted { reason },
-            (None, true) if self.may_write => DriverOutcome::NeedsReconciliation {
+            (None, false) => ExternalEnd::NotStarted { reason },
+            (None, true) if self.may_write => ExternalEnd::NeedsReconciliation {
                 reason: format!("the agent may have changed things: {reason}"),
             },
-            (None, true) => DriverOutcome::Failed { reason },
+            (None, true) => ExternalEnd::Failed { reason },
         }
     }
 }
@@ -98,14 +96,14 @@ pub(super) async fn run(
     agent: impl ConnectTo<Client>,
     attempt: &Attempt<'_>,
     stop: &CancellationToken,
-    events: &mpsc::Sender<DriverEvent>,
+    events: &mpsc::Sender<Observed>,
 ) -> Ended {
     let mut progress = Progress::default();
     let state = &mut progress;
     let result = client::connect(agent, |cx, mut inbox| async move {
         let held = tokio::select! {
             biased;
-            _ = stop.cancelled() => return Ok(DriverOutcome::Cancelled),
+            _ = stop.cancelled() => return Ok(ExternalEnd::Cancelled),
             opened = open(&cx, &mut inbox, attempt, state) => opened?,
         };
         let prompt = v2::PromptRequest::new(
@@ -114,13 +112,16 @@ pub(super) async fn run(
         );
         state.may_write = ModeRow::of(&held.judged) != ModeRow::Plan;
         state.prompted = true;
-        if let Err(error) = client::timed("session/prompt", cx.send_request(prompt).block_task()).await? {
+        let response = match client::timed("session/prompt", cx.send_request(prompt).block_task()).await? {
+            Ok(response) => response,
+            Err(error) => {
             state.prompted = acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error);
             return Err(error).context("the agent refused session/prompt");
-        }
+            }
+        };
         let binding = (attempt.bind)(&held.id.0);
         events
-            .send(DriverEvent::Accepted { binding })
+            .send(Observed::Accepted { binding, message_id: response.message_id.0.to_string() })
             .await
             .context("the host stopped listening")?;
         drain(&cx, &mut inbox, &held, attempt, stop, events, state).await
@@ -128,7 +129,7 @@ pub(super) async fn run(
     .await;
     let outcome = match result {
         Ok(outcome) => outcome,
-        Err(error) if error.is::<ResumeRefused>() => DriverOutcome::ResumeRefused { reason: format!("{error:#}") },
+        Err(error) if error.is::<ResumeRefused>() => ExternalEnd::ResumeRefused { reason: format!("{error:#}") },
         Err(error) => progress.failed(format!("{error:#}")),
     };
     Ended {
@@ -360,9 +361,9 @@ async fn drain(
     held: &HeldSession<'_>,
     attempt: &Attempt<'_>,
     stop: &CancellationToken,
-    events: &mpsc::Sender<DriverEvent>,
+    events: &mpsc::Sender<Observed>,
     progress: &mut Progress,
-) -> Result<DriverOutcome> {
+) -> Result<ExternalEnd> {
     let mut turn = Turn {
         held,
         calls: Calls::new(attempt, held.judged, &held.id),
@@ -423,17 +424,17 @@ async fn drain(
         );
         return Ok(match (progress.widened.is_some() || progress.may_write, turn.oversized) {
             (true, _) => progress.failed(reason),
-            (false, true) => DriverOutcome::Failed {
+            (false, true) => ExternalEnd::Failed {
                 reason: format!("the answer exceeds 1 MiB; {reason}"),
             },
-            (false, false) => DriverOutcome::Cancelled,
+            (false, false) => ExternalEnd::Cancelled,
         });
     };
     if progress.widened.is_some() {
         return Ok(progress.failed(format!("its turn ended as {reason:?}")));
     }
     if turn.oversized {
-        return Ok(DriverOutcome::Failed {
+        return Ok(ExternalEnd::Failed {
             reason: "the answer exceeds 1 MiB".into(),
         });
     }
@@ -441,36 +442,39 @@ async fn drain(
     let refused = turn.calls.refused();
     Ok(match reason {
         v2::StopReason::Error(error) => progress.failed(format!("the agent's turn failed: {:?}", error.error)),
-        v2::StopReason::EndTurn if answer.trim().is_empty() && refused => DriverOutcome::Failed {
+        v2::StopReason::EndTurn if answer.trim().is_empty() && refused => ExternalEnd::Failed {
             reason: "the agent ended its turn without an answer after one of its requests was refused".into(),
         },
-        v2::StopReason::EndTurn if answer.trim().is_empty() => DriverOutcome::Failed {
+        v2::StopReason::EndTurn if answer.trim().is_empty() => ExternalEnd::Failed {
             reason: "the agent ended its turn without an answer".into(),
         },
-        v2::StopReason::EndTurn => DriverOutcome::Answered {
+        v2::StopReason::EndTurn => ExternalEnd::Answered {
             text: answer,
             binding: (attempt.bind)(&held.id.0),
         },
-        v2::StopReason::Cancelled => DriverOutcome::Cancelled,
-        v2::StopReason::MaxTokens => DriverOutcome::Failed {
+        v2::StopReason::Cancelled => ExternalEnd::Cancelled,
+        v2::StopReason::MaxTokens => ExternalEnd::Failed {
             reason: "the agent ran out of tokens".into(),
         },
-        v2::StopReason::MaxTurnRequests => DriverOutcome::Failed {
+        v2::StopReason::MaxTurnRequests => ExternalEnd::Failed {
             reason: "the agent reached its limit of model requests".into(),
         },
-        v2::StopReason::Refusal => DriverOutcome::Failed {
+        v2::StopReason::Refusal => ExternalEnd::Failed {
             reason: "the agent refused the request".into(),
         },
         other => progress.failed(format!("the agent stopped for a reason MiuMiu does not know: {other:?}")),
     })
 }
 
-use crate::harness::drivers::emit;
+async fn emit(events: &mpsc::Sender<Observed>, event: Observed) -> Result<()> {
+    events.send(event).await.context("attempt event sink closed")
+}
+
 impl Turn<'_> {
     async fn take(
         &mut self,
         frame: Inbound,
-        events: &mpsc::Sender<DriverEvent>,
+        events: &mpsc::Sender<Observed>,
         progress: &mut Progress,
     ) -> Result<Option<v2::StopReason>> {
         let update = match frame {
@@ -495,7 +499,7 @@ impl Turn<'_> {
             ConfigOptionUpdate(options) if progress.widened.is_none() => {
                 if let Some(reason) = self.held.widened(&options.config_options) {
                     progress.widened = Some(reason.clone());
-                    emit(events, DriverEvent::Widened { reason }).await?;
+                    emit(events, Observed::Widened { reason }).await?;
                 }
             }
             AgentMessageChunk(chunk) => {
@@ -519,7 +523,7 @@ impl Turn<'_> {
         id: v2::MessageId,
         text: String,
         replace: bool,
-        events: &mpsc::Sender<DriverEvent>,
+        events: &mpsc::Sender<Observed>,
     ) -> Result<()> {
         if self.oversized {
             return Ok(());
@@ -546,16 +550,16 @@ impl Turn<'_> {
             text
         };
         if !draft.is_empty() {
-            emit(events, DriverEvent::Draft { text: draft }).await?;
+            emit(events, Observed::Draft { text: draft }).await?;
         }
         Ok(())
     }
 
-    async fn usage(&mut self, usage: v2::UsageUpdate, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+    async fn usage(&mut self, usage: v2::UsageUpdate, events: &mpsc::Sender<Observed>) -> Result<()> {
         if let Some((input_tokens, output_tokens)) = self.usage_reader.and_then(|read| read(usage.meta.value()?, self.resumed)) {
             emit(
                 events,
-                DriverEvent::Usage {
+                Observed::Usage {
                     input_tokens,
                     output_tokens,
                 },
@@ -571,7 +575,7 @@ impl Turn<'_> {
         }
         if let (Some(used), Some(size)) = self.context {
             if previous != self.context {
-                emit(events, DriverEvent::ContextUsage { used, size }).await?;
+                emit(events, Observed::ContextUsage { used, size }).await?;
             }
         }
         Ok(())

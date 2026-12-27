@@ -90,6 +90,7 @@ pub struct ExternalTarget {
     pub mode: EffectiveMode,
 }
 
+#[derive(Debug)]
 pub struct Probe {
     pub version: String,
     pub profile_rev: String,
@@ -103,6 +104,7 @@ pub struct ExternalSpec {
     pub key: EffectKey,
 }
 
+#[derive(Debug)]
 pub enum ExternalEnd {
     Answered {
         text: String,
@@ -132,6 +134,14 @@ pub struct ToolActivity {
     pub locations: Vec<PathBuf>,
 }
 
+impl ToolActivity {
+    /// Only these protocol kinds exclude mutation.
+    pub(crate) fn may_change(&self) -> bool {
+        !matches!(self.kind.as_str(), "read" | "search" | "think")
+    }
+}
+
+/// The digest identifies the exact request. A session grant matches the subject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedApproval {
     pub id: String,

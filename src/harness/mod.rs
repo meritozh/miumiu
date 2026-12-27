@@ -1,9 +1,9 @@
 //! The daemon owns routing, attempt identity and settlement across all harnesses.
 mod builtin;
 mod coordinator;
-pub(crate) mod disclosure;
+mod disclosure;
 mod draft;
-pub(crate) mod driver;
+mod driver;
 pub(crate) mod evidence;
 mod handoff;
 pub(crate) mod drivers;
@@ -17,7 +17,9 @@ mod routing;
 pub(crate) use builtin::BuiltinDriver;
 pub use coordinator::AttemptCoordinator;
 pub(crate) use projection_retry::{HeldProjection, StoppedWaiting};
-pub(crate) use driver::{Drivers, HarnessDriver};
+pub(crate) use driver::Drivers;
+#[cfg(test)]
+pub(crate) use driver::HarnessDriver;
 #[cfg(test)]
 pub(crate) use drivers::AcpDriver;
 pub(crate) use coordinator::{TurnParent, TurnRequest};

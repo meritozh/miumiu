@@ -1,9 +1,7 @@
 //! Session coverage and revision identity are independent of the transport.
-use crate::harness::drivers::{hash, Stamp};
-use crate::harness::{
-    driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
-    permission::ModeRow,
-};
+use super::{hash, Stamp};
+use miumiu_contracts::harness::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed};
+use miumiu_core::permission::ModeRow;
 use acp_core::{schema as v2, PermissionMode};
 use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
 use plugin_config::{AcpModes, HarnessEntry};

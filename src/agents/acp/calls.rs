@@ -11,7 +11,7 @@
 //! request answered so while the turn runs (the owner cancelled it, or the
 //! agent offered no option to allow or refuse it once) cancels the turn.
 use super::session::Attempt;
-use crate::harness::driver::{AskedApproval, DriverEvent, ToolActivity, Verdict};
+use crate::kernel::ports::{AskedApproval, Observed, ToolActivity, Verdict};
 use crate::tools::sandbox::canonical;
 use acp_core::{acp_v2, schema as v2};
 use anyhow::{Context, Result};
@@ -127,7 +127,7 @@ impl<'a> Calls<'a> {
         }
     }
 
-    pub(super) async fn update(&mut self, fields: v2::ToolCallUpdate, events: &mpsc::Sender<DriverEvent>) -> Result<()> {
+    pub(super) async fn update(&mut self, fields: v2::ToolCallUpdate, events: &mpsc::Sender<Observed>) -> Result<()> {
         let id = fields.tool_call_id.clone();
         let call = self.merged.entry(id.clone()).or_default();
         call.merge(fields);
@@ -137,7 +137,7 @@ impl<'a> Calls<'a> {
         }
         self.recorded.insert(id, activity.clone());
         events
-            .send(DriverEvent::Activity { call: activity })
+            .send(Observed::Activity { call: activity })
             .await
             .context("the host stopped listening")
     }
@@ -148,7 +148,7 @@ impl<'a> Calls<'a> {
         &mut self,
         request: v2::RequestPermissionRequest,
         responder: Responder,
-        events: &mpsc::Sender<DriverEvent>,
+        events: &mpsc::Sender<Observed>,
     ) -> Result<()> {
         if self.cancelled || request.session_id != *self.session {
             answer(responder, &request.options, Verdict::Cancel);
@@ -210,8 +210,8 @@ impl<'a> Calls<'a> {
                 let (tell, verdict) = tokio::sync::oneshot::channel();
                 let key = asked.id.clone();
                 events
-                    .send(DriverEvent::Approval {
-                        request: asked,
+                    .send(Observed::Permission {
+                        ask: asked,
                         answer: tell,
                     })
                     .await
@@ -237,11 +237,11 @@ impl<'a> Calls<'a> {
         id: &v2::ToolCallId,
         description: String,
         allowed: bool,
-        events: &mpsc::Sender<DriverEvent>,
+        events: &mpsc::Sender<Observed>,
     ) -> Result<()> {
         self.cancels_turn |= answer(responder, options, if allowed { Verdict::Allow } else { Verdict::Reject });
         self.refused |= !allowed;
-        let decided = DriverEvent::Decided {
+        let decided = Observed::Decided {
             id: shown(&id.0),
             description,
             allowed: allowed && !self.cancels_turn,

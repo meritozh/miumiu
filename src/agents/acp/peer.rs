@@ -1,6 +1,6 @@
 //! Scripted in-process ACP v2 backend for offline driver and host tests.
 use super::launch::Connect;
-use crate::harness::permission::ModeRow;
+use miumiu_core::permission::ModeRow;
 use acp_core::{
     acp::{self, Client, DynConnectTo},
     schema as v2, AgentBackend, BackendAgent, SessionContext,

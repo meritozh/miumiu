@@ -3,7 +3,7 @@ use miumiu_contracts::harness::{DriverTraits, HarnessProfile};
 use miumiu_core::permission::{self, EffectiveMode, Runner, RuntimeMode};
 
 pub(crate) use miumiu_core::permission::{
-    approval_expiry, builtin_gate, exposes, Asked, Bound, Gate, Jail, ModeRow, Reach, Refused,
+    approval_expiry, builtin_gate, exposes, Asked, Bound, Gate, Reach, Refused,
 };
 
 pub(crate) fn resolve(

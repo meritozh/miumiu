@@ -5,10 +5,8 @@ use super::{
     spec::{AgentSpec, ModeHold},
     AcpDriver,
 };
-use crate::{
-    harness::{permission::ModeRow, HarnessDriver},
-    tools::sandbox::Sandbox,
-};
+use crate::tools::sandbox::Sandbox;
+use miumiu_core::permission::ModeRow;
 use acp_core::{acp::AcpAgentConfig, schema::Meta, HarnessConfig, HarnessKind, NativeAcpBridge, PermissionMode};
 use acp_router::{
     AntigravityConfig, ClaudeAgent, ClaudeConfig, CodexAgent, CodexConfig, GrokConfig, HarnessRegistry, UniverseAgent,
@@ -42,7 +40,7 @@ impl Connect for Adapter {
     }
 }
 
-pub(crate) fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Arc<Sandbox>) -> Arc<dyn HarnessDriver> {
+pub fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Arc<Sandbox>) -> Arc<AcpDriver> {
     let create = |binary: &str, extra: &[String], containment, build: Build| Adapter {
         command: Command::new(binary, extra, env, containment, sandbox),
         build,
@@ -215,7 +213,7 @@ fn result_usage(meta: &Meta, _: bool) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::driver::ProbeTarget;
+    use crate::kernel::ports::{ExternalAgent, ExternalTarget};
     use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
     use std::os::unix::fs::PermissionsExt;
 
@@ -271,9 +269,9 @@ mod tests {
         });
         let driver = driver_for("other", &entry, &env, &sandbox);
         assert!(driver.traits().needs_shell);
-        let target = ProbeTarget {
-            profile: None,
-            workspace: Some(dir.path()),
+        let target = ExternalTarget {
+            profile: "other".into(),
+            cwd: dir.path().to_owned(),
             mode: EffectiveMode {
                 runtime: Auto,
                 interaction: InteractionMode::Plan,
@@ -281,9 +279,8 @@ mod tests {
                 fallback: false,
             },
         };
-        assert!(!driver.probe(&target).await.available);
+        assert!(driver.probe(&target).await.is_err());
         install("0.179.0");
-        let probe = driver.probe(&target).await;
-        assert!(probe.available, "{:?}", probe.reason);
+        driver.probe(&target).await.unwrap();
     }
 }

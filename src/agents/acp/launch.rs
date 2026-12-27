@@ -1,5 +1,6 @@
 //! Resolve executables and prepare the only environment an adapter may inherit.
-use crate::{harness::permission::ModeRow, tools::sandbox::Sandbox};
+use miumiu_core::permission::ModeRow;
+use crate::tools::sandbox::Sandbox;
 use acp_core::{
     acp::{Client, DynConnectTo},
     HarnessConfig, PermissionMode,
@@ -11,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) struct Env {
+pub struct Env {
     pub vars: Vec<(OsString, OsString)>,
     pub home: Option<PathBuf>,
 }
