@@ -32,6 +32,52 @@ async fn fork_owns_the_same_prefix_and_purge_retires_only_confirmed_sources() {
         kernel.fork(id, 2).await,
         Err(Error::Rejected(Rejection::InvalidInput))
     ));
+    let other = kernel.open(chat(dir.path())).await.unwrap();
+    let original = kernel.head(id).await.unwrap();
+    assert_eq!(original.through, at);
+    assert_eq!(kernel.blob(id, blob).await.unwrap(), body.as_bytes());
+    for (session, key) in [
+        (other, blob),
+        (id, original.head.system),
+        (id, original.head.tools),
+    ] {
+        assert!(matches!(
+            kernel.blob(session, key).await,
+            Err(Error::NotFound)
+        ));
+    }
+    let cursor = kernel.inbox(None).next().await.unwrap().cursor;
+    kernel.set_title(id, Some("my title".into())).await.unwrap();
+    let page = kernel.inbox(Some(cursor)).next().await.unwrap();
+    assert_eq!(page.hints.sessions, page.cursor);
+    let renamed = kernel.head(id).await.unwrap();
+    assert_eq!(renamed.title.as_deref(), Some("my title"));
+    assert_eq!(renamed.head, original.head);
+    assert!(kernel.sessions().await.unwrap().contains(&renamed));
+    assert_eq!(kernel.watch(id, None).next().await.unwrap().records, first);
+    let mut all = vec![];
+    let mut before = None;
+    loop {
+        let mut page = kernel.history(id, before, 2).await.unwrap();
+        assert!(page.records.len() <= 2);
+        page.records.append(&mut all);
+        all = page.records;
+        before = page.before;
+        if before.is_none() {
+            break;
+        }
+    }
+    assert_eq!(all, first);
+    assert!(kernel
+        .history(id, Some(1), 2)
+        .await
+        .unwrap()
+        .records
+        .is_empty());
+    assert!(matches!(
+        kernel.history(id, None, 0).await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
     let initial = kernel.purge(id, None).await.unwrap();
     let branch = kernel.fork(id, at).await.unwrap();
     assert!(matches!(
@@ -72,6 +118,13 @@ async fn fork_owns_the_same_prefix_and_purge_retires_only_confirmed_sources() {
     let before = watch.next().await.unwrap().cursor;
     let purged = kernel.purge(id, Some(preview.digest)).await.unwrap();
     assert!(purged.purged && purged.visibility_epoch > before);
+    assert!(matches!(kernel.blob(id, blob).await, Err(Error::NotFound)));
+    assert!(matches!(
+        kernel.set_title(id, Some("late".into())).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(kernel.head(id).await, Err(Error::NotFound)));
+    assert_eq!(kernel.blob(branch, blob).await.unwrap(), body.as_bytes());
     assert_eq!(
         kernel.inbox(Some(before)).next().await.unwrap().previous,
         None
@@ -116,6 +169,8 @@ async fn fork_owns_the_same_prefix_and_purge_retires_only_confirmed_sources() {
     assert_eq!(model.request_count(), 4);
     let preview = kernel.purge(branch, None).await.unwrap();
     kernel.purge(branch, Some(preview.digest)).await.unwrap();
+    let preview = kernel.purge(other, None).await.unwrap();
+    kernel.purge(other, Some(preview.digest)).await.unwrap();
     kernel.shutdown().await.unwrap();
     let db = mmdb::Store::open(path).unwrap().snapshot();
     assert_eq!(db.blob_refcount(blob).unwrap(), 0);
@@ -160,6 +215,7 @@ async fn previews_list_live_blockers_and_unresolved_effects_prevent_purge() {
         Err(Error::Rejected(Rejection::Busy))
     ));
     let gate = kernel.inbox(None).next().await.unwrap().gates[0].0;
+    assert_eq!(kernel.gates().await.unwrap()[0].0, gate);
     kernel
         .resolve(gate, "verified".into(), Resolution::Absent)
         .await

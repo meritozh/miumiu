@@ -3,6 +3,40 @@
 use super::*;
 use serde_json::Value;
 
+pub(super) fn title_key(id: SessionId) -> Vec<u8> {
+    [b"title/".as_slice(), id.0.as_bytes()].concat()
+}
+
+impl ReadView {
+    pub fn title(&self, id: SessionId) -> Result<Option<String>> {
+        get(&self.snapshot, &self.storage.spaces.meta, title_key(id))
+    }
+}
+
+impl Store {
+    /// A label never changes a prompt or the actor's expected version.
+    pub fn commit_title(&self, id: SessionId, title: Option<&str>) -> Result<CommitCursor> {
+        let spaces = &self.0.spaces;
+        let mut tx = self
+            .0
+            .engine
+            .write_tx()
+            .durability(Some(PersistMode::SyncAll));
+        spaces.session(&tx, id)?.ok_or(StoreError::Gone)?;
+        match title {
+            Some(label) if label.trim().is_empty() => {
+                return Err(StoreError::Invalid("empty title"))
+            }
+            Some(label) => tx.insert(&spaces.meta, title_key(id), serde_json::to_vec(label)?),
+            None => tx.remove(&spaces.meta, title_key(id)),
+        }
+        let next = spaces.reserve_cursor(&mut tx)?;
+        spaces.update_hints(&mut tx, |h| h.sessions = next)?;
+        tx.commit()?;
+        Ok(next)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum SettingKey<T = String> {
     Project(T),

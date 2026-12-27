@@ -9,6 +9,7 @@ mod recovery;
 mod store;
 mod supervisor;
 mod tree;
+mod views;
 mod watch;
 
 use committer::Committer;
@@ -32,6 +33,7 @@ use store::Reader;
 use supervisor::Supervisor;
 use tokio_util::sync::DropGuard;
 use uuid::Uuid;
+pub use views::{HistoryPage, SessionSummary};
 pub use watch::{Draft, Inbox, InboxPage, Page, Watch};
 
 #[derive(Debug, thiserror::Error)]
@@ -273,6 +275,11 @@ impl Kernel {
             .await?
             .resolve(gate, evidence, resolution)
             .await
+    }
+
+    /// A client resuming in another era must drop both sequence and inbox cursors.
+    pub fn era(&self) -> &StoreEraId {
+        &self.era
     }
 
     pub fn inbox(&self, from: Option<mmdb::CommitCursor>) -> Inbox {

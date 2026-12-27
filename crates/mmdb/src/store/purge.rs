@@ -75,6 +75,7 @@ impl ReadView {
                 return Err(StoreError::Invalid("active turn"));
             }
         }
+        tx.remove(&spaces.meta, settings::title_key(id));
         refs.session(row, -1);
         self.visit_log(id, row.state.seq, |record| {
             refs.entry(&record.entry, -1);

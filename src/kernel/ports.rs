@@ -20,6 +20,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub trait Store: Send + Sync {
+    fn commit_title(
+        &self,
+        id: miumiu_core::session::SessionId,
+        title: Option<&str>,
+    ) -> Result<CommitCursor, StoreError>;
     fn commit_setting(
         &self,
         key: super::SettingKey,
@@ -35,6 +40,14 @@ pub trait Store: Send + Sync {
 }
 
 impl Store for mmdb::Store {
+    fn commit_title(
+        &self,
+        id: miumiu_core::session::SessionId,
+        title: Option<&str>,
+    ) -> Result<CommitCursor, StoreError> {
+        self.commit_title(id, title)
+    }
+
     fn commit_setting(
         &self,
         key: super::SettingKey,

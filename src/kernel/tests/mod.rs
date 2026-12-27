@@ -6,6 +6,13 @@ use std::path::Path;
 // Fault injectors intercept session batches only.
 macro_rules! auxiliary_writes {
     ($store:ident) => {
+        fn commit_title(
+            &self,
+            id: miumiu_core::session::SessionId,
+            title: Option<&str>,
+        ) -> Result<CommitCursor, StoreError> {
+            self.$store.commit_title(id, title)
+        }
         fn commit_setting(
             &self,
             key: SettingKey,

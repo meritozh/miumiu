@@ -10,6 +10,25 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct References(BTreeMap<BlobRef, i64>);
 
+impl ReadView {
+    pub fn session_blob(&self, id: SessionId, key: BlobRef) -> Result<Option<Vec<u8>>> {
+        let Some((head, _)) = self.session_tip(id)? else {
+            return Ok(None);
+        };
+        for row in self.records(id, head.spec.visible_from.saturating_sub(1)) {
+            let mut refs = References::default();
+            refs.entry(&row?.entry, 1);
+            if refs.0.contains_key(&key) {
+                return self
+                    .blob(key)?
+                    .map(Some)
+                    .ok_or(StoreError::Corrupt("missing referenced blob"));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl References {
     fn add(&mut self, key: BlobRef, delta: i64) {
         *self.0.entry(key).or_default() += delta;

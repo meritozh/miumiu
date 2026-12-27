@@ -7,7 +7,7 @@ use miumiu_core::{
 use mmdb::{store_format::StoreEraId, CommitCursor, ReadView, StoreError};
 use tokio::sync::watch;
 
-const PAGE: usize = 128;
+pub(super) const PAGE: usize = 128;
 const MAX_REPLAY: Seq = 4096;
 
 #[derive(Debug)]
@@ -122,19 +122,8 @@ fn page(
         return Ok(None);
     }
     let start = previous.unwrap_or_else(|| floor.max(tip.saturating_sub(PAGE as u64)));
-    let records = view
-        .records(id, start)
-        .take(PAGE)
-        .collect::<Result<Vec<_>, _>>()?;
-    let through = records.last().map_or(start, |r| r.seq);
-    if through != tip.min(start.saturating_add(PAGE as u64))
-        || records
-            .iter()
-            .enumerate()
-            .any(|(i, r)| r.seq != start + i as u64 + 1)
-    {
-        return Err(StoreError::Corrupt("gap in session watch").into());
-    }
+    let through = tip.min(start.saturating_add(PAGE as u64));
+    let records = records(view, id, start, through)?;
     Ok(Some(Page {
         era: view.era().clone(),
         cursor,
@@ -143,6 +132,23 @@ fn page(
         through,
         records,
     }))
+}
+
+pub(super) fn records(view: &ReadView, id: SessionId, start: Seq, end: Seq) -> Result<Vec<Record>> {
+    let records = view
+        .records(id, start)
+        .take((end - start) as usize)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if records.len() != (end - start) as usize
+        || records
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.seq != start + i as u64 + 1)
+    {
+        return Err(StoreError::Corrupt("gap in session log").into());
+    }
+    Ok(records)
 }
 
 /// Open gates on reset, otherwise latest projections (including closures)
