@@ -31,11 +31,9 @@ use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
 use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
-#[cfg(feature = "feature-work-graph")]
-use crate::runtime::graph::GraphRecoveryReport;
 use crate::runtime::graph::GraphEngine;
-#[cfg(any(feature = "feature-mcp", feature = "feature-work-graph"))]
-use crate::runtime::graph::{GraphStore, RuntimeGraphExecutor};
+#[cfg(feature = "feature-work-graph")]
+use crate::runtime::graph::{GraphRecoveryReport, GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
@@ -399,13 +397,8 @@ async fn start_services<B: Bundle>(
     // Agent calls, the delegate tool's and a graph's agent nodes', reach the
     // session runtime once it is built below.
     let agent_calls = crate::runtime::agent_call::AgentCalls::default();
-    // The graph runtime serves Work's graphs and MCP; delegate makes agent
-    // calls of its own and needs no graph.
-    #[cfg(any(feature = "feature-work-graph", feature = "feature-mcp"))]
-    let graph = if [crate::features::ORCHESTRATION_WORK_GRAPH, crate::features::EXTENSION_MCP]
-        .iter()
-        .any(|f| compiled.contains(f))
-    {
+    #[cfg(feature = "feature-work-graph")]
+    let graph = if compiled.contains(&crate::features::ORCHESTRATION_WORK_GRAPH) {
         Some(
             start_graph(
                 &store,
@@ -426,7 +419,7 @@ async fn start_services<B: Bundle>(
     } else {
         None
     };
-    #[cfg(not(any(feature = "feature-work-graph", feature = "feature-mcp")))]
+    #[cfg(not(feature = "feature-work-graph"))]
     let graph: Option<Arc<GraphRuntimeServices>> = None;
 
     #[cfg(feature = "feature-skills")]
@@ -459,10 +452,6 @@ async fn start_services<B: Bundle>(
 
     #[cfg(feature = "feature-mcp")]
     let mcp = if compiled.contains(&crate::features::EXTENSION_MCP) {
-        anyhow::ensure!(
-            graph.is_some(),
-            "graph runtime must be started for MCP feature"
-        );
         Some(start_mcp(&config, &tools, cleanup).await?)
     } else {
         None
@@ -850,7 +839,7 @@ fn exempt_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
     vec![PathBuf::from(&paths.default_workspace)]
 }
 
-#[cfg(any(feature = "feature-mcp", feature = "feature-work-graph"))]
+#[cfg(feature = "feature-work-graph")]
 async fn start_graph(
     store: &Arc<RuntimeStore>,
     router: &Arc<LlmRouter>,
@@ -879,13 +868,7 @@ async fn start_graph(
     );
     // Its runs' agent calls were recovered with the attempts before it.
     let recovery = engine.recover_incomplete(calls).await?;
-    #[cfg(not(feature = "feature-work-graph"))]
-    let _ = recovery;
-    Ok(Arc::new(GraphRuntimeServices {
-        engine,
-        #[cfg(feature = "feature-work-graph")]
-        recovery,
-    }))
+    Ok(Arc::new(GraphRuntimeServices { engine, recovery }))
 }
 
 #[cfg(feature = "feature-skills")]
@@ -1343,6 +1326,46 @@ mod tests {
         assert!(!unconfined.iter().any(|name| name == "shell") && unconfined.iter().any(|name| name == "read"), "{unconfined:?}");
         let confined = registered(ProcessPolicy::default());
         assert!(confined.iter().any(|name| name == "shell"), "{confined:?}");
+    }
+
+    #[cfg(feature = "feature-mcp")]
+    #[tokio::test]
+    async fn mcp_discovers_and_calls_a_tool_without_graph() {
+        use crate::features::{FeatureProfile, EXTENSION_MCP};
+
+        struct McpBundle;
+        impl Bundle for McpBundle {
+            fn name() -> &'static str { "mcp-only" }
+            fn compiled_features() -> &'static [&'static str] { &[EXTENSION_MCP] }
+            fn compiled_providers() -> &'static [ProviderId] { &[] }
+            fn default_profile() -> FeatureProfile {
+                let mut profile = crate::features::standard_profile();
+                profile.features.retain(|entry| entry.feature.as_str() == EXTENSION_MCP);
+                profile
+            }
+        }
+
+        let server = crate::mcp::client::testing::echo_server().await;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        std::fs::write(&paths.config, json!({
+            "llm": {"providers": {}, "routing": {}},
+            "mcp": {"servers": {"remote": {"url": server.url}}}
+        }).to_string()).unwrap();
+
+        let composition = CoreComposition::start::<McpBundle>(&paths).await.unwrap();
+        assert!(composition.graph.is_none());
+        assert!(composition.mcp.is_some());
+        let features = composition.sessions.default_features();
+        let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, features);
+        let name = "mcp__remote__echo";
+        assert_eq!(tools.get(name).unwrap().feature.as_str(), EXTENSION_MCP);
+        let context = ToolInvocationContext::new(FeatureScopeId::GLOBAL, features);
+        let response = tools.execute(name, &json!({"text": "hello"}), &context).await;
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.output["content"][0]["text"], "hello");
+        composition.shutdown().await.unwrap();
     }
 
     #[test]
