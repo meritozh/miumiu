@@ -711,26 +711,24 @@ struct RawAppConfig {
     daemon: DaemonConfig,
 }
 
-/// Features renamed since older configs were written: (old name, new name).
-const RENAMED_FEATURES: [(&str, &str); 1] = [(
-    "orchestration/workflow",
-    miumiu_core::profiles::ORCHESTRATION_WORK_GRAPH,
-)];
-
-/// The name a feature goes by now, for a name an older config may have written.
-fn current_feature_name(name: &str) -> &str {
-    RENAMED_FEATURES
-        .iter()
-        .find(|(old, _)| *old == name)
-        .map_or(name, |&(_, new)| new)
+/// Older configs named each grant with an instance id equal to its feature.
+/// A distinct instance cannot be represented by a feature grant.
+fn remove_instance_id(entry: &mut serde_json::Value, profile: &str, index: usize) -> Result<(), ConfigError> {
+    let Some(id) = entry.as_object_mut().and_then(|entry| entry.remove("id")) else {
+        return Ok(());
+    };
+    let feature = &entry["feature"];
+    if id.is_string() && id == *feature {
+        return Ok(());
+    }
+    Err(ConfigError::Validation(format!(
+        "agents.profiles.{profile}.features[{index}] has instance id {id} for feature {feature}: \
+         feature instance ids were removed; list each feature once, without an id"
+    )))
 }
 
-/// Rewrites the feature entries of `agents.profiles` that older configs wrote,
-/// since `miumiu reset` leaves config.json alone. Instance ids are gone: an id
-/// naming its own feature (the only kind a bundle ever mounted), under the
-/// feature's old or new name, is dropped; any other id named something that no
-/// longer exists and is refused. A renamed feature is read under its new name,
-/// with a warning that the file still has the old one.
+/// Reset leaves config.json intact. Drop retired grants only in memory, pointing
+/// the owner to their original positions in the file.
 fn read_older_profile_features(config: &mut serde_json::Value) -> Result<Vec<String>, ConfigError> {
     let mut warnings = Vec::new();
     let Some(profiles) = config
@@ -746,32 +744,17 @@ fn read_older_profile_features(config: &mut serde_json::Value) -> Result<Vec<Str
         else {
             continue;
         };
-        for (index, entry) in entries.iter_mut().enumerate() {
-            let Some(entry) = entry.as_object_mut() else { continue };
-            if let Some(id) = entry.remove("id") {
-                let feature = entry.get("feature").unwrap_or(&serde_json::Value::Null);
-                // An owner who renames only the feature, as the warning below
-                // asks, leaves the id under the old name.
-                let names_its_feature = match (id.as_str(), feature.as_str()) {
-                    (Some(id), Some(feature)) => current_feature_name(id) == current_feature_name(feature),
-                    _ => false,
-                };
-                if !names_its_feature {
-                    return Err(ConfigError::Validation(format!(
-                        "agents.profiles.{name}.features[{index}] has instance id {id} for feature {feature}: \
-                         feature instance ids were removed; list each feature once, without an id"
-                    )));
-                }
-            }
-            let Some(feature) = entry.get_mut("feature") else { continue };
-            let Some((old, new)) = RENAMED_FEATURES.iter().find(|(old, _)| feature == old) else {
+        for (index, mut entry) in std::mem::take(entries).into_iter().enumerate() {
+            if let Some(feature @ ("orchestration/work" | "orchestration/work-graph" | "orchestration/workflow")) =
+                entry.get("feature").and_then(serde_json::Value::as_str)
+            {
+                warnings.push(format!(
+                    "agents.profiles.{name}.features[{index}]: feature `{feature}` was retired. Remove it from config.json."
+                ));
                 continue;
-            };
-            *feature = serde_json::Value::from(*new);
-            warnings.push(format!(
-                "agents.profiles.{name}.features[{index}]: feature `{old}` is now `{new}` and was read as it; \
-                 rename it in config.json"
-            ));
+            }
+            remove_instance_id(&mut entry, name, index)?;
+            entries.push(entry);
         }
     }
     Ok(warnings)
@@ -1021,6 +1004,55 @@ mod tests {
     }
 
     #[test]
+    fn retired_grants_warn_at_their_original_positions_without_replacing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let config = serde_json::json!({
+            "llm": { "providers": {}, "routing": {} },
+            "agents": { "defaultProfile": "personal", "profiles": {
+                "personal": { "id": "personal", "revision": 2, "features": [
+                    { "feature": "orchestration/work" },
+                    { "id": "workspace/read", "feature": "workspace/read", "config": { "limit": 8 } },
+                    { "id": "orchestration/workflow", "feature": "orchestration/work-graph" }
+                ] },
+                "other": { "id": "other", "revision": 1, "features": [
+                    { "id": "orchestration/workflow", "feature": "orchestration/workflow" }
+                ] }
+            } }
+        }).to_string();
+        std::fs::write(&paths.config, &config).unwrap();
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        let profile = &cfg.agents.profiles["personal"];
+        assert_eq!(profile.revision, 2);
+        assert_eq!(profile.features.len(), 1);
+        assert_eq!(profile.features[0].feature.as_str(), "workspace/read");
+        assert_eq!(profile.features[0].config["limit"], 8);
+        assert!(cfg.agents.profiles["other"].snapshot().unwrap().grants.is_empty());
+        assert_eq!(cfg.read_warnings.len(), 3);
+        for (profile, index, feature) in [
+            ("personal", 0, "orchestration/work"),
+            ("personal", 2, "orchestration/work-graph"),
+            ("other", 0, "orchestration/workflow"),
+        ] {
+            assert!(cfg.read_warnings.contains(&format!(
+                "agents.profiles.{profile}.features[{index}]: feature `{feature}` was retired. Remove it from config.json."
+            )));
+        }
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), config);
+    }
+
+    #[test]
+    fn standard_stub_uses_revision_three_without_retired_grants() {
+        let profile = miumiu_core::profiles::standard_profile();
+        let stub = stub_config_json(&profile);
+        let standard = &stub["agents"]["profiles"]["standard"];
+        assert_eq!(standard["revision"], 3);
+        assert!(standard["features"].as_array().unwrap().iter().all(|grant| {
+            !grant["feature"].as_str().unwrap().starts_with("orchestration/work")
+        }));
+    }
+
+    #[test]
     fn load_config_reads_older_profile_feature_entries() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
@@ -1046,33 +1078,11 @@ mod tests {
         // Written back, the profile has no ids left.
         assert!(serde_json::to_value(profile).unwrap()["features"].as_array().unwrap().iter().all(|entry| entry.get("id").is_none()));
 
-        // `orchestration/workflow` is read as `orchestration/work-graph`, with a
-        // warning per entry; the first is how the standard profile wrote it.
-        write(serde_json::json!([
-            { "id": "orchestration/workflow", "feature": "orchestration/workflow" },
-        ]));
-        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
-        assert_eq!(cfg.agents.profiles["personal"].features.iter().map(|entry| entry.feature.as_str()).collect::<Vec<_>>(), ["orchestration/work-graph"]);
-        assert!(cfg.agents.default_snapshot().unwrap().contains_feature_id(miumiu_core::profiles::ORCHESTRATION_WORK_GRAPH));
-        assert_eq!(
-            cfg.read_warnings,
-            ["agents.profiles.personal.features[0]: feature `orchestration/workflow` is now `orchestration/work-graph` and was read as it; rename it in config.json"]
-        );
-        // Renaming only the feature, as the warning asks, leaves the id under the
-        // old name; it still names its own feature and is dropped.
-        write(serde_json::json!([
-            { "id": "orchestration/workflow", "feature": "orchestration/work-graph" },
-        ]));
-        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
-        assert_eq!(cfg.agents.profiles["personal"].features.iter().map(|entry| entry.feature.as_str()).collect::<Vec<_>>(), ["orchestration/work-graph"]);
-        assert!(cfg.read_warnings.is_empty(), "{:?}", cfg.read_warnings);
-        // Both names in one profile are one feature granted twice.
-        write(serde_json::json!([{ "feature": "orchestration/workflow" }, { "feature": "orchestration/work-graph" }]));
+        write(serde_json::json!([{ "feature": "workspace/read" }, { "feature": "workspace/read" }]));
         let error = load_config(&paths).unwrap_err().to_string();
-        assert!(error.contains("duplicate feature `orchestration/work-graph`"), "{error}");
+        assert!(error.contains("duplicate feature `workspace/read`"), "{error}");
 
-        // Any other id named an instance that no longer exists, a renamed
-        // feature's old name included.
+        // An unrelated instance id is still invalid, including a retired name.
         write(serde_json::json!([{ "id": "project-read", "feature": "workspace/read" }]));
         let error = load_config(&paths).unwrap_err().to_string();
         assert!(error.contains("agents.profiles.personal.features[0]") && error.contains("\"project-read\"") && error.contains("\"workspace/read\"") && error.contains("instance ids were removed"), "{error}");

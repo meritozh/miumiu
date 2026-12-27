@@ -13,8 +13,6 @@ pub const KNOWLEDGE_MEMORY: &str = "knowledge/memory";
 pub const EXTENSION_SKILLS: &str = "extension/skills";
 pub const EXTENSION_MCP: &str = "extension/mcp";
 pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
-pub const ORCHESTRATION_WORK_GRAPH: &str = "orchestration/work-graph";
-pub const ORCHESTRATION_WORK: &str = "orchestration/work";
 
 fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
     FeatureProfile {
@@ -33,7 +31,7 @@ fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
 pub fn standard_profile() -> FeatureProfile {
     profile(
         "standard",
-        2,
+        3,
         &[
             WORKSPACE_READ,
             WORKSPACE_WRITE,
@@ -43,8 +41,6 @@ pub fn standard_profile() -> FeatureProfile {
             EXTENSION_SKILLS,
             EXTENSION_MCP,
             ORCHESTRATION_DELEGATE,
-            ORCHESTRATION_WORK_GRAPH,
-            ORCHESTRATION_WORK,
         ],
     )
 }
@@ -57,7 +53,7 @@ pub fn research_profile() -> FeatureProfile {
     profile(
         "research",
         2,
-        &[WORKSPACE_READ, NETWORK_WEB, KNOWLEDGE_MEMORY, EXTENSION_SKILLS, ORCHESTRATION_WORK],
+        &[WORKSPACE_READ, NETWORK_WEB, KNOWLEDGE_MEMORY, EXTENSION_SKILLS],
     )
 }
 

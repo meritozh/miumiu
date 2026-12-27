@@ -64,8 +64,6 @@ impl Bundle for StandardBundle {
 
     fn compiled_features() -> &'static [&'static str] {
         &[
-            #[cfg(feature = "feature-work")]
-            crate::features::ORCHESTRATION_WORK,
             crate::features::WORKSPACE_READ,
             crate::features::WORKSPACE_WRITE,
             crate::features::PROCESS_SHELL,
@@ -74,7 +72,6 @@ impl Bundle for StandardBundle {
             crate::features::EXTENSION_SKILLS,
             crate::features::EXTENSION_MCP,
             crate::features::ORCHESTRATION_DELEGATE,
-            crate::features::ORCHESTRATION_WORK_GRAPH,
         ]
     }
 
@@ -117,8 +114,6 @@ impl Bundle for ResearchBundle {
 
     fn compiled_features() -> &'static [&'static str] {
         &[
-            #[cfg(feature = "feature-work")]
-            crate::features::ORCHESTRATION_WORK,
             crate::features::WORKSPACE_READ,
             crate::features::NETWORK_WEB,
             crate::features::KNOWLEDGE_MEMORY,
@@ -1232,6 +1227,29 @@ mod tests {
                 DefaultBundle::name()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_features_in_other_profiles_still_block_startup() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let config = json!({
+            "llm": { "providers": {}, "routing": {} },
+            "agents": { "defaultProfile": "personal", "profiles": {
+                "personal": { "id": "personal", "revision": 2, "features": [
+                    { "feature": "orchestration/work" }, { "feature": "workspace/read" }
+                ] },
+                "other": { "id": "other", "revision": 1, "features": [
+                    { "feature": "orchestration/work-extra" }
+                ] }
+            } }
+        });
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        let error = CoreComposition::start::<DefaultBundle>(&paths).await.err().expect("unknown feature");
+        assert!(error.to_string().contains("orchestration/work-extra"), "{error}");
+        assert!(!Path::new(&paths.runtime_store_dir).exists());
+        assert!(!Path::new(&paths.memory_store_dir).exists());
     }
 
     #[tokio::test]
