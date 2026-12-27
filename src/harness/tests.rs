@@ -753,7 +753,7 @@ async fn an_observation_projects_a_held_rounds_outcome_itself() {
     let workspace = _dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new());
+    let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let rounds = Arc::new(FakeRounds::default());
     harness.restore(&context, Some(rounds.clone() as Arc<dyn Rounds>)).await.unwrap();
@@ -924,12 +924,13 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     let env = HarnessEnv::new();
     let ledger = AttemptLedger::new(env.state.clone(), None);
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
+    let features = crate::features::standard_snapshot();
     let coord = crate::harness::AttemptCoordinator::new(
         env._store.clone(),
         ledger.clone(),
-        test_drivers(&ledger, capture_router(model), Vec::new()),
+        test_drivers(&ledger, capture_router(model), &features, Vec::new()),
         default_ws.clone(),
-        &crate::features::standard_snapshot(),
+        &features,
         false,
         RuntimeMode::FullAccess,
         String::new(),
@@ -1115,14 +1116,15 @@ async fn chat_sessions(model: Arc<dyn miumiu_contracts::model::ModelClient>) -> 
 
 /// `chat_sessions` routing over `others` besides the builtin.
 async fn chat_sessions_over(model: Arc<dyn miumiu_contracts::model::ModelClient>, others: Vec<Arc<dyn super::HarnessDriver>>) -> ChatSessions {
-    chat_sessions_with(model, others, Default::default()).await
+    chat_sessions_with(model, others, Default::default(), crate::features::standard_snapshot()).await
 }
 
-/// `chat_sessions_over` whose turns run under the agents' run `budget`.
+/// `chat_sessions_over` with the agents' run budget and default feature grants.
 async fn chat_sessions_with(
     model: Arc<dyn miumiu_contracts::model::ModelClient>,
     others: Vec<Arc<dyn super::HarnessDriver>>,
     budget: crate::agent::types::AgentRunBudget,
+    features: FeatureSnapshot,
 ) -> ChatSessions {
     use mmdb::context::{MemoryBody, MemoryClass, MemoryInput, MemoryOrigin};
     let dir = tempfile::tempdir().unwrap();
@@ -1134,7 +1136,6 @@ async fn chat_sessions_with(
         .save_memory(mmdb::OperationId::new(), MemoryInput { body, sources: Vec::new() }).unwrap();
 
     let router = capture_router(model);
-    let features = crate::features::standard_snapshot();
     let tools = Arc::new(crate::tools::registry::ToolRegistry::new());
     let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
     let workspace = dir.path().join("workspace");
@@ -1149,7 +1150,7 @@ async fn chat_sessions_with(
         .collect();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), budget, sandbox));
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let drivers = test_drivers(&ledger, router.clone(), others);
+    let drivers = test_drivers(&ledger, router.clone(), &features, others);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router.clone(), tools.clone(), features, false);
@@ -1175,10 +1176,10 @@ async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -
     let store = f.context.runtime.clone();
     let ledger = AttemptLedger::new(store.shared_state(), None);
     crate::composition::bundle::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
-    let drivers = test_drivers(&ledger, f.router.clone(), others);
+    let features = f.sessions.default_features();
+    let drivers = test_drivers(&ledger, f.router.clone(), features, others);
     let workspace = f._dir.path().join("workspace");
-    let features = crate::features::standard_snapshot();
-    let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
+    let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&f.context, None).await.unwrap();
     harness
 }
@@ -1601,9 +1602,10 @@ async fn a_plan_turn_sees_no_tool_that_would_ask() {
 fn test_drivers(
     ledger: &AttemptLedger,
     models: Arc<crate::llm::router::LlmRouter>,
+    features: &FeatureSnapshot,
     others: Vec<Arc<dyn super::HarnessDriver>>,
 ) -> super::Drivers {
-    let builtin = super::BuiltinDriver::new(ledger.clone(), models, &crate::features::standard_snapshot());
+    let builtin = super::BuiltinDriver::new(ledger.clone(), models, features);
     super::Drivers::new(Arc::new(builtin), others).unwrap()
 }
 
@@ -1637,7 +1639,7 @@ fn routed_with(
     let model = Arc::new(advisor.unwrap_or_else(|| crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let router = capture_router(model);
     let ledger = AttemptLedger::new(store.shared_state(), None);
-    let drivers = test_drivers(&ledger, router.clone(), others);
+    let drivers = test_drivers(&ledger, router.clone(), &features, others);
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, budget, ceiling, String::new());
     harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, advise);
     harness
@@ -1970,7 +1972,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let ledger = AttemptLedger::new(store.shared_state(), None);
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let reviewers = external_drivers(dir.path());
-    let drivers = test_drivers(&ledger, capture_router(model), reviewers);
+    let drivers = test_drivers(&ledger, capture_router(model), &FeatureSnapshot::default(), reviewers);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, RuntimeMode::FullAccess, String::new());
     let no_reads = "this bundle has no workspace read grant";
     let decision = unread.registry.evaluate(&read_only, chat_asks(false, None)).await;
@@ -2800,7 +2802,7 @@ async fn a_driver_outside_the_daemon_is_stopped_at_its_deadline() {
     let fake = Arc::new(FakeDriver::new("fake", [script]));
     let budget = crate::agent::types::AgentRunBudget { max_duration: Some(std::time::Duration::from_millis(300)), ..Default::default() };
     let model = crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new());
-    let f = chat_sessions_with(Arc::new(model), vec![fake.clone()], budget).await;
+    let f = chat_sessions_with(Arc::new(model), vec![fake.clone()], budget, crate::features::standard_snapshot()).await;
     let asked = tokio::time::timeout(std::time::Duration::from_secs(10), ask_the_fake(&f, "late", "take your time"));
     asked.await.expect("the deadline stops the driver").unwrap_err();
 
@@ -3218,7 +3220,7 @@ async fn the_projection_retry_leaves_a_rounds_attempt_to_its_owner() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new());
+    let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     let decide = |run: &RunContext| {
@@ -3271,7 +3273,7 @@ async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new());
+    let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     for (session, retried) in [("observed-again", false), ("closed-by-retry", true)] {
@@ -3323,7 +3325,7 @@ async fn bare_harness() -> Bare {
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, Vec::new());
+    let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     harness.restore(&context, None).await.unwrap();
     Bare { _dir: dir, store, context, ledger, runs, harness, features }
@@ -4621,7 +4623,7 @@ async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
         max_total_tokens: std::num::NonZeroU64::new(1_000_000),
         ..Default::default()
     };
-    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget).await;
+    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget, crate::features::standard_snapshot()).await;
     let _delegate = register_delegate(&f);
     let (parent_run, ended) = ask_in(&f, "spending", "spend it", HarnessSelection::default()).await;
     ended.unwrap();
@@ -4670,7 +4672,7 @@ async fn a_parent_left_only_its_closing_call_delegates_nothing() {
         vec![MockStreamEvent::text("never asked"), MockStreamEvent::final_response_with_default_usage()],
     ]);
     let budget = crate::agent::types::AgentRunBudget { max_model_iterations: std::num::NonZeroUsize::new(2), ..Default::default() };
-    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget).await;
+    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), budget, crate::features::standard_snapshot()).await;
     let _delegate = register_delegate(&f);
     let (parent_run, ended) = ask_in(&f, "closing", "spend it", HarnessSelection::default()).await;
     ended.unwrap();
