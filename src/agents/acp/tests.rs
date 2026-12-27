@@ -168,6 +168,10 @@ impl Rig {
             let (mut seen, mut unanswered) = (Vec::new(), Vec::new());
             while let Some(event) = reported.recv().await {
                 seen.push(match event {
+                    Observed::Prepared { permit, .. } => {
+                        permit.send(()).unwrap();
+                        continue;
+                    }
                     Observed::Accepted { binding, message_id } => {
                         assert!(!message_id.is_empty());
                         if stopping == Stopping::OnceAccepted {
@@ -234,6 +238,40 @@ fn reason(outcome: &ExternalEnd) -> &str {
         | ExternalEnd::NeedsReconciliation { reason } => reason,
         other => panic!("no reason in {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn the_durable_permit_precedes_the_keyed_prompt_and_plan_has_no_mcp() {
+    let rig = Rig::new(Script::answering([answer(vec!["only once"])]), entry(None));
+    let spec = ExternalSpec {
+        target: ExternalTarget {profile: "scripted".into(), cwd: rig.workspace(), mode: planned()},
+        probe: rig.probe().await,
+        key: EffectKey(uuid::Uuid::new_v4()),
+        reach: ALL,
+    };
+    for allow in [false, true] {
+        let (events, mut stream) = mpsc::channel(8);
+        let input = Disclosure {prompt: ASKED.into(), through: 1};
+        let attempt = rig.driver.prompt(&spec, None, input, events, CancellationToken::new());
+        let respond = async {
+            let Some(Observed::Prepared {binding, permit}) = stream.recv().await else {panic!()};
+            assert!(rig.agent.seen.lock().unwrap().prompts.is_empty());
+            assert_eq!(binding.turn_id, spec.key.0.to_string());
+            if allow { permit.send(()).unwrap(); } else { drop(permit); }
+            stream.recv().await
+        };
+        let (end, first) = tokio::join!(attempt, respond);
+        if allow {
+            assert!(matches!(end.unwrap(), ExternalEnd::Answered {..}));
+            assert!(matches!(first, Some(Observed::Accepted {message_id, ..}) if !message_id.is_empty()));
+        } else {
+            assert!(matches!(end.unwrap(), ExternalEnd::NotStarted {..}));
+            assert!(first.is_none());
+        }
+    }
+    let seen = rig.agent.seen.lock().unwrap();
+    assert_eq!(seen.keys, [Some(spec.key.0.to_string())]);
+    assert_eq!(seen.mcp_counts, [0, 0]);
 }
 
 /// An attempt opens a session in its workspace, sets it to the agent's plan

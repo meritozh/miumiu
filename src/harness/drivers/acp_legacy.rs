@@ -106,8 +106,11 @@ impl HarnessDriver for AcpDriver {
         let run = self.prompt(&spec, resume.as_ref(), input, events, turn.stop);
         let forward = async move {
             while let Some(event) = stream.recv().await {
+                let Some(event) = translate(event) else {
+                    continue;
+                };
                 turn.events
-                    .send(translate(event))
+                    .send(event)
                     .await
                     .context("attempt event sink closed")?;
             }
@@ -132,8 +135,13 @@ impl HarnessDriver for AcpDriver {
     }
 }
 
-fn translate(event: Observed) -> DriverEvent {
-    match event {
+fn translate(event: Observed) -> Option<DriverEvent> {
+    Some(match event {
+        // The legacy coordinator already committed the attempt UUID.
+        Observed::Prepared { permit, .. } => {
+            let _ = permit.send(());
+            return None;
+        }
         Observed::Accepted { binding, .. } => DriverEvent::Accepted { binding },
         Observed::Draft { text } => DriverEvent::Draft { text },
         Observed::Usage {
@@ -159,5 +167,5 @@ fn translate(event: Observed) -> DriverEvent {
             answer,
         },
         Observed::Widened { reason } => DriverEvent::Widened { reason },
-    }
+    })
 }

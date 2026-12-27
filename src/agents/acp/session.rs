@@ -106,10 +106,20 @@ pub(super) async fn run(
             _ = stop.cancelled() => return Ok(ExternalEnd::Cancelled),
             opened = open(&cx, &mut inbox, attempt, state) => opened?,
         };
+        let binding = (attempt.bind)(&held.id.0);
+        let (permit, committed) = tokio::sync::oneshot::channel();
+        events.send(Observed::Prepared { binding: binding.clone(), permit })
+            .await.context("the host stopped listening")?;
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(ExternalEnd::Cancelled),
+            result = committed => result.context("submission was not authorized")?,
+        }
+        held.check_pending(&mut inbox)?;
         let prompt = v2::PromptRequest::new(
             held.id.clone(),
             vec![v2::ContentBlock::Text(v2::TextContent::new(attempt.prompt))],
-        );
+        ).idempotency_key(v2::IdempotencyKey::new(attempt.attempt_id.to_owned())?);
         state.may_write = ModeRow::of(&held.judged) != ModeRow::Plan;
         state.prompted = true;
         let response = match client::timed("session/prompt", cx.send_request(prompt).block_task()).await? {
@@ -119,7 +129,6 @@ pub(super) async fn run(
                 return Err(error).context("the agent refused session/prompt");
             }
         };
-        let binding = (attempt.bind)(&held.id.0);
         events
             .send(Observed::Accepted { binding, message_id: response.message_id.0.to_string() })
             .await

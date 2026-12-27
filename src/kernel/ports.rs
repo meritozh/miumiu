@@ -160,6 +160,12 @@ pub enum Verdict {
 
 #[derive(Debug)]
 pub enum Observed {
+    /// Opening a native session reveals its id. Wait for the host to
+    /// durably bind it to the submission before disclosing any prompt.
+    Prepared {
+        binding: NativeBinding,
+        permit: oneshot::Sender<()>,
+    },
     Accepted {
         binding: NativeBinding,
         message_id: String,

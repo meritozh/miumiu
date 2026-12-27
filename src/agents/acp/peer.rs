@@ -145,6 +145,8 @@ impl Script {
 #[derive(Default, Debug)]
 pub(crate) struct Seen {
     pub new_sessions: Vec<PathBuf>,
+    pub mcp_counts: Vec<usize>,
+    pub keys: Vec<Option<String>>,
     pub loaded: Vec<String>,
     pub modes_set: Vec<String>,
     pub options_set: Vec<(String, String)>,
@@ -272,13 +274,18 @@ impl AgentBackend for ScriptedBackend {
 
     async fn new_session(&self, req: v2::NewSessionRequest, _: SessionContext) -> acp::Result<v2::NewSessionResponse> {
         let mut seen = self.agent.seen.lock().unwrap();
+        seen.mcp_counts.push(req.mcp_servers.len());
         seen.new_sessions.push(req.cwd.into_inner());
         Ok(v2::NewSessionResponse::new(format!("session-{}", seen.new_sessions.len()))
             .config_options(self.options.lock().unwrap().clone()))
     }
 
     async fn resume_session(&self, req: v2::ResumeSessionRequest, cx: SessionContext) -> acp::Result<v2::ResumeSessionResponse> {
-        self.agent.seen.lock().unwrap().loaded.push(req.session_id.to_string());
+        {
+            let mut seen = self.agent.seen.lock().unwrap();
+            seen.loaded.push(req.session_id.to_string());
+            seen.mcp_counts.push(req.mcp_servers.len());
+        }
         let script = self.agent.script.lock().unwrap();
         if script.refuses_load {
             return Err(acp::Error::invalid_params().data("no such session"));
@@ -319,12 +326,11 @@ impl AgentBackend for ScriptedBackend {
     }
 
     async fn prompt(&self, req: v2::PromptRequest, cx: SessionContext) -> acp::Result<v2::StopReason> {
-        self.agent
-            .seen
-            .lock()
-            .unwrap()
-            .prompts
-            .push(acp_core::flatten_content_blocks(&req.prompt));
+        {
+            let mut seen = self.agent.seen.lock().unwrap();
+            seen.keys.push(req.idempotency_key.as_ref().map(ToString::to_string));
+            seen.prompts.push(acp_core::flatten_content_blocks(&req.prompt));
+        }
         let prompted = self
             .agent
             .script
