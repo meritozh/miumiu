@@ -40,7 +40,7 @@ fi
 
 suites=("$@")
 if (( ${#suites[@]} == 0 )); then
-  suites=(mmdb workspace minimal research)
+  suites=(mmdb workspace profiles)
 fi
 
 for suite in "${suites[@]}"; do
@@ -61,12 +61,18 @@ for suite in "${suites[@]}"; do
       echo "=== desktop ==="
       cargo test --locked --offline --workspace --features desktop
       ;;
+    profiles)
+      echo "=== runtime profiles ==="
+      cargo test --locked --offline -p miumiu --lib runtime_profile
+      # The core grant, digest and attenuation tests live in feature::tests.
+      cargo test --locked --offline -p miumiu-core profiles -- feature::tests
+      ;;
     minimal|research)
       echo "=== bundle-$suite ==="
       cargo test --locked --offline --no-default-features --features "bundle-$suite" --lib composition::bundle::tests
       ;;
     *)
-      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, minimal, research)" >&2
+      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, profiles, minimal, research)" >&2
       exit 2
       ;;
   esac

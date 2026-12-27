@@ -1368,6 +1368,70 @@ mod tests {
         composition.shutdown().await.unwrap();
     }
 
+    #[cfg(feature = "bundle-standard")]
+    async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str], upkeep: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let profile = crate::features::FeatureProfile {
+            id: id.into(),
+            revision: 1,
+            features: grants.iter().map(|grant| miumiu_core::ProfileFeature {
+                feature: FeatureId::new(*grant).unwrap(),
+                config: serde_json::Value::Null,
+            }).collect(),
+        };
+        // Both extensions supply real tools to filter, even for the minimal profile.
+        let skill = Path::new(&paths.skills_dir).join("Demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: Demo\ndescription: Demo skill\n---\nRead me").unwrap();
+        let server = crate::mcp::client::testing::echo_server().await;
+        std::fs::write(&paths.config, json!({
+            "llm": {"providers": {}, "routing": {}},
+            "agents": crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone()),
+            "mcp": {"servers": {"remote": {"url": server.url}}},
+            "memory": {"distill": {"enabled": true}}
+        }).to_string()).unwrap();
+
+        let composition = CoreComposition::start::<StandardBundle>(&paths).await.unwrap();
+        let scope = FeatureScopeId::GLOBAL;
+        let registered = composition.tools.snapshot(scope, &crate::features::standard_snapshot());
+        assert!(registered.get("mcp__remote__echo").is_some());
+        assert!(registered.get("skill_read").is_some());
+        let features = composition.sessions.default_features();
+        assert_eq!(features.as_ref(), &profile.snapshot().unwrap());
+        let tools = composition.tools.snapshot(scope, features).list_tools();
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(names, expected);
+        assert_eq!(composition.cleanup.memory_upkeep.is_some(), upkeep);
+        assert_eq!(composition.distill_enabled, upkeep);
+        composition.shutdown().await.unwrap();
+    }
+
+    #[cfg(feature = "bundle-standard")]
+    #[tokio::test]
+    async fn runtime_profile_minimal_only_offers_workspace_tools() {
+        use crate::features::{WORKSPACE_READ, WORKSPACE_WRITE};
+        check_runtime_profile(
+            "minimal",
+            &[WORKSPACE_READ, WORKSPACE_WRITE],
+            &["edit", "glob", "grep", "read", "write"],
+            false,
+        ).await;
+    }
+
+    #[cfg(feature = "bundle-standard")]
+    #[tokio::test]
+    async fn runtime_profile_research_reads_with_web_memory_and_skills() {
+        use crate::features::{EXTENSION_SKILLS, KNOWLEDGE_MEMORY, NETWORK_WEB, WORKSPACE_READ};
+        check_runtime_profile(
+            "research",
+            &[WORKSPACE_READ, NETWORK_WEB, KNOWLEDGE_MEMORY, EXTENSION_SKILLS],
+            &["context", "glob", "grep", "read", "skill_read", "web_fetch", "web_search"],
+            true,
+        ).await;
+    }
+
     #[test]
     fn default_bundle_profile_contains_only_compiled_features() {
         let snapshot = DefaultBundle::default_profile().snapshot().unwrap();

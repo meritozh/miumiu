@@ -19,9 +19,8 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  # Core Rust crates and bundle profiles run on macOS because confinement tests
-  # exercise `/usr/bin/sandbox-exec`, but exclude `miumiu-native` so they avoid
-  # compiling the NSH stack and share unified features with minimal/research.
+  # Core Rust crates and runtime profiles run on macOS because confinement tests
+  # exercise `/usr/bin/sandbox-exec`. Exclude `miumiu-native` to avoid building NSH.
   rust:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -40,8 +39,8 @@ jobs:
       - name: Fetch Cargo dependencies
         run: cargo fetch --locked
 
-      - name: Rust tests (core workspace, minimal and research bundles)
-        run: tools/verify-architecture.sh core minimal research
+      - name: Rust tests (core workspace and runtime profiles)
+        run: tools/verify-architecture.sh core profiles
 
   # Desktop app verification runs in parallel with `rust`. `nsh test` executes
   # all `miumiu-native` Rust tests once alongside the headless TSX suite, and
