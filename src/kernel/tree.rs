@@ -530,7 +530,7 @@ impl Session {
         )
     }
 
-    fn proposal(&self, turn: Turn, call: CallId) -> Result<builtin::Dispatch> {
+    fn proposal(&self, turn: Turn, call: CallId, root_profile: &str) -> Result<builtin::Dispatch> {
         let active = self
             .view
             .active()
@@ -573,7 +573,7 @@ impl Session {
         let offer = builtin::offer(&self.head, &self.drivers, tool)?;
         Ok(builtin::Dispatch {
             effect: offer.effect,
-            intent: builtin::authorize(&self.head, offer, call, tool, args)?,
+            intent: builtin::authorize(&self.head, root_profile, offer, call, tool, args)?,
             arguments: args.clone(),
             step,
             deadline: active.budget.deadline_ms,

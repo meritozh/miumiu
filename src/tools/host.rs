@@ -10,7 +10,7 @@ use miumiu_core::{
     entry::Execution,
     permission::exposes,
     profiles::{EXTENSION_MCP, PROCESS_SHELL},
-    session::{SessionSpec, ToolDefinition},
+    session::{SessionKind, SessionSpec, ToolDefinition},
     tool::ApprovalClass,
 };
 use std::{
@@ -34,10 +34,20 @@ impl SnapshotHost {
 
     fn scoped(&self, session: &SessionSpec) -> anyhow::Result<ToolSetSnapshot> {
         anyhow::ensure!(
-            self.cwd == session.cwd && self.tools.feature_digest() == session.features.digest,
-            "tool snapshot belongs to a different workspace or profile"
+            self.cwd == session.cwd,
+            "tool snapshot belongs to another workspace"
         );
-        let mut tools = self.tools.clone();
+        // A fork of a child keeps the narrower tool set in its new chat head.
+        let mut tools =
+            if matches!(session.kind, SessionKind::Child { .. }) || session.forked_from.is_some() {
+                self.tools.attenuated(&session.features)?
+            } else {
+                anyhow::ensure!(
+                    self.tools.feature_digest() == session.features.digest,
+                    "tool snapshot belongs to another profile"
+                );
+                self.tools.clone()
+            };
         tools.retain(|t| {
             session.features.contains_feature_id(t.feature.as_str())
                 && !t.handler.requires_user_turn()
@@ -238,6 +248,34 @@ mod tests {
         stop.cancel();
         assert!(matches!(host.invoke(invoke(&args), stop).await,
             Completion::Err(e) if e.contains("cancelled")));
+        let mut child = session.clone();
+        child.kind = SessionKind::Child {
+            parent: id,
+            call: intent.call,
+        };
+        child.id = SessionId(Uuid::now_v7());
+        child.features = session
+            .features
+            .attenuate("child", &[miumiu_core::profiles::WORKSPACE_READ])
+            .unwrap();
+        assert!(host
+            .snapshot(&child)
+            .unwrap()
+            .iter()
+            .any(|t| t.definition.name == "read"));
+        child.kind = SessionKind::Chat;
+        child.forked_from = Some((id, 1));
+        assert!(host.snapshot(&child).is_ok());
+        child
+            .features
+            .grants
+            .values_mut()
+            .next()
+            .unwrap()
+            .config_digest
+            .push('x');
+        assert!(host.snapshot(&child).is_err());
+
         let mut changed = session.clone();
         changed.cwd.push("elsewhere");
         assert!(host.snapshot(&changed).is_err());

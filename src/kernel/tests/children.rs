@@ -166,7 +166,13 @@ async fn child_gates_route_to_the_root_and_spend_and_loans_return_in_the_end_bat
             let parent = db.session(root)?.unwrap();
             assert_eq!(parent.turn.unwrap().budget.tokens, Some(60));
             assert_eq!(parent.state.grants.len(), 1);
-            assert!(db.session(child)?.unwrap().state.grants.is_empty());
+            let child = db.session(child)?.unwrap();
+            assert!(child.state.grants.is_empty());
+            let features = &child.head.spec.features;
+            features
+                .ensure_attenuates(&parent.head.spec.features)
+                .unwrap();
+            assert!(!features.contains_feature_id(miumiu_core::profiles::ORCHESTRATION_DELEGATE));
             assert_eq!(db.claims().count(), 0);
             Ok(())
         })

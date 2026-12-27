@@ -301,6 +301,7 @@ pub(super) fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result
 
 pub(super) fn authorize(
     head: &SessionHead,
+    root_profile: &str,
     tool: ToolOffer,
     call: CallId,
     name: &str,
@@ -316,9 +317,11 @@ pub(super) fn authorize(
         }
         _ => Some(ResourceClaim::Unknown),
     };
+    // Consent belongs to the root. Removing delegation from the child's
+    // capabilities does not change the subject of an otherwise identical call.
     let authority = serde_json::to_vec(&(
         spec.mode_ceiling,
-        &spec.features,
+        root_profile,
         spec.epoch,
         &spec.agent,
         tool.effect,

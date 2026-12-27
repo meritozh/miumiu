@@ -105,7 +105,7 @@ impl Drop for ToolRegistration {
 pub struct ToolSetSnapshot {
     scope: FeatureScopeId,
     generation: u64,
-    feature_digest: String,
+    features: Arc<FeatureSnapshot>,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
     user_turn: Option<crate::runtime::context::UserTurnHandle>,
 }
@@ -136,7 +136,16 @@ impl ToolSetSnapshot {
     }
 
     pub fn feature_digest(&self) -> &str {
-        &self.feature_digest
+        &self.features.digest
+    }
+
+    /// Rebind only to a subset of the frozen grants, with identical configurations.
+    pub(crate) fn attenuated(&self, features: &FeatureSnapshot) -> anyhow::Result<Self> {
+        features.ensure_attenuates(&self.features)?;
+        let mut scoped = self.clone();
+        scoped.retain(|tool| features.contains_feature_id(tool.feature.as_str()));
+        scoped.features = Arc::new(features.clone());
+        Ok(scoped)
     }
 
     pub fn get(&self, name: &str) -> Option<Tool> {
@@ -167,7 +176,7 @@ impl ToolSetSnapshot {
         prepared: Option<&Arc<dyn crate::tools::types::ToolHandler>>,
     ) -> ToolResult {
         if context.feature_scope != self.scope
-            || context.feature_digest.as_deref() != Some(self.feature_digest.as_str())
+            || context.feature_digest.as_deref() != Some(self.feature_digest())
         {
             return ToolResult::rejected("tool snapshot belongs to a different feature scope");
         }
@@ -381,7 +390,7 @@ impl ToolRegistry {
         ToolSetSnapshot {
             scope,
             generation: state.next_generation,
-            feature_digest: features.digest.clone(),
+            features: Arc::new(features.clone()),
             tools: Arc::new(tools),
             user_turn: user_turn.cloned(),
         }

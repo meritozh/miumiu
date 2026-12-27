@@ -98,13 +98,14 @@ impl Tree {
         call: CallId,
     ) -> Result<Next> {
         let session = &self.sessions[&id];
-        let dispatch = session.proposal(turn, call)?;
+        let root = &self.sessions[&self.root];
+        let dispatch = session.proposal(turn, call, &root.head.spec().features.digest)?;
         if dispatch.effect.approval == miumiu_core::tool::ApprovalClass::Child {
             return self.open_child(id, dispatch).await;
         }
         let policy = &dispatch.intent.policy;
         let subject = policy.subject();
-        let root = &self.sessions[&self.root].view.state;
+        let root = &root.view.state;
         let consent = session.consent(call, subject)? || root.grants.contains(&subject);
         let mode = &session.head.spec().mode_ceiling;
         let gate = match builtin_gate(&dispatch.effect, mode, consent) {
