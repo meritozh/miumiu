@@ -436,14 +436,13 @@ pub struct WorkspaceFiles {
     pub files: Vec<String>,
 }
 
-/// Duplicate /chat responses identify the original Run and durable receipts.
+/// Duplicate /chat responses identify the original run and session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatReplayReceipt {
     pub request: crate::runtime::chat_requests::ChatRequestReceipt,
     pub status: crate::runtime::run::RunStatus,
     pub session_read: serde_json::Value,
-    pub work_receipts: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

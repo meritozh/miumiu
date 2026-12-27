@@ -113,9 +113,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Harness { data_root, subcommand } => {
             miumiu::transport::harness::run(&resolve_data_root(data_root)?, subcommand).await
         }
-        Commands::Work { subcommand, data_root } => {
-            miumiu::transport::work::run(&resolve_data_root(data_root)?, subcommand).await
-        }
         Commands::Memory { subcommand } => run_memory(subcommand).await,
         Commands::Approvals { json } => list_approvals(json).await,
         Commands::Approve { id, for_session, decline, cancel } => {
@@ -556,7 +553,7 @@ fn run_reset() -> Result<()> {
         anyhow::bail!("the miumiu service{owner} is running; stop it with `miumiu service stop` first");
     }
     println!(
-        "This sets all conversations, runs, Work and context records in {} aside and starts empty.\nConfig, skills and the workspace stay. The old state is moved under {}, not deleted.",
+        "This sets all conversations, runs and context records in {} aside and starts empty.\nConfig, skills and the workspace stay. The old state is moved under {}, not deleted.",
         paths.state_dir, paths.retired_dir
     );
     print!("Type `reset` to continue: ");

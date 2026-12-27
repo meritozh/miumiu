@@ -17,14 +17,6 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: super::harness::HarnessCommands,
     },
-    /// Create, observe and control persistent research work.
-    Work {
-        /// Select an isolated daemon data root; defaults to ~/.miumiu.
-        #[arg(long)]
-        data_root: Option<std::path::PathBuf>,
-        #[command(subcommand)]
-        subcommand: super::work::WorkCommands,
-    },
     /// Start an interactive plain-text chat session, or send a targeted turn.
     Chat {
         /// Target session ID (defaults to the daemon's default session).
@@ -55,8 +47,8 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: MemoryCommands,
     },
-    /// List what waits for your answer: approvals of running turns and Work
-    /// rounds, and graph runs stopped at an approval step.
+    /// List what waits for your answer: approvals of running turns
+    /// and graph runs stopped at an approval step.
     Approvals {
         /// Emit the approvals as JSON.
         #[arg(long)]

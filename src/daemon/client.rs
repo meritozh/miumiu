@@ -22,7 +22,6 @@ use miumiu_contracts::memory::{
     ClearMemoriesResponse, EditMemoryRequest, ForgetMemoryQuery, MemoryDetail, MemoryListQuery,
     MemoryPage, MemoryView, NewMemoryRequest,
 };
-use mmdb::OperationId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -596,22 +595,6 @@ impl DaemonClient {
             None,
             || {},
         ))
-    }
-
-    pub async fn work_create(&self, body: &crate::work::WorkCreateRequest) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post("/v1/work-items", body.operation_id, body).await
-    }
-
-    pub async fn work_command(&self, id: miumiu_core::WorkId, body: &crate::work::WorkCommandRequest) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.work_post(&format!("/v1/work-items/{id}/commands"), body.operation_id, body).await
-    }
-
-    async fn work_post(&self, path: &str, operation: OperationId, body: &impl serde::Serialize) -> anyhow::Result<crate::work::WorkReceipt> {
-        self.send_json(
-            self.client.post(format!("{}{path}", self.base_url)).header(DAEMON_REQUEST_ID_HEADER, operation.to_string()).json(body),
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await
     }
 
     /// Active memories, newest first; `query.cursor` continues a page.

@@ -2107,22 +2107,11 @@ async fn replay_chat_receipt(
             crate::runtime::run::RunStatus::Interrupted
         }
     });
-    #[cfg(feature = "feature-work")]
-    let work_receipts = match runtime.work_intake() {
-        Some(intake) => match intake.receipts(&receipt.session_id, &receipt.message_id).await {
-            Ok(r) => r,
-            Err(e) => return ApiError::internal("workReceipts", &e).into_response(),
-        },
-        None => vec![],
-    };
-    #[cfg(not(feature = "feature-work"))]
-    let work_receipts = Vec::<serde_json::Value>::new();
     let req_id = receipt.request_id.clone();
     let msg_id = receipt.message_id.clone();
     let mut response = Json(json!({
         "request": receipt, "status": status, "input": input,
-        "sessionRead": { "sessionId": session.session_id() },
-        "workReceipts": work_receipts
+        "sessionRead": { "sessionId": session.session_id() }
     }))
     .into_response();
     let h = response.headers_mut();
@@ -2534,7 +2523,6 @@ impl ChatServer {
 
         let data_root = runtime.paths().root.clone();
         let app = Router::new()
-            .merge(super::work::routes())
             .merge(super::harness::routes())
             .merge(super::memories::routes())
             .merge(super::purge::routes())
