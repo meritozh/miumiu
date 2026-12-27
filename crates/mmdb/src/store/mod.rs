@@ -4,6 +4,7 @@ mod blobs;
 mod commit;
 mod purge;
 mod read;
+mod settings;
 
 use crate::store_format::{
     require_managed_store, StoreEraId, StoreFormatError, StoreLease, StoreManifest,
@@ -21,6 +22,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fs, io, path::Path, sync::Arc};
 
 pub use read::ReadView;
+pub use settings::{Setting, SettingKey};
 
 pub const STORE_FORMAT_ID: &str = "mmdb-v8";
 const IDENTITY: &[u8] = b"identity";
@@ -54,6 +56,8 @@ pub enum StoreError {
     ClaimConflict,
     #[error("missing blob content")]
     MissingBlob,
+    #[error("setting revision changed to {current}")]
+    SettingConflict { current: u64 },
 }
 
 impl From<fjall::Error> for StoreError {
@@ -119,6 +123,8 @@ struct Spaces {
     receipts: Space,
     claims: Space,
     blobs: Space,
+    projects: Space,
+    ui: Space,
     meta: Space,
 }
 
@@ -133,8 +139,7 @@ impl Spaces {
         // Reserved, empty until cutover. All integers are big-endian.
         // memory_events: global u64 sequence. facts: 16-byte fact ID.
         // postings: scope digest (32) || term digest (32) || fact ID.
-        // projects/ui: stable key digest (32) -> revision u64 + value or tombstone.
-        for name in ["memory_events", "facts", "postings", "projects", "ui"] {
+        for name in ["memory_events", "facts", "postings"] {
             space(name)?;
         }
         Ok(Self {
@@ -145,6 +150,8 @@ impl Spaces {
             receipts: space("receipts")?,
             claims: space("claims")?,
             blobs: space("blobs")?,
+            projects: space("projects")?,
+            ui: space("ui")?,
             meta: space("meta")?,
         })
     }

@@ -589,3 +589,51 @@ fn an_unresolved_write_prevents_purge_even_after_turn_end() {
     assert_eq!(snapshot.session(sid(1)).unwrap(), Some(actor));
     assert_eq!(snapshot.claims().count(), 1);
 }
+
+#[test]
+fn project_and_ui_revisions_are_independent_and_never_repeat_after_delete() {
+    use mmdb::store::SettingKey;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let store = Store::create(&root).unwrap();
+    let project = SettingKey::Project("a");
+    let ui = SettingKey::Ui("a");
+    let first = json!({"title": "A"});
+    assert_eq!(
+        store.commit_setting(project, 0, Some(&first)).unwrap(),
+        (CommitCursor(1), 1)
+    );
+    assert_eq!(
+        store.commit_setting(ui, 0, Some(&json!(null))).unwrap(),
+        (CommitCursor(2), 1)
+    );
+    let before = store.snapshot();
+    assert_eq!(
+        store.commit_setting(project, 1, None).unwrap(),
+        (CommitCursor(3), 2)
+    );
+    assert_eq!(before.setting(project).unwrap().unwrap().value, first);
+    drop(before);
+    drop(store);
+
+    let store = Store::open(&root).unwrap();
+    assert!(store.snapshot().setting(project).unwrap().is_none());
+    assert_eq!(
+        store.snapshot().setting(ui).unwrap().unwrap().value,
+        json!(null)
+    );
+    let new = json!({"title": "B"});
+    assert_eq!(
+        store.commit_setting(project, 0, Some(&new)).unwrap(),
+        (CommitCursor(4), 3)
+    );
+    assert!(matches!(
+        store.commit_setting(project, 1, Some(&first)),
+        Err(StoreError::SettingConflict { current: 3 })
+    ));
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.cursor().unwrap(), CommitCursor(4));
+    let row = snapshot.setting(project).unwrap().unwrap();
+    assert_eq!((row.revision, row.value), (3, new));
+}
