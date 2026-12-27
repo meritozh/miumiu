@@ -29,7 +29,7 @@ fn hash(data: impl AsRef<[u8]>) -> String {
 /// and the times its content and its inode last changed. A package manager
 /// may restore an archive's modification time, but replacing or rewriting
 /// the file always moves the inode change time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Stamped {
     path: PathBuf,
     inode: u64,
@@ -39,7 +39,7 @@ struct Stamped {
 
 /// The files a driver's process starts from, as the file system names
 /// them now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct Stamp(Vec<Stamped>);
 
 impl Stamp {

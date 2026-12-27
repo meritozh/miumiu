@@ -1,5 +1,5 @@
 //! Session coverage and revision identity are independent of the transport.
-use super::super::hash;
+use super::super::{hash, Stamp};
 use crate::harness::{
     driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
     permission::ModeRow,
@@ -72,8 +72,8 @@ impl AgentSpec {
         }
     }
 
-    pub fn revision(&self, workspace: &Path) -> String {
-        hash(serde_json::to_vec(&(&self.entry, workspace)).expect("a workspace serializes"))
+    pub fn revision(&self, workspace: &Path, executable: &Stamp) -> anyhow::Result<String> {
+        Ok(hash(serde_json::to_vec(&(&self.entry, workspace, executable))?))
     }
 }
 

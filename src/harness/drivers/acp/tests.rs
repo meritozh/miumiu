@@ -948,10 +948,14 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     assert_eq!(probe.version, "not started yet");
     assert!(rig.agent.seen.lock().unwrap().new_sessions.is_empty());
     rig.attempt(None, Stopping::Never).await;
-    assert_eq!(rig.probe().await.version, "scripted-agent 1.0");
+    let known = rig.probe().await;
+    assert_eq!(known.version, "scripted-agent 1.0");
+    assert_eq!(known.profile_rev, probe.profile_rev);
     std::thread::sleep(std::time::Duration::from_millis(10));
     std::fs::write(rig.agent.file(), "another agent").unwrap();
-    assert_eq!(rig.probe().await.version, "not started yet");
+    let replaced = rig.probe().await;
+    assert_eq!(replaced.version, "not started yet");
+    assert_ne!(replaced.profile_rev, probe.profile_rev);
 
     let unpinned = rig.probe_in(&rig.workspace(), true).await;
     let pinned = ProbeTarget {

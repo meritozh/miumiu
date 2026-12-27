@@ -128,13 +128,13 @@ impl AcpDriver {
     /// or why it cannot.
     fn prepare(&self, decision: &RoutingDecision, prompt: &str, mode: &EffectiveMode) -> Result<Prepared<'_>> {
         let ready = self.ready(decision.workspace.as_deref(), mode)?;
-        let revision = self.spec.revision(&ready.workspace);
+        let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
+        let revision = self.spec.revision(&ready.workspace, &stamp)?;
         ensure!(
             decision.profile_rev.as_deref() == Some(revision.as_str()),
-            "the agent's entry or workspace changed since routing"
+            "the agent's entry, executable or workspace changed since routing"
         );
         ensure!(prompt.len() <= PROMPT_LIMIT, "external prompt exceeds disclosure limit");
-        let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
         Ok(Prepared { ready, revision, stamp })
     }
 }
@@ -158,6 +158,7 @@ impl HarnessDriver for AcpDriver {
             );
             let ready = self.ready(target.workspace, &target.mode)?;
             let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
+            let revision = self.spec.revision(&ready.workspace, &stamp)?;
             let version = self.version(stamp).await?;
             let checkout = if target.is_work {
                 Some(
@@ -169,7 +170,7 @@ impl HarnessDriver for AcpDriver {
             } else {
                 None
             };
-            anyhow::Ok((self.spec.revision(&ready.workspace), version, checkout))
+            anyhow::Ok((revision, version, checkout))
         }
         .await;
         match probed {
@@ -206,7 +207,7 @@ impl HarnessDriver for AcpDriver {
                 })
             }
         };
-        // A binary replaced after admission must still pass its version gate.
+        // Verify the executable before connecting.
         if let Err(error) = self.version(stamp.clone()).await {
             return Ok(DriverOutcome::NotStarted {
                 reason: format!("{error:#}"),
