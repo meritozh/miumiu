@@ -304,8 +304,9 @@ async fn delegate_reports_routing_refusals_without_running_the_child() {
         .any(|r| matches!(r.entry, Entry::Child { .. } | Entry::Intent(_))));
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
-    for i in 0..3 {
-        assert!(result(&requests[1], &i.to_string(), true).contains("not authorized"));
+    assert!(result(&requests[1], "0", true).contains("unknown agent profile"));
+    for id in ["1", "2"] {
+        assert!(result(&requests[1], id, true).contains("exceeds the parent mode"));
     }
     kernel.shutdown().await.unwrap();
 }
@@ -330,7 +331,7 @@ async fn a_child_call_runs_within_its_parents_mode() {
     assert_eq!(page.head.unwrap().spec.mode_ceiling, ceiling);
     assert_eq!(model.request_count(), 3);
     let closing = &model.requests()[2];
-    assert!(!result(closing, "wide", true).is_empty());
+    assert!(result(closing, "wide", true).contains("exceeds the parent mode"));
     assert_eq!(result(closing, "dispatch", false), "within");
     kernel.shutdown().await.unwrap();
 }
@@ -677,7 +678,7 @@ async fn a_parent_left_only_its_closing_call_delegates_nothing() {
         .any(|r| matches!(r.entry, Entry::Child { .. } | Entry::Intent(_))));
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
-    assert!(!result(&requests[1], "dispatch", true).is_empty());
+    assert!(result(&requests[1], "dispatch", true).contains("budget"));
     kernel.shutdown().await.unwrap();
 }
 

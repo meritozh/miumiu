@@ -33,6 +33,7 @@ use uuid::Uuid;
 type Reply<T> = oneshot::Sender<Result<T>>;
 
 pub(super) enum Next {
+    Refused(&'static str),
     Invoke(builtin::Dispatch),
     Waiting(oneshot::Receiver<()>),
     Child(oneshot::Receiver<miumiu_core::entry::Usage>),

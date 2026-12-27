@@ -40,7 +40,7 @@ impl Tree {
         }
         if let Some(runtime) = request.runtime_mode {
             if runtime > spec.mode_ceiling.runtime {
-                return Err(Rejection::Denied.into());
+                return Ok(Next::Refused("requested mode exceeds the parent mode"));
             }
             spec.mode_ceiling.runtime = runtime;
             spec.mode_ceiling.requested = Some(runtime);
@@ -68,7 +68,7 @@ impl Tree {
         spec.visible_from = 1;
         let (input, system) = if let Some(profile) = external {
             if !self.drivers.external.contains_key(&profile) {
-                return Err(Rejection::Denied.into());
+                return Ok(Next::Refused("unknown agent profile"));
             }
             spec.agent = AgentRef::External { profile };
             (
@@ -86,18 +86,20 @@ impl Tree {
                 ..Ids::default()
             },
         };
-        let batch = delegate(
+        let batch = match delegate(
             &caller.view,
             dispatch.intent,
             &head,
             input,
             ReceiptId(Uuid::now_v7()),
             &env,
-        )
-        .map_err(|error| match error {
-            Rejection::Exhausted => Rejection::Denied,
-            other => other,
-        })?;
+        ) {
+            Ok(batch) => batch,
+            Err(Rejection::Exhausted) => {
+                return Ok(Next::Refused("child budget exhausted or unmetered"));
+            }
+            Err(error) => return Err(error.into()),
+        };
         let tasks = caller.tasks.child();
         let mut committed = self.writer.commit(batch).await?.into_iter();
         self.sessions

@@ -170,6 +170,7 @@ impl Worker {
     async fn tool(&self, call: CallId, usage: &mut Option<Usage>) -> Result<ControlFlow<Outcome>> {
         let (attempt, completion) = loop {
             match self.mailbox.dispatch(self.turn, call).await {
+                Ok(Next::Refused(reason)) => break (0, Completion::Err(reason.into())),
                 Ok(Next::Invoke(dispatch)) => {
                     break (dispatch.intent.attempt, self.invoke(dispatch).await)
                 }
