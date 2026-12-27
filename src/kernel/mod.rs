@@ -94,8 +94,8 @@ pub struct Drivers {
     pub tools: Arc<dyn ToolHost>,
     pub model: Arc<dyn ModelClient>,
     pub clock: Arc<dyn Clock>,
-    /// Usable input window of the bound model, after reserving output space.
-    pub input_tokens: usize,
+    /// Lookup by the frozen model, with output space already reserved.
+    pub input_tokens: Arc<dyn Fn(&Model) -> anyhow::Result<usize> + Send + Sync>,
 }
 
 pub struct Kernel {

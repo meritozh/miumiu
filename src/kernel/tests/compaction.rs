@@ -31,7 +31,7 @@ async fn high_water_summarizes_whole_turns_with_a_metered_tool_free_template() {
     let kernel = Kernel::start(
         mmdb::Store::create(&path).unwrap(),
         Drivers {
-            input_tokens: 4096,
+            input_tokens: Arc::new(|_| Ok(4096)),
             tools: Arc::new(Echo::read()),
             ..drivers(dir.path(), model.clone())
         },
@@ -163,7 +163,7 @@ async fn rejected_checkpoint_keeps_original_messages_and_stale_anchors_never_app
     let kernel = Kernel::start(
         mmdb::Store::create(dir.path().join("store")).unwrap(),
         Drivers {
-            input_tokens: 4096,
+            input_tokens: Arc::new(|_| Ok(4096)),
             ..drivers(dir.path(), model.clone())
         },
     )
@@ -223,5 +223,44 @@ async fn rejected_checkpoint_keeps_original_messages_and_stale_anchors_never_app
         Err(Rejection::InvalidCompaction)
     );
     assert_eq!(render(&head, &view.window), before);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn each_session_uses_its_frozen_models_window_before_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = MockModel::from_stream_turns([vec![Mock::text("answer")]]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            input_tokens: Arc::new(|model| match model.id.as_str() {
+                "too-small" => Ok(1),
+                "mock-model" => Ok(4096),
+                _ => anyhow::bail!("unavailable model"),
+            }),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    for name in ["too-small", "unknown", "mock-model"] {
+        let mut open = chat(dir.path());
+        open.model.id = name.into();
+        let id = kernel.open(open).await.unwrap();
+        kernel
+            .submit(id, input("hello", WhenBusy::Reject))
+            .await
+            .unwrap();
+        let records = through_turn(&mut kernel.watch(id, None), 1).await;
+        let Entry::TurnEnd { outcome, .. } = &records.last().unwrap().entry else {
+            panic!()
+        };
+        if name == "mock-model" {
+            assert_eq!(outcome, &Outcome::Completed);
+        } else {
+            assert!(matches!(outcome, Outcome::Failed(_)));
+            assert_eq!(model.request_count(), 0);
+        }
+    }
+    assert_eq!(model.request_count(), 1);
     kernel.shutdown().await.unwrap();
 }

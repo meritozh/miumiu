@@ -553,6 +553,7 @@ impl Session {
         if self.view.active().map(|t| t.id) != Some(turn) {
             return Err(Rejection::Stale.into());
         }
+        let input_tokens = (self.drivers.input_tokens)(&self.head.spec().model)?;
         while self
             .view
             .state
@@ -572,7 +573,7 @@ impl Session {
         compaction::prepare(
             plan,
             &self.view,
-            self.drivers.input_tokens,
+            input_tokens,
             maintain && remaining.calls != Some(0),
         )
     }

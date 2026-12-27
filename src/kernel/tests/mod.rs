@@ -63,7 +63,7 @@ fn drivers(cwd: &Path, model: MockModel) -> Drivers {
         tools: Arc::new(SnapshotHost::new(cwd.to_owned(), snapshot)),
         model: Arc::new(model),
         clock: Arc::new(TestClock),
-        input_tokens: 128_000,
+        input_tokens: Arc::new(|_| Ok(128_000)),
     }
 }
 
