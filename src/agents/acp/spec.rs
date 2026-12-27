@@ -1,5 +1,5 @@
 //! Session coverage and revision identity are independent of the transport.
-use super::super::{hash, Stamp};
+use crate::harness::drivers::{hash, Stamp};
 use crate::harness::{
     driver::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed},
     permission::ModeRow,

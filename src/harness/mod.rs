@@ -1,9 +1,9 @@
 //! The daemon owns routing, attempt identity and settlement across all harnesses.
 mod builtin;
 mod coordinator;
-mod disclosure;
+pub(crate) mod disclosure;
 mod draft;
-mod driver;
+pub(crate) mod driver;
 pub(crate) mod evidence;
 mod handoff;
 pub(crate) mod drivers;

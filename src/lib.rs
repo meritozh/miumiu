@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod agents;
 pub mod composition;
 pub mod daemon;
 pub mod features;

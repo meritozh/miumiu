@@ -465,7 +465,7 @@ async fn drain(
     })
 }
 
-use super::super::emit;
+use crate::harness::drivers::emit;
 impl Turn<'_> {
     async fn take(
         &mut self,

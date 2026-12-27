@@ -10,7 +10,7 @@ mod spec;
 #[cfg(test)]
 mod tests;
 
-use super::{NativeBinding, Stamp};
+use crate::harness::drivers::{NativeBinding, Stamp};
 use crate::harness::{
     driver::{DriverInput, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget},
     ledger::AttemptRecord,
