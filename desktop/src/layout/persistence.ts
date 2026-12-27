@@ -11,6 +11,8 @@ export function layoutPersistence(
   let readiness: "loading" | "ready" | "failed" = "loading";
   let generation = 0;
   let revision = 0;
+  // A delete has an event revision, but the next PUT must expect absence.
+  let tombstone = 0;
   let saved: string | null = null;
   let timer: number | null = null;
   let writing = false;
@@ -24,10 +26,12 @@ export function layoutPersistence(
     deleting = false;
   }
 
-  async function read() {
-    if (writing || pending || deleting) return;
+  async function read(eventRevision?: number) {
+    if (writing || pending) return;
+    if (readiness === "ready" && eventRevision !== undefined &&
+        eventRevision <= Math.max(revision, tombstone)) return;
+    // A background refresh leaves the last confirmed revision usable.
     const current = ++generation;
-    readiness = "loading";
     let doc: LayoutDoc;
     try {
       const record = await bridge.readLayout();
@@ -36,6 +40,7 @@ export function layoutPersistence(
         throw new Error("Invalid desktop layout revision");
       doc = sanitize(record, features());
       revision = record.revision;
+      tombstone = 0;
       readiness = "ready";
     } catch (error) {
       if (current !== generation) return;
@@ -47,6 +52,11 @@ export function layoutPersistence(
       }
       revision = 0;
       doc = defaultLayout(features());
+    }
+    if (deleting) {
+      if (readiness === "failed") return;
+      if (revision !== 0) return flush();
+      deleting = false;
     }
     saved = JSON.stringify(doc);
     adopt(doc);
@@ -67,10 +77,11 @@ export function layoutPersistence(
     writing = true;
     try {
       if (reset) {
-        await bridge.deleteLayout(revision);
+        tombstone = (await bridge.deleteLayout(revision)).revision;
         revision = 0; // After a tombstone, creation again requires absence.
       } else {
         revision = (await bridge.putLayout(revision, doc)).revision;
+        tombstone = 0;
       }
       saved = serialized;
     } catch (error) {
@@ -80,6 +91,7 @@ export function layoutPersistence(
       const status = httpStatus(error);
       if (status !== 409 && !(reset && status === 404)) report(error);
       // A timeout may have committed. Never replay against an uncertain revision.
+      readiness = "loading";
       await read();
       return;
     }
@@ -91,6 +103,7 @@ export function layoutPersistence(
     read,
     edit(doc: LayoutDoc) {
       if (readiness !== "ready") return;
+      if (!writing) generation++; // Discard any refresh, even after this edit commits.
       pending = doc;
       if (timer !== null) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -100,8 +113,13 @@ export function layoutPersistence(
     },
     reset() {
       cancelPending();
-      if (readiness !== "ready") return;
       deleting = true;
+      // An explicit reset can wait for a safe CAS revision across reconnects.
+      if (readiness !== "ready") {
+        void read();
+        return;
+      }
+      if (!writing) generation++;
       void flush();
     },
     dispose() {

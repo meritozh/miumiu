@@ -524,7 +524,10 @@ function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): v
   if (!payload) return;
 
   if (payload.event === "desktop_layout_changed") {
-    void persistence.read();
+    const value = payload.value;
+    const revision = value && typeof value === "object" && "revision" in value
+      ? value.revision : undefined;
+    void persistence.read(typeof revision === "number" ? revision : undefined);
   } else if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
     projects.set(sortProjects(payload.value as ProjectRecord[]));
   } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
