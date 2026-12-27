@@ -120,18 +120,6 @@ async fn clear(State(runtime): State<Arc<Runtime>>) -> Result<Json<ClearMemories
     Ok(Json(ClearMemoriesResponse { forgotten }))
 }
 
-#[cfg(all(test, not(feature = "feature-memory")))]
-#[tokio::test]
-async fn memory_controls_are_unavailable_without_memory() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = crate::daemon::testing::standard_runtime(&dir).await;
-    let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
-    let error = server.client.memories(&MemoryListQuery::default()).await.unwrap_err();
-    assert!(error.to_string().contains("503"), "{error}");
-    drop(server);
-    runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
-}
-
 #[cfg(all(test, feature = "feature-memory"))]
 mod tests {
     use super::*;
@@ -159,6 +147,21 @@ mod tests {
         edit(&mut config);
         std::fs::write(&paths.config, config.to_string()).unwrap();
         Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn runtime_profile_without_memory_denies_memory_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(&dir, |config| {
+            config["agents"] = serde_json::json!({ "defaultProfile": "reader", "profiles": {
+                "reader": { "id": "reader", "revision": 1, "features": [{ "feature": crate::features::WORKSPACE_READ }] }
+            } });
+        }).await;
+        let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+        let error = server.client.memories(&MemoryListQuery::default()).await.unwrap_err();
+        assert!(error.to_string().contains("503"), "{error}");
+        drop(server);
+        runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

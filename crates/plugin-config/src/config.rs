@@ -946,7 +946,7 @@ mod tests {
         assert_eq!((default.run_budget.max_model_iterations, default.run_budget.max_total_tokens, default.run_budget.max_duration_secs), (None, None, None));
         let configured: AgentProfilesConfig = serde_json::from_value(serde_json::json!({
             "defaultProfile": "minimal",
-            "profiles": { "minimal": miumiu_core::profiles::minimal_profile() },
+            "profiles": { "minimal": { "id": "minimal", "revision": 1, "features": [{ "feature": "workspace/read" }] } },
             "runBudget": { "maxModelIterations": 200, "maxTotalTokens": 500000, "maxDurationSecs": 7200 }
         })).unwrap();
         let rt = configured.run_budget.to_runtime();

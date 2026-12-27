@@ -1091,19 +1091,7 @@ mod tests {
     #[cfg(feature = "feature-mcp")]
     #[tokio::test]
     async fn mcp_discovers_and_calls_a_tool_with_only_mcp_enabled() {
-        use crate::features::{FeatureProfile, EXTENSION_MCP};
-
-        struct McpBundle;
-        impl Bundle for McpBundle {
-            fn name() -> &'static str { "mcp-only" }
-            fn compiled_features() -> &'static [&'static str] { &[EXTENSION_MCP] }
-            fn compiled_providers() -> &'static [ProviderId] { &[] }
-            fn default_profile() -> FeatureProfile {
-                let mut profile = crate::features::standard_profile();
-                profile.features.retain(|entry| entry.feature.as_str() == EXTENSION_MCP);
-                profile
-            }
-        }
+        use crate::features::EXTENSION_MCP;
 
         let server = crate::mcp::client::testing::echo_server().await;
         let temp = tempfile::tempdir().unwrap();
@@ -1111,14 +1099,18 @@ mod tests {
         paths.bootstrap_directories().unwrap();
         std::fs::write(&paths.config, json!({
             "llm": {"providers": {}, "routing": {}},
+            "agents": { "defaultProfile": "mcp-only", "profiles": {
+                "mcp-only": { "id": "mcp-only", "revision": 1, "features": [{ "feature": EXTENSION_MCP }] }
+            } },
             "mcp": {"servers": {"remote": {"url": server.url}}}
         }).to_string()).unwrap();
 
-        let composition = CoreComposition::start::<McpBundle>(&paths).await.unwrap();
+        let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
         assert!(composition.mcp.is_some());
         let features = composition.sessions.default_features();
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, features);
         let name = "mcp__remote__echo";
+        assert_eq!(tools.list_tools().len(), 1);
         assert_eq!(tools.get(name).unwrap().feature.as_str(), EXTENSION_MCP);
         let context = ToolInvocationContext::new(FeatureScopeId::GLOBAL, features);
         let response = tools.execute(name, &json!({"text": "hello"}), &context).await;

@@ -408,10 +408,10 @@ mod tests {
         assert_eq!(old_config["customSetting"], "keep");
 
         let mut explicit = old_config;
-        let mut profile = crate::features::minimal_profile();
+        let mut profile = crate::features::standard_profile();
         profile.id = "personal".into();
         profile.revision = 41;
-        profile.features.truncate(1);
+        profile.features.retain(|entry| entry.feature.as_str() == crate::features::WORKSPACE_READ);
         explicit["agents"] = json!({"defaultProfile":"personal","profiles":{"personal":profile},"runBudget":{"maxModelIterations":7}});
         std::fs::write(&old_paths.config, explicit.to_string()).unwrap();
         persist_valid_choices(&old_paths, &choices()).unwrap();

@@ -265,11 +265,11 @@ fn schema_strict_parity_for_the_read_commands_and_envelope_validation() {
     let mut extra = json!({"request":{"command":"history","session":"research","after":0,"limit":10}});
     extra["owner"] = json!("someone-else");
     assert!(super::tool::normalize(&extra).is_err());
-    let minimal = crate::features::minimal_profile().snapshot().unwrap();
+    let reader = standard_snapshot().attenuate("reader", &[WORKSPACE_READ]).unwrap();
     let reg = registry(8, Arc::new(AtomicUsize::new(0)));
     let (_tmp, coordinator) = coordinator();
     reg.register_shared(coordinator.tool());
-    assert!(reg.snapshot(FeatureScopeId::GLOBAL, &minimal).get("context").is_none());
+    assert!(reg.snapshot(FeatureScopeId::GLOBAL, &reader).get("context").is_none());
     assert_eq!(coordinator.tool().effect, ToolEffectContract::read_only());
 }
 

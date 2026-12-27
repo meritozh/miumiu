@@ -2182,18 +2182,6 @@ mod tests {
     use crate::runtime::run::{RunContext, RunKind};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    struct TransportTestBundle;
-    impl crate::composition::Bundle for TransportTestBundle {
-        fn name() -> &'static str { "transport-test" }
-        fn default_profile() -> crate::features::FeatureProfile {
-            let mut p = crate::features::minimal_profile();
-            p.features.retain(|i| i.feature.as_str() == crate::features::WORKSPACE_READ);
-            p
-        }
-        fn compiled_features() -> &'static [&'static str] { &[crate::features::WORKSPACE_READ] }
-        fn compiled_providers() -> &'static [ProviderId] { &[ProviderId::Anthropic] }
-    }
-
     async fn transport_test_runtime() -> (tempfile::TempDir, Arc<Runtime>) {
         let temp = tempfile::tempdir().unwrap();
         // The workspace contains the data root, which file tools must still refuse.
@@ -2204,9 +2192,9 @@ mod tests {
             &paths.config,
             json!({
                 "workspaceRoot": temp.path(),
-                "agents": crate::runtime::config::AgentProfilesConfig::from_profile(
-                    <TransportTestBundle as crate::composition::Bundle>::default_profile()
-                ),
+                "agents": { "defaultProfile": "reader", "profiles": {
+                    "reader": { "id": "reader", "revision": 1, "features": [{ "feature": crate::features::WORKSPACE_READ }] }
+                } },
                 "llm": {
                     "providers": {
                         "anthropic": {
@@ -2227,7 +2215,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(Runtime::start::<TransportTestBundle>(&paths).await.unwrap());
+        let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
         (temp, runtime)
     }
 
@@ -2456,25 +2444,32 @@ mod tests {
         let (_temp, runtime) = transport_test_runtime().await;
         let server = TestServer::start(runtime.clone()).await;
         assert!(runtime.llm_registry.provider(ProviderId::OpenAi).unwrap().is_authenticated());
-        assert!(!runtime.router().has_provider(ProviderId::OpenAi) && runtime.router().has_provider(ProviderId::Anthropic));
+        assert!(runtime.router().has_provider(ProviderId::OpenAi) && runtime.router().has_provider(ProviderId::Anthropic));
         assert!(runtime.llm_registry.get_model(ProviderId::OpenAi, "transport-openai").is_some());
 
         let denied: anyhow::Result<Value> = server.client.post_json("/v1/models/chat-route", &ModelRouteRequest {
-            provider: "openai".into(), model: "transport-openai".into(), reasoning_effort: None,
+            provider: "unknown".into(), model: "transport-openai".into(), reasoning_effort: None,
         }).await;
-        assert!(denied.is_err());
+        assert!(denied.unwrap_err().to_string().contains("400"));
         assert_eq!(runtime.llm_registry.route_for(TaskType::Chat).unwrap().model, "transport-original");
 
         let bootstrap = server.client.bootstrap().await.unwrap();
         assert!(bootstrap.providers.iter().any(|p| p.id == ProviderId::Anthropic));
-        assert!(bootstrap.providers.iter().all(|p| p.id != ProviderId::OpenAi));
-        assert!(bootstrap.models.iter().all(|m| m.info.provider != ProviderId::OpenAi));
+        assert!(bootstrap.providers.iter().any(|p| p.id == ProviderId::OpenAi));
+        assert!(bootstrap.models.iter().any(|m| m.info.provider == ProviderId::OpenAi && m.info.id == "transport-openai"));
+        assert_eq!(bootstrap.feature_snapshot.profile_id, "reader");
+        assert_eq!(bootstrap.feature_snapshot.grants.len(), 1);
+        assert!(bootstrap.feature_snapshot.contains_feature_id(crate::features::WORKSPACE_READ));
 
         let catalog: Value = server.client.get_json("/v1/catalog", &[]).await.unwrap();
         let catalog_models = catalog["models"].as_array().unwrap();
-        assert!(catalog_models.iter().all(|m| m["info"]["provider"] != "openai"));
+        assert!(catalog_models.iter().any(|m| m["info"]["provider"] == "openai"));
         assert!(catalog_models.iter().any(|m| m["info"]["provider"] == "anthropic"));
 
+        let switched: Value = server.client.post_json("/v1/models/chat-route", &ModelRouteRequest {
+            provider: "openai".into(), model: "transport-openai".into(), reasoning_effort: None,
+        }).await.unwrap();
+        assert_eq!(switched["route"]["provider"], "openai");
         let accepted: Value = server.client.post_json("/v1/models/chat-route", &ModelRouteRequest {
             provider: "anthropic".into(), model: "transport-supported".into(),
             reasoning_effort: Some(crate::llm::types::ReasoningEffort::High),
@@ -3232,7 +3227,7 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
         drop(runtime);
 
-        let reloaded = Arc::new(Runtime::start::<TransportTestBundle>(&paths).await.unwrap());
+        let reloaded = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
         let server2 = TestServer::start(reloaded.clone()).await;
         let reloaded_src = server2.client.session(&src_id).await.unwrap();
         let visible_after: Vec<_> = reloaded_src.conversations.iter().filter(|t| t.disposition == ConversationDisposition::Visible).collect();
