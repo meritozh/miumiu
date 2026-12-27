@@ -1,3 +1,4 @@
+import { dispatch } from "../commands/registry";
 import { linkedSignal, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -9,7 +10,6 @@ import {
   LANGUAGE_SETTINGS,
   language,
   saveSettingsPatch,
-  mainPanel,
   settingsSnapshot,
   updateAppearance,
   updateLanguage,
@@ -126,7 +126,7 @@ export function SettingsView() {
             label={t("common.backToChat")}
             class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
             textClass="text-[13px] font-medium text-foreground"
-            onPress={() => mainPanel.set("chat")}
+            onPress={() => dispatch("miumiu::CloseSettings")}
           />
         </View>
 

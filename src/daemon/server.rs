@@ -1265,6 +1265,9 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
     SettingsSnapshot {
         appearance,
         language,
+        keymap: raw_disk.and_then(|mut disk| {
+            serde_json::from_value(disk.get_mut("desktop")?.get_mut("keymap")?.take()).ok()
+        }),
         workspace_root,
         chat_route,
         providers,
@@ -1390,6 +1393,15 @@ async fn settings_update_handler(
     let mut workspace_changed = false;
     let runtime_root = runtime.workspace_root().to_path_buf();
     super::setup::update_config_json(runtime.paths(), true, |root, _| {
+        if let Some(keymap) = &request.keymap {
+            let desktop = super::setup::ensure_obj(root, "desktop", "desktop configuration")?;
+            let value = serde_json::to_value(keymap)?;
+            if value.as_array().is_some_and(|sections| !sections.is_empty()) {
+                desktop.insert("keymap".into(), value);
+            } else {
+                desktop.remove("keymap");
+            }
+        }
         if let Some(ref appearance) = request.appearance {
             super::setup::ensure_obj(root, "desktop", "desktop configuration")?.insert("appearance".into(), json!(appearance));
         }
@@ -2526,6 +2538,7 @@ impl ChatServer {
             .merge(super::harness::routes())
             .merge(super::memories::routes())
             .merge(super::purge::routes())
+            .merge(super::desktop_layout::routes())
             .route("/health", get(health_handler))
             .route("/v1/bootstrap", get(bootstrap_handler))
             .route("/v1/setup/status", get(setup_status_handler))
@@ -3716,6 +3729,29 @@ mod tests {
                 assert!(attachments[1].is_image);
             }
             other => panic!("expected UserMessage, got {other:?}"),
+        }
+        drop(server);
+        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_keymap_settings_round_trip_and_clear() {
+        let (_temp, runtime) = transport_test_runtime().await;
+        let server = TestServer::start(runtime.clone()).await;
+        let route = "/v1/settings";
+        let table = json!([{"bindings":{"mod+k":null,"mod+p":"miumiu::FocusChat"}}]);
+        for clear in [Value::Null, json!([])] {
+            let saved: UpdateSettingsResponse = server.client.post_json(route, &json!({"keymap":table})).await.unwrap();
+            assert_eq!(json!(saved.settings.keymap), table);
+            for bad in [json!(vec![json!({"bindings":{}}); 65]), json!([{"bindings":{"k":"x".repeat(65536)}}])] {
+                assert!(server.client.post_json::<UpdateSettingsResponse, _>(route, &json!({"keymap":bad})).await.is_err());
+            }
+            let read: SettingsSnapshot = server.client.get_json(route, &[]).await.unwrap();
+            assert_eq!(json!(read.keymap), table);
+            let cleared: UpdateSettingsResponse = server.client.post_json(route, &json!({"keymap":clear})).await.unwrap();
+            assert!(cleared.settings.keymap.is_none());
+            let disk: Value = serde_json::from_str(&std::fs::read_to_string(&runtime.paths().config).unwrap()).unwrap();
+            assert!(disk["desktop"].get("keymap").is_none());
         }
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();

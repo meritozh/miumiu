@@ -35,7 +35,7 @@ impl Drop for TestServer {
     }
 }
 
-/// A daemon runtime with the standard bundle's features and an OpenAI route to
+/// A daemon runtime with the selected bundle's features and an OpenAI route to
 /// a dead port: everything but a model answer works.
 pub(crate) async fn standard_runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
     standard_runtime_answered_at(dir, "http://127.0.0.1:1").await
@@ -48,7 +48,7 @@ pub(crate) async fn standard_runtime_answered_at(dir: &tempfile::TempDir, base_u
     let paths = crate::memory::paths::RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
     paths.bootstrap_directories().unwrap();
     let route = json!({"provider":"openai","model":"gpt-4o"});
-    let agents = crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::standard_profile());
+    let agents = crate::runtime::config::AgentProfilesConfig::from_profile(plugin_config::compiled_default_profile());
     std::fs::write(&paths.config, json!({"workspaceRoot":dir.path(),"agents":agents,
         "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":base_url}},"routing":{"chat":route,"general":route}}}).to_string()).unwrap();
     Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())

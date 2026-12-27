@@ -371,26 +371,26 @@ Clients (desktop TSX / CLI)  ──HTTP/SSE──▶  daemon（只做协议适�
 
 | 扩展点 | 位置 | 现有实现 | 新增一个 | 处理 |
 | --- | --- | --- | --- | --- |
-| 模型客户端 `ModelClient` | `crates/miumiu-contracts/src/model.rs:580` | `AnthropicModel`、`OpenAiResponsesModel`（含 Codex 订阅模式）、`MockModel` 等测试替身 | 一个 impl 加 provider 描述表的一行 | 保留，作为 provider 的唯一接口 |
-| Provider 包装 `ProviderModel` → `LlmAdapter` | `contracts/src/model.rs:72`、`src/llm/providers/mod.rs:89` | `ProviderModel` 有 3 个包装（Anthropic/OpenAi/Codex Adapter）；`LlmAdapter` 是对它的泛型实现，另有 2 个测试替身 | — | 合并进 `ModelClient`：两层叠在同一个变化点上；测试替身改用 `MockModel`（llm-2） |
-| 模型路由 `LlmRouterTrait` | `src/llm/router.rs:228` | `LlmRouter` 与 3 个测试替身 | — | 保留（测试替身是真实的第二个适配器） |
-| Harness 驱动 `HarnessDriver` | 新增，替代 `src/harness/drivers/mod.rs` 的 `ExternalDriver` 枚举和 coordinator 里的分支 | Builtin、ACP、Codex app-server | 实现 trait 并在组合根注册；新增一个 ACP agent 只需加配置 | 新增。这是「换一种方式跑 agent 回合」的唯一接口 |
-| 工具 `ToolHandler` | `src/tools/types.rs:167` | 内置工具、MCP 工具、skill 脚本 | 实现 trait 并在 `ToolRegistry` 注册 | 保留。由 `ToolRegistry` 在注册时校验名称和 schema |
-| 记忆提炼 `MemoryDistiller` | 新增，替代 `MemoryInference`（`contracts/src/memory.rs:545`，生产实现 `LlmMemoryInference` 从未被调用）和只在测试中实现的 `ModelCompletion` | LLM 提炼器、测试替身 | 实现 trait | 新增 |
+| 模型客户端 `ModelClient` | `crates/miumiu-contracts/src/model.rs:553` | `AnthropicModel`、`OpenAiResponsesModel`（含 Codex 订阅模式）、`MockModel` 等测试替身 | 一个 impl 加 provider 描述表的一行 | 保留，作为 provider 的唯一接口 |
+| 模型路由 `LlmRouterTrait` | `src/llm/router.rs:224` | `LlmRouter` 与 3 个测试替身 | — | 保留（测试替身是真实的第二个适配器） |
+| Harness 驱动 `HarnessDriver` | `src/harness/driver.rs:199` | Builtin、ACP、测试替身 | 在 Drivers 和路由中接入 | 保留 |
+| 工具 `ToolHandler` | `src/tools/types.rs:182` | 内置工具、MCP 工具、skill 脚本 | 实现 trait 并在 `ToolRegistry` 注册 | 保留。由 `ToolRegistry` 在注册时校验名称和 schema |
+| 记忆提炼 `MemoryDistiller` | `src/memory/distill.rs:73` | LlmDistiller、测试替身 | 实现 trait | 保留 |
 | 话题路由 `TopicClassifier` | `src/runtime/topic/router.rs:106` | `LlmTopicClassifier`、`RuleTopicClassifier` | 实现 trait | 保留 |
-| 图节点执行 `GraphNodeExecutor` | `contracts/src/graph/executor.rs:71` | `RuntimeGraphExecutor` 与多个测试替身 | 实现 trait | 保留；节点改为有类型（§5 H5） |
-| 图规划 `GraphPlanner` | `contracts/src/graph/planner.rs:90` | `LlmGraphPlanner`（Work goal 模式）与 2 个测试替身 | 实现 trait | 保留，只给 Work 用 |
-| 执行授权 `ExecutionAuthority` | `contracts/src/execution.rs:42` | 只有 `WorkAuthority`，没有测试替身 | — | 与 AGENTS.md「单一实现不设接口」冲突。H3 若需要第二种授权（聊天或 agent 调用）就保留并收窄，否则并入 Work |
-| 编译期装配 `Bundle` | `src/composition/bundle.rs:59` | standard、minimal、research | 一个 impl 加 Cargo feature | 保留；条件编译收回组合根 |
-| 桌面宿主 `DaemonHost` | `crates/miumiu-native/src/lib.rs:34` | `LocalDaemonHost`、测试替身 | 实现 trait | 保留 |
-| Agent loop `AgentLoop`/`LoopTurn` + `Bundle::agent_loop` | `contracts/src/agent_loop.rs:14-23` | `BuiltinLoop` 与 2 个测试替身；`LoopTurn` 只有 `BoundTurn`；没有任何 bundle 覆盖 `agent_loop` | — | 删掉 `Bundle::agent_loop` 钩子：「换一种方式跑 agent 回合」由 `HarnessDriver` 承担。`AgentLoop` 本身是否保留为 `BuiltinDriver` 的内部接口，在 H1 时按测试替身是否还有用决定（H1 第 6 步删除，替身测的边界改经公开入口 `run_agent_with_model` 测） |
-| 权限策略 | 新增模块（纯函数，不设 trait） | — | — | 模式到行为的映射是数据（每个 ACP agent 一张表），不需要多态 |
+| 图节点执行 `GraphNodeExecutor` | `crates/miumiu-contracts/src/graph/executor.rs:71` | `RuntimeGraphExecutor` 与多个测试替身 | 实现 trait | 保留；节点改为有类型（§5 H5） |
+| 图规划 `GraphPlanner` | `crates/miumiu-contracts/src/graph/planner.rs:90` | `LlmGraphPlanner`（Work goal 模式）与 2 个测试替身 | 实现 trait | 保留，只给 Work 用 |
+| 执行授权 `ExecutionAuthority` | `crates/miumiu-contracts/src/execution.rs:42` | 只有 `WorkAuthority`，没有测试替身 | — | 与 AGENTS.md「单一实现不设接口」冲突。H3 若需要第二种授权（聊天或 agent 调用）就保留并收窄，否则并入 Work |
+| 编译期装配 `Bundle` | `src/composition/bundle.rs:52` | standard、minimal、research | 一个 impl 加 Cargo feature | 保留；条件编译收回组合根 |
+| 桌面宿主 `DaemonHost` | `crates/miumiu-native/src/lib.rs:37` | `LocalDaemonHost`、测试替身 | 实现 trait | 保留 |
+| 权限策略 | `src/harness/permission.rs:381` | builtin_gate | 更新模式映射 | 纯函数 |
 | 存储 | MMDB | — | — | 固定，不设存储 trait |
 
-目前每次扩展都要改好几处（散弹式修改），这几处要收拢：
-- 新增 provider：要改 `bundle.rs:122,148` 的字面量、`COMPILED_PROVIDERS`，以及 `miumiu-native/src/host.rs:291-302` 里复制的一份 provider 元数据。
-- 新增外部 agent：要改 `coordinator.rs:98-101`、`routing.rs:107`、`ledger/mod.rs:383-386`。
-- 新增工具：`registry.rs:98-106,131` 和 `agent_loop.rs:715-718` 里写死了工具名。
+Provider 统一通过 `ModelClient` 调用，`src/llm/providers/mod.rs:108` 的表生成 `COMPILED_PROVIDERS`。原 AgentLoop 钩子已删除。接入步骤见[扩展指南](../architectures/extending.md)。
+
+以下扩展仍涉及散弹式修改，后续要收拢：
+- 新增 provider 时，Minimal 和 Research 各自维护 `compiled_providers` 列表（`src/composition/bundle.rs:111-112`、`src/composition/bundle.rs:137-138`）。
+- 桌面端的 `fallback_setup_providers` 另存了一份 provider 元数据（`crates/miumiu-native/src/host.rs:298-309`）。
+- 调整 Work 工具时，`pin_work_read` 的白名单（`src/tools/registry.rs:134-145`）和交接时的报告权限检查（`src/harness/handoff.rs:156`）都写死了工具名。
 
 ## 3. 权限模型（参照 T3 Code）
 

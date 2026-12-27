@@ -7,7 +7,6 @@ import {
   clearDistilledMemories,
   editMemory,
   forgetMemory,
-  mainPanel,
   memoryDetail,
   memoryDistillation,
   memoryList,
@@ -173,7 +172,7 @@ function MemorySection(props: { memoryClass: MemoryClass }) {
 }
 
 /** The owner's memories: personal and knowledge, distilled or hand-written (`/v1/memories`). */
-export function MemoriesView() {
+export function MemoriesView(props: { showChat: () => void }) {
   const newClass = signal<MemoryClass>("personal");
   const newText = signal("");
   const confirmingClear = signal(false);
@@ -204,7 +203,7 @@ export function MemoriesView() {
             label={t("common.backToChat")}
             class="rounded-lg border border-border px-3 py-1.5 hover:bg-secondary"
             textClass="text-[13px] font-medium text-foreground"
-            onPress={() => mainPanel.set("chat")}
+            onPress={props.showChat}
           />
         </View>
 

@@ -1,15 +1,16 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { dispatch, installCommands } from "./src/commands/registry";
+import { Palette } from "./src/commands/Palette";
+import * as adapters from "./src/panels/adapters";
+import { DockArea, Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { Composer } from "./src/components/Composer";
+import { PANELS, available, type PanelKind } from "./src/panels/registry";
+import type { PanelContext } from "./src/panels/context";
+import { AttentionStrip } from "./src/components/AttentionStrip";
 import { MiuMiuIcon } from "./src/components/Icons";
-import { InspectorDrawer } from "./src/components/InspectorDrawer";
-import { MemoriesView } from "./src/components/MemoriesView";
-import { MessageList } from "./src/components/MessageList";
 import { ProjectModal } from "./src/components/ProjectModal";
 import { PurgeDialog } from "./src/components/PurgeDialog";
 import { SettingsView } from "./src/components/SettingsView";
-import { Sidebar } from "./src/components/Sidebar";
 import { TopBar } from "./src/components/TopBar";
 import {
   Button,
@@ -22,14 +23,17 @@ import {
 import {
   bootError,
   cleanupStore,
+  compiledFeatures,
+  memoriesOpen,
   completeOnboarding,
   dataRoot,
   dismissError,
   initApp,
   phase,
   setupProviders,
-  mainPanel,
-  sidebarOpen,
+  settingsOpen,
+  layout,
+  changeLayout,
   skipOnboarding,
   toastError,
 } from "./src/store";
@@ -141,39 +145,64 @@ function OnboardingScreen() {
   );
 }
 
+const cx: PanelContext = {
+  t,
+  memoriesEnabled: () => available("memories", compiledFeatures()),
+  toggleMemories: () => dispatch(memoriesOpen() ? "miumiu::CloseMemories" : "miumiu::OpenMemories"),
+  showChat: () => dispatch("miumiu::FocusChat"),
+};
+
+function Panel(props: { kind: PanelKind }) {
+  const Render = () => adapters[props.kind](cx);
+  return (
+    <ErrorBoundary
+      fallback={(error, reset) => (
+        <CenteredErrorView
+          title={cx.t("panel.failed")}
+          message={String(error)}
+          buttonLabel={cx.t("panel.reset")}
+          accessibilityLabel={cx.t("panel.reset")}
+          onRetry={reset}
+        />
+      )}
+    >
+      <Render />
+    </ErrorBoundary>
+  );
+}
+
 function MainWorkspace() {
   return (
-    <View class="flex-1 flex-row bg-background">
-      <If when={sidebarOpen()}>
-        <Sidebar />
+    <DockArea
+      class="flex-1 bg-background"
+      layout={layout().dock}
+      onLayoutChange={({ layout }) => changeLayout({ dock: layout })}
+      panels={Object.values(PANELS).map(({ kind, closable }) => ({ id: kind, closable }))}
+      renderPanel={({ id }) => <Panel kind={id as PanelKind} />}
+      renderTab={({ panel, active }) => (
+        <Text testID={`tab-${panel}`} class={`px-3 py-1 text-[12px] ${active ? "text-primary" : "text-muted-foreground"}`}>
+          {t(PANELS[panel as PanelKind].titleKey)}
+        </Text>
+      )}
+    />
+  );
+}
+
+function HostFrame() {
+  installCommands();
+  return (
+    <View class="flex-1 bg-background">
+      <TopBar />
+      <AttentionStrip />
+      <If when={toastError()}>
+        {(err) => <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />}
       </If>
-
-      <View class="flex-1 flex-col bg-background">
-        <TopBar />
-
-        <If when={toastError()}>
-          {(err) => (
-            <ErrorBanner message={err()} onDismiss={dismissError} class="mx-6 my-2 px-4" />
-          )}
-        </If>
-
-        <If when={mainPanel() === "chat"}>
-          <View class="flex-1 flex-col">
-            <MessageList />
-            <Composer />
-          </View>
-        </If>
-        <If when={mainPanel() === "settings"}>
-          <SettingsView />
-        </If>
-        <If when={mainPanel() === "memories"}>
-          <MemoriesView />
-        </If>
-      </View>
-
-      <InspectorDrawer />
+      <If when={settingsOpen()} else={<MainWorkspace />}>
+        <SettingsView />
+      </If>
       <ProjectModal />
       <PurgeDialog />
+      <Palette />
     </View>
   );
 }
@@ -217,7 +246,7 @@ export function App() {
         </If>
 
         <If when={phase() === "ready"}>
-          <MainWorkspace />
+          <HostFrame />
         </If>
       </View>
     </ErrorBoundary>

@@ -1,4 +1,5 @@
 import { Text, View } from "nsh";
+import { attentionTarget } from "./attention";
 import { t } from "nsh/i18n";
 import { waitLabel } from "../harnessLabels";
 import { queuedElsewhere, withdrawQueued } from "../store";
@@ -14,6 +15,7 @@ export function QueuedInputs() {
     <Each of={queuedElsewhere()} key={(queued) => queued.receipt.messageId}>
       {(queued) => (
         <View
+          ref={attentionTarget("queue")}
           testID="queued-input"
           class="flex-row items-center justify-between gap-3 rounded-xl border border-border bg-secondary/40 px-3.5 py-2.5 w-full"
         >

@@ -1,4 +1,5 @@
 import { Text, View } from "nsh";
+import { attentionTarget } from "./attention";
 import { t } from "nsh/i18n";
 import {
   approvalAnswerLabel,
@@ -30,6 +31,7 @@ function ApprovalCard(props: { view: ApprovalView }) {
   const work = () => (props.view.source === "attempt" ? props.view.work_id : null);
   return (
     <View
+      ref={attentionTarget("approvals")}
       testID={`approval-card-${props.view.id}`}
       class="rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-3 gap-2"
     >

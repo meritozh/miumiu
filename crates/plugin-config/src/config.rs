@@ -27,6 +27,39 @@ pub struct DesktopConfig {
     pub appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<DesktopLanguage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<DesktopKeymap>,
+}
+
+/// Preserve authored bindings verbatim. Only NSH interprets keys and contexts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<serde_json::Value>")]
+pub struct DesktopKeymap(Vec<serde_json::Value>);
+
+impl TryFrom<Vec<serde_json::Value>> for DesktopKeymap {
+    type Error = &'static str;
+
+    fn try_from(sections: Vec<serde_json::Value>) -> Result<Self, Self::Error> {
+        use serde_json::Value;
+        if sections.len() > 64 || serde_json::to_vec(&sections).unwrap().len() > 64 * 1024 {
+            return Err("desktop.keymap exceeds 64 sections or 64 KiB");
+        }
+        for section in &sections {
+            let Some(bindings) = section.get("bindings").and_then(Value::as_object) else {
+                return Err("desktop.keymap requires a bindings object per section");
+            };
+            if section.get("context").is_some_and(|v| !v.is_string())
+                || section.as_object().unwrap().keys().any(|k| k != "bindings" && k != "context")
+                || !bindings.values().all(|v| {
+                    v.is_null() || v.is_string()
+                        || v.as_array().is_some_and(|a| a.len() == 2 && a[0].is_string())
+                })
+            {
+                return Err("invalid desktop.keymap section");
+            }
+        }
+        Ok(Self(sections))
+    }
 }
 
 /// The language the desktop shows: the system's, or one the owner chose.
@@ -910,6 +943,25 @@ pub fn validate_workspace_root(root: &str) -> Result<std::path::PathBuf, ConfigE
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_keymap_checks_structure_and_limits_without_parsing_keys() {
+        use serde_json::{from_value, json, to_value};
+        let table = json!([{"context":"Editor","bindings":{
+            "opaque key":"action", "mod+k":null, "mod+j":["action",{"arg":1}]
+        }}]);
+        let config: DesktopConfig = from_value(json!({"keymap":table})).unwrap();
+        assert_eq!(to_value(config).unwrap()["keymap"], table);
+        for bad in [
+            json!(vec![json!({"bindings":{}}); 65]),
+            json!([{"bindings":{"k":"x".repeat(65536)}}]),
+            json!([{"bindings":{"k":[false,1]}}]),
+            json!([{"context":1,"bindings":{}}]),
+            json!([{}]),
+        ] {
+            assert!(from_value::<DesktopConfig>(json!({"keymap":bad})).is_err());
+        }
+    }
+
     use super::*;
     use crate::RuntimePaths;
 

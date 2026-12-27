@@ -1214,6 +1214,7 @@ pub struct Runtime {
     mcp_tool_bridge: Option<Arc<McpToolBridge>>,
     workspace_root: PathBuf,
     pub(crate) session_runtime: Arc<SessionRuntime>,
+    pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     #[cfg(feature = "feature-work")]
     work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
@@ -1345,6 +1346,7 @@ impl Runtime {
             metrics,
             sessions,
             session_sweeper,
+            desktop_layout,
             control_events,
             graph,
             skills,
@@ -1384,6 +1386,7 @@ impl Runtime {
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             queue_recovered: Default::default(),
             queue_stop: tokio_util::sync::CancellationToken::new(),
+            desktop_layout,
             control_events,
             distill_enabled,
         };
@@ -1861,7 +1864,7 @@ mod tests {
 
     fn test_session(runtime: &Runtime, id: &str, mode: MockMode) -> SessionAgent {
         let agent = Arc::new(Agent::new(Arc::new(MockRouter(mode)), runtime.tool_registry.clone(), AgentConfig::default()));
-        runtime.session_runtime.session_agent(None, id, agent, Arc::new(crate::features::standard_snapshot()))
+        runtime.session_runtime.session_agent(None, id, agent, Arc::new(runtime.feature_snapshot().clone()))
     }
 
     fn queued_input(
@@ -2253,7 +2256,7 @@ mod tests {
         assert!(wording.run_test_prepared(prep, vec![ChatContentPart::text("go")]).await.is_err());
         assert_eq!(run_engine.get_run(&wording_run).unwrap().unwrap().status, RunStatus::Failed);
 
-        // A personal memory reaches the model request and nothing that is kept.
+        // Only a memory-enabled session discloses the fact to the model. Neither keeps it.
         const REMEMBERED: &str = "the owner prefers oolong tea x7k";
         let body = mmdb::context::MemoryBody { class: mmdb::context::MemoryClass::Personal, text: REMEMBERED.into(), origin: mmdb::context::MemoryOrigin::Owner };
         runtime.context.database.context(runtime.context.access(None, mmdb::Actor::User)).unwrap()
@@ -2265,7 +2268,12 @@ mod tests {
         cap_sess.run_test_prepared(prep, vec![ChatContentPart::text("What is my name?")]).await.unwrap();
         let model_txt = ModelMessage::to_chat_messages(&[captured.lock().unwrap().clone().unwrap()])
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
-        assert!(model_txt.contains("Context:") && model_txt.contains("What is my name?") && model_txt.contains(REMEMBERED));
+        let memory = runtime.feature_snapshot().contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
+        assert!(model_txt.contains("What is my name?"));
+        assert_eq!(model_txt.contains(REMEMBERED), memory);
+        if memory {
+            assert!(model_txt.contains("Context:"));
+        }
         let persisted_txt = ModelMessage::to_chat_messages(&runtime.context.restore_window("canonical-session").await.unwrap())
             .into_iter().map(|m| m.text_for_storage()).collect::<Vec<_>>().join("\n");
         assert!(persisted_txt.contains("What is my name?") && persisted_txt.contains("canonical answer") && !persisted_txt.contains("Context:"));

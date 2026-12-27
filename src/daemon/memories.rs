@@ -120,7 +120,19 @@ async fn clear(State(runtime): State<Arc<Runtime>>) -> Result<Json<ClearMemories
     Ok(Json(ClearMemoriesResponse { forgotten }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "feature-memory")))]
+#[tokio::test]
+async fn memory_controls_are_unavailable_without_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = crate::daemon::testing::standard_runtime(&dir).await;
+    let server = crate::daemon::testing::TestServer::start(runtime.clone()).await;
+    let error = server.client.memories(&MemoryListQuery::default()).await.unwrap_err();
+    assert!(error.to_string().contains("503"), "{error}");
+    drop(server);
+    runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
+}
+
+#[cfg(all(test, feature = "feature-memory"))]
 mod tests {
     use super::*;
     use crate::daemon::testing::standard_runtime as runtime;
@@ -141,7 +153,7 @@ mod tests {
         let paths = crate::memory::paths::RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let route = json!({"provider":"openai","model":"gpt-4o"});
-        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::standard_profile());
+        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(plugin_config::compiled_default_profile());
         let mut config = json!({"workspaceRoot":dir.path(),"agents":agents,
             "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}});
         edit(&mut config);

@@ -1,7 +1,10 @@
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
+  keymap?: import("nsh").KeymapSection[];
+  layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
   needsSetup: boolean;
+  compiledFeatures?: string[];
   unconfigured?: boolean;
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
@@ -147,6 +150,8 @@ function createNativeStubs(opts: StubOptions) {
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
   const bootstrap = {
+    bundleName: "standard",
+    compiledFeatures: opts.compiledFeatures ?? ["knowledge/memory"],
     dataRoot: "/tmp/miumiu-test",
     workspaceRoot: "/tmp/miumiu-ws",
     defaultSessionId: "sess-1",
@@ -172,6 +177,7 @@ function createNativeStubs(opts: StubOptions) {
 
   const settingsUpdates: Record<string, unknown>[] = [];
   const settings = {
+    keymap: opts.keymap,
     appearance: "system",
     language: opts.language ?? "system",
     workspaceRoot: "/tmp/miumiu-ws",
@@ -196,6 +202,10 @@ function createNativeStubs(opts: StubOptions) {
 
   const daemonRequest = (method: string, path: string, payloadJson?: string | null) => {
     const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
+    if (path.startsWith("/v1/desktop/layout")) {
+      if (opts.layoutRequest) return opts.layoutRequest(method, path, body);
+      throw new Error("HTTP 404: layout absent");
+    }
     if (method === "GET" && path === "/v1/bootstrap") {
       return JSON.stringify(bootstrap);
     }
@@ -340,6 +350,7 @@ function createNativeStubs(opts: StubOptions) {
     }
     if (method === "POST" && path === "/v1/settings") {
       settingsUpdates.push(body);
+      if (body.keymap === null) delete settings.keymap;
       const req = body as {
         appearance?: string;
         language?: StubOptions["language"];
@@ -481,6 +492,7 @@ function createNativeStubs(opts: StubOptions) {
 async function openApp(opts: StubOptions) {
   const stubs = createNativeStubs(opts);
   const app = await open("./App.tsx", {
+    clock: opts.layoutRequest ? {} : undefined,
     width: 1280,
     height: 800,
     platform: "macos",
@@ -522,6 +534,12 @@ test("ready workspace renders sidebar, toggles inspector, and opens settings", a
   await app.press("id:settings-btn");
   await app.waitFor("Appearance");
   expect(app.shows("id:settings-back-btn")).toBe(true);
+});
+
+test("a bundle without memory has no Memories entry", async () => {
+  const { app } = await openApp({ needsSetup: false, compiledFeatures: [] });
+  await app.waitFor("id:new-chat-btn");
+  expect(app.shows("id:memories-btn")).toBe(false);
 });
 
 test("initializes model selector from live bootstrap chatRoute and preserves it across settings saves", async () => {
@@ -894,6 +912,7 @@ test("on a Chinese system the desktop is in Chinese: sidebar, settings, memories
     expect(app.texts()).toContain(text);
   }
 
+  await app.press("id:settings-back-btn");
   await app.press("id:memories-btn");
   await app.waitFor("id:memory-m3");
   expect(app.texts()).toContain("个人（2）");
@@ -916,13 +935,13 @@ test("the language setting overrides the system's, switches in place and is save
   await app.waitFor("id:language-en");
   await app.press("id:language-en");
   await app.waitFor("Language");
-  expect(app.texts()).toContain("New Project");
-  expect(app.texts()).not.toContain("新建项目");
+  expect(app.texts()).toContain("Appearance");
+  expect(app.texts()).not.toContain("外观");
 
   await app.press("id:language-zh");
-  await app.waitFor("新建项目");
+  await app.waitFor("外观");
   await app.press("id:language-system");
-  await app.waitFor("New Project");
+  await app.waitFor("Appearance");
   expect(stubs.getSettingsUpdates().map((u) => u.language)).toEqual(["en", "zh", "system"]);
 
   // Saving the settings page keeps the language it shows.
@@ -962,6 +981,27 @@ const otherChat = {
   updated_at_ts: 0,
   project_id: null,
 };
+
+test("host approvals reach the waiting chat from Settings with the sidebar hidden", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    extraSessions: [otherChat],
+    approvals: [commandRequest("ccccccccccc3", "sess-2", "shell · cargo test")],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.press("id:sidebar-collapse-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:settings-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  expect(app.texts()).toContain("Approvals 1");
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-ccccccccccc3");
+  expect(app.shows("id:settings-back-btn")).toBe(false);
+  await app.press("id:approval-decline-ccccccccccc3");
+  await app.waitFor("id:attention-approvals", { state: "gone" });
+  await app.press("id:reset-layout-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+});
 
 test("the open session's requests show as cards answered by their id, and the sidebar counts them all", async () => {
   const { stubs, app } = await openApp({
@@ -1117,6 +1157,7 @@ test("a turn waiting for reconciliation shows a card that records how the owner 
     awaitingReconciliation: [{ key, child: false }],
   });
   await app.waitFor("id:reconcile-card");
+  expect(app.texts()).toContain("Reconcile 1");
   expect(app.texts()).toContain("How did this turn end?");
   // Nothing is recorded without what the owner checked.
   expect(app.enabled("id:reconcile-failed")).toBe(false);
@@ -1204,6 +1245,8 @@ const queuedBefore = {
 test("a previous reply that waits to be saved shows a card that tries it now or stops waiting by its key", async () => {
   const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
   await app.waitFor("id:projection-card");
+  expect(app.texts()).toContain("Unsaved replies 1");
+  expect(app.texts()).toContain("Queued 1");
   expect(app.texts()).toContain("The previous reply isn't saved yet");
   expect(app.texts().some((text) => text.includes("3 of 12 tries failed"))).toBe(true);
   expect(app.texts()).toContain("Last error: harness run record missing at <path>");
@@ -1272,4 +1315,159 @@ test("a message withdrawn while a draft is in the composer comes back after the 
   await app.press("id:queued-input-withdraw");
   await app.waitFor("id:queued-input", { state: "gone" });
   expect(app.value("id:composer-input")).toBe("A new thought\n\nWhat about the second file?");
+});
+
+test("the command palette runs a command and clears custom shortcuts through settings", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false,
+    keymap: [{ bindings: { "mod+j": "miumiu::OpenPalette" } }],
+  });
+  await app.waitFor("id:sidebar-collapse-btn");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:command-palette");
+  await app.press("Clear custom shortcuts");
+  expect(stubs.getSettingsUpdates()).toEqual([{ keymap: null }]);
+  await app.keyboard.press("mod+j");
+  expect(app.shows("id:command-palette")).toBe(false);
+});
+
+test("a rejected overlay leaves default shortcuts available", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    keymap: [{ bindings: { "mod+k": null, "bad+unknown": "miumiu::Stop" } }],
+  });
+  await app.waitFor("Invalid custom shortcuts. Using default shortcuts.");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+});
+
+test("reset overrides a null binding, drops user shortcuts and preserves a waiting decision", async () => {
+  const deletes: string[] = [];
+  const { app, stubs } = await openApp({
+    needsSetup: false,
+    layoutRequest(method, path) {
+      if (method === "GET") throw new Error("HTTP 404: absent");
+      if (method === "DELETE") deletes.push(path);
+      return JSON.stringify({ revision: method === "PUT" ? 1 : 2 });
+    },
+    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
+    keymap: [{ bindings: {
+      "mod+shift+0": null, "mod+k": null, "mod+j": "miumiu::OpenMemories",
+    } }],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.keyboard.press("mod+k");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:memories-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  expect(app.shows("id:attention-approvals")).toBe(true);
+  await app.wait(600);
+  await app.keyboard.press("mod+shift+0");
+  await app.waitFor("id:composer-input");
+  expect(deletes).toEqual(["/v1/desktop/layout?expectedRevision=1"]);
+  await app.keyboard.press("mod+j");
+  expect(app.shows("id:memories-back-btn")).toBe(false);
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.keyboard.press("escape");
+  expect(stubs.getSettingsUpdates()).toEqual([]);
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memories-back-btn");
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  await app.press("id:approval-accept-aaaaaaaaaaa1");
+  await app.waitFor("id:attention-approvals", { state: "gone" });
+  expect(stubs.getApprovalAnswers()).toEqual([{ id: "aaaaaaaaaaa1", decision: "accept" }]);
+});
+
+test("the approval strip selects chat behind the memories tab", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memories-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  await app.press("id:tab-memories");
+  await app.waitFor("id:memories-back-btn");
+});
+
+test("layout 404 stays unwritten, restart restores the edit, and conflict adopts the server", async () => {
+  let record: Record<string, unknown> | null = null;
+  const reviseElsewhere = () => { record = { ...record, revision: 2 }; };
+  const requests: string[] = [];
+  const opts: StubOptions = {
+    needsSetup: false,
+    layoutRequest(method, path, body) {
+      requests.push(method);
+      if (method === "GET") {
+        if (!record) throw new Error("HTTP 404: absent");
+        return JSON.stringify(record);
+      }
+      if (method === "DELETE") {
+        expect(path).toBe("/v1/desktop/layout?expectedRevision=2");
+        record = null;
+        return JSON.stringify({ revision: 3 });
+      }
+      if (body.expectedRevision !== (record?.revision ?? 0)) throw new Error("HTTP 409: stale");
+      expect(body.format).toBe("miumiu.desktop.layout.v1");
+      record = { format: body.format, value: body.value, revision: 1 };
+      return JSON.stringify({ revision: 1 });
+    },
+  };
+  const first = await openApp(opts);
+  await first.app.waitFor("id:sidebar-collapse-btn");
+  await first.app.wait(600);
+  expect(requests).toEqual(["GET"]);
+  await first.app.press("id:sidebar-collapse-btn");
+  await first.app.wait(450);
+  expect(requests).toEqual(["GET"]);
+  await first.app.wait(100);
+  expect(requests).toEqual(["GET", "PUT"]);
+
+  const { app } = await openApp(opts);
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.wait(600);
+  expect(requests).toEqual(["GET", "PUT", "GET"]);
+  reviseElsewhere();
+  await app.press("id:sidebar-expand-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+  await app.wait(600);
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.wait(600);
+  expect(requests).toEqual(["GET", "PUT", "GET", "PUT", "GET"]);
+  await app.press("id:reset-layout-btn");
+  await app.waitFor("id:sidebar-collapse-btn");
+  expect(requests.at(-1)).toBe("DELETE");
+  expect(record).toBe(null);
+});
+
+test("failed reads inhibit writes and a future format waits for an edit", async () => {
+  for (const failed of [true, false]) {
+    const requests: string[] = [];
+    const { app } = await openApp({
+      needsSetup: false,
+      layoutRequest(method, _path, body) {
+        requests.push(method);
+        if (failed) throw new Error("HTTP 503: offline");
+        if (method === "GET") return JSON.stringify({ revision: 9, format: "future", value: {} });
+        expect(body.expectedRevision).toBe(9);
+        return JSON.stringify({ revision: 10 });
+      },
+    });
+    await app.waitFor("id:sidebar-collapse-btn");
+    await app.wait(600);
+    expect(requests).toEqual(["GET"]);
+    await app.press("id:sidebar-collapse-btn");
+    await app.wait(600);
+    expect(requests).toEqual(failed ? ["GET"] : ["GET", "PUT"]);
+  }
 });

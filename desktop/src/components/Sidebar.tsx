@@ -1,22 +1,19 @@
+import { dispatch } from "../commands/registry";
 import { Scroll, Text, View } from "nsh";
-import { titleBar } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activeSessionId,
   chatsExpanded,
-  createNewChat,
   isProjectExpanded,
   openPendingSession,
   pendingBySession,
   pendingApprovalCount,
   projectModal,
   projects,
-  mainPanel,
+  chatOpen,
+  memoriesOpen,
   selectSession,
   sessions,
-  sidebarOpen,
-  toggleMainPanel,
-  toggleMemoriesPanel,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -29,13 +26,12 @@ import {
   MemoryIcon,
   MoreIcon,
   PlusIcon,
-  SettingsIcon,
   SidebarIcon,
 } from "./Icons";
 import { IconButton } from "./ui";
 
 function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) {
-  const isSelected = () => mainPanel() === "chat" && activeSessionId() === props.session.session_id;
+  const isSelected = () => chatOpen() && activeSessionId() === props.session.session_id;
   return (
     <View
       testID={`session-row-${props.session.session_id}`}
@@ -99,7 +95,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
           testID={`project-new-chat-${props.project.id}`}
           accessibilityLabel={t("sidebar.project.newChat", { name: props.project.name })}
           class={btnCls}
-          onPress={() => void createNewChat(props.project.id)}
+          onPress={() => dispatch("miumiu::NewSession", props.project.id)}
         >
           <PlusIcon size={12} />
         </IconButton>
@@ -123,22 +119,19 @@ function ProjectGroup(props: { project: ProjectRecord }) {
   );
 }
 
-export function Sidebar() {
-  const barHeight = () => Math.max(44, titleBar().height);
-  const leftInset = () => Math.max(76, titleBar().left + 10);
+export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () => void }) {
   const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
 
   return (
-    <View class="w-[250px] h-full bg-sidebar border-r border-sidebar-border flex-col">
+    <View class="flex-1 h-full bg-sidebar border-r border-sidebar-border flex-col">
       <View
-        class="flex-row items-center justify-between pr-3"
-        style={{ height: barHeight(), paddingLeft: leftInset() }}
+        class="flex-row items-center justify-between px-3 h-[44px]"
       >
         <IconButton
           testID="sidebar-collapse-btn"
           accessibilityLabel={t("sidebar.hide")}
           class={topBtnCls}
-          onPress={() => sidebarOpen.set(false)}
+          onPress={() => dispatch("miumiu::ToggleSessions")}
         >
           <SidebarIcon size={16} />
         </IconButton>
@@ -146,7 +139,7 @@ export function Sidebar() {
           testID="sidebar-compose-btn"
           accessibilityLabel={t("sidebar.quickNewChat")}
           class={topBtnCls}
-          onPress={() => void createNewChat(null)}
+          onPress={() => dispatch("miumiu::NewSession")}
         >
           <ComposeIcon size={16} />
         </IconButton>
@@ -190,7 +183,7 @@ export function Sidebar() {
                 role="button"
                 accessibilityLabel={t("sidebar.newChat")}
                 class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-sidebar-accent active:bg-sidebar-accent"
-                onPress={() => void createNewChat(null)}
+                onPress={() => dispatch("miumiu::NewSession")}
               >
                 <ComposeIcon size={14} />
                 <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>
@@ -218,34 +211,22 @@ export function Sidebar() {
             </Text>
           </View>
         </If>
-        <View
-          testID="memories-btn"
-          role="button"
-          accessibilityLabel={t("sidebar.memories")}
-          class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-            mainPanel() === "memories"
-              ? "bg-sidebar-accent"
-              : "hover:bg-sidebar-accent active:bg-sidebar-accent"
-          }`}
-          onPress={() => void toggleMemoriesPanel()}
-        >
-          <MemoryIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
-        </View>
-        <View
-          testID="settings-btn"
-          role="button"
-          accessibilityLabel={t("sidebar.settings")}
-          class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
-            mainPanel() === "settings"
-              ? "bg-sidebar-accent"
-              : "hover:bg-sidebar-accent active:bg-sidebar-accent"
-          }`}
-          onPress={() => toggleMainPanel("settings")}
-        >
-          <SettingsIcon size={15} />
-          <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.settings")}</Text>
-        </View>
+        <If when={props.memoriesEnabled}>
+          <View
+            testID="memories-btn"
+            role="button"
+            accessibilityLabel={t("sidebar.memories")}
+            class={`flex-row items-center gap-2 rounded-lg px-2.5 py-2 ${
+              memoriesOpen()
+                ? "bg-sidebar-accent"
+                : "hover:bg-sidebar-accent active:bg-sidebar-accent"
+            }`}
+            onPress={props.toggleMemories}
+          >
+            <MemoryIcon size={15} />
+            <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.memories")}</Text>
+          </View>
+        </If>
       </View>
     </View>
   );

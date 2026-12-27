@@ -1,4 +1,5 @@
 import { locale, Text, View } from "nsh";
+import { attentionTarget } from "./attention";
 import { t } from "nsh/i18n";
 import { abandonProjection, awaitingProjection, projectionActing, retryProjection } from "../store";
 import { attemptId } from "../streamEvents";
@@ -27,6 +28,7 @@ function HeldReply(props: { hold: AwaitingProjection }) {
   const time = () => new Intl.DateTimeFormat(locale(), { timeStyle: "medium" }).format(props.hold.next_try_at_ms);
   return (
     <View
+      ref={attentionTarget("projection")}
       testID="projection-card"
       class="rounded-xl border border-border bg-secondary/40 px-3.5 py-3 gap-2 w-full"
     >

@@ -1,5 +1,6 @@
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
+import { attentionTarget } from "./attention";
 import { t } from "nsh/i18n";
 import { reconcileOutcomeLabel, RECONCILE_OUTCOMES } from "../harnessLabels";
 import { awaitingReconciliation, reconcileAttempt, reconciling } from "../store";
@@ -32,6 +33,7 @@ function ReconcileForm(props: { waiting: AwaitingReconciliation }) {
   const blocked = () => reconciling() || evidence().trim().length === 0;
   return (
     <View
+      ref={attentionTarget("reconcile")}
       testID="reconcile-card"
       class="rounded-xl border border-destructive/40 bg-destructive/5 px-3.5 py-3 gap-2 w-full"
     >

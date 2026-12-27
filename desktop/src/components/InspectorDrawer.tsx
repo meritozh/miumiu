@@ -209,7 +209,7 @@ export function InspectorDrawer() {
     <If when={inspectorOpen()}>
       <View
         testID="inspector-drawer"
-        class="w-[300px] h-full bg-sidebar border-l border-sidebar-border flex-col"
+        class="flex-1 h-full bg-sidebar border-l border-sidebar-border flex-col"
       >
         <View class="px-4 py-3 border-b border-sidebar-border">
           <Text class="text-[13px] font-semibold text-sidebar-foreground">{t("inspector.title")}</Text>

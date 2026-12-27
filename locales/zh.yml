@@ -37,6 +37,18 @@ errors:
   memoryPageRepeated: "daemon 重复返回了同一页记忆"
   memoryChanged: "这条记忆刚刚被改过，已显示最新的内容，请再试一次。"
 
+attention:
+  approvals: "待审批 %{count}"
+  queue: "排队中 %{count}"
+  reconcile: "待核实 %{count}"
+  projection: "待保存回复 %{count}"
+  reset: "重置布局"
+
+panel:
+  chat: "对话"
+  failed: "面板加载失败"
+  reset: "重置面板"
+
 app:
   starting: "正在启动 MiuMiu…"
   crashed:
@@ -382,3 +394,15 @@ purge:
   confirm: "清除"
   confirmA11y: "确认清除会话"
   purging: "正在清除…"
+
+commands:
+  menu: "命令"
+  palette: "打开命令面板"
+  placeholder: "搜索命令…"
+  sessions: "切换会话侧栏"
+  chat: "聚焦聊天"
+  memories: "打开记忆"
+  closeSettings: "关闭设置"
+  clear: "清除自定义快捷键"
+  invalid: "自定义快捷键无效，已使用默认快捷键。"
+  closeMemories: "关闭记忆"

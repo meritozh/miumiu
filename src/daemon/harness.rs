@@ -965,6 +965,12 @@ mod tests {
         attempt.key
     }
 
+    fn bundle_has_graph() -> bool {
+        let features = <crate::composition::DefaultBundle as crate::composition::Bundle>::compiled_features();
+        features.contains(&crate::features::ORCHESTRATION_WORK_GRAPH)
+            || features.contains(&crate::features::EXTENSION_MCP)
+    }
+
     /// A graph run of `session` stopped at an approval node.
     async fn graph_at_approval(runtime: &Runtime, session: &str) -> String {
         let graph = serde_json::from_value(json!({
@@ -1050,13 +1056,14 @@ mod tests {
         }
         assert!(matches!(approval_payloads(&mut other_events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
 
-        graph_at_approval(&runtime, &asking).await;
-        let step = client.approvals().await.unwrap().remove(0);
-        client.decide(&step.id, ApprovalDecision::Decline).await.unwrap();
-        for events in [&mut asking_events, &mut other_events] {
-            assert!(matches!(approval_payloads(events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
+        if bundle_has_graph() {
+            graph_at_approval(&runtime, &asking).await;
+            let step = client.approvals().await.unwrap().remove(0);
+            client.decide(&step.id, ApprovalDecision::Decline).await.unwrap();
+            for events in [&mut asking_events, &mut other_events] {
+                assert!(matches!(approval_payloads(events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
+            }
         }
-
         asking_events.shutdown().await;
         other_events.shutdown().await;
         drop(server);
@@ -1502,7 +1509,11 @@ mod tests {
         let server = TestServer::start(runtime.clone()).await;
         let session = runtime.default_session().await.unwrap().session_id().to_owned();
         let key = asking_attempt(&runtime, &session, "run-asking", &[("call-later", 120_000), ("call-soon", 60_000), ("call-gone", 300)]);
-        let graph_run = graph_at_approval(&runtime, &session).await;
+        let graph_run = if bundle_has_graph() {
+            Some(graph_at_approval(&runtime, &session).await)
+        } else {
+            None
+        };
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let listed = server.client.approvals().await.unwrap();
@@ -1514,12 +1525,16 @@ mod tests {
                     approval_id.as_str()
                 }
                 ApprovalSource::Graph { run_id, node_id } => {
-                    assert_eq!((run_id.as_str(), node_id.as_str(), view.description.as_str()), (graph_run.as_str(), "ask", "Ship it?"));
+                    assert_eq!((run_id.as_str(), node_id.as_str(), view.description.as_str()), (graph_run.as_deref().expect("graph available"), "ask", "Ship it?"));
                     "graph"
                 }
             })
             .collect();
-        assert_eq!(ids, ["call-soon", "call-later", "graph"], "an expired approval no longer waits");
+        let mut expected = vec!["call-soon", "call-later"];
+        if graph_run.is_some() {
+            expected.push("graph");
+        }
+        assert_eq!(ids, expected, "an expired approval no longer waits");
         assert!(listed.iter().all(|view| view.root_session_id == session && view.session_id == session));
         let unique: std::collections::BTreeSet<_> = listed.iter().map(|view| view.id.as_str()).collect();
         assert_eq!(unique.len(), listed.len());
@@ -1544,14 +1559,16 @@ mod tests {
         let again = server.client.decide(&listed[0].id, ApprovalDecision::Accept).await.unwrap_err();
         assert!(again.to_string().contains("no longer waits"), "{again:#}");
 
-        let graph = &listed[2];
-        for wider in [ApprovalDecision::AcceptForSession, ApprovalDecision::Cancel] {
-            let error = server.client.decide(&graph.id, wider).await.unwrap_err();
-            assert!(error.to_string().contains("only accept or decline"), "{error:#}");
+        if let Some(graph_run) = graph_run {
+            let graph = &listed[2];
+            for wider in [ApprovalDecision::AcceptForSession, ApprovalDecision::Cancel] {
+                let error = server.client.decide(&graph.id, wider).await.unwrap_err();
+                assert!(error.to_string().contains("only accept or decline"), "{error:#}");
+            }
+            server.client.decide(&graph.id, ApprovalDecision::Accept).await.unwrap();
+            let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
+            assert_eq!(resolved.status, GraphRunStatus::Completed);
         }
-        server.client.decide(&graph.id, ApprovalDecision::Accept).await.unwrap();
-        let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
-        assert_eq!(resolved.status, GraphRunStatus::Completed);
         assert!(server.client.approvals().await.unwrap().is_empty());
 
         drop(server);

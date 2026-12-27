@@ -1,3 +1,4 @@
+import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { MiuMiuNative } from "miumiu/native";
 import type {
   ApprovalDecision,
@@ -56,6 +57,18 @@ function streamListener<T>(onEvent: (event: T) => void): (evJson: string) => voi
 }
 
 export const bridge = {
+  readLayout(): Promise<{ format: string; revision: number; value: unknown }> {
+    return api("GET", "/v1/desktop/layout");
+  },
+
+  putLayout(expectedRevision: number, value: LayoutDoc): Promise<{ revision: number }> {
+    return api("PUT", "/v1/desktop/layout", { format: LAYOUT_FORMAT, expectedRevision, value });
+  },
+
+  deleteLayout(expectedRevision: number): Promise<{ revision: number }> {
+    return api("DELETE", `/v1/desktop/layout?expectedRevision=${expectedRevision}`);
+  },
+
   async getLaunchState(): Promise<LaunchState> {
     return parseJson<LaunchState>(await MiuMiuNative.getLaunchState());
   },

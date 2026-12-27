@@ -1,9 +1,11 @@
-use anyhow::{bail, Context};
+use anyhow::Context;
 use crate::tools::confinement::Access;
 use crate::tools::process::{Invocation, Program};
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_core::profiles::{FeatureId, EXTENSION_SKILLS};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,17 +14,28 @@ pub use miumiu_contracts::extensions::{
 };
 
 pub fn load_skill_roots(roots: &[String]) -> SkillLoadReport {
+    load_with_instructions(roots).0
+}
+
+pub(crate) fn load_with_instructions(roots: &[String]) -> (SkillLoadReport, SkillRead) {
     let mut report = SkillLoadReport::default();
+    let mut instructions = SkillRead(BTreeMap::new());
+    let mut load = |root: &Path| -> anyhow::Result<()> {
+        let (package, body) = load_package(root)?;
+        anyhow::ensure!(!instructions.0.contains_key(&package.name), "duplicate skill name");
+        instructions.0.insert(package.name.clone(), body);
+        report.packages.push(package);
+        Ok(())
+    };
 
     for root in roots {
         let path = PathBuf::from(root);
         if path.join("SKILL.md").exists() {
-            match load_package(&path) {
-                Ok(package) => report.packages.push(package),
-                Err(error) => report.diagnostics.push(SkillLoadDiagnostic {
+            if let Err(error) = load(&path) {
+                report.diagnostics.push(SkillLoadDiagnostic {
                     path: root.clone(),
                     error: error.to_string(),
-                }),
+                });
             }
             continue;
         }
@@ -38,45 +51,64 @@ pub fn load_skill_roots(roots: &[String]) -> SkillLoadReport {
             }
         };
 
-        for entry in entries.flatten() {
-            let package_path = entry.path();
+        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for package_path in paths {
             if !package_path.join("SKILL.md").exists() {
                 continue;
             }
-            match load_package(&package_path) {
-                Ok(package) => report.packages.push(package),
-                Err(error) => report.diagnostics.push(SkillLoadDiagnostic {
+            if let Err(error) = load(&package_path) {
+                report.diagnostics.push(SkillLoadDiagnostic {
                     path: package_path.to_string_lossy().to_string(),
                     error: error.to_string(),
-                }),
+                });
             }
         }
     }
 
-    report
+    (report, instructions)
 }
 
-fn load_package(root: &Path) -> anyhow::Result<SkillPackage> {
+const MAX_SKILL_BYTES: usize = 64 * 1024;
+
+fn load_package(root: &Path) -> anyhow::Result<(SkillPackage, String)> {
     let skill_md_path = root.join("SKILL.md");
-    let raw = std::fs::read_to_string(&skill_md_path)?;
-    let fm = parse_loose_frontmatter(&raw);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&skill_md_path)?;
+    anyhow::ensure!(file.metadata()?.is_file(), "expected a regular SKILL.md");
+    let mut raw = String::new();
+    file.take(MAX_SKILL_BYTES as u64 + 1).read_to_string(&mut raw)?;
+    anyhow::ensure!(raw.len() <= MAX_SKILL_BYTES, "SKILL.md exceeds 64 KiB");
+    let (fm, body) = parse_loose_frontmatter(&raw);
     let id = root
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("skill")
         .to_string();
     let name = fm.name.unwrap_or_else(|| id.clone());
+    anyhow::ensure!(
+        !name.trim().is_empty() && !matches!(name.as_str(), "." | "..")
+            && !name.contains(['/', '\\']) && !name.contains(char::is_control),
+        "invalid skill name"
+    );
     let description = fm.description.unwrap_or_default();
     let scripts = scan_scripts(root);
 
-    Ok(SkillPackage {
+    let package = SkillPackage {
         id,
         name,
         description,
         root_path: root.to_string_lossy().to_string(),
         skill_md_path: skill_md_path.to_string_lossy().to_string(),
         scripts,
-    })
+    };
+    Ok((package, body.to_owned()))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -85,27 +117,79 @@ struct LooseSkillFrontmatter {
     description: Option<String>,
 }
 
-fn split_frontmatter(raw: &str) -> anyhow::Result<String> {
-    let mut lines = raw.lines();
-    anyhow::ensure!(
-        lines.next().map(str::trim_end) == Some("---"),
-        "SKILL.md must start with YAML frontmatter"
-    );
-    let mut frontmatter = Vec::new();
-    for line in lines {
-        if line.trim_end() == "---" {
-            return Ok(frontmatter.join("\n"));
+fn parse_loose_frontmatter(raw: &str) -> (LooseSkillFrontmatter, &str) {
+    let mut lines = raw.split_inclusive('\n');
+    if let Some(first) = lines.next().filter(|line| line.trim_end() == "---") {
+        let start = first.len();
+        let mut offset = start;
+        for line in lines {
+            if line.trim_end() == "---" {
+                let header = serde_yaml::from_str(&raw[start..offset]).unwrap_or_default();
+                return (header, &raw[offset + line.len()..]);
+            }
+            offset += line.len();
         }
-        frontmatter.push(line);
     }
-    bail!("SKILL.md YAML frontmatter is not closed")
+    (LooseSkillFrontmatter::default(), raw)
 }
 
-fn parse_loose_frontmatter(raw: &str) -> LooseSkillFrontmatter {
-    split_frontmatter(raw)
-        .ok()
-        .and_then(|fm| serde_yaml::from_str(&fm).ok())
-        .unwrap_or_default()
+#[cfg(feature = "feature-skills")]
+const SKILL_READ_NAME: &str = "skill_read";
+
+#[cfg(feature = "feature-skills")]
+pub(crate) fn guidance(packages: &[SkillPackage]) -> String {
+    const BUDGET_BYTES: usize = 4096;
+    let mut text = format!("Available skills. Call {SKILL_READ_NAME}(name) for instructions before use.");
+    for package in packages {
+        let description = package.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let entry = format!("\n- {}: {}", package.name, description);
+        let remaining = BUDGET_BYTES - text.len();
+        if entry.len() > remaining {
+            if remaining >= package.name.len() + 8 {
+                text.push_str(&entry[..entry.floor_char_boundary(remaining - 3)]);
+                text.push('…');
+            }
+            break;
+        }
+        text.push_str(&entry);
+    }
+    text
+}
+
+pub(crate) struct SkillRead(BTreeMap<String, String>);
+
+impl SkillRead {
+    #[cfg(feature = "feature-skills")]
+    pub(crate) fn tool(self) -> Tool {
+        Tool {
+            name: SKILL_READ_NAME.into(),
+            description: "Read a loaded skill's instructions by exact name.".into(),
+            input_schema: serde_json::json!({
+                "type":"object", "properties":{"name":{"type":"string"}},
+                "required":["name"], "additionalProperties":false
+            }),
+            output_schema: serde_json::json!({
+                "type":"object", "properties":{"body":{"type":"string"}}, "required":["body"]
+            }),
+            feature: FeatureId::new(EXTENSION_SKILLS).expect("static feature"),
+            effect: ToolEffectContract::read_only(),
+            distillable: false,
+            handler: Arc::new(self),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolHandler for SkillRead {
+    async fn execute(
+        &self,
+        input: &serde_json::Value,
+        _: &ToolInvocationContext,
+    ) -> anyhow::Result<serde_json::Value> {
+        let name = input["name"].as_str().context("expected a skill name")?;
+        let body = self.0.get(name).context("unknown skill")?;
+        Ok(serde_json::json!({ "body": body }))
+    }
 }
 
 fn scan_scripts(root: &Path) -> Vec<SkillScript> {
@@ -241,6 +325,25 @@ impl ToolHandler for SkillScriptHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skill_files_are_bounded_and_names_are_unambiguous() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (id, text) in [
+            ("a", "---\nname: demo\n---\nfirst".to_owned()),
+            ("b", "---\nname: demo\n---\nsecond".to_owned()),
+            ("c", "---\nname: ../other\n---\ninvalid".to_owned()),
+            ("d", "x".repeat(MAX_SKILL_BYTES + 1)),
+        ] {
+            std::fs::create_dir(root.join(id)).unwrap();
+            std::fs::write(root.join(id).join("SKILL.md"), text).unwrap();
+        }
+        let report = load_skill_roots(&[root.to_str().unwrap().into()]);
+        assert_eq!(report.packages.len(), 1);
+        assert_eq!(report.packages[0].id, "a");
+        assert_eq!(report.diagnostics.len(), 3);
+    }
 
     #[test]
     fn loads_skill_package_from_root() {

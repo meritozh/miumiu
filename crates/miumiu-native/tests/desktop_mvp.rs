@@ -109,6 +109,7 @@ struct MockDaemonState {
     project_seq: u64,
     session_seq: u64,
     run_seq: u64,
+    layout: Option<Value>,
     /// `runtime` frames for `/v1/events`, as the daemon sends them.
     events: tokio::sync::broadcast::Sender<String>,
     /// What `/v1/bootstrap` hands out as the default session.
@@ -177,6 +178,7 @@ impl MockDaemonState {
             project_seq: 0,
             session_seq: 0,
             run_seq: 0,
+            layout: None,
             events: tokio::sync::broadcast::channel(16).0,
             default_session: "sess-default".into(),
             purge_round: 0,
@@ -234,6 +236,23 @@ impl MockDaemonState {
     }
 }
 
+async fn read_layout(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Response {
+    match state.lock().unwrap().layout.clone() {
+        Some(record) => Json(record).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn put_layout(State(state): State<Arc<Mutex<MockDaemonState>>>, Json(req): Json<Value>) -> Response {
+    let mut s = state.lock().unwrap();
+    let current = s.layout.as_ref().map_or(0, |v| v["revision"].as_u64().unwrap());
+    if req["expectedRevision"] != current {
+        return (StatusCode::CONFLICT, Json(json!({ "revision": current }))).into_response();
+    }
+    s.layout = Some(json!({ "revision": current + 1, "format": req["format"], "value": req["value"] }));
+    Json(json!({ "revision": current + 1 })).into_response()
+}
+
 async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> Json<Value> {
     let s = state.lock().unwrap();
     let providers: Vec<Value> = s.providers_settings.iter().map(|p| {
@@ -242,6 +261,7 @@ async fn bootstrap_handler(State(state): State<Arc<Mutex<MockDaemonState>>>) -> 
         json!({ "id": pid, "keySource": p["keySource"], "enabled": p["enabled"], "authenticated": p["authenticated"], "modelCount": model_count })
     }).collect();
     Json(json!({
+        "bundleName": "standard", "compiledFeatures": ["knowledge/memory"],
         "dataRoot": s.data_root, "workspaceRoot": s.workspace_root, "defaultSessionId": s.default_session,
         "projects": s.projects, "sessions": s.sessions, "providers": providers, "models": s.models, "chatRoute": s.chat_route,
     }))
@@ -760,6 +780,7 @@ fn spawn_configured_test_app(needs_setup: bool, unconfigured: bool, configure: i
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     let router = Router::new()
         .route("/v1/bootstrap", get(bootstrap_handler))
+        .route("/v1/desktop/layout", get(read_layout).put(put_layout))
         .route("/v1/settings", get(get_settings_handler).post(update_settings_handler))
         .route("/v1/projects", post(create_project_handler))
         .route("/chat/new", post(chat_new_handler))
@@ -1156,8 +1177,8 @@ fn the_saved_language_shows_at_launch_and_the_setting_switches_it_through_the_na
 
     h.app.press("id:settings-btn").unwrap();
     h.app.wait_press("id:language-en");
-    h.app.wait_for("New Project").unwrap();
-    assert!(h.app.screen().shows("Language") && !h.app.screen().shows("新建项目"));
+    h.app.wait_for("Appearance").unwrap();
+    assert!(h.app.screen().shows("Language") && !h.app.screen().shows("外观"));
     h.app.wait_until("language saved", Duration::from_secs(3), |_| h.state.lock().unwrap().language == DesktopLanguage::En).unwrap();
 
     h.app.press("id:language-zh").unwrap();
@@ -1296,7 +1317,7 @@ fn a_held_reply_and_the_messages_queued_behind_it_are_handled_through_the_native
     h.app.wait_for("Waiting for the previous reply to be saved").unwrap();
     assert!(!h.app.screen().matches("id:queued-input").unwrap(), "the message this window streams shows no queued row");
     h.app.type_text("id:composer-input", "A new thought").unwrap();
-    h.app.press("id:stop-btn").unwrap();
+    h.app.press("id:host-stop-btn").unwrap();
     let both = format!("A new thought\n\n{SENT}");
     h.app.wait_until("the withdrawn text is back after the draft", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(both.as_str())).unwrap();
     assert!(!h.app.screen().shows("cancelled before queued input started"));
@@ -1363,4 +1384,34 @@ fn a_second_stop_press_keeps_a_withdrawn_message() {
     h.app.wait_until("the withdrawn text is back", Duration::from_secs(5), |s| s.input_text("id:composer-input").ok().flatten() == Some(SENT)).unwrap();
     assert!(!h.app.screen().shows("cancelled before queued input started"));
     assert_eq!(h.state.lock().unwrap().cancels, ["withdrawn", "idle"]);
+}
+
+#[test]
+fn remote_layout_events_hide_the_sidebar_and_edits_use_the_new_revision() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = spawn_test_app_with(false, false);
+    h.app.wait_for("id:sidebar-collapse-btn").unwrap();
+    h.app.wait_until("subscribed", Duration::from_secs(3), |_| {
+        h.state.lock().unwrap().events.receiver_count() > 0
+    }).unwrap();
+    {
+        let mut s = h.state.lock().unwrap();
+        s.layout = Some(json!({
+            "format": "miumiu.desktop.layout.v1", "revision": 2,
+            "value": { "dock": { "center": { "type": "tabs", "panels": ["chat"] } } }
+        }));
+        s.push_event(1, json!({ "event": "desktop_layout_changed", "value": { "revision": 2 } }));
+    }
+    h.app.wait_press("id:sidebar-expand-btn");
+    // The write has no visual result. Pump the debounce timer and check the daemon directly.
+    for _ in 0..30 {
+        h.app.wait(Duration::from_millis(100)).unwrap();
+        if h.state.lock().unwrap().layout.as_ref().unwrap()["revision"] == 3 {
+            break;
+        }
+    }
+    let s = h.state.lock().unwrap();
+    let record = s.layout.as_ref().unwrap();
+    assert_eq!(record["revision"], 3);
+    assert_eq!(record["value"]["dock"]["left"]["open"], true);
 }

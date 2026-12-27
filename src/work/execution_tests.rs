@@ -479,7 +479,11 @@ async fn a_work_grant_classes_each_tool_for_approval_with_its_role() {
     let mut user = f.user("class the grant");
     user.features = crate::features::standard_snapshot();
     let mut spec = f.spec(&user, CompletionPolicy::OnDelivery);
-    spec.mandate.orchestration.extend([WorkOrchestration::Graph, WorkOrchestration::Delegate]);
+    spec.mandate.orchestration.extend(
+        [WorkOrchestration::Graph, WorkOrchestration::Delegate]
+            .into_iter()
+            .filter(|mode| crate::work::model::orchestration_compiled(*mode)),
+    );
     let input = reserve(&f, create_work(&f.work, &user, OperationId::new(), spec, None).unwrap().work_id);
     let tool = |name: &str, feature: &str| {
         let mut tool = read_tool(name, Arc::new(Count(Arc::default())));
@@ -489,7 +493,9 @@ async fn a_work_grant_classes_each_tool_for_approval_with_its_role() {
     };
     let work = crate::features::ORCHESTRATION_WORK;
     let grants = [
+        #[cfg(feature = "feature-work-graph")]
         ("run_graph", Graph, WorkOrchestration::Graph.feature(), ChildExecution, Child),
+        #[cfg(feature = "feature-delegate")]
         ("hand_out", ExecutionOperation::Delegate, WorkOrchestration::Delegate.feature(), ChildExecution, Child),
         ("report", Report, work, Local, Internal),
     ];
