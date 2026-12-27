@@ -1326,3 +1326,40 @@ async fn an_oversized_message_is_neither_previewed_nor_settled() {
     assert!(matches!(outcome, ExternalEnd::Failed { reason } if reason.contains("1 MiB")));
     assert_eq!(events, ["accepted session-1 as 00000000-0000-0000-0000-000000000001"]);
 }
+
+#[tokio::test]
+async fn noisy_writable_turn_finishes_with_the_latest_context_and_tool_status() {
+    use v2::SessionUpdate::{AgentThoughtChunk, ToolCallUpdate, UsageUpdate};
+    let mut updates = vec![
+        ToolCallUpdate(v2::ToolCallUpdate::new("edit").kind(v2::ToolKind::Edit)),
+        UsageUpdate(v2::UsageUpdate::new().size(8192)),
+    ];
+    for used in 1..=512 {
+        updates.extend([
+            AgentThoughtChunk(v2::ContentChunk::new(
+                v2::ContentBlock::Text(v2::TextContent::new("thinking")),
+                "t",
+            )),
+            ToolCallUpdate(v2::ToolCallUpdate::new("edit").raw_output(serde_json::json!(used))),
+            UsageUpdate(v2::UsageUpdate::new().used(used)),
+        ]);
+    }
+    updates.push(ToolCallUpdate(
+        v2::ToolCallUpdate::new("edit").status(v2::ToolCallStatus::Completed),
+    ));
+    let rig = Rig::new(Script::answering([Prompted::Report(updates)]), entry(None));
+    let (outcome, events) = rig.run(Run::at(at(RuntimeMode::FullAccess))).await;
+    assert!(
+        matches!(&outcome, ExternalEnd::Answered { text, .. } if text == "reported"),
+        "{outcome:?}"
+    );
+    assert!(events.iter().any(|line| line == "tool edit edit completed"));
+    assert_eq!(
+        events
+            .iter()
+            .rev()
+            .find(|line| line.starts_with("context "))
+            .unwrap(),
+        "context 512/8192"
+    );
+}

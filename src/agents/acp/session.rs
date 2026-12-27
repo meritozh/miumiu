@@ -116,6 +116,7 @@ pub(super) async fn run(
             result = committed => result.context("submission was not authorized")?,
         }
         held.check_pending(&mut inbox)?;
+        inbox.track_usage(attempt.usage, attempt.resume == Some(&held.id.0));
         let prompt = v2::PromptRequest::new(
             held.id.clone(),
             vec![v2::ContentBlock::Text(v2::TextContent::new(attempt.prompt))],

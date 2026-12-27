@@ -40,6 +40,17 @@ struct Call {
     raw_input: Option<Value>,
 }
 
+/// Output chunks have no bearing on activity or the next permission.
+/// An explicit null is still a change to the merged call.
+pub(super) fn output_only(patch: &v2::ToolCallUpdate) -> bool {
+    (!patch.raw_output.is_undefined() || !patch.content.is_undefined())
+        && patch.kind.is_undefined()
+        && patch.status.is_undefined()
+        && patch.title.is_undefined()
+        && patch.locations.is_undefined()
+        && patch.raw_input.is_undefined()
+}
+
 impl Call {
     fn merge(&mut self, fields: v2::ToolCallUpdate) {
         if !fields.kind.is_undefined() {
