@@ -1,19 +1,25 @@
 //! Session-tree execution on the single MMDB commit line.
+mod builtin;
 mod committer;
 pub mod ports;
 mod store;
 mod supervisor;
+mod tree;
 mod watch;
 
 use committer::Committer;
+use miumiu_contracts::model::ModelClient;
 use miumiu_core::{
-    decide::{ChangeSet, Rejection},
+    decide::{ChangeSet, Receipt, Rejection, Submission},
     permission::{exposes, EffectiveMode},
-    session::{AgentRef, HeadError, Model, Seq, SessionHead, SessionId, SessionKind, SessionSpec},
+    session::{
+        AgentRef, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId, SessionKind,
+        SessionSpec,
+    },
     FeatureSnapshot,
 };
 use mmdb::{store_format::StoreEraId, StoreError};
-use ports::{Store, ToolHost};
+use ports::{Clock, Store, ToolHost};
 use std::{path::PathBuf, sync::Arc, thread};
 use store::Reader;
 use supervisor::Supervisor;
@@ -54,6 +60,13 @@ pub struct OpenSession {
     pub owner_card: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct Drivers {
+    pub tools: Arc<dyn ToolHost>,
+    pub model: Arc<dyn ModelClient>,
+    pub clock: Arc<dyn Clock>,
+}
+
 pub struct Kernel {
     _guard: DropGuard,
     supervisor: Supervisor,
@@ -61,12 +74,13 @@ pub struct Kernel {
     writer: Committer,
     thread: thread::JoinHandle<()>,
     era: StoreEraId,
-    tools: Arc<dyn ToolHost>,
+    drivers: Drivers,
+    trees: tree::Trees,
 }
 
 impl Kernel {
     /// Take exclusive ownership. No caller shares the MMDB write handle.
-    pub fn start(store: impl Store + 'static, tools: Arc<dyn ToolHost>) -> Result<Self> {
+    pub fn start(store: impl Store + 'static, drivers: Drivers) -> Result<Self> {
         let store: Arc<dyn Store> = Arc::new(store);
         let era = store.snapshot().era().clone();
         let supervisor = Supervisor::default();
@@ -82,7 +96,8 @@ impl Kernel {
             writer,
             thread,
             era,
-            tools,
+            drivers,
+            trees: tree::Trees::default(),
         })
     }
 
@@ -105,6 +120,7 @@ impl Kernel {
         };
         let tools = match spec.agent {
             AgentRef::Builtin { .. } => self
+                .drivers
                 .tools
                 .snapshot(&spec)?
                 .into_iter()
@@ -116,6 +132,20 @@ impl Kernel {
         let head = SessionHead::freeze(spec, open.system, tools, open.owner_card)?;
         self.writer.commit(vec![ChangeSet::open(&head)]).await?;
         Ok(id)
+    }
+
+    async fn mailbox(&self, id: SessionId) -> Result<tree::Mailbox> {
+        self.trees
+            .route(id, &self.reader, &self.writer, &self.drivers)
+            .await
+    }
+
+    pub async fn submit(&self, session: SessionId, input: Submission) -> Result<Receipt> {
+        self.mailbox(session).await?.submit(input).await
+    }
+
+    pub async fn withdraw(&self, session: SessionId, receipt: ReceiptId) -> Result<()> {
+        self.mailbox(session).await?.withdraw(receipt).await
     }
 
     pub fn watch(&self, session: SessionId, from: Option<Seq>) -> Watch {
@@ -140,13 +170,13 @@ impl Kernel {
     /// cannot cross the lease. The next read consults the reopened database.
     pub async fn reopen(self, root: PathBuf) -> Result<Self> {
         let era = self.era.clone();
-        let tools = self.tools.clone();
+        let drivers = self.drivers.clone();
         self.shutdown().await?;
         let store = tokio::task::spawn_blocking(move || mmdb::Store::open(root)).await??;
         if store.snapshot().era() != &era {
             return Err(StoreError::Corrupt("store era changed on reopen").into());
         }
-        Self::start(store, tools)
+        Self::start(store, drivers)
     }
 }
 

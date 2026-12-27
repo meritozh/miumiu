@@ -23,10 +23,24 @@ fn chat(cwd: &Path) -> OpenSession {
     }
 }
 
-fn empty_tools(cwd: &Path) -> Arc<dyn ToolHost> {
+use crate::llm::providers::mock::MockModel;
+
+struct TestClock;
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        500
+    }
+}
+
+fn drivers(cwd: &Path, model: MockModel) -> Drivers {
     use crate::tools::{host::SnapshotHost, registry::ToolRegistry};
     let snapshot = ToolRegistry::new().snapshot(Default::default(), &standard_snapshot());
-    Arc::new(SnapshotHost::new(cwd.to_owned(), snapshot))
+    Drivers {
+        tools: Arc::new(SnapshotHost::new(cwd.to_owned(), snapshot)),
+        model: Arc::new(model),
+        clock: Arc::new(TestClock),
+    }
 }
 
 /// An I/O failure can land on either side of the durability boundary.
@@ -51,5 +65,100 @@ impl Store for FaultStore {
         Err(StoreError::Io(std::io::Error::other(
             "injected store failure",
         )))
+    }
+}
+
+mod turns;
+
+use miumiu_core::{
+    decide::{Completion, WhenBusy},
+    entry::{Author, Entry, Execution, Part, Record},
+    session::ToolDefinition,
+    tool::ToolEffectContract,
+};
+use ports::{Invocation, ToolOffer};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+fn input(text: &str, when_busy: WhenBusy) -> Submission {
+    Submission {
+        receipt: ReceiptId(Uuid::now_v7()),
+        author: Author::Owner,
+        parts: vec![Part::Text(text.into())],
+        reply_to: None,
+        when_busy,
+        budget: Default::default(),
+    }
+}
+
+async fn through_turn(watch: &mut Watch, end: u64) -> Vec<Record> {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let mut records = vec![];
+        loop {
+            let page = watch.next().await.unwrap();
+            if let Some(previous) = page.previous {
+                assert_eq!(page.records[0].seq, previous + 1);
+            }
+            let done = page
+                .records
+                .iter()
+                .any(|record| record.turn == end && matches!(record.entry, Entry::TurnEnd { .. }));
+            records.extend(page.records);
+            if done {
+                return records;
+            }
+        }
+    })
+    .await
+    .expect("turn did not settle")
+}
+
+#[derive(Default)]
+struct Echo {
+    entered: Notify,
+    release: Notify,
+    cancelled: Notify,
+    calls: std::sync::Mutex<Vec<String>>,
+    effect: ToolEffectContract,
+}
+
+impl Echo {
+    fn read() -> Self {
+        Self {
+            effect: ToolEffectContract::read_only(),
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolHost for Echo {
+    fn snapshot(&self, _: &SessionSpec) -> anyhow::Result<Vec<ToolOffer>> {
+        Ok(vec![ToolOffer {
+            definition: ToolDefinition {
+                name: "echo".into(),
+                description: "Echo a string".into(),
+                parameters: serde_json::json!({"type":"object","properties":{"text":{"type":"string"}}}),
+            },
+            effect: self.effect,
+            execution: Execution::Builtin,
+            revision: "script-1".into(),
+        }])
+    }
+
+    async fn invoke(&self, call: Invocation<'_>, stop: CancellationToken) -> Completion {
+        let text = call.arguments["text"].as_str().unwrap().to_string();
+        self.calls.lock().unwrap().push(text.clone());
+        if text == "block" {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = stop.cancelled() => {
+                    self.cancelled.notify_one();
+                    return Completion::Interrupted;
+                }
+                _ = self.release.notified() => {}
+            }
+        }
+        Completion::Ok(text)
     }
 }

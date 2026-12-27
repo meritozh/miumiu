@@ -38,6 +38,12 @@ impl ReadView {
         .map(Option::flatten)
     }
 
+    /// Actor ownership follows parent links at creation. Cache lineage may
+    /// name another tree after a fork.
+    pub fn actor_root(&self, id: SessionId) -> Result<Option<SessionId>> {
+        Ok(self.row(id)?.map(|row| row.root))
+    }
+
     /// The visibility boundary and last sequence in this snapshot. A watch
     /// can seek directly to a bounded tail without restoring the actor.
     pub fn session_tip(&self, id: SessionId) -> Result<Option<(HeadRecord, Seq)>> {

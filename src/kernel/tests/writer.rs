@@ -5,8 +5,11 @@ use std::sync::Mutex;
 async fn open_publishes_the_committed_head_and_resume_does_not_pin_the_lease() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
-    let kernel =
-        Kernel::start(mmdb::Store::create(&root).unwrap(), empty_tools(dir.path())).unwrap();
+    let kernel = Kernel::start(
+        mmdb::Store::create(&root).unwrap(),
+        drivers(dir.path(), MockModel::default()),
+    )
+    .unwrap();
     let (first, second) =
         tokio::join!(kernel.open(chat(dir.path())), kernel.open(chat(dir.path())));
     let id = first.unwrap();
@@ -47,7 +50,7 @@ async fn ambiguous_store_failure_fences_all_writes_until_an_explicit_reopen() {
             }),
             after_write,
         };
-        let kernel = Kernel::start(fault, empty_tools(dir.path())).unwrap();
+        let kernel = Kernel::start(fault, drivers(dir.path(), MockModel::default())).unwrap();
         assert!(matches!(
             kernel.open(chat(dir.path())).await,
             Err(Error::Store(StoreError::Io(_)))

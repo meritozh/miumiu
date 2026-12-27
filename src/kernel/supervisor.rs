@@ -10,6 +10,13 @@ pub(super) struct Supervisor {
 }
 
 impl Supervisor {
+    pub fn session(&self) -> SessionTasks {
+        SessionTasks {
+            session: self.root.child_token(),
+            turn: None,
+        }
+    }
+
     pub fn running(&self) -> Result<()> {
         if self.root.is_cancelled() {
             return Err(Error::Stopped);
@@ -21,5 +28,26 @@ impl Supervisor {
         self.root.cancel();
         self.tasks.close();
         self.tasks.wait().await;
+    }
+}
+
+/// Each turn receives its own branch. Releasing a turn also stops any
+/// descendants left on that branch without affecting a queued follow-up.
+pub(super) struct SessionTasks {
+    session: CancellationToken,
+    turn: Option<CancellationToken>,
+}
+
+impl SessionTasks {
+    pub fn begin_turn(&mut self) -> CancellationToken {
+        let token = self.session.child_token();
+        self.turn = Some(token.clone());
+        token
+    }
+
+    pub fn end_turn(&mut self) {
+        if let Some(token) = self.turn.take() {
+            token.cancel();
+        }
     }
 }
