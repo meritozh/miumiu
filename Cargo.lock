@@ -3546,6 +3546,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "fastrand",
  "futures",
  "glob",
  "hex",

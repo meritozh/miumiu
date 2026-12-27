@@ -858,6 +858,38 @@ async fn clear_and_undo_preserve_originals_and_advance_dialogue_revision() {
 }
 
 #[tokio::test]
+async fn cache_usage_survives_model_receipts_and_turn_close() {
+    let (_tmp, coordinator) = coordinator();
+    let active = turn(&coordinator, "usage").await;
+    let reg = registry(8, Arc::new(AtomicUsize::new(0)));
+    let usage = |read, write| TokenUsage {
+        input_tokens: 100, output_tokens: 3, total_tokens: 103,
+        cached_input_tokens: Some(read), cache_write_tokens: Some(write), ..Default::default()
+    };
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("one", "echo", json!({})), MockStreamEvent::final_response(usage(0, 40))],
+        vec![MockStreamEvent::text("answer"), MockStreamEvent::final_response(usage(40, 5))],
+    ]);
+    let output = run_agent_with_model(model, params(active.clone(), &reg, broadcast::channel(16).0, 16384)).await.unwrap();
+    let outcome = turn_outcome(ConversationStatus::Completed, None, Some(&output.usage), None).unwrap();
+    coordinator.close_turn(&active.run, outcome, None).await.unwrap();
+    let mut receipts = Vec::new();
+    for record in history(&coordinator, "usage").await {
+        if matches!(record.history.unwrap().kind, HistoryKind::AssistantTerminal { .. }) {
+            let page = coordinator.read_payload(record.pin, 0, 8192).await.unwrap();
+            let payload: Value = serde_json::from_slice(&page.bytes).unwrap();
+            receipts.push(payload["actual_usage"].clone());
+        }
+    }
+    assert_eq!(receipts, [json!(usage(0, 40)), json!(usage(40, 5))]);
+    let Some(TurnState::Closed(summary)) = coordinator.turn_state("usage", &active.run.run_id).await.unwrap() else {
+        panic!("expected closed turn");
+    };
+    let stored = summary.outcome.usage.unwrap();
+    assert_eq!((stored.input_tokens, stored.cached_input_tokens, stored.cache_write_tokens), (200, Some(40), Some(45)));
+}
+
+#[tokio::test]
 async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     let (_tmp, coordinator) = coordinator();
     coordinator.set_shadow_planner(true);
@@ -883,13 +915,19 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     assert_eq!((snap.revision, snap.recent.len()), (13, 8));
     let mut obs = active.observe_model_dispatch(1, Some("PRIVATE SYSTEM"), &[ModelMessage::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
     obs.mark_first_token();
-    obs.finish(working::DispatchStatus::Succeeded, Some(json!({"input_tokens": 42, "raw": "PRIVATE USAGE"})));
+    obs.finish(working::DispatchStatus::Succeeded, Some(json!({
+        "input_tokens": 42, "cached_input_tokens": 0, "cache_write_tokens": 12, "raw": "PRIVATE USAGE"
+    })));
+    let view = coordinator.chat_working_context("wc-session", &active.run.run_id).await.unwrap().unwrap();
+    let dispatch = view.latest_dispatch.unwrap();
+    assert_eq!((dispatch.provider_input_tokens, dispatch.cached_input_tokens, dispatch.cache_write_tokens), (Some(42), Some(0), Some(12)));
     let obs2 = active.observe_model_dispatch(2, Some("PRIVATE SYSTEM"), &[ModelMessage::user("PRIVATE PROMPT")], &[], 2048).await.unwrap();
     drop(obs2);
     let persisted = serde_json::to_string(&coordinator.state.scan_prefix(working::NS, [], 30).unwrap()).unwrap();
     assert!(!persisted.contains("PRIVATE"));
     let view = coordinator.chat_working_context("wc-session", &active.run.run_id).await.unwrap().unwrap();
     assert_eq!(view.latest_dispatch.as_ref().unwrap().status, "interrupted");
+    assert_eq!(view.latest_dispatch.as_ref().unwrap().cached_input_tokens, None);
     assert!(view.latest_dispatch.as_ref().unwrap().candidate_delta_tokens.is_some());
     coordinator.database.context(ContextAccess::new(OWNER, Actor::User)).unwrap().retract(OperationId::new(), active.user.pin.clone()).unwrap();
     assert!(working::load_snapshot(&coordinator.database, &coordinator.state, &access, None).is_err());

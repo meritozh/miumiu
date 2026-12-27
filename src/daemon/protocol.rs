@@ -465,6 +465,8 @@ pub struct WorkingDispatchView {
     pub status: String,
     pub estimated_input_tokens: u64,
     pub provider_input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
     pub ttft_ms: Option<u64>,
     pub candidate_delta_tokens: Option<i64>,
 }

@@ -230,7 +230,7 @@ impl OpenAiResponsesModel {
         Ok(headers)
     }
 
-    fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
+    pub(super) fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
         let model = if request.model.trim().is_empty() {
             &self.model_id
         } else {
@@ -1061,7 +1061,7 @@ mod tests {
                 "output_tokens_details": { "reasoning_tokens": 2 }
             });
             if let Some(value) = cached {
-                usage["input_tokens_details"] = json!({ "cached_tokens": value });
+                usage["input_tokens_details"] = json!({ "cached_tokens": value, "cache_write_tokens": 10 - value });
             }
             let delta = json!({
                 "type": "response.output_text.delta",
@@ -1136,7 +1136,7 @@ mod tests {
                     output_tokens: 5,
                     total_tokens: 15,
                     cached_input_tokens: cached,
-                    cache_write_tokens: None,
+                    cache_write_tokens: cached.map(|read| 10 - read),
                     reasoning_tokens: Some(2),
                 })
             );

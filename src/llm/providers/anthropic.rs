@@ -69,7 +69,7 @@ impl AnthropicModel {
         Ok(headers)
     }
 
-    fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
+    pub(super) fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
         let model = if request.model.trim().is_empty() {
             &self.model_id
         } else {

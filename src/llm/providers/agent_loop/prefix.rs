@@ -1,0 +1,124 @@
+//! Exercise both production wire encoders on the exact requests the mock received.
+use super::tests::params;
+use super::*;
+use crate::llm::providers::{
+    anthropic::AnthropicModel,
+    mock::{MockModel, MockStreamEvent},
+    openai_responses::OpenAiResponsesModel,
+};
+use serde_json::{json, Value};
+
+// The JSON envelope isn't itself appendable. Compare all fixed fields and the
+// serialized sequence of input items, excluding only the moving tail marker.
+fn prefix(mut body: Value, field: &str) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let mut items = body.as_object_mut().unwrap().remove(field).unwrap();
+    let items = items.as_array_mut().unwrap();
+    if field == "messages" {
+        let tail = items.last_mut().unwrap()["content"].as_array_mut().unwrap();
+        tail.last_mut()
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("cache_control");
+    }
+    (
+        serde_json::to_vec(&body).unwrap(),
+        items
+            .iter()
+            .map(|v| serde_json::to_vec(v).unwrap())
+            .collect(),
+    )
+}
+
+fn check_wire(requests: &[ModelRequest], field: &str, render: impl Fn(&ModelRequest) -> Value) {
+    let rendered: Vec<_> = requests
+        .iter()
+        .map(|request| {
+            let body = render(request);
+            let bytes = serde_json::to_vec(&body).unwrap();
+            assert_eq!(
+                bytes,
+                serde_json::to_vec(&render(request)).unwrap(),
+                "{field} R2"
+            );
+            prefix(serde_json::from_slice(&bytes).unwrap(), field)
+        })
+        .collect();
+    for (step, pair) in rendered.windows(2).enumerate() {
+        let [(head, history), (next_head, next_history)] = pair else {
+            unreachable!()
+        };
+        assert!(
+            head == next_head,
+            "{field} R1 header changed at step {step}"
+        );
+        assert!(
+            next_history.len() > history.len() && next_history.starts_with(history),
+            "{field} R1 history changed at step {step}"
+        );
+    }
+}
+
+async fn record(rng: &mut fastrand::Rng) -> Vec<ModelRequest> {
+    let history = (0..rng.usize(0..5))
+        .flat_map(|i| {
+            [
+                ModelMessage::user(format!("previous {i}")),
+                ModelMessage::assistant(format!("answer {}", rng.u64(..))),
+            ]
+        })
+        .collect();
+    let steps = rng.usize(1..7);
+    let mut script: Vec<_> = (0..steps)
+        .map(|step| {
+            let mut batch = Vec::new();
+            if rng.bool() {
+                batch.push(MockStreamEvent::text(format!("checking {step}")));
+            }
+            for i in 0..rng.usize(1..=3) {
+                batch.push(MockStreamEvent::tool_call(
+                    format!("call_{step}_{i}"),
+                    "echo",
+                    json!({"text":"引号\"\n","id":rng.u32(..)}),
+                ));
+            }
+            batch
+        })
+        .collect();
+    script.push(vec![MockStreamEvent::text("done")]);
+    script.push(vec![MockStreamEvent::text("next")]);
+    let model = MockModel::from_stream_turns(script);
+    let p = params(
+        history,
+        ModelMessage::user("question"),
+        false,
+        broadcast::channel(128).0,
+    );
+    let output = run_agent_with_model(model.clone(), p).await.unwrap();
+    assert_eq!(output.stop_reason, StopReason::Stop);
+    assert_eq!(model.request_count(), steps + 1);
+    {
+        let next = params(
+            output.history,
+            ModelMessage::user("followup"),
+            false,
+            broadcast::channel(16).0,
+        );
+        run_agent_with_model(model.clone(), next).await.unwrap();
+    }
+    model.requests()
+}
+
+#[tokio::test]
+async fn wire_prefix_is_stable_across_tool_steps_and_plain_turns() {
+    let openai = OpenAiResponsesModel::openai(None, "test".into(), "mock".into(), None).unwrap();
+    let claude = AnthropicModel::new(None, "test".into(), "mock".into(), None).unwrap();
+    let mut rng = fastrand::Rng::with_seed(0xcac4e);
+    for _ in 0..32 {
+        let requests = record(&mut rng).await;
+        check_wire(&requests, "input", |r| openai.build_body(r, true).unwrap());
+        check_wire(&requests, "messages", |r| {
+            claude.build_body(r, true).unwrap()
+        });
+    }
+}

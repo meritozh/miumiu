@@ -552,6 +552,10 @@ impl TokenUsage {
             .and_then(|d| d.get("cached_tokens"))
             .or_else(|| raw.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")))
             .and_then(serde_json::Value::as_u64);
+        let cache_write_tokens = raw
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cache_write_tokens"))
+            .and_then(serde_json::Value::as_u64);
         let reasoning_tokens = raw
             .get("output_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))
@@ -563,7 +567,7 @@ impl TokenUsage {
             output_tokens,
             total_tokens,
             cached_input_tokens,
-            cache_write_tokens: None,
+            cache_write_tokens,
             reasoning_tokens,
         }
     }

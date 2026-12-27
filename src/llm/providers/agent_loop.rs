@@ -1,5 +1,7 @@
 //! Model/tool driver with awaited history boundaries before dispatch and reuse.
 
+#[cfg(test)]
+mod prefix;
 mod request;
 mod tools;
 pub(crate) use request::{FrozenStep, ModelBinding, RouteChanged};
@@ -1312,7 +1314,7 @@ mod tests {
         registry
     }
 
-    fn params(
+    pub(super) fn params(
         history: Vec<ModelMessage>,
         prompt: ModelMessage,
         aborted: bool,

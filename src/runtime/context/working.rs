@@ -108,6 +108,7 @@ impl DispatchObservation {
         let input_tokens = u_num("input_tokens");
         let output_tokens = u_num("output_tokens");
         let cached_input_tokens = u_num("cached_input_tokens");
+        let cache_write_tokens = u_num("cache_write_tokens");
         let cache_status = match cached_input_tokens {
             Some(0) => "miss",
             Some(_) => "hit",
@@ -122,6 +123,7 @@ impl DispatchObservation {
             input_tokens,
             output_tokens,
             cached_input_tokens,
+            cache_write_tokens,
             cache_status,
             shadow_delta_tokens = self.candidate_delta_tokens,
             "model dispatch settled"
@@ -132,6 +134,8 @@ impl DispatchObservation {
                 status: status.as_str().to_owned(),
                 estimated_input_tokens: self.estimated_input_tokens,
                 provider_input_tokens: input_tokens,
+                cached_input_tokens,
+                cache_write_tokens,
                 ttft_ms: self.ttft_ms,
                 candidate_delta_tokens: self.candidate_delta_tokens,
             },
@@ -628,6 +632,8 @@ impl ContextTurn {
                         status: DispatchStatus::InFlight.as_str().to_owned(),
                         estimated_input_tokens: estimated_tokens,
                         provider_input_tokens: None,
+                        cached_input_tokens: None,
+                        cache_write_tokens: None,
                         ttft_ms: None,
                         candidate_delta_tokens,
                     },
