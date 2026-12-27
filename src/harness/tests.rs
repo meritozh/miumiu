@@ -657,12 +657,12 @@ fn cross_topic_steer_is_demoted_to_followup_while_same_topic_steer_injects() {
 }
 
 #[tokio::test]
-async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_shared_registry() {
+async fn harness_router_uses_the_session_workspace_for_a_chat_turn() {
     let dir = tempfile::tempdir().unwrap();
     let default_ws = dir.path().join("default_ws");
-    let topic_ws = dir.path().join("topic_ws");
+    let project_ws = dir.path().join("project_ws");
     std::fs::create_dir_all(&default_ws).unwrap();
-    std::fs::create_dir_all(&topic_ws).unwrap();
+    std::fs::create_dir_all(&project_ws).unwrap();
 
     let env = HarnessEnv::new();
     let ledger = AttemptLedger::new(env.state.clone());
@@ -683,7 +683,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
         .evaluate(
             &HarnessSelection::default(),
             crate::harness::routing::Requirements {
-                chat_workspace_root: Some(topic_ws.as_path()),
+                chat_workspace_root: Some(project_ws.as_path()),
                 hard_model_budget: false,
                 external_exclusion: None,
                 recent_success: None,
@@ -695,7 +695,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     assert_eq!(decision.selected.as_deref(), Some(super::routing::BUILTIN));
     assert_eq!(
         decision.workspace.as_deref(),
-        Some(topic_ws.canonicalize().unwrap().as_path())
+        Some(project_ws.canonicalize().unwrap().as_path())
     );
 }
 

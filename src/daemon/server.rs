@@ -675,7 +675,7 @@ async fn execute_tool_request(
         }
     }
     let snapshot = session
-        .frozen_tool_snapshot(None)
+        .frozen_tool_snapshot()
         .map_err(|e| ApiError::internal("freezeWorkspaceTools", &e))?;
     let Some(tool) = snapshot.get(&request.tool) else {
         return Ok(ToolExecuteResponse {
@@ -3177,15 +3177,24 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn project_routes_session_metadata_and_workspace_scoping() {
-        let (_temp, runtime) = transport_test_runtime().await;
+        let (temp, runtime) = transport_test_runtime().await;
         let (_tx, server, cap, http, client) = cap_server(&runtime, "p").await;
 
-        let p_resp = req_with_cap(&http, server.port, &cap, reqwest::Method::POST, "/v1/projects", Some(json!({ "name": "Alpha", "instructions": "Be careful." }))).await;
+        let workspace = temp.path().join("alpha");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(workspace.join("project.txt"), "local").unwrap();
+        let p_resp = req_with_cap(&http, server.port, &cap, reqwest::Method::POST, "/v1/projects", Some(json!({
+            "name": "Alpha", "instructions": "Be careful.", "workspaceRoot": workspace
+        }))).await;
         assert_eq!(p_resp.status(), StatusCode::CREATED);
         let project: crate::runtime::store::ProjectRecord = p_resp.json().await.unwrap();
         assert_eq!(project.name, "Alpha");
 
         let sid = create_session(&client, Some(&project.id), Some("Session A")).await;
+        let files: WorkspaceFiles = client.get_json("/v1/workspace/files", &[
+            ("sessionId", sid.clone()), ("projectId", "stale-client-value".into())
+        ]).await.unwrap();
+        assert_eq!(files.files, ["project.txt"]);
         let renamed = req_with_cap(&http, server.port, &cap, reqwest::Method::PATCH, &format!("/v1/sessions/{sid}"), Some(
             serde_json::to_value(UpdateSessionRequest { title: Some(Some("Renamed".into())), project_id: None }).unwrap(),
         )).await;

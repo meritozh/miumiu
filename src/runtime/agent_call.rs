@@ -396,7 +396,7 @@ struct TurnExecutionInput {
 /// window it restores, the record that opens it and what its model sees
 /// ahead of the task.
 enum Opening {
-    /// A chat turn: in its topic's workspace and window, answering the human
+    /// A chat turn: in its session's workspace and window, answering the human
     /// input it was admitted on, with the chat prefixes and recalled memories.
     Chat {
         human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
@@ -653,9 +653,13 @@ impl SessionRuntime {
         execution: &mut TurnExecutionState,
     ) -> anyhow::Result<()> {
         let TurnExecutionInput { selection, opening, model_parts, canonical_user_parts, initial_turn } = input;
-        let chat_workspace_root = match &opening {
-            Opening::Chat { .. } => self.effective_workspace(&session.session_id, run.context().topic_id)?,
-            Opening::Child { workspace, .. } => workspace.clone(),
+        let (chat_workspace_root, project) = match &opening {
+            Opening::Chat { .. } => {
+                let project = self.store.session_project_sync(&session.session_id)?;
+                let root = project.as_ref().and_then(|p| p.workspace_root.as_ref()).map(PathBuf::from);
+                (root, project)
+            }
+            Opening::Child { workspace, .. } => (workspace.clone(), None),
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
@@ -712,7 +716,7 @@ impl SessionRuntime {
             Opening::Child { parent, .. } => Some(parent.clone()),
             Opening::Chat { .. } => None,
         };
-        let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
+        let prefixes = if chat { self.chat_prefixes(session, &model_context, project) } else { Vec::new() };
         let result = self
             .harness
             .execute(crate::harness::TurnRequest {
@@ -760,10 +764,15 @@ impl SessionRuntime {
 
     /// What a chat turn's model sees ahead of the user's words: the board of
     /// the session's other topics, then the prompt runtime's ephemeral parts.
-    fn chat_prefixes(&self, session: &SessionAgent, run: &RunContext) -> Vec<ChatContentPart> {
+    fn chat_prefixes(
+        &self,
+        session: &SessionAgent,
+        run: &RunContext,
+        project: Option<crate::runtime::store::ProjectRecord>,
+    ) -> Vec<ChatContentPart> {
         let prompt = self.prompts.render(
             &session.feature_snapshot,
-            &PromptRequest { session_id: run.session_id.clone(), topic_id: run.topic_id },
+            &PromptRequest { session_id: run.session_id.clone(), project },
         );
         let board = run.topic_id.and_then(|focus| self.context.render_ephemeral_topics_board(&run.session_id, focus));
         board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()

@@ -9,7 +9,8 @@ pub enum PromptTarget {
 #[derive(Debug, Clone)]
 pub struct PromptRequest {
     pub session_id: String,
-    pub topic_id: Option<miumiu_core::TopicId>,
+    /// The same session project snapshot used to bind the turn's tools.
+    pub project: Option<crate::session::ProjectRecord>,
 }
 
 pub type PromptRenderer = Arc<dyn Fn(&PromptRequest) -> String + Send + Sync>;

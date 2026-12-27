@@ -336,7 +336,7 @@ async fn start_services<B: Bundle>(
     recover_executions(&ledger, &runs, &context).await?;
 
     let prompts = Arc::new(PromptRuntime::new());
-    register_core_prompts(&prompts, &config, &sandbox, &store, &topics)?;
+    register_core_prompts(&prompts, &config, &sandbox)?;
 
     let default_features = Arc::new(config.agents.default_snapshot()?);
     let agents = Arc::new(AgentFactory::new(
@@ -524,8 +524,6 @@ fn register_core_prompts(
     prompts: &PromptRuntime,
     config: &AppConfig,
     sandbox: &crate::tools::sandbox::Sandbox,
-    store: &Arc<RuntimeStore>,
-    topics: &Arc<crate::runtime::topic::TopicRegistry>,
 ) -> anyhow::Result<()> {
     prompts.add("core/persona", 0, PromptTarget::System, None, |_| {
         system_prompt("")
@@ -555,44 +553,25 @@ fn register_core_prompts(
         move |_| standing_orders.clone(),
     )?;
     let default_workspace = sandbox.root().to_string_lossy().to_string();
-    let workspace_store = store.clone();
-    let workspace_topics = topics.clone();
     prompts.add(
         "context/workspace",
         10,
         PromptTarget::Ephemeral,
         None,
         move |request| {
-            let effective = crate::runtime::topic::resolve_effective_workspace_and_project(
-                &workspace_topics,
-                &workspace_store,
-                &request.session_id,
-                request.topic_id,
-            )
-            .ok()
-            .and_then(|(ws, _)| ws)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| default_workspace.clone());
+            let effective = request.project.as_ref()
+                .and_then(|project| project.workspace_root.as_deref())
+                .unwrap_or(&default_workspace);
             format!("Context:\n- Workspace: {effective}")
         },
     )?;
-    let project_store = store.clone();
-    let project_topics = topics.clone();
     prompts.add(
         "context/project",
         15,
         PromptTarget::Ephemeral,
         None,
         move |request| {
-            let Some(project) = crate::runtime::topic::resolve_effective_workspace_and_project(
-                &project_topics,
-                &project_store,
-                &request.session_id,
-                request.topic_id,
-            )
-            .ok()
-            .and_then(|(_, project)| project)
-            else {
+            let Some(project) = &request.project else {
                 return String::new();
             };
             match project.instructions.as_deref().map(str::trim) {
@@ -883,17 +862,24 @@ mod tests {
         let store = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
         let db = Arc::new(crate::runtime::context::open_database(tmp.path().join("context")).unwrap());
         let _context = ContextCoordinator::new(db, store.clone()).unwrap();
-        let project = store.create_project("Demo", None, Some("Keep it local".into())).await.unwrap();
+        let workspace = tmp.path().join("demo");
+        std::fs::create_dir(&workspace).unwrap();
+        let project = store.create_project(
+            "Demo", Some(workspace.to_string_lossy().into_owned()), Some("Keep it local".into()),
+        ).await.unwrap();
         store.create_session_metadata("clock", "chat", None, Some(project.id)).await.unwrap();
-        let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
         let sandbox = crate::tools::sandbox::Sandbox::new(tmp.path().into(), Default::default()).unwrap();
         let profile = DefaultBundle::default_profile();
         let config = serde_json::from_value(plugin_config::stub_config_json(&profile)).unwrap();
         let prompts = PromptRuntime::new();
-        register_core_prompts(&prompts, &config, &sandbox, &store, &topics).unwrap();
-        let request = PromptRequest { session_id: "clock".into(), topic_id: None };
+        register_core_prompts(&prompts, &config, &sandbox).unwrap();
+        let mut request = PromptRequest { session_id: "clock".into(), project: None };
+        let default = prompts.render(&profile.snapshot().unwrap(), &request).ephemeral;
+        assert_eq!(default[0], format!("Context:\n- Workspace: {}", sandbox.root().display()));
+        assert!(!default.iter().any(|part| part.contains("Keep it local")));
+        request.project = store.session_project_sync(&request.session_id).unwrap();
         let context = prompts.render(&profile.snapshot().unwrap(), &request).ephemeral;
-        assert!(context[0].contains("Workspace:"));
+        assert_eq!(context[0], format!("Context:\n- Workspace: {}", workspace.canonicalize().unwrap().display()));
         assert!(context[1].contains("Keep it local"));
         let time = context[2].strip_prefix("Context:\n- Current time: ").unwrap();
         let (minute, _) = time.rsplit_once(' ').unwrap();
@@ -915,7 +901,7 @@ mod tests {
         let mut cleanup = CompositionCleanup::new();
         let features = crate::features::standard_snapshot();
         let scope = FeatureScopeId::GLOBAL;
-        let request = PromptRequest { session_id: "skills".into(), topic_id: None };
+        let request = PromptRequest { session_id: "skills".into(), project: None };
         start_skills(&paths, &config, &tools, &prompts, &sandbox, &mut cleanup).await.unwrap();
         assert!(prompts.render(&features, &request).system.is_empty());
         assert!(tools.snapshot(scope, &features).get("skill_read").is_none());
@@ -987,7 +973,7 @@ mod tests {
         let features = crate::features::standard_snapshot();
         let request = PromptRequest {
             session_id: "scope-test".into(),
-            topic_id: None,
+            project: None,
         };
         let frozen_tools = tools.snapshot(local, &features);
         let frozen_prompt = prompts.render(&features, &request);

@@ -274,21 +274,6 @@ impl SessionRuntime {
             .await
     }
 
-    /// The workspace a session's turn on `topic_id` runs in, by the cascade
-    /// `TopicRecord -> Session Project -> Daemon Default (None)`.
-    pub(super) fn effective_workspace(
-        &self,
-        session_id: &str,
-        topic_id: Option<miumiu_core::TopicId>,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        crate::runtime::topic::resolve_effective_workspace_and_project(
-            &self.topics,
-            &self.store,
-            session_id,
-            topic_id,
-        )
-        .map(|(workspace, _)| workspace)
-    }
 }
 
 pub struct PreparedChatTurn {
@@ -392,13 +377,10 @@ impl SessionAgent {
     }
 
     /// Freezes a per-call tool snapshot bound to the effective workspace for
-    /// this session/topic without mutating shared `ToolRegistry` state.
-    pub(crate) fn frozen_tool_snapshot(
-        &self,
-        topic_id: Option<miumiu_core::TopicId>,
-    ) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
-        if let Some(workspace) = self.runtime()?.effective_workspace(&self.session_id, topic_id)? {
-            return self.agent.workspace_tools_snapshot(&workspace, None);
+    /// this session without mutating shared `ToolRegistry` state.
+    pub(crate) fn frozen_tool_snapshot(&self) -> anyhow::Result<crate::tools::registry::ToolSetSnapshot> {
+        if let Some(workspace) = self.runtime()?.store.session_project_sync(&self.session_id)?.and_then(|p| p.workspace_root) {
+            return self.agent.workspace_tools_snapshot(std::path::Path::new(&workspace), None);
         }
         Ok(self
             .agent
