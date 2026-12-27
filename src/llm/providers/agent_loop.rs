@@ -676,6 +676,7 @@ impl BoundTurn {
             history.push(params.prompt.clone());
             RouteChanged {
                 history,
+                history_len: params.history.len(),
                 budget_notice: None,
                 epoch: 1,
                 epoch_iterations: 0,
@@ -765,6 +766,10 @@ impl BoundTurn {
                     params.max_context_messages,
                 );
                 cursor.compacted_messages = cursor.compacted_messages.saturating_add(dropped.len() as u64);
+                cursor.history_len = cursor.history_len.saturating_sub(dropped.len());
+                if !dropped.is_empty() {
+                    cursor.budget_notice = None;
+                }
                 merge_compaction_summary(&mut cursor.compaction_summary, &dropped);
             }
             emit_progress(params, cursor.epoch, cursor.compacted_messages).await?;
@@ -812,6 +817,7 @@ impl BoundTurn {
                 .collect::<Vec<_>>();
             if let (Some(context), Some(budget)) = (&params.context, budget) {
                 let old_len = cursor.history.len();
+                let old_epoch = context.window_epoch.load(Ordering::SeqCst);
                 let prepared = context
                     .prepare_window_with_control(
                         model.as_ref(),
@@ -825,6 +831,11 @@ impl BoundTurn {
                         params.binding.as_ref(),
                     )
                     .await;
+                if cursor.history.len() != old_len || old_epoch != context.window_epoch.load(Ordering::SeqCst) {
+                    // A restored window has no reliable offset into the old one.
+                    cursor.history_len = 0;
+                    cursor.budget_notice = None;
+                }
                 cursor.compacted_messages = cursor
                     .compacted_messages
                     .saturating_add(old_len.saturating_sub(cursor.history.len()) as u64);
@@ -928,6 +939,7 @@ impl BoundTurn {
         };
         let request = ModelRequest {
             cache_scope: self.cache_scope,
+            history_len: cursor.history_len + usize::from(cursor.compaction_summary.is_some()),
             model: if params.model_id.is_empty() {
                 model.model_id().to_owned()
             } else {

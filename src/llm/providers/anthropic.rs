@@ -107,7 +107,12 @@ impl AnthropicModel {
         }
 
         let mut messages = Vec::<AnthropicMessage>::new();
-        for message in &request.messages {
+        for (index, message) in request.messages.iter().enumerate() {
+            // Mark before merging consecutive user blocks, so BP2 stays at
+            // the previous turn even when the current turn adds tool results.
+            if index == request.history_len {
+                mark_frontier(&mut messages);
+            }
             match message {
                 ModelMessage::System { .. } => {}
                 ModelMessage::User { content } => {
@@ -128,15 +133,8 @@ impl AnthropicModel {
             ));
         }
 
-        // Place up to one history cache breakpoint on the last user message when
-        // there is multi-turn context (system + tools + last user <= 3 breakpoints).
-        if messages.len() >= 2 {
-            if let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
-                if let Some(last_block) = last_user.content.last_mut() {
-                    last_block["cache_control"] = json!({ "type": "ephemeral" });
-                }
-            }
-        }
+        // BP3 advances with the step. Leave the fourth slot unused.
+        mark_frontier(&mut messages);
 
         let mut body = json!({
             "model": model,
@@ -154,7 +152,7 @@ impl AnthropicModel {
                 .map(|text| json!({ "type": "text", "text": text }))
                 .collect();
             if let Some(last) = system_blocks.last_mut() {
-                last["cache_control"] = json!({ "type": "ephemeral" });
+                last["cache_control"] = json!({ "type": "ephemeral", "ttl": "1h" });
             }
             body["system"] = Value::Array(system_blocks);
         }
@@ -174,8 +172,9 @@ impl AnthropicModel {
             for tool in &mut tools {
                 tool["input_schema"].sort_all_objects();
             }
-            if let Some(last) = tools.last_mut() {
-                last["cache_control"] = json!({ "type": "ephemeral" });
+            // BP1 covers tools then system. With no system, end it on tools.
+            if let Some(last) = tools.last_mut().filter(|_| body.get("system").is_none()) {
+                last["cache_control"] = json!({ "type": "ephemeral", "ttl": "1h" });
             }
             body["tools"] = Value::Array(tools);
         }
@@ -288,6 +287,18 @@ impl ModelClient for AnthropicModel {
 struct AnthropicMessage {
     role: &'static str,
     content: Vec<Value>,
+}
+
+fn mark_frontier(messages: &mut [AnthropicMessage]) {
+    let blocks = messages.iter_mut().rev().flat_map(|m| m.content.iter_mut().rev());
+    let mut eligible = blocks.filter(|block| match block["type"].as_str() {
+        Some("text") => block["text"].as_str().is_some_and(|text| !text.is_empty()),
+        Some("tool_use" | "tool_result" | "image") => true,
+        _ => false, // Thinking and redacted thinking cannot carry a marker.
+    });
+    if let Some(block) = eligible.next() {
+        block["cache_control"] = json!({"type":"ephemeral"});
+    }
 }
 
 fn push_or_merge(messages: &mut Vec<AnthropicMessage>, role: &'static str, blocks: Vec<Value>) {
@@ -932,6 +943,7 @@ mod tests {
         let model = AnthropicModel::new(None, "k".into(), "claude-sonnet-4-5".into(), None).unwrap();
         let req = ModelRequest {
             cache_scope: None,
+            history_len: 3,
             model: "claude-sonnet-4-5".into(),
             system: Some("sys".into()),
             messages: vec![
@@ -982,8 +994,9 @@ mod tests {
         let body = model.build_body(&req, true).unwrap();
         assert_eq!(body["thinking"], json!({"type":"enabled","budget_tokens":7_168}));
         assert!(body.get("temperature").is_none());
-        assert_eq!(body["system"][0]["cache_control"], json!({"type":"ephemeral"}));
-        assert_eq!(body["tools"][0]["cache_control"], json!({"type":"ephemeral"}));
+        assert_eq!(body["system"][0]["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert!(body.get("cache_control").is_none());
         // Consecutive user messages (tool_result + steering) are merged into 1 message.
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
@@ -992,7 +1005,15 @@ mod tests {
         assert_eq!(msgs[1]["content"][0]["signature"], "sig_ok");
         assert_eq!(msgs[2]["role"], "user");
         assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(msgs[2]["content"][0]["cache_control"], json!({"type":"ephemeral"}));
         assert_eq!(msgs[2]["content"][1]["cache_control"], json!({"type":"ephemeral"}));
+        let mut first = req;
+        first.system = None;
+        first.messages.truncate(1);
+        first.history_len = 0;
+        let body = model.build_body(&first, true).unwrap();
+        assert_eq!(body["tools"][0]["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], json!({"type":"ephemeral"}));
     }
 
     #[tokio::test]
@@ -1037,6 +1058,7 @@ mod tests {
         let resp = model
             .complete(ModelRequest {
                 cache_scope: None,
+                history_len: 0,
                 model: "claude-sonnet-4-5".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hello")],
@@ -1130,6 +1152,7 @@ mod tests {
         let mut stream = model
             .stream(ModelRequest {
                 cache_scope: None,
+                history_len: 0,
                 model: "claude-sonnet-4-5".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hi")],
@@ -1218,6 +1241,7 @@ mod tests {
         .unwrap();
         let req = ModelRequest {
             cache_scope: None,
+            history_len: 0,
             model: "claude-sonnet-4-5".into(),
             system: None,
             messages: vec![ModelMessage::user("hi")],

@@ -270,6 +270,7 @@ impl ContextTurn {
         messages.push(ModelMessage::user(instruction));
         let request = ModelRequest {
             cache_scope: None,
+            history_len: 0,
             model: model.model_id().to_owned(),
             system: system.map(str::to_owned),
             messages,

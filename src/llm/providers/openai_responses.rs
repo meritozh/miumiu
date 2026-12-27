@@ -1089,6 +1089,7 @@ mod tests {
         let api = openai("account");
         let mut request = ModelRequest {
             cache_scope: Some([3; 32]),
+            history_len: 0,
             model: "gpt-5.2".into(),
             system: Some("stable instructions".into()),
             messages: vec![ModelMessage::user("private content")],
@@ -1220,6 +1221,7 @@ mod tests {
             let mut stream = model
                 .stream(ModelRequest {
                     cache_scope: None,
+                    history_len: 0,
                     model: "gpt-4o".into(),
                     system: None,
                     messages: vec![ModelMessage::user("hello")],
@@ -1286,6 +1288,7 @@ mod tests {
         let mut stream = model
             .stream(ModelRequest {
                 cache_scope: None,
+                history_len: 0,
                 model: "gpt-4o".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hello")],
@@ -1359,6 +1362,7 @@ mod tests {
         let resp = model
             .complete(ModelRequest {
                 cache_scope: None,
+                history_len: 0,
                 model: "gpt-5.4".into(),
                 system: None,
                 messages: vec![
@@ -1466,6 +1470,7 @@ mod tests {
         .unwrap();
         let req = ModelRequest {
             cache_scope: None,
+            history_len: 0,
             model: "gpt-4o".into(),
             system: None,
             messages: vec![ModelMessage::user("hi")],

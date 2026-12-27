@@ -407,6 +407,10 @@ pub struct ModelRequest {
     /// The provider binds it to the authenticated account and rendered head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<[u8; 32]>,
+    /// Number of messages before the current turn, including any retained
+    /// summary. Tool results and steering do not advance this boundary.
+    #[serde(default)]
+    pub history_len: usize,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
@@ -453,6 +457,9 @@ impl ModelRequest {
             .collect();
         Ok(Self {
             cache_scope: None,
+            history_len: messages.iter().rposition(|message| {
+                matches!(message, ModelMessage::User { .. }) && !message.is_orphan_tool_result()
+            }).unwrap_or(0),
             model: routed.route.model.clone(),
             system,
             messages,
