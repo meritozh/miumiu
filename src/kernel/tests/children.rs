@@ -172,6 +172,30 @@ async fn child_gates_route_to_the_root_and_spend_and_loans_return_in_the_end_bat
         })
         .await
         .unwrap();
+    let preview = kernel.purge(root, None).await.unwrap();
+    assert_eq!(preview.sessions.len(), 2);
+    assert!(preview.sessions.contains(&child));
+    assert!(matches!(
+        kernel.purge(child, None).await,
+        Err(Error::Rejected(Rejection::Denied))
+    ));
+    kernel.purge(root, Some(preview.digest)).await.unwrap();
+    assert!(matches!(
+        kernel.watch(child, None).next().await,
+        Err(Error::NotFound)
+    ));
+    kernel
+        .reader
+        .read(move |db| {
+            assert!(db.gate(gate)?.is_none());
+            assert_eq!(
+                db.blob_refcount(miumiu_core::session::BlobRef::of(b"small task"))?,
+                0
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
     kernel.shutdown().await.unwrap();
 }
 

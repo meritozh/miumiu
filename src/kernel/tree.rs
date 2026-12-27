@@ -4,6 +4,7 @@ mod children;
 mod control;
 use super::supervisor::SessionTasks;
 use super::{builtin, store::Reader, Committer, Drivers, Error, Result};
+use super::{history, PreviewDigest, PurgeReport};
 use miumiu_core::{
     decide::{
         decide, ChangeSet, Command, Event, Ids, Observation, Receipt, Rejection, SessionView,
@@ -12,7 +13,8 @@ use miumiu_core::{
     entry::{Answer, Ask, Entry, ModelItem, Outcome, Part, Resolution},
     render::{render, RequestPlan},
     session::{
-        AgentRef, CallId, Digest, GateId, GateRevision, ReceiptId, SessionHead, SessionId, Turn,
+        AgentRef, CallId, Digest, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId,
+        Turn,
     },
 };
 use std::{
@@ -31,6 +33,8 @@ pub(super) enum Next {
 }
 
 enum Action {
+    Fork(Seq, Reply<SessionId>),
+    Purge(Option<PreviewDigest>, Reply<PurgeReport>),
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
     Answer(GateId, GateRevision, Answer, Reply<()>),
@@ -56,6 +60,14 @@ impl Mailbox {
             .await
             .map_err(|_| Error::Stopped)?;
         rx.await.map_err(|_| Error::Stopped)?
+    }
+
+    pub async fn fork(&self, at: Seq) -> Result<SessionId> {
+        self.request(|reply| Action::Fork(at, reply)).await
+    }
+
+    pub async fn purge(&self, confirm: Option<PreviewDigest>) -> Result<PurgeReport> {
+        self.request(|reply| Action::Purge(confirm, reply)).await
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -171,6 +183,21 @@ impl Tree {
                 Action::Answer(gate, revision, answer, reply) => {
                     let _ = reply.send(self.answer(id, gate, revision, answer).await);
                 }
+                Action::Fork(at, reply) => {
+                    let batch = self.reader.read(move |db| history::fork(db, id, at)).await;
+                    let result = match batch {
+                        Ok((fork, batch)) => self.writer.commit(batch).await.map(|_| fork),
+                        Err(error) => Err(error),
+                    };
+                    let _ = reply.send(result);
+                }
+                Action::Purge(confirm, reply) => {
+                    let result = self.writer.purge(id, confirm).await;
+                    if result.as_ref().is_ok_and(|report| report.purged) {
+                        self.sessions.clear();
+                    }
+                    let _ = reply.send(result);
+                }
                 Action::Stop(reply) => {
                     let _ = reply.send(self.stop(id).await);
                 }
@@ -246,6 +273,12 @@ impl Action {
     fn reject(self, error: Error) {
         match self {
             Self::Submit(_, tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Fork(_, tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Purge(_, tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Expire(..) => {}

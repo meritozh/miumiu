@@ -8,9 +8,15 @@ use std::{sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-struct Write {
-    batch: Vec<ChangeSet>,
-    reply: oneshot::Sender<Result<Vec<ChangeSet>>>,
+use super::{history, PreviewDigest, PurgeReport, SessionId};
+
+enum Write {
+    Batch(Vec<ChangeSet>, oneshot::Sender<Result<Vec<ChangeSet>>>),
+    Purge(
+        SessionId,
+        Option<PreviewDigest>,
+        oneshot::Sender<Result<PurgeReport>>,
+    ),
 }
 
 #[derive(Clone)]
@@ -68,12 +74,27 @@ impl Committer {
 
     /// Return ownership to the actor for apply only after a successful write.
     pub async fn commit(&self, batch: Vec<ChangeSet>) -> Result<Vec<ChangeSet>> {
+        self.request(|reply| Write::Batch(batch, reply)).await
+    }
+
+    pub async fn purge(
+        &self,
+        id: SessionId,
+        confirm: Option<PreviewDigest>,
+    ) -> Result<PurgeReport> {
+        self.request(|reply| Write::Purge(id, confirm, reply)).await
+    }
+
+    async fn request<T>(
+        &self,
+        write: impl FnOnce(oneshot::Sender<Result<T>>) -> Write,
+    ) -> Result<T> {
         if self.stop.is_cancelled() {
             return Err(Error::Stopped);
         }
         let (reply, ack) = oneshot::channel();
         self.tx
-            .send(Write { batch, reply })
+            .send(write(reply))
             .await
             .map_err(|_| Error::Stopped)?;
         ack.await.map_err(|_| Error::Stopped)?
@@ -88,24 +109,41 @@ fn write_loop(
 ) {
     // Closing the channel or unwinding also fences every surviving worker.
     let _guard = stop.clone().drop_guard();
-    while let Some(Write { batch, reply }) = rx.blocking_recv() {
+    while let Some(write) = rx.blocking_recv() {
         if stop.is_cancelled() {
             break;
         }
-        match store.commit_tree(&batch) {
-            Err(StoreError::ClaimConflict) => {
-                let _ = reply.send(Err(Rejection::Denied.into()));
+        match write {
+            Write::Batch(batch, reply) => {
+                let result = match store.commit_tree(&batch) {
+                    Ok(cursor) => Ok((Some(cursor), batch)),
+                    Err(StoreError::ClaimConflict) => Err(Rejection::Denied.into()),
+                    Err(error) => Err(error.into()),
+                };
+                publish(result, reply, &notify, &stop);
             }
-            Ok(cursor) => {
-                notify.send_replace(cursor);
-                // A client disconnect is not a rollback or a stop command.
-                let _ = reply.send(Ok(batch));
-            }
-            Err(error) => {
-                stop.cancel();
-                let _ = reply.send(Err(error.into()));
-                break;
+            Write::Purge(id, confirm, reply) => {
+                let result = history::purge(&*store, id, confirm)
+                    .map(|report| (report.purged.then_some(report.visibility_epoch), report));
+                publish(result, reply, &notify, &stop);
             }
         }
     }
+}
+
+fn publish<T>(
+    result: Result<(Option<CommitCursor>, T)>,
+    reply: oneshot::Sender<Result<T>>,
+    notify: &watch::Sender<CommitCursor>,
+    stop: &CancellationToken,
+) {
+    if matches!(result, Err(Error::Store(_))) {
+        stop.cancel();
+    }
+    let _ = reply.send(result.map(|(cursor, value)| {
+        if let Some(cursor) = cursor {
+            notify.send_replace(cursor);
+        }
+        value
+    }));
 }

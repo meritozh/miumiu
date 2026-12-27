@@ -26,6 +26,7 @@ pub use settings::{Setting, SettingKey};
 
 pub const STORE_FORMAT_ID: &str = "mmdb-v8";
 const IDENTITY: &[u8] = b"identity";
+const VISIBILITY: &[u8] = b"visibility";
 const CURSOR: &[u8] = b"cursor";
 
 /// Monotonic within a store era. Zero denotes the initial empty snapshot.

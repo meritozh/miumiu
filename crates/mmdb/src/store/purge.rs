@@ -49,6 +49,9 @@ impl Store {
         }
         refs.apply(&mut tx, &spaces.blobs, &Default::default())?;
         let cursor = spaces.reserve_cursor(&mut tx)?;
+        // A consumer resuming before this cursor may have missed a gate
+        // deletion or hold a disclosure from a now-retired source.
+        tx.insert(&spaces.meta, VISIBILITY, cursor.0.to_be_bytes());
         tx.commit()?;
         Ok(cursor)
     }

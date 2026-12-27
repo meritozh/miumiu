@@ -21,6 +21,18 @@ impl ReadView {
         cursor(&self.snapshot, &self.storage.spaces)
     }
 
+    /// Last purge watermark, advanced atomically with the tombstones.
+    pub fn visibility_epoch(&self) -> Result<CommitCursor> {
+        let Some(bytes) = self.snapshot.get(&self.storage.spaces.meta, VISIBILITY)? else {
+            return Ok(CommitCursor::default());
+        };
+        Ok(CommitCursor(u64::from_be_bytes(fixed(&bytes)?)))
+    }
+
+    pub fn state(&self, id: SessionId) -> Result<Option<SessionState>> {
+        Ok(self.row(id)?.map(|row| row.state))
+    }
+
     pub fn sessions(&self) -> impl Iterator<Item = Result<HeadRecord>> + '_ {
         self.snapshot
             .iter(&self.storage.spaces.sessions)

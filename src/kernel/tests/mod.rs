@@ -52,6 +52,10 @@ struct FaultStore {
 }
 
 impl Store for FaultStore {
+    fn purge(&self, sessions: &[(SessionId, u64)]) -> Result<CommitCursor, StoreError> {
+        self.inner.purge(sessions)
+    }
+
     fn snapshot(&self) -> mmdb::ReadView {
         self.inner.snapshot()
     }
@@ -71,6 +75,7 @@ impl Store for FaultStore {
 
 mod children;
 mod control;
+mod history;
 mod recovery;
 mod turns;
 

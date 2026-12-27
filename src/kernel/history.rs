@@ -1,0 +1,166 @@
+//! Forks own their copied prefix and its blob references. No live grant,
+//! receipt, gate or turn is inherited. Purge follows actor ownership, not
+//! prompt-cache lineage, and reports independent forks in the preview.
+use super::{ports::Store, Error, Result};
+use miumiu_core::{
+    decide::{ChangeSet, Rejection, SessionState, TurnState},
+    entry::Entry,
+    session::{Digest, Seq, SessionId},
+};
+use mmdb::{CommitCursor, ReadView, StoreError};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewDigest(pub Digest);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PurgeReport {
+    pub root: SessionId,
+    pub sessions: Vec<SessionId>,
+    pub forks: Vec<SessionId>,
+    pub blocked: Vec<SessionId>,
+    pub digest: PreviewDigest,
+    pub visibility_epoch: CommitCursor,
+    pub purged: bool,
+}
+
+/// The writer computes this against one snapshot at confirmation too. No
+/// admissions or changes to the fork list can slip between check and write.
+pub(super) fn purge(
+    store: &dyn Store,
+    root: SessionId,
+    confirm: Option<PreviewDigest>,
+) -> Result<PurgeReport> {
+    let db = store.snapshot();
+    if db.actor_root(root)?.ok_or(Error::NotFound)? != root {
+        return Err(Rejection::Denied.into());
+    }
+    let mut versions = BTreeMap::new();
+    let mut blocked = BTreeSet::new();
+    let mut branches = Vec::new();
+    for row in db.sessions() {
+        let spec = row?.spec;
+        let id = spec.id;
+        if db.actor_root(id)? != Some(root) {
+            if let Some((source, _)) = spec.forked_from {
+                branches.push((source, id));
+            }
+            continue;
+        }
+        let state = db.state(id)?.ok_or(Error::NotFound)?;
+        versions.insert(id, state.version);
+        if !state.queue.is_empty() || active(&db, id, &state)? {
+            blocked.insert(id);
+        }
+    }
+    for row in db.gates() {
+        let (_, gate) = row?;
+        if gate.root == root && gate.gate.answer.is_none() {
+            blocked.insert(gate.session);
+        }
+    }
+    let forks = branches
+        .into_iter()
+        .filter_map(|(source, id)| versions.contains_key(&source).then_some(id))
+        .collect::<Vec<_>>();
+    let sessions = versions.keys().copied().collect();
+    let versions = versions.into_iter().collect::<Vec<_>>();
+    let bytes =
+        serde_json::to_vec(&(db.era(), root, &versions, &forks)).map_err(anyhow::Error::from)?;
+    let digest = PreviewDigest(*blake3::hash(&bytes).as_bytes());
+    let mut report = PurgeReport {
+        root,
+        sessions,
+        forks,
+        digest,
+        visibility_epoch: db.visibility_epoch()?,
+        blocked: blocked.into_iter().collect(),
+        purged: false,
+    };
+    let Some(expected) = confirm else {
+        return Ok(report);
+    };
+    if expected != digest {
+        return Err(Rejection::Stale.into());
+    }
+    if !report.blocked.is_empty() {
+        return Err(Rejection::Busy.into());
+    }
+    report.visibility_epoch = store.purge(&versions)?;
+    report.purged = true;
+    Ok(report)
+}
+
+fn active(db: &ReadView, id: SessionId, state: &SessionState) -> Result<bool> {
+    if state.last_turn == 0 {
+        return Ok(false);
+    }
+    let turn = db
+        .turn(id, state.last_turn)?
+        .ok_or(StoreError::Corrupt("missing latest turn"))?;
+    Ok(!matches!(turn.state, TurnState::Ended(_)))
+}
+
+/// Fork only at a closed turn boundary. In particular, never copy a dangling
+/// tool proposal into a new request or revive a withdrawn prefix.
+pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, Vec<ChangeSet>)> {
+    let head = db.head(id)?.ok_or(Error::NotFound)?;
+    if head.spec().visible_from != 1 || at > db.session_tip(id)?.ok_or(Error::NotFound)?.1 {
+        return Err(Rejection::InvalidInput.into());
+    }
+    let fork = SessionId(Uuid::now_v7());
+    let mut batch = vec![ChangeSet::open(&head.fork(fork, at))];
+    let mut records = Vec::new();
+    for record in db.records(id, 0).take(at as usize) {
+        let record = record?;
+        let (seq, number) = (record.seq, record.turn);
+        let closed = matches!(record.entry, Entry::TurnEnd { .. });
+        records.push(record);
+        if !closed {
+            continue;
+        }
+        let turn = db
+            .turn(id, number)?
+            .ok_or(StoreError::Corrupt("missing fork turn"))?;
+        if !matches!(turn.state, TurnState::Ended(_)) || !turn.claims.is_empty() {
+            return Err(Rejection::Busy.into());
+        }
+        let version = batch.len() as u64;
+        batch.push(ChangeSet {
+            session: fork,
+            expected_version: Some(version - 1),
+            head: None,
+            state: SessionState {
+                version,
+                seq,
+                last_turn: number,
+                ..Default::default()
+            },
+            turn: Some(turn),
+            entries: std::mem::take(&mut records),
+            receipts: Default::default(),
+            gates: Default::default(),
+            blobs: Default::default(),
+            replay: None,
+        });
+    }
+    // A verdict resolving an earlier unknown effect can follow TurnEnd.
+    // Such audit-only suffixes are safe, but an open turn is never copied.
+    if !records.is_empty()
+        && records.iter().all(|r| {
+            matches!(
+                r.entry,
+                Entry::Verdict { .. } | Entry::WithdrawnOnRestart { .. }
+            )
+        })
+    {
+        let tail = batch.last_mut().unwrap();
+        tail.state.seq = records.last().unwrap().seq;
+        tail.entries.extend(records);
+    }
+    if batch.last().unwrap().state.seq != at {
+        return Err(Rejection::InvalidInput.into());
+    }
+    Ok((fork, batch))
+}

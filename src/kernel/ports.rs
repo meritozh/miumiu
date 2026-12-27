@@ -21,10 +21,21 @@ use tokio_util::sync::CancellationToken;
 
 pub trait Store: Send + Sync {
     fn snapshot(&self) -> ReadView;
+    fn purge(
+        &self,
+        sessions: &[(miumiu_core::session::SessionId, u64)],
+    ) -> Result<CommitCursor, StoreError>;
     fn commit_tree(&self, batch: &[ChangeSet]) -> Result<CommitCursor, StoreError>;
 }
 
 impl Store for mmdb::Store {
+    fn purge(
+        &self,
+        sessions: &[(miumiu_core::session::SessionId, u64)],
+    ) -> Result<CommitCursor, StoreError> {
+        self.purge(sessions)
+    }
+
     fn snapshot(&self) -> ReadView {
         self.snapshot()
     }

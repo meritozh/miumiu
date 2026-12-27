@@ -1,6 +1,7 @@
 //! Session-tree execution on the single MMDB commit line.
 mod builtin;
 mod committer;
+mod history;
 pub mod ports;
 mod recovery;
 mod store;
@@ -9,6 +10,7 @@ mod tree;
 mod watch;
 
 use committer::Committer;
+pub use history::{PreviewDigest, PurgeReport};
 use miumiu_contracts::model::ModelClient;
 use miumiu_core::{
     decide::{ChangeSet, Receipt, Rejection, Submission},
@@ -155,11 +157,45 @@ impl Kernel {
     }
 
     pub async fn submit(&self, session: SessionId, input: Submission) -> Result<Receipt> {
-        self.mailbox(session).await?.submit(input).await
+        let receipt = input.receipt;
+        let result = match self.mailbox(session).await {
+            Ok(mailbox) => mailbox.submit(input).await,
+            Err(error) => Err(error),
+        };
+        if matches!(result, Err(Error::NotFound)) {
+            let retired = self
+                .reader
+                .read(move |db| {
+                    Ok(db
+                        .receipt(session, receipt)?
+                        .is_some_and(|r| r.status == miumiu_core::decide::ReceiptStatus::Tombstone))
+                })
+                .await?;
+            if retired {
+                return Err(Rejection::Gone.into());
+            }
+        }
+        result
     }
 
     pub async fn withdraw(&self, session: SessionId, receipt: ReceiptId) -> Result<()> {
         self.mailbox(session).await?.withdraw(receipt).await
+    }
+
+    pub async fn fork(&self, session: SessionId, at: Seq) -> Result<SessionId> {
+        self.mailbox(session).await?.fork(at).await
+    }
+
+    pub async fn purge(
+        &self,
+        session: SessionId,
+        confirm: Option<PreviewDigest>,
+    ) -> Result<PurgeReport> {
+        self.mailbox(session).await?.purge(confirm).await
+    }
+
+    pub async fn visibility_epoch(&self) -> Result<mmdb::CommitCursor> {
+        self.reader.read(|db| Ok(db.visibility_epoch()?)).await
     }
 
     pub async fn stop(&self, session: SessionId) -> Result<()> {

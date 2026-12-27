@@ -139,7 +139,9 @@ fn inbox(
     if cursor > frontier || after == Some(cursor) {
         return Ok(None);
     }
-    let previous = after.filter(|from| *from < cursor && cursor.0 - from.0 <= MAX_REPLAY);
+    let floor = view.visibility_epoch()?;
+    let previous =
+        after.filter(|from| *from >= floor && *from < cursor && cursor.0 - from.0 <= MAX_REPLAY);
     let mut gates = Vec::new();
     for gate in view.gates() {
         let (id, row) = gate?;
