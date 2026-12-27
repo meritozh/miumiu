@@ -394,3 +394,15 @@ purge:
   confirm: "Purge"
   confirmA11y: "Confirm purging the session"
   purging: "Purging…"
+
+commands:
+  menu: "Commands"
+  palette: "Open command palette"
+  placeholder: "Search commands…"
+  sessions: "Toggle sessions"
+  chat: "Focus chat"
+  memories: "Open memories"
+  closeSettings: "Close settings"
+  clear: "Clear custom shortcuts"
+  invalid: "Invalid custom shortcuts. Using default shortcuts."
+  closeMemories: "Close memories"

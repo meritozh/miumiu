@@ -1,17 +1,15 @@
+import { dispatch } from "../commands/registry";
 import { Text, View } from "nsh";
 import { titleBar } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import {
   activeSession,
-  createNewChat,
   inspectorOpen,
   chatOpen,
   memoriesOpen,
   settingsOpen,
   openPurgeConfirmation,
   sidebarOpen,
-  toggleSidebar,
-  toggleInspector,
 } from "../store";
 import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon, TrashIcon } from "./Icons";
 
@@ -38,7 +36,7 @@ export function TopBar() {
             role="button"
             accessibilityLabel={t("topBar.showSidebar")}
             class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-            onPress={toggleSidebar}
+            onPress={() => dispatch("miumiu::ToggleSessions")}
           >
             <SidebarIcon size={16} />
           </View>
@@ -47,7 +45,7 @@ export function TopBar() {
             role="button"
             accessibilityLabel={t("topBar.newChat")}
             class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-            onPress={() => void createNewChat(null)}
+            onPress={() => dispatch("miumiu::NewSession")}
           >
             <ComposeIcon size={16} />
           </View>
@@ -93,7 +91,7 @@ export function TopBar() {
                 ? "bg-secondary"
                 : "hover:bg-secondary active:bg-secondary"
             }`}
-            onPress={() => void toggleInspector()}
+            onPress={() => dispatch("miumiu::ToggleInspector")}
           >
             <InspectorIcon size={16} />
           </View>

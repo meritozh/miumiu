@@ -1,4 +1,6 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
+import { dispatch, installCommands } from "./src/commands/registry";
+import { Palette } from "./src/commands/Palette";
 import * as adapters from "./src/panels/adapters";
 import { DockArea, Input } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -21,7 +23,7 @@ import {
   bootError,
   cleanupStore,
   compiledFeatures,
-  toggleMemoriesPanel,
+  memoriesOpen,
   completeOnboarding,
   dataRoot,
   dismissError,
@@ -31,7 +33,6 @@ import {
   settingsOpen,
   layout,
   changeLayout,
-  showChat,
   skipOnboarding,
   toastError,
 } from "./src/store";
@@ -143,8 +144,8 @@ function OnboardingScreen() {
 const cx: PanelContext = {
   t,
   memoriesEnabled: () => available("memories", compiledFeatures()),
-  toggleMemories: () => void toggleMemoriesPanel(),
-  showChat,
+  toggleMemories: () => dispatch(memoriesOpen() ? "miumiu::CloseMemories" : "miumiu::OpenMemories"),
+  showChat: () => dispatch("miumiu::FocusChat"),
 };
 
 function Panel(props: { kind: PanelKind }) {
@@ -184,6 +185,7 @@ function MainWorkspace() {
 }
 
 function HostFrame() {
+  installCommands();
   return (
     <View class="flex-1 bg-background">
       <TopBar />
@@ -196,6 +198,7 @@ function HostFrame() {
       </If>
       <ProjectModal />
       <PurgeDialog />
+      <Palette />
     </View>
   );
 }

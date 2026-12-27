@@ -397,7 +397,7 @@ let copyResetTimer: number | null = null;
 let toastTimer: number | null = null;
 const imageLoadingPaths = new Set<string>();
 
-function showError(err: unknown): void {
+export function showError(err: unknown): void {
   toastError.set(err instanceof Error ? err.message : String(err));
   if (toastTimer !== null) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {

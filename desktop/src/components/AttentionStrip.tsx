@@ -1,15 +1,15 @@
+import { CommandMenu } from "../commands/Palette";
+import { dispatch } from "../commands/registry";
 import { batch, effect, signal, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
   activeApprovals,
   awaitingProjection,
   awaitingReconciliation,
-  cancelActiveRun,
   isStreamingActive,
-  showChat,
   openPendingSession,
+  showChat,
   pendingApprovalCount,
-  resetLayout,
   sessionQueue,
   settingsOpen,
 } from "../store";
@@ -38,6 +38,7 @@ export function AttentionStrip() {
 
   const show = (kind: AttentionTarget) => {
     batch(() => {
+      // Reveal the waiting card without moving keyboard focus to the composer.
       showChat();
       if (kind === "approvals" && !activeApprovals().length) void openPendingSession();
       request.set({ kind });
@@ -76,10 +77,11 @@ export function AttentionStrip() {
       </If>
       <View class="flex-1" />
       <If when={isStreamingActive()}>
-        <Action id="host-stop-btn" label={t("composer.stop")} onPress={() => void cancelActiveRun()} />
+        <Action id="host-stop-btn" label={t("composer.stop")} onPress={() => dispatch("miumiu::Stop")} />
       </If>
-      <Action id="reset-layout-btn" label={t("attention.reset")} onPress={resetLayout} />
-      <Action id="settings-btn" label={t("sidebar.settings")} onPress={() => settingsOpen.update(open => !open)} />
+      <CommandMenu />
+      <Action id="reset-layout-btn" label={t("attention.reset")} onPress={() => dispatch("miumiu::ResetLayout")} />
+      <Action id="settings-btn" label={t("sidebar.settings")} onPress={() => dispatch(settingsOpen() ? "miumiu::CloseSettings" : "miumiu::OpenSettings")} />
     </View>
   );
 }

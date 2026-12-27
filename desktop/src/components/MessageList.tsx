@@ -1,3 +1,4 @@
+import { dispatch } from "../commands/registry";
 import { Image, type JSX, Scroll, signal, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -22,7 +23,6 @@ import {
   replyToTopic,
   selectedTopicFilterId,
   selectTopicFilter,
-  settingsOpen,
   startEditTurn,
   streamingAttachments,
   streamingElapsedSec,
@@ -609,7 +609,7 @@ export function MessageList() {
                 label={t("chat.empty.openSettings")}
                 class="rounded-xl bg-primary px-4 py-2 mt-1"
                 textClass="text-[13px] font-semibold text-white"
-                onPress={() => settingsOpen.set(true)}
+                onPress={() => dispatch("miumiu::OpenSettings")}
               />
             </If>
           </View>

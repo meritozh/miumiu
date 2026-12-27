@@ -114,6 +114,7 @@ export interface ProviderSettingsView {
 }
 
 export interface SettingsSnapshot {
+  keymap?: import("nsh").KeymapSection[];
   appearance: AppearanceMode;
   language: LanguageSetting;
   workspaceRoot: string;
@@ -128,6 +129,7 @@ export interface ProviderSettingsPatch {
 }
 
 export interface UpdateSettingsRequest {
+  keymap?: import("nsh").KeymapSection[] | null;
   appearance?: AppearanceMode;
   language?: LanguageSetting;
   workspaceRoot?: string | null;

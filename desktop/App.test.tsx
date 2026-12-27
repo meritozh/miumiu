@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
+  keymap?: import("nsh").KeymapSection[];
   layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
   needsSetup: boolean;
   compiledFeatures?: string[];
@@ -176,6 +177,7 @@ function createNativeStubs(opts: StubOptions) {
 
   const settingsUpdates: Record<string, unknown>[] = [];
   const settings = {
+    keymap: opts.keymap,
     appearance: "system",
     language: opts.language ?? "system",
     workspaceRoot: "/tmp/miumiu-ws",
@@ -348,6 +350,7 @@ function createNativeStubs(opts: StubOptions) {
     }
     if (method === "POST" && path === "/v1/settings") {
       settingsUpdates.push(body);
+      if (body.keymap === null) delete settings.keymap;
       const req = body as {
         appearance?: string;
         language?: StubOptions["language"];
@@ -1312,6 +1315,74 @@ test("a message withdrawn while a draft is in the composer comes back after the 
   await app.press("id:queued-input-withdraw");
   await app.waitFor("id:queued-input", { state: "gone" });
   expect(app.value("id:composer-input")).toBe("A new thought\n\nWhat about the second file?");
+});
+
+test("the command palette runs a command and clears custom shortcuts through settings", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false,
+    keymap: [{ bindings: { "mod+j": "miumiu::OpenPalette" } }],
+  });
+  await app.waitFor("id:sidebar-collapse-btn");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.keyboard.press("enter");
+  await app.waitFor("id:sidebar-expand-btn");
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:command-palette");
+  await app.press("Clear custom shortcuts");
+  expect(stubs.getSettingsUpdates()).toEqual([{ keymap: null }]);
+  await app.keyboard.press("mod+j");
+  expect(app.shows("id:command-palette")).toBe(false);
+});
+
+test("a rejected overlay leaves default shortcuts available", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    keymap: [{ bindings: { "mod+k": null, "bad+unknown": "miumiu::Stop" } }],
+  });
+  await app.waitFor("Invalid custom shortcuts. Using default shortcuts.");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+});
+
+test("reset overrides a null binding, drops user shortcuts and preserves a waiting decision", async () => {
+  const deletes: string[] = [];
+  const { app, stubs } = await openApp({
+    needsSetup: false,
+    layoutRequest(method, path) {
+      if (method === "GET") throw new Error("HTTP 404: absent");
+      if (method === "DELETE") deletes.push(path);
+      return JSON.stringify({ revision: method === "PUT" ? 1 : 2 });
+    },
+    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
+    keymap: [{ bindings: {
+      "mod+shift+0": null, "mod+k": null, "mod+j": "miumiu::OpenMemories",
+    } }],
+  });
+  await app.waitFor("id:attention-approvals");
+  await app.keyboard.press("mod+k");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.keyboard.press("mod+j");
+  await app.waitFor("id:memories-back-btn");
+  expect(app.shows("id:composer-input")).toBe(false);
+  expect(app.shows("id:attention-approvals")).toBe(true);
+  await app.wait(600);
+  await app.keyboard.press("mod+shift+0");
+  await app.waitFor("id:composer-input");
+  expect(deletes).toEqual(["/v1/desktop/layout?expectedRevision=1"]);
+  await app.keyboard.press("mod+j");
+  expect(app.shows("id:memories-back-btn")).toBe(false);
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.keyboard.press("escape");
+  expect(stubs.getSettingsUpdates()).toEqual([]);
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memories-back-btn");
+  await app.press("id:attention-approvals");
+  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
+  await app.press("id:approval-accept-aaaaaaaaaaa1");
+  await app.waitFor("id:attention-approvals", { state: "gone" });
+  expect(stubs.getApprovalAnswers()).toEqual([{ id: "aaaaaaaaaaa1", decision: "accept" }]);
 });
 
 test("the approval strip selects chat behind the memories tab", async () => {

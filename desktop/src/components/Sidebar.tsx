@@ -1,9 +1,9 @@
+import { dispatch } from "../commands/registry";
 import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
   activeSessionId,
   chatsExpanded,
-  createNewChat,
   isProjectExpanded,
   openPendingSession,
   pendingBySession,
@@ -14,7 +14,6 @@ import {
   memoriesOpen,
   selectSession,
   sessions,
-  toggleSidebar,
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
@@ -96,7 +95,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
           testID={`project-new-chat-${props.project.id}`}
           accessibilityLabel={t("sidebar.project.newChat", { name: props.project.name })}
           class={btnCls}
-          onPress={() => void createNewChat(props.project.id)}
+          onPress={() => dispatch("miumiu::NewSession", props.project.id)}
         >
           <PlusIcon size={12} />
         </IconButton>
@@ -132,7 +131,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
           testID="sidebar-collapse-btn"
           accessibilityLabel={t("sidebar.hide")}
           class={topBtnCls}
-          onPress={toggleSidebar}
+          onPress={() => dispatch("miumiu::ToggleSessions")}
         >
           <SidebarIcon size={16} />
         </IconButton>
@@ -140,7 +139,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
           testID="sidebar-compose-btn"
           accessibilityLabel={t("sidebar.quickNewChat")}
           class={topBtnCls}
-          onPress={() => void createNewChat(null)}
+          onPress={() => dispatch("miumiu::NewSession")}
         >
           <ComposeIcon size={16} />
         </IconButton>
@@ -184,7 +183,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
                 role="button"
                 accessibilityLabel={t("sidebar.newChat")}
                 class="flex-row items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-sidebar-accent active:bg-sidebar-accent"
-                onPress={() => void createNewChat(null)}
+                onPress={() => dispatch("miumiu::NewSession")}
               >
                 <ComposeIcon size={14} />
                 <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>

@@ -1,10 +1,10 @@
+import { dispatch, registerComposer } from "../commands/registry";
 import { Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
   activeProject,
   activeSessionExpired,
-  cancelActiveRun,
   chatRoute,
   clearReplyTarget,
   composerText,
@@ -20,7 +20,6 @@ import {
   selectedModelSupportsReasoning,
   sendMessage,
   setModelAndEffort,
-  settingsOpen,
 } from "../store";
 import type { ModelSummary, ReasoningEffort } from "../types";
 import {
@@ -115,6 +114,7 @@ export function Composer() {
           </If>
 
           <Input
+            ref={registerComposer}
             testID="composer-input"
             placeholder={t("composer.placeholder")}
             disabled={activeSessionExpired()}
@@ -179,7 +179,7 @@ export function Composer() {
                   testID="stop-btn"
                   accessibilityLabel={t("composer.stop")}
                   class="w-8 h-8 rounded-full bg-destructive items-center justify-center"
-                  onPress={() => void cancelActiveRun()}
+                  onPress={() => dispatch("miumiu::Stop")}
                 >
                   <StopIcon size={13} color="#ffffff" />
                 </IconButton>
@@ -254,7 +254,7 @@ export function Composer() {
                       textClass="text-[12px] font-medium text-white"
                       onPress={() => {
                         pickerOpen.set(false);
-                        settingsOpen.set(true);
+                        dispatch("miumiu::OpenSettings");
                       }}
                     />
                   </View>
