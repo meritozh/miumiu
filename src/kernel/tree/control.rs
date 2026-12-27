@@ -5,11 +5,92 @@ use miumiu_core::permission::{approval_expiry, builtin_gate, Gate};
 use std::time::Duration;
 
 pub(super) struct Approval {
-    wake: oneshot::Sender<()>,
+    wake: Responder,
     expires: u64,
 }
 
+enum Responder {
+    Builtin(oneshot::Sender<()>),
+    External(oneshot::Sender<Verdict>),
+}
+
+impl Responder {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Builtin(tx) => tx.is_closed(),
+            Self::External(tx) => tx.is_closed(),
+        }
+    }
+
+    fn deliver(self, verdict: Verdict) {
+        match self {
+            Self::Builtin(tx) => {
+                let _ = tx.send(());
+            }
+            Self::External(tx) => {
+                let _ = tx.send(verdict);
+            }
+        }
+    }
+}
+
 impl Tree {
+    pub(super) async fn permission(
+        &mut self,
+        id: SessionId,
+        turn: Turn,
+        ask: AskedApproval,
+        answer: oneshot::Sender<Verdict>,
+    ) -> Result<()> {
+        let session = &self.sessions[&id];
+        let active = session
+            .view
+            .active()
+            .filter(|t| t.id == turn && t.state == TurnState::Running)
+            .ok_or(Rejection::StaleGate)?;
+        let Some(miumiu_core::decide::PendingCall::InFlight(intent)) = active.pending.front()
+        else {
+            return Err(Rejection::CallMismatch.into());
+        };
+        if answer.is_closed() || session.tasks.token().is_cancelled() {
+            return Err(Rejection::StaleGate.into());
+        }
+        let subject =
+            *blake3::keyed_hash(&intent.policy.boundary, ask.subject.as_bytes()).as_bytes();
+        if self.sessions[&self.root]
+            .view
+            .state
+            .grants
+            .contains(&subject)
+        {
+            let event = Event::External(miumiu_core::entry::ExternalUpdate::Decided {
+                id: ask.id,
+                description: ask.description,
+                allowed: true,
+            });
+            let change = session.decide(Command::Observed(Observation { turn, event }))?;
+            let epoch = session.disclosure_epoch().ok_or(Rejection::Stale)?;
+            let mut batch = self.writer.commit_at(vec![change], Some(epoch)).await?;
+            self.sessions
+                .get_mut(&id)
+                .unwrap()
+                .view
+                .apply(batch.pop().unwrap())?;
+            let _ = answer.send(Verdict::Allow);
+            return Ok(());
+        }
+        let gate = Ask::Approval {
+            call: intent.call,
+            description: ask.description,
+            subject: Some(subject),
+        };
+        self.sessions
+            .get_mut(&id)
+            .unwrap()
+            .wait_for(turn, gate, Responder::External(answer))
+            .await
+    }
+
     pub(super) async fn dispatch(
         &mut self,
         id: SessionId,
@@ -81,6 +162,11 @@ impl Tree {
             return Err(Rejection::StaleGate.into());
         }
         let grant = answer == Answer::AcceptForSession && id != self.root;
+        let response = match answer {
+            Answer::Accept | Answer::AcceptForSession => Verdict::Allow,
+            Answer::Cancel => Verdict::Cancel,
+            _ => Verdict::Reject,
+        };
         let cancel = answer == Answer::Cancel;
         let verdict = session.decide(Command::Answer(gate, revision, answer))?;
         let mut batch = vec![verdict];
@@ -100,12 +186,13 @@ impl Tree {
         if cancel {
             session.tasks.token().cancel();
         }
-        let _ = approval.wake.send(());
+        approval.wake.deliver(response);
         Ok(())
     }
 
     pub(super) async fn commit(&mut self, batch: Vec<ChangeSet>) -> Result<()> {
-        for change in self.writer.commit(batch).await? {
+        let guard = self.sessions[&batch[0].session].visibility_guard(&batch[0]);
+        for change in self.writer.commit_at(batch, guard).await? {
             self.sessions
                 .get_mut(&change.session)
                 .unwrap()
@@ -157,6 +244,12 @@ impl Session {
     }
 
     async fn ask(&mut self, turn: Turn, ask: Ask) -> Result<Next> {
+        let (wake, receiver) = oneshot::channel();
+        self.wait_for(turn, ask, Responder::Builtin(wake)).await?;
+        Ok(Next::Waiting(receiver))
+    }
+
+    async fn wait_for(&mut self, turn: Turn, ask: Ask, wake: Responder) -> Result<()> {
         let now = self.drivers.clock.now_ms().min(i64::MAX as u64) as i64;
         let deadline = self
             .view
@@ -169,12 +262,12 @@ impl Session {
             event: Event::Gate(ask),
         }))?;
         let gate = *change.gates.keys().next().expect("approval gate");
-        let mut batch = self.writer.commit(vec![change]).await?;
+        let guard = self.visibility_guard(&change);
+        let mut batch = self.writer.commit_at(vec![change], guard).await?;
         self.view.apply(batch.pop().unwrap())?;
-        let (wake, receiver) = oneshot::channel();
         self.approvals.insert(gate, Approval { wake, expires });
         self.expire(turn, Some(gate), expires);
-        Ok(Next::Waiting(receiver))
+        Ok(())
     }
 
     pub(super) fn still_waiting(&self, turn: Turn, gate: Option<GateId>) -> bool {

@@ -2,6 +2,7 @@
 mod builtin;
 mod committer;
 mod compaction;
+mod external;
 mod history;
 pub mod ports;
 mod recovery;
@@ -67,6 +68,8 @@ pub struct OpenSession {
 
 #[derive(Clone)]
 pub struct Drivers {
+    /// Only explicitly bound profiles may receive a disclosure.
+    pub external: std::collections::BTreeMap<String, Arc<dyn ports::ExternalAgent>>,
     pub tools: Arc<dyn ToolHost>,
     pub model: Arc<dyn ModelClient>,
     pub clock: Arc<dyn Clock>,

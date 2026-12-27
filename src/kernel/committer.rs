@@ -11,7 +11,11 @@ use tokio_util::sync::CancellationToken;
 use super::{history, PreviewDigest, PurgeReport, SessionId};
 
 enum Write {
-    Batch(Vec<ChangeSet>, oneshot::Sender<Result<Vec<ChangeSet>>>),
+    Batch(
+        Option<CommitCursor>,
+        Vec<ChangeSet>,
+        oneshot::Sender<Result<Vec<ChangeSet>>>,
+    ),
     Purge(
         SessionId,
         Option<PreviewDigest>,
@@ -23,6 +27,7 @@ enum Write {
 pub(super) struct Committer {
     tx: mpsc::Sender<Write>,
     pub published: watch::Receiver<CommitCursor>,
+    pub visibility: watch::Receiver<CommitCursor>,
     stop: CancellationToken,
 }
 
@@ -32,6 +37,7 @@ impl Committer {
         supervisor: &Supervisor,
         drivers: super::Drivers,
     ) -> Result<(Self, thread::JoinHandle<()>)> {
+        let (changed, visibility) = watch::channel(store.snapshot().visibility_epoch()?);
         let (tx, rx) = mpsc::channel(32);
         let (ready, opened) = std::sync::mpsc::sync_channel(1);
         let stop = supervisor.root.clone();
@@ -46,7 +52,7 @@ impl Committer {
                     Ok(cursor) => {
                         let (notify, published) = watch::channel(cursor);
                         if ready.send(Ok(published)).is_ok() {
-                            write_loop(store, rx, notify, shutdown);
+                            write_loop(store, rx, notify, changed, shutdown);
                         }
                     }
                     Err(err) => {
@@ -66,6 +72,7 @@ impl Committer {
             Self {
                 tx,
                 published,
+                visibility,
                 stop,
             },
             thread,
@@ -74,7 +81,17 @@ impl Committer {
 
     /// Return ownership to the actor for apply only after a successful write.
     pub async fn commit(&self, batch: Vec<ChangeSet>) -> Result<Vec<ChangeSet>> {
-        self.request(|reply| Write::Batch(batch, reply)).await
+        self.commit_at(batch, None).await
+    }
+
+    /// A purge and a checked disclosure are serialized by this same writer.
+    pub async fn commit_at(
+        &self,
+        batch: Vec<ChangeSet>,
+        expected: Option<CommitCursor>,
+    ) -> Result<Vec<ChangeSet>> {
+        self.request(|reply| Write::Batch(expected, batch, reply))
+            .await
     }
 
     pub async fn purge(
@@ -105,6 +122,7 @@ fn write_loop(
     store: Arc<dyn Store>,
     mut rx: mpsc::Receiver<Write>,
     notify: watch::Sender<CommitCursor>,
+    visibility: watch::Sender<CommitCursor>,
     stop: CancellationToken,
 ) {
     // Closing the channel or unwinding also fences every surviving worker.
@@ -114,7 +132,11 @@ fn write_loop(
             break;
         }
         match write {
-            Write::Batch(batch, reply) => {
+            Write::Batch(expected, batch, reply) => {
+                if expected.is_some_and(|epoch| epoch != *visibility.borrow()) {
+                    let _ = reply.send(Err(Rejection::Stale.into()));
+                    continue;
+                }
                 let result = match store.commit_tree(&batch) {
                     Ok(cursor) => Ok((Some(cursor), batch)),
                     Err(StoreError::ClaimConflict) => Err(Rejection::Denied.into()),
@@ -123,8 +145,12 @@ fn write_loop(
                 publish(result, reply, &notify, &stop);
             }
             Write::Purge(id, confirm, reply) => {
-                let result = history::purge(&*store, id, confirm)
-                    .map(|report| (report.purged.then_some(report.visibility_epoch), report));
+                let result = history::purge(&*store, id, confirm).map(|report| {
+                    if report.purged {
+                        visibility.send_replace(report.visibility_epoch);
+                    }
+                    (report.purged.then_some(report.visibility_epoch), report)
+                });
                 publish(result, reply, &notify, &stop);
             }
         }

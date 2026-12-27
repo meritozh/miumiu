@@ -4,7 +4,12 @@ mod children;
 mod control;
 use super::compaction::{self, Generation};
 use super::supervisor::SessionTasks;
-use super::{builtin, store::Reader, Committer, Drivers, Error, Result};
+use super::{
+    builtin, external,
+    ports::{AskedApproval, Verdict},
+    store::Reader,
+    Committer, Drivers, Error, Result,
+};
 use super::{history, PreviewDigest, PurgeReport};
 use miumiu_core::{
     decide::{
@@ -44,6 +49,7 @@ enum Action {
     Resolve(GateId, String, Resolution, Reply<()>),
     Generate(Turn, bool, Reply<Generation>),
     Dispatch(Turn, CallId, Reply<Next>),
+    Permission(Turn, AskedApproval, oneshot::Sender<Verdict>, Reply<()>),
     Observed(Observation, Reply<()>),
 }
 
@@ -105,6 +111,16 @@ impl Mailbox {
 
     pub async fn dispatch(&self, turn: Turn, call: CallId) -> Result<Next> {
         self.request(|reply| Action::Dispatch(turn, call, reply))
+            .await
+    }
+
+    pub async fn permission(
+        &self,
+        turn: Turn,
+        ask: AskedApproval,
+        answer: oneshot::Sender<Verdict>,
+    ) -> Result<()> {
+        self.request(|reply| Action::Permission(turn, ask, answer, reply))
             .await
     }
 
@@ -229,6 +245,9 @@ impl Tree {
                 Action::Dispatch(turn, call, reply) => {
                     let _ = reply.send(self.dispatch(id, turn, call).await);
                 }
+                Action::Permission(turn, ask, answer, reply) => {
+                    let _ = reply.send(self.permission(id, turn, ask, answer).await);
+                }
                 Action::Observed(obs, reply) => {
                     let _ = reply.send(self.observe(id, obs).await);
                 }
@@ -283,6 +302,7 @@ impl Action {
             | Self::Answer(_, _, _, tx)
             | Self::Resolve(_, _, _, tx)
             | Self::Withdraw(_, tx)
+            | Self::Permission(_, _, _, tx)
             | Self::Observed(_, tx) => {
                 let _ = tx.send(Err(error));
             }
@@ -326,10 +346,48 @@ impl Session {
             return Ok(Some(receipt));
         }
         let receipt = change.receipts.values().next().copied();
-        let mut batch = self.writer.commit(vec![change]).await?;
+        let guard = self.visibility_guard(&change);
+        let mut batch = self.writer.commit_at(vec![change], guard).await?;
         self.view
             .apply(batch.pop().expect("single session commit"))?;
         Ok(receipt)
+    }
+
+    // Publication and grants are checked at the writer, where they cannot
+    // race a purge. Loss, cancellation and audit records must still settle.
+    fn visibility_guard(&self, change: &ChangeSet) -> Option<mmdb::CommitCursor> {
+        if !matches!(self.head.spec().agent, AgentRef::External { .. }) {
+            return None;
+        }
+        if let Some(Entry::ExternalPrompt { visibility, .. }) =
+            change.entries.last().map(|r| &r.entry)
+        {
+            return Some(mmdb::CommitCursor(*visibility));
+        }
+        if !change.entries.iter().any(|r| {
+            matches!(
+                r.entry,
+                Entry::Model { .. }
+                    | Entry::Gate {
+                        ask: Ask::Approval { .. },
+                        ..
+                    }
+                    | Entry::Verdict {
+                        answer: Answer::Accept | Answer::AcceptForSession,
+                        ..
+                    }
+            )
+        }) {
+            return None;
+        }
+        self.disclosure_epoch()
+    }
+
+    fn disclosure_epoch(&self) -> Option<mmdb::CommitCursor> {
+        self.view.window.iter().rev().find_map(|r| match r.entry {
+            Entry::ExternalPrompt { visibility, .. } => Some(mmdb::CommitCursor(visibility)),
+            _ => None,
+        })
     }
 
     async fn submit(&mut self, input: Submission) -> Result<Receipt> {
@@ -342,8 +400,13 @@ impl Session {
         let previous = self.view.state.last_turn;
         let replay = self.view.receipts.contains_key(&input.receipt);
         if !replay {
-            if !matches!(self.head.spec().agent, AgentRef::Builtin { .. }) {
-                return Err(Rejection::Denied.into());
+            if let AgentRef::External { profile } = &self.head.spec().agent {
+                if !self.drivers.external.contains_key(profile)
+                    || input.author != miumiu_core::entry::Author::Owner
+                    || input.budget.tokens.is_some()
+                {
+                    return Err(Rejection::Denied.into());
+                }
             }
             // Raw blob handles are not an upload or authorization to read
             // unrelated content. Media ingress belongs at the host boundary.
@@ -363,17 +426,31 @@ impl Session {
 
     fn start(&mut self) {
         let turn = self.view.active().expect("committed turn");
+        let stop = self.tasks.begin_turn();
+        if let Some(deadline) = turn.budget.deadline_ms {
+            self.expire(turn.id, None, deadline);
+        }
+        if let AgentRef::External { profile } = &self.head.spec().agent {
+            let worker = external::Worker::new(
+                &self.view,
+                self.drivers.external[profile].clone(),
+                self.mailbox.clone(),
+                self.writer.visibility.clone(),
+                stop,
+                self.drivers.clock.clone(),
+                self.reader.supervisor.root.clone(),
+            );
+            self.reader.supervisor.tasks.spawn(worker.run());
+            return;
+        }
         let worker = builtin::Worker {
             turn: turn.id,
             head: self.head.clone(),
             mailbox: self.mailbox.clone(),
             drivers: self.drivers.clone(),
             reader: self.reader.clone(),
-            stop: self.tasks.begin_turn(),
+            stop,
         };
-        if let Some(deadline) = turn.budget.deadline_ms {
-            self.expire(turn.id, None, deadline);
-        }
         self.reader.supervisor.tasks.spawn(worker.run());
     }
 
@@ -391,7 +468,7 @@ impl Session {
 
     async fn observed(&mut self, mut obs: Observation) -> Result<()> {
         self.reconcile_stop(&mut obs);
-        let finished = matches!(obs.event, Event::Finish(..));
+        let finished = matches!(obs.event, Event::Finish(..) | Event::ExternalEnd(..));
         let checkpoint = matches!(obs.event, Event::Compact(_));
         self.apply(Command::Observed(obs)).await?;
         if checkpoint {

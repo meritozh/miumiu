@@ -38,6 +38,7 @@ fn drivers(cwd: &Path, model: MockModel) -> Drivers {
     use crate::tools::{host::SnapshotHost, registry::ToolRegistry};
     let snapshot = ToolRegistry::new().snapshot(Default::default(), &standard_snapshot());
     Drivers {
+        external: Default::default(),
         tools: Arc::new(SnapshotHost::new(cwd.to_owned(), snapshot)),
         model: Arc::new(model),
         clock: Arc::new(TestClock),
@@ -77,6 +78,7 @@ impl Store for FaultStore {
 mod children;
 mod compaction;
 mod control;
+mod external;
 mod history;
 mod recovery;
 mod turns;
