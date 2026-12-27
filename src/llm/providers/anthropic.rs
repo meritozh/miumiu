@@ -928,6 +928,7 @@ mod tests {
 
         let model = AnthropicModel::new(None, "k".into(), "claude-sonnet-4-5".into(), None).unwrap();
         let req = ModelRequest {
+            cache_scope: None,
             model: "claude-sonnet-4-5".into(),
             system: Some("sys".into()),
             messages: vec![
@@ -1032,6 +1033,7 @@ mod tests {
         .unwrap();
         let resp = model
             .complete(ModelRequest {
+                cache_scope: None,
                 model: "claude-sonnet-4-5".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hello")],
@@ -1124,6 +1126,7 @@ mod tests {
         .unwrap();
         let mut stream = model
             .stream(ModelRequest {
+                cache_scope: None,
                 model: "claude-sonnet-4-5".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hi")],
@@ -1211,6 +1214,7 @@ mod tests {
         )
         .unwrap();
         let req = ModelRequest {
+            cache_scope: None,
             model: "claude-sonnet-4-5".into(),
             system: None,
             messages: vec![ModelMessage::user("hi")],

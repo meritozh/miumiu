@@ -509,6 +509,21 @@ pub struct AgentRunParams {
 }
 
 impl AgentRunParams {
+    fn cache_scope(&self) -> Result<Option<[u8; 32]>> {
+        let context = self.context.as_deref();
+        let Some(run) = context.map(|c| &c.run).or(self.run_context.as_ref()) else {
+            return Ok(None);
+        };
+        let root = match context {
+            Some(c) if run.parent_run_id.is_some() => c.coordinator.runtime.root_session(&run.session_id),
+            _ => run.session_id.clone(),
+        };
+        let epoch = context.map(|c| (c.coordinator.database.era_id(), c.window_epoch.load(Ordering::SeqCst)));
+        let mut scope = blake3::Hasher::new();
+        serde_json::to_writer(&mut scope, &(epoch, root, &run.profile_id, run.profile_revision, &run.feature_digest))?;
+        Ok(Some(*scope.finalize().as_bytes()))
+    }
+
     pub(crate) fn validate_execution(&self) -> anyhow::Result<()> {
         match (&self.control.execution, &self.run_context) {
             (Some(execution), Some(run)) => {
@@ -612,6 +627,7 @@ struct BoundTurn {
     params: AgentRunParams,
     budget: Option<WindowBudget>,
     hook: AbortHook,
+    cache_scope: Option<[u8; 32]>,
 }
 
 impl BoundTurn {
@@ -673,6 +689,7 @@ impl BoundTurn {
         *hook.recent_calls.lock().unwrap_or_else(|e| e.into_inner()) =
             std::mem::take(&mut cursor.recent_calls);
         let turn = Self {
+            cache_scope: params.cache_scope()?,
             model,
             params,
             budget,
@@ -910,6 +927,7 @@ impl BoundTurn {
             usage: None,
         };
         let request = ModelRequest {
+            cache_scope: self.cache_scope,
             model: if params.model_id.is_empty() {
                 model.model_id().to_owned()
             } else {

@@ -403,6 +403,10 @@ pub struct ModelToolDefinition {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelRequest {
+    /// Opaque root session and profile scope. Never a request id or prompt.
+    /// The provider binds it to the authenticated account and rendered head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_scope: Option<[u8; 32]>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
@@ -448,6 +452,7 @@ impl ModelRequest {
             })
             .collect();
         Ok(Self {
+            cache_scope: None,
             model: routed.route.model.clone(),
             system,
             messages,

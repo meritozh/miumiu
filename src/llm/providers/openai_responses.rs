@@ -197,7 +197,7 @@ impl OpenAiResponsesModel {
         })
     }
 
-    fn headers(&self) -> Result<HeaderMap, ModelError> {
+    fn headers(&self, body: &Value) -> Result<HeaderMap, ModelError> {
         let mut headers = HeaderMap::new();
         let auth = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token)).map_err(|error| {
             ModelError::InvalidRequest(format!("invalid Bearer token header: {error}"))
@@ -207,7 +207,12 @@ impl OpenAiResponsesModel {
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        if let Some(session_id) = &self.session_id {
+        let session_id = if self.codex_mode {
+            body.get("prompt_cache_key").and_then(Value::as_str)
+        } else {
+            self.session_id.as_deref()
+        };
+        if let Some(session_id) = session_id {
             let value = HeaderValue::from_str(session_id).map_err(|error| {
                 ModelError::InvalidRequest(format!("invalid x-session-id value: {error}"))
             })?;
@@ -326,7 +331,56 @@ impl OpenAiResponsesModel {
             body.insert("tools".into(), Value::Array(tools));
         }
 
+        if let Some(scope) = request.cache_scope {
+            self.apply_prompt_cache(&mut body, model, &scope)?;
+        }
         Ok(Value::Object(body))
+    }
+
+    fn apply_prompt_cache(
+        &self,
+        body: &mut Map<String, Value>,
+        model: &str,
+        scope: &[u8; 32],
+    ) -> Result<(), ModelError> {
+        // A custom Responses endpoint may reject OpenAI-specific fields.
+        let base = if self.codex_mode { CODEX_DEFAULT_BASE_URL } else { OPENAI_DEFAULT_BASE_URL };
+        if self.endpoint != normalize_endpoint(None, base) {
+            return Ok(());
+        }
+        // A Codex token rotates independently of the account. For an API key
+        // there is no account id, so partition by credential without storing it.
+        let account = self.account_id.as_deref().unwrap_or(&self.bearer_token);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"miumiu.cache.v1");
+        hasher.update(blake3::hash(account.as_bytes()).as_bytes());
+        hasher.update(scope);
+        serde_json::to_writer(&mut hasher, &(
+            base, model, body.get("instructions"), body.get("tools"), body.get("reasoning"),
+        )).map_err(|error| ModelError::InvalidRequest(error.to_string()))?;
+        let key = hasher.finalize().to_hex();
+        body.insert("prompt_cache_key".into(), json!(&key[..32]));
+        if !self.codex_mode {
+            set_retention(body, model);
+        }
+        Ok(())
+    }
+}
+
+// Only opt in on supported models. In particular a compatible model with
+// a similar name does not imply support for extended retention.
+fn set_retention(body: &mut Map<String, Value>, model: &str) {
+    match model {
+        "gpt-4.1" | "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex"
+        | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.1-chat-latest"
+        | "gpt-5.2" | "gpt-5.4" | "gpt-5.5" | "gpt-5.5-pro" => {
+            body.insert("prompt_cache_retention".into(), json!("24h"));
+        }
+        "gpt-5.6" | "gpt-5.6-pro" | "gpt-6.1-sol" | "gpt-6.1-terra"
+        | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra" => {
+            body.insert("prompt_cache_options".into(), json!({"mode":"implicit","ttl":"12h"}));
+        }
+        _ => {}
     }
 }
 
@@ -349,8 +403,8 @@ impl ModelClient for OpenAiResponsesModel {
             ));
         }
 
-        let headers = self.headers()?;
         let body = self.build_body(&request, false)?;
+        let headers = self.headers(&body)?;
         let resp = self
             .client
             .post(&self.endpoint)
@@ -368,8 +422,8 @@ impl ModelClient for OpenAiResponsesModel {
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
-        let headers = self.headers()?;
         let body = self.build_body(&request, true)?;
+        let headers = self.headers(&body)?;
         let resp = self
             .client
             .post(&self.endpoint)
@@ -1029,6 +1083,64 @@ mod tests {
     use miumiu_contracts::model::ModelToolDefinition;
 
     #[test]
+    fn cache_keys_partition_accounts_sessions_and_heads_but_not_input_or_token_refresh() {
+        let openai = |key: &str| OpenAiResponsesModel::openai(None, key.into(), "mock".into(), None).unwrap();
+        let api = openai("account");
+        let mut request = ModelRequest {
+            cache_scope: Some([3; 32]),
+            model: "gpt-5.2".into(),
+            system: Some("stable instructions".into()),
+            messages: vec![ModelMessage::user("private content")],
+            tools: vec![],
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            model_output_limit: None,
+            supports_reasoning: false,
+        };
+        let key = |client: &OpenAiResponsesModel, request: &ModelRequest| {
+            client.build_body(request, true).unwrap()["prompt_cache_key"].clone()
+        };
+        let body = api.build_body(&request, false).unwrap();
+        let first = &body["prompt_cache_key"];
+        assert!(first.as_str().is_some_and(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())));
+        assert_eq!(body["store"], false);
+        assert_eq!(body["prompt_cache_retention"], "24h");
+        assert!(body.get("prompt_cache_options").is_none());
+        request.messages.push(ModelMessage::user("different input"));
+        assert_eq!(first, &key(&api, &request));
+        assert_ne!(first, &key(&openai("another account"), &request));
+        request.cache_scope = Some([4; 32]);
+        assert_ne!(first, &key(&api, &request));
+        request.cache_scope = Some([3; 32]);
+        request.system = None;
+        assert_ne!(first, &key(&api, &request));
+
+        request.model = "gpt-5.6".into();
+        let newer = api.build_body(&request, true).unwrap();
+        assert_eq!(newer["prompt_cache_options"], json!({"mode":"implicit","ttl":"12h"}));
+        assert!(newer.get("prompt_cache_retention").is_none());
+        let proxy = OpenAiResponsesModel::openai(Some("https://proxy.example"), "k".into(), "mock".into(), None).unwrap();
+        let compatible = proxy.build_body(&request, true).unwrap();
+        assert!(!compatible.as_object().unwrap().keys().any(|k| k.starts_with("prompt_cache")));
+        let codex = |token: &str, account: &str| {
+            OpenAiResponsesModel::codex(None, token.into(), Some(account.into()), "mock".into()).unwrap()
+        };
+        let client = codex("old", "account");
+        let body = client.build_body(&request, true).unwrap();
+        assert_eq!(client.headers(&body).unwrap()["x-session-id"], body["prompt_cache_key"].as_str().unwrap());
+        assert_eq!(body["prompt_cache_key"], key(&codex("new", "account"), &request));
+        assert_ne!(body["prompt_cache_key"], key(&codex("new", "other"), &request));
+        assert!(body.get("prompt_cache_options").is_none());
+        request.model = "gpt-5.6-unknown".into();
+        let unknown = api.build_body(&request, true).unwrap();
+        assert!(unknown.get("prompt_cache_options").is_none() && unknown.get("prompt_cache_retention").is_none());
+        request.cache_scope = None;
+        assert!(key(&api, &request).is_null());
+        assert!(!client.headers(&client.build_body(&request, true).unwrap()).unwrap().contains_key("x-session-id"));
+    }
+
+    #[test]
     fn tool_schema_normalization_preserves_strict_and_marks_loose_non_strict() {
         let strict_schema = json!({
             "type": "object",
@@ -1106,6 +1218,7 @@ mod tests {
             .unwrap();
             let mut stream = model
                 .stream(ModelRequest {
+                    cache_scope: None,
                     model: "gpt-4o".into(),
                     system: None,
                     messages: vec![ModelMessage::user("hello")],
@@ -1171,6 +1284,7 @@ mod tests {
         .unwrap();
         let mut stream = model
             .stream(ModelRequest {
+                cache_scope: None,
                 model: "gpt-4o".into(),
                 system: None,
                 messages: vec![ModelMessage::user("hello")],
@@ -1243,6 +1357,7 @@ mod tests {
 
         let resp = model
             .complete(ModelRequest {
+                cache_scope: None,
                 model: "gpt-5.4".into(),
                 system: None,
                 messages: vec![
@@ -1349,6 +1464,7 @@ mod tests {
         )
         .unwrap();
         let req = ModelRequest {
+            cache_scope: None,
             model: "gpt-4o".into(),
             system: None,
             messages: vec![ModelMessage::user("hi")],

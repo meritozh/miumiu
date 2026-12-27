@@ -94,6 +94,8 @@ async fn record(rng: &mut fastrand::Rng, bounded: bool) -> Vec<ModelRequest> {
         false,
         broadcast::channel(128).0,
     );
+    let run = || RunContext::chat("private session", &crate::features::standard_snapshot());
+    p.run_context = Some(run());
     if bounded {
         p.control = Arc::new(AgentRunControl::new(AgentRunBudget {
             max_model_iterations: std::num::NonZeroUsize::new(steps + 1),
@@ -119,12 +121,13 @@ async fn record(rng: &mut fastrand::Rng, bounded: bool) -> Vec<ModelRequest> {
             .iter()
             .any(|m| m.text_estimate().contains(notice)));
     } else {
-        let next = params(
+        let mut next = params(
             output.history,
             ModelMessage::user("followup"),
             false,
             broadcast::channel(16).0,
         );
+        next.run_context = Some(run());
         run_agent_with_model(model.clone(), next).await.unwrap();
     }
     model.requests()
@@ -138,10 +141,34 @@ async fn wire_prefix_is_stable_across_tool_steps_and_plain_turns() {
     for bounded in [false, true] {
         for _ in 0..32 {
             let requests = record(&mut rng, bounded).await;
-            check_wire(&requests, "input", |r| openai.build_body(r, true).unwrap());
+            check_wire(&requests, "input", |r| {
+                let body = openai.build_body(r, true).unwrap();
+                assert_eq!(body["prompt_cache_key"].as_str().unwrap().len(), 32);
+                body
+            });
             check_wire(&requests, "messages", |r| {
                 claude.build_body(r, true).unwrap()
             });
         }
     }
+}
+
+#[test]
+fn cache_scope_tracks_session_and_profile_across_runs() {
+    let mut p = params(
+        vec![],
+        ModelMessage::user("private"),
+        false,
+        broadcast::channel(1).0,
+    );
+    assert_eq!(p.cache_scope().unwrap(), None);
+    let run = |id| RunContext::chat(id, &crate::features::standard_snapshot());
+    p.run_context = Some(run("first"));
+    let first = p.cache_scope().unwrap().unwrap();
+    p.run_context = Some(run("first"));
+    assert_eq!(p.cache_scope().unwrap(), Some(first));
+    p.run_context.as_mut().unwrap().profile_revision += 1;
+    assert_ne!(p.cache_scope().unwrap(), Some(first));
+    p.run_context = Some(run("second"));
+    assert_ne!(p.cache_scope().unwrap(), Some(first));
 }

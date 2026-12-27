@@ -269,6 +269,7 @@ impl ContextTurn {
         let mut messages = saving_view.to_vec();
         messages.push(ModelMessage::user(instruction));
         let request = ModelRequest {
+            cache_scope: None,
             model: model.model_id().to_owned(),
             system: system.map(str::to_owned),
             messages,
