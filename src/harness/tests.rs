@@ -4204,6 +4204,41 @@ async fn a_child_call_runs_within_its_parents_mode() {
     assert_eq!(attempt.scope.mode, at(RuntimeMode::ApprovalRequired, InteractionMode::Default));
 }
 
+#[tokio::test]
+async fn runtime_profile_delegate_runs_without_work() {
+    use crate::features::{ORCHESTRATION_DELEGATE, WORKSPACE_READ};
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+
+    let features = crate::features::standard_snapshot()
+        .attenuate("reader", &[WORKSPACE_READ, ORCHESTRATION_DELEGATE])
+        .unwrap();
+    let task = serde_json::json!({"task": "read the plan", "plan": true});
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", task), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("child answer"), MockStreamEvent::final_response_with_default_usage()],
+        vec![MockStreamEvent::text("done"), MockStreamEvent::final_response_with_default_usage()],
+    ]);
+    let f = chat_sessions_with(Arc::new(model.clone()), Vec::new(), Default::default(), features.clone()).await;
+    let _delegate = register_delegate(&f);
+    let (parent, ended) = ask_in(&f, "reader", "delegate this", HarnessSelection::default()).await;
+    ended.unwrap();
+
+    assert_eq!(f.runs.get_run(&parent).unwrap().unwrap().feature_digest, features.digest);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].tools.iter().any(|tool| tool.name == "delegate"));
+    assert!(requests[1].tools.iter().any(|tool| tool.name == "read"));
+    assert!(requests[1].tools.iter().all(|tool| tool.name != "delegate"));
+    let result = &last_tool_result(&requests[2])["result"];
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["output"], "child answer");
+    let child = f.runs.get_run(result["childRunId"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(child.parent_run_id.as_deref(), Some(parent.as_str()));
+    assert_eq!(child.feature_digest, features.attenuate("child", &[WORKSPACE_READ]).unwrap().digest);
+    let attempt = f.harness.ledger().current(&child.run_id).unwrap().unwrap();
+    assert_eq!((attempt.phase, attempt.scope.mode.interaction), (AttemptPhase::Settled, InteractionMode::Plan));
+}
+
 /// A chat turn's `delegate` makes a child call for its tool call: the child
 /// runs in plan as its parent does, its task sourced from the parent's
 /// record of the call, its own tool calls checked against that record, and
