@@ -11,14 +11,11 @@ use crate::agent::prompt::{format_standing_orders, system_prompt, PromptRuntime,
 use crate::features::NETWORK_WEB;
 #[cfg(feature = "feature-delegate")]
 use crate::features::ORCHESTRATION_DELEGATE;
-#[cfg(feature = "feature-work")]
-use crate::features::ORCHESTRATION_WORK;
 #[cfg(any(
     test,
     feature = "feature-web",
     feature = "feature-memory",
     feature = "feature-delegate",
-    feature = "feature-work"
 ))]
 use crate::features::FeatureId;
 use crate::features::FeatureScopeId;
@@ -31,9 +28,6 @@ use crate::memory::paths::RuntimePaths;
 use crate::runtime::chat_runtime::{SessionRuntime, SessionRuntimeDependencies};
 use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
-use crate::runtime::graph::GraphEngine;
-#[cfg(feature = "feature-work-graph")]
-use crate::runtime::graph::{GraphRecoveryReport, GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
@@ -148,22 +142,9 @@ pub type DefaultBundle = ResearchBundle;
 #[cfg(feature = "bundle-standard")]
 pub type DefaultBundle = StandardBundle;
 
-pub(crate) struct GraphRuntimeServices {
-    pub engine: Arc<GraphEngine>,
-    #[cfg(feature = "feature-work-graph")]
-    pub recovery: GraphRecoveryReport,
-}
-
 pub(crate) struct McpRuntimeServices {
     pub manager: Arc<McpClientManager>,
     pub bridge: Arc<McpToolBridge>,
-}
-
-#[cfg(feature = "feature-work")]
-pub(crate) struct WorkRuntimeServices {
-    pub intake: Arc<crate::work::intake::WorkIntake>,
-    pub runtime: Arc<crate::work::WorkRuntime>,
-    pub driver: Arc<crate::work::driver::WorkDriver>,
 }
 
 /// Owned handles and tasks that must tear down in reverse startup order.
@@ -176,8 +157,6 @@ pub struct CompositionCleanup {
         Vec<ToolRegistration>,
     )>,
     sessions: Option<Arc<SessionRuntime>>,
-    #[cfg(feature = "feature-work")]
-    work_driver: Option<Arc<crate::work::driver::WorkDriver>>,
     sweeper: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
     projection_retry: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
     #[cfg(feature = "feature-memory")]
@@ -192,8 +171,6 @@ impl CompositionCleanup {
             mcp: None,
             harness: None,
             sessions: None,
-            #[cfg(feature = "feature-work")]
-            work_driver: None,
             sweeper: None,
             projection_retry: None,
             #[cfg(feature = "feature-memory")]
@@ -203,7 +180,7 @@ impl CompositionCleanup {
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
         #[cfg_attr(
-            not(any(feature = "feature-work", feature = "feature-mcp")),
+            not(feature = "feature-mcp"),
             allow(unused_mut)
         )]
         let mut errors: Vec<String> = Vec::new();
@@ -219,12 +196,6 @@ impl CompositionCleanup {
         if let Some((stop, retry)) = self.projection_retry.take() {
             stop.cancel();
             let _ = retry.await;
-        }
-        #[cfg(feature = "feature-work")]
-        if let Some(driver) = self.work_driver.take() {
-            if let Err(err) = driver.stop(Duration::from_secs(5)).await {
-                errors.push(err.to_string());
-            }
         }
         if let Some(sessions) = self.sessions.take() {
             sessions.abort_all().await;
@@ -261,11 +232,8 @@ pub struct CoreComposition {
     pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     pub(crate) control_events: crate::runtime::control_events::ControlEvents,
-    pub(crate) graph: Option<Arc<GraphRuntimeServices>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
-    #[cfg(feature = "feature-work")]
-    pub(crate) work: Option<Arc<WorkRuntimeServices>>,
     /// The owner's `memory.distill.enabled`, where memory upkeep runs at all.
     pub(crate) distill_enabled: bool,
     pub(crate) cleanup: CompositionCleanup,
@@ -286,7 +254,6 @@ impl CoreComposition {
 
         crate::runtime::state_reset::check_store_formats(paths)?;
         let state = Arc::new(crate::runtime::store::open_state_store(&paths.runtime_store_dir)?);
-        crate::work::validate_existing_storage(&state)?;
         let store = Arc::new(RuntimeStore::new(state));
 
         let mut cleanup = CompositionCleanup::new();
@@ -359,14 +326,8 @@ async fn start_services<B: Bundle>(
     let metrics = Arc::new(crate::runtime::metrics::Metrics::new());
 
     // This is the only attempt ledger: every module that reads or writes
-    // attempts receives it from here. Work's round guards go in with it
-    // whenever Work is compiled: recovery closes Work-bound attempts before
-    // (and whether or not) the Work runtime starts.
-    #[cfg(feature = "feature-work")]
-    let round_guards: Option<Arc<dyn crate::harness::round::RoundGuards>> = Some(Arc::new(crate::work::WorkGuards));
-    #[cfg(not(feature = "feature-work"))]
-    let round_guards = None;
-    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state(), round_guards);
+    // attempts receives it from here.
+    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state(), None);
     let runs = Arc::new(RunEngine::new(store.clone()));
     // A purge the last process confirmed but did not finish first loses the
     // session's copies, so nothing below replays into the purged session.
@@ -394,34 +355,9 @@ async fn start_services<B: Bundle>(
 
     register_native_feature_tools(compiled, &sandbox, &context, &tools, cleanup)?;
 
-    // Agent calls, the delegate tool's and a graph's agent nodes', reach the
+    // The delegate tool reaches the
     // session runtime once it is built below.
     let agent_calls = crate::runtime::agent_call::AgentCalls::default();
-    #[cfg(feature = "feature-work-graph")]
-    let graph = if compiled.contains(&crate::features::ORCHESTRATION_WORK_GRAPH) {
-        Some(
-            start_graph(
-                &store,
-                &llm_router,
-                &tools,
-                &context,
-                &default_features,
-                // A non-Work graph's agent nodes are sub-agents as the
-                // delegate tool's are, under the same instructions.
-                crate::tools::implementations::delegate_tool::sub_agent_instructions(
-                    &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
-                ),
-                agent_calls.clone(),
-                &crate::runtime::agent_call::CallRecords { ledger: &ledger, runs: &runs },
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-    #[cfg(not(feature = "feature-work-graph"))]
-    let graph: Option<Arc<GraphRuntimeServices>> = None;
-
     #[cfg(feature = "feature-skills")]
     let skills = if compiled.contains(&crate::features::EXTENSION_SKILLS) {
         Arc::new(
@@ -517,33 +453,6 @@ async fn start_services<B: Bundle>(
     sessions.default_session().await?;
     cleanup.sessions = Some(sessions.clone());
 
-    #[cfg(feature = "feature-work")]
-    let work = if compiled.contains(&ORCHESTRATION_WORK)
-        && default_features.contains_feature_id(ORCHESTRATION_WORK)
-    {
-        Some(
-            start_work(
-                paths,
-                &config,
-                &store,
-                &context,
-                &runs,
-                &sessions,
-                &harness,
-                &tools,
-                &llm_router,
-                &prompts,
-                &sandbox,
-                &default_features,
-                compiled.contains(&crate::features::ORCHESTRATION_WORK_GRAPH),
-                cleanup,
-            )
-            .await?,
-        )
-    } else {
-        None
-    };
-
     #[cfg(feature = "feature-memory")]
     let memory_upkeep = compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
         && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
@@ -552,12 +461,7 @@ async fn start_services<B: Bundle>(
     let distill_enabled = memory_upkeep && config.memory.distill.enabled;
     #[cfg(feature = "feature-memory")]
     if memory_upkeep {
-        let guard = crate::runtime::session_purge::SessionEndGuard::new(
-            context.clone(),
-            store.clone(),
-            #[cfg(feature = "feature-work")]
-            work.as_ref().map(|services| services.runtime.clone()),
-        );
+        let guard = crate::runtime::session_purge::SessionEndGuard::new(context.clone(), store.clone());
         let expirer = crate::runtime::session_purge::SessionExpirer::new(
             guard,
             sessions.clone(),
@@ -584,11 +488,8 @@ async fn start_services<B: Bundle>(
         session_sweeper,
         desktop_layout,
         control_events,
-        graph,
         skills,
         mcp,
-        #[cfg(feature = "feature-work")]
-        work,
         distill_enabled,
         cleanup: owned_cleanup,
     })
@@ -601,8 +502,7 @@ async fn start_services<B: Bundle>(
 /// second pass), decided outcomes are projected into history and run
 /// records (replay), the run records still running become interrupted, and
 /// then the open-turn walk ends every turn without a live owner. The
-/// harness's `restore`, graph recovery (start_graph) and Work recovery run
-/// later and read the turns this leaves.
+/// harness's `restore` later reads the turns this leaves.
 pub(crate) async fn recover_executions(
     ledger: &crate::harness::ledger::AttemptLedger,
     runs: &RunEngine,
@@ -800,7 +700,7 @@ fn start_memory_upkeep(
 }
 
 /// Probes `sandbox-exec` once. When it does not work nothing that runs confined
-/// runs at all: no shell is registered, and skill scripts, coding Work shells and
+/// runs at all: no shell is registered, and skill scripts and
 /// ACP agents refuse with "process confinement unavailable". Codex does not run
 /// confined (its own sandbox is its own concern).
 async fn process_policy(config: &AppConfig) -> crate::tools::confinement::ProcessPolicy {
@@ -810,7 +710,7 @@ async fn process_policy(config: &AppConfig) -> crate::tools::confinement::Proces
     if !policy.confines() {
         tracing::warn!(
             launcher = SANDBOX_EXEC,
-            "process confinement unavailable: no shell is offered, and skill scripts, coding Works and ACP agents refuse to run"
+            "process confinement unavailable: no shell is offered, and skill scripts and ACP agents refuse to run"
         );
     }
     policy
@@ -837,38 +737,6 @@ fn protected_paths(paths: &RuntimePaths, home: Option<&Path>) -> Vec<ProtectedPa
 /// workspace, which the tools work in when the config names none.
 fn exempt_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
     vec![PathBuf::from(&paths.default_workspace)]
-}
-
-#[cfg(feature = "feature-work-graph")]
-async fn start_graph(
-    store: &Arc<RuntimeStore>,
-    router: &Arc<LlmRouter>,
-    tools: &Arc<ToolRegistry>,
-    coordinator: &Arc<ContextCoordinator>,
-    features: &Arc<crate::features::FeatureSnapshot>,
-    agent_instructions: String,
-    agent_calls: crate::runtime::agent_call::AgentCalls,
-    calls: &crate::runtime::agent_call::CallRecords<'_>,
-) -> anyhow::Result<Arc<GraphRuntimeServices>> {
-    let executor = Arc::new(
-        RuntimeGraphExecutor::new(
-            tools.clone(),
-            router.clone(),
-            FeatureScopeId::GLOBAL,
-            features.clone(),
-            agent_instructions,
-            agent_calls,
-        )
-        .with_context(coordinator.clone()),
-    );
-    let engine = Arc::new(
-        GraphEngine::new(GraphStore::new(store.clone()), executor)
-            .with_feature_snapshot(features.clone())
-            .with_context(coordinator.clone()),
-    );
-    // Its runs' agent calls were recovered with the attempts before it.
-    let recovery = engine.recover_incomplete(calls).await?;
-    Ok(Arc::new(GraphRuntimeServices { engine, recovery }))
 }
 
 #[cfg(feature = "feature-skills")]
@@ -970,83 +838,6 @@ pub(crate) async fn connect_mcp_batch(
         Err(_) => tracing::warn!("MCP connection budget exhausted; pending servers will reconnect in the background"),
     }
     connected
-}
-
-#[cfg(feature = "feature-work")]
-#[allow(clippy::too_many_arguments)]
-async fn start_work(
-    paths: &RuntimePaths,
-    config: &AppConfig,
-    store: &Arc<RuntimeStore>,
-    context: &Arc<ContextCoordinator>,
-    runs: &Arc<RunEngine>,
-    sessions: &Arc<SessionRuntime>,
-    harness: &Arc<crate::harness::AttemptCoordinator>,
-    tools: &Arc<ToolRegistry>,
-    router: &Arc<LlmRouter>,
-    prompts: &PromptRuntime,
-    sandbox: &Arc<crate::tools::sandbox::Sandbox>,
-    features: &Arc<crate::features::FeatureSnapshot>,
-    graph_recovery: bool,
-    cleanup: &mut CompositionCleanup,
-) -> anyhow::Result<Arc<WorkRuntimeServices>> {
-    let runtime = crate::work::WorkRuntime::with_options(
-        store.clone(),
-        context.database.clone(),
-        "local-user",
-        crate::work::WorkBudget {
-            max_model_calls: config
-                .agents
-                .run_budget
-                .max_model_iterations
-                .map(|n| n.get() as u64),
-            max_tokens: config.agents.run_budget.max_total_tokens.map(|n| n.get()),
-            max_active_ms: config
-                .agents
-                .run_budget
-                .max_duration_secs
-                .map(|n| n.get().saturating_mul(1000)),
-        },
-        sandbox.clone(),
-        PathBuf::from(&paths.data_dir).join("work-environments"),
-        Some(features.as_ref().clone()),
-    )?;
-    let intake = crate::work::intake::WorkIntake::new(runtime.clone(), context.clone());
-    sessions.attach_work_intake(intake.clone());
-    // A delegated step's agent call reaches the session runtime, built by now.
-    let calls = crate::runtime::agent_call::AgentCalls::default();
-    calls.bind(sessions);
-    runtime.install_graph_services(router.clone(), calls);
-    for tool in crate::work::front_tools::tools(intake.clone()) {
-        cleanup
-            .tool_registrations
-            .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-    }
-    prompts.add(
-        "feature/work-intake",
-        30,
-        PromptTarget::Ephemeral,
-        Some(FeatureId::new(ORCHESTRATION_WORK).expect("static feature")),
-        |_| crate::work::front_tools::GUIDANCE.into(),
-    )?;
-    harness.restore(context, Some(runtime.clone())).await?;
-    let driver = crate::work::driver::WorkDriver::start_with_limits(
-        config.work.max_active_work,
-        graph_recovery,
-        runtime.clone(),
-        runs.clone(),
-        sessions.clone(),
-        tools.clone(),
-        harness.clone(),
-    )
-    .await?;
-    driver.attach_intake(intake.clone()).await;
-    cleanup.work_driver = Some(driver.clone());
-    Ok(Arc::new(WorkRuntimeServices {
-        intake,
-        runtime,
-        driver,
-    }))
 }
 
 pub(crate) fn validate_bundle_config<B: Bundle>(config: &AppConfig) -> anyhow::Result<()> {
@@ -1355,7 +1146,6 @@ mod tests {
         }).to_string()).unwrap();
 
         let composition = CoreComposition::start::<McpBundle>(&paths).await.unwrap();
-        assert!(composition.graph.is_none());
         assert!(composition.mcp.is_some());
         let features = composition.sessions.default_features();
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, features);
@@ -1483,57 +1273,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_work_storage_is_rejected_before_context_recovery_even_without_work_grants() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        paths.bootstrap_directories().unwrap();
-        let mut profile = DefaultBundle::default_profile();
-        profile.features.retain(|f| f.feature.as_str() != crate::features::ORCHESTRATION_WORK);
-        assert!(!profile
-            .snapshot()
-            .unwrap()
-            .contains_feature_id(crate::features::ORCHESTRATION_WORK));
-        let route = json!({"provider":"openai","model":"gpt-4o"});
-        std::fs::write(&paths.config, json!({
-            "agents":crate::runtime::config::AgentProfilesConfig::from_profile(profile),
-            "llm":{"providers":{"openai":{"apiKey":"test","baseUrl":"http://127.0.0.1:1"}},
-                "routing":{"chat":route,"general":route}}
-        }).to_string()).unwrap();
-        let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
-        let header = json!({"version":u32::MAX,"owner":"local-user"});
-        state
-            .state()
-            .put("runtime.work_v1", "meta/schema", header.clone())
-            .unwrap();
-        drop(state);
-        let error = match CoreComposition::start::<DefaultBundle>(&paths).await {
-            Err(error) => error,
-            Ok(core) => {
-                core.shutdown().await.unwrap();
-                panic!("future work data must reject startup");
-            }
-        };
-        assert!(
-            error
-                .to_string()
-                .contains("work schema 4294967295 is unsupported"),
-            "{error}"
-        );
-        assert!(
-            !Path::new(&paths.memory_store_dir).exists(),
-            "context must not open before work compatibility is known"
-        );
-        let state = RuntimeStore::open(&paths.runtime_store_dir).unwrap();
-        let unchanged = state
-            .state()
-            .get("runtime.work_v1", "meta/schema")
-            .unwrap()
-            .unwrap();
-        assert_eq!(unchanged.value, header);
-        assert_eq!(unchanged.revision, 1);
-    }
-
-    #[tokio::test]
     async fn default_bundle_starts_and_stops_with_its_builtin_profile() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
@@ -1562,14 +1301,6 @@ mod tests {
         .unwrap();
 
         let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
-        #[cfg(feature = "feature-work")]
-        assert_eq!(
-            composition.work.is_some(),
-            DefaultBundle::default_profile()
-                .snapshot()
-                .unwrap()
-                .contains_feature_id(crate::features::ORCHESTRATION_WORK)
-        );
         let features = DefaultBundle::default_profile().snapshot().unwrap();
         let memory = DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY);
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools();
@@ -1583,7 +1314,6 @@ mod tests {
                 let class = match tool.name.as_str() {
                     "write" | "edit" => ApprovalClass::WorkspaceEdit,
                     "delegate" => ApprovalClass::Child,
-                    "work_intake" => ApprovalClass::Internal,
                     _ => ApprovalClass::Command,
                 };
                 (tool.name.as_str(), class)

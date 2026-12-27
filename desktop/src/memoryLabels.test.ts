@@ -13,9 +13,6 @@ test("each purge blocker says what must end first", () => {
   expect(purgeBlockerText({ kind: "open_turn", run_id: "r1" })).toBe(
     "This session still has a reply in progress; purge it once that ends.",
   );
-  expect(purgeBlockerText({ kind: "work", work_id: "w1" })).toBe(
-    "Work w1, authorized by this session, hasn't ended yet.",
-  );
   expect(purgeBlockerText({ kind: "graph_run", run_id: "g1" })).toContain("g1");
 });
 

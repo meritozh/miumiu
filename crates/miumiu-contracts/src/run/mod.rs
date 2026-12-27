@@ -1,6 +1,4 @@
-//! Durable run inputs, outcomes and the projections used during recovery.
-mod input;
-pub use input::*;
+//! Durable run outcomes and the projections used during recovery.
 use miumiu_core::{RunKind, RunPhase};
 use serde::{Deserialize, Serialize};
 

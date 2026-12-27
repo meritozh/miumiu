@@ -3,10 +3,7 @@
 use crate::agent::types::TokenUsage;
 use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::run::{RunContext, RunKind};
-use crate::tools::registry::{ToolRegistration, ToolRegistry};
-use crate::tools::types::Tool;
 use crate::tools::types::{ApprovalClass, ToolEffectContract, WorkToolRole};
-use mmdb::context::RecordPin;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -18,94 +15,6 @@ pub(crate) use miumiu_contracts::execution::{
     ExecutionAuthority, ExecutionStop, ModelCall, ModelCallKind,
 };
 
-/// The Work owner atomically creates child graphs inside its own store.
-pub(crate) trait WorkExecutionAuthority: ExecutionAuthority {
-    fn create_child(
-        &self,
-        store: &crate::runtime::graph::GraphStore,
-        run: crate::runtime::graph::GraphRun,
-        plan: crate::runtime::graph::model::PlanRevision,
-        event: crate::runtime::graph::model::RunEvent,
-    ) -> anyhow::Result<crate::runtime::graph::journal::Stored<crate::runtime::graph::GraphRun>>;
-}
-
-/// An actual tool instance and its operation policy, assembled by trusted code.
-/// A missing policy is never interpreted as permission to use the global set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ExecutionOperation {
-    Graph,
-    Delegate,
-    ProjectRead,
-    ProjectWrite,
-    ProjectShell,
-    CodeEvidence,
-    SaveArtifact,
-    Report,
-    RequestInput,
-}
-
-pub(crate) struct ExecutionTool {
-    pub tool: Tool,
-    pub commands: Option<BTreeSet<String>>,
-    pub operation: Option<ExecutionOperation>,
-}
-
-impl ExecutionTool {
-    pub(crate) fn work(tool: Tool, operation: ExecutionOperation) -> Self {
-        Self {
-            tool,
-            commands: None,
-            operation: Some(operation),
-        }
-    }
-    pub(crate) fn read_only(mut tool: Tool) -> anyhow::Result<Self> {
-        tool.effect.work_role = None;
-        use miumiu_core::EffectClass;
-        anyhow::ensure!(
-            matches!(
-                tool.effect.effect_class,
-                EffectClass::Pure | EffectClass::ReadOnly
-            ),
-            "work read tool must declare a read-only effect"
-        );
-        Ok(Self {
-            tool,
-            commands: None,
-            operation: None,
-        })
-    }
-
-    /// Restrict the existing context tool schema and dispatch with one policy.
-    /// Write operations must be individually granted by the work assembler.
-    pub(crate) fn context(mut tool: Tool, commands: BTreeSet<String>) -> anyhow::Result<Self> {
-        anyhow::ensure!(!commands.is_empty(), "context command grant is empty");
-        let variants = tool
-            .input_schema
-            .pointer_mut("/properties/request/anyOf")
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| anyhow::anyhow!("context schema lacks command variants"))?;
-        let known = variants
-            .iter()
-            .filter_map(|v| {
-                v.pointer("/properties/command/enum/0")
-                    .and_then(Value::as_str)
-            })
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
-        anyhow::ensure!(commands.is_subset(&known), "unknown context command grant");
-        variants.retain(|v| {
-            v.pointer("/properties/command/enum/0")
-                .and_then(Value::as_str)
-                .is_some_and(|c| commands.contains(c))
-        });
-        Ok(Self {
-            tool,
-            commands: Some(commands),
-            operation: None,
-        })
-    }
-}
-
 /// How a project shell grant is classed: it acts outside Work's own records,
 /// and asking before it is asking before a command. Nothing else a Work
 /// grants is classed so.
@@ -116,46 +25,14 @@ pub(crate) fn is_project_shell(effect: &ToolEffectContract) -> bool {
     (effect.work_role, effect.approval) == (Some(PROJECT_SHELL.0), PROJECT_SHELL.1)
 }
 
-impl ExecutionTool {
-    /// How the grant classes its tool: its role for delegation and restart,
-    /// and what asking before its effect would be about. A tool without an
-    /// operation keeps the approval class it was registered with, unless a
-    /// command grant restricts it to Work's own records.
-    pub(crate) fn classes(&self) -> (WorkToolRole, ApprovalClass) {
-        use ExecutionOperation::*;
-        let own = self.tool.effect.approval;
-        match self.operation {
-            Some(Graph | Delegate) => (WorkToolRole::ChildExecution, ApprovalClass::Child),
-            Some(ProjectWrite) => (WorkToolRole::ExternalWrite, ApprovalClass::WorkspaceEdit),
-            Some(ProjectShell) => PROJECT_SHELL,
-            Some(ProjectRead) => (WorkToolRole::Source, own),
-            Some(CodeEvidence | SaveArtifact | Report | RequestInput) => (WorkToolRole::Local, ApprovalClass::Internal),
-            None if self.commands.is_some() => (WorkToolRole::Source, ApprovalClass::Internal),
-            None if self.tool.effect.work_role == Some(WorkToolRole::Source) => (WorkToolRole::Source, own),
-            None => (WorkToolRole::Local, own),
-        }
-    }
-
-    pub(crate) fn role(&self) -> WorkToolRole {
-        self.classes().0
-    }
-    pub(crate) fn source(tool: Tool) -> anyhow::Result<Self> {
-        let mut grant = Self::read_only(tool)?;
-        grant.tool.effect.work_role = Some(WorkToolRole::Source);
-        Ok(grant)
-    }
-}
-
 #[derive(Clone)]
 struct ExecutionInner {
     run: RunContext,
     resume_child: Option<String>,
-    input_digest: String,
     scope: FeatureScopeId,
     features: Arc<FeatureSnapshot>,
     commands: BTreeMap<String, (WorkToolRole, Option<BTreeSet<String>>)>,
-    authority: Arc<dyn WorkExecutionAuthority>,
-    root: RunContext,
+    authority: Arc<dyn ExecutionAuthority>,
     revoked: Arc<AtomicBool>,
 }
 
@@ -171,174 +48,9 @@ impl std::fmt::Debug for ExecutionHandle {
     }
 }
 
-/// Owns registrations and revocation separately from cached dispatch handles.
-pub(crate) struct ExecutionScope {
-    handle: ExecutionHandle,
-    _registrations: Vec<ToolRegistration>,
-    prompt: std::sync::Mutex<Option<String>>,
-}
-
-impl ExecutionScope {
-    pub(crate) fn new(
-        registry: &ToolRegistry,
-        input: &ExecutionInput,
-        features: Arc<FeatureSnapshot>,
-        authority: Arc<dyn WorkExecutionAuthority>,
-        tools: Vec<ExecutionTool>,
-    ) -> anyhow::Result<Arc<Self>> {
-        let run = input.run.clone();
-        anyhow::ensure!(
-            run.kind == RunKind::Work && run.work.is_some(),
-            "scope requires a work run"
-        );
-        anyhow::ensure!(
-            run.feature_digest == features.digest,
-            "execution feature identity mismatch"
-        );
-        let scope = registry.allocate_scope();
-        let mut commands = BTreeMap::new();
-        let mut registrations = Vec::new();
-        for mut grant in tools {
-            anyhow::ensure!(
-                features.contains_feature_id(grant.tool.feature.as_str()),
-                "tool exceeds the execution feature grant"
-            );
-            anyhow::ensure!(
-                !commands.contains_key(&grant.tool.name),
-                "duplicate execution tool"
-            );
-            let (role, approval) = grant.classes();
-            grant.tool.effect.work_role = Some(role);
-            grant.tool.effect.approval = approval;
-            commands.insert(grant.tool.name.clone(), (role, grant.commands));
-            registrations.push(registry.register_scoped(scope, grant.tool)?);
-        }
-        Ok(Arc::new(Self {
-            handle: ExecutionHandle(Arc::new(ExecutionInner {
-                resume_child: input.resume_child.clone(),
-                root: run.clone(),
-                run,
-                input_digest: input.digest()?,
-                scope,
-                features,
-                commands,
-                authority,
-                revoked: Arc::new(AtomicBool::new(false)),
-            })),
-            _registrations: registrations,
-            prompt: std::sync::Mutex::new(None),
-        }))
-    }
-    pub(crate) fn set_prompt(&self, prompt: String) {
-        *self.prompt.lock().unwrap_or_else(|e| e.into_inner()) = Some(prompt);
-    }
-    pub(crate) fn prompt(&self) -> Option<String> {
-        self.prompt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-    pub(crate) fn handle(&self) -> ExecutionHandle {
-        self.handle.clone()
-    }
-    pub(crate) fn revoke(&self) {
-        self.handle.0.revoked.store(true, Ordering::SeqCst);
-    }
-}
-impl Drop for ExecutionScope {
-    fn drop(&mut self) {
-        self.revoke();
-    }
-}
-
 impl ExecutionHandle {
     pub(crate) fn run(&self) -> &RunContext {
         &self.0.run
-    }
-    /// Attenuation only. The root scope owns revocation and active time.
-    pub(crate) fn child(&self, id: &str, tools: &BTreeSet<String>) -> anyhow::Result<Self> {
-        self.validate_run(self.run())?;
-        anyhow::ensure!(
-            self.run().kind == RunKind::Work
-                && tools
-                    .iter()
-                    .all(|n| self.role(n).is_some_and(WorkToolRole::delegatable)),
-            "invalid child tool grant"
-        );
-        anyhow::ensure!(
-            self.0
-                .resume_child
-                .as_deref()
-                .is_none_or(|expected| expected == id),
-            "recovery is restricted to the recorded child"
-        );
-        let mut run = self.run().clone();
-        run.parent_run_id = Some(run.run_id.clone());
-        run.run_id = id.into();
-        run.kind = RunKind::Subagent;
-        let inner = &self.0;
-        Ok(Self(Arc::new(ExecutionInner {
-            run,
-            resume_child: inner.resume_child.clone(),
-            root: inner.root.clone(),
-            input_digest: inner.input_digest.clone(),
-            scope: inner.scope,
-            features: inner.features.clone(),
-            commands: inner
-                .commands
-                .iter()
-                .filter(|(name, _)| tools.contains(*name))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-            authority: inner.authority.clone(),
-            revoked: inner.revoked.clone(),
-        })))
-    }
-    /// The lease an agent call one of this graph's nodes makes runs under:
-    /// this graph lease's grant, tools and commands, its root and its
-    /// recorded child, under the call's own `run` in the call's child
-    /// session. The call's model calls and tools so go through the Work's
-    /// authority as the graph's do. Only a graph lease derives one, and only
-    /// for a subagent run under the graph's own.
-    pub(crate) fn for_node_call(&self, run: RunContext) -> anyhow::Result<Self> {
-        self.validate_run(self.run())?;
-        anyhow::ensure!(
-            self.run().kind == RunKind::Subagent
-                && self.run().work.is_some()
-                && run.kind == RunKind::Subagent
-                && run.parent_run_id.as_deref() == Some(self.run().run_id.as_str()),
-            "a node call runs under the lease of its graph"
-        );
-        let mut inner = (*self.0).clone();
-        inner.run = run;
-        Ok(Self(Arc::new(inner)))
-    }
-    pub(crate) fn create_child(
-        &self,
-        store: &crate::runtime::graph::GraphStore,
-        run: crate::runtime::graph::GraphRun,
-        plan: crate::runtime::graph::model::PlanRevision,
-        event: crate::runtime::graph::model::RunEvent,
-    ) -> anyhow::Result<crate::runtime::graph::journal::Stored<crate::runtime::graph::GraphRun>> {
-        self.validate_run(self.run())?;
-        let owner = run
-            .work_owner
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing child provenance"))?;
-        anyhow::ensure!(
-            self.run().kind == RunKind::Subagent
-                && run.run_id == self.run().run_id
-                && owner.tools.iter().eq(self.0.commands.keys()),
-            "child lease does not match graph or tool grants"
-        );
-        self.0.authority.create_child(store, run, plan, event)
-    }
-    pub(crate) fn validate_root(&self, root: &RunContext) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            root == &self.0.root,
-            "tool belongs to another root execution"
-        );
-        Ok(())
     }
     pub(crate) fn scope(&self) -> FeatureScopeId {
         self.0.scope
@@ -351,15 +63,6 @@ impl ExecutionHandle {
     }
     pub(crate) fn permits_tool(&self, name: &str) -> bool {
         self.0.commands.contains_key(name)
-    }
-    pub(crate) fn for_node_tool(&self, name: &str) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            self.run().kind == RunKind::Subagent && self.permits_tool(name),
-            "node tool outside child grant"
-        );
-        let mut inner = (*self.0).clone();
-        inner.commands.retain(|n, _| n == name);
-        Ok(Self(Arc::new(inner)))
     }
     pub(crate) fn same_authority(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -382,14 +85,6 @@ impl ExecutionHandle {
         anyhow::ensure!(
             identity == self.0.run,
             "execution authority does not own this run"
-        );
-        Ok(())
-    }
-    pub(crate) fn validate_input(&self, input: &ExecutionInput) -> anyhow::Result<()> {
-        self.validate_identity(&input.run)?;
-        anyhow::ensure!(
-            input.digest()? == self.0.input_digest,
-            "execution input differs from the reserved manifest"
         );
         Ok(())
     }
@@ -434,7 +129,7 @@ impl ExecutionHandle {
         anyhow::ensure!(output_tokens > 0, "work model output must have a bound");
         let call = ModelCall {
             id,
-            run_id: self.0.root.run_id.clone(),
+            run_id: self.run().run_id.clone(),
             kind,
             estimated_input_tokens: input_tokens,
             max_output_tokens: output_tokens,
@@ -487,12 +182,6 @@ impl ExecutionHandle {
         }
         self.0.authority.admit_tool().await
     }
-    pub(crate) async fn inputs_delivered(&self, history: RecordPin) -> anyhow::Result<()> {
-        self.0.authority.inputs_delivered(history).await
-    }
-    pub(crate) async fn finish_active(&self, elapsed_ms: u64) -> anyhow::Result<()> {
-        self.0.authority.finish_active(elapsed_ms).await
-    }
 }
 
 /// A model call's durable reservation. Exactly one of `settle` (the request was sent;
@@ -510,5 +199,3 @@ impl ModelPermit {
         self.handle.0.authority.release_model(&self.id).await
     }
 }
-
-pub(crate) use crate::runtime::run::{ExecutionInput, ExecutionSource};

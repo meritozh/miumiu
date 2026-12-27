@@ -30,9 +30,6 @@ pub struct RunSnapshot {
     pub run_id: String,
     pub session: String,
     pub original: RecordPin,
-    /// Set only for a work run that received an authorized execution input.
-    pub goal: Option<RecordPin>,
-    pub constraints: Vec<RecordPin>,
     /// The confirmed checkpoint contains goal, constraints, progress and next_step.
     /// Its plan is an inference, never execution authority.
     pub checkpoint: Option<RecordPin>,
@@ -45,11 +42,7 @@ pub struct RunSnapshot {
 
 #[derive(Clone)]
 pub enum Boundary {
-    Start {
-        original: RecordPin,
-        goal: Option<RecordPin>,
-        constraints: Vec<RecordPin>,
-    },
+    Start(RecordPin),
     Checkpoint(RecordPin),
     Selection {
         original: RecordPin,
@@ -64,8 +57,6 @@ impl RunSnapshot {
     }
     pub fn pins(&self) -> Vec<RecordPin> {
         std::iter::once(&self.original)
-            .chain(self.goal.iter())
-            .chain(&self.constraints)
             .chain(self.checkpoint.iter())
             .chain(&self.selected_sources)
             .chain(self.recent.iter().map(|e| &e.pin))
@@ -78,8 +69,7 @@ impl RunSnapshot {
 
 /// A derived view of current task facts. Confirmed checkpoint text is read
 /// from its native revision on demand, subject to the same revocation checks
-/// as the pin manifest. A work mandate is independently authoritative and is
-/// never replaced by a checkpoint inference.
+/// as the pin manifest.
 #[derive(Serialize)]
 pub struct WorkingView {
     pub snapshot: RunSnapshot,

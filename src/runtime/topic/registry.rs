@@ -1,13 +1,13 @@
 //! Single owner of per-session topic state, item-to-topic index, active-cap
 //! auto-suspension/rehydration, and bounded Active Topics Board rendering.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use miumiu_contracts::session::{ConversationItemContent, ConversationTurnRecord};
-use miumiu_contracts::topic::{TopicAttention, TopicRecord, TopicRouteSource, TopicStatus};
-use miumiu_core::{TopicId, WorkId};
+use miumiu_contracts::topic::{TopicRecord, TopicRouteSource, TopicStatus};
+use miumiu_core::TopicId;
 use mmdb::context::RecordPin;
 use mmdb::{StateMutation, StateStore};
 use serde::{Deserialize, Serialize};
@@ -166,8 +166,6 @@ impl TopicRegistry {
                 status: TopicStatus::Active,
                 project_id: project_id.clone(),
                 workspace_root: workspace_root.clone(),
-                linked_works: Vec::new(),
-                pending_attention: None,
                 checkpoint_pin: None,
                 compacted_through_seq: 0,
                 last_turn_seq: state.turn_counter,
@@ -177,7 +175,7 @@ impl TopicRegistry {
             let focus_id = record.topic_id;
             state.focus_topic_id = Some(focus_id);
             state.topics.push(record.clone());
-            let mut suspended = enforce_active_policy(state, focus_id, None, now);
+            let mut suspended = enforce_active_policy(state, focus_id, now);
             suspended.push(record.clone());
             Ok((record, suspended, state.focus_topic_id))
         })?;
@@ -196,16 +194,6 @@ impl TopicRegistry {
         topic_id: TopicId,
         source: TopicRouteSource,
     ) -> Result<TopicRecord> {
-        self.touch_topic_with_active_works(session_id, topic_id, source, None)
-    }
-
-    pub fn touch_topic_with_active_works(
-        &self,
-        session_id: &str,
-        topic_id: TopicId,
-        source: TopicRouteSource,
-        active_works: Option<&HashSet<WorkId>>,
-    ) -> Result<TopicRecord> {
         let (updated, changed, focus_id) = self.mutate_session(session_id, |state| {
             let now = now_u64();
             state.turn_counter = state.turn_counter.saturating_add(1);
@@ -221,7 +209,7 @@ impl TopicRegistry {
             topic.updated_at_ts = now;
             let snapshot = topic.clone();
             state.focus_topic_id = Some(topic_id);
-            let mut changed = enforce_active_policy(state, topic_id, active_works, now);
+            let mut changed = enforce_active_policy(state, topic_id, now);
             changed.push(snapshot.clone());
             Ok((snapshot, changed, state.focus_topic_id))
         })?;
@@ -251,9 +239,6 @@ impl TopicRegistry {
             }
             if let Some(status) = patch.status {
                 topic.status = status;
-                if status == TopicStatus::Resolved {
-                    topic.pending_attention = None;
-                }
             }
             topic.revision = topic.revision.saturating_add(1);
             topic.updated_at_ts = now;
@@ -261,7 +246,7 @@ impl TopicRegistry {
             let mut changed = Vec::new();
             if snapshot.status == TopicStatus::Active {
                 let cap_anchor = state.focus_topic_id.unwrap_or(topic_id);
-                changed.extend(enforce_active_policy(state, cap_anchor, None, now));
+                changed.extend(enforce_active_policy(state, cap_anchor, now));
             }
             changed.push(snapshot.clone());
             Ok((snapshot, changed, state.focus_topic_id))
@@ -284,56 +269,6 @@ impl TopicRegistry {
             };
             topic.checkpoint_pin = Some(pin.clone());
             topic.compacted_through_seq = compacted_through_seq;
-            topic.revision = topic.revision.saturating_add(1);
-            topic.updated_at_ts = now;
-            Ok((topic.clone(), state.focus_topic_id))
-        })?;
-        self.emit_events(session_id, vec![updated.clone()], None, focus_id);
-        Ok(updated)
-    }
-
-    pub fn link_work(
-        &self,
-        session_id: &str,
-        topic_id: TopicId,
-        work_id: WorkId,
-    ) -> Result<TopicRecord> {
-        let (updated, focus_id) = self.mutate_session(session_id, |state| {
-            let now = now_u64();
-            let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
-                bail!("topic '{topic_id}' does not belong to session '{session_id}'");
-            };
-            if !topic.linked_works.contains(&work_id) {
-                topic.linked_works.push(work_id);
-                topic.revision = topic.revision.saturating_add(1);
-                topic.updated_at_ts = now;
-            }
-            Ok((topic.clone(), state.focus_topic_id))
-        })?;
-        self.emit_events(session_id, vec![updated.clone()], None, focus_id);
-        Ok(updated)
-    }
-
-    pub fn set_pending_attention(
-        &self,
-        session_id: &str,
-        topic_id: TopicId,
-        attention: Option<TopicAttention>,
-        status_override: Option<TopicStatus>,
-    ) -> Result<TopicRecord> {
-        let (updated, focus_id) = self.mutate_session(session_id, |state| {
-            let now = now_u64();
-            let Some(topic) = state.topics.iter_mut().find(|t| t.topic_id == topic_id) else {
-                bail!("topic '{topic_id}' does not belong to session '{session_id}'");
-            };
-            topic.pending_attention = attention.clone();
-            if let Some(status) = status_override {
-                topic.status = status;
-            } else if attention.is_some() {
-                topic.status = TopicStatus::WaitingUser;
-            } else if topic.status == TopicStatus::WaitingUser {
-                topic.status = TopicStatus::Active;
-            }
             topic.revision = topic.revision.saturating_add(1);
             topic.updated_at_ts = now;
             Ok((topic.clone(), state.focus_topic_id))
@@ -447,8 +382,6 @@ impl TopicRegistry {
                 status: TopicStatus::Active,
                 project_id: None,
                 workspace_root: None,
-                linked_works: Vec::new(),
-                pending_attention: None,
                 checkpoint_pin: None,
                 compacted_through_seq: 0,
                 last_turn_seq: seq,
@@ -477,8 +410,6 @@ impl TopicRegistry {
                         status,
                         project_id: src.project_id.clone(),
                         workspace_root: src.workspace_root.clone(),
-                        linked_works: Vec::new(),
-                        pending_attention: None,
                         checkpoint_pin: None,
                         compacted_through_seq: 0,
                         last_turn_seq: seq,
@@ -499,8 +430,6 @@ impl TopicRegistry {
                         status: TopicStatus::Active,
                         project_id: None,
                         workspace_root: None,
-                        linked_works: Vec::new(),
-                        pending_attention: None,
                         checkpoint_pin: None,
                         compacted_through_seq: 0,
                         last_turn_seq: seq,
@@ -580,20 +509,9 @@ impl TopicRegistry {
     }
 }
 
-fn is_protected(topic: &TopicRecord, focus_id: TopicId, active_works: Option<&HashSet<WorkId>>) -> bool {
-    if topic.topic_id == focus_id || topic.pending_attention.is_some() {
-        return true;
-    }
-    match active_works {
-        Some(active) => topic.linked_works.iter().any(|w| active.contains(w)),
-        None => !topic.linked_works.is_empty(),
-    }
-}
-
 fn enforce_active_policy(
     state: &mut PersistedSessionTopics,
     focus_id: TopicId,
-    active_works: Option<&HashSet<WorkId>>,
     now: u64,
 ) -> Vec<TopicRecord> {
     let mut suspended = Vec::new();
@@ -601,7 +519,7 @@ fn enforce_active_policy(
 
     // 1. Auto-suspend ordinary Active topics untouched for >= AUTO_SUSPEND_IDLE_TURNS turns.
     for topic in &mut state.topics {
-        if topic.status != TopicStatus::Active || is_protected(topic, focus_id, active_works) {
+        if topic.status != TopicStatus::Active || topic.topic_id == focus_id {
             continue;
         }
         if current_turn.saturating_sub(topic.last_turn_seq) >= AUTO_SUSPEND_IDLE_TURNS {
@@ -617,21 +535,11 @@ fn enforce_active_policy(
         .topics
         .iter()
         .enumerate()
-        .filter(|(_, t)| t.status == TopicStatus::Active && !is_protected(t, focus_id, active_works))
+        .filter(|(_, t)| t.status == TopicStatus::Active && t.topic_id != focus_id)
         .map(|(idx, t)| (idx, t.last_turn_seq))
         .collect();
 
-    // Count includes the focus topic itself when focus is unprotected-eligible (focus is Active
-    // without pending_attention or active work), so total ordinary active topics never exceed 8.
-    let focus_counts_toward_cap = state.topics.iter().any(|t| {
-        t.topic_id == focus_id
-            && t.status == TopicStatus::Active
-            && t.pending_attention.is_none()
-            && match active_works {
-                Some(active) => !t.linked_works.iter().any(|w| active.contains(w)),
-                None => t.linked_works.is_empty(),
-            }
-    });
+    let focus_counts_toward_cap = state.topics.iter().any(|t| t.topic_id == focus_id && t.status == TopicStatus::Active);
     let total_ordinary = ordinary_active_indices.len() + usize::from(focus_counts_toward_cap);
     if total_ordinary > MAX_ACTIVE_TOPICS {
         let excess = total_ordinary - MAX_ACTIVE_TOPICS;
@@ -653,7 +561,6 @@ fn enforce_active_policy(
 pub fn render_active_topics_board(
     topics: &[TopicRecord],
     focus_topic_id: TopicId,
-    presented_works: &HashMap<WorkId, String>,
     max_bytes: usize,
 ) -> Option<String> {
     let mut siblings: Vec<&TopicRecord> = topics
@@ -667,8 +574,8 @@ pub fn render_active_topics_board(
         return None;
     }
     siblings.sort_by(|a, b| {
-        let a_wait = a.status == TopicStatus::WaitingUser || a.pending_attention.is_some();
-        let b_wait = b.status == TopicStatus::WaitingUser || b.pending_attention.is_some();
+        let a_wait = a.status == TopicStatus::WaitingUser;
+        let b_wait = b.status == TopicStatus::WaitingUser;
         b_wait
             .cmp(&a_wait)
             .then_with(|| b.last_turn_seq.cmp(&a.last_turn_seq))
@@ -695,23 +602,6 @@ pub fn render_active_topics_board(
         );
         if let Some(project) = &topic.project_id {
             line.push_str(&format!(" project={}", sanitize_inline(project, 32)));
-        }
-        if !topic.linked_works.is_empty() {
-            let works: Vec<String> = topic
-                .linked_works
-                .iter()
-                .map(|wid| match presented_works.get(wid) {
-                    Some(ver) => format!("{wid}({ver})"),
-                    None => wid.to_string(),
-                })
-                .collect();
-            line.push_str(&format!(" works=[{}]", works.join(",")));
-        }
-        if let Some(att) = &topic.pending_attention {
-            line.push_str(&format!(
-                " pending=\"{}\"",
-                sanitize_inline(&att.prompt, 80)
-            ));
         }
         line.push('\n');
         if out.len() + line.len() > max_bytes {

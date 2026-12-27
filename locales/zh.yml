@@ -386,7 +386,6 @@ purge:
   blocked: "现在还不能清除："
   blocker:
     openTurn: "这个会话还有正在进行的回复，结束后再清除。"
-    work: "由这个会话授权的工作 %{id} 还没结束。"
     graphRun: "这个会话里的工作流 %{id} 还没结束。"
   confirm: "清除"
   confirmA11y: "确认清除会话"

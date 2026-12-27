@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::agent::core::Agent;
 use crate::agent::prompt::{PromptRequest, PromptRuntime};
 use crate::agent::types::{AgentConfig, AgentRunBudget};
-use crate::features::{FeatureScopeId, FeatureSnapshot};
+use crate::features::FeatureSnapshot;
 use crate::llm::router::LlmRouter;
 use crate::tools::registry::ToolRegistry;
 
@@ -45,65 +45,28 @@ impl AgentFactory {
         session_id: &str,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> Agent {
-        self.build_bound(
-            session_id,
-            self.tools.allocate_scope(),
-            feature_snapshot,
-            None,
-            self.run_budget.clone(),
-        )
+        self.build_bound(session_id, feature_snapshot, self.run_budget.clone())
     }
 
     /// An agent for an agent call's child session: `features`, under the
     /// call's `instructions` in place of the configured system prompt, its
     /// run budget the configured one within `cap`, what its parent has left.
-    /// A call one of a Work graph's nodes makes runs under `lease`, the
-    /// graph's lease re-identified for the call: its tools and model calls
-    /// are the Work's, and the Work's authority keeps its budget, so only
-    /// `cap` bounds it beyond that.
     pub(crate) fn build_child(
         &self,
         session_id: &str,
         features: Arc<FeatureSnapshot>,
         instructions: String,
         cap: &AgentRunBudget,
-        lease: Option<crate::runtime::execution::ExecutionHandle>,
     ) -> Agent {
-        let (scope, budget) = match &lease {
-            Some(lease) => (lease.scope(), cap.clone()),
-            None => (self.tools.allocate_scope(), self.run_budget.within(cap)),
-        };
-        let mut agent = self.build_bound(session_id, scope, features, lease, budget);
+        let mut agent = self.build_bound(session_id, features, self.run_budget.within(cap));
         agent.set_system_prompt(instructions);
-        agent
-    }
-
-    pub(crate) fn build_for_execution(
-        &self,
-        session_id: &str,
-        scope: &crate::runtime::execution::ExecutionScope,
-    ) -> Agent {
-        let handle = scope.handle();
-        // The round's lease keeps its budget.
-        let mut agent = self.build_bound(
-            session_id,
-            handle.scope(),
-            handle.features().clone(),
-            Some(handle),
-            AgentRunBudget::default(),
-        );
-        if let Some(prompt) = scope.prompt() {
-            agent.set_system_prompt(prompt);
-        }
         agent
     }
 
     fn build_bound(
         &self,
         session_id: &str,
-        feature_scope: FeatureScopeId,
         feature_snapshot: Arc<FeatureSnapshot>,
-        execution: Option<crate::runtime::execution::ExecutionHandle>,
         run_budget: AgentRunBudget,
     ) -> Agent {
         let prompt = self.prompts.render(
@@ -119,9 +82,9 @@ impl AgentFactory {
             AgentConfig {
                 system_prompt: prompt.system,
                 run_budget,
-                feature_scope,
+                feature_scope: self.tools.allocate_scope(),
                 feature_snapshot,
-                execution,
+                execution: None,
                 workspace_policy: Some(self.workspace_policy.clone()),
             },
         )

@@ -72,62 +72,6 @@ fn ended_status(status: RunStatus) -> Option<ConversationStatus> {
 pub(super) const UNPAIRED_CALL: &str =
     "the turn ended before this call recorded its result; reconcile the existing effect before retrying";
 
-/// One tool call of a turn: who was called, and how it ended once it has a result.
-#[cfg(feature = "feature-work")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallReceipt {
-    pub id: String,
-    pub name: String,
-    /// `None` while the call has no result.
-    pub outcome: Option<crate::tools::types::ToolOutcome>,
-}
-
-/// The tool calls recorded in the turn of `run` in `session`, in call identity
-/// order, read from the turn's call index alone.
-#[cfg(feature = "feature-work")]
-pub(crate) fn turn_receipts(store: &ContextStore<'_>, session: &str, run: &str) -> anyhow::Result<Vec<CallReceipt>> {
-    turn_calls(store, session, run)?
-        .into_iter()
-        .map(|call| {
-            let Some(HistoryEntry { kind: HistoryKind::ToolCall { tool_name, .. }, .. }) = call.call.history else {
-                anyhow::bail!("a turn's call index references a record that is not a tool call");
-            };
-            let outcome = match call.result.and_then(|result| result.history) {
-                None => None,
-                Some(HistoryEntry { kind: HistoryKind::ToolResult { outcome, .. }, .. }) => {
-                    Some(super::recovery::runtime_outcome(outcome))
-                }
-                Some(_) => anyhow::bail!("a call's result index references a record that is not a tool result"),
-            };
-            Ok(CallReceipt { id: call.call_id, name: tool_name, outcome })
-        })
-        .collect()
-}
-
-/// The arguments the call `call_id` of the turn of `run` in `session` was
-/// made with, as the turn records the call's start; none when the turn
-/// records no such call, or its record cannot be read whole: it or a source
-/// of it was withdrawn, its session's content is gone, or its sources are
-/// past what a read may check.
-#[cfg(feature = "feature-work")]
-pub(crate) fn turn_call_arguments(store: &ContextStore<'_>, session: &str, run: &str, call_id: &str) -> anyhow::Result<Option<Value>> {
-    let Some(call) = turn_calls(store, session, run)?.into_iter().find(|call| call.call_id == call_id) else {
-        return Ok(None);
-    };
-    let page = match store.read_payload(&call.call.pin, 0, mmdb::context::MAX_RECORD_BYTES) {
-        Ok(page) => page,
-        Err(ContextError::Unavailable(_) | ContextError::Expired(_) | ContextError::BudgetExceeded) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if page.next_offset.is_some() {
-        return Ok(None);
-    }
-    Ok(match serde_json::from_slice(&page.bytes) {
-        Ok(crate::agent::types::AgentEvent::ToolStart { arguments, .. }) => Some(arguments),
-        _ => None,
-    })
-}
-
 fn turn_calls(store: &ContextStore<'_>, session: &str, run: &str) -> ContextResult<Vec<TurnCall>> {
     let mut calls = Vec::new();
     let mut after: Option<String> = None;

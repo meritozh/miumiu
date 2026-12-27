@@ -24,7 +24,9 @@ pub(crate) fn open_state_store(path: impl AsRef<Path>) -> anyhow::Result<StateSt
 }
 
 const NS_CHAT_SESSIONS: &str = "runtime.chat_sessions";
-const NS_WORK_SESSIONS: &str = "runtime.work_sessions";
+// A null value reserves a chat session. A ChildOf value reserves a
+// delegated session in the same compare-and-swap namespace.
+const NS_SESSION_OWNERS: &str = "runtime.session_owners";
 const NS_RUNS: &str = "runtime.runs";
 const NS_PROJECTS: &str = "runtime.projects";
 
@@ -63,14 +65,9 @@ pub struct RuntimeStore {
     context: Arc<std::sync::RwLock<std::sync::Weak<crate::runtime::context::ContextCoordinator>>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "purpose", rename_all = "snake_case")]
-pub(crate) enum InternalSessionPurpose {
-    WorkContent { work_id: miumiu_core::WorkId },
-    WorkIntake,
-    /// The session of one agent call: a child session.
-    Child(ChildOf),
-}
+#[derive(Debug, thiserror::Error)]
+#[error("a child session cannot be used as a chat session")]
+pub(crate) struct ChildSession;
 
 /// The agent call a child session runs: the call `call_key` of the run
 /// `parent_run`, which runs in `parent_session`.
@@ -87,13 +84,6 @@ const NS_CHILD_SESSIONS: &str = "runtime.child_sessions_v1";
 /// How deep a chain of child sessions goes at most; a child call cannot
 /// delegate, so a chain is one deep today.
 const MAX_CHILD_DEPTH: usize = 16;
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum SessionOwner {
-    Work(miumiu_core::WorkId),
-    Internal(InternalSessionPurpose),
-}
 
 impl RuntimeStore {
     pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Self> {
@@ -135,19 +125,6 @@ impl RuntimeStore {
         Ok(())
     }
 
-    pub(crate) fn work_session_owner(&self, session_id: &str) -> anyhow::Result<Option<miumiu_core::WorkId>> {
-        Ok(self
-            .state
-            .get(NS_WORK_SESSIONS, session_id)?
-            .map(|e| serde_json::from_value::<Option<SessionOwner>>(e.value))
-            .transpose()?
-            .flatten()
-            .and_then(|owner| match owner {
-                SessionOwner::Work(id) => Some(id),
-                SessionOwner::Internal(_) => None,
-            }))
-    }
-
     /// The session the owner answers `session_id`'s requests in: the top of
     /// its chain of child sessions, the session itself when it is no child.
     /// A link that cannot be read ends the chain there, so the request is
@@ -169,16 +146,10 @@ impl RuntimeStore {
 
     /// The agent call `session_id` runs, when it is a child session.
     pub(crate) fn child_of(&self, session_id: &str) -> anyhow::Result<Option<ChildOf>> {
-        Ok(self
-            .state
-            .get(NS_WORK_SESSIONS, session_id)?
-            .map(|e| serde_json::from_value::<Option<SessionOwner>>(e.value))
-            .transpose()?
-            .flatten()
-            .and_then(|owner| match owner {
-                SessionOwner::Internal(InternalSessionPurpose::Child(child)) => Some(child),
-                SessionOwner::Work(_) | SessionOwner::Internal(_) => None,
-            }))
+        let Some(entry) = self.state.get(NS_SESSION_OWNERS, session_id)? else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(entry.value)?)
     }
 
     /// The child session of the call `call_key` of `parent_run`, which runs in
@@ -193,11 +164,11 @@ impl RuntimeStore {
         call_key: &str,
     ) -> anyhow::Result<miumiu_contracts::harness::ChildCall> {
         let child = miumiu_contracts::harness::ChildCall::of(parent_run, call_key);
-        let owner = serde_json::to_value(InternalSessionPurpose::Child(ChildOf {
+        let owner = serde_json::to_value(ChildOf {
             parent_session: parent_session.into(),
             parent_run: parent_run.into(),
             call_key: call_key.into(),
-        }))?;
+        })?;
         let owned = |entry: Option<mmdb::StateEntry>| -> anyhow::Result<bool> {
             match entry {
                 Some(entry) if entry.value == owner => Ok(true),
@@ -205,7 +176,7 @@ impl RuntimeStore {
                 None => Ok(false),
             }
         };
-        if owned(self.state.get(NS_WORK_SESSIONS, &child.session)?)? {
+        if owned(self.state.get(NS_SESSION_OWNERS, &child.session)?)? {
             return Ok(child);
         }
         let put = |namespace: &str, key: String, value: Value| {
@@ -215,13 +186,13 @@ impl RuntimeStore {
             )
         };
         let writes = vec![
-            put(NS_WORK_SESSIONS, child.session.clone(), owner.clone()),
+            put(NS_SESSION_OWNERS, child.session.clone(), owner.clone()),
             put(NS_CHILD_SESSIONS, format!("{parent_session}/{}", child.session), Value::String(parent_session.into())),
         ];
         match self.state.apply_namespaced(writes) {
             Ok(()) => self.state.confirm_durable()?,
             Err(mmdb::core::Error::StateRevisionConflict { .. }) => {
-                anyhow::ensure!(owned(self.state.get(NS_WORK_SESSIONS, &child.session)?)?, "session ownership changed");
+                anyhow::ensure!(owned(self.state.get(NS_SESSION_OWNERS, &child.session)?)?, "session ownership changed");
             }
             Err(error) => return Err(error.into()),
         }
@@ -260,99 +231,31 @@ impl RuntimeStore {
     }
 
     pub(crate) fn is_chat_session(&self, session_id: &str) -> anyhow::Result<bool> {
-        Ok(self.state.get(NS_WORK_SESSIONS, session_id)?.is_none_or(|e| e.value.is_null()))
+        Ok(self.state.get(NS_SESSION_OWNERS, session_id)?.is_none_or(|e| e.value.is_null()))
     }
 
     pub(crate) fn assert_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
-        anyhow::ensure!(self.is_chat_session(session_id)?, "session is owned by persistent work");
+        anyhow::ensure!(self.is_chat_session(session_id)?, ChildSession);
         Ok(())
     }
 
     pub(crate) fn claim_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
-        self.claim_work_session_owner(session_id, Value::Null, false)
-    }
-
-    pub(crate) fn claim_internal_session(
-        &self,
-        session_id: &str,
-        purpose: InternalSessionPurpose,
-    ) -> anyhow::Result<()> {
-        self.claim_work_session_owner(session_id, serde_json::to_value(&purpose)?, true)
-    }
-
-    fn claim_work_session_owner(
-        &self,
-        session_id: &str,
-        expected_value: Value,
-        forbid_existing_chat: bool,
-    ) -> anyhow::Result<()> {
-        if let Some(entry) = self.state.get(NS_WORK_SESSIONS, session_id)? {
-            anyhow::ensure!(entry.value == expected_value, "session already has another owner");
+        if let Some(entry) = self.state.get(NS_SESSION_OWNERS, session_id)? {
+            anyhow::ensure!(entry.value.is_null(), ChildSession);
         } else {
-            if forbid_existing_chat {
-                anyhow::ensure!(
-                    self.state.get(NS_CHAT_SESSIONS, session_id)?.is_none(),
-                    "session already belongs to chat"
-                );
-            }
-            match self.state.apply(
-                NS_WORK_SESSIONS,
-                vec![StateMutation::Put {
-                    key: session_id.as_bytes().to_vec(),
-                    value: expected_value.clone(),
-                    expected_revision: Some(0),
-                }],
-            ) {
+            let write = StateMutation::Put {
+                key: session_id.as_bytes().to_vec(),
+                value: Value::Null,
+                expected_revision: Some(0),
+            };
+            match self.state.apply(NS_SESSION_OWNERS, vec![write]) {
                 Ok(()) => {}
-                Err(mmdb::core::Error::StateRevisionConflict { .. }) => anyhow::ensure!(
-                    self.state.get(NS_WORK_SESSIONS, session_id)?.is_some_and(|e| e.value == expected_value),
-                    "session ownership changed"
-                ),
-                Err(e) => return Err(e.into()),
+                Err(mmdb::core::Error::StateRevisionConflict { .. }) => self.assert_chat_session(session_id)?,
+                Err(error) => return Err(error.into()),
             }
         }
         self.state.confirm_durable()?;
         Ok(())
-    }
-
-    pub(crate) fn internal_session(&self, purpose: InternalSessionPurpose) -> anyhow::Result<String> {
-        const NS: &str = "runtime.internal_sessions_v1";
-        let key = serde_json::to_string(&purpose)?;
-        for _ in 0..8 {
-            if let Some(entry) = self.state.get(NS, &key)? {
-                let session: String = serde_json::from_value(entry.value)?;
-                self.claim_internal_session(&session, purpose.clone())?;
-                return Ok(session);
-            }
-            let session = format!("internal-{}", uuid::Uuid::new_v4());
-            let writes = vec![
-                NamespacedStateMutation::new(
-                    NS_WORK_SESSIONS,
-                    StateMutation::Put {
-                        key: session.as_bytes().to_vec(),
-                        value: serde_json::to_value(&purpose)?,
-                        expected_revision: Some(0),
-                    },
-                ),
-                NamespacedStateMutation::new(
-                    NS,
-                    StateMutation::Put {
-                        key: key.as_bytes().to_vec(),
-                        value: serde_json::to_value(&session)?,
-                        expected_revision: Some(0),
-                    },
-                ),
-            ];
-            match self.state.apply_namespaced(writes) {
-                Ok(()) => {
-                    self.state.confirm_durable()?;
-                    return Ok(session);
-                }
-                Err(mmdb::core::Error::StateRevisionConflict { .. }) => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        anyhow::bail!("internal session allocation is busy")
     }
 
     /// Creates the chat session record when it is missing; an existing record is left as is.
@@ -967,7 +870,7 @@ mod tests {
     use crate::runtime::run::{RunContext, RunKind};
     use miumiu_contracts::model::ModelMessage;
 
-    use super::RuntimeStore;
+    use super::{ChildSession, RuntimeStore};
 
     /// A runtime store with the history it reads conversations from.
     fn open_with_history(dir: &Path) -> (Arc<RuntimeStore>, Arc<ContextCoordinator>) {
@@ -1017,6 +920,26 @@ mod tests {
 
         assert!(store.delete_project(&created.id).await.unwrap() && store.list_projects().await.unwrap().is_empty());
         assert_eq!(store.get_chat_session_summary("sess-proj-1").await.unwrap().unwrap().project_id, None);
+    }
+
+    #[test]
+    fn chat_and_child_sessions_cannot_take_each_others_ids_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("runtime");
+        let store = RuntimeStore::open(&path).unwrap();
+        let child = store.child_session("parent", "run", "first").unwrap();
+        let chat = miumiu_contracts::harness::ChildCall::of("run", "second").session;
+        store.claim_chat_session(&chat).unwrap();
+        drop(store);
+
+        let store = RuntimeStore::open(&path).unwrap();
+        assert_eq!(store.child_session("parent", "run", "first").unwrap(), child);
+        assert_eq!(store.root_session(&child.session), "parent");
+        assert!(store.claim_chat_session(&child.session).unwrap_err().is::<ChildSession>());
+        assert!(store.child_session("parent", "run", "second").is_err());
+        assert_eq!(store.child_sessions_under("parent").unwrap(), [child.session]);
+        store.claim_chat_session(&chat).unwrap();
+        assert!(store.child_of(&chat).unwrap().is_none());
     }
 
     /// The child sessions under a session come at any depth, the deepest

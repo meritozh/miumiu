@@ -17,14 +17,11 @@ pub(crate) struct UserTurnHandle {
     aborted: Arc<AtomicBool>,
     coordinator: Weak<ContextCoordinator>,
     scope: FeatureScopeId,
-    features: crate::features::FeatureSnapshot,
     run: RunContext,
     message_id: String,
     original: RecordPin,
-    text: Arc<str>,
     epoch: u64,
     dialogue_revision: u64,
-    presentation_boundary: u64,
 }
 
 impl std::fmt::Debug for UserTurnHandle {
@@ -42,7 +39,7 @@ impl ContextTurn {
         receipt: &HumanInputReceipt,
         scope: FeatureScopeId,
         aborted: Arc<AtomicBool>,
-        features: crate::features::FeatureSnapshot,
+        features: &crate::features::FeatureSnapshot,
     ) -> anyhow::Result<Arc<HumanTurnLease>> {
         receipt.validate(&self.coordinator.state, &self.run)?;
         anyhow::ensure!(
@@ -55,14 +52,11 @@ impl ContextTurn {
             aborted,
             coordinator: Arc::downgrade(&self.coordinator),
             scope,
-            features,
             run: self.run.clone(),
             message_id: receipt.message_id().into(),
             original: self.user.pin.clone(),
-            text: crate::llm::types::content_parts_text(&self.user_parts).into(),
             epoch: self.window_epoch.load(Ordering::SeqCst),
             dialogue_revision: self.coordinator.dialogue_revision(&self.run.session_id)?,
-            presentation_boundary: self.user.history_sequence.unwrap_or(0).saturating_sub(1),
         };
         self.user_turn
             .set(handle)
@@ -104,14 +98,7 @@ impl UserTurnHandle {
         Ok(())
     }
 
-    pub(crate) fn scope(&self) -> FeatureScopeId { self.scope }
-    pub(crate) fn features(&self) -> &crate::features::FeatureSnapshot { &self.features }
     pub(crate) fn session_id(&self) -> &str { &self.run.session_id }
     pub(crate) fn message_id(&self) -> &str { &self.message_id }
     pub(crate) fn run(&self) -> &RunContext { &self.run }
-    pub(crate) fn original(&self) -> &RecordPin { &self.original }
-    pub(crate) fn text(&self) -> &str { &self.text }
-    pub(crate) fn dialogue_revision(&self) -> u64 { self.dialogue_revision }
-    pub(crate) fn epoch(&self) -> u64 { self.epoch }
-    pub(crate) fn presentation_boundary(&self) -> u64 { self.presentation_boundary }
 }

@@ -337,17 +337,12 @@ impl AttemptCoordinator {
                     .any(|p| !matches!(p, ChatContentPart::Text { .. }))
                     .then_some("unsupported input kind")
             });
-            // Only a model meter keeps a token or call limit; a deadline and a
-            // round's active time stop any driver through `should_stop`.
-            let hard_budget = limits.map_or(self.registry.hard_chat_budget, |l| {
-                l.budget.max_tokens.is_some() || l.budget.max_model_calls.is_some()
-            });
-            let inherited = prior.as_ref().map(|a| AttemptScope::after(self, a)).transpose()?;
+            let inherited = prior.as_ref().map(|a| AttemptScope::after(self.ledger(), a));
             if let Some(grant) = &inherited {
                 super::routing::ask_within(&mut req.selection, &grant.mode);
             }
             let agent_budget = req.agent.run_budget();
-            let hard_budget = hard_budget
+            let hard_budget = self.registry.hard_chat_budget
                 || inherited.as_ref().is_some_and(|g| g.hard())
                 || agent_budget.max_total_tokens.is_some()
                 || agent_budget.max_model_iterations.is_some();
@@ -380,14 +375,7 @@ impl AttemptCoordinator {
             };
             let driver = self.registry.drivers.for_profile(id);
             let traits = *driver.traits();
-            let mut scope = match inherited {
-                Some(scope) => scope,
-                None => {
-                    let budget = limits.map(|l| l.budget.clone()).unwrap_or_default();
-                    let baseline = self.round_meter(req.run.work, &budget)?.map(|m| m.settled);
-                    AttemptScope::initial_grant(&req, &decision, baseline, exclusion)
-                }
-            };
+            let mut scope = inherited.unwrap_or_else(|| AttemptScope::initial_grant(&req, &decision, exclusion));
             let selected = self.admit_candidate(
                 &decision,
                 prior.as_ref(),
@@ -410,7 +398,7 @@ impl AttemptCoordinator {
                 (DriverInputKind::DisclosedText, Some(round)) => (
                     Package {
                         epoch: req.context.coordinator.availability_epoch().await?,
-                        sources: round.input.guard_sources(),
+                        sources: round.guard_sources.clone(),
                         prompt: round.owner.disclose().await?,
                     },
                     None,

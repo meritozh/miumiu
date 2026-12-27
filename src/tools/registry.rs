@@ -122,54 +122,6 @@ impl ToolSetSnapshot {
     pub(crate) fn retain(&mut self, keep: impl Fn(&Tool) -> bool) {
         Arc::make_mut(&mut self.tools).retain(|_, entry| keep(&entry.tool));
     }
-    /// Narrow an existing Work source grant while retaining its feature,
-    /// effect classification, and per-invocation execution authority.
-    pub(crate) fn pin_work_read(mut self, source: Tool) -> anyhow::Result<Self> {
-        use crate::tools::types::WorkToolRole;
-        anyhow::ensure!(
-            self.execution.is_some(),
-            "pinned Work requires an owning execution"
-        );
-        let tools = Arc::make_mut(&mut self.tools);
-        tools.retain(|name, _| {
-            matches!(
-                name.as_str(),
-                "read_file"
-                    | "context"
-                    | "work_save_artifact"
-                    | "work_report"
-                    | "work_request_input"
-            )
-        });
-        let read = tools
-            .get_mut("read_file")
-            .ok_or_else(|| anyhow::anyhow!("Work has no filesystem source grant"))?;
-        anyhow::ensure!(
-            source.name == read.tool.name
-                && read.tool.feature == source.feature
-                && read.tool.effect.work_role == Some(WorkToolRole::Source),
-            "Work source grant mismatch"
-        );
-        read.tool.handler = source.handler;
-        read.tool.description = source.description;
-        read.tool.input_schema = source.input_schema;
-        Ok(self)
-    }
-    pub(crate) fn for_child(
-        &self,
-        child: crate::runtime::execution::ExecutionHandle,
-    ) -> anyhow::Result<Self> {
-        let root = self
-            .execution
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing root authority"))?;
-        child.validate_root(root.run())?;
-        let mut snapshot = self.clone();
-        Arc::make_mut(&mut snapshot.tools).retain(|name, _| child.permits_tool(name));
-        snapshot.execution = Some(child);
-        snapshot.user_turn = None;
-        Ok(snapshot)
-    }
     pub(crate) fn replace_if_present(&mut self, tool: Tool) {
         let tools = Arc::make_mut(&mut self.tools);
         if let Some(entry) = tools.get_mut(&tool.name) {
@@ -179,14 +131,6 @@ impl ToolSetSnapshot {
         }
     }
 
-    pub(crate) fn for_graph_tool(&self, name: &str) -> anyhow::Result<Self> {
-        let mut snapshot = self.clone();
-        if let Some(execution) = &self.execution {
-            snapshot.execution = Some(execution.for_node_tool(name)?);
-            Arc::make_mut(&mut snapshot.tools).retain(|n, _| n == name);
-        }
-        Ok(snapshot)
-    }
     pub fn scope(&self) -> FeatureScopeId {
         self.scope
     }
@@ -273,9 +217,7 @@ impl ToolSetSnapshot {
         if let Err(error) = admission {
             return ToolResult::rejected(error.to_string());
         }
-        if context.stopped()
-            || crate::runtime::blocking::Attempt::current().is_some_and(|a| a.stop.is_cancelled())
-        {
+        if context.stopped() {
             return ToolResult::rejected("attempt cancelled before dispatch");
         }
         let context = context.clone().with_tool_snapshot(self.clone());

@@ -147,11 +147,6 @@ pub struct AttemptScope {
     pub explicit_workspace: bool,
     pub work_root: Option<PathBuf>,
     pub work_mutation: bool,
-    /// The spend limits of the round the attempt runs for.
-    pub owner_budget: miumiu_contracts::work::WorkBudget,
-    /// What the attempt's round had spent when the attempt was dispatched,
-    /// as its owner metered it.
-    pub owner_meter_at_dispatch: Option<Spend>,
     pub external_exclusion: Option<String>,
     pub disclose_history: bool,
     pub disclose_standing_orders: bool,
@@ -1594,12 +1589,6 @@ impl AttemptLedger {
         bounded_id(id)?;
         bounded_id(digest)?;
         self.transaction(&key.run_id, None, |tx| Self::start_action(tx, key, id, digest, child))
-    }
-
-    /// Whether the attempt `key` recorded the intent of its action `id`:
-    /// the effect passed its gate and may have run.
-    pub(crate) fn action_intended(&self, key: &AttemptKey, id: &str) -> Result<bool> {
-        Ok(self.state.get(NS, &action_key(key, id))?.is_some())
     }
 
     /// The agent call the action `id` of `key` makes, as its intent recorded

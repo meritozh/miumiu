@@ -1,4 +1,4 @@
-//! Session topic records, attention state, and inbound routing decisions.
+//! Session topic records and inbound routing decisions.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,17 +11,6 @@ pub enum TopicStatus {
     Resolved,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TopicAttention {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work_id: Option<miumiu_core::WorkId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attention_version: Option<crate::work::AttentionVersion>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery_version: Option<u64>,
-    pub prompt: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,10 +24,6 @@ pub struct TopicRecord {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_root: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub linked_works: Vec<miumiu_core::WorkId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_attention: Option<TopicAttention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_pin: Option<mmdb::context::RecordPin>,
     #[serde(default)]

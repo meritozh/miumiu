@@ -211,8 +211,6 @@ pub struct HarnessRunView {
     pub completed_effects: u64,
     #[serde(default)]
     pub recent_effects: Vec<EffectReceipt>,
-    #[serde(default)]
-    pub work_report_applicable: Option<bool>,
     pub approvals: Vec<Approval>,
     pub pending_actions: Vec<String>,
     pub artifacts: Vec<ArtifactRef>,
@@ -261,7 +259,6 @@ impl HarnessRunView {
             result.usage = a.report.and_then(|r| r.usage);
             result.completed_effects = a.completed_effects;
             result.recent_effects = a.recent_effects;
-            result.work_report_applicable = a.work_report_applicable;
             result.approvals = a.approvals;
             result.pending_actions = a.pending_actions;
             result.artifacts = a.artifacts;

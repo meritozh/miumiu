@@ -74,7 +74,6 @@ impl ToolHandler for DelegateToolHandler {
             workspace: attempt.attempt.grant.workspace.clone(),
             budget,
             stop: attempt.attempt.stop.clone(),
-            round: None,
         };
         let call = AgentCall {
             session: CallSession::Child(ChildRequest {
@@ -90,7 +89,6 @@ impl ToolHandler for DelegateToolHandler {
                 ..Default::default()
             },
             task: vec![ChatContentPart::text(input.task)],
-            round: None,
         };
         let outcome = match self.calls.call(call).await {
             Ok(outcome) => outcome,

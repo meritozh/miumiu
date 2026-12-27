@@ -1,13 +1,12 @@
 //! Ports to the task that owns a round of attempts (today: a Work round). The
 //! harness owns these interfaces; the owning task implements them, and the
 //! composition root hands the implementations in.
-use super::ledger::{AttemptLedger, AttemptRecord, AttemptReport, Spend};
+use super::ledger::{AttemptLedger, AttemptRecord, AttemptReport};
 use crate::{
-    runtime::execution::{ExecutionHandle, ExecutionInput},
+    runtime::execution::ExecutionHandle,
     tools::{pinned_checkout::Checkout, registry::ToolSetSnapshot},
 };
 use anyhow::Result;
-use miumiu_contracts::work::WorkBudget;
 use miumiu_core::WorkBinding;
 use mmdb::{NamespacedStateMutation, StateStore};
 use serde::{Deserialize, Serialize};
@@ -21,7 +20,9 @@ use std::{
 /// tells when the round was stopped.
 pub(crate) struct Round<'a> {
     pub owner: &'a dyn RoundOwner,
-    pub input: &'a ExecutionInput,
+    pub guard_sources: Vec<mmdb::context::RecordPin>,
+    pub spec_revision: u64,
+    pub control_revision: u64,
     pub lease: ExecutionHandle,
 }
 
@@ -40,9 +41,6 @@ pub(crate) struct RoundStep {
 /// admitted.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoundLimits {
-    /// The round's spend limits; a driver that cannot enforce a set one is
-    /// not a candidate.
-    pub budget: WorkBudget,
     /// The directory the round authorizes its attempts to work in.
     pub root: Option<PathBuf>,
     /// Why no external driver may run the round, when none may.
@@ -60,21 +58,6 @@ pub(crate) struct RoundLimits {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct OwnerReport(pub(crate) serde_json::Value);
-
-/// What a round has spent so far, as its owner meters it.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RoundMeter {
-    /// What the round's settled model calls used, its graph nodes,
-    /// checkpoints and children included.
-    pub settled: Spend,
-    /// Whether one of the round's model calls is still in flight, so
-    /// `settled` lacks its tokens.
-    pub in_flight: bool,
-    /// Whether the round can spend no more under the budget asked about: it
-    /// spent that budget, or what it spent is unresolved. The open segment of
-    /// the run that asks does not count.
-    pub exhausted: bool,
-}
 
 /// The task that owns a round, asked while one of the round's attempts runs
 /// or settles.
@@ -119,15 +102,9 @@ pub(crate) trait RoundGuards: Send + Sync {
     ) -> Result<(Vec<NamespacedStateMutation>, bool)>;
 }
 
-/// Asked without a live request: when a handoff measures what a round has
-/// spent, when a restart recovers one of its attempts, and when a
-/// reconciliation decides one. The owner binds it to the coordinator in
-/// `restore`, before its rounds start.
+/// Recovers and reconciles attempts without a live request.
 #[async_trait::async_trait]
 pub(crate) trait Rounds: Send + Sync {
-    /// What the round has spent so far, and whether it is `exhausted` under
-    /// `budget`.
-    fn meter(&self, round: WorkBinding, budget: &WorkBudget) -> Result<RoundMeter>;
     /// The owner of the round `attempt` ran for, rebuilt from the round's
     /// durable input, so an answer recovered after a restart settles the way
     /// a live one does.

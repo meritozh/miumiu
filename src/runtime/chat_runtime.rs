@@ -21,7 +21,6 @@ use crate::runtime::conversation::{
     AttachmentRef, ConversationEvent, ConversationItemContent, ConversationStatus,
     ConversationTurnRecord,
 };
-use crate::runtime::graph::{GraphEngine, GraphRun, GraphRunStatus};
 use crate::runtime::metrics::Metrics;
 use crate::runtime::run::{RunContext, RunEngine, RunKind};
 use crate::runtime::store::RuntimeStore;
@@ -38,10 +37,9 @@ struct ActiveTurn {
 pub struct SessionAgent {
     /// The runtime that built this session. Its turns run their agent calls
     /// through it, and it owns the store, context, topics, topic router, run
-    /// engine, metrics and Work intake the session uses; the session holds
-    /// none of them. Weak, because the runtime's pool holds the session.
+    /// engine and metrics. The reference is weak because the runtime's pool
+    /// holds the session.
     runtime: Weak<SessionRuntime>,
-    pub(super) execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
     pub(super) session_id: String,
     pub agent: Arc<Agent>,
     pub(super) conversation_tx: broadcast::Sender<ConversationEvent>,
@@ -75,8 +73,6 @@ pub struct SessionRuntime {
     pub(super) run_engine: Arc<RunEngine>,
     pub(super) prompts: Arc<PromptRuntime>,
     pub(super) metrics: Arc<Metrics>,
-    #[cfg(feature = "feature-work")]
-    pub(super) work_intake: Arc<std::sync::OnceLock<Arc<crate::work::intake::WorkIntake>>>,
     sessions: crate::runtime::session_pool::SessionPool,
     /// Held while the default session is chosen, so one fresh id replaces an ended one.
     default_choice: Mutex<()>,
@@ -124,8 +120,6 @@ impl SessionRuntime {
             run_engine,
             prompts,
             metrics,
-            #[cfg(feature = "feature-work")]
-            work_intake: Arc::new(std::sync::OnceLock::new()),
             sessions: crate::runtime::session_pool::SessionPool::new(max_sessions),
             default_choice: Mutex::new(()),
             turn_slots: Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_TURNS)),
@@ -142,18 +136,6 @@ impl SessionRuntime {
     /// once.
     pub(crate) fn turn_slot_free(&self) -> bool {
         self.turn_slots.available_permits() > 0
-    }
-
-    #[cfg(feature = "feature-work")]
-    pub(crate) fn attach_work_intake(&self, intake: Arc<crate::work::intake::WorkIntake>) {
-        let _ = self.work_intake.set(intake);
-    }
-
-    /// The coordinator its sessions' turns run through, for tests that control
-    /// an attempt the way the daemon's harness API does.
-    #[cfg(all(test, feature = "feature-work"))]
-    pub(crate) fn harness(&self) -> &Arc<crate::harness::AttemptCoordinator> {
-        &self.harness
     }
 
     /// The feature profile chat sessions run with.
@@ -195,7 +177,6 @@ impl SessionRuntime {
         self.sessions
             .open(id, || async {
                 let session = Arc::new(self.session_agent(
-                    None,
                     id,
                     Arc::new(self.builder.build(id)),
                     self.builder.default_features().clone(),
@@ -205,68 +186,6 @@ impl SessionRuntime {
                 Ok(session)
             })
             .await
-    }
-
-    pub(crate) async fn drain_execution_storage(&self) {
-        self.context.drain_storage_jobs().await;
-    }
-
-    #[cfg(feature = "feature-work")]
-    pub(crate) fn context(&self) -> &Arc<ContextCoordinator> {
-        &self.context
-    }
-
-    #[cfg(feature = "feature-work")]
-pub(crate) async fn run_work(
-        &self,
-        start: crate::work::execution::WorkExecutionStart,
-    ) -> anyhow::Result<crate::runtime::run::RunRecord> {
-        let crate::work::execution::WorkExecutionStart {
-            review,
-            run,
-            input,
-            scope,
-            started_at,
-        } = start;
-        let session_id = input.run.session_id.clone();
-        let run_id = input.run.run_id.clone();
-        let session = self.session_agent(
-            Some(scope.clone()),
-            &session_id,
-            Arc::new(self.builder.build_for_execution(&session_id, &scope)),
-            scope.handle().features().clone(),
-        );
-        let initial_turn = ConversationTurnRecord::for_execution(&input)?;
-        let parts = vec![ChatContentPart::text(input.model_text()?)];
-        let turn = session.agent.new_turn();
-        let selection = review.selection.clone();
-        let task = parts.clone();
-        let result = self
-            .run_agent_call(AgentCall {
-                session: CallSession::Owned(OwnedTurn {
-                    session: &session,
-                    run,
-                    turn: &turn,
-                    initial_turn,
-                    canonical_user_parts: parts,
-                    human_input: None,
-                    route_decision: None,
-                }),
-                selection,
-                task,
-                round: Some(crate::runtime::agent_call::RoundSpec { input, owner: Box::new(review) }),
-            })
-            .await;
-        let accounted = scope
-            .handle()
-            .finish_active(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
-            .await;
-        scope.revoke();
-        accounted?;
-        result?;
-        self.run_engine
-            .get_run(&run_id)?
-            .ok_or_else(|| anyhow::anyhow!("work run disappeared after termination"))
     }
 
     pub async fn get_session(&self, id: &str) -> Option<Arc<SessionAgent>> {
@@ -304,19 +223,14 @@ pub(crate) async fn run_work(
         self.sessions.cancel_all().await;
     }
 
-    /// A session of this runtime: `execution` scopes a Work session, none is a
-    /// chat session or a child call's. It reads everything it shares with
-    /// other sessions through this runtime.
     pub(super) fn session_agent(
         &self,
-        execution: Option<Arc<crate::runtime::execution::ExecutionScope>>,
         session_id: &str,
         agent: Arc<Agent>,
         feature_snapshot: Arc<FeatureSnapshot>,
     ) -> SessionAgent {
         SessionAgent {
             runtime: self.me.clone(),
-            execution,
             session_id: session_id.to_string(),
             agent,
             conversation_tx: broadcast::channel(1_024).0,
@@ -653,16 +567,9 @@ impl SessionAgent {
         prepared: PreparedChatTurn,
         model_parts: Vec<ChatContentPart>,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(self.execution.is_none(), "ordinary chat cannot start work execution");
         let runtime = self.runtime()?;
-        let mut idle_flush = IdleNoticeFlushGuard::new(self);
-        let outcome = {
-            let guard = self.prompt_lock.lock().await;
-            self.run_prepared_locked(&runtime, prepared, model_parts, guard).await
-        };
-        idle_flush.disarm();
-        self.flush_deferred_work_notices_if_idle().await;
-        outcome
+        let guard = self.prompt_lock.lock().await;
+        self.run_prepared_locked(&runtime, prepared, model_parts, guard).await
     }
 
     pub(crate) fn try_lock_history(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
@@ -675,22 +582,6 @@ impl SessionAgent {
     }
 
     pub(crate) async fn run_queued(
-        &self,
-        prepared: PreparedChatTurn,
-        input: crate::harness::inbox::InputEnvelope,
-        stop: tokio_util::sync::CancellationToken,
-        change: tokio::sync::watch::Receiver<u64>,
-    ) -> anyhow::Result<()> {
-        let mut idle_flush = IdleNoticeFlushGuard::new(self);
-        let outcome = self
-            .run_queued_inner(prepared, input, stop, change)
-            .await;
-        idle_flush.disarm();
-        self.flush_deferred_work_notices_if_idle().await;
-        outcome
-    }
-
-    async fn run_queued_inner(
         &self,
         mut prepared: PreparedChatTurn,
         input: crate::harness::inbox::InputEnvelope,
@@ -838,32 +729,6 @@ impl SessionAgent {
         }
     }
 
-    async fn flush_deferred_work_notices_if_idle(&self) {
-        #[cfg(feature = "feature-work")]
-        if let Some(intake) = self.deferred_notice_intake() {
-            if let Err(error) = intake
-                .flush_pending_notices_if_idle(&self.session_id, || self.is_busy())
-                .await
-            {
-                tracing::warn!(
-                    session = %self.session_id,
-                    %error,
-                    "failed to flush deferred work return notices"
-                );
-            }
-        }
-    }
-
-    /// Where a chat session's deferred Work return notices are flushed: none
-    /// for a Work session, before Work is attached, or once the runtime is gone.
-    #[cfg(feature = "feature-work")]
-    fn deferred_notice_intake(&self) -> Option<Arc<crate::work::intake::WorkIntake>> {
-        if self.execution.is_some() {
-            return None;
-        }
-        self.runtime.upgrade()?.work_intake.get().cloned()
-    }
-
     pub(crate) fn wake_input_waiters(&self) {
         self.inbox_change.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -981,7 +846,6 @@ impl SessionAgent {
                 }),
                 selection,
                 task: parts,
-                round: None,
             })
             .await
             .map(drop)
@@ -1103,50 +967,6 @@ impl Drop for ActiveTurnGuard<'_> {
     }
 }
 
-struct IdleNoticeFlushGuard<'a> {
-    session: &'a SessionAgent,
-    armed: bool,
-}
-
-impl<'a> IdleNoticeFlushGuard<'a> {
-    fn new(session: &'a SessionAgent) -> Self {
-        Self {
-            session,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for IdleNoticeFlushGuard<'_> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        #[cfg(feature = "feature-work")]
-        if !self.session.is_busy() {
-            if let (Some(intake), Ok(handle)) = (
-                self.session.deferred_notice_intake(),
-                tokio::runtime::Handle::try_current(),
-            ) {
-                let sid = self.session.session_id.clone();
-                handle.spawn(async move {
-                    if let Err(error) = intake.flush_pending_notices(&sid).await {
-                        tracing::warn!(
-                            session = %sid,
-                            %error,
-                            "failed to flush deferred work return notices on turn drop"
-                        );
-                    }
-                });
-            }
-        }
-    }
-}
-
 struct TurnGuard<'a> {
     metrics: &'a Metrics,
     turn_id: &'a str,
@@ -1204,7 +1024,6 @@ pub struct Runtime {
     bundle_name: &'static str,
     compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
-    pub(crate) graph_engine: Option<Arc<GraphEngine>>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
@@ -1216,8 +1035,6 @@ pub struct Runtime {
     pub(crate) session_runtime: Arc<SessionRuntime>,
     pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
-    #[cfg(feature = "feature-work")]
-    work_services: Option<Arc<crate::composition::WorkRuntimeServices>>,
     turn_tasks: tokio::sync::Mutex<JoinSet<()>>,
     queue_recovered: tokio::sync::OnceCell<()>,
     pub(crate) queue_stop: tokio_util::sync::CancellationToken,
@@ -1226,22 +1043,6 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    #[cfg(feature = "feature-work")]
-    pub fn work(&self) -> crate::work::WorkResult<&Arc<crate::work::WorkRuntime>> {
-        if !self.feature_snapshot().contains_feature_id(crate::features::ORCHESTRATION_WORK) {
-            return Err(crate::work::WorkError::FeatureUnavailable);
-        }
-        self.work_services
-            .as_ref()
-            .map(|s| &s.runtime)
-            .ok_or(crate::work::WorkError::FeatureUnavailable)
-    }
-
-    #[cfg(feature = "feature-work")]
-    pub(crate) fn work_intake(&self) -> Option<&Arc<crate::work::intake::WorkIntake>> {
-        self.work_services.as_ref().map(|s| &s.intake)
-    }
-
     pub fn context(&self) -> &Arc<ContextCoordinator> {
         &self.context
     }
@@ -1288,12 +1089,6 @@ impl Runtime {
 
     pub fn skills(&self) -> &[SkillPackage] {
         self.skills.as_ref()
-    }
-
-    pub fn graph_engine(&self) -> anyhow::Result<&Arc<GraphEngine>> {
-        self.graph_engine
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("orchestration/graph is not available in this bundle"))
     }
 
     pub fn mcp_manager(&self) -> anyhow::Result<&Arc<McpClientManager>> {
@@ -1344,22 +1139,16 @@ impl Runtime {
             session_sweeper,
             desktop_layout,
             control_events,
-            graph,
             skills,
             mcp,
-            #[cfg(feature = "feature-work")]
-            work: work_services,
             distill_enabled,
             cleanup,
         } = composition;
         let workspace_root = sandbox.root().to_path_buf();
         let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
         let mcp_tool_bridge = mcp.as_ref().map(|m| m.bridge.clone());
-        let graph_engine = graph.as_ref().map(|g| g.engine.clone());
 
         let runtime = Self {
-            #[cfg(feature = "feature-work")]
-            work_services,
             composition_cleanup: Mutex::new(Some(cleanup)),
             bundle_name: B::name(),
             compiled_features: B::compiled_features(),
@@ -1368,7 +1157,6 @@ impl Runtime {
             topics,
             topic_router,
             router: llm_router,
-            graph_engine,
             mcp_manager,
             skills,
             llm_registry,
@@ -1387,69 +1175,7 @@ impl Runtime {
             distill_enabled,
         };
 
-        let post_start = async {
-            #[cfg(feature = "feature-work-graph")]
-            if let Some(graph) = &graph {
-                let resumable: std::collections::HashSet<_> =
-                    graph.recovery.resumable_run_ids.iter().cloned().collect();
-                for run_id in &graph.recovery.recovered_run_ids {
-                    if resumable.contains(run_id) {
-                        graph.engine.authorize_graph_control(run_id)?;
-                        let future = graph.engine.run_to_completion(run_id);
-                        let run_id = run_id.clone();
-                        tokio::spawn(async move {
-                            if let Err(error) = future.await {
-                                tracing::error!(run_id = %run_id, "failed to drive recovered graph run: {error}");
-                            }
-                        });
-                    }
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-        .await;
-
-        match post_start {
-            Ok(()) => Ok(runtime),
-            Err(error) => {
-                if let Some(cleanup) = runtime.composition_cleanup.lock().await.take() {
-                    if let Err(ce) = cleanup.shutdown().await {
-                        return Err(anyhow::anyhow!("{error}; runtime startup cleanup failed: {ce}"));
-                    }
-                }
-                Err(error)
-            }
-        }
-    }
-
-    pub async fn run_graph_op<F, Fut>(&self, run_id: String, op: F) -> anyhow::Result<GraphRun>
-    where
-        F: FnOnce(Arc<GraphEngine>, String) -> Fut + Send + 'static,
-        Fut: Future<Output = anyhow::Result<GraphRun>> + Send,
-    {
-        let engine = self.graph_engine()?.clone();
-        tokio::spawn(async move {
-            match op(engine.clone(), run_id.clone()).await {
-                Ok(run) if run.run_id != run_id => anyhow::bail!(
-                    "graph operator transition returned run '{}' while '{}' was requested",
-                    run.run_id,
-                    run_id
-                ),
-                Ok(run)
-                    if matches!(
-                        run.status,
-                        GraphRunStatus::Planned
-                            | GraphRunStatus::Running
-                            | GraphRunStatus::Replanning
-                    ) =>
-                {
-                    engine.run_to_completion(&run_id).await
-                }
-                result => result,
-            }
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("graph operator task failed: {error}"))?
+        Ok(runtime)
     }
 
     pub fn reload_llm_config(&self, preserve_live_chat_route: bool) -> anyhow::Result<()> {
@@ -1667,44 +1393,12 @@ impl Runtime {
 
         let started = std::time::Instant::now();
         self.abort_all_turns().await;
-        #[cfg(feature = "feature-work")]
-        let work_result = if let Some(work) = &self.work_services {
-            work.driver
-                .stop(std::time::Duration::min(timeout.mul_f64(0.3), std::time::Duration::from_secs(5)))
-                .await
-        } else {
-            Ok(())
-        };
-        #[cfg(not(feature = "feature-work"))]
-        let work_result: anyhow::Result<()> = Ok(());
         let remaining = timeout.saturating_sub(started.elapsed());
         let shutdown = async {
             let drain_timeout = std::time::Duration::min(timeout.mul_f64(0.4), std::time::Duration::from_secs(10));
             drain_tasks(&self.turn_tasks, drain_timeout, "turn").await;
+            self.context.drain_storage_jobs().await;
 
-            let driver_timeout = std::time::Duration::min(timeout.mul_f64(0.3), std::time::Duration::from_secs(8));
-            if let Some(graph) = &self.graph_engine {
-                if tokio::time::timeout(driver_timeout, graph.wait_for_idle_drivers()).await.is_err() {
-                    let active_run_ids: Vec<_> = graph
-                        .store()
-                        .list_runs(usize::MAX)?
-                        .into_iter()
-                        .filter(|run| {
-                            matches!(
-                                run.value.status,
-                                GraphRunStatus::Planned | GraphRunStatus::Running | GraphRunStatus::Replanning
-                            )
-                        })
-                        .map(|run| run.value.run_id)
-                        .collect();
-                    for run_id in active_run_ids {
-                        if let Err(error) = graph.cancel(&run_id).await {
-                            tracing::warn!(run_id, "failed to cancel graph during shutdown: {error}");
-                        }
-                    }
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), graph.wait_for_idle_drivers()).await;
-                }
-            }
             if let Some(cleanup) = self.composition_cleanup.lock().await.take() {
                 cleanup.shutdown().await.map_err(|e| anyhow::anyhow!("composition shutdown failed: {e}"))?;
             }
@@ -1712,10 +1406,7 @@ impl Runtime {
         };
 
         match tokio::time::timeout(remaining, shutdown).await {
-            Ok(result) => {
-                result?;
-                work_result
-            }
+            Ok(result) => result,
             Err(_) => {
                 tracing::warn!("shutdown timed out after {:?}", timeout);
                 Err(anyhow::anyhow!("shutdown timed out after {timeout:?}"))
@@ -1860,7 +1551,7 @@ mod tests {
 
     fn test_session(runtime: &Runtime, id: &str, mode: MockMode) -> SessionAgent {
         let agent = Arc::new(Agent::new(Arc::new(MockRouter(mode)), runtime.tool_registry.clone(), AgentConfig::default()));
-        runtime.session_runtime.session_agent(None, id, agent, Arc::new(runtime.feature_snapshot().clone()))
+        runtime.session_runtime.session_agent(id, agent, Arc::new(runtime.feature_snapshot().clone()))
     }
 
     fn queued_input(

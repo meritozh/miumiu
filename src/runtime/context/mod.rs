@@ -20,14 +20,10 @@ mod session_index;
 #[cfg(test)]
 mod tests;
 mod tool;
-#[cfg(feature = "feature-work")]
-pub(crate) use tool::record_pin_schema;
 mod turn;
 pub use turn::ContextTurn;
 mod turns;
 pub(crate) use turns::{opening_kind, turn_outcome};
-#[cfg(feature = "feature-work")]
-pub(crate) use turns::{turn_call_arguments, turn_receipts, CallReceipt};
 mod user_turn;
 #[cfg(test)]
 pub(crate) use user_turn::HumanTurnLease;
@@ -53,13 +49,6 @@ const OWNER: &str = "local-user";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct UserHistory {
-    pub parts: Vec<ChatContentPart>,
-    pub turn: ConversationTurnRecord,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct ExecutionHistory {
-    pub execution_input: crate::runtime::execution::ExecutionInput,
     pub parts: Vec<ChatContentPart>,
     pub turn: ConversationTurnRecord,
 }
@@ -99,7 +88,6 @@ impl ContextCoordinator {
                     "context.compact",
                     "context.dialogue_revision",
                     "runtime.session_topics_v1",
-                    "runtime.work_dialogue_v2",
                 ] {
                     state.replace_prefix(namespace, [], Vec::new())?;
                 }
@@ -399,8 +387,7 @@ impl ContextCoordinator {
                 Vec::new(),
             )
             .await?;
-        self.finish_init_turn(run, receipt, turn, events, parts, None, Vec::new(), Vec::new())
-            .await
+        self.finish_init_turn(run, receipt, turn, events, parts, Vec::new()).await
     }
 
     /// Opens the turn of an agent call in its child session: the task, as the
@@ -441,57 +428,9 @@ impl ContextCoordinator {
                 sources.clone(),
             )
             .await?;
-        self.finish_init_turn(run, receipt, turn, None, parts, None, Vec::new(), sources)
-            .await
+        self.finish_init_turn(run, receipt, turn, None, parts, sources).await
     }
 
-    pub(crate) async fn begin_execution(
-        self: &Arc<Self>,
-        input: &crate::runtime::execution::ExecutionInput,
-        execution: &crate::runtime::execution::ExecutionHandle,
-        mut turn: ConversationTurnRecord,
-        events: Option<broadcast::Sender<ConversationEvent>>,
-    ) -> anyhow::Result<Arc<ContextTurn>> {
-        execution.validate_input(input)?;
-        let stored_run = crate::runtime::run::RunEngine::new(self.runtime.clone())
-            .get_run(&input.run.run_id)?
-            .ok_or_else(|| anyhow::anyhow!("work run missing"))?;
-        turn.started_at_ts = stored_run.started_at_ts;
-        for item in &mut turn.items {
-            item.started_at_ts = stored_run.started_at_ts;
-            item.completed_at_ts = Some(stored_run.started_at_ts);
-        }
-        let parts = vec![ChatContentPart::text(input.model_text()?)];
-        let payload = serde_json::to_value(ExecutionHistory {
-            execution_input: input.clone(),
-            parts: parts.clone(),
-            turn: turn.clone(),
-        })?;
-        let receipt = self
-            .append_marked(
-                &input.run,
-                TurnMark::Open { kind: opening_kind(&input.run) },
-                format!("{}:work-input", input.run.run_id),
-                HistoryKind::Notice,
-                payload,
-                input.guard_sources(),
-            )
-            .await?;
-        execution.inputs_delivered(receipt.pin.clone()).await?;
-        self.finish_init_turn(
-            input.run.clone(),
-            receipt,
-            turn,
-            events,
-            parts,
-            Some(input.authorization_source.clone()),
-            input.continuation_sources.clone(),
-            input.guard_sources(),
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
     async fn finish_init_turn(
         self: &Arc<Self>,
         run: RunContext,
@@ -499,23 +438,14 @@ impl ContextCoordinator {
         mut turn: ConversationTurnRecord,
         events: Option<broadcast::Sender<ConversationEvent>>,
         parts: Vec<ChatContentPart>,
-        goal: Option<RecordPin>,
-        constraints: Vec<RecordPin>,
         context_sources: Vec<RecordPin>,
     ) -> anyhow::Result<Arc<ContextTurn>> {
         if let Some(first) = turn.items.first_mut() {
             first.source = Some(receipt.pin.clone());
         }
         let epoch = self.availability_epoch().await?;
-        self.working_boundary(
-            &run,
-            miumiu_contracts::working_context::Boundary::Start {
-                original: receipt.pin.clone(),
-                goal,
-                constraints,
-            },
-        )
-        .await;
+        self.working_boundary(&run, miumiu_contracts::working_context::Boundary::Start(receipt.pin.clone()))
+            .await;
         let ctx_turn = ContextTurn::new(self.clone(), run, turn, receipt, events, parts, epoch);
         ctx_turn.add_context_sources(context_sources).await?;
         Ok(ctx_turn)

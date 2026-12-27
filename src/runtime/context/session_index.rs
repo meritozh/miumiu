@@ -195,10 +195,7 @@ impl ContextCoordinator {
             }
             return Ok(Some(Event::Replace(turn)));
         }
-        if history.kind == HistoryKind::UserMessage
-            || (history.kind == HistoryKind::Notice
-                && value.as_ref().is_some_and(|v| v.get("execution_input").is_some()))
-        {
+        if history.kind == HistoryKind::UserMessage {
             let mut turn = if let Some(v) = value {
                 serde_json::from_value::<UserHistory>(v)?.turn
             } else {

@@ -37,10 +37,6 @@ pub struct TopicCandidateSummary {
     pub status: TopicStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
-    pub has_pending_attention: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_prompt: Option<String>,
-    pub linked_work_count: usize,
     pub is_focus: bool,
 }
 
@@ -569,12 +565,6 @@ pub fn build_router_input(
             title: truncate_utf8_bytes(&t.title, 64).to_string(),
             status: t.status,
             project_id: t.project_id.clone(),
-            has_pending_attention: t.pending_attention.is_some(),
-            pending_prompt: t
-                .pending_attention
-                .as_ref()
-                .map(|a| truncate_utf8_bytes(&a.prompt, 64).to_string()),
-            linked_work_count: t.linked_works.len(),
             is_focus: focus_topic_id == Some(t.topic_id),
         })
         .collect();
@@ -642,12 +632,6 @@ fn render_router_prompt(
         if let Some(proj) = &c.project_id {
             card.push_str(&format!(" project={proj}"));
         }
-        if c.linked_work_count > 0 {
-            card.push_str(&format!(" works={}", c.linked_work_count));
-        }
-        if let Some(prompt) = &c.pending_prompt {
-            card.push_str(&format!(" pending=\"{prompt}\""));
-        }
         let mut bounded_card = truncate_utf8_bytes(&card, MAX_CANDIDATE_CARD_BYTES.saturating_sub(1)).to_string();
         bounded_card.push('\n');
         if !append_bounded(&mut out, &bounded_card, prefix_budget) {
@@ -700,7 +684,6 @@ mod tests {
         Capabilities, LlmConfig, MemoryInferenceConfig, Modalities, Modality, ModelInfo,
         ModelLimit, ProviderId, RouteConfig,
     };
-    use miumiu_contracts::topic::TopicAttention;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -796,7 +779,7 @@ mod tests {
             .unwrap()
             .topic_id;
 
-        // Suspend t1 and add pending attention to test rehydration and ambiguity.
+        // Suspend t1 to test rehydration.
         registry
             .patch_topic(
                 "s1",
@@ -860,32 +843,12 @@ mod tests {
         assert_eq!(d_new.referenced_topic_ids, vec![t1]);
 
         // Ambiguous with two waiting topics does not blindly overwrite focus
-        registry
-            .set_pending_attention(
-                "s1",
-                t1,
-                Some(TopicAttention {
-                    work_id: None,
-                    attention_version: None,
-                    delivery_version: None,
-                    prompt: "Approve migration?".into(),
-                }),
-                None,
-            )
-            .unwrap();
-        registry
-            .set_pending_attention(
-                "s1",
-                t2,
-                Some(TopicAttention {
-                    work_id: None,
-                    attention_version: None,
-                    delivery_version: None,
-                    prompt: "Approve UI palette?".into(),
-                }),
-                None,
-            )
-            .unwrap();
+        for id in [t1, t2] {
+            registry.patch_topic("s1", id, super::super::registry::TopicPatch {
+                status: Some(TopicStatus::WaitingUser),
+                ..Default::default()
+            }).unwrap();
+        }
         let d_amb = router.route(req("s1", "同意")).await.unwrap();
         assert_eq!(
             d_amb.kind,
@@ -960,12 +923,6 @@ mod tests {
             TopicStatus::Suspended
         );
 
-        // A topic with a linked work is protected from idle auto-suspension.
-        let protected = ids[2];
-        let unprotected = ids[3];
-        registry
-            .link_work("s1", protected, miumiu_core::WorkId::new())
-            .unwrap();
         let focus = *ids.last().unwrap();
         for _ in 0..super::super::registry::AUTO_SUSPEND_IDLE_TURNS {
             registry
@@ -973,11 +930,11 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            registry.get_topic("s1", protected).unwrap().unwrap().status,
+            registry.get_topic("s1", focus).unwrap().unwrap().status,
             TopicStatus::Active
         );
         assert_eq!(
-            registry.get_topic("s1", unprotected).unwrap().unwrap().status,
+            registry.get_topic("s1", ids[3]).unwrap().unwrap().status,
             TopicStatus::Suspended
         );
     }
@@ -997,19 +954,10 @@ mod tests {
                 )
                 .unwrap();
             if i % 2 == 0 {
-                registry
-                    .set_pending_attention(
-                        "s1",
-                        t.topic_id,
-                        Some(TopicAttention {
-                            work_id: None,
-                            attention_version: None,
-                            delivery_version: None,
-                            prompt: format!("Waiting decision {i} {}", "y".repeat(60)),
-                        }),
-                        None,
-                    )
-                    .unwrap();
+                registry.patch_topic("s1", t.topic_id, super::super::registry::TopicPatch {
+                    status: Some(TopicStatus::WaitingUser),
+                    ..Default::default()
+                }).unwrap();
             }
             ids.push(t.topic_id);
         }
@@ -1017,7 +965,6 @@ mod tests {
         let board = super::super::registry::render_active_topics_board(
             &snap.topics,
             ids[0],
-            &HashMap::new(),
             super::super::registry::MAX_ACTIVE_TOPICS_BOARD_BYTES,
         )
         .unwrap();

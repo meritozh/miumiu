@@ -214,13 +214,6 @@ impl ContextCoordinator {
         self.restore_at_stable_epoch(&run.session_id, child, None, topic).await
     }
 
-    pub(crate) async fn restore_before_execution(
-        &self,
-        run: &RunContext,
-    ) -> anyhow::Result<(Vec<ModelMessage>, u64)> {
-        self.restore_at_stable_epoch(&run.session_id, None, Some(&run.run_id), None).await
-    }
-
     async fn restore_at_stable_epoch(
         &self,
         session: &str,
@@ -320,10 +313,7 @@ impl ContextCoordinator {
                         restored_bytes += serde_json::to_vec(&msg)?.len() + 1;
                         messages.push(msg);
                     }
-                    HistoryKind::UserMessage | HistoryKind::Notice
-                        if matches!(history.kind, HistoryKind::UserMessage)
-                            || value.as_ref().is_some_and(|v| v.get("execution_input").is_some()) =>
-                    {
+                    HistoryKind::UserMessage => {
                         let msg = if let Some(value) = value {
                             let user: UserHistory = serde_json::from_value(value)?;
                             ModelMessage::from_chat_message(&ChatMessage::UserParts(user.parts))?
@@ -577,8 +567,7 @@ impl ContextCoordinator {
         }
     }
 
-    /// Presents a finished receipt (a Work intake or return notice) as a turn of
-    /// its own, and announces it to live sessions.
+    /// Presents a notice as a turn of its own and announces it to live sessions.
     pub(crate) async fn present_receipt(
         &self,
         turn: &ConversationTurnRecord,
@@ -742,15 +731,6 @@ impl ContextCoordinator {
                                 turn.topic_id = forked_topic_id;
                                 turn.items.iter_mut().for_each(|i| i.source = None);
                                 payload = serde_json::json!({ "presentation": turn });
-                            }
-                        } else if payload.get("execution_input").is_some() {
-                            if let Ok(mut user) = serde_json::from_value::<UserHistory>(payload.clone()) {
-                                user.turn.session_id = target_session.to_owned();
-                                user.turn.run_id = new_run.clone();
-                                user.turn.topic_id = forked_topic_id;
-                                if let Some(obj) = payload.as_object_mut() {
-                                    obj.insert("turn".to_owned(), serde_json::to_value(user.turn)?);
-                                }
                             }
                         } else if let Some(step) = payload.get("step_input").cloned() {
                             if let Ok(mut proj) =

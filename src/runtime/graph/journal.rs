@@ -42,7 +42,7 @@ impl<T> CasWrite<T> {
     }
 }
 
-/// Durable persistence and work-child coordination for execution graphs.
+/// Durable persistence for execution graphs.
 #[derive(Clone)]
 pub struct GraphStore {
     runtime: Arc<RuntimeStore>,
@@ -53,44 +53,12 @@ impl GraphStore {
         Self { runtime }
     }
 
-    pub(crate) fn belongs_to(&self, runtime: &Arc<RuntimeStore>) -> bool {
-        Arc::ptr_eq(&self.runtime, runtime)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn runtime(&self) -> &Arc<RuntimeStore> {
-        &self.runtime
-    }
-
-    pub(crate) fn insert_run(
-        &self,
-        run: GraphRun,
-        plan: PlanRevision,
-        event: RunEvent,
-    ) -> Result<Stored<GraphRun>> {
-        anyhow::ensure!(run.work_owner.is_some(), "expected a work-owned graph");
-        let writes = self
-            .initial_batch(&run, &plan, &event)?
-            .into_iter()
-            .map(|m| mmdb::NamespacedStateMutation::new(GRAPH_STATE_NAMESPACE, m))
-            .collect::<Vec<_>>();
-        self.runtime.state().apply_namespaced(writes)?;
-        Ok(Stored {
-            value: run,
-            revision: 1,
-        })
-    }
-
     pub fn create_run(
         &self,
         run: GraphRun,
         plan: PlanRevision,
         event: RunEvent,
     ) -> Result<Stored<GraphRun>> {
-        anyhow::ensure!(
-            run.work_owner.is_none(),
-            "work graph creation requires a live lease"
-        );
         let mutations = self.initial_batch(&run, &plan, &event)?;
         self.apply(mutations, "create graph run")?;
         Ok(Stored {
@@ -109,14 +77,11 @@ impl GraphStore {
         anyhow::ensure!(!run.session_id.is_empty(), "session_id must not be empty");
         anyhow::ensure!(plan.run_id == run.run_id, "initial plan run_id mismatch");
         anyhow::ensure!(event.run_id == run.run_id, "initial event run_id mismatch");
-        let mut mutations = vec![
+        let mutations = vec![
             put_mutation(run_key(&run.run_id), &run, 0)?,
             put_mutation(plan_key(&plan.run_id, plan.revision), &plan, 0)?,
             put_mutation(event_key(&event.run_id, event.sequence), &event, 0)?,
         ];
-        if let Some(owner) = &run.work_owner {
-            mutations.push(put_mutation(work_child_key(owner, &run.run_id), &run.run_id, 0)?);
-        }
         Ok(mutations)
     }
 
@@ -222,18 +187,6 @@ impl GraphStore {
         })
     }
 
-    pub fn work_children(&self, work: miumiu_core::WorkId, cycle: u64) -> Result<Vec<GraphRun>> {
-        let prefix = format!("work-child/{work}/{cycle}/");
-        let ids = self.scan::<String>(prefix.as_bytes(), 129, "list work child graphs")?;
-        ids.into_iter()
-            .map(|id| {
-                self.get_run(&id.value)?
-                    .map(|row| row.value)
-                    .ok_or_else(|| anyhow::anyhow!("missing indexed work child"))
-            })
-            .collect()
-    }
-
     pub fn get_run(&self, run_id: &str) -> Result<Option<Stored<GraphRun>>> {
         self.get(&run_key(run_id), "read graph run")
     }
@@ -252,16 +205,6 @@ impl GraphStore {
         });
         runs.truncate(limit);
         Ok(runs)
-    }
-
-    /// Graph runs stopped at an approval node, waiting for an answer.
-    pub(crate) fn awaiting_approval(&self) -> Result<Vec<GraphRun>> {
-        Ok(self
-            .scan::<GraphRun>(b"run/", usize::MAX, "list graph runs")?
-            .into_iter()
-            .map(|run| run.value)
-            .filter(|run| run.awaits_approval())
-            .collect())
     }
 
     /// Graph runs of a session that have not ended.
@@ -422,10 +365,6 @@ impl GraphStore {
     }
 }
 
-fn work_child_key(owner: &super::model::WorkGraphOwner, run: &str) -> Vec<u8> {
-    format!("work-child/{}/{}/{}", owner.binding.work_id, owner.binding.cycle_no, run).into_bytes()
-}
-
 fn put_mutation<T: Serialize>(
     key: Vec<u8>,
     value: &T,
@@ -519,7 +458,6 @@ mod tests {
 
     fn initial_records(run_id: &str) -> (GraphRun, PlanRevision, RunEvent) {
         let run = GraphRun {
-            work_owner: None,
             context: Default::default(),
             schema_version: GRAPH_SCHEMA_VERSION,
             run_id: run_id.to_string(),

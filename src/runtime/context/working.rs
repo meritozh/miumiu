@@ -236,15 +236,13 @@ pub(super) fn apply_boundary(
             check_snapshot(db, old, access)?;
         }
         let mut next = match (&boundary, &old) {
-            (Boundary::Start { original, goal, constraints }, None) => RunSnapshot {
+            (Boundary::Start(original), None) => RunSnapshot {
                 schema: SCHEMA,
                 revision: 0,
                 era: db.era_id(),
                 run_id: access.run.clone().unwrap(),
                 session: access.session.clone().unwrap(),
                 original: original.clone(),
-                goal: goal.clone(),
-                constraints: constraints.clone(),
                 checkpoint: None,
                 selected_sources: Vec::new(),
                 omitted_sources: 0,
@@ -254,17 +252,14 @@ pub(super) fn apply_boundary(
             _ => anyhow::bail!("working-context start missing"),
         };
         let fresh = match &boundary {
-            Boundary::Start { original, goal, constraints } => {
-                ensure!(
-                    &next.original == original && &next.goal == goal && &next.constraints == constraints,
-                    "run input changed"
-                );
+            Boundary::Start(original) => {
+                ensure!(&next.original == original, "run input changed");
                 original
             }
             Boundary::Selection { original, sources } => {
                 ensure!(original == &next.original, "wrong run input");
                 let unique = sources.iter().collect::<BTreeSet<_>>();
-                let remaining = MAX_CONTEXT_SOURCES.saturating_sub(next.constraints.len() + MAX_RECENT + 3).min(16);
+                let remaining = MAX_CONTEXT_SOURCES.saturating_sub(MAX_RECENT + 2).min(16);
                 next.selected_sources = unique.iter().take(remaining).map(|p| (*p).clone()).collect();
                 next.omitted_sources = unique.len().saturating_sub(remaining);
                 original
@@ -472,7 +467,7 @@ impl ContextCoordinator {
     }
 
     /// Follow dependencies before exporting a visible chat message. A chat can
-    /// contain text derived from a private Work, memory, or another session.
+    /// contain text derived from a private memory or another session.
     pub(crate) async fn can_export_chat(
         &self,
         run: &RunContext,
@@ -599,8 +594,6 @@ impl ContextTurn {
                             opt.map(|snap| -> Result<i64> {
                                 let resolved = resolve_snapshot(&db, &access, snap.clone())?;
                                 let payload = serde_json::to_string(&serde_json::json!({
-                                    "goal": snap.goal,
-                                    "constraints": snap.constraints,
                                     "request": snap.original,
                                     "checkpoint": snap.checkpoint,
                                     "confirmed_summary": resolved.confirmed_checkpoint,

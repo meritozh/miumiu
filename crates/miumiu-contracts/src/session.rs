@@ -166,16 +166,6 @@ pub struct ConversationTurnRecord {
 }
 
 impl ConversationTurnRecord {
-    pub fn for_execution(input: &crate::run::ExecutionInput) -> anyhow::Result<Self> {
-        let mut turn = Self::new(&input.run.session_id, &input.run.run_id, RunKind::Work, "");
-        turn.topic_id = input.run.topic_id;
-        turn.items[0].content = ConversationItemContent::Notice {
-            level: NoticeLevel::Info,
-            text: input.model_text()?,
-        };
-        Ok(turn)
-    }
-
     pub fn new(
         session_id: impl Into<String>,
         run_id: impl Into<String>,
@@ -617,8 +607,6 @@ pub enum PurgeBlocker {
     /// A turn is still open in the session, or in a child session of it (an
     /// agent call made in one of its turns; `run_id` is the call's run).
     OpenTurn { run_id: String },
-    /// An unfinished Work this session (or a child session of it) authorized.
-    Work { work_id: String },
     /// An unfinished workflow graph run of this session (or of a child
     /// session of it).
     GraphRun { run_id: String },

@@ -57,7 +57,6 @@ pub(crate) async fn standard_runtime_answered_at(dir: &tempfile::TempDir, base_u
 /// Uses the same sealed ingress admission and canonical history write as /chat.
 pub(crate) struct TestHumanTurn {
     pub turn: Arc<crate::runtime::context::ContextTurn>,
-    pub aborted: Arc<std::sync::atomic::AtomicBool>,
     _lease: Arc<crate::runtime::context::HumanTurnLease>,
 }
 
@@ -126,11 +125,10 @@ pub(crate) async fn human_turn_with_topic(
     let turn = context.begin_turn(run, parts, initial, None).await.unwrap();
     let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lease = turn
-        .authorize_user(&receipt, scope, aborted.clone(), features.clone())
+        .authorize_user(&receipt, scope, aborted, features)
         .unwrap();
     TestHumanTurn {
         turn,
-        aborted,
         _lease: lease,
     }
 }

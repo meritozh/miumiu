@@ -84,7 +84,6 @@ pub fn record_node_output(
     Ok(())
 }
 
-pub use miumiu_contracts::graph::stable_hash;
 
 pub fn stable_effect_key(run_id: &str, plan_revision: u32, node_id: &str) -> String {
     let material = format!("{run_id}\0{plan_revision}\0{node_id}");

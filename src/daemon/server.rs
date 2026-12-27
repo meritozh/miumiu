@@ -497,13 +497,6 @@ async fn session_snapshot_handler(
         }));
     }
     let session = open_session(&runtime, &session_id).await?;
-    #[cfg(feature = "feature-work")]
-    if let Some(intake) = runtime.work_intake() {
-        intake
-            .repair_session(&session_id)
-            .await
-            .map_err(|e| ApiError::internal("repairWorkReceipts", &e))?;
-    }
     presentation::session_page(
         session_id,
         &runtime.context,
@@ -867,7 +860,7 @@ async fn update_session_handler(
         .await
         .map_err(|e| {
             let msg = e.to_string();
-            if msg.contains("persistent work") {
+            if e.is::<crate::runtime::store::ChildSession>() {
                 ApiError::conflict(msg)
             } else {
                 ApiError::bad_request(msg)
@@ -2563,8 +2556,8 @@ mod tests {
         let encoded = serde_json::to_string(&working).unwrap();
         assert!(!encoded.contains(&submission.canonical_message) && !encoded.contains(&submission.model_message));
         assert!(server.client.get_json::<Option<WorkingContextView>>(&wc_path("other-session"), &[]).await.unwrap().is_none());
-        runtime.store.claim_internal_session("reserved-work-intake", crate::runtime::store::InternalSessionPurpose::WorkIntake).unwrap();
-        assert!(server.client.get_json::<Option<WorkingContextView>>(&wc_path("reserved-work-intake"), &[]).await.unwrap().is_none());
+        let child = runtime.store.child_session(&session, &first.request.run.run_id, "delegate").unwrap();
+        assert!(server.client.get_json::<Option<WorkingContextView>>(&wc_path(&child.session), &[]).await.unwrap().is_none());
 
         let mut conflict = submission.clone();
         conflict.canonical_message.push('!');

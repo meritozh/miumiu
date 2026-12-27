@@ -34,7 +34,7 @@ fn op(command: &str, fields: impl IntoIterator<Item = (&'static str, Value)>) ->
 }
 
 /// The JSON shape of a [`RecordPin`] a model may hand back: history and
-/// checkpoint records only. Work's context tool takes the same shape.
+/// checkpoint records only.
 pub(crate) fn record_pin_schema() -> Value {
     let text = json!({"type":"string"});
     object([

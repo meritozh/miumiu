@@ -33,7 +33,7 @@ pub enum PurgeRefusal {
     Busy,
     #[error("the session changed since the preview; preview it again")]
     PreviewChanged,
-    #[error("the session cannot be purged until its turns, Works and workflows end")]
+    #[error("the session cannot be purged until its turns and workflows end")]
     Blocked(Vec<PurgeBlocker>),
 }
 
@@ -46,31 +46,18 @@ fn confirmation_digest(session: &str, position: u64, memories: &[MemoryView]) ->
     blake3::hash(facts.to_string().as_bytes()).to_hex().to_string()
 }
 
-/// What keeps a chat session from ending, by purge or by expiry: a turn
-/// still open in it, a Work it authorized that has not ended, and a workflow
-/// run in it still going; the same in each of its child sessions, which end
-/// with it (a child call's turn stays open while its attempt is in doubt,
-/// and mmdb ends no session with a turn open). The default session may end
-/// too: the next request for it gets a fresh one.
+/// Purge and expiry wait for open turns and unfinished workflow runs
+/// in the session and each child. A child call's turn stays open while
+/// its attempt is in doubt. The default session can end too. The next
+/// request for it gets a fresh one.
 pub(crate) struct SessionEndGuard {
     context: Arc<ContextCoordinator>,
     store: Arc<RuntimeStore>,
-    #[cfg(feature = "feature-work")]
-    work: Option<Arc<crate::work::WorkRuntime>>,
 }
 
 impl SessionEndGuard {
-    pub(crate) fn new(
-        context: Arc<ContextCoordinator>,
-        store: Arc<RuntimeStore>,
-        #[cfg(feature = "feature-work")] work: Option<Arc<crate::work::WorkRuntime>>,
-    ) -> Self {
-        Self {
-            context,
-            store,
-            #[cfg(feature = "feature-work")]
-            work,
-        }
+    pub(crate) fn new(context: Arc<ContextCoordinator>, store: Arc<RuntimeStore>) -> Self {
+        Self { context, store }
     }
 
     /// The session's blockers, then its child sessions'.
@@ -90,11 +77,6 @@ impl SessionEndGuard {
             .into_iter()
             .map(|run_id| PurgeBlocker::OpenTurn { run_id })
             .collect();
-        #[cfg(feature = "feature-work")]
-        if let Some(work) = &self.work {
-            let works = work.unfinished_authorized_by(session)?;
-            blockers.extend(works.into_iter().map(|id| PurgeBlocker::Work { work_id: id.to_string() }));
-        }
         let graphs = GraphStore::new(self.store.clone()).unfinished_runs(session)?;
         blockers.extend(graphs.into_iter().map(|run| PurgeBlocker::GraphRun { run_id: run.run_id }));
         Ok(blockers)
@@ -179,7 +161,7 @@ impl SessionCopies {
 
     /// Deletes a purged session's copies: its queued inputs and the ledger's
     /// projections first (a restart would replay them into the session), then
-    /// the ledger's answers, its topics, Work intake, the distiller's plan and
+    /// the ledger's answers, its topics, the distiller's plan and
     /// watermark, finished workflow runs, run records and the session record.
     /// Repeating it does nothing more.
     pub(crate) fn forget(&self, session: &str) -> anyhow::Result<()> {
@@ -187,8 +169,6 @@ impl SessionCopies {
         crate::harness::inbox::forget_session(state, session)?;
         self.ledger.forget_session(session)?;
         self.topics.clear_session(session)?;
-        #[cfg(feature = "feature-work")]
-        crate::work::intake::forget_session(state, session)?;
         crate::memory::distill_state::forget_session(state, session)?;
         GraphStore::new(self.store.clone()).forget_session(session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
@@ -267,12 +247,7 @@ impl Runtime {
     }
 
     fn session_end_guard(&self) -> SessionEndGuard {
-        SessionEndGuard::new(
-            self.context.clone(),
-            self.store.clone(),
-            #[cfg(feature = "feature-work")]
-            self.work().ok().cloned(),
-        )
+        SessionEndGuard::new(self.context.clone(), self.store.clone())
     }
 
     /// What purging a chat session would do, and the digest that confirms it.

@@ -1,8 +1,6 @@
-//! The one way a turn reaches the harness: an agent call. A chat turn and a
-//! Work round run as calls in the session their caller owns; a child call
-//! (a tool's `delegate`, a graph's agent node) runs in a session of its
-//! own, made for the call. The call runs the turn's harness attempts and
-//! closes the turn.
+
+//! A chat turn runs in its caller's session. A delegated call runs in a
+//! session of its own. Each call runs harness attempts and closes its turn.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
@@ -30,14 +28,11 @@ pub(crate) struct AgentCall<'a> {
     pub selection: crate::harness::HarnessSelection,
     /// What the model is asked.
     pub task: Vec<ChatContentPart>,
-    /// The Work round the call runs; none for a chat turn or a child call.
-    pub round: Option<RoundSpec>,
 }
 
 /// The session a call runs in.
 pub(crate) enum CallSession<'a> {
-    /// A turn of a session its caller owns, a chat turn or a Work round, in
-    /// the run the caller began there.
+    /// A chat turn in the session and run its caller owns.
     Owned(OwnedTurn<'a>),
     /// A session of the call's own, made for the call under the attempt
     /// that makes it: a child call.
@@ -83,8 +78,7 @@ pub(crate) struct CallParent {
     /// The mode it runs at, which the child runs within.
     pub mode: EffectiveMode,
     /// The features it runs with; the child gets them less delegation, so
-    /// it cannot delegate in turn. A Work step runs with its lease's
-    /// instead (see `round`).
+    /// it cannot delegate in turn.
     pub features: Arc<FeatureSnapshot>,
     /// The workspace it runs in, which the child runs in too.
     pub workspace: Option<PathBuf>,
@@ -95,11 +89,6 @@ pub(crate) struct CallParent {
     /// The parent's own stop, cancelled once the parent stops: the child
     /// stops then too.
     pub stop: CancellationToken,
-    /// The round the call runs a graph node of, holding the graph's lease:
-    /// the child runs under that lease re-identified for its own run
-    /// (`ExecutionHandle::for_node_call`), so its model calls and tools
-    /// are its Work's. None for a call that runs no Work graph's node.
-    pub round: Option<crate::harness::round::RoundStep>,
 }
 
 /// How an agent call ended.
@@ -292,18 +281,6 @@ pub(crate) enum CallAtRestart {
     InDoubt,
 }
 
-impl CallAtRestart {
-    /// The call as its caller would have got it back, once it is in doubt
-    /// no more: its outcome, or `CallNotStarted` when it never ran.
-    pub(crate) fn called(self) -> Option<anyhow::Result<AgentCallOutcome>> {
-        match self {
-            Self::NeverRan => Some(Err(CallNotStarted(anyhow::anyhow!("the agent call never began before the daemon restarted")).into())),
-            Self::Ended(outcome) => Some(Ok(outcome)),
-            Self::InDoubt => None,
-        }
-    }
-}
-
 /// What an action that made a child call learns of it after a restart, once
 /// the call is in doubt no more: what the call spent, the result the
 /// action's turn records for it, and how the reconciliation names its end.
@@ -400,13 +377,6 @@ impl AgentCalls {
     }
 }
 
-/// A Work round's call: the round's admitted input and the owner the harness
-/// asks about the round's attempts.
-pub(crate) struct RoundSpec {
-    pub input: crate::runtime::execution::ExecutionInput,
-    pub owner: Box<dyn crate::harness::round::RoundOwner>,
-}
-
 struct TurnExecutionState {
     /// The turn's view to close with: the turn as first presented until the
     /// harness hands back its projection.
@@ -432,8 +402,6 @@ enum Opening {
         human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
         route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
     },
-    /// A Work round, opened on its admitted input in the round's own window.
-    Round(RoundSpec),
     /// A child call: in its parent's workspace and within its parent's mode,
     /// in its own fresh session, its task sourced from `sources`.
     Child { workspace: Option<PathBuf>, parent: crate::harness::TurnParent, sources: Vec<RecordPin> },
@@ -451,11 +419,10 @@ impl SessionRuntime {
     /// outcome cannot be read. A child call already made for the same key
     /// is not made again: its recorded outcome comes back.
     pub(crate) async fn run_agent_call(&self, call: AgentCall<'_>) -> anyhow::Result<AgentCallOutcome> {
-        let AgentCall { session, selection, task, round } = call;
+        let AgentCall { session, selection, task } = call;
         let owned = match session {
             CallSession::Owned(owned) => owned,
             CallSession::Child(mut request) => {
-                anyhow::ensure!(round.is_none(), "a child call runs no Work round");
                 let runtime = self
                     .me()
                     .ok_or_else(|| CallNotStarted(anyhow::anyhow!("the session runtime has stopped")))?;
@@ -464,10 +431,7 @@ impl SessionRuntime {
                 // turn even then.
                 request.parent.stop = request.parent.stop.child_token();
                 let _stop_unawaited = request.parent.stop.clone().drop_guard();
-                // A Work step's child still counts as its round's work, so
-                // the round's quiescence waits for it.
-                let child = crate::runtime::blocking::inherit_round(runtime.run_child(request, selection, task));
-                return tokio::spawn(child).await?;
+                return tokio::spawn(runtime.run_child(request, selection, task)).await?;
             }
         };
         let OwnedTurn {
@@ -484,13 +448,9 @@ impl SessionRuntime {
             recorded_turn: Some(initial_turn.clone()),
             terminal_event: None,
         };
-        let opening = match round {
-            Some(round) => Opening::Round(round),
-            None => Opening::Chat { human_input, route_decision },
-        };
         let input = TurnExecutionInput {
             selection,
-            opening,
+            opening: Opening::Chat { human_input, route_decision },
             model_parts: task,
             canonical_user_parts,
             initial_turn,
@@ -536,7 +496,7 @@ impl SessionRuntime {
         if self.run_engine.get_run(&child.run)?.is_some() {
             return self.child_outcome(&child);
         }
-        let Some((session, mut run, step)) = self
+        let Some((session, mut run)) = self
             .begin_child(&parent, &key, instructions)
             .await
             .map_err(CallNotStarted)?
@@ -565,7 +525,7 @@ impl SessionRuntime {
             selection,
             opening: Opening::Child {
                 workspace: parent.workspace,
-                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session, round: step },
+                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session, round: None },
                 sources,
             },
             model_parts: task.clone(),
@@ -610,47 +570,28 @@ impl SessionRuntime {
     }
 
     /// The child session of the call `key` of `parent`, holding a fresh
-    /// agent with `parent`'s features less delegation (a Work step's: its
-    /// lease's, under that lease re-identified for the call's run), and the
-    /// call's run begun there, with the round step the call runs under when
-    /// it is a Work graph's node; `None` when another call began that run
-    /// first.
+    /// agent with the parent's grants less delegation. Another call may
+    /// have already begun the same run, in which case this returns None.
     async fn begin_child(
         &self,
         parent: &CallParent,
         key: &str,
         instructions: String,
-    ) -> anyhow::Result<Option<(SessionAgent, RunGuard, Option<crate::harness::round::RoundStep>)>> {
+    ) -> anyhow::Result<Option<(SessionAgent, RunGuard)>> {
         let child = self.store.child_session(&parent.run.session_id, &parent.run.run_id, key)?;
-        let features = match &parent.round {
-            // A Work step runs with its lease's features, as an agent loop
-            // under a lease must; the lease grants no tool that delegates.
-            Some(round) => round.lease.features().clone(),
-            None => {
-                let kept: Vec<&str> = parent
-                    .features
-                    .grants
-                    .keys()
-                    .map(|feature| feature.as_str())
-                    .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
-                    .collect();
-                Arc::new(parent.features.attenuate("child", &kept)?)
-            }
-        };
+        let kept: Vec<&str> = parent
+            .features
+            .grants
+            .keys()
+            .map(|feature| feature.as_str())
+            .filter(|feature| *feature != ORCHESTRATION_DELEGATE)
+            .collect();
+        let features = Arc::new(parent.features.attenuate("child", &kept)?);
         let context = parent.run.in_child_session(&child.session, &child.run, &features);
-        let step = parent
-            .round
-            .as_ref()
-            .map(|round| -> anyhow::Result<_> {
-                let lease = round.lease.for_node_call(context.clone())?;
-                Ok(crate::harness::round::RoundStep { lease, standing_shell: round.standing_shell })
-            })
-            .transpose()?;
-        let lease = step.as_ref().map(|step| step.lease.clone());
-        let agent = self.builder.build_child(&child.session, features.clone(), instructions, &parent.budget, lease);
-        let session = self.session_agent(None, &child.session, Arc::new(agent), features.clone());
+        let agent = self.builder.build_child(&child.session, features.clone(), instructions, &parent.budget);
+        let session = self.session_agent(&child.session, Arc::new(agent), features);
         let run = self.run_engine.begin_child(context).await?;
-        Ok(run.map(|run| (session, run, step)))
+        Ok(run.map(|run| (session, run)))
     }
 
     /// How the child call `child` ended (`CallRecords::outcome`).
@@ -714,13 +655,11 @@ impl SessionRuntime {
         let TurnExecutionInput { selection, opening, model_parts, canonical_user_parts, initial_turn } = input;
         let chat_workspace_root = match &opening {
             Opening::Chat { .. } => self.effective_workspace(&session.session_id, run.context().topic_id)?,
-            Opening::Round(_) => None,
             Opening::Child { workspace, .. } => workspace.clone(),
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
         let (history, epoch) = match &opening {
-            Opening::Round(_) => self.context.restore_before_execution(run.context()).await?,
             Opening::Chat { route_decision, .. } if run.context().topic_id.is_some() => {
                 self.context
                     .restore_turn_window_with_topic(run.context(), route_decision.as_ref())
@@ -731,20 +670,7 @@ impl SessionRuntime {
             }
         };
         session.agent.restore_model_window(history).await;
-        let (round, context, human_input) = match &opening {
-            Opening::Round(spec) => {
-                let lease = session
-                    .execution
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("work scope is missing"))?
-                    .handle();
-                let context = self
-                    .context
-                    .begin_execution(&spec.input, &lease, initial_turn, Some(session.conversation_tx.clone()))
-                    .await?;
-                let round = crate::harness::round::Round { owner: spec.owner.as_ref(), input: &spec.input, lease };
-                (Some(round), context, None)
-            }
+        let (context, human_input) = match &opening {
             Opening::Chat { human_input, route_decision } => {
                 let context = self
                     .context
@@ -756,14 +682,14 @@ impl SessionRuntime {
                     )
                     .await?;
                 context.set_route_decision(route_decision.clone());
-                (None, context, human_input.as_ref())
+                (context, human_input.as_ref())
             }
             Opening::Child { sources, .. } => {
                 let context = self
                     .context
                     .begin_child_turn(run.context().clone(), canonical_user_parts.clone(), initial_turn, sources.clone())
                     .await?;
-                (None, context, None)
+                (context, None)
             }
         };
         context.window_epoch.store(epoch, std::sync::atomic::Ordering::SeqCst);
@@ -773,7 +699,7 @@ impl SessionRuntime {
                     receipt,
                     session.feature_scope(),
                     agent_turn.abort_handle(),
-                    session.feature_snapshot.as_ref().clone(),
+                    &session.feature_snapshot,
                 )
             })
             .transpose()?;
@@ -784,7 +710,7 @@ impl SessionRuntime {
         let chat = matches!(opening, Opening::Chat { .. });
         let parent = match &opening {
             Opening::Child { parent, .. } => Some(parent.clone()),
-            Opening::Chat { .. } | Opening::Round(_) => None,
+            Opening::Chat { .. } => None,
         };
         let prefixes = if chat { self.chat_prefixes(session, &model_context) } else { Vec::new() };
         let result = self
@@ -800,7 +726,7 @@ impl SessionRuntime {
                 model_parts,
                 prefixes,
                 recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
-                round,
+                round: None,
                 parent,
             })
             .await;
@@ -834,24 +760,13 @@ impl SessionRuntime {
     }
 
     /// What a chat turn's model sees ahead of the user's words: the board of
-    /// the session's other topics, each linked Work tagged with the version
-    /// this session was shown, then the prompt runtime's ephemeral parts.
+    /// the session's other topics, then the prompt runtime's ephemeral parts.
     fn chat_prefixes(&self, session: &SessionAgent, run: &RunContext) -> Vec<ChatContentPart> {
         let prompt = self.prompts.render(
             &session.feature_snapshot,
             &PromptRequest { session_id: run.session_id.clone(), topic_id: run.topic_id },
         );
-        let board = run.topic_id.and_then(|focus| {
-            #[cfg(feature = "feature-work")]
-            let presented_works = self
-                .work_intake
-                .get()
-                .map(|intake| intake.presented_work_tags(&run.session_id))
-                .unwrap_or_default();
-            #[cfg(not(feature = "feature-work"))]
-            let presented_works = std::collections::HashMap::new();
-            self.context.render_ephemeral_topics_board(&run.session_id, focus, &presented_works)
-        });
+        let board = run.topic_id.and_then(|focus| self.context.render_ephemeral_topics_board(&run.session_id, focus));
         board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()
     }
 

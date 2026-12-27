@@ -22,7 +22,6 @@ pub enum ExecutionStop {
 pub enum ModelCallKind {
     Task,
     Checkpoint,
-    GraphNode,
     Planner,
     Delegate,
 }

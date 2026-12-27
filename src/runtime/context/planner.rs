@@ -18,7 +18,7 @@ use anyhow::Result;
 use miumiu_contracts::context::TopicCheckpoint;
 use miumiu_contracts::model::ModelMessage;
 use miumiu_contracts::topic::{TopicRecord, TopicRouteDecision, TopicRouteKind};
-use miumiu_core::{TopicId, WorkId};
+use miumiu_core::TopicId;
 use mmdb::context::{ContextError, RecordBody};
 use mmdb::Actor;
 
@@ -102,12 +102,10 @@ pub(crate) fn build_fresh_tail_messages(
 pub(crate) fn build_active_topics_board_prefix(
     topics: &[TopicRecord],
     focus_topic_id: TopicId,
-    presented_works: &HashMap<WorkId, String>,
 ) -> Option<String> {
     render_active_topics_board(
         topics,
         focus_topic_id,
-        presented_works,
         MAX_ACTIVE_TOPICS_BOARD_BYTES,
     )
 }
@@ -184,17 +182,10 @@ impl ContextCoordinator {
             .restore_available_window(session, MAX_RESTORE_BYTES, None, None, Some(focus_topic_id))
             .await?;
 
-        let (topic_titles, topic_records) = self
+        let topic_titles: HashMap<_, _> = self
             .topics()
             .and_then(|reg| reg.list_topics(session).ok())
-            .map(|snap| {
-                let titles: HashMap<TopicId, String> = snap
-                    .topics
-                    .iter()
-                    .map(|t| (t.topic_id, t.title.clone()))
-                    .collect();
-                (titles, snap.topics)
-            })
+            .map(|snap| snap.topics.into_iter().map(|t| (t.topic_id, t.title)).collect())
             .unwrap_or_default();
 
         // Layer 2b: Read-only summaries for referenced or ambiguous sibling topics.
@@ -237,13 +228,7 @@ impl ContextCoordinator {
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| id.to_string());
-                    let pending = topic_records
-                        .iter()
-                        .find(|t| t.topic_id == *id)
-                        .and_then(|t| t.pending_attention.as_ref())
-                        .map(|a| format!(" (pending: {})", collapse_inline(&a.prompt, 80)))
-                        .unwrap_or_default();
-                    format!("- {id}: \"{title}\"{pending}")
+                    format!("- {id}: \"{title}\"")
                 })
                 .collect();
             messages.push(ModelMessage::user(format!(
@@ -356,9 +341,8 @@ impl ContextCoordinator {
         &self,
         session: &str,
         focus_topic_id: TopicId,
-        presented_works: &HashMap<WorkId, String>,
     ) -> Option<String> {
         let topics = self.topics()?.list_topics(session).ok()?.topics;
-        build_active_topics_board_prefix(&topics, focus_topic_id, presented_works)
+        build_active_topics_board_prefix(&topics, focus_topic_id)
     }
 }

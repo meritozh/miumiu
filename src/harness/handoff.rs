@@ -4,12 +4,11 @@ use super::{
     disclosure::Package,
     driver::{DriverInputKind, DriverModes, DriverTraits, ToolActivity},
     ledger::{usage_tokens, ApprovalPhase, AttemptEffects, AttemptKey, AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, AttemptScope, ControlCommand, RestartPolicy, Spend},
-    round::RoundMeter,
     routing::{ask_within, Requirements},
     AttemptCoordinator, Candidate, HarnessSelection, RoutingDecision, TurnRequest,
 };
 use crate::agent::types::AgentRunBudget;
-use miumiu_contracts::{permission::InteractionMode, work::WorkBudget};
+use miumiu_contracts::permission::InteractionMode;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{num::{NonZeroU64, NonZeroUsize}, time::Duration};
@@ -25,7 +24,6 @@ impl AttemptScope {
     pub(super) fn initial_grant(
         req: &TurnRequest<'_>,
         decision: &RoutingDecision,
-        owner_meter_at_dispatch: Option<Spend>,
         exclusion: Option<&str>,
     ) -> Self {
         let budget = req.agent.run_budget();
@@ -52,9 +50,7 @@ impl AttemptScope {
             prior,
             explicit_workspace: req.selection.workspace.is_some(),
             work_root: limits.and_then(|l| l.root.clone()),
-            owner_budget: limits.map(|l| l.budget.clone()).unwrap_or_default(),
             work_mutation: limits.is_some_and(|l| l.mutation),
-            owner_meter_at_dispatch,
             external_exclusion: exclusion.map(str::to_owned),
             ..Default::default()
         }
@@ -86,8 +82,8 @@ impl AttemptScope {
         self.standing_orders_digest = standing_orders_digest;
         self.workspace = decision.workspace.clone();
         self.work = req.run.work;
-        self.spec_revision = req.round.as_ref().map(|r| r.input.spec_revision);
-        self.control_revision = req.round.as_ref().map(|r| r.input.control_revision);
+        self.spec_revision = req.round.as_ref().map(|r| r.spec_revision);
+        self.control_revision = req.round.as_ref().map(|r| r.control_revision);
         self.input_digest = Some(blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string());
         Ok(())
     }
@@ -99,13 +95,9 @@ impl AttemptScope {
     }
 
     /// Whether the grant limits tokens or model calls, which only a driver
-    /// whose model calls the daemon meters can keep. A deadline and a
-    /// round's active time stop any driver.
+    /// whose model calls the daemon meters can keep.
     pub(super) fn hard(&self) -> bool {
-        self.owner_budget.max_tokens.is_some()
-            || self.owner_budget.max_model_calls.is_some()
-            || self.calls.is_some()
-            || self.tokens.is_some()
+        self.calls.is_some() || self.tokens.is_some()
     }
 
     fn remaining(cap: Option<u64>, spent: Option<u64>, name: &str) -> Result<Option<u64>> {
@@ -166,32 +158,11 @@ impl AttemptScope {
         Ok(())
     }
 
-    // The round's meter also counts its graph nodes, checkpoints and
-    // children. It is read here for attribution; the round's owner keeps its
-    // charges. Only an attempt the daemon does not meter leaves the round a
-    // count it cannot settle, and the ledger already counts that attempt's
-    // calls, and its tokens until it reports them, as unknown.
-    fn measured(&self, host: &AttemptCoordinator, a: &AttemptRecord) -> Result<(Spend, Option<RoundMeter>)> {
-        let mut spend = host.ledger().handoff_spend(a);
-        let meter = host.round_meter(a.work, &self.owner_budget)?;
-        if let Some(current) = &meter {
-            let before = self.owner_meter_at_dispatch.context("missing round meter baseline")?;
-            let since = |now: Option<u64>, then: Option<u64>| now.zip(then).and_then(|(now, then)| now.checked_sub(then));
-            let calls = since(current.settled.calls, before.calls);
-            let tokens = since(current.settled.tokens, before.tokens).filter(|_| !current.in_flight);
-            spend.calls = spend.calls.zip(calls).map(|(a, b)| a.max(b));
-            spend.tokens = spend.tokens.zip(tokens).map(|(a, b)| a.max(b));
-        }
-        Ok((spend, meter))
-    }
-
-    pub(super) fn after(host: &AttemptCoordinator, a: &AttemptRecord) -> Result<Self> {
-        let mut scope = a.scope.clone();
-        let (spent, meter) = scope.measured(host, a)?;
-        ensure!(meter.is_none_or(|m| !m.exhausted), "Work budget exhausted or unresolved");
+    pub(super) fn after(ledger: &AttemptLedger, attempt: &AttemptRecord) -> Self {
+        let mut scope = attempt.scope.clone();
+        let spent = ledger.handoff_spend(attempt);
         scope.prior.add(spent.calls, spent.tokens);
-        scope.owner_meter_at_dispatch = meter.map(|m| m.settled);
-        Ok(scope)
+        scope
     }
 
     /// A successor keeps the host, workspace and any Work baseline.
@@ -301,14 +272,6 @@ fn agent_reported(ledger: &AttemptLedger, prior: &AttemptRecord) -> Result<Value
 }
 
 impl AttemptCoordinator {
-    /// What the round `binding` names has spent, and whether it is exhausted
-    /// under `budget`; nothing for a turn that runs for no round.
-    pub(super) fn round_meter(&self, binding: Option<miumiu_core::WorkBinding>, budget: &WorkBudget) -> Result<Option<RoundMeter>> {
-        binding
-            .map(|round| self.rounds().context("Work budget authority unavailable")?.meter(round, budget))
-            .transpose()
-    }
-
     pub(super) async fn preflight_handoff(&self, key: &AttemptKey, cmd: &ControlCommand, profile: &str) -> Result<Option<(u64, Option<String>)>> {
         let snapshot = self.ledger().snapshot(&key.run_id)?.context("attempt missing")?;
         let Some(attempt) = snapshot.current else { return Ok(None) };
@@ -320,7 +283,7 @@ impl AttemptCoordinator {
                 key.fence < 16 && attempt.pending_actions.is_empty() && matches!(attempt.phase, AttemptPhase::Dispatching | AttemptPhase::Running),
                 "attempt unavailable for handoff"
             );
-            let mut grant = AttemptScope::after(self, &attempt)?;
+            let mut grant = AttemptScope::after(self.ledger(), &attempt);
             let workspace = if grant.explicit_workspace { attempt.scope.workspace.clone() } else { None };
             let mut selection = HarnessSelection { fixed: Some(profile.to_owned()), workspace, ..Default::default() };
             ask_within(&mut selection, &grant.mode);

@@ -14,8 +14,6 @@ export function purgeBlockerText(blocker: PurgeBlocker): string {
   switch (blocker.kind) {
     case "open_turn":
       return t("purge.blocker.openTurn");
-    case "work":
-      return t("purge.blocker.work", { id: blocker.work_id });
     case "graph_run":
       return t("purge.blocker.graphRun", { id: blocker.run_id });
   }
