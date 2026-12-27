@@ -6,7 +6,7 @@
 - **输入：** [explore-miumiu.md](/Users/gaowanqiu/.t3/flow-runs/miumiu-foundation-research-20261227-194123/explore-miumiu.md)（E1）、[explore-mem-cache.md](/Users/gaowanqiu/.t3/flow-runs/miumiu-foundation-research-20261227-194123/explore-mem-cache.md)（E2）、[research-1.md](/Users/gaowanqiu/.t3/flow-runs/miumiu-foundation-research-20261227-194123/research-1.md)（S1）、[research-2.md](/Users/gaowanqiu/.t3/flow-runs/miumiu-foundation-research-20261227-194123/research-2.md)（S2）、[research-3.md](/Users/gaowanqiu/.t3/flow-runs/miumiu-foundation-research-20261227-194123/research-3.md)（S3），以及 [CONTRIBUTING.md](../../CONTRIBUTING.md)、[AGENTS.md](../../AGENTS.md)。
 - **席位与模型：** 按 `~/.t3/flow-models.json` 中 `researcher.council = ["opus", "astra", "neon"]` 的顺序：**S1 = Opus**（`claude-opus-5-6`）、**S2 = Astra**（`gpt-6.3-astra`）、**S3 = Neon**（`gemini-4-neon`）。
 - **仓库：** MiuMiu `main` @ `3380185`，ontology @ `254e33b`。本节点只新增本文件，不改任何源码、配置或已有文档。
-- **性质：** 这是待 Owner 签字的设计，不是实施记录。本节点没有运行任何 Cargo、NSH 或真实模型测试。
+- **性质：** **方向已由 Owner 批准（2026-12-27，`approve-direction`）**，待拆解为各阶段实施计划；其中个人对齐（P3）的**审美、个性、Persona 对齐**属于开放问题，先做好清晰的 API / 扩展端口边界，实施前另做专门调研。本节点没有运行任何 Cargo、NSH 或真实模型测试。
 
 ## 如何读引用
 
@@ -846,6 +846,13 @@ MiuMiu 通过 acp-universe 协商 **ACP v2**（`ProtocolVersion::V2`，`src/harn
 | **Q7** | 推断出的 facts 只进复核，不进常驻 Owner Card？ | 无冲突；影响每日复核的工作量 | **只进复核**；每日一条摘要，Owner 可以批量处理 | 只进复核 |
 | **Q8** | 为确认 Codex 订阅模式实际认哪个缓存头，允许一次合成的真实模型冒烟？ | 2026-12-25：暂不跑真实模型 | **允许一次**，只用合成内容，只记录 usage | 只看 M2 遥测被动推断 |
 | **Q9** | 每个格式升级各做一次 `miumiu reset`（P1b、P2、P3 共三次）？ | 2026-12-26 已知需要 v6 reset | **接受**；startup 状态允许，且每次都有显式的停机和让位流程（`src/runtime/state_reset.rs:1-46` [S2]） | 合并成 P2 一次 reset，P1b 暂不升格式（需要 P1b 兼容旧数据中的 Work 行） |
+
+#### Owner 批注（2026-12-27）
+
+- **总体方向：`approve-direction`**（P0 缓存止血、P1a/P1b 解耦与删减、P2 单库 Turn 内核与 `/v2` 切换、外部 Ontology MCP 方向均确认）。
+- **个人对齐（§5 / P3）补充约束**：Owner 对个人对齐的预期重点在**对齐审美（taste/aesthetics）、对齐个性与风格（personality/persona）**，而不仅是事实型偏好记忆。由于这一领域目前没有标准答案：
+  1. 在 P2/P3 先设计并固定**清晰、可插拔的 API 与端口边界**（如冻结到 `SessionHead` 的 persona/card 注入契约、会话内 delta 条目、出处/信任与 purge 栅栏、可替换的对齐提取/演进接口），不把具体算法写死进内核；
+  2. 真正进入 P3 个人对齐实现前，专门围绕「审美 / 个性 / Persona 持续对齐」做一轮独立深度调研再落实现。
 
 ### 8.3 技术风险
 
