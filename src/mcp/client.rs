@@ -602,17 +602,29 @@ impl Default for McpClientManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
+
+    type Seen = Arc<std::sync::Mutex<Vec<Option<String>>>>;
+
+    pub(crate) struct EchoServer {
+        pub url: String,
+        pub seen: Seen,
+        server: tokio::task::JoinHandle<std::io::Result<()>>,
+    }
+
+    impl Drop for EchoServer {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
 
     /// A stateless streamable HTTP MCP server on loopback: JSON responses that
     /// echo the request id, 202 for notifications, and no session, so the
     /// client opens no standalone SSE stream.
-    #[tokio::test]
-    async fn streamable_http_server_connects_with_configured_headers() {
+    pub(crate) async fn echo_server() -> EchoServer {
         use axum::http::{HeaderMap, StatusCode};
         use axum::response::{IntoResponse, Response};
-        type Seen = Arc<std::sync::Mutex<Vec<Option<String>>>>;
 
         async fn handle(
             axum::extract::State(seen): axum::extract::State<Seen>,
@@ -633,6 +645,9 @@ mod tests {
                 Some("tools/list") => serde_json::json!({
                     "tools": [{ "name": "echo", "description": "Echo", "inputSchema": { "type": "object" } }],
                 }),
+                Some("tools/call") if message["params"]["name"] == "echo" => serde_json::json!({
+                    "content": [{ "type": "text", "text": message["params"]["arguments"]["text"] }],
+                }),
                 _ => return StatusCode::BAD_REQUEST.into_response(),
             };
             axum::Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
@@ -645,10 +660,20 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        EchoServer { url, seen, server }
+    }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streamable_http_server_connects_with_configured_headers() {
+        let server = testing::echo_server().await;
         let manager = McpClientManager::new();
         let config = McpServerConfig::StreamableHttp(McpHttpConfig {
-            url,
+            url: server.url.clone(),
             headers: HashMap::from([("Authorization".into(), "Bearer loopback".into())]),
         });
         manager.connect("remote", &config).await.unwrap();
@@ -656,10 +681,9 @@ mod tests {
         assert_eq!(tools.iter().map(|t| t.qualified_name.as_str()).collect::<Vec<_>>(), ["mcp__remote__echo"]);
         assert!(manager.get_statuses().await.iter().all(|s| s.connected));
         manager.disconnect("remote").await.unwrap();
-        server.abort();
 
         // initialize, the initialized notification, and tools/list all carry the header.
-        let seen = seen.lock().unwrap();
+        let seen = server.seen.lock().unwrap();
         assert!(seen.len() >= 3 && seen.iter().all(|auth| auth.as_deref() == Some("Bearer loopback")), "{seen:?}");
     }
 
