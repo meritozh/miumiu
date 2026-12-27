@@ -1,4 +1,5 @@
 use super::*;
+use crate::permission::Gate;
 
 impl ToolPolicy {
     pub fn subject(&self) -> Digest {
@@ -8,34 +9,126 @@ impl ToolPolicy {
     }
 }
 
+/// The effect target survives changes to arguments, policy and epoch.
+/// A new finding of absence invalidates earlier consent for this target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reapproval {
+    tool: String,
+    claim: ResourceClaim,
+    gate: GateId,
+}
+
 impl SessionState {
     pub(super) fn grant(&mut self, subject: Digest) {
-        self.reapproval.remove(&subject);
         self.grants.insert(subject);
     }
 
-    pub(super) fn require_approval(&mut self, subject: Digest) {
-        self.grants.remove(&subject);
-        self.reapproval.insert(subject);
+    pub(super) fn require_approval(&mut self, target: Reapproval) {
+        self.reapproval
+            .retain(|old| old.tool != target.tool || old.claim != target.claim);
+        self.reapproval.push(target);
+    }
+
+    fn retry_subject(&self, intent: &Intent) -> Option<Digest> {
+        let claim = intent.write_claim()?;
+        let latest = self
+            .reapproval
+            .iter()
+            .rev()
+            .find(|target| target.tool == intent.policy.tool && target.claim.overlaps(claim))?;
+        // The gate identity separates pre-resolution grants (including one
+        // for a different spelling of the retry) from new, exact approvals.
+        let mut hash = blake3::Hasher::new();
+        hash.update(latest.gate.0.as_bytes());
+        hash.update(&intent.policy.subject());
+        Some(*hash.finalize().as_bytes())
     }
 }
 
 impl SessionView {
-    pub fn confirmation_subject(&self, gate: GateId) -> Option<Digest> {
-        let gate = self.gates.get(&gate)?;
-        let Ask::ConfirmEffect { call, .. } = gate.ask else {
-            return None;
+    fn confirmation_target(&self, id: GateId) -> Result<Reapproval, Rejection> {
+        let gate = self.gates.get(&id).ok_or(Rejection::StaleGate)?;
+        let Ask::ConfirmEffect { call, claim } = &gate.ask else {
+            return Err(Rejection::InvalidAnswer);
         };
         self.window
             .iter()
             .rev()
             .find_map(|record| match &record.entry {
-                Entry::Intent(intent) if record.turn == gate.turn && intent.call == call => {
-                    Some(intent.policy.subject())
+                Entry::Intent(intent) if record.turn == gate.turn && intent.call == *call => {
+                    Some(Reapproval {
+                        tool: intent.policy.tool.clone(),
+                        claim: claim.clone(),
+                        gate: id,
+                    })
                 }
                 _ => None,
             })
+            .ok_or(Rejection::CallMismatch)
     }
+
+    /// Return the exact subject to put before the Owner, or None if this
+    /// call may proceed. Both proposal and final Intent use this decision.
+    pub fn approval(
+        &self,
+        root: &SessionView,
+        intent: &Intent,
+        policy: Gate,
+    ) -> Result<Option<Digest>, Rejection> {
+        let owner = match self.head.spec.kind {
+            SessionKind::Child { parent, .. } => parent,
+            _ => self.head.spec.id,
+        };
+        if root.head.spec.id != owner || policy == Gate::Refuse {
+            return Err(Rejection::Denied);
+        }
+        let retry = root.state.retry_subject(intent);
+        let subject = retry.unwrap_or_else(|| intent.policy.subject());
+        if let Some(gate) = self.gates.values().find(|gate| {
+            gate.turn == self.state.last_turn
+                && matches!(gate.ask, Ask::Approval {call, ..} if call == intent.call)
+        }) {
+            if !matches!(gate.ask, Ask::Approval {subject: Some(key), ..} if key == subject)
+                || !matches!(gate.answer, Some(Answer::Accept | Answer::AcceptForSession))
+            {
+                return Err(Rejection::Denied);
+            }
+            return Ok(None);
+        }
+        let needs_consent = retry.is_some() || policy == Gate::Ask;
+        Ok((needs_consent && !root.state.grants.contains(&subject)).then_some(subject))
+    }
+}
+
+/// A child's verdict and the root's retry restriction must commit together.
+/// A subsequent child consults that same root even after a restart.
+pub fn resolve_effect(
+    view: &SessionView,
+    root: &SessionView,
+    gate: GateId,
+    evidence: String,
+    resolution: Resolution,
+    env: &Supplied,
+) -> Result<Vec<ChangeSet>, Rejection> {
+    let SessionKind::Child { parent, .. } = view.head.spec.kind else {
+        return Ok(vec![decide(
+            view,
+            Command::Resolve(gate, evidence, resolution),
+            env,
+        )?]);
+    };
+    if parent != root.head.spec.id {
+        return Err(Rejection::Denied);
+    }
+    let mut child = Decision::new(view, root, env);
+    let retry = child.resolve(gate, evidence, resolution)?;
+    let mut batch = vec![child.into_change()?];
+    if let Some(target) = retry {
+        let mut owner = Decision::new(root, root, env);
+        owner.change.state.require_approval(target);
+        batch.push(owner.into_change()?);
+    }
+    Ok(batch)
 }
 
 impl Decision<'_> {
@@ -104,17 +197,13 @@ impl Decision<'_> {
         id: GateId,
         evidence: String,
         resolution: Resolution,
-    ) -> Result<(), Rejection> {
+    ) -> Result<Option<Reapproval>, Rejection> {
         if !matches!(self.open(id)?.ask, Ask::ConfirmEffect { .. }) || evidence.trim().is_empty() {
             return Err(Rejection::InvalidAnswer);
         }
-        if resolution == Resolution::Absent
-            && !matches!(self.view.head.spec.kind, SessionKind::Child { .. })
-        {
-            if let Some(subject) = self.view.confirmation_subject(id) {
-                self.change.state.require_approval(subject);
-            }
-        }
+        let target = (resolution == Resolution::Absent)
+            .then(|| self.view.confirmation_target(id))
+            .transpose()?;
         self.verdict(
             id,
             Answer::Resolved {
@@ -122,7 +211,8 @@ impl Decision<'_> {
                 resolution,
             },
             Actor::Owner,
-        )
+        )?;
+        Ok(target)
     }
 
     pub(super) fn close_gates(&mut self) -> Result<(), Rejection> {

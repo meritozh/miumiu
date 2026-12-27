@@ -299,3 +299,74 @@ async fn an_absent_effect_requires_fresh_authority_even_after_a_grant_and_restar
     assert_eq!(echo.calls.lock().unwrap().as_slice(), ["uncertain"]);
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn absent_requires_an_explicit_verdict_for_a_reworded_write_after_reopen() {
+    use miumiu_core::{entry::Ask, tool::ApprovalClass};
+    for mode in [RuntimeMode::FullAccess, RuntimeMode::AutoAcceptEdits] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let echo = Arc::new(Echo {
+            effect: ToolEffectContract::non_idempotent_write()
+                .with_approval(ApprovalClass::WorkspaceEdit),
+            ..Default::default()
+        });
+        let model = MockModel::from_stream_turns([
+            vec![children::echo("uncertain")],
+            vec![children::echo("reworded")],
+            vec![Mock::text("done")],
+            vec![children::echo("reworded")],
+            vec![children::echo("another")],
+            vec![Mock::text("declined")],
+        ]);
+        let kernel = Kernel::start(
+            mmdb::Store::create(&path).unwrap(),
+            Drivers {
+                tools: echo.clone(),
+                ..drivers(dir.path(), model)
+            },
+        )
+        .unwrap();
+        let mut open = chat(dir.path());
+        open.mode.runtime = mode;
+        let id = kernel.open(open).await.unwrap();
+        kernel
+            .submit(id, input("go", WhenBusy::Reject))
+            .await
+            .unwrap();
+        through_turn(&mut kernel.watch(id, None), 1).await;
+        let (review, _) = approval(&mut kernel.inbox(None)).await;
+        kernel
+            .resolve(review, "verified absent".into(), Resolution::Absent)
+            .await
+            .unwrap();
+        let kernel = kernel.reopen(path).await.unwrap();
+        kernel
+            .submit(id, input("again", WhenBusy::Reject))
+            .await
+            .unwrap();
+        let (retry, row) = approval(&mut kernel.inbox(None)).await;
+        assert!(matches!(row.gate.ask, Ask::Approval { .. }));
+        assert_eq!(echo.calls.lock().unwrap().as_slice(), ["uncertain"]);
+        kernel
+            .answer(retry, 1, Answer::AcceptForSession)
+            .await
+            .unwrap();
+        through_turn(&mut kernel.watch(id, None), 2).await;
+        kernel
+            .submit(id, input("more", WhenBusy::Reject))
+            .await
+            .unwrap();
+        let (changed, row) = approval(&mut kernel.inbox(None)).await;
+        assert!(
+            matches!(row.gate.ask, Ask::Approval { description, .. } if description.contains("another"))
+        );
+        kernel.answer(changed, 1, Answer::Decline).await.unwrap();
+        through_turn(&mut kernel.watch(id, None), 3).await;
+        assert_eq!(
+            echo.calls.lock().unwrap().as_slice(),
+            ["uncertain", "reworded", "reworded"]
+        );
+        kernel.shutdown().await.unwrap();
+    }
+}

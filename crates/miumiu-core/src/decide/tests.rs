@@ -610,3 +610,37 @@ fn external_insertion_is_distinct_from_dispatch_and_from_a_finished_answer() {
         }
     ));
 }
+
+#[test]
+fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
+    let mut view = started();
+    propose(&mut view, &[1, 2]);
+    let mut retry = intent(2);
+    retry.policy.boundary = [7; 32];
+    commit(&mut view, Command::Grant(retry.policy.subject()));
+    commit(&mut view, event(Event::Intent(intent(1))));
+    commit(&mut view, tool(1, Completion::EffectUnknown));
+    commit(
+        &mut view,
+        Command::Resolve(
+            env().ids.gate.unwrap(),
+            "no write".into(),
+            Resolution::Absent,
+        ),
+    );
+    retry.claim = Some(ResourceClaim::Workspace("/other".into()));
+    assert!(decide(&view, event(Event::Intent(retry.clone())), &env()).is_ok());
+    retry.claim = Some(ResourceClaim::Workspace("/project/sub".into()));
+    assert_eq!(
+        decide(&view, event(Event::Intent(retry.clone())), &env()),
+        Err(Rejection::Denied)
+    );
+    retry.claim = None;
+    assert_eq!(
+        decide(&view, event(Event::Intent(retry.clone())), &env()),
+        Err(Rejection::Denied)
+    );
+    retry.policy.execution = Execution::Builtin;
+    retry.effect = EffectClass::ReadOnly;
+    assert!(decide(&view, event(Event::Intent(retry)), &env()).is_ok());
+}

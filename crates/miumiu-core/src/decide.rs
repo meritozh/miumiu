@@ -13,6 +13,7 @@ pub use calls::args_digest;
 mod external;
 pub use external::ExternalResult;
 mod gates;
+pub use gates::{resolve_effect, Reapproval};
 mod inputs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +104,7 @@ pub struct SessionState {
     pub queue: VecDeque<Submission>,
     pub grants: BTreeSet<Digest>,
     /// Absence is evidence about the past, never permission to retry.
-    pub reapproval: BTreeSet<Digest>,
+    pub reapproval: Vec<Reapproval>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,7 +140,6 @@ pub enum Command {
     Stop,
     Recover,
     Grant(Digest),
-    RequireApproval(Digest),
     Answer(GateId, GateRevision, Answer),
     Resolve(GateId, String, Resolution),
     Observed(Observation),
@@ -322,16 +322,22 @@ impl ChangeSet {
 }
 
 pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<ChangeSet, Rejection> {
-    let mut decision = Decision {
-        view,
-        env,
-        change: ChangeSet::pending(view),
-    };
+    decide_in_tree(view, view, cmd, env)
+}
+
+/// Child dispatch consults the live root's authority. A child cannot
+/// dispatch by presenting just its own (possibly older) session state.
+pub fn decide_in_tree(
+    view: &SessionView,
+    root: &SessionView,
+    cmd: Command,
+    env: &Supplied,
+) -> Result<ChangeSet, Rejection> {
+    let mut decision = Decision::new(view, root, env);
     match cmd {
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
-        Command::RequireApproval(subject) => decision.change.state.require_approval(subject),
         Command::Grant(subject) => {
             if matches!(view.head.spec.kind, SessionKind::Child { .. }) {
                 return Err(Rejection::Denied);
@@ -341,26 +347,49 @@ pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<Change
         Command::Recover => decision.recover()?,
         Command::Stop => decision.stop()?,
         Command::Answer(id, revision, answer) => decision.answer(id, revision, answer)?,
-        Command::Resolve(id, evidence, resolution) => decision.resolve(id, evidence, resolution)?,
+        Command::Resolve(id, evidence, resolution) => {
+            if let Some(target) = decision.resolve(id, evidence, resolution)? {
+                // Child resolutions require a second, atomic change on the root.
+                if matches!(view.head.spec.kind, SessionKind::Child { .. }) {
+                    return Err(Rejection::Denied);
+                }
+                decision.change.state.require_approval(target);
+            }
+        }
         Command::Observed(obs) => decision.observe(obs)?,
     }
-    if decision.change.replay.is_none() {
-        decision.change.state.version = view
-            .state
-            .version
-            .checked_add(1)
-            .ok_or(Rejection::Overflow)?;
-    }
-    Ok(decision.change)
+    decision.into_change()
 }
 
 struct Decision<'a> {
+    root: &'a SessionView,
     view: &'a SessionView,
     env: &'a Supplied,
     change: ChangeSet,
 }
 
-impl Decision<'_> {
+impl<'a> Decision<'a> {
+    fn new(view: &'a SessionView, root: &'a SessionView, env: &'a Supplied) -> Self {
+        Self {
+            view,
+            root,
+            env,
+            change: ChangeSet::pending(view),
+        }
+    }
+
+    fn into_change(mut self) -> Result<ChangeSet, Rejection> {
+        if self.change.replay.is_none() {
+            self.change.state.version = self
+                .view
+                .state
+                .version
+                .checked_add(1)
+                .ok_or(Rejection::Overflow)?;
+        }
+        Ok(self.change)
+    }
+
     fn append(&mut self, turn: Turn, entry: Entry) -> Result<(), Rejection> {
         let seq = self
             .change

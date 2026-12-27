@@ -29,7 +29,7 @@ impl Decision<'_> {
             || intent.policy.args_digest != package.0
             || input.prompt.is_empty()
             || input.prompt.len() > MAX_BYTES
-            || input.through != self.view.state.seq
+            || !self.prompt_current(intent.call, input.through)
         {
             return Err(Rejection::InvalidInput);
         }
@@ -47,6 +47,21 @@ impl Decision<'_> {
                 visibility,
             },
         )
+    }
+
+    // A retry may have waited for an explicit Owner decision. Only that
+    // gate and its verdict can follow the exact input used for this package.
+    fn prompt_current(&self, call: CallId, through: Seq) -> bool {
+        if through == self.view.state.seq {
+            return true;
+        }
+        let [.., ask, answer] = self.view.window.as_slice() else {
+            return false;
+        };
+        matches!((&ask.entry, &answer.entry),
+            (Entry::Gate { gate, ask: Ask::Approval { call: id, .. } },
+             Entry::Verdict { gate: resolved, answer: Answer::Accept | Answer::AcceptForSession, .. })
+                if ask.seq.checked_sub(1) == Some(through) && *id == call && gate == resolved)
     }
 
     pub(super) fn external_update(&mut self, update: ExternalUpdate) -> Result<(), Rejection> {

@@ -42,19 +42,10 @@ pub fn delegate(
     budget
         .reserve(env.now_ms, matches!(spec.agent, AgentRef::Builtin { .. }))
         .ok_or(Rejection::Exhausted)?;
-    let mut decision = Decision {
-        view: parent,
-        env,
-        change: ChangeSet::pending(parent),
-    };
+    let mut decision = Decision::new(parent, parent, env);
     let call = intent.call;
     decision.intent(intent)?;
     decision.child(call, brief.clone())?;
-    decision.change.state.version = parent
-        .state
-        .version
-        .checked_add(1)
-        .ok_or(Rejection::Overflow)?;
     let open = ChangeSet::open(child);
     let mut begin = decide(
         &SessionView::new(child.record().clone()),
@@ -75,7 +66,7 @@ pub fn delegate(
         .ok_or(Rejection::NotRunning)?
         .claims
         .clone_from(&turn.claims);
-    Ok(vec![decision.change, open, begin])
+    Ok(vec![decision.into_change()?, open, begin])
 }
 
 /// Return the unused allocation and the original loans, excluding any

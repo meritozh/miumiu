@@ -574,3 +574,45 @@ async fn widened_plan_quarantine_coexists_with_another_tree_live_and_at_recovery
         kernel.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn absent_requires_consent_before_a_new_writable_prompt_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, agent) = start(
+        dir.path(),
+        Script::answering([Prompted::Widen("auto"), answer("done")]),
+    );
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("work", WhenBusy::Reject))
+        .await
+        .unwrap();
+    ended(
+        &through_turn(&mut kernel.watch(id, None), 1).await,
+        Outcome::Interrupted,
+    );
+    let (gate, _) = control::approval(&mut kernel.inbox(None)).await;
+    kernel
+        .resolve(gate, "no effect".into(), Resolution::Absent)
+        .await
+        .unwrap();
+    let kernel = kernel.reopen(dir.path().join("store")).await.unwrap();
+    kernel
+        .submit(id, input("try differently", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, row) = control::approval(&mut kernel.inbox(None)).await;
+    assert!(
+        matches!(row.gate.ask, Ask::Approval { description, .. } if description.contains("try differently"))
+    );
+    assert_eq!(agent.seen.lock().unwrap().prompts.len(), 1);
+    kernel
+        .answer(gate, row.gate.revision, Answer::Accept)
+        .await
+        .unwrap();
+    let records = through_turn(&mut kernel.watch(id, None), 2).await;
+    ended(&records, Outcome::Completed);
+    assert_eq!(answers(&records), ["done"]);
+    assert_eq!(agent.seen.lock().unwrap().prompts.len(), 2);
+    kernel.shutdown().await.unwrap();
+}

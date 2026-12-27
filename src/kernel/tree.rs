@@ -12,15 +12,15 @@ use super::{
 };
 use super::{history, PreviewDigest, PurgeReport};
 use miumiu_core::{
+    brief::Disclosure,
     decide::{
         decide, ChangeSet, Command, Event, Ids, Observation, Receipt, Rejection, SessionView,
         Submission, Supplied, TurnState, WhenBusy,
     },
-    entry::{Answer, Ask, Entry, ModelItem, Outcome, Part, Resolution},
+    entry::{Answer, Ask, Entry, Intent, ModelItem, Outcome, Part, Resolution},
     render::render,
     session::{
-        AgentRef, CallId, Digest, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId,
-        Turn,
+        AgentRef, CallId, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId, Turn,
     },
 };
 use std::{
@@ -50,6 +50,13 @@ enum Action {
     Resolve(GateId, String, Resolution, Reply<()>),
     Generate(Turn, bool, Reply<Generation>),
     Dispatch(Turn, CallId, Reply<Next>),
+    Prepare(
+        Turn,
+        Intent,
+        Disclosure,
+        u64,
+        Reply<Option<oneshot::Receiver<()>>>,
+    ),
     Permission(Turn, AskedApproval, oneshot::Sender<Verdict>, Reply<()>),
     Observed(Observation, Reply<()>),
 }
@@ -113,6 +120,31 @@ impl Mailbox {
     pub async fn dispatch(&self, turn: Turn, call: CallId) -> Result<Next> {
         self.request(|reply| Action::Dispatch(turn, call, reply))
             .await
+    }
+
+    pub async fn prepare(
+        &self,
+        turn: Turn,
+        intent: Intent,
+        input: &Disclosure,
+        visibility: u64,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        loop {
+            let package = Disclosure {
+                prompt: input.prompt.clone(),
+                through: input.through,
+            };
+            let wait = self
+                .request(|reply| Action::Prepare(turn, intent.clone(), package, visibility, reply))
+                .await?;
+            let Some(verdict) = wait else { return Ok(()) };
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Err(Error::Stopped),
+                response = verdict => response.map_err(|_| Error::Stopped)?,
+            }
+        }
     }
 
     pub async fn permission(
@@ -249,6 +281,9 @@ impl Tree {
                 Action::Dispatch(turn, call, reply) => {
                     let _ = reply.send(self.dispatch(id, turn, call).await);
                 }
+                Action::Prepare(turn, intent, input, visibility, reply) => {
+                    let _ = reply.send(self.prepare(id, turn, intent, input, visibility).await);
+                }
                 Action::Permission(turn, ask, answer, reply) => {
                     let _ = reply.send(self.permission(id, turn, ask, answer).await);
                 }
@@ -299,6 +334,9 @@ impl Action {
                 let _ = tx.send(Err(error));
             }
             Self::Purge(_, tx) => {
+                let _ = tx.send(Err(error));
+            }
+            Self::Prepare(.., tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Expire(..) => {}
@@ -388,10 +426,15 @@ impl Session {
     }
 
     fn disclosure_epoch(&self) -> Option<mmdb::CommitCursor> {
-        self.view.window.iter().rev().find_map(|r| match r.entry {
-            Entry::ExternalPrompt { visibility, .. } => Some(mmdb::CommitCursor(visibility)),
-            _ => None,
-        })
+        self.view
+            .window
+            .iter()
+            .rev()
+            .take_while(|r| r.turn == self.view.state.last_turn)
+            .find_map(|r| match r.entry {
+                Entry::ExternalPrompt { visibility, .. } => Some(mmdb::CommitCursor(visibility)),
+                _ => None,
+            })
     }
 
     async fn submit(&mut self, input: Submission) -> Result<Receipt> {
@@ -586,11 +629,6 @@ impl Session {
 
     async fn permit(&mut self, turn: Turn, dispatch: builtin::Dispatch) -> Result<Next> {
         let call = dispatch.intent.call;
-        self.observed(Observation {
-            turn,
-            event: Event::Intent(dispatch.intent.clone()),
-        })
-        .await?;
         // The commit made this exact attempt in-flight. Dispatch still
         // requires a live gate, reservation and claim at the I/O boundary.
         if let Err(error) = dispatch.check(&self.view, &self.drivers) {

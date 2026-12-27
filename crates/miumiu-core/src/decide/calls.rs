@@ -10,6 +10,20 @@ pub fn args_digest(arguments: &serde_json::Value) -> Digest {
     *hash.finalize().as_bytes()
 }
 
+impl Intent {
+    pub(super) fn write_claim(&self) -> Option<&ResourceClaim> {
+        if matches!(self.effect, EffectClass::Pure | EffectClass::ReadOnly)
+            && !matches!(
+                self.policy.execution,
+                Execution::Shell | Execution::Mcp | Execution::AcpWritable
+            )
+        {
+            return None;
+        }
+        Some(self.claim.as_ref().unwrap_or(&ResourceClaim::Unknown))
+    }
+}
+
 impl Decision<'_> {
     pub(super) fn reserve_model(&mut self, metered: bool) -> Result<(), Rejection> {
         self.ready()?;
@@ -100,7 +114,10 @@ impl Decision<'_> {
     pub(super) fn intent(&mut self, mut intent: Intent) -> Result<(), Rejection> {
         if !intent.policy.permitted
             || self.waiting()
-            || self.declined(intent.call)
+            || self
+                .view
+                .approval(self.root, &intent, crate::permission::Gate::Allow)?
+                .is_some()
             || self.quarantined(&intent)
         {
             return Err(Rejection::Denied);
@@ -161,26 +178,12 @@ impl Decision<'_> {
     // Cross-session acquisition is the tree actor's job. A local unresolved
     // effect still fences overlapping writes after its own turn has ended.
     fn quarantined(&self, intent: &Intent) -> bool {
-        if matches!(intent.effect, EffectClass::Pure | EffectClass::ReadOnly)
-            && !matches!(
-                intent.policy.execution,
-                Execution::Shell | Execution::Mcp | Execution::AcpWritable
-            )
-        {
+        let Some(target) = intent.write_claim() else {
             return false;
-        }
-        let target = intent.claim.as_ref().unwrap_or(&ResourceClaim::Unknown);
+        };
         self.view.gates.values().any(|gate| {
             gate.answer.is_none()
                 && matches!(&gate.ask, Ask::ConfirmEffect {claim,..} if claim.overlaps(target))
-        })
-    }
-
-    fn declined(&self, call: CallId) -> bool {
-        self.view.gates.values().any(|gate| {
-            gate.turn == self.view.state.last_turn
-                && matches!(gate.ask, Ask::Approval {call:id,..} if id == call)
-                && !matches!(gate.answer, Some(Answer::Accept | Answer::AcceptForSession))
         })
     }
 

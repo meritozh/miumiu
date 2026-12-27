@@ -427,3 +427,56 @@ async fn returning_a_loan_during_acp_quarantine_does_not_authorize_another_write
     assert_eq!(held[0].session, agent);
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn absent_child_effect_requires_fresh_consent_in_a_new_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let family = Arc::new(Family::default());
+    let model = MockModel::from_stream_turns([
+        vec![delegate()],
+        vec![echo("uncertain")],
+        vec![Mock::text("inspect")],
+        vec![delegate()],
+        vec![echo("reworded")],
+        vec![Mock::text("child done")],
+        vec![Mock::text("done")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        Drivers {
+            tools: family.clone(),
+            ..drivers(dir.path(), model)
+        },
+    )
+    .unwrap();
+    let root = kernel.open(chat(dir.path())).await.unwrap();
+    results::submit(&kernel, root, "work", 1).await;
+    let (gate, first) = approval(&mut kernel.inbox(None)).await;
+    let kernel = kernel.reopen(path.clone()).await.unwrap();
+    kernel
+        .resolve(gate, "absent".into(), Resolution::Absent)
+        .await
+        .unwrap();
+    let kernel = kernel.reopen(path).await.unwrap();
+    kernel
+        .submit(root, input("retry", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, next) = approval(&mut kernel.inbox(None)).await;
+    assert_eq!(next.root, root);
+    assert_ne!(next.session, first.session);
+    assert_ne!(next.session, root);
+    assert!(matches!(next.gate.ask, Ask::Approval { .. }));
+    assert_eq!(family.0.calls.lock().unwrap().as_slice(), ["uncertain"]);
+    kernel
+        .answer(gate, next.gate.revision, Answer::Accept)
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(root, None), 2).await;
+    assert_eq!(
+        family.0.calls.lock().unwrap().as_slice(),
+        ["uncertain", "reworded"]
+    );
+    kernel.shutdown().await.unwrap();
+}

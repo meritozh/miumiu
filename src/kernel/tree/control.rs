@@ -103,33 +103,77 @@ impl Tree {
         if dispatch.effect.approval == miumiu_core::tool::ApprovalClass::Child {
             return self.open_child(id, dispatch).await;
         }
-        let policy = &dispatch.intent.policy;
-        let subject = policy.subject();
-        let root = &root.view.state;
-        let consent = session.consent(call, subject)? || root.grants.contains(&subject);
         let mode = &session.head.spec().mode_ceiling;
-        let gate = match builtin_gate(&dispatch.effect, mode, consent) {
-            Gate::Allow if !consent && root.reapproval.contains(&subject) => Gate::Ask,
-            gate => gate,
-        };
-        match gate {
-            Gate::Refuse => Err(Rejection::Denied.into()),
-            Gate::Allow => {
-                self.sessions
-                    .get_mut(&id)
-                    .unwrap()
-                    .permit(turn, dispatch)
-                    .await
-            }
-            Gate::Ask => {
-                let ask = Ask::Approval {
-                    call,
-                    description: format!("{} {}", policy.tool, dispatch.arguments),
-                    subject: Some(subject),
-                };
-                self.sessions.get_mut(&id).unwrap().ask(turn, ask).await
-            }
+        let policy = builtin_gate(&dispatch.effect, mode, false);
+        if let Some(subject) = session
+            .view
+            .approval(&root.view, &dispatch.intent, policy)?
+        {
+            let ask = Ask::Approval {
+                call,
+                description: format!("{} {}", dispatch.intent.policy.tool, dispatch.arguments),
+                subject: Some(subject),
+            };
+            let wake = self.sessions.get_mut(&id).unwrap().ask(turn, ask).await?;
+            return Ok(Next::Waiting(wake));
         }
+        self.commit_dispatch(id, turn, Event::Intent(dispatch.intent.clone()))
+            .await?;
+        self.sessions
+            .get_mut(&id)
+            .unwrap()
+            .permit(turn, dispatch)
+            .await
+    }
+
+    pub(super) async fn prepare(
+        &mut self,
+        id: SessionId,
+        turn: Turn,
+        intent: Intent,
+        input: Disclosure,
+        visibility: u64,
+    ) -> Result<Option<oneshot::Receiver<()>>> {
+        let session = &self.sessions[&id];
+        let root = &self.sessions[&self.root];
+        if let Some(subject) = session.view.approval(&root.view, &intent, Gate::Allow)? {
+            let ask = Ask::Approval {
+                call: intent.call,
+                description: format!("{} {}", intent.policy.tool, input.prompt),
+                subject: Some(subject),
+            };
+            return self
+                .sessions
+                .get_mut(&id)
+                .unwrap()
+                .ask(turn, ask)
+                .await
+                .map(Some);
+        }
+        self.commit_dispatch(
+            id,
+            turn,
+            Event::ExternalPrompt {
+                intent,
+                input,
+                visibility,
+            },
+        )
+        .await?;
+        Ok(None)
+    }
+
+    async fn commit_dispatch(&mut self, id: SessionId, turn: Turn, event: Event) -> Result<()> {
+        let change = miumiu_core::decide::decide_in_tree(
+            &self.sessions[&id].view,
+            &self.sessions[&self.root].view,
+            Command::Observed(Observation { turn, event }),
+            &Supplied {
+                now_ms: self.drivers.clock.now_ms(),
+                ids: Ids::default(),
+            },
+        )?;
+        self.commit(vec![change]).await
     }
 
     pub(super) async fn resolve(
@@ -139,14 +183,18 @@ impl Tree {
         evidence: String,
         resolution: Resolution,
     ) -> Result<()> {
-        let session = &self.sessions[&id];
-        let mut batch = vec![session.decide(Command::Resolve(gate, evidence, resolution))?];
-        if resolution == Resolution::Absent && self.root != id {
-            if let Some(subject) = session.view.confirmation_subject(gate) {
-                let root = self.session(self.root).await?;
-                batch.push(root.decide(Command::RequireApproval(subject))?);
-            }
-        }
+        self.session(self.root).await?;
+        let batch = miumiu_core::decide::resolve_effect(
+            &self.sessions[&id].view,
+            &self.sessions[&self.root].view,
+            gate,
+            evidence,
+            resolution,
+            &Supplied {
+                now_ms: self.drivers.clock.now_ms(),
+                ids: Ids::default(),
+            },
+        )?;
         self.commit(batch).await
     }
 
@@ -229,25 +277,10 @@ impl Tree {
 }
 
 impl Session {
-    fn consent(&self, call: CallId, subject: Digest) -> Result<bool> {
-        let gate = self
-            .view
-            .gates
-            .values()
-            .find(|g| matches!(g.ask, Ask::Approval {call: id, ..} if id == call));
-        let Some(gate) = gate else { return Ok(false) };
-        if !matches!(gate.ask, Ask::Approval {subject: Some(key), ..} if key == subject)
-            || !matches!(gate.answer, Some(Answer::Accept | Answer::AcceptForSession))
-        {
-            return Err(Rejection::Denied.into());
-        }
-        Ok(true)
-    }
-
-    async fn ask(&mut self, turn: Turn, ask: Ask) -> Result<Next> {
+    async fn ask(&mut self, turn: Turn, ask: Ask) -> Result<oneshot::Receiver<()>> {
         let (wake, receiver) = oneshot::channel();
         self.wait_for(turn, ask, Responder::Builtin(wake)).await?;
-        Ok(Next::Waiting(receiver))
+        Ok(receiver)
     }
 
     async fn wait_for(&mut self, turn: Turn, ask: Ask, wake: Responder) -> Result<()> {

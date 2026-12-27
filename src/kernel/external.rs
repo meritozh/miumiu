@@ -431,17 +431,7 @@ impl Exchange {
                 let intent = worker.intent(spec, input, &binding)?;
                 self.writable = intent.policy.execution == Execution::AcpWritable;
                 mailbox
-                    .report(
-                        turn,
-                        Event::ExternalPrompt {
-                            intent,
-                            input: Disclosure {
-                                prompt: input.prompt.clone(),
-                                through: input.through,
-                            },
-                            visibility: worker.epoch.0,
-                        },
-                    )
+                    .prepare(turn, intent, input, worker.epoch.0, &worker.stop)
                     .await?;
                 self.binding = Some(binding);
                 if *worker.visibility.borrow() != worker.epoch
