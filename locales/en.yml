@@ -105,7 +105,6 @@ approvals:
     decline: "Decline"
     cancel: "Cancel this turn"
   waitsUntil: "Waits until %{time}"
-  work: "For Work %{id}"
   noLongerWaits: "This request no longer waits: it was answered elsewhere or it expired."
 
 harness:
@@ -205,7 +204,7 @@ chat:
     fork: "Fork conversation"
     replyToTopic: "Reply to topic"
     replyAssistantA11y: "Reply to assistant turn topic"
-    noticeReplyA11y: "Reply to work notice"
+    noticeReplyA11y: "Reply to notice"
     previewImage: "Preview %{name}"
     topicBadgeA11y: "Filter by topic %{title}"
   worked:
@@ -268,8 +267,6 @@ inspector:
       suspended: "Suspended"
       resolved: "Resolved"
     focused: "%{status} • Focus"
-    attention: "Attention: %{prompt}"
-    linkedWorks: "Linked works: %{count}"
     workspace: "Workspace: %{path}"
     filter: "Filter"
     showAll: "All"

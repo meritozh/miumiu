@@ -460,7 +460,6 @@ fn command_request(id: &str, session: &str, description: &str) -> ApprovalView {
             key: AttemptKey { run_id: format!("run-{id}"), attempt_id: "a-1".into(), fence: 1 },
             approval_id: format!("call-{id}"),
             kind: RequestKind::Command,
-            work_id: None,
             expires_at_ms: 4_102_444_800_000,
         },
     }
@@ -963,19 +962,16 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
                 json!({
                     "topicId": topic_a, "sessionId": "sess-default", "revision": 1,
                     "title": "Storage Refactor", "status": "active",
-                    "linkedWorks": ["work_1"], "pendingAttention": null,
                     "createdAtTs": 100, "updatedAtTs": 200
                 }),
                 json!({
                     "topicId": topic_b, "sessionId": "sess-default", "revision": 1,
                     "title": "UI Polish", "status": "waiting_user",
-                    "linkedWorks": [], "pendingAttention": { "prompt": "Confirm contrast" },
                     "createdAtTs": 150, "updatedAtTs": 250
                 }),
                 json!({
                     "topicId": topic_c, "sessionId": "sess-default", "revision": 1,
                     "title": "Docs Cleanup", "status": "active",
-                    "linkedWorks": [], "pendingAttention": null,
                     "createdAtTs": 120, "updatedAtTs": 180
                 }),
             ],
@@ -997,7 +993,7 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
                     "topicId": topic_b, "status": "completed", "disposition": "visible",
                     "startedAtTs": 200, "completedAtTs": 201, "elapsedMs": 100, "error": null,
                     "items": [
-                        turn_item("run-b-notice", "notice", 3, 200, 201, json!({ "type": "notice", "level": "info", "text": "Work needs answer on contrast" }))
+                        turn_item("run-b-notice", "notice", 3, 200, 201, json!({ "type": "notice", "level": "info", "text": "Please confirm contrast" }))
                     ]
                 }),
             ],
@@ -1023,10 +1019,9 @@ fn session_topics_badges_reply_pill_and_inspector_workspace_override_work() {
     assert_eq!(req["topicId"], topic_b);
     assert_eq!(req["replyToItemId"], "run-b-notice-notice");
 
-    // Open Inspector -> verify topics + pending attention + workspace override PATCH
+    // Open Inspector -> verify topics + workspace override PATCH
     h.app.press("id:inspector-toggle-btn").unwrap();
     h.app.wait_for("id:inspector-topics-section").unwrap();
-    assert!(h.app.screen().shows("Attention: Confirm contrast"));
 
     h.app.press(&format!("id:inspector-topic-ws-toggle-{topic_a}")).unwrap();
     h.app.wait_type(&format!("id:inspector-topic-ws-input-{topic_a}"), "/tmp/topic-a-ws");

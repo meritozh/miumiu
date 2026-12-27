@@ -99,20 +99,6 @@ function TopicInspectorCard(props: { topic: TopicRecord }) {
         </Text>
       </View>
 
-      <If when={props.topic.pendingAttention}>
-        {(attn) => (
-          <Text class="line-clamp-2 text-[11px] text-primary">
-            {t("inspector.topic.attention", { prompt: attn().prompt })}
-          </Text>
-        )}
-      </If>
-
-      <If when={(props.topic.linkedWorks?.length ?? 0) > 0}>
-        <Text class="text-[10px] text-muted-foreground">
-          {t("inspector.topic.linkedWorks", { count: props.topic.linkedWorks?.length ?? 0 })}
-        </Text>
-      </If>
-
       <If when={props.topic.workspaceRoot}>
         {(ws) => (
           <Text

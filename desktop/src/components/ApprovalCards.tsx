@@ -1,6 +1,5 @@
 import { Text, View } from "nsh";
 import { attentionTarget } from "./attention";
-import { t } from "nsh/i18n";
 import {
   approvalAnswerLabel,
   approvalAnswers,
@@ -28,7 +27,6 @@ const ANSWER_TEXT_CLASS: Record<ApprovalDecision, string> = {
 function ApprovalCard(props: { view: ApprovalView }) {
   const busy = () => Boolean(answeringApprovals()[props.view.id]);
   const wait = () => approvalWaitText(props.view);
-  const work = () => (props.view.source === "attempt" ? props.view.work_id : null);
   return (
     <View
       ref={attentionTarget("approvals")}
@@ -42,11 +40,6 @@ function ApprovalCard(props: { view: ApprovalView }) {
         </If>
       </View>
       <Text class="text-[13px] leading-[1.45] text-foreground">{props.view.description}</Text>
-      <If when={work()}>
-        {(id) => (
-          <Text class="text-[11px] text-muted-foreground">{t("approvals.work", { id: id() })}</Text>
-        )}
-      </If>
       <View class="flex-row flex-wrap items-center justify-end gap-2 pt-0.5">
         <Each of={approvalAnswers(props.view)} key={(decision) => decision}>
           {(decision) => (

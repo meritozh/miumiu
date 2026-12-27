@@ -363,7 +363,6 @@ pub struct Approval {
 pub struct PendingApproval {
     pub key: AttemptKey,
     pub session_id: String,
-    pub work: Option<miumiu_core::WorkBinding>,
     pub approval: Approval,
 }
 
@@ -372,7 +371,6 @@ impl PendingApproval {
         Self {
             key: attempt.key.clone(),
             session_id: attempt.session_id.clone(),
-            work: attempt.work,
             approval: approval.clone(),
         }
     }

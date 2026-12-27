@@ -156,21 +156,7 @@ fn print_session_topics(snapshot: &miumiu::daemon::protocol::SessionTopicsRespon
             miumiu_contracts::topic::TopicStatus::Suspended => "suspended",
             miumiu_contracts::topic::TopicStatus::Resolved => "resolved",
         };
-        let mut extras = Vec::new();
-        if !topic.linked_works.is_empty() {
-            extras.push(format!("works={}", topic.linked_works.len()));
-        }
-        if let Some(ref ws) = topic.workspace_root {
-            extras.push(format!("ws={ws}"));
-        }
-        if let Some(ref attn) = topic.pending_attention {
-            extras.push(format!("attention={}", attn.prompt));
-        }
-        let suffix = if extras.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", extras.join(", "))
-        };
+        let suffix = topic.workspace_root.as_ref().map(|ws| format!(" (ws={ws})")).unwrap_or_default();
         println!("{focus} {} [{status}] {}{suffix}", topic.topic_id, topic.title);
     }
 }
@@ -486,7 +472,6 @@ fn wire_name(value: impl Serialize) -> String {
 /// and what it asks.
 fn approval_line(approval: &ApprovalView) -> String {
     let what = match &approval.source {
-        ApprovalSource::Attempt { kind, work_id: Some(work), .. } => format!("{} for Work {work}", wire_name(kind)),
         ApprovalSource::Attempt { kind, .. } => wire_name(kind),
         ApprovalSource::Graph { run_id, .. } => format!("graph step of {}", terminal_safe_bounded(run_id, 128)),
     };
@@ -1141,7 +1126,6 @@ mod tests {
             key,
             approval_id: "call".into(),
             kind: miumiu_contracts::permission::RequestKind::Command,
-            work_id: None,
             expires_at_ms: 0,
         };
         let graph = ApprovalSource::Graph { run_id: "g".into(), node_id: "ask".into() };

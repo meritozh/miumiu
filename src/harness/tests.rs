@@ -441,7 +441,7 @@ fn the_ledger_announces_what_starts_and_stops_waiting() {
     let asked: Vec<_> = announced
         .iter()
         .map(|notice| match notice {
-            ApprovalNotice::Requested(PendingApproval { key, session_id, approval, .. }) => {
+            ApprovalNotice::Requested(PendingApproval { key, session_id, approval }) => {
                 assert_eq!((key, session_id.as_str(), approval.phase), (&a.key, "sess-notices", ApprovalPhase::Pending));
                 approval.approval_id.as_str()
             }
@@ -547,13 +547,11 @@ fn round_row(env: &HarnessEnv, key: &str) -> Option<(serde_json::Value, u64)> {
     env.state.get(ROUND_NS, key).unwrap().map(|row| (row.value, row.revision))
 }
 
-/// What waits for the owner is each pending approval of a running attempt,
-/// a Work round's with the round it runs and in the round's session; an
-/// answered approval no longer waits.
+/// Each pending approval keeps its session. Answering one leaves the rest waiting.
 #[test]
-fn a_rounds_approval_waits_with_its_round() {
+fn pending_approvals_keep_their_sessions() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), Some(Arc::new(FakeGuards::default())));
+    let ledger = AttemptLedger::new(env.state.clone(), None);
     let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
     let ask = |run: &RunContext, ids: &[&str]| {
         let a = ledger.dispatch(run, None, decision_builtin(), scope_ws(None, false)).unwrap();
@@ -564,23 +562,22 @@ fn a_rounds_approval_waits_with_its_round() {
         }
         a.key
     };
-    let binding = round_binding();
     ask(&run_ctx("run-chat", "sess-chat"), &["ap-chat"]);
-    let round = ask(&round_run("run-round", binding), &["ap-round", "ap-answered"]);
-    let control_revision = ledger.current("run-round").unwrap().unwrap().control_revision;
+    let other = ask(&run_ctx("run-other", "sess-other"), &["ap-other", "ap-answered"]);
+    let control_revision = ledger.current("run-other").unwrap().unwrap().control_revision;
     let action = ControlAction::Decide { approval_id: "ap-answered".into(), action_digest: "dig".into(), decision: ApprovalDecision::Accept };
-    ledger.control(&round, &ControlCommand { command_id: "accept".into(), control_revision, action }).unwrap();
+    ledger.control(&other, &ControlCommand { command_id: "accept".into(), control_revision, action }).unwrap();
 
     let mut waiting: Vec<_> = ledger
         .pending_approvals()
         .unwrap()
         .into_iter()
-        .map(|pending| (pending.approval.approval_id, pending.session_id, pending.work))
+        .map(|pending| (pending.approval.approval_id, pending.session_id))
         .collect();
     waiting.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         waiting,
-        [("ap-chat".to_owned(), "sess-chat".to_owned(), None), ("ap-round".to_owned(), "worker-run-round".to_owned(), Some(binding))]
+        [("ap-chat".to_owned(), "sess-chat".to_owned()), ("ap-other".to_owned(), "sess-other".to_owned())]
     );
 }
 

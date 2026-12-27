@@ -59,7 +59,7 @@ fn attempt_approval_id(key: &AttemptKey, approval: &str) -> String {
 
 /// An attempt's approval as the owner sees it.
 fn attempt_approval(store: &RuntimeStore, pending: PendingApproval) -> ApprovalView {
-    let PendingApproval { key, session_id, work, approval } = pending;
+    let PendingApproval { key, session_id, approval } = pending;
     ApprovalView {
         id: attempt_approval_id(&key, &approval.approval_id),
         root_session_id: store.root_session(&session_id),
@@ -69,7 +69,6 @@ fn attempt_approval(store: &RuntimeStore, pending: PendingApproval) -> ApprovalV
             key,
             approval_id: approval.approval_id,
             kind: approval.kind,
-            work_id: work.map(|binding| binding.work_id),
             expires_at_ms: approval.expires_at_ms,
         },
     }
@@ -1217,7 +1216,7 @@ mod tests {
 
         let [approval] = asked.as_slice() else { panic!("{asked:?}") };
         assert_eq!((approval.session_id.as_str(), approval.root_session_id.as_str()), (session.as_str(), session.as_str()));
-        assert!(matches!(&approval.source, ApprovalSource::Attempt { kind: RequestKind::Command, work_id: None, .. }), "{approval:?}");
+        assert!(matches!(&approval.source, ApprovalSource::Attempt { kind: RequestKind::Command, .. }), "{approval:?}");
         assert!(approval.description.starts_with("shell · "), "{}", approval.description);
         assert_eq!(resolved, answered, "the stream carries the answer as the daemon replied it");
         assert_eq!((resolved[0].id.as_str(), resolved[0].decision), (approval.id.as_str(), Some(ApprovalDecision::Accept)));
@@ -1344,19 +1343,12 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
-    /// A Work round's request, as the list shows it, names its Work and is
-    /// answered in the round's own session.
+    /// The list preserves the requesting session and the key used to answer it.
     #[test]
-    fn a_rounds_request_names_its_work() {
+    fn an_attempt_request_keeps_its_session_and_key() {
         let dir = tempfile::tempdir().unwrap();
         let store = RuntimeStore::open(dir.path().join("runtime")).unwrap();
-        let binding = miumiu_core::WorkBinding {
-            work_id: miumiu_core::WorkId::new(),
-            cycle_no: 1,
-            assignment_id: miumiu_core::AssignmentId::new(),
-            assignment_generation: 1,
-        };
-        let key = AttemptKey { run_id: "run-round".into(), attempt_id: "a-1".into(), fence: 1 };
+        let key = AttemptKey { run_id: "run-1".into(), attempt_id: "a-1".into(), fence: 1 };
         let approval = Approval {
             approval_id: "call-1".into(),
             action_digest: "digest".into(),
@@ -1367,13 +1359,13 @@ mod tests {
             phase: ApprovalPhase::Pending,
             decision: None,
         };
-        let pending = PendingApproval { key: key.clone(), session_id: "worker-1".into(), work: Some(binding), approval };
+        let pending = PendingApproval { key: key.clone(), session_id: "session-1".into(), approval };
         let view = attempt_approval(&store, pending);
-        assert_eq!((view.session_id.as_str(), view.root_session_id.as_str()), ("worker-1", "worker-1"));
+        assert_eq!((view.session_id.as_str(), view.root_session_id.as_str()), ("session-1", "session-1"));
         assert_eq!(view.id, attempt_approval_id(&key, "call-1"));
         assert_eq!(
             view.source,
-            ApprovalSource::Attempt { key, approval_id: "call-1".into(), kind: RequestKind::FileChange, work_id: Some(binding.work_id), expires_at_ms: 9 }
+            ApprovalSource::Attempt { key, approval_id: "call-1".into(), kind: RequestKind::FileChange, expires_at_ms: 9 }
         );
     }
 

@@ -5,7 +5,6 @@ use crate::{
     harness::AttemptKey,
     permission::{ApprovalDecision, RequestKind},
 };
-use miumiu_core::WorkId;
 use serde::{Deserialize, Serialize};
 
 /// One request waiting for the owner.
@@ -35,9 +34,6 @@ pub enum ApprovalSource {
         key: AttemptKey,
         approval_id: String,
         kind: RequestKind,
-        /// The Work whose round the attempt runs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        work_id: Option<WorkId>,
         expires_at_ms: i64,
     },
     /// A graph run stopped at an approval node: it takes only accept or
@@ -92,7 +88,6 @@ mod tests {
                 key,
                 approval_id: "call-1".into(),
                 kind: RequestKind::Command,
-                work_id: None,
                 expires_at_ms: 9,
             },
         };

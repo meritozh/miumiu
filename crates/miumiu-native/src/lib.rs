@@ -652,7 +652,6 @@ pub(crate) mod tests {
                         key: AttemptKey { run_id: "r1".into(), attempt_id: "at1".into(), fence: 1 },
                         approval_id: "call-1".into(),
                         kind: RequestKind::Command,
-                        work_id: None,
                         expires_at_ms: 9_000,
                     },
                 },

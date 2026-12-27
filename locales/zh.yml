@@ -105,7 +105,6 @@ approvals:
     decline: "拒绝"
     cancel: "取消本轮"
   waitsUntil: "等到 %{time}"
-  work: "属于 Work %{id}"
   noLongerWaits: "这个请求已不再等待：在别处回答过，或者已经过期。"
 
 harness:
@@ -205,7 +204,7 @@ chat:
     fork: "分叉对话"
     replyToTopic: "回复话题"
     replyAssistantA11y: "回复助手这一轮的话题"
-    noticeReplyA11y: "回复工作通知"
+    noticeReplyA11y: "回复通知"
     previewImage: "预览 %{name}"
     topicBadgeA11y: "按话题 %{title} 筛选"
   worked:
@@ -268,8 +267,6 @@ inspector:
       suspended: "已挂起"
       resolved: "已解决"
     focused: "%{status} • 焦点"
-    attention: "需要关注：%{prompt}"
-    linkedWorks: "关联的工作：%{count}"
     workspace: "工作区：%{path}"
     filter: "筛选"
     showAll: "全部"

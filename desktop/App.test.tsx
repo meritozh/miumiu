@@ -634,8 +634,6 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
         revision: 1,
         title: "Storage Refactor",
         status: "active",
-        linkedWorks: ["work_1"],
-        pendingAttention: null,
         createdAtTs: 100,
         updatedAtTs: 200,
       },
@@ -645,8 +643,6 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
         revision: 1,
         title: "UI Polish",
         status: "waiting_user",
-        linkedWorks: [],
-        pendingAttention: { prompt: "Confirm dark theme contrast" },
         createdAtTs: 150,
         updatedAtTs: 250,
       },
@@ -700,7 +696,7 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
             revision: 1,
             status: "completed",
             startedAtTs: 200,
-            content: { type: "notice", level: "info", text: "Work needs answer on theme contrast" },
+            content: { type: "notice", level: "info", text: "Please confirm theme contrast" },
           },
         ],
         artifacts: [],
@@ -712,7 +708,7 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
   expect(app.texts()).toContain("Storage Refactor");
   expect(app.texts()).toContain("UI Polish");
 
-  // Click Reply to topic on the work notice card -> populates composer reply pill
+  // Click Reply to topic on the notice card -> populates composer reply pill
   await app.press("id:reply-notice-item-b-notice");
   await app.waitFor("id:composer-reply-pill");
   expect(app.texts()).toContain("Replying to: UI Polish");
@@ -728,7 +724,6 @@ test("displays topic badges, reply-to-topic composer pill, and inspector workspa
   // Open inspector -> filter by Topic A and set workspace override
   await app.press("id:inspector-toggle-btn");
   await app.waitFor("id:inspector-topics-section");
-  expect(app.texts()).toContain("Attention: Confirm dark theme contrast");
 
   await app.press(`id:inspector-topic-ws-toggle-${topicA}`);
   await app.waitFor(`id:inspector-topic-ws-input-${topicA}`);

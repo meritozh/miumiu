@@ -207,13 +207,6 @@ export interface EnrichedTurn {
 
 export type TopicStatus = "active" | "waiting_user" | "suspended" | "resolved";
 
-export interface TopicAttention {
-  workId?: string | null;
-  attentionVersion?: unknown;
-  deliveryVersion?: number | null;
-  prompt: string;
-}
-
 export interface TopicRecord {
   topicId: string;
   sessionId: string;
@@ -222,8 +215,6 @@ export interface TopicRecord {
   status: TopicStatus;
   projectId?: string | null;
   workspaceRoot?: string | null;
-  linkedWorks?: string[];
-  pendingAttention?: TopicAttention | null;
   checkpointPin?: unknown;
   compactedThroughSeq?: number;
   lastTurnSeq?: number;
@@ -359,8 +350,6 @@ export type ApprovalSource =
       key: AttemptKey;
       approval_id: string;
       kind: RequestKind;
-      /** The Work whose round the attempt runs. */
-      work_id?: string | null;
       expires_at_ms: number;
     }
   | { source: "graph"; run_id: string; node_id: string };
