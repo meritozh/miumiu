@@ -2,6 +2,7 @@ import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { Composer } from "./src/components/Composer";
+import { MiuMiuIcon } from "./src/components/Icons";
 import { InspectorDrawer } from "./src/components/InspectorDrawer";
 import { MemoriesView } from "./src/components/MemoriesView";
 import { MessageList } from "./src/components/MessageList";
@@ -56,11 +57,14 @@ function OnboardingScreen() {
   return (
     <Scroll class="flex-1 bg-background" contentClass="flex-1 items-center justify-center p-8">
       <View class="w-full max-w-[480px] rounded-2xl border border-border bg-card p-6 gap-4 shadow-md">
-        <View>
-          <Text class="text-[20px] font-semibold text-foreground">{t("onboarding.title")}</Text>
-          <Text class="text-[13px] text-muted-foreground mt-1">
-            {t("onboarding.intro", { dataRoot: dataRoot() })}
-          </Text>
+        <View class="flex-row items-center gap-3.5">
+          <MiuMiuIcon size={44} />
+          <View class="flex-1">
+            <Text class="text-[20px] font-semibold text-foreground">{t("onboarding.title")}</Text>
+            <Text class="text-[13px] text-muted-foreground mt-1">
+              {t("onboarding.intro", { dataRoot: dataRoot() })}
+            </Text>
+          </View>
         </View>
 
         <If when={toastError()}>

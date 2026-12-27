@@ -52,6 +52,7 @@ import {
   EditIcon,
   FileDocIcon,
   ForkIcon,
+  MiuMiuIcon,
 } from "./Icons";
 import { waitLabel } from "../harnessLabels";
 import { ApprovalCards } from "./ApprovalCards";
@@ -601,6 +602,7 @@ export function MessageList() {
 
         <If when={!activeSessionExpired() && visibleTurns().length === 0 && !isStreamingActive()}>
           <View class="py-20 items-center justify-center gap-3">
+            <MiuMiuIcon size={56} />
             <Text class="text-[18px] font-semibold text-foreground">{t("chat.empty.title")}</Text>
             <Text class="text-[13px] text-muted-foreground">{emptySubtitle()}</Text>
             <If when={!chatRoute()}>

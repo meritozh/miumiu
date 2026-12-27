@@ -47,6 +47,17 @@ mod macos {
             .ok_or_else(|| anyhow::anyhow!("could not locate desktop/App.tsx"))
     }
 
+    fn resolve_desktop_icon() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok();
+        let exe_dir = exe.as_deref().and_then(Path::parent);
+        let candidates = [
+            Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png")),
+            exe_dir.map(|d| d.join("assets/icon.png")),
+            exe_dir.and_then(Path::parent).map(|d| d.join("Resources/assets/icon.png")),
+        ];
+        candidates.into_iter().flatten().find(|p| p.is_file())
+    }
+
     fn init_logging(paths: &RuntimePaths) {
         if let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
@@ -112,6 +123,7 @@ mod macos {
         let options = AppOptions {
             app_id: APP_ID.into(),
             title: "MiuMiu".into(),
+            icon: resolve_desktop_icon(),
             size: (1280, 800),
             appearance,
             asset_base: Some(AssetBase::Directory(asset_root)),

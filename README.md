@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.png" alt="MiuMiu" width="96" />
+</p>
+
 # MiuMiu
 
 MiuMiu 是用 Rust 编写的本地个人智能体。本地 `miumiu` daemon 统一托管会话、持久上下文与记忆、持续工作（Work）和模型路由；macOS 原生桌面端（NSH TSX）与 CLI 作为客户端连接同一个 daemon。所有持久状态保存在内嵌存储 MMDB（`crates/mmdb`）中，默认位于 `~/.miumiu`。

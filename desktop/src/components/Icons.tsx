@@ -1,4 +1,5 @@
-import { colorScheme, Image } from "nsh";
+import { colorScheme, Image, View } from "nsh";
+import miumiuIcon from "../../../assets/icon.png";
 
 interface IconProps {
   size?: number;
@@ -35,7 +36,18 @@ export const ComposeIcon = icon('<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2
 export const FolderIcon = icon('<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>', 15, { muted: true });
 export const PlusIcon = icon('<path d="M5 12h14"/><path d="M12 5v14"/>', 15, { muted: true });
 export const SettingsIcon = icon('<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>', 16, { muted: true });
-export const BotIcon = icon('<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>', 16);
+export function MiuMiuIcon(props: { size?: number }) {
+  const size = props.size ?? 20;
+  const radius = Math.max(4, Math.round(size * 0.22));
+  return (
+    <View
+      class="overflow-hidden border border-border/60 bg-white"
+      style={{ width: size, height: size, borderRadius: radius }}
+    >
+      <Image src={miumiuIcon} style={{ width: size, height: size, objectFit: "cover" }} />
+    </View>
+  );
+}
 export const EditIcon = icon('<path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>', 14, { muted: true });
 export const CopyIcon = icon('<rect width="13" height="13" x="9" y="9" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', 14, { muted: true });
 export const CheckIcon = icon('<path d="M20 6 9 17l-5-5"/>', 14);

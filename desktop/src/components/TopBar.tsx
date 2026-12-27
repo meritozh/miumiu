@@ -10,7 +10,7 @@ import {
   sidebarOpen,
   toggleInspector,
 } from "../store";
-import { BotIcon, ComposeIcon, InspectorIcon, SidebarIcon, TrashIcon } from "./Icons";
+import { ComposeIcon, InspectorIcon, MiuMiuIcon, SidebarIcon, TrashIcon } from "./Icons";
 
 export function TopBar() {
   const barHeight = () => Math.max(44, titleBar().height);
@@ -57,7 +57,7 @@ export function TopBar() {
         desktop={{ windowDrag: true }}
         class={`flex-1 flex-row items-center gap-2 h-full ${sidebarOpen() ? "pl-5" : "pl-2"}`}
       >
-        <BotIcon size={16} />
+        <MiuMiuIcon size={18} />
         <Text
           class="line-clamp-1 text-[13px] font-medium text-foreground"
         >
