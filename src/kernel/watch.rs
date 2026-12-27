@@ -152,6 +152,7 @@ pub struct InboxPage {
     pub era: StoreEraId,
     pub previous: Option<CommitCursor>,
     pub cursor: CommitCursor,
+    pub hints: mmdb::store::ChangeHints,
     pub gates: Vec<(miumiu_core::session::GateId, mmdb::store::GateProjection)>,
 }
 
@@ -188,8 +189,14 @@ fn inbox(
     frontier: CommitCursor,
     after: Option<CommitCursor>,
 ) -> Result<Option<InboxPage>> {
-    let cursor = view.cursor()?;
-    if cursor > frontier || after == Some(cursor) {
+    if view.cursor()? > frontier {
+        return Ok(None);
+    }
+    // A buffered draft cursor can be reused after power loss. Only return
+    // cursors that were synced with the underlying facts.
+    let hints = view.change_hints()?;
+    let cursor = hints.cursor();
+    if after == Some(cursor) {
         return Ok(None);
     }
     let floor = view.visibility_epoch()?;
@@ -202,14 +209,12 @@ fn inbox(
             gates.push((id, row));
         }
     }
-    if previous.is_some() && gates.is_empty() {
-        return Ok(None);
-    }
     gates.sort_by_key(|(id, row)| (row.cursor, *id));
     Ok(Some(InboxPage {
         era: view.era().clone(),
         previous,
         cursor,
+        hints,
         gates,
     }))
 }

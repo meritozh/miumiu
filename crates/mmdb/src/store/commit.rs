@@ -30,12 +30,28 @@ impl Store {
                 mode = PersistMode::SyncAll;
             }
         }
+        if matches!(mode, PersistMode::SyncAll) {
+            storage
+                .spaces
+                .update_hints(&mut tx, |h| h.sessions = next)?;
+        }
         tx.durability(Some(mode)).commit()?;
         Ok(next)
     }
 }
 
 impl Spaces {
+    pub(super) fn update_hints(
+        &self,
+        tx: &mut Tx<'_>,
+        update: impl FnOnce(&mut ChangeHints),
+    ) -> Result<()> {
+        let mut hints = get(tx, &self.meta, HINTS)?.unwrap_or_default();
+        update(&mut hints);
+        tx.insert(&self.meta, HINTS, serde_json::to_vec(&hints)?);
+        Ok(())
+    }
+
     pub(super) fn reserve_cursor(&self, tx: &mut Tx<'_>) -> Result<CommitCursor> {
         let last = cursor(tx, self)?;
         let next = last

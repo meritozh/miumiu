@@ -67,6 +67,22 @@ async fn pending_approvals_keep_their_sessions() {
     kernel.shutdown().await.unwrap();
 }
 
+async fn next_gate_change(inbox: &mut Inbox, mut previous: CommitCursor) -> InboxPage {
+    timeout(WAIT, async {
+        loop {
+            let page = inbox.next().await.unwrap();
+            assert_eq!(page.previous, Some(previous));
+            if !page.gates.is_empty() {
+                return page;
+            }
+            assert_eq!(page.hints.sessions, page.cursor);
+            previous = page.cursor;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn the_ledger_announces_what_starts_and_stops_waiting() {
     let dir = tempfile::tempdir().unwrap();
@@ -86,8 +102,7 @@ async fn the_ledger_announces_what_starts_and_stops_waiting() {
     for (turn, action) in [(1, "decline"), (2, "stop"), (3, "expire")] {
         let sub = input(action, WhenBusy::Reject);
         let receipt = kernel.submit(id, sub.clone()).await.unwrap();
-        let open = timeout(WAIT, inbox.next()).await.unwrap().unwrap();
-        assert_eq!(open.previous, Some(previous));
+        let open = next_gate_change(&mut inbox, previous).await;
         let [(gate, row)] = open.gates.as_slice() else {
             panic!("{open:?}")
         };
@@ -114,8 +129,7 @@ async fn the_ledger_announces_what_starts_and_stops_waiting() {
                 Answer::Interrupted
             }
         };
-        let closed = timeout(WAIT, inbox.next()).await.unwrap().unwrap();
-        assert_eq!(closed.previous, Some(open.cursor));
+        let closed = next_gate_change(&mut inbox, open.cursor).await;
         let [(resolved, row)] = closed.gates.as_slice() else {
             panic!("{closed:?}")
         };
@@ -433,4 +447,62 @@ async fn a_queued_message_withdrawn_while_its_session_cannot_be_read_ends_at_onc
         assert_eq!(held.model.request_count(), 1);
         kernel.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn settings_and_sessions_coalesce_without_losing_resumable_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = asking(dir.path(), MockModel::default());
+    let mut inbox = kernel.inbox(None);
+    let empty = inbox.next().await.unwrap();
+    assert_eq!(empty.previous, None);
+    assert_eq!(empty.cursor, CommitCursor(0));
+    assert!(matches!(
+        kernel.setting(SettingKey::Project(String::new())).await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let project = SettingKey::Project("id".into());
+    let ui = SettingKey::Ui("layout".into());
+    let session = kernel.open(chat(dir.path())).await.unwrap();
+    let (a, b) = tokio::join!(
+        kernel.set_setting(project.clone(), 0, Some(json!("a"))),
+        kernel.set_setting(project.clone(), 0, Some(json!("b"))),
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(1), Err(Error::SettingConflict { current: 1 }))
+            | (Err(Error::SettingConflict { current: 1 }), Ok(1))
+    ));
+    let value = kernel.setting(project.clone()).await.unwrap().unwrap();
+    assert_eq!(kernel.projects().await.unwrap(), [value]);
+    kernel
+        .set_setting(ui.clone(), 0, Some(json!(null)))
+        .await
+        .unwrap();
+    kernel.set_setting(project, 1, None).await.unwrap();
+    assert!(kernel.projects().await.unwrap().is_empty());
+    let page = inbox.next().await.unwrap();
+    assert_eq!(page.previous, Some(empty.cursor));
+    assert_eq!(page.cursor, CommitCursor(4));
+    assert_eq!(page.hints.sessions, CommitCursor(1));
+    assert_eq!(page.hints.projects, CommitCursor(4));
+    assert_eq!(page.hints.ui, CommitCursor(3));
+    assert_eq!(page.hints.memory, CommitCursor(0));
+    let kernel = kernel.reopen(dir.path().join("store")).await.unwrap();
+    let replay = kernel.inbox(Some(empty.cursor)).next().await.unwrap();
+    assert_eq!(replay.hints, page.hints);
+    assert_eq!(replay.previous, Some(empty.cursor));
+    assert_eq!(
+        kernel.setting(ui).await.unwrap().unwrap().value,
+        json!(null)
+    );
+    let digest = kernel.purge(session, None).await.unwrap().digest;
+    kernel.purge(session, Some(digest)).await.unwrap();
+    for from in [page.cursor, CommitCursor(u64::MAX)] {
+        let reset = kernel.inbox(Some(from)).next().await.unwrap();
+        assert_eq!(reset.previous, None);
+        assert_eq!(reset.hints.sessions, CommitCursor(5));
+        assert_eq!(reset.hints.projects, page.hints.projects);
+    }
+    kernel.shutdown().await.unwrap();
 }

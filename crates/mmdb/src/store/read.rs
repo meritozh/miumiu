@@ -21,6 +21,10 @@ impl ReadView {
         cursor(&self.snapshot, &self.storage.spaces)
     }
 
+    pub fn change_hints(&self) -> Result<ChangeHints> {
+        Ok(get(&self.snapshot, &self.storage.spaces.meta, HINTS)?.unwrap_or_default())
+    }
+
     /// Last purge watermark, advanced atomically with the tombstones.
     pub fn visibility_epoch(&self) -> Result<CommitCursor> {
         let Some(bytes) = self.snapshot.get(&self.storage.spaces.meta, VISIBILITY)? else {

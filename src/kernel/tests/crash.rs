@@ -40,6 +40,8 @@ struct PausedStore {
 }
 
 impl Store for PausedStore {
+    auxiliary_writes!(db);
+
     fn snapshot(&self) -> mmdb::ReadView {
         self.db.snapshot()
     }

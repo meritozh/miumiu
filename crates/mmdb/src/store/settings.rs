@@ -4,9 +4,9 @@ use super::*;
 use serde_json::Value;
 
 #[derive(Clone, Copy)]
-pub enum SettingKey<'a> {
-    Project(&'a str),
-    Ui(&'a str),
+pub enum SettingKey<T = String> {
+    Project(T),
+    Ui(T),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -16,11 +16,12 @@ pub struct Setting {
 }
 
 impl Storage {
-    fn setting_address(&self, key: SettingKey<'_>) -> Result<(&Space, Digest)> {
+    fn setting_address(&self, key: &SettingKey<impl AsRef<str>>) -> Result<(&Space, Digest)> {
         let (space, name) = match key {
             SettingKey::Project(id) => (&self.spaces.projects, id),
             SettingKey::Ui(name) => (&self.spaces.ui, name),
         };
+        let name = name.as_ref();
         if name.is_empty() {
             return Err(StoreError::Invalid("empty setting key"));
         }
@@ -41,20 +42,32 @@ fn row(bytes: &[u8]) -> Result<(u64, &[u8])> {
 }
 
 impl ReadView {
-    pub fn setting(&self, key: SettingKey<'_>) -> Result<Option<Setting>> {
-        let (space, digest) = self.storage.setting_address(key)?;
+    pub fn setting(&self, key: SettingKey<impl AsRef<str>>) -> Result<Option<Setting>> {
+        let (space, digest) = self.storage.setting_address(&key)?;
         let Some(raw) = self.snapshot.get(space, digest)? else {
             return Ok(None);
         };
-        let (revision, bytes) = row(&raw)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(Setting {
-            revision,
-            value: decode(bytes)?,
-        }))
+        decode_setting(&raw)
     }
+
+    /// Project values include their public IDs. Never expose the keyed hashes.
+    pub fn projects(&self) -> impl Iterator<Item = Result<Setting>> + '_ {
+        self.snapshot
+            .iter(&self.storage.spaces.projects)
+            .map(|item| decode_setting(&item.value()?))
+            .filter_map(Result::transpose)
+    }
+}
+
+fn decode_setting(raw: &[u8]) -> Result<Option<Setting>> {
+    let (revision, bytes) = row(raw)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Setting {
+        revision,
+        value: decode(bytes)?,
+    }))
 }
 
 impl Store {
@@ -63,11 +76,11 @@ impl Store {
     /// a recreated row. Returns the global cursor and the new row revision.
     pub fn commit_setting(
         &self,
-        key: SettingKey<'_>,
+        key: SettingKey<impl AsRef<str>>,
         expected_revision: u64,
         value: Option<&Value>,
     ) -> Result<(CommitCursor, u64)> {
-        let (space, digest) = self.0.setting_address(key)?;
+        let (space, digest) = self.0.setting_address(&key)?;
         let mut tx = self
             .0
             .engine
@@ -88,6 +101,10 @@ impl Store {
         }
         tx.insert(space, digest, encoded);
         let cursor = self.0.spaces.reserve_cursor(&mut tx)?;
+        self.0.spaces.update_hints(&mut tx, |h| match key {
+            SettingKey::Project(_) => h.projects = cursor,
+            SettingKey::Ui(_) => h.ui = cursor,
+        })?;
         tx.commit()?;
         Ok((cursor, revision))
     }

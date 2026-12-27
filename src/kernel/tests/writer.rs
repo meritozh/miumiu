@@ -158,6 +158,11 @@ async fn a_draft_only_commit_reaches_a_watch_resumed_at_the_tip() {
             text: "preview".into()
         })
     );
+    let inbox = kernel.inbox(None).next().await.unwrap();
+    assert!(
+        inbox.cursor < preview.cursor,
+        "buffered drafts must not become resume tokens"
+    );
     // Other sessions also advance the global cursor. Their commits cannot
     // repeat the same preview on this session.
     kernel.open(chat(dir.path())).await.unwrap();

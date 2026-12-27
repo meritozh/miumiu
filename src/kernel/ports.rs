@@ -20,6 +20,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub trait Store: Send + Sync {
+    fn commit_setting(
+        &self,
+        key: super::SettingKey,
+        expected: u64,
+        value: Option<&serde_json::Value>,
+    ) -> Result<(CommitCursor, u64), StoreError>;
     fn snapshot(&self) -> ReadView;
     fn purge(
         &self,
@@ -29,6 +35,15 @@ pub trait Store: Send + Sync {
 }
 
 impl Store for mmdb::Store {
+    fn commit_setting(
+        &self,
+        key: super::SettingKey,
+        expected: u64,
+        value: Option<&serde_json::Value>,
+    ) -> Result<(CommitCursor, u64), StoreError> {
+        self.commit_setting(key, expected, value)
+    }
+
     fn purge(
         &self,
         sessions: &[(miumiu_core::session::SessionId, u64)],

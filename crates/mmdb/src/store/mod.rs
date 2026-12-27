@@ -27,11 +27,31 @@ pub use settings::{Setting, SettingKey};
 pub const STORE_FORMAT_ID: &str = "mmdb-v8";
 const IDENTITY: &[u8] = b"identity";
 const VISIBILITY: &[u8] = b"visibility";
+const HINTS: &[u8] = b"change-hints";
 const CURSOR: &[u8] = b"cursor";
 
 /// Monotonic within a store era. Zero denotes the initial empty snapshot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CommitCursor(pub u64);
+
+/// Latest durable change to each refetchable view. Draft-only writes
+/// deliberately do not move these resumable watermarks.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeHints {
+    pub sessions: CommitCursor,
+    pub projects: CommitCursor,
+    pub ui: CommitCursor,
+    pub memory: CommitCursor,
+}
+
+impl ChangeHints {
+    pub fn cursor(self) -> CommitCursor {
+        self.sessions
+            .max(self.projects)
+            .max(self.ui)
+            .max(self.memory)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

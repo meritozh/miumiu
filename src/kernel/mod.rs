@@ -24,6 +24,7 @@ use miumiu_core::{
     },
     FeatureSnapshot,
 };
+pub use mmdb::store::{Setting, SettingKey};
 use mmdb::{store_format::StoreEraId, StoreError};
 use ports::{Clock, Store, ToolHost};
 use std::{path::PathBuf, sync::Arc, thread};
@@ -45,12 +46,28 @@ pub enum Error {
     Rejected(#[from] Rejection),
     #[error(transparent)]
     Head(#[from] HeadError),
+    #[error("setting revision changed to {current}")]
+    SettingConflict { current: u64 },
     #[error("store failed, reopen and check durable receipts: {0}")]
     Store(#[from] StoreError),
     #[error("kernel worker failed: {0}")]
     Worker(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Host(#[from] anyhow::Error),
+}
+
+impl Error {
+    // A rejected owner request leaves the transaction untouched. Only
+    // ambiguous storage failures fence the writer and its live workers.
+    fn request(error: StoreError) -> Self {
+        match error {
+            StoreError::Invalid(_) => Rejection::InvalidInput.into(),
+            StoreError::SettingConflict { current } => Self::SettingConflict { current },
+            StoreError::Stale => Rejection::Stale.into(),
+            StoreError::Gone => Self::NotFound,
+            other => Self::Store(other),
+        }
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -200,6 +217,27 @@ impl Kernel {
         confirm: Option<PreviewDigest>,
     ) -> Result<PurgeReport> {
         self.mailbox(session).await?.purge(confirm).await
+    }
+
+    pub async fn setting(&self, key: SettingKey) -> Result<Option<Setting>> {
+        self.reader
+            .read(move |db| db.setting(key).map_err(Error::request))
+            .await
+    }
+
+    pub async fn projects(&self) -> Result<Vec<Setting>> {
+        self.reader
+            .read(|db| Ok(db.projects().collect::<Result<_, _>>()?))
+            .await
+    }
+
+    pub async fn set_setting(
+        &self,
+        key: SettingKey,
+        expected: u64,
+        value: Option<serde_json::Value>,
+    ) -> Result<u64> {
+        self.writer.set_setting(key, expected, value).await
     }
 
     pub async fn visibility_epoch(&self) -> Result<mmdb::CommitCursor> {

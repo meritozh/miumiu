@@ -3,6 +3,20 @@ use miumiu_core::profiles::standard_snapshot;
 use mmdb::CommitCursor;
 use std::path::Path;
 
+// Fault injectors intercept session batches only.
+macro_rules! auxiliary_writes {
+    ($store:ident) => {
+        fn commit_setting(
+            &self,
+            key: SettingKey,
+            expected: u64,
+            value: Option<&serde_json::Value>,
+        ) -> Result<(CommitCursor, u64), StoreError> {
+            self.$store.commit_setting(key, expected, value)
+        }
+    };
+}
+
 mod wire;
 mod writer;
 
@@ -54,6 +68,8 @@ struct FaultStore {
 }
 
 impl Store for FaultStore {
+    auxiliary_writes!(inner);
+
     fn purge(&self, sessions: &[(SessionId, u64)]) -> Result<CommitCursor, StoreError> {
         self.inner.purge(sessions)
     }

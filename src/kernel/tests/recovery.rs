@@ -127,6 +127,8 @@ struct RefuseTree {
 }
 
 impl Store for RefuseTree {
+    auxiliary_writes!(inner);
+
     fn snapshot(&self) -> mmdb::ReadView {
         self.inner.snapshot()
     }

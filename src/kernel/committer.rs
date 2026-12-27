@@ -11,6 +11,12 @@ use tokio_util::sync::CancellationToken;
 use super::{history, PreviewDigest, PurgeReport, SessionId};
 
 enum Write {
+    Setting(
+        super::SettingKey,
+        u64,
+        Option<serde_json::Value>,
+        oneshot::Sender<Result<u64>>,
+    ),
     Batch(
         Option<CommitCursor>,
         Vec<ChangeSet>,
@@ -96,6 +102,16 @@ impl Committer {
             .await
     }
 
+    pub async fn set_setting(
+        &self,
+        key: super::SettingKey,
+        expected: u64,
+        value: Option<serde_json::Value>,
+    ) -> Result<u64> {
+        self.request(|reply| Write::Setting(key, expected, value, reply))
+            .await
+    }
+
     pub async fn purge(
         &self,
         id: SessionId,
@@ -144,6 +160,13 @@ fn write_loop(
                     Err(StoreError::ClaimConflict) => Err(Rejection::Denied.into()),
                     Err(error) => Err(error.into()),
                 };
+                publish(result, reply, &notify, &stop);
+            }
+            Write::Setting(key, expected, value, reply) => {
+                let result = store
+                    .commit_setting(key, expected, value.as_ref())
+                    .map(|(cursor, revision)| (Some(cursor), revision))
+                    .map_err(Error::request);
                 publish(result, reply, &notify, &stop);
             }
             Write::Purge(id, confirm, reply) => {
