@@ -637,3 +637,49 @@ fn project_and_ui_revisions_are_independent_and_never_repeat_after_delete() {
     let row = snapshot.setting(project).unwrap().unwrap();
     assert_eq!((row.revision, row.value), (3, new));
 }
+
+#[test]
+fn staged_claims_use_stable_order_and_reject_unknown_or_overlapping_ranges_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let first = start(&store, sid(1));
+    let second = start(&store, sid(2));
+    let before = store.snapshot().cursor().unwrap();
+    let reserve = |view: &SessionView, claim| {
+        let mut action = intent();
+        action.claim = Some(claim);
+        decide(view, event(Event::Intent(action)), &supplied()).unwrap()
+    };
+    let mut batch = reserve(&first, ResourceClaim::Workspace("/project".into()));
+    let resources = &mut batch.turn.as_mut().unwrap().claims;
+    resources.insert(ResourceClaim::External("b".into()));
+    resources.insert(ResourceClaim::External("a".into()));
+    assert_eq!(
+        resources.iter().cloned().collect::<Vec<_>>(),
+        [
+            ResourceClaim::Workspace("/project".into()),
+            ResourceClaim::External("a".into()),
+            ResourceClaim::External("b".into())
+        ]
+    );
+    for conflict in [
+        ResourceClaim::Unknown,
+        ResourceClaim::Workspace("/project/nested".into()),
+        ResourceClaim::Workspace("/".into()),
+        ResourceClaim::External("a".into()),
+    ] {
+        assert!(matches!(
+            store.commit_tree(&[batch.clone(), reserve(&second, conflict)]),
+            Err(StoreError::ClaimConflict)
+        ));
+        assert_eq!(store.snapshot().cursor().unwrap(), before);
+        assert_eq!(store.snapshot().claims().count(), 0);
+    }
+    store
+        .commit_tree(&[
+            batch,
+            reserve(&second, ResourceClaim::Workspace("/projects".into())),
+        ])
+        .unwrap();
+    assert_eq!(store.snapshot().claims().count(), 4);
+}

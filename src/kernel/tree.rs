@@ -1,5 +1,6 @@
 //! One serialized decision point per tree. Only storage can hold up its
 //! mailbox. A worker drives a turn through typed requests to that mailbox.
+mod children;
 mod control;
 use super::supervisor::SessionTasks;
 use super::{builtin, store::Reader, Committer, Drivers, Error, Result};
@@ -26,6 +27,7 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 pub(super) enum Next {
     Invoke(builtin::Dispatch),
     Waiting(oneshot::Receiver<()>),
+    Child(oneshot::Receiver<miumiu_core::entry::Usage>),
 }
 
 enum Action {
@@ -204,8 +206,7 @@ impl Tree {
                     let _ = reply.send(self.dispatch(id, turn, call).await);
                 }
                 Action::Observed(obs, reply) => {
-                    let s = self.sessions.get_mut(&id).unwrap();
-                    let _ = reply.send(s.observed(obs).await);
+                    let _ = reply.send(self.observe(id, obs).await);
                 }
             }
         }
@@ -234,6 +235,7 @@ impl Tree {
             writer: self.writer.clone(),
             reader: self.reader.clone(),
             drivers: self.drivers.clone(),
+            joined: None,
             approvals: BTreeMap::new(),
             tasks: self.reader.supervisor.session(),
         }))
@@ -273,6 +275,7 @@ struct Session {
     drivers: Drivers,
     tasks: SessionTasks,
     approvals: BTreeMap<GateId, control::Approval>,
+    joined: Option<oneshot::Sender<miumiu_core::entry::Usage>>,
 }
 
 impl Session {
@@ -300,6 +303,12 @@ impl Session {
     }
 
     async fn submit(&mut self, input: Submission) -> Result<Receipt> {
+        if matches!(
+            self.head.spec().kind,
+            miumiu_core::session::SessionKind::Child { .. }
+        ) {
+            return Err(Rejection::Denied.into());
+        }
         let previous = self.view.state.last_turn;
         let replay = self.view.receipts.contains_key(&input.receipt);
         if !replay {
@@ -338,7 +347,7 @@ impl Session {
         self.reader.supervisor.tasks.spawn(worker.run());
     }
 
-    async fn observed(&mut self, mut obs: Observation) -> Result<()> {
+    fn reconcile_stop(&self, obs: &mut Observation) {
         if let Event::Finish(outcome, _) = &mut obs.event {
             if self
                 .view
@@ -348,6 +357,10 @@ impl Session {
                 *outcome = Outcome::Cancelled;
             }
         }
+    }
+
+    async fn observed(&mut self, mut obs: Observation) -> Result<()> {
+        self.reconcile_stop(&mut obs);
         let finished = matches!(obs.event, Event::Finish(..));
         self.apply(Command::Observed(obs)).await?;
         if !finished {

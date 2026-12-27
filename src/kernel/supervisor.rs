@@ -39,6 +39,13 @@ pub(super) struct SessionTasks {
 }
 
 impl SessionTasks {
+    pub fn child(&self) -> Self {
+        Self {
+            session: self.token().child_token(),
+            turn: None,
+        }
+    }
+
     pub fn begin_turn(&mut self) -> CancellationToken {
         let token = self.session.child_token();
         self.turn = Some(token.clone());

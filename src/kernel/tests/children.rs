@@ -1,0 +1,308 @@
+use super::*;
+use crate::llm::providers::mock::MockStreamEvent as Mock;
+use control::{approval, required};
+use miumiu_core::{
+    budget::Budget,
+    entry::{Ask, Outcome, ResourceClaim, ToolResult},
+    tool::ApprovalClass,
+};
+use serde_json::json;
+use tokio::time::{timeout, Duration};
+
+#[derive(Default)]
+struct Family(Echo);
+
+#[async_trait::async_trait]
+impl ToolHost for Family {
+    fn snapshot(&self, session: &SessionSpec) -> anyhow::Result<Vec<ToolOffer>> {
+        let mut tools = self.0.snapshot(session)?;
+        tools.push(ToolOffer {
+            definition: ToolDefinition {
+                name: "delegate".into(),
+                description: "delegate".into(),
+                parameters: json!({}),
+            },
+            effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
+            execution: Execution::Builtin,
+            revision: "1".into(),
+        });
+        Ok(tools)
+    }
+    async fn invoke(&self, call: Invocation<'_>, stop: CancellationToken) -> Completion {
+        assert_eq!(call.intent.policy.tool, "echo");
+        self.0.invoke(call, stop).await
+    }
+}
+
+fn delegate() -> Mock {
+    Mock::tool_call("child", "delegate", json!({"task":"small task"}))
+}
+
+fn echo(text: &str) -> Mock {
+    Mock::tool_call("echo", "echo", json!({"text":text}))
+}
+
+fn spent() -> Mock {
+    Mock::final_response_with_total_tokens(10)
+}
+
+#[tokio::test]
+async fn child_gates_route_to_the_root_and_spend_and_loans_return_in_the_end_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = Arc::new(Family::default());
+    let model = MockModel::from_stream_turns([
+        vec![echo("first"), delegate(), echo("shared"), spent()],
+        vec![echo("shared"), spent()],
+        vec![Mock::text("child answer"), spent()],
+        vec![Mock::text("done"), spent()],
+    ]);
+    let fault = FaultStore {
+        inner: mmdb::Store::create(dir.path().join("store")).unwrap(),
+        fail: Box::new(|batch| {
+            for change in batch {
+                for r in &change.entries {
+                    match r.entry {
+                        Entry::Child { session, .. } => {
+                            assert_eq!(batch[0].session, change.session);
+                            assert_eq!(batch[1].session, session);
+                            assert!(batch[1].head.is_some());
+                            assert!(change.turn.as_ref().unwrap().claims.is_empty());
+                            assert!(batch[2]
+                                .turn
+                                .as_ref()
+                                .unwrap()
+                                .claims
+                                .contains(&ResourceClaim::Unknown));
+                        }
+                        Entry::ChildEnd { .. } => {
+                            assert!(matches!(
+                                batch[0].entries.last().unwrap().entry,
+                                Entry::TurnEnd { .. }
+                            ));
+                            assert!(batch[0].turn.as_ref().unwrap().claims.is_empty());
+                            assert!(change
+                                .turn
+                                .as_ref()
+                                .unwrap()
+                                .claims
+                                .contains(&ResourceClaim::Unknown));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }),
+        after_write: false,
+    };
+    let kernel = Kernel::start(
+        fault,
+        Drivers {
+            tools: family.clone(),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let root = kernel.open(required(dir.path())).await.unwrap();
+    let mut inbox = kernel.inbox(None);
+    let mut sub = input("go", WhenBusy::Reject);
+    sub.budget = Budget {
+        calls: Some(4),
+        tokens: Some(100),
+        deadline_ms: Some(50000),
+    };
+    kernel.submit(root, sub).await.unwrap();
+    let (first, row) = approval(&mut inbox).await;
+    assert_eq!(row.session, root);
+    kernel.answer(first, 1, Answer::Accept).await.unwrap();
+    let (gate, row) = approval(&mut inbox).await;
+    let child = row.session;
+    assert_eq!(row.root, root);
+    assert_ne!(child, root);
+    let (claims, budget) = kernel
+        .reader
+        .read(move |db| {
+            Ok((
+                db.claims().collect::<Result<Vec<_>, _>>()?,
+                db.turn(child, 1)?.unwrap().budget,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].session, child);
+    assert_eq!(
+        budget,
+        Budget {
+            calls: Some(1),
+            tokens: Some(80),
+            deadline_ms: Some(50000)
+        }
+    );
+    assert!(matches!(
+        kernel.submit(child, input("other", WhenBusy::Queue)).await,
+        Err(Error::Rejected(Rejection::Denied))
+    ));
+    kernel
+        .answer(gate, 1, Answer::AcceptForSession)
+        .await
+        .unwrap();
+    let records = through_turn(&mut kernel.watch(root, None), 1).await;
+    assert_eq!(
+        family.0.calls.lock().unwrap().as_slice(),
+        ["first", "shared", "shared"]
+    );
+    assert!(records.iter().any(|r|matches!(&r.entry,Entry::ChildEnd{summary, outcome:Outcome::Completed,..} if summary=="child answer")));
+    assert!(
+        matches!(records.last().unwrap().entry,Entry::TurnEnd{outcome:Outcome::Completed,usage} if usage.total_tokens==Some(40))
+    );
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].messages[0].text_estimate(), "small task");
+    assert!(!requests[1].tools.iter().any(|t| t.name == "delegate"));
+    kernel
+        .reader
+        .read(move |db| {
+            let parent = db.session(root)?.unwrap();
+            assert_eq!(parent.turn.unwrap().budget.tokens, Some(60));
+            assert_eq!(parent.state.grants.len(), 1);
+            assert!(db.session(child)?.unwrap().state.grants.is_empty());
+            assert_eq!(db.claims().count(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancellation_joins_the_child_first_and_recovery_quarantines_a_lent_write() {
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store");
+        let family = Arc::new(Family::default());
+        let model =
+            MockModel::from_stream_turns([vec![echo("write"), delegate()], vec![echo("block")]]);
+        let kernel = Kernel::start(
+            mmdb::Store::create(&path).unwrap(),
+            Drivers {
+                tools: family.clone(),
+                ..drivers(dir.path(), model.clone())
+            },
+        )
+        .unwrap();
+        let root = kernel.open(chat(dir.path())).await.unwrap();
+        kernel
+            .submit(root, input("go", WhenBusy::Reject))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), family.0.entered.notified())
+            .await
+            .unwrap();
+        let child = kernel
+            .reader
+            .read(|db| Ok(db.claims().next().unwrap()?.session))
+            .await
+            .unwrap();
+        assert_ne!(root, child);
+        let kernel = if crash {
+            kernel.reopen(path).await.unwrap()
+        } else {
+            kernel.stop(root).await.unwrap();
+            kernel
+        };
+        let parent = through_turn(&mut kernel.watch(root, None), 1).await;
+        let child_records = through_turn(&mut kernel.watch(child, None), 1).await;
+        let expected = if crash {
+            Outcome::Interrupted
+        } else {
+            Outcome::Cancelled
+        };
+        assert!(
+            matches!(&parent.last().unwrap().entry,Entry::TurnEnd{outcome,..} if *outcome==expected)
+        );
+        assert!(
+            matches!(&parent[parent.len()-2].entry,Entry::ChildEnd{outcome,..} if *outcome==expected)
+        );
+        assert!(
+            matches!(&child_records.last().unwrap().entry,Entry::TurnEnd{outcome,..} if *outcome==expected)
+        );
+        assert_eq!(model.request_count(), 2);
+        let gates = kernel.inbox(None).next().await.unwrap().gates;
+        assert_eq!(gates.len(), usize::from(crash));
+        if crash {
+            assert_eq!((gates[0].1.session, gates[0].1.root), (child, root));
+            assert!(matches!(gates[0].1.gate.ask, Ask::ConfirmEffect { .. }));
+            assert!(child_records.iter().any(|r| matches!(
+                r.entry,
+                Entry::Outcome {
+                    result: ToolResult::EffectUnknown,
+                    ..
+                }
+            )));
+            kernel
+                .resolve(gates[0].0, "checked".into(), Resolution::Applied)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            kernel
+                .reader
+                .read(|db| Ok(db.claims().count()))
+                .await
+                .unwrap(),
+            0
+        );
+        kernel.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_parent_keeps_its_closing_call_and_never_invokes_a_wider_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let family = Arc::new(Family::default());
+    let model = MockModel::from_stream_turns([
+        vec![delegate()],
+        vec![Mock::text("closed")],
+        vec![Mock::tool_call(
+            "d",
+            "delegate",
+            json!({"task":"go","runtimeMode":"full-access"}),
+        )],
+        vec![Mock::text("closed")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: family.clone(),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let id = kernel.open(required(dir.path())).await.unwrap();
+    let mut watch = kernel.watch(id, Some(0));
+    for turn in 1..=2 {
+        let mut sub = input("go", WhenBusy::Reject);
+        if turn == 1 {
+            sub.budget.calls = Some(2);
+        }
+        kernel.submit(id, sub).await.unwrap();
+        let records = through_turn(&mut watch, turn).await;
+        assert!(!records
+            .iter()
+            .any(|r| matches!(r.entry, Entry::Child { .. })));
+        assert!(records
+            .iter()
+            .any(|r| matches!(r.entry, Entry::Outcome { attempt: 0, .. })));
+        assert!(matches!(
+            records.last().unwrap().entry,
+            Entry::TurnEnd {
+                outcome: Outcome::Completed,
+                ..
+            }
+        ));
+    }
+    assert_eq!(model.request_count(), 4);
+    assert!(family.0.calls.lock().unwrap().is_empty());
+    kernel.shutdown().await.unwrap();
+}

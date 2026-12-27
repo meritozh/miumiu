@@ -18,6 +18,9 @@ impl Tree {
     ) -> Result<Next> {
         let session = &self.sessions[&id];
         let dispatch = session.proposal(turn, call)?;
+        if dispatch.effect.approval == miumiu_core::tool::ApprovalClass::Child {
+            return self.open_child(id, dispatch).await;
+        }
         let policy = &dispatch.intent.policy;
         let bytes = serde_json::to_vec(policy).map_err(anyhow::Error::from)?;
         let subject = *blake3::hash(&bytes).as_bytes();
@@ -96,10 +99,26 @@ impl Tree {
     }
 
     pub(super) async fn stop(&mut self, id: SessionId) -> Result<()> {
-        let session = self.sessions.get_mut(&id).unwrap();
-        session.apply(Command::Stop).await?;
-        session.tasks.token().cancel();
-        session.approvals.clear();
+        let mut path = vec![id];
+        while let Some(miumiu_core::decide::PendingCall::Child { session, .. }) = self.sessions
+            [path.last().unwrap()]
+        .view
+        .active()
+        .and_then(|t| t.pending.front())
+        {
+            path.push(*session);
+        }
+        let batch = path
+            .iter()
+            .rev()
+            .map(|id| self.sessions[id].decide(Command::Stop))
+            .collect::<Result<Vec<_>>>()?;
+        self.commit(batch).await?;
+        for id in path.into_iter().rev() {
+            let session = self.sessions.get_mut(&id).unwrap();
+            session.tasks.token().cancel();
+            session.approvals.clear();
+        }
         Ok(())
     }
 }

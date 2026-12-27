@@ -252,7 +252,11 @@ impl Decision<'_> {
         if !matches!(slot, PendingCall::InFlight(intent) if intent.call == call) {
             return Err(Rejection::CallMismatch);
         }
-        *slot = PendingCall::Child { call, session };
+        *slot = PendingCall::Child {
+            call,
+            session,
+            lent: std::mem::take(&mut turn.claims),
+        };
         let n = turn.id;
         let key = BlobRef::of(brief.as_bytes());
         self.change.blobs.insert(key, brief.into_bytes());
@@ -278,9 +282,18 @@ impl Decision<'_> {
             return Err(Rejection::InvalidInput);
         }
         let turn = self.turn()?;
-        if turn.pending.pop_front() != Some(PendingCall::Child { call, session }) {
+        let Some(PendingCall::Child {
+            call: expected,
+            session: id,
+            lent,
+        }) = turn.pending.pop_front()
+        else {
+            return Err(Rejection::CallMismatch);
+        };
+        if (expected, id) != (call, session) {
             return Err(Rejection::CallMismatch);
         }
+        turn.claims = lent;
         let n = turn.id;
         self.append(
             n,

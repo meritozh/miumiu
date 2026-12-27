@@ -83,7 +83,7 @@ impl Worker {
             // Serial dispatch is also the publication order. No generation
             // can overtake a missing outcome, even on a preflight refusal.
             for call in calls {
-                self.tool(call).await?;
+                self.tool(call, usage).await?;
             }
         }
     }
@@ -113,11 +113,21 @@ impl Worker {
         anyhow::bail!("model stream ended without a completed response")
     }
 
-    async fn tool(&self, call: CallId) -> Result<()> {
+    async fn tool(&self, call: CallId, usage: &mut Option<Usage>) -> Result<()> {
         let (attempt, completion) = loop {
             match self.mailbox.dispatch(self.turn, call).await {
                 Ok(Next::Invoke(dispatch)) => {
                     break (dispatch.intent.attempt, self.invoke(dispatch).await)
+                }
+                Ok(Next::Child(result)) => {
+                    // Stay joined through cancellation. ChildEnd is already
+                    // durable in the same transaction as its TurnEnd.
+                    let spent = result.await.map_err(|_| Error::Stopped)?;
+                    *usage = Some(usage.map_or(spent, |prior| add(prior, spent)));
+                    if self.stop.is_cancelled() {
+                        return Err(Error::Stopped);
+                    }
+                    return Ok(());
                 }
                 Ok(Next::Waiting(verdict)) => {
                     tokio::select! {
@@ -170,7 +180,10 @@ impl Worker {
             format!("{}/{}", spec.id.0, self.turn),
             &spec.features,
         );
-        run.kind = RunKind::Chat;
+        run.kind = match spec.kind {
+            miumiu_core::session::SessionKind::Child { .. } => RunKind::Subagent,
+            _ => RunKind::Chat,
+        };
         run.step_id = dispatch.step.into();
         let call = Invocation {
             session: spec,
@@ -229,9 +242,7 @@ pub(super) fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result
         .into_iter()
         .find(|tool| tool.definition.name == name && head.tools().contains(&tool.definition))
         .ok_or(Rejection::Denied)?;
-    if offered.effect.approval == ApprovalClass::Child
-        || !exposes(&offered.effect, &head.spec().mode_ceiling)
-    {
+    if !exposes(&offered.effect, &head.spec().mode_ceiling) {
         return Err(Rejection::Denied.into());
     }
     Ok(offered)
@@ -247,6 +258,7 @@ pub(super) fn authorize(
     let spec = head.spec();
     let effect = tool.effect.effect_class;
     let claim = match (tool.execution, effect) {
+        _ if tool.effect.approval == ApprovalClass::Child => None,
         (Execution::Builtin, EffectClass::Pure | EffectClass::ReadOnly) => None,
         (Execution::Builtin, _) if tool.effect.approval == ApprovalClass::WorkspaceEdit => {
             Some(ResourceClaim::Workspace(spec.cwd.clone()))

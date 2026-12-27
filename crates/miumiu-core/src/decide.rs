@@ -6,6 +6,8 @@ use crate::{budget::Budget, entry::*, render::Compaction, session::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod children;
+pub use children::{delegate, return_child};
 mod calls;
 pub use calls::args_digest;
 mod gates;
@@ -68,6 +70,7 @@ pub enum PendingCall {
     Child {
         call: CallId,
         session: SessionId,
+        lent: BTreeSet<ResourceClaim>,
     },
 }
 

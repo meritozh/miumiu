@@ -3,8 +3,8 @@
 use super::{ports::Store, Drivers, Error, Result};
 use miumiu_core::{
     decide::{
-        decide, ChangeSet, Command, Completion, Event, Ids, Observation, PendingCall, SessionView,
-        Supplied,
+        decide, return_child, ChangeSet, Command, Completion, Event, Ids, Observation, PendingCall,
+        SessionView, Supplied,
     },
     entry::{Execution, Intent, Outcome},
     restart::{on_restart, RestartDecision},
@@ -24,8 +24,28 @@ pub(super) fn recover(store: &dyn Store, drivers: &Drivers) -> Result<CommitCurs
     let mut cursor = db.cursor()?;
     for (_, ids) in trees {
         let mut batch = vec![];
-        for id in ids {
-            recover_session(&db, id, drivers, &mut batch)?;
+        let mut pending = ids
+            .into_iter()
+            .map(|id| Ok((id, db.session(id)?.ok_or(Error::NotFound)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut settled = BTreeMap::new();
+        while let Some(id) = pending.keys().next().copied() {
+            let mut leaf = id;
+            // A valid tree is acyclic. Fail closed on a damaged lineage.
+            for _ in 0..pending.len() {
+                let Some(PendingCall::Child { session, .. }) =
+                    pending[&leaf].active().and_then(|t| t.pending.front())
+                else {
+                    break;
+                };
+                if !pending.contains_key(session) {
+                    break;
+                }
+                leaf = *session;
+            }
+            let mut view = pending.remove(&leaf).unwrap();
+            recover_session(&db, &mut view, &settled, drivers, &mut batch)?;
+            settled.insert(leaf, view);
         }
         cursor = store.commit_tree(&batch)?;
     }
@@ -34,12 +54,16 @@ pub(super) fn recover(store: &dyn Store, drivers: &Drivers) -> Result<CommitCurs
 
 fn recover_session(
     db: &ReadView,
-    id: SessionId,
+    view: &mut SessionView,
+    settled: &BTreeMap<SessionId, SessionView>,
     drivers: &Drivers,
     batch: &mut Vec<ChangeSet>,
 ) -> Result<()> {
-    let mut view = db.session(id)?.ok_or(Error::NotFound)?;
     let now_ms = drivers.clock.now_ms();
+    let env = Supplied {
+        now_ms,
+        ids: Ids::default(),
+    };
     loop {
         let Some(turn) = view.active() else { break };
         let event = match turn.pending.front() {
@@ -47,22 +71,38 @@ fn recover_session(
             Some(PendingCall::InFlight(intent)) => Event::Tool {
                 call: intent.call,
                 attempt: intent.attempt,
-                completion: interrupted(&view, drivers, intent),
+                completion: interrupted(view, drivers, intent),
             },
-            Some(PendingCall::Child { call, session }) => Event::ChildEnd {
-                call: *call,
-                session: *session,
-                outcome: Outcome::Interrupted,
-                summary: "Child interrupted. Check its recorded effects before retrying.".into(),
-                artifacts: vec![],
-            },
+            Some(PendingCall::Child { call, session, .. }) => {
+                let stored;
+                let child = match settled.get(session) {
+                    Some(child) => Some(child),
+                    None => {
+                        stored = db.session(*session)?;
+                        stored.as_ref()
+                    }
+                };
+                if let Some(child) = child.filter(|v| v.turn.is_some()) {
+                    let change = return_child(view, child, &env)?;
+                    view.apply(change.clone())?;
+                    batch.push(change);
+                    continue;
+                }
+                Event::ChildEnd {
+                    call: *call,
+                    session: *session,
+                    outcome: Outcome::Interrupted,
+                    summary: "Child never started. No child effects.".into(),
+                    artifacts: vec![],
+                }
+            }
         };
         let command = Command::Observed(Observation {
             turn: turn.id,
             event,
         });
         let change = decide(
-            &view,
+            view,
             command,
             &Supplied {
                 now_ms,
@@ -75,14 +115,9 @@ fn recover_session(
         view.apply(change.clone())?;
         batch.push(change);
     }
-    batch.push(decide(
-        &view,
-        Command::Recover,
-        &Supplied {
-            now_ms,
-            ids: Ids::default(),
-        },
-    )?);
+    let end = decide(view, Command::Recover, &env)?;
+    view.apply(end.clone())?;
+    batch.push(end);
     Ok(())
 }
 

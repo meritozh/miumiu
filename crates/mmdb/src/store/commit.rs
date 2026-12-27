@@ -273,8 +273,9 @@ impl Storage {
         Ok(())
     }
 
-    // The actor authorizes ranges and lending. An exact resource key can
-    // never silently displace another holder, even across actor trees.
+    // Read our own writes, including earlier transfers in this same tree
+    // batch. BTreeSet iteration fixes the acquisition order. The overlap
+    // rule itself is shared with core's unresolved-effect check.
     fn claim(
         &self,
         tx: &mut Tx<'_>,
@@ -293,6 +294,16 @@ impl Storage {
         let previous: Option<HeldClaim> = get(tx, space, key.as_bytes())?;
         if previous.as_ref().is_some_and(|row| row.holder != holder) {
             return Err(StoreError::ClaimConflict);
+        }
+        if delta > 0 && previous.is_none() {
+            for item in tx.iter(space) {
+                let other = decode::<HeldClaim>(&item.value()?)?.holder;
+                if (other.session, other.turn) != (session, turn)
+                    && resource.overlaps(&other.resource)
+                {
+                    return Err(StoreError::ClaimConflict);
+                }
+            }
         }
         let holds = previous
             .map_or(0, |row| row.holds)

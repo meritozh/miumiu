@@ -69,6 +69,7 @@ impl Store for FaultStore {
     }
 }
 
+mod children;
 mod control;
 mod recovery;
 mod turns;

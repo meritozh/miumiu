@@ -120,20 +120,32 @@ impl Kernel {
             epoch: 1,
             visible_from: 1,
         };
+        let head = Self::open_head(&self.drivers, spec, open.system, open.owner_card)?;
+        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
+        Ok(id)
+    }
+
+    fn open_head(
+        drivers: &Drivers,
+        spec: SessionSpec,
+        system: String,
+        card: Option<String>,
+    ) -> Result<SessionHead> {
         let tools = match spec.agent {
-            AgentRef::Builtin { .. } => self
-                .drivers
+            AgentRef::Builtin { .. } => drivers
                 .tools
                 .snapshot(&spec)?
                 .into_iter()
                 .filter(|t| exposes(&t.effect, &spec.mode_ceiling))
+                .filter(|t| {
+                    !matches!(spec.kind, SessionKind::Child { .. })
+                        || t.effect.approval != miumiu_core::tool::ApprovalClass::Child
+                })
                 .map(|t| t.definition)
                 .collect(),
             AgentRef::External { .. } => Vec::new(),
         };
-        let head = SessionHead::freeze(spec, open.system, tools, open.owner_card)?;
-        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
-        Ok(id)
+        Ok(SessionHead::freeze(spec, system, tools, card)?)
     }
 
     async fn mailbox(&self, id: SessionId) -> Result<tree::Mailbox> {

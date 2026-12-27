@@ -2,11 +2,7 @@
 //! the next cursor *in* the transaction. Only its acknowledgement may
 //! advance the published frontier, even if a racing reader sees new data.
 use super::{ports::Store, supervisor::Supervisor, Error, Result};
-use miumiu_core::{
-    decide::{ChangeSet, Rejection},
-    entry::{Entry, ResourceClaim},
-    session::{SessionId, Turn},
-};
+use miumiu_core::decide::{ChangeSet, Rejection};
 use mmdb::{CommitCursor, StoreError};
 use std::{sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -96,9 +92,9 @@ fn write_loop(
         if stop.is_cancelled() {
             break;
         }
-        match commit(&*store, &batch) {
-            Err(Error::Rejected(reason)) => {
-                let _ = reply.send(Err(reason.into()));
+        match store.commit_tree(&batch) {
+            Err(StoreError::ClaimConflict) => {
+                let _ = reply.send(Err(Rejection::Denied.into()));
             }
             Ok(cursor) => {
                 notify.send_replace(cursor);
@@ -107,36 +103,9 @@ fn write_loop(
             }
             Err(error) => {
                 stop.cancel();
-                let _ = reply.send(Err(error));
+                let _ = reply.send(Err(error.into()));
                 break;
             }
         }
     }
-}
-
-// Cross-tree admission and the physical write cannot be interleaved by
-// another actor. A busy resource is an ordinary refusal, not store failure.
-fn commit(store: &dyn Store, batch: &[ChangeSet]) -> Result<CommitCursor> {
-    for change in batch {
-        for record in &change.entries {
-            let Entry::Intent(intent) = &record.entry else {
-                continue;
-            };
-            let Some(wanted) = &intent.claim else {
-                continue;
-            };
-            check_claim(store, (change.session, record.turn), wanted)?;
-        }
-    }
-    Ok(store.commit_tree(batch)?)
-}
-
-fn check_claim(store: &dyn Store, owner: (SessionId, Turn), wanted: &ResourceClaim) -> Result<()> {
-    for claim in store.snapshot().claims() {
-        let claim = claim?;
-        if owner != (claim.session, claim.turn) && wanted.overlaps(&claim.resource) {
-            return Err(Rejection::Denied.into());
-        }
-    }
-    Ok(())
 }
