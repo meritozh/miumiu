@@ -5354,6 +5354,63 @@ fn register_parked_read(f: &ChatSessions) -> (crate::tools::registry::ToolRegist
     (f.tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap(), reached, parking)
 }
 
+/// Stop the executor with a delegate's read in flight. Recovery must
+/// close both turns, pair the abandoned read and never repeat that call.
+#[test]
+fn a_restart_closes_a_delegated_read_in_its_own_turn() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use mmdb::context::{HistoryKind, ToolOutcome, TurnStatus};
+    use serde_json::json;
+
+    let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let finish = MockStreamEvent::final_response_with_default_usage;
+    let model = MockModel::from_stream_turns([
+        vec![MockStreamEvent::tool_call("delegate-call", "delegate", json!({"task": "look it up"})), finish()],
+        vec![MockStreamEvent::tool_call("read", "parked_read", json!({})), finish()],
+    ]);
+    let (f, parent, call, child) = runtime().block_on(async {
+        let f = chat_sessions(Arc::new(model.clone())).await;
+        let _delegate = register_delegate(&f);
+        let (_read, reached, _) = register_parked_read(&f);
+        let session = f.sessions.try_create_session("reading").await.unwrap();
+        let parts = vec![ChatContentPart::text("delegate this")];
+        let prepared = session.prepare_turn_with_attachments("delegate this", parts.clone(), Vec::new());
+        let parent = prepared.run_context().run_id.clone();
+        let mut turn = Box::pin(session.run_test_prepared(prepared, parts));
+        tokio::select! {
+            _ = &mut turn => panic!("the child should park"),
+            () = reached.notified() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("the child never read"),
+        }
+        let ledger = f.harness.ledger();
+        let attempt = ledger.current(&parent).unwrap().unwrap();
+        let [call] = attempt.pending_actions.as_slice() else { panic!("one delegate in flight") };
+        let child = ledger.action_child(&attempt.key, call).unwrap().unwrap();
+        assert_eq!(turn_end_of(&f.context, &child.session, &child.run).await, None);
+        (f, parent, call.clone(), child)
+    });
+
+    runtime().block_on(async {
+        let harness = restart(&f, Vec::new()).await;
+        for (session, run) in [("reading", &parent), (child.session.as_str(), &child.run)] {
+            assert_eq!(turn_end_of(&f.context, session, run).await, Some(TurnStatus::Interrupted));
+            assert!(f.context.open_runs(session).await.unwrap().is_empty());
+        }
+        let history = f.context.history(&child.session, 0, 100).await.unwrap();
+        let results: Vec<_> = history.entries.iter().filter_map(|entry| match &entry.history.as_ref()?.kind {
+            HistoryKind::ToolResult { outcome, .. } => Some(*outcome),
+            _ => None,
+        }).collect();
+        assert_eq!(results, [ToolOutcome::EffectUnknown]);
+        let (_, recorded) = recorded_result(&f, "reading", &call).await;
+        let result: serde_json::Value = serde_json::from_str(recorded["result"].as_str().unwrap()).unwrap();
+        assert_eq!(result["childRunId"], child.run);
+        assert_eq!(result["status"], "interrupted");
+        assert!(harness.ledger().awaiting_reconciliation().unwrap().is_empty());
+        assert_eq!(model.requests().len(), 2);
+    });
+}
+
 /// A graph of one read-only tool node calling `parked_read`, with the
 /// node's timeout `timeout_ms` when given.
 fn one_read(timeout_ms: Option<u64>) -> crate::runtime::graph::model::GraphDefinition {
