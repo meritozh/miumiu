@@ -4,6 +4,8 @@ pub mod anthropic;
 pub mod mock;
 pub mod openai_responses;
 pub(crate) mod sse;
+#[cfg(test)]
+pub(crate) mod wire;
 use crate::llm::registry::RoutedModel;
 use crate::llm::types::ProviderId;
 use anyhow::Result;

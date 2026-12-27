@@ -5,76 +5,9 @@ use crate::llm::providers::{
     anthropic::AnthropicModel,
     mock::{MockModel, MockStreamEvent},
     openai_responses::OpenAiResponsesModel,
+    wire::check_encoders,
 };
-use serde_json::{json, Value};
-
-// The JSON envelope isn't itself appendable. Compare all fixed fields and the
-// serialized input sequence. Check BP2 and BP3 before removing these wire
-// markers, which advance at turn and step boundaries respectively.
-fn prefix(mut body: Value, field: &str, history_len: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
-    let mut items = body.as_object_mut().unwrap().remove(field).unwrap();
-    let items = items.as_array_mut().unwrap();
-    if field == "messages" {
-        let body_len = items.len();
-        let mut check_marker = |index: usize| {
-            let tail = items[index]["content"]
-                .as_array_mut()
-                .unwrap()
-                .last_mut()
-                .unwrap();
-            assert_eq!(
-                tail.as_object_mut().unwrap().remove("cache_control"),
-                Some(json!({"type":"ephemeral"}))
-            );
-        };
-        // Generated prior turns alternate user and assistant messages.
-        if history_len > 0 {
-            check_marker(history_len - 1);
-        }
-        let last = body_len - 1;
-        check_marker(last);
-    }
-    (
-        serde_json::to_vec(&body).unwrap(),
-        items
-            .iter()
-            .map(|v| serde_json::to_vec(v).unwrap())
-            .collect(),
-    )
-}
-
-fn check_wire(requests: &[ModelRequest], field: &str, render: impl Fn(&ModelRequest) -> Value) {
-    let rendered: Vec<_> = requests
-        .iter()
-        .map(|request| {
-            let body = render(request);
-            let bytes = serde_json::to_vec(&body).unwrap();
-            assert_eq!(
-                bytes,
-                serde_json::to_vec(&render(request)).unwrap(),
-                "{field} R2"
-            );
-            prefix(
-                serde_json::from_slice(&bytes).unwrap(),
-                field,
-                request.history_len,
-            )
-        })
-        .collect();
-    for (step, pair) in rendered.windows(2).enumerate() {
-        let [(head, history), (next_head, next_history)] = pair else {
-            unreachable!()
-        };
-        assert!(
-            head == next_head,
-            "{field} R1 header changed at step {step}"
-        );
-        assert!(
-            next_history.len() > history.len() && next_history.starts_with(history),
-            "{field} R1 history changed at step {step}"
-        );
-    }
-}
+use serde_json::json;
 
 async fn record(rng: &mut fastrand::Rng, bounded: bool) -> Vec<ModelRequest> {
     let history = (0..rng.usize(0..5))
@@ -157,20 +90,11 @@ async fn record(rng: &mut fastrand::Rng, bounded: bool) -> Vec<ModelRequest> {
 
 #[tokio::test]
 async fn wire_prefix_is_stable_across_tool_steps_and_plain_turns() {
-    let openai = OpenAiResponsesModel::openai(None, "test".into(), "mock".into(), None).unwrap();
-    let claude = AnthropicModel::new(None, "test".into(), "mock".into(), None).unwrap();
     let mut rng = fastrand::Rng::with_seed(0xcac4e);
     for bounded in [false, true] {
         for _ in 0..32 {
             let requests = record(&mut rng, bounded).await;
-            check_wire(&requests, "input", |r| {
-                let body = openai.build_body(r, true).unwrap();
-                assert_eq!(body["prompt_cache_key"].as_str().unwrap().len(), 32);
-                body
-            });
-            check_wire(&requests, "messages", |r| {
-                claude.build_body(r, true).unwrap()
-            });
+            check_encoders(&requests);
         }
     }
 }
