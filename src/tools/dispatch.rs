@@ -30,7 +30,7 @@ pub struct ToolCallDispatch<'a> {
     pub result_gate: Option<oneshot::Receiver<()>>,
 }
 
-fn validate_tool_arguments(
+pub(super) fn validate_tool_arguments(
     tool_name: &str,
     schema: &serde_json::Value,
     args: &serde_json::Value,

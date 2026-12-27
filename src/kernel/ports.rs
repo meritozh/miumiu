@@ -1,0 +1,185 @@
+//! Capabilities supplied by the host. Drivers report observations and have
+//! no handle to the actor's session state or the writer.
+use async_trait::async_trait;
+use miumiu_contracts::{harness::NativeBinding, permission::RequestKind};
+use miumiu_core::{
+    brief::Disclosure,
+    decide::{ChangeSet, Completion},
+    entry::{Execution, Intent},
+    permission::{EffectiveMode, Reach},
+    session::{EffectKey, SessionSpec, ToolDefinition},
+    tool::ToolEffectContract,
+    RunContext,
+};
+use mmdb::{CommitCursor, ReadView, StoreError};
+use std::{
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+pub trait Store: Send + Sync {
+    fn snapshot(&self) -> ReadView;
+    fn commit_tree(&self, batch: &[ChangeSet]) -> Result<CommitCursor, StoreError>;
+}
+
+impl Store for mmdb::Store {
+    fn snapshot(&self) -> ReadView {
+        self.snapshot()
+    }
+
+    fn commit_tree(&self, batch: &[ChangeSet]) -> Result<CommitCursor, StoreError> {
+        self.commit_tree(batch)
+    }
+}
+
+pub trait Clock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOffer {
+    pub definition: ToolDefinition,
+    pub effect: ToolEffectContract,
+    pub execution: Execution,
+    pub revision: String,
+}
+
+/// An already committed physical attempt, including its opaque effect key.
+pub struct Invocation<'a> {
+    pub session: &'a SessionSpec,
+    pub run: RunContext,
+    pub intent: &'a Intent,
+    pub arguments: &'a serde_json::Value,
+}
+
+/// A snapshot is scoped to a workspace and feature grants. Implementations
+/// must execute the same revision they offered or refuse before dispatch.
+#[async_trait]
+pub trait ToolHost: Send + Sync {
+    fn snapshot(&self, session: &SessionSpec) -> anyhow::Result<Vec<ToolOffer>>;
+    async fn invoke(&self, call: Invocation<'_>, stop: CancellationToken) -> Completion;
+}
+
+pub struct ExternalTarget {
+    pub profile: String,
+    pub cwd: PathBuf,
+    pub mode: EffectiveMode,
+}
+
+pub struct Probe {
+    pub version: String,
+    pub profile_rev: String,
+    pub checkout_rev: Option<String>,
+}
+
+pub struct ExternalSpec {
+    pub target: ExternalTarget,
+    pub probe: Probe,
+    pub reach: Reach,
+    pub key: EffectKey,
+}
+
+pub enum ExternalEnd {
+    Answered {
+        text: String,
+        binding: NativeBinding,
+    },
+    ResumeRefused {
+        reason: String,
+    },
+    NotStarted {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+    NeedsReconciliation {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ToolActivity {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub locations: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedApproval {
+    pub id: String,
+    pub digest: String,
+    pub kind: RequestKind,
+    pub subject: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Reject,
+    Cancel,
+}
+
+#[derive(Debug)]
+pub enum Observed {
+    Accepted {
+        binding: NativeBinding,
+        message_id: String,
+    },
+    Draft {
+        text: String,
+    },
+    Usage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+    Activity {
+        call: ToolActivity,
+    },
+    ContextUsage {
+        used: u64,
+        size: u64,
+    },
+    Decided {
+        id: String,
+        description: String,
+        allowed: bool,
+    },
+    Permission {
+        ask: AskedApproval,
+        answer: oneshot::Sender<Verdict>,
+    },
+    Widened {
+        reason: String,
+    },
+}
+
+#[async_trait]
+pub trait ExternalAgent: Send + Sync {
+    async fn probe(&self, target: &ExternalTarget) -> anyhow::Result<Probe>;
+    async fn prompt(
+        &self,
+        spec: &ExternalSpec,
+        binding: Option<&NativeBinding>,
+        input: Disclosure,
+        events: mpsc::Sender<Observed>,
+        stop: CancellationToken,
+    ) -> anyhow::Result<ExternalEnd>;
+}
