@@ -83,11 +83,19 @@ impl Worker {
                     response.map_err(|_| anyhow::anyhow!("model panicked"))??,
             };
             let reason = response.stop_reason.clone();
+            let answered = response.content.iter().any(
+                |item| matches!(item, AssistantContent::Text { text } if !text.trim().is_empty()),
+            );
             let (event, calls, spent) = model_event(response);
             self.mailbox.report(self.turn, event).await?;
             *usage = Some(usage.map_or(spent, |prior| add(prior, spent)));
             match reason {
-                StopReason::Stop if calls.is_empty() => return Ok(Outcome::Completed),
+                StopReason::Stop if calls.is_empty() && answered => return Ok(Outcome::Completed),
+                StopReason::Stop if calls.is_empty() => {
+                    return Ok(Outcome::Failed(
+                        "model returned no answer or tool calls".into(),
+                    ));
+                }
                 StopReason::ToolCalls if !calls.is_empty() => {}
                 _ => return Err(anyhow::anyhow!("model stopped: {reason}").into()),
             }

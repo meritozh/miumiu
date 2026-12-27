@@ -336,3 +336,32 @@ async fn the_parent_keeps_its_closing_call_and_never_invokes_a_wider_child() {
     assert!(family.0.calls.lock().unwrap().is_empty());
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_child_cannot_succeed_with_only_reasoning_or_empty_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![delegate()],
+        vec![Mock::reasoning("private"), Mock::text("  "), spent()],
+        vec![Mock::text("no answer")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: Arc::new(Family::default()),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let root = kernel.open(chat(dir.path())).await.unwrap();
+    kernel
+        .submit(root, input("go", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let rows = through_turn(&mut kernel.watch(root, None), 1).await;
+    assert!(rows.iter().any(|r| matches!(&r.entry,
+        Entry::ChildEnd { outcome: Outcome::Failed(reason), summary, .. }
+        if reason.contains("no answer") && !summary.contains("private"))));
+    assert_eq!(model.request_count(), 3);
+    kernel.shutdown().await.unwrap();
+}
