@@ -4239,6 +4239,42 @@ async fn runtime_profile_delegate_runs_without_work() {
     assert_eq!((attempt.phase, attempt.scope.mode.interaction), (AttemptPhase::Settled, InteractionMode::Plan));
 }
 
+/// A refused delegate call comes back to the parent without dispatching
+/// a child attempt, whether the choice of driver was fixed or automatic.
+#[tokio::test]
+async fn delegate_reports_routing_refusals_without_running_the_child() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use miumiu_contracts::harness::{MODE_REFUSED, UNKNOWN_PROFILE};
+    use serde_json::json;
+
+    for (task, reason) in [
+        (json!({"task": "read it", "harness": "nowhere"}), UNKNOWN_PROFILE),
+        (json!({"task": "read it", "runtimeMode": "full-access"}), MODE_REFUSED),
+        (json!({"task": "read it", "runtimeMode": "full-access", "harness": "builtin"}), MODE_REFUSED),
+    ] {
+        let model = MockModel::from_stream_turns([
+            vec![MockStreamEvent::tool_call("delegate-call", "delegate", task), MockStreamEvent::final_response_with_default_usage()],
+            vec![MockStreamEvent::text("could not delegate"), MockStreamEvent::final_response_with_default_usage()],
+        ]);
+        let f = chat_sessions(Arc::new(model.clone())).await;
+        let _delegate = register_delegate(&f);
+        let selection = HarnessSelection { runtime_mode: Some(RuntimeMode::AutoAcceptEdits), ..Default::default() };
+        let (_, ended) = ask_in(&f, "refused", "delegate this", selection).await;
+        ended.unwrap();
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), 2, "only the parent reached the model");
+        let result = &last_tool_result(&requests[1])["result"];
+        assert_eq!(result["status"], "failed");
+        assert!(result["output"].as_str().unwrap().contains(reason), "{result}");
+        let child = result["childRunId"].as_str().unwrap();
+        let head = f.harness.ledger().snapshot(child).unwrap().unwrap();
+        assert!(head.current.is_none());
+        assert_eq!(head.blocked.unwrap().reason, reason);
+        assert!(f.context.open_runs(result["childSession"].as_str().unwrap()).await.unwrap().is_empty());
+    }
+}
+
 /// A chat turn's `delegate` makes a child call for its tool call: the child
 /// runs in plan as its parent does, its task sourced from the parent's
 /// record of the call, its own tool calls checked against that record, and
