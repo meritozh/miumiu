@@ -46,8 +46,11 @@ impl Spaces {
         Ok(CommitCursor(next))
     }
 
-    fn session(&self, tx: &Tx<'_>, id: SessionId) -> Result<Option<Session>> {
-        get(tx, &self.sessions, id.0.as_bytes())
+    pub(super) fn session(&self, tx: &Tx<'_>, id: SessionId) -> Result<Option<Session>> {
+        match get::<Option<Session>>(tx, &self.sessions, id.0.as_bytes())? {
+            Some(None) => Err(StoreError::Gone),
+            live => Ok(live.flatten()),
+        }
     }
 
     fn updated(&self, tx: &Tx<'_>, old: Option<&Session>, change: &ChangeSet) -> Result<Session> {
@@ -79,15 +82,6 @@ impl Spaces {
             None => {
                 if change.state.version != 0 {
                     return Err(StoreError::Stale);
-                }
-                if tx
-                    .prefix(&self.receipts, change.session.0.as_bytes())
-                    .next()
-                    .map(|item| item.key())
-                    .transpose()?
-                    .is_some()
-                {
-                    return Err(StoreError::Gone);
                 }
                 match head.spec.kind {
                     SessionKind::Child { parent, .. } => {

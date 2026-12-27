@@ -411,3 +411,181 @@ fn a_durable_confirmation_holds_the_claim_across_process_exit_until_resolution()
     );
     assert_eq!(snapshot.claims().next().unwrap().unwrap().session, sid(1));
 }
+
+#[test]
+fn purge_retires_ids_and_receipts_but_keeps_another_sessions_identical_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let store = Store::create(&root).unwrap();
+    let output = "large result".repeat(512);
+    let key = BlobRef::of(output.as_bytes());
+    let mut targets = vec![];
+    for id in [sid(1), sid(2)] {
+        let mut actor = start(&store, id);
+        apply(&store, &mut actor, event(Event::Intent(intent())));
+        apply(
+            &store,
+            &mut actor,
+            event(Event::Tool {
+                call: intent().call,
+                attempt: 1,
+                completion: Completion::Ok(output.clone()),
+            }),
+        );
+        if id == sid(1) {
+            apply(
+                &store,
+                &mut actor,
+                event(Event::Gate(Ask::Question {
+                    text: "ready?".into(),
+                })),
+            );
+            apply(
+                &store,
+                &mut actor,
+                Command::Answer(supplied().ids.gate.unwrap(), 1, Answer::Text("yes".into())),
+            );
+        }
+        apply(
+            &store,
+            &mut actor,
+            event(Event::Finish(Outcome::Completed, Usage::default())),
+        );
+        targets.push((id, actor.state.version));
+    }
+    let before = store.snapshot();
+    assert_eq!(before.blob_refcount(key).unwrap(), 2);
+    assert_eq!(before.claims().count(), 0);
+    assert!(matches!(
+        store.purge(&[targets[0], (sid(2), 0)]),
+        Err(StoreError::Stale)
+    ));
+    assert_eq!(store.snapshot().cursor().unwrap(), before.cursor().unwrap());
+    assert_eq!(store.snapshot().blob_refcount(key).unwrap(), 2);
+    assert_eq!(store.snapshot().sessions().count(), 2);
+    let cursor = store.purge(&targets[..1]).unwrap();
+    assert_eq!(cursor.0, before.cursor().unwrap().0 + 1);
+    assert_eq!(before.gates().count(), 1);
+    assert_eq!(before.blob_refcount(key).unwrap(), 2);
+    drop(before);
+    drop(store);
+
+    let store = Store::open(&root).unwrap();
+    let after = store.snapshot();
+    assert_eq!(after.cursor().unwrap(), cursor);
+    assert_eq!(
+        after.sessions().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![head(sid(2)).record().clone()]
+    );
+    assert!(after.session(sid(1)).unwrap().is_none());
+    assert!(after.head(sid(1)).unwrap().is_none());
+    assert!(after.turn(sid(1), 1).unwrap().is_none());
+    assert_eq!(after.records(sid(1), 0).count(), 0);
+    assert_eq!(after.gates().count(), 0);
+    assert_eq!(after.blob_refcount(key).unwrap(), 1);
+    assert_eq!(after.blob(key).unwrap().unwrap(), output.as_bytes());
+    let tombstone = after.receipt(sid(1), input(1).receipt).unwrap().unwrap();
+    assert_eq!(tombstone.status, ReceiptStatus::Tombstone);
+    assert_eq!(tombstone.digest, [0; 32]);
+    assert!(matches!(
+        store.commit(&ChangeSet::open(&head(sid(1)))),
+        Err(StoreError::Gone)
+    ));
+    assert_eq!(
+        after
+            .receipt(sid(2), input(1).receipt)
+            .unwrap()
+            .unwrap()
+            .status,
+        ReceiptStatus::Accepted(1)
+    );
+    store.purge(&targets[1..]).unwrap();
+    assert_eq!(store.snapshot().blob_refcount(key).unwrap(), 0);
+    assert_eq!(
+        store
+            .snapshot()
+            .blob_refcount(head(sid(1)).record().system)
+            .unwrap(),
+        0
+    );
+    assert!(store.snapshot().blob(key).unwrap().is_none());
+}
+
+#[test]
+fn queued_media_tracks_each_reference_through_withdraw_consume_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let id = sid(1);
+    let mut actor = start(&store, id);
+    let key = BlobRef::of(b"image");
+    for n in [2, 3] {
+        let mut queued = input(n);
+        let media = Part::Media {
+            mime: "image/png".into(),
+            blob: key,
+        };
+        queued.parts.extend([media.clone(), media]);
+        let mut change = decide(&actor, Command::Submit(queued), &supplied()).unwrap();
+        if n == 2 {
+            change.blobs.insert(key, b"image".to_vec());
+        }
+        store.commit(&change).unwrap();
+        actor.apply(change).unwrap();
+    }
+    assert_eq!(store.snapshot().blob_refcount(key).unwrap(), 4);
+    assert!(store.purge(&[(id, actor.state.version)]).is_err());
+    apply(&store, &mut actor, Command::Withdraw(input(2).receipt));
+    assert_eq!(store.snapshot().blob_refcount(key).unwrap(), 2);
+    apply(
+        &store,
+        &mut actor,
+        event(Event::Finish(Outcome::Completed, Usage::default())),
+    );
+    apply(&store, &mut actor, Command::Consume);
+    assert_eq!(store.snapshot().blob_refcount(key).unwrap(), 2);
+    assert_eq!(store.snapshot().session(id).unwrap().unwrap(), actor);
+    apply(
+        &store,
+        &mut actor,
+        Command::Observed(Observation {
+            turn: 2,
+            event: Event::Finish(Outcome::Completed, Usage::default()),
+        }),
+    );
+    store.purge(&[(id, actor.state.version)]).unwrap();
+    let view = store.snapshot();
+    assert_eq!(view.blob_refcount(key).unwrap(), 0);
+    for n in 1..=3 {
+        assert_eq!(
+            view.receipt(id, input(n).receipt).unwrap().unwrap().status,
+            ReceiptStatus::Tombstone
+        );
+    }
+}
+
+#[test]
+fn an_unresolved_write_prevents_purge_even_after_turn_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let mut actor = start(&store, sid(1));
+    apply(&store, &mut actor, event(Event::Intent(intent())));
+    apply(
+        &store,
+        &mut actor,
+        event(Event::Tool {
+            call: intent().call,
+            attempt: 1,
+            completion: Completion::EffectUnknown,
+        }),
+    );
+    let cursor = apply(
+        &store,
+        &mut actor,
+        event(Event::Finish(Outcome::Interrupted, Usage::default())),
+    );
+    assert!(store.purge(&[(sid(1), actor.state.version)]).is_err());
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.cursor().unwrap(), cursor);
+    assert_eq!(snapshot.session(sid(1)).unwrap(), Some(actor));
+    assert_eq!(snapshot.claims().count(), 1);
+}

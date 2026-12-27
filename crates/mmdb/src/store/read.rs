@@ -24,15 +24,18 @@ impl ReadView {
     pub fn sessions(&self) -> impl Iterator<Item = Result<HeadRecord>> + '_ {
         self.snapshot
             .iter(&self.storage.spaces.sessions)
-            .map(|item| Ok(decode::<Session>(&item.value()?)?.head))
+            .map(|item| decode::<Option<Session>>(&item.value()?))
+            .filter_map(Result::transpose)
+            .map(|row| row.map(|s| s.head))
     }
 
     fn row(&self, id: SessionId) -> Result<Option<Session>> {
-        get(
+        get::<Option<Session>>(
             &self.snapshot,
             &self.storage.spaces.sessions,
             id.0.as_bytes(),
         )
+        .map(Option::flatten)
     }
 
     /// Resolve and verify the frozen content, including canonical tool bytes.
@@ -70,16 +73,7 @@ impl ReadView {
             );
         }
         view.state = state;
-        for record in self.records(id, 0) {
-            let record = record?;
-            if record.seq != view.window.len() as u64 + 1 {
-                return Err(StoreError::Corrupt("non-contiguous log"));
-            }
-            view.window.push(record);
-        }
-        if view.state.seq != view.window.len() as u64 {
-            return Err(StoreError::Corrupt("wrong log tip"));
-        }
+        self.visit_log(id, view.state.seq, |record| view.window.push(record))?;
         for item in self
             .snapshot
             .prefix(&self.storage.spaces.receipts, id.0.as_bytes())
@@ -95,6 +89,28 @@ impl ReadView {
             }
         }
         Ok(Some(view))
+    }
+
+    // Both recovery and purge must account for every entry up to the tip.
+    pub(super) fn visit_log(
+        &self,
+        id: SessionId,
+        tip: Seq,
+        mut visit: impl FnMut(Record),
+    ) -> Result<()> {
+        let mut seq = 0_u64;
+        for item in self.records(id, 0) {
+            let record = item?;
+            if seq.checked_add(1) != Some(record.seq) {
+                return Err(StoreError::Corrupt("non-contiguous log"));
+            }
+            seq = record.seq;
+            visit(record);
+        }
+        if seq != tip {
+            return Err(StoreError::Corrupt("wrong log tip"));
+        }
+        Ok(())
     }
 
     /// Strictly after the supplied sequence and confined to this session.

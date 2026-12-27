@@ -2,6 +2,7 @@
 //! and the lease, so reopening requires dropping all views of the old era.
 mod blobs;
 mod commit;
+mod purge;
 mod read;
 
 use crate::store_format::{
