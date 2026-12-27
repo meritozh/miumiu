@@ -1,6 +1,6 @@
 use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
-    capability_matches, deserialize_double_option, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
+    capability_matches, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
     DaemonEventPayload, ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary,
     ProviderSettingsView, ProviderSummary, SessionHistoryRequest,
     SessionHistoryResponse, SessionPageQuery, SessionSnapshot, SessionTopicsResponse,
@@ -14,10 +14,6 @@ use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
 use crate::runtime::context::DirectToolRecord;
 use crate::runtime::control_events::SESSION_LIST_LIMIT;
-use crate::runtime::graph::journal::Stored;
-use crate::runtime::graph::model::GraphRun;
-use crate::runtime::graph::redaction::redact_public_json;
-use crate::runtime::graph::EffectResolution;
 use crate::tools::types::{ToolInvocationContext, ToolResult};
 use anyhow::Context;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
@@ -49,13 +45,7 @@ type ChatEventStream = Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Se
 const SSE_HEARTBEAT_INTERVAL_SECS: u64 = 15;
 const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
-const DEFAULT_GRAPH_LIST_LIMIT: usize = 20;
-const MAX_GRAPH_LIST_LIMIT: usize = 100;
-const DEFAULT_GRAPH_EVENT_LIMIT: usize = 100;
-const MAX_GRAPH_EVENT_LIMIT: usize = 500;
-const DEFAULT_GRAPH_RECORD_LIMIT: usize = 256;
-const MAX_GRAPH_RECORD_LIMIT: usize = 512;
-const MAX_GRAPH_ID_BYTES: usize = 256;
+const MAX_IDENTIFIER_BYTES: usize = 256;
 
 #[derive(Debug)]
 pub(super) struct ApiError(pub StatusCode, pub Value);
@@ -86,12 +76,6 @@ impl ApiError {
             json!({ "ok": false, "operation": operation, "error": sanitize_error(error) }),
         )
     }
-    fn feature_unavailable(error: &anyhow::Error) -> Self {
-        Self(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({ "ok": false, "code": "feature_unavailable", "error": sanitize_error(error) }),
-        )
-    }
     /// Maps a context-store refusal found anywhere in `error`'s chain to the
     /// status a client can act on; anything else is internal.
     pub(super) fn context(operation: &str, error: &anyhow::Error) -> Self {
@@ -120,10 +104,10 @@ impl ApiError {
         }
         Self(status, body)
     }
-    fn graph(operation: &str, error: &anyhow::Error) -> Self {
+    fn session(operation: &str, error: &anyhow::Error) -> Self {
         let sanitized = sanitize_error(error);
-        tracing::warn!(operation, error = %sanitized, "graph operator request failed");
-        Self(graph_error_status(&error.to_string()), json!({ "ok": false, "error": sanitized }))
+        tracing::warn!(operation, error = %sanitized, "session request failed");
+        Self(session_error_status(&error.to_string()), json!({ "ok": false, "error": sanitized }))
     }
 }
 
@@ -161,7 +145,6 @@ fn requires_daemon_api_version(path: &str) -> bool {
         || path.starts_with("/context/")
         || path.starts_with("/memory/")
         || path.starts_with("/chat")
-        || path.starts_with("/graph")
 }
 
 /// Require the per-install capability for private control and memory routes,
@@ -284,7 +267,7 @@ fn redact_secret_tokens(value: &str) -> String {
 }
 
 fn validate_identifier(label: &str, value: &str) -> Result<(), ApiError> {
-    validate_text(label, value, MAX_GRAPH_ID_BYTES)
+    validate_text(label, value, MAX_IDENTIFIER_BYTES)
 }
 
 fn validate_text(label: &str, value: &str, maximum: usize) -> Result<(), ApiError> {
@@ -300,68 +283,20 @@ fn validate_text(label: &str, value: &str, maximum: usize) -> Result<(), ApiErro
     Ok(())
 }
 
-fn public_json<T: Serialize>(value: &T) -> Value {
-    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
-    redact_public_json(&mut value, sanitize_error_str, redact_secret_tokens);
-    value
-}
-
-fn stored_public_json<T: Serialize>(stored: &Stored<T>) -> Value {
-    json!({ "storeRevision": stored.revision, "value": public_json(&stored.value) })
-}
-
-fn graph_run_summary_json(stored: &Stored<GraphRun>) -> Value {
-    public_json(&json!({
-        "storeRevision": stored.revision,
-        "runId": stored.value.run_id,
-        "sessionId": stored.value.session_id,
-        "parentRunId": stored.value.parent_run_id,
-        "activePlanRevision": stored.value.active_plan_revision,
-        "status": stored.value.status,
-        "stateRevision": stored.value.state_revision,
-        "readyNodeIds": stored.value.ready_node_ids,
-        "runningNodeId": stored.value.running_node_id,
-        "replanCount": stored.value.replan_count,
-        "suspension": stored.value.suspension.as_ref().map(|s| json!({
-            "reason": s.reason, "nodeId": s.node_id,
-        })),
-        "startedAtTs": stored.value.started_at_ts,
-        "updatedAtTs": stored.value.updated_at_ts,
-        "completedAtTs": stored.value.completed_at_ts,
-        "error": stored.value.error,
-    }))
-}
-
-fn graph_error_status(message: &str) -> StatusCode {
+fn session_error_status(message: &str) -> StatusCode {
     let message = message.to_ascii_lowercase();
     if ["unknown ", "does not exist", " is missing", "not found"]
         .iter()
         .any(|p| message.contains(p))
     {
         StatusCode::NOT_FOUND
-    } else if ["planner llm request failed", "planner returned", "planner response"]
-        .iter()
-        .any(|p| message.contains(p))
-    {
-        StatusCode::BAD_GATEWAY
-    } else if [
-        "revision conflict", "already exists", "already promoted", "immutable", "disabled",
-        "no active version", "is not suspended", "is not active", "not awaiting",
-        "unresolved effect", "cannot manually suspend",
-    ]
-    .iter()
-    .any(|p| message.contains(p))
-    {
+    } else if ["revision conflict", "already exists", "immutable", "disabled"].iter().any(|p| message.contains(p)) {
         StatusCode::CONFLICT
     } else if message.contains("not configured") {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_REQUEST
     }
-}
-
-fn empty_json_object() -> Value {
-    json!({})
 }
 
 #[derive(Deserialize)]
@@ -386,42 +321,6 @@ struct ChatRequest {
     topic_id: Option<miumiu_core::TopicId>,
     #[serde(default, rename = "replyToItemId", alias = "reply_to_item_id")]
     reply_to_item_id: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphRunDetailQuery {
-    after_event: Option<u64>,
-    events_limit: Option<usize>,
-    node_executions_limit: Option<usize>,
-    effects_limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ManualSuspendRequest {
-    #[serde(default = "empty_json_object")]
-    reason: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ApprovalResolutionRequest {
-    approved: bool,
-    #[serde(default = "empty_json_object")]
-    payload: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EffectResolutionRequest {
-    committed: bool,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    output: Option<Option<Value>>,
-    #[serde(default)]
-    external_receipt_id: Option<String>,
-    #[serde(default)]
-    retry: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,7 +529,7 @@ pub(super) async fn open_session(runtime: &Runtime, session_id: &str) -> Result<
     runtime
         .open_session(session_id)
         .await
-        .map_err(|e| ApiError::graph("openSession", &e))?
+        .map_err(|e| ApiError::session("openSession", &e))?
         .ok_or_else(|| ApiError::not_found("unknown session"))
 }
 
@@ -1721,203 +1620,9 @@ async fn context_read_handler(
         if e.chain().any(|cause| cause.is::<mmdb::context::ContextError>()) {
             ApiError::context("readContext", &e)
         } else {
-            ApiError::graph("readContext", &e)
+            ApiError::session("readContext", &e)
         }
     })
-}
-
-async fn graph_runs_handler(
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<LimitQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let limit = query.limit.unwrap_or(DEFAULT_GRAPH_LIST_LIMIT).clamp(1, MAX_GRAPH_LIST_LIMIT);
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let runs = graph
-        .store()
-        .list_runs(limit)
-        .map_err(|e| ApiError::internal("listRuns", &e))?;
-    let runs = runs.iter().map(graph_run_summary_json).collect::<Vec<_>>();
-    Ok(Json(json!({ "runs": runs, "limit": limit })))
-}
-
-fn graph_run_detail(
-    runtime: &Runtime,
-    run_id: &str,
-    query: GraphRunDetailQuery,
-) -> Result<Value, ApiError> {
-    validate_identifier("runId", run_id)?;
-    let event_limit = query.events_limit.unwrap_or(DEFAULT_GRAPH_EVENT_LIMIT).clamp(1, MAX_GRAPH_EVENT_LIMIT);
-    let node_limit = query.node_executions_limit.unwrap_or(DEFAULT_GRAPH_RECORD_LIMIT).clamp(1, MAX_GRAPH_RECORD_LIMIT);
-    let effect_limit = query.effects_limit.unwrap_or(DEFAULT_GRAPH_RECORD_LIMIT).clamp(1, MAX_GRAPH_RECORD_LIMIT);
-    let graph = runtime
-        .graph_engine()
-        .map_err(|e| ApiError::feature_unavailable(&e))?;
-    let store = graph.store();
-    let run = store
-        .get_run(run_id)
-        .map_err(|e| ApiError::internal("getRun", &e))?
-        .ok_or_else(|| ApiError::not_found("unknown graph run"))?;
-    let plan = store
-        .get_plan(run_id, run.value.active_plan_revision)
-        .map_err(|e| ApiError::internal("getActivePlan", &e))?
-        .ok_or_else(|| {
-            ApiError::internal("getActivePlan", &anyhow::anyhow!("active plan record is missing"))
-        })?;
-    let mut nodes = store
-        .list_node_executions(run_id)
-        .map_err(|e| ApiError::internal("listNodeExecutions", &e))?;
-    let nodes_truncated = nodes.len() > node_limit;
-    if nodes_truncated {
-        nodes.drain(..nodes.len().saturating_sub(node_limit));
-    }
-    let mut events = store
-        .list_events(run_id, query.after_event, event_limit.saturating_add(1))
-        .map_err(|e| ApiError::internal("listEvents", &e))?;
-    let has_more_events = events.len() > event_limit;
-    events.truncate(event_limit);
-    let next_event_cursor = events.last().map(|e| e.value.sequence);
-    let mut effects = store
-        .list_effects(run_id)
-        .map_err(|e| ApiError::internal("listEffects", &e))?;
-    let effects_truncated = effects.len() > effect_limit;
-    if effects_truncated {
-        effects.drain(..effects.len().saturating_sub(effect_limit));
-    }
-    let consistent = store
-        .get_run(run_id)
-        .map_err(|e| ApiError::internal("verifyRunSnapshot", &e))?
-        .is_some_and(|latest| latest.revision == run.revision);
-
-    Ok(json!({
-        "run": stored_public_json(&run),
-        "activePlan": stored_public_json(&plan),
-        "consistent": consistent,
-        "nodeExecutions": nodes.iter().map(stored_public_json).collect::<Vec<_>>(),
-        "nodeExecutionsTruncated": nodes_truncated,
-        "events": events.iter().map(stored_public_json).collect::<Vec<_>>(),
-        "nextEventCursor": next_event_cursor,
-        "hasMoreEvents": has_more_events,
-        "effects": effects.iter().map(stored_public_json).collect::<Vec<_>>(),
-        "effectsTruncated": effects_truncated,
-    }))
-}
-
-async fn graph_run_detail_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Query(query): Query<GraphRunDetailQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    graph_run_detail(&runtime, &run_id, query).map(Json)
-}
-
-async fn run_graph_op_response<F, Fut>(
-    runtime: &Runtime,
-    run_id: String,
-    op_name: &str,
-    f: F,
-) -> Result<Json<Value>, ApiError>
-where
-    F: FnOnce(Arc<crate::runtime::graph::GraphEngine>, String) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = anyhow::Result<GraphRun>> + Send + 'static,
-{
-    validate_identifier("runId", &run_id)?;
-    let waited = runtime
-        .graph_engine()
-        .ok()
-        .and_then(|graph| graph.store().get_run(&run_id).ok().flatten())
-        .is_some_and(|stored| super::harness::graph_waits_for_owner(&stored.value));
-    let run = runtime
-        .run_graph_op(run_id, f)
-        .await
-        .map_err(|e| ApiError::graph(op_name, &e))?;
-    if waited || super::harness::graph_waits_for_owner(&run) {
-        runtime.control_events().emit(DaemonEventPayload::ApprovalsChanged);
-    }
-    Ok(Json(json!({ "ok": true, "run": public_json(&run) })))
-}
-
-async fn graph_cancel_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Result<impl IntoResponse, ApiError> {
-    run_graph_op_response(&runtime, run_id, "cancelRun", |e, id| async move { e.cancel(&id).await }).await
-}
-
-async fn graph_suspend_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<ManualSuspendRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let reason = body.reason;
-    run_graph_op_response(&runtime, run_id, "suspendRun", move |e, id| async move {
-        e.suspend(&id, reason).await
-    })
-    .await
-}
-
-async fn graph_resume_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-) -> Result<impl IntoResponse, ApiError> {
-    run_graph_op_response(&runtime, run_id, "resumeRun", |e, id| async move { e.resume(&id).await }).await
-}
-
-async fn graph_approval_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<ApprovalResolutionRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    resolve_graph_approval(&runtime, run_id, body.approved, body.payload).await
-}
-
-/// Answers the approval node graph run `run_id` stopped at.
-pub(super) async fn resolve_graph_approval(
-    runtime: &Runtime,
-    run_id: String,
-    approved: bool,
-    payload: Value,
-) -> Result<Json<Value>, ApiError> {
-    run_graph_op_response(runtime, run_id, "resolveApproval", move |e, id| async move {
-        e.resolve_approval(&id, approved, payload).await
-    })
-    .await
-}
-
-async fn graph_effect_handler(
-    Path(run_id): Path<String>,
-    State(runtime): State<Arc<Runtime>>,
-    Json(body): Json<EffectResolutionRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    let resolution = if body.committed {
-        if body.retry.is_some() {
-            return Err(ApiError::bad_request("retry is only valid when committed is false"));
-        }
-        let Some(output) = body.output else {
-            return Err(ApiError::bad_request("output is required when committed is true"));
-        };
-        if let Some(receipt) = body.external_receipt_id.as_deref() {
-            validate_identifier("externalReceiptId", receipt)?;
-        }
-        EffectResolution::Committed {
-            output: output.unwrap_or(Value::Null),
-            external_receipt_id: body.external_receipt_id,
-        }
-    } else {
-        if body.output.is_some() || body.external_receipt_id.is_some() {
-            return Err(ApiError::bad_request(
-                "output and externalReceiptId are only valid when committed is true",
-            ));
-        }
-        EffectResolution::NotCommitted {
-            retry: body.retry.unwrap_or(false),
-        }
-    };
-    run_graph_op_response(&runtime, run_id, "resolveEffect", move |e, id| async move {
-        e.resolve_effect(&id, resolution).await
-    })
-    .await
 }
 
 async fn chat_handler(
@@ -2555,13 +2260,6 @@ impl ChatServer {
             .route("/chat/{session_id}/cancel", post(chat_cancel_handler))
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
-            .route("/graph/runs", get(graph_runs_handler))
-            .route("/graph/runs/{run_id}", get(graph_run_detail_handler))
-            .route("/graph/runs/{run_id}/cancel", post(graph_cancel_handler))
-            .route("/graph/runs/{run_id}/suspend", post(graph_suspend_handler))
-            .route("/graph/runs/{run_id}/resume", post(graph_resume_handler))
-            .route("/graph/runs/{run_id}/approval", post(graph_approval_handler))
-            .route("/graph/runs/{run_id}/effect", post(graph_effect_handler))
             .layer(DefaultBodyLimit::max(MAX_DEFAULT_JSON_BODY_BYTES))
             .layer(middleware::from_fn_with_state(AuthState { general_token: auth_token, memory_operator_capability, data_root }, auth_middleware))
             .with_state(runtime);
@@ -3521,7 +3219,7 @@ mod tests {
         assert_eq!(client.get(&bootstrap_url).header(MEMORY_OPERATOR_CAPABILITY_HEADER, &capability).send().await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
         assert_eq!(req_with_cap(&client, server.port, &capability, reqwest::Method::GET, "/v1/bootstrap", None).await.status(), StatusCode::OK);
 
-        for route in ["/context/read", "/graph/runs/unknown/cancel"] {
+        for route in ["/context/read", "/v1/approvals/unknown"] {
             assert_eq!(client.post(format!("http://127.0.0.1:{}{route}", server.port)).json(&json!({})).send().await.unwrap().status(), StatusCode::UNAUTHORIZED, "{route}");
         }
 
@@ -3590,22 +3288,12 @@ mod tests {
     }
 
     #[test]
-    fn graph_redaction_validation_and_error_mapping() {
-        let mut dirty = json!({ "apiKey": "sk-secret", "nested": { "authorization": "Bearer tok", "keep": 1 } });
-        redact_public_json(&mut dirty, sanitize_error_str, redact_secret_tokens);
-        assert_eq!(dirty["apiKey"], "[REDACTED]");
-        assert_eq!(dirty["nested"]["authorization"], "[REDACTED]");
-        assert_eq!(dirty["nested"]["keep"], 1);
+    fn session_errors_redact_tokens_and_paths_and_map_status() {
         let redacted = sanitize_error_str("Bearer top-secret-token /private/path");
         assert!(redacted.contains("<redacted>") && redacted.contains("<path>") && !redacted.contains("top-secret-token") && !redacted.contains("/private/path"));
 
-        assert_eq!(graph_error_status("unknown run_id"), StatusCode::NOT_FOUND);
-        assert_eq!(graph_error_status("revision conflict"), StatusCode::CONFLICT);
-        assert_eq!(graph_error_status("planner returned invalid json"), StatusCode::BAD_GATEWAY);
-        assert_eq!(graph_error_status("graph engine not configured"), StatusCode::SERVICE_UNAVAILABLE);
-
-        assert!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true })).unwrap().output.is_none());
-        assert_eq!(serde_json::from_value::<EffectResolutionRequest>(json!({ "committed": true, "output": null })).unwrap().output, Some(None));
+        assert_eq!(session_error_status("unknown run_id"), StatusCode::NOT_FOUND);
+        assert_eq!(session_error_status("revision conflict"), StatusCode::CONFLICT);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

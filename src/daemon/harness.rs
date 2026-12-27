@@ -3,7 +3,7 @@
 use super::server::ApiError;
 use crate::{
     harness::{ledger::*, HarnessSelection, RoutingDecision},
-    runtime::{chat_requests, chat_runtime::Runtime, graph::GraphRun},
+    runtime::{chat_requests, chat_runtime::Runtime},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -74,49 +74,15 @@ fn attempt_approval(store: &RuntimeStore, pending: PendingApproval) -> ApprovalV
     }
 }
 
-/// Whether `run` waits at an approval node that the daemon answers: a run
-/// that a Work owns asks its Work's owner through the Work instead.
-pub(super) fn graph_waits_for_owner(run: &GraphRun) -> bool {
-    run.awaits_approval() && run.work_owner.is_none()
-}
-
-/// A graph run's approval node as the owner sees it.
-fn graph_approval(store: &RuntimeStore, run: GraphRun) -> Option<ApprovalView> {
-    if !graph_waits_for_owner(&run) {
-        return None;
-    }
-    let suspension = run.suspension?;
-    let execution = suspension.execution_id.as_deref().unwrap_or(&suspension.node_id);
-    Some(ApprovalView {
-        id: approval_id(&["graph", &run.run_id, execution]),
-        root_session_id: store.root_session(&run.session_id),
-        session_id: run.session_id,
-        description: suspension
-            .payload
-            .get("prompt")
-            .and_then(Value::as_str)
-            .unwrap_or("Approve this step?")
-            .to_owned(),
-        source: ApprovalSource::Graph { run_id: run.run_id, node_id: suspension.node_id },
-    })
-}
-
-/// Everything that waits for the owner: the attempts' approvals, soonest to
-/// expire first, then the graph runs stopped at an approval node.
+/// Pending requests, soonest to expire first.
 fn pending_approvals(runtime: &Runtime) -> anyhow::Result<Vec<ApprovalView>> {
     let mut attempts = runtime.harness().ledger().pending_approvals()?;
     attempts.sort_by_key(|pending| pending.approval.expires_at_ms);
-    let mut approvals: Vec<_> = attempts.into_iter().map(|pending| attempt_approval(&runtime.store, pending)).collect();
-    if let Ok(graph) = runtime.graph_engine() {
-        let mut runs = graph.store().awaiting_approval()?;
-        runs.sort_by_key(|run| run.updated_at_ts);
-        approvals.extend(runs.into_iter().filter_map(|run| graph_approval(&runtime.store, run)));
-    }
-    Ok(approvals)
+    Ok(attempts.into_iter().map(|pending| attempt_approval(&runtime.store, pending)).collect())
 }
 
 /// A change to what an attempt asks the owner, as a session's streams show
-/// it. A graph's approval node only changes the list (`approvals_changed`).
+/// it.
 pub(super) enum ApprovalEvent {
     Requested(ApprovalView),
     Resolved(ApprovalResolution),
@@ -179,28 +145,25 @@ async fn approvals(State(runtime): State<Arc<Runtime>>) -> Result<impl IntoRespo
 /// on its attempt at the attempt's current control revision. The id pins the
 /// action the owner saw: an attempt never changes an approval's parameters
 /// under its id. So when another control moves the revision on first, the
-/// decision is sent again while the request still waits. A graph's approval
-/// node takes only accept or decline.
+/// decision is sent again while the request still waits.
 async fn decide(
     State(runtime): State<Arc<Runtime>>,
     Path(id): Path<String>,
     Json(ApprovalAnswer { decision }): Json<ApprovalAnswer>,
 ) -> Result<Json<ApprovalResolution>, ApiError> {
     for _ in 0..3 {
-        let view = pending_approvals(&runtime)
+        let pending = runtime.harness().ledger().pending_approvals()
             .map_err(internal)?
             .into_iter()
-            .find(|waiting| waiting.id == id)
+            .find(|request| attempt_approval_id(&request.key, &request.approval.approval_id) == id)
             .ok_or_else(|| fail(StatusCode::NOT_FOUND, &format!("approval {id} no longer waits")))?;
-        match &view.source {
-            ApprovalSource::Graph { run_id, .. } => decide_graph(&runtime, run_id, decision).await?,
-            ApprovalSource::Attempt { key, approval_id, .. } => match decide_attempt(&runtime, key, approval_id, decision).await? {
-                ControlStatus::Accepted => {}
-                ControlStatus::ScopeChanged => continue,
-                status => return Err(fail(StatusCode::CONFLICT, &format!("approval {id} was not decided: {}", json!(status).as_str().unwrap_or_default()))),
-            },
+        match decide_attempt(&runtime, &pending.key, &pending.approval.approval_id, decision).await? {
+            ControlStatus::Accepted => {}
+            ControlStatus::ScopeChanged => continue,
+            status => return Err(fail(StatusCode::CONFLICT, &format!("approval {id} was not decided: {}", json!(status).as_str().unwrap_or_default()))),
         }
-        let ApprovalView { id, root_session_id, session_id, .. } = view;
+        let session_id = pending.session_id;
+        let root_session_id = runtime.store.root_session(&session_id);
         return Ok(Json(ApprovalResolution { id, root_session_id, session_id, decision: Some(decision) }));
     }
     Err(fail(StatusCode::CONFLICT, &format!("approval {id} kept changing while it was decided; try again")))
@@ -229,18 +192,6 @@ async fn decide_attempt(
     };
     let receipt = harness.control(key, &command).await.map_err(|error| fail(StatusCode::CONFLICT, &error.to_string()))?;
     Ok(receipt.status)
-}
-
-/// Answers the approval node graph run `run_id` stopped at.
-async fn decide_graph(runtime: &Runtime, run_id: &str, decision: ApprovalDecision) -> Result<(), ApiError> {
-    let approved = match decision {
-        ApprovalDecision::Accept => true,
-        ApprovalDecision::Decline => false,
-        ApprovalDecision::AcceptForSession | ApprovalDecision::Cancel => {
-            return Err(fail(StatusCode::BAD_REQUEST, "a graph run's approval node takes only accept or decline"));
-        }
-    };
-    super::server::resolve_graph_approval(runtime, run_id.to_owned(), approved, json!({})).await.map(drop)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -924,7 +875,6 @@ async fn events(
 mod tests {
     use super::*;
     use crate::daemon::testing::{standard_runtime, TestServer};
-    use crate::runtime::graph::{GraphRunRequest, GraphRunStatus};
     use crate::runtime::run::{RunContext, RunKind};
     use miumiu_contracts::permission::{ApprovalDecision, RequestKind};
     use std::time::Duration;
@@ -964,25 +914,6 @@ mod tests {
         attempt.key
     }
 
-    fn bundle_has_graph() -> bool {
-        let features = <crate::composition::DefaultBundle as crate::composition::Bundle>::compiled_features();
-        features.contains(&crate::features::ORCHESTRATION_WORK_GRAPH)
-            || features.contains(&crate::features::EXTENSION_MCP)
-    }
-
-    /// A graph run of `session` stopped at an approval node.
-    async fn graph_at_approval(runtime: &Runtime, session: &str) -> String {
-        let graph = serde_json::from_value(json!({
-            "graphId": "ship", "entryNodeId": "ask", "terminalNodeIds": ["ask"],
-            "nodes": [{"nodeId": "ask", "kind": "approval", "prompt": "Ship it?"}]
-        }))
-        .unwrap();
-        let engine = runtime.graph_engine().unwrap();
-        let run = engine.run(GraphRunRequest::new(session, graph, json!({}))).await.unwrap();
-        assert_eq!(run.status, GraphRunStatus::Suspended);
-        run.run_id
-    }
-
     /// The approval payloads a session's stream carries, up to and with the
     /// first that `last` picks.
     async fn approval_payloads(
@@ -1019,8 +950,7 @@ mod tests {
     /// the request is answered in (`approval_requested` with the request as
     /// `/v1/approvals` lists it, `approval_resolved` with the answer), each
     /// followed by `approvals_changed`; another session's stream gets only
-    /// `approvals_changed`. Answering a graph's approval step changes the
-    /// list too.
+    /// `approvals_changed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approvals_reach_the_streams_of_the_session_they_are_answered_in() {
         let dir = tempfile::tempdir().unwrap();
@@ -1055,14 +985,6 @@ mod tests {
         }
         assert!(matches!(approval_payloads(&mut other_events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
 
-        if bundle_has_graph() {
-            graph_at_approval(&runtime, &asking).await;
-            let step = client.approvals().await.unwrap().remove(0);
-            client.decide(&step.id, ApprovalDecision::Decline).await.unwrap();
-            for events in [&mut asking_events, &mut other_events] {
-                assert!(matches!(approval_payloads(events, changed).await.as_slice(), [DaemonEventPayload::ApprovalsChanged]));
-            }
-        }
         asking_events.shutdown().await;
         other_events.shutdown().await;
         drop(server);
@@ -1487,13 +1409,7 @@ mod tests {
     }
 
     /// `GET /v1/approvals` lists what waits for the owner: a running
-    /// attempt's pending approvals that have not expired, soonest first, then
-    /// the graph runs stopped at an approval node, each under an id of its own
-    /// and the session it is answered in. Each is answered by its id, and the
-    /// daemon decides it where it waits: an attempt's on its attempt, at the
-    /// control revision it reads then, so another decision that moved the
-    /// revision on is no conflict; a graph's at its run, which takes only
-    /// accept or decline. The answer replies with the resolution.
+    /// attempt's pending approvals that have not expired, soonest first.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waiting_approvals_are_listed_and_decided_where_they_wait() {
         let dir = tempfile::tempdir().unwrap();
@@ -1501,11 +1417,6 @@ mod tests {
         let server = TestServer::start(runtime.clone()).await;
         let session = runtime.default_session().await.unwrap().session_id().to_owned();
         let key = asking_attempt(&runtime, &session, "run-asking", &[("call-later", 120_000), ("call-soon", 60_000), ("call-gone", 300)]);
-        let graph_run = if bundle_has_graph() {
-            Some(graph_at_approval(&runtime, &session).await)
-        } else {
-            None
-        };
         tokio::time::sleep(Duration::from_millis(400)).await;
 
         let listed = server.client.approvals().await.unwrap();
@@ -1516,16 +1427,10 @@ mod tests {
                     assert_eq!(listed_key, &key);
                     approval_id.as_str()
                 }
-                ApprovalSource::Graph { run_id, node_id } => {
-                    assert_eq!((run_id.as_str(), node_id.as_str(), view.description.as_str()), (graph_run.as_deref().expect("graph available"), "ask", "Ship it?"));
-                    "graph"
-                }
+                other => panic!("unexpected approval source: {other:?}"),
             })
             .collect();
-        let mut expected = vec!["call-soon", "call-later"];
-        if graph_run.is_some() {
-            expected.push("graph");
-        }
+        let expected = ["call-soon", "call-later"];
         assert_eq!(ids, expected, "an expired approval no longer waits");
         assert!(listed.iter().all(|view| view.root_session_id == session && view.session_id == session));
         let unique: std::collections::BTreeSet<_> = listed.iter().map(|view| view.id.as_str()).collect();
@@ -1551,16 +1456,6 @@ mod tests {
         let again = server.client.decide(&listed[0].id, ApprovalDecision::Accept).await.unwrap_err();
         assert!(again.to_string().contains("no longer waits"), "{again:#}");
 
-        if let Some(graph_run) = graph_run {
-            let graph = &listed[2];
-            for wider in [ApprovalDecision::AcceptForSession, ApprovalDecision::Cancel] {
-                let error = server.client.decide(&graph.id, wider).await.unwrap_err();
-                assert!(error.to_string().contains("only accept or decline"), "{error:#}");
-            }
-            server.client.decide(&graph.id, ApprovalDecision::Accept).await.unwrap();
-            let resolved = runtime.graph_engine().unwrap().store().get_run(&graph_run).unwrap().unwrap().value;
-            assert_eq!(resolved.status, GraphRunStatus::Completed);
-        }
         assert!(server.client.approvals().await.unwrap().is_empty());
 
         drop(server);

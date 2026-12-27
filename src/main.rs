@@ -10,8 +10,8 @@ use miumiu::memory::paths::RuntimePaths;
 #[cfg(test)]
 use miumiu::runtime::config::load_daemon_config;
 use miumiu::transport::cli::{
-    parse_args_help, CatalogCommands, Cli, Commands, EffectCommands, GraphCommands, LogCommands,
-    McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands, WorkflowCommands,
+    parse_args_help, CatalogCommands, Cli, Commands, LogCommands,
+    McpCommands, MemoryCommands, ServiceCommands, SessionCommands, SkillsCommands,
 };
 use miumiu_contracts::approval::{ApprovalResolution, ApprovalSource, ApprovalView};
 use miumiu_contracts::harness::SessionHarnessUpdate;
@@ -27,9 +27,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-const MAX_WORKFLOW_JSON_ARGUMENT_BYTES: usize = 256 * 1024;
-const MAX_GRAPH_LIST_LIMIT: usize = 100;
-const MAX_GRAPH_EVENT_LIMIT: usize = 500;
 const MAX_MEMORY_TERMINAL_EXCERPT_CHARS: usize = 1_024;
 
 fn main() {
@@ -128,7 +125,6 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Context { subcommand } => {
             run_context_at(&resolve_paths(), subcommand).await
         }
-        Commands::Workflow { subcommand } => run_workflow(subcommand).await,
         Commands::Mcp { subcommand } => run_mcp(subcommand).await,
         Commands::Skills { subcommand } => run_skills(subcommand).await,
         Commands::Catalog { subcommand } => run_catalog(subcommand).await,
@@ -597,62 +593,6 @@ async fn run_context_at(
     } else {
         print_json(&result)
     }
-}
-
-async fn run_workflow(subcommand: WorkflowCommands) -> Result<()> {
-    let (_, client) = connect_daemon().await?;
-    let seg = miumiu::daemon::protocol::path_segment;
-    let value: Value = match subcommand {
-        WorkflowCommands::Graph { subcommand } => match subcommand {
-            GraphCommands::List { limit } => {
-                ensure_limit("graph run list limit", limit, MAX_GRAPH_LIST_LIMIT)?;
-                client.get_json("/graph/runs", &[("limit", limit.to_string())]).await?
-            }
-            GraphCommands::Inspect { run_id, event_limit } => {
-                ensure_limit("graph event limit", event_limit, MAX_GRAPH_EVENT_LIMIT)?;
-                client.get_json(&format!("/graph/runs/{}", seg(&run_id)?), &[("eventsLimit", event_limit.to_string())]).await?
-            }
-            GraphCommands::Cancel { run_id } => {
-                client.post_json(&format!("/graph/runs/{}/cancel", seg(&run_id)?), &json!({})).await?
-            }
-            GraphCommands::Suspend { run_id, reason } => {
-                client.post_json(&format!("/graph/runs/{}/suspend", seg(&run_id)?), &json!({ "reason": parse_json_argument("suspension reason", &reason)? })).await?
-            }
-            GraphCommands::Resume { run_id } => {
-                client.post_json(&format!("/graph/runs/{}/resume", seg(&run_id)?), &json!({})).await?
-            }
-            GraphCommands::Approve { run_id, reject, payload } => {
-                client.post_json(&format!("/graph/runs/{}/approval", seg(&run_id)?), &json!({ "approved": !reject, "payload": parse_json_argument("approval payload", &payload)? })).await?
-            }
-            GraphCommands::Effect { run_id, resolution } => {
-                let body = match resolution {
-                    EffectCommands::Committed { output, external_receipt_id } => json!({
-                        "committed": true,
-                        "output": parse_json_argument("effect output", &output)?,
-                        "externalReceiptId": external_receipt_id,
-                    }),
-                    EffectCommands::NotCommitted { retry } => json!({ "committed": false, "retry": retry }),
-                };
-                client.post_json(&format!("/graph/runs/{}/effect", seg(&run_id)?), &body).await?
-            }
-        },
-    };
-    print_json(&value)
-}
-
-fn parse_json_argument(label: &str, raw: &str) -> Result<Value> {
-    anyhow::ensure!(
-        raw.len() <= MAX_WORKFLOW_JSON_ARGUMENT_BYTES,
-        "{label} is {} bytes; maximum is {}",
-        raw.len(),
-        MAX_WORKFLOW_JSON_ARGUMENT_BYTES
-    );
-    serde_json::from_str(raw).with_context(|| format!("{label} must be valid JSON"))
-}
-
-fn ensure_limit(label: &str, value: usize, maximum: usize) -> Result<()> {
-    anyhow::ensure!(value <= maximum, "{label} {value} exceeds maximum {maximum}");
-    Ok(())
 }
 
 async fn run_mcp(McpCommands::Status: McpCommands) -> Result<()> {
@@ -1224,12 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_json_and_terminal_safety_invariants() {
-        assert!(parse_json_argument("payload", &" ".repeat(MAX_WORKFLOW_JSON_ARGUMENT_BYTES + 1))
-            .unwrap_err()
-            .to_string()
-            .contains("maximum"));
-
+    fn terminal_safety_invariants() {
         let safe = terminal_safe("v1\nserver\x1b]8;;https://example.invalid\x07link\x1b]8;;\x07");
         assert_eq!(safe, "v1\\nserver\\u{1b}]8;;https://example.invalid\\u{7}link\\u{1b}]8;;\\u{7}");
         assert!(!safe.chars().any(char::is_control));

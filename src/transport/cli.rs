@@ -1,4 +1,4 @@
-use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(name = "miumiu", version = "0.1.0")]
@@ -47,8 +47,7 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: MemoryCommands,
     },
-    /// List what waits for your answer: approvals of running turns
-    /// and graph runs stopped at an approval step.
+    /// List approvals of running turns waiting for your answer.
     Approvals {
         /// Emit the approvals as JSON.
         #[arg(long)]
@@ -78,10 +77,6 @@ pub enum Commands {
     Context {
         #[command(subcommand)]
         subcommand: ContextCommands,
-    },
-    Workflow {
-        #[command(subcommand)]
-        subcommand: WorkflowCommands,
     },
     Mcp {
         #[command(subcommand)]
@@ -266,73 +261,6 @@ impl From<MemoryClassArg> for miumiu_contracts::memory::MemoryClass {
 }
 
 #[derive(Subcommand)]
-pub enum WorkflowCommands {
-    /// Inspect and operate durable graph runs.
-    Graph {
-        #[command(subcommand)]
-        subcommand: GraphCommands,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum GraphCommands {
-    /// List recent graph runs.
-    List {
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
-    /// Print a graph run with its plans, node executions, effects, and events.
-    Inspect {
-        run_id: String,
-        #[arg(long, default_value = "200")]
-        event_limit: usize,
-    },
-    /// Cancel an active graph run.
-    Cancel { run_id: String },
-    /// Manually suspend an idle active graph run.
-    Suspend {
-        run_id: String,
-        /// JSON value recorded as the suspension reason payload.
-        #[arg(long, default_value = "{}")]
-        reason: String,
-    },
-    /// Resume a manually or administratively suspended graph run.
-    Resume { run_id: String },
-    /// Resolve an approval node. Approval is the default; pass --reject to reject.
-    Approve {
-        run_id: String,
-        #[arg(long, action = ArgAction::SetTrue)]
-        reject: bool,
-        /// JSON value stored with the approval decision.
-        #[arg(long, default_value = "{}")]
-        payload: String,
-    },
-    /// Resolve an external effect whose commit outcome is unknown.
-    Effect {
-        run_id: String,
-        #[command(subcommand)]
-        resolution: EffectCommands,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum EffectCommands {
-    /// Confirm that the effect committed and provide its durable output.
-    Committed {
-        #[arg(long)]
-        output: String,
-        #[arg(long)]
-        external_receipt_id: Option<String>,
-    },
-    /// Confirm that the effect did not commit.
-    NotCommitted {
-        /// Requeue the node after recording that the prior effect did not commit.
-        #[arg(long, action = ArgAction::SetTrue)]
-        retry: bool,
-    },
-}
-
-#[derive(Subcommand)]
 pub enum McpCommands {
     Status,
 }
@@ -432,14 +360,6 @@ mod tests {
             } if session == "sess-1"
         ));
         assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
-        assert!(matches!(
-            parse(&["miumiu", "workflow", "graph", "inspect", "run-1", "--event-limit", "25"]).command,
-            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Inspect { run_id, event_limit: 25 } } } if run_id == "run-1"
-        ));
-        assert!(matches!(
-            parse(&["miumiu", "workflow", "graph", "effect", "run-1", "not-committed", "--retry"]).command,
-            Commands::Workflow { subcommand: WorkflowCommands::Graph { subcommand: GraphCommands::Effect { resolution: EffectCommands::NotCommitted { retry: true }, .. } } }
-        ));
         assert!(matches!(
             parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,
             Commands::Context { subcommand: ContextCommands::Source { session, sequence: 7, offset: 8191, limit: 8192 } } if session == "research-session"
@@ -595,6 +515,8 @@ mod tests {
             &["miumiu", "setup"],
             &["miumiu", "chat", "--plain"],
             &["miumiu", "plugins", "list"],
+            &["miumiu", "work", "list"],
+            &["miumiu", "workflow", "graph", "list"],
             &["miumiu", "workflow", "template", "run", "research", "--latest"],
             &["miumiu", "workflow", "plan-run", "--goal", "research"],
             &["miumiu", "context", "source", "session", "-1"],
