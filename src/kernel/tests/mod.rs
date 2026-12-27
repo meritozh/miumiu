@@ -69,6 +69,7 @@ impl Store for FaultStore {
     }
 }
 
+mod recovery;
 mod turns;
 
 use miumiu_core::{

@@ -59,6 +59,7 @@ impl References {
             Entry::Context { .. }
             | Entry::Model { .. }
             | Entry::Intent(_)
+            | Entry::WithdrawnOnRestart { .. }
             | Entry::Gate { .. }
             | Entry::Verdict { .. }
             | Entry::TurnEnd { .. }

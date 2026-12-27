@@ -38,6 +38,28 @@ impl ReadView {
         .map(Option::flatten)
     }
 
+    /// Only rehydrate logs that require work during startup.
+    pub fn unfinished(&self) -> impl Iterator<Item = Result<(SessionId, SessionId)>> + '_ {
+        self.snapshot
+            .iter(&self.storage.spaces.sessions)
+            .map(|item| decode::<Option<Session>>(&item.value()?))
+            .filter_map(Result::transpose)
+            .map(|row| {
+                let row = row?;
+                let id = row.head.spec.id;
+                let active = if row.state.last_turn == 0 {
+                    false
+                } else {
+                    let turn = self
+                        .turn(id, row.state.last_turn)?
+                        .ok_or(StoreError::Corrupt("missing latest turn"))?;
+                    !matches!(turn.state, miumiu_core::decide::TurnState::Ended(_))
+                };
+                Ok((active || !row.state.queue.is_empty()).then_some((row.root, id)))
+            })
+            .filter_map(Result::transpose)
+    }
+
     /// Actor ownership follows parent links at creation. Cache lineage may
     /// name another tree after a fork.
     pub fn actor_root(&self, id: SessionId) -> Result<Option<SessionId>> {

@@ -2,6 +2,7 @@
 mod builtin;
 mod committer;
 pub mod ports;
+mod recovery;
 mod store;
 mod supervisor;
 mod tree;
@@ -11,9 +12,10 @@ use committer::Committer;
 use miumiu_contracts::model::ModelClient;
 use miumiu_core::{
     decide::{ChangeSet, Receipt, Rejection, Submission},
+    entry::Resolution,
     permission::{exposes, EffectiveMode},
     session::{
-        AgentRef, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId, SessionKind,
+        AgentRef, GateId, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId, SessionKind,
         SessionSpec,
     },
     FeatureSnapshot,
@@ -25,7 +27,7 @@ use store::Reader;
 use supervisor::Supervisor;
 use tokio_util::sync::DropGuard;
 use uuid::Uuid;
-pub use watch::{Page, Watch};
+pub use watch::{Inbox, InboxPage, Page, Watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -88,7 +90,7 @@ impl Kernel {
             store: Arc::downgrade(&store),
             supervisor: supervisor.clone(),
         };
-        let (writer, thread) = Committer::start(store, &supervisor)?;
+        let (writer, thread) = Committer::start(store, &supervisor, drivers.clone())?;
         Ok(Self {
             _guard: supervisor.root.clone().drop_guard(),
             supervisor,
@@ -146,6 +148,34 @@ impl Kernel {
 
     pub async fn withdraw(&self, session: SessionId, receipt: ReceiptId) -> Result<()> {
         self.mailbox(session).await?.withdraw(receipt).await
+    }
+
+    async fn gate_owner(&self, gate: GateId) -> Result<tree::Mailbox> {
+        let id = self
+            .reader
+            .read(move |db| Ok(db.gate(gate)?.ok_or(Rejection::StaleGate)?.session))
+            .await?;
+        self.mailbox(id).await
+    }
+
+    pub async fn resolve(
+        &self,
+        gate: GateId,
+        evidence: String,
+        resolution: Resolution,
+    ) -> Result<()> {
+        self.gate_owner(gate)
+            .await?
+            .resolve(gate, evidence, resolution)
+            .await
+    }
+
+    pub fn inbox(&self, from: Option<mmdb::CommitCursor>) -> Inbox {
+        Inbox {
+            after: from,
+            reader: self.reader.clone(),
+            published: self.writer.published.clone(),
+        }
     }
 
     pub fn watch(&self, session: SessionId, from: Option<Seq>) -> Watch {

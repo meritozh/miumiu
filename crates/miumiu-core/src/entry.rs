@@ -235,6 +235,10 @@ pub enum Actor {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
+    /// Audit only. Unstarted Owner input must never enter a later prompt.
+    WithdrawnOnRestart {
+        receipt: ReceiptId,
+    },
     Input {
         receipt: ReceiptId,
         author: Author,

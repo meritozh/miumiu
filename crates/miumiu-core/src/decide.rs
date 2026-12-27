@@ -123,6 +123,7 @@ pub enum Command {
     /// waiting input when idle.
     Consume,
     Stop,
+    Recover,
     Answer(GateId, GateRevision, Answer),
     Resolve(GateId, String, Resolution),
     Observed(Observation),
@@ -305,6 +306,7 @@ pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<Change
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
+        Command::Recover => decision.recover()?,
         Command::Stop => decision.stop()?,
         Command::Answer(id, revision, answer) => decision.answer(id, revision, answer)?,
         Command::Resolve(id, evidence, resolution) => decision.resolve(id, evidence, resolution)?,
@@ -350,6 +352,29 @@ impl Decision<'_> {
             .as_mut()
             .filter(|t| !matches!(t.state, TurnState::Ended(_)))
             .ok_or(Rejection::NotRunning)
+    }
+
+    /// The tree has already settled in-flight calls in this same batch.
+    fn recover(&mut self) -> Result<(), Rejection> {
+        while let Some(input) = self.change.state.queue.front() {
+            let receipt = input.receipt;
+            self.withdraw(receipt)?;
+            self.append(
+                self.change.state.last_turn,
+                Entry::WithdrawnOnRestart { receipt },
+            )?;
+        }
+        if self.view.active().is_none() {
+            return Ok(());
+        }
+        let turn = self.turn()?;
+        turn.restarts = turn.restarts.saturating_add(1);
+        let outcome = if turn.restarts > 5 {
+            Outcome::Faulted("restart limit exceeded".into())
+        } else {
+            Outcome::Interrupted
+        };
+        self.finish(outcome, Usage::default())
     }
 
     fn stop(&mut self) -> Result<(), Rejection> {

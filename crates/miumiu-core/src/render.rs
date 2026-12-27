@@ -195,6 +195,7 @@ fn message(entry: &Entry) -> Option<Message> {
         } => Message::Answer(text.clone()),
         Entry::Intent(_)
         | Entry::Child { .. }
+        | Entry::WithdrawnOnRestart { .. }
         | Entry::Gate { .. }
         | Entry::Verdict { .. }
         | Entry::TurnEnd { .. }

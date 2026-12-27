@@ -208,7 +208,7 @@ async fn lost_acknowledgement_stops_a_live_tool_and_reopen_finds_the_receipt() {
     let kernel = kernel.reopen(root).await.unwrap();
     assert_eq!(
         kernel.submit(id, sub).await.unwrap().status,
-        ReceiptStatus::Pending
+        ReceiptStatus::Withdrawn
     );
     assert_eq!(model.request_count(), 1);
     kernel.shutdown().await.unwrap();

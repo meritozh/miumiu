@@ -28,15 +28,38 @@ impl Committer {
     pub fn start(
         store: Arc<dyn Store>,
         supervisor: &Supervisor,
+        drivers: super::Drivers,
     ) -> Result<(Self, thread::JoinHandle<()>)> {
         let (tx, rx) = mpsc::channel(32);
-        let (notify, published) = watch::channel(store.snapshot().cursor()?);
+        let (ready, opened) = std::sync::mpsc::sync_channel(1);
         let stop = supervisor.root.clone();
         let shutdown = stop.clone();
         let thread = thread::Builder::new()
             .name("miumiu-committer".into())
-            .spawn(move || write_loop(store, rx, notify, shutdown))
+            .spawn(move || {
+                // Do not accept commands or expose a cursor until recovery is durable.
+                let cursor = super::recovery::recover(&*store, &drivers);
+                drop(drivers);
+                match cursor {
+                    Ok(cursor) => {
+                        let (notify, published) = watch::channel(cursor);
+                        if ready.send(Ok(published)).is_ok() {
+                            write_loop(store, rx, notify, shutdown);
+                        }
+                    }
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                    }
+                }
+            })
             .map_err(StoreError::Io)?;
+        let published = match opened.recv().unwrap_or(Err(Error::Stopped)) {
+            Ok(published) => published,
+            Err(error) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+        };
         Ok((
             Self {
                 tx,

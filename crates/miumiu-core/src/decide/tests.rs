@@ -493,3 +493,63 @@ fn a_generation_must_reserve_budget_and_an_acp_dispatch_needs_a_key() {
     let change = decide(&external, event(Event::Intent(acp)), &supplied).unwrap();
     assert!(matches!(&change.entries[0].entry, Entry::Intent(i) if i.key == supplied.ids.effect));
 }
+
+#[test]
+fn restart_withdraws_queue_closes_approval_and_faults_only_after_five() {
+    for prior in [4, 5] {
+        let mut view = started();
+        propose(&mut view, &[21, 22]);
+        commit(
+            &mut view,
+            event(Event::Gate(Ask::Approval {
+                call: call(21),
+                description: "write".into(),
+                subject: None,
+            })),
+        );
+        commit(&mut view, Command::Submit(input(2, WhenBusy::Queue)));
+        let turn = view.turn.as_mut().unwrap();
+        turn.draft = "uncommitted".into();
+        turn.restarts = prior;
+        commit(&mut view, Command::Recover);
+        let turn = view.turn.as_ref().unwrap();
+        assert_eq!(turn.restarts, prior + 1);
+        assert!(turn.draft.is_empty() && turn.pending.is_empty());
+        assert_eq!(
+            view.gates[&env().ids.gate.unwrap()].answer,
+            Some(Answer::Interrupted)
+        );
+        assert!(view.state.queue.is_empty());
+        assert_eq!(
+            view.receipts[&ReceiptId(Uuid::from_u128(2))].status,
+            ReceiptStatus::Withdrawn
+        );
+        assert!(view
+            .window
+            .iter()
+            .any(|r| matches!(r.entry, Entry::WithdrawnOnRestart { .. })));
+        assert_eq!(
+            view.window
+                .iter()
+                .filter(|r| matches!(
+                    r.entry,
+                    Entry::Outcome {
+                        attempt: 0,
+                        result: ToolResult::Interrupted,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        let Entry::TurnEnd { outcome, usage } = &view.window.last().unwrap().entry else {
+            panic!()
+        };
+        assert_eq!(usage.total_tokens, None);
+        if prior == 5 {
+            assert!(matches!(outcome, Outcome::Faulted(_)));
+        } else {
+            assert_eq!(*outcome, Outcome::Interrupted);
+        }
+    }
+}

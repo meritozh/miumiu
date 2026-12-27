@@ -81,7 +81,12 @@ fn closing_the_last_channel_joins_the_writer_without_a_drop_commit() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     let store = mmdb::Store::create(&root).unwrap();
-    let (writer, thread) = Committer::start(Arc::new(store), &Supervisor::default()).unwrap();
+    let (writer, thread) = Committer::start(
+        Arc::new(store),
+        &Supervisor::default(),
+        drivers(dir.path(), MockModel::default()),
+    )
+    .unwrap();
     drop(writer);
     thread.join().unwrap();
     assert_eq!(

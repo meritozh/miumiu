@@ -7,7 +7,7 @@ use miumiu_core::{
         decide, Command, Event, Ids, Observation, Receipt, Rejection, SessionView, Submission,
         Supplied, WhenBusy,
     },
-    entry::{Entry, ModelItem, Part},
+    entry::{Entry, ModelItem, Part, Resolution},
     render::{render, RequestPlan},
     session::{AgentRef, CallId, GateId, ReceiptId, SessionHead, SessionId, Turn},
 };
@@ -23,6 +23,7 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 enum Action {
     Submit(Submission, Reply<Receipt>),
     Withdraw(ReceiptId, Reply<()>),
+    Resolve(GateId, String, Resolution, Reply<()>),
     Generate(Turn, Reply<RequestPlan>),
     Dispatch(Turn, CallId, Reply<builtin::Dispatch>),
     Observed(Observation, Reply<()>),
@@ -50,6 +51,16 @@ impl Mailbox {
 
     pub async fn withdraw(&self, id: ReceiptId) -> Result<()> {
         self.request(|reply| Action::Withdraw(id, reply)).await
+    }
+
+    pub async fn resolve(
+        &self,
+        gate: GateId,
+        evidence: String,
+        resolution: Resolution,
+    ) -> Result<()> {
+        self.request(|reply| Action::Resolve(gate, evidence, resolution, reply))
+            .await
     }
 
     pub async fn generate(&self, turn: Turn) -> Result<RequestPlan> {
@@ -136,6 +147,13 @@ impl Tree {
                 (Ok(s), Action::Withdraw(id, reply)) => {
                     let _ = reply.send(s.apply(Command::Withdraw(id)).await.map(drop));
                 }
+                (Ok(s), Action::Resolve(gate, evidence, resolution, reply)) => {
+                    let _ = reply.send(
+                        s.apply(Command::Resolve(gate, evidence, resolution))
+                            .await
+                            .map(drop),
+                    );
+                }
                 (Ok(s), Action::Generate(turn, reply)) => {
                     let _ = reply.send(s.generate(turn).await);
                 }
@@ -184,7 +202,7 @@ impl Action {
             Self::Submit(_, tx) => {
                 let _ = tx.send(Err(error));
             }
-            Self::Withdraw(_, tx) | Self::Observed(_, tx) => {
+            Self::Resolve(_, _, _, tx) | Self::Withdraw(_, tx) | Self::Observed(_, tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Generate(_, tx) => {
