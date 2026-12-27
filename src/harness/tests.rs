@@ -4,7 +4,6 @@ use super::ledger::{
     ApprovalPhase, ApprovalRequest, ArtifactRef, AttemptLedger, AttemptPhase, AttemptReport, AttemptScope, ControlAction, ControlCommand,
     ControlStatus, LeaseConflict, OutcomeProjection,
 };
-use super::round::RoundGuards;
 use super::{HarnessSelection, RoutingDecision};
 use crate::daemon::HumanMessageOrigin;
 use crate::llm::types::ChatContentPart;
@@ -12,7 +11,7 @@ use crate::runtime::chat_requests::{self, ChatRequestReceipt};
 use crate::runtime::run::{RunContext, RunKind};
 use crate::runtime::store::RuntimeStore;
 use miumiu_contracts::permission::{ApprovalDecision, EffectiveMode, InteractionMode, RequestKind, RuntimeMode};
-use miumiu_core::{FeatureSnapshot, WorkBinding};
+use miumiu_core::FeatureSnapshot;
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -92,7 +91,7 @@ fn receipt(run_id: &str, session: &str, msg: &str, req: &str, text: &str) -> Cha
 #[test]
 fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let ws1 = env.ws("ws1");
     let ws2 = env.ws("ws2");
 
@@ -216,7 +215,7 @@ fn ledger_fencing_approvals_actions_reconciliation_and_leases() {
 fn a_restart_ends_an_unobservable_attempt_by_what_it_may_have_changed() {
     use super::ledger::{AttemptEffects, RestartPolicy};
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let dispatched = |run: &str, observable: bool, effects: AttemptEffects, accepted: bool| {
         let restart = RestartPolicy { in_process: false, observable, effects };
         let scope = AttemptScope { restart, ..scope_ws(Some(&env.ws(run)), effects == AttemptEffects::ReadOnly) };
@@ -248,7 +247,7 @@ fn a_restart_ends_an_unobservable_attempt_by_what_it_may_have_changed() {
 #[test]
 fn a_child_attempt_works_beside_its_callers_leases_only() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let ws = env.ws("shared");
     let writes = || scope_ws(Some(&ws), false);
     let called_by = |parent: &super::ledger::AttemptKey| AttemptScope { parent: Some(parent.clone()), ..writes() };
@@ -275,7 +274,7 @@ fn a_child_attempt_works_beside_its_callers_leases_only() {
 #[test]
 fn a_runs_completed_effects_add_up_across_a_handoff() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let run = run_ctx("handed", "handed");
     assert_eq!(ledger.run_completed_effects("handed").unwrap(), 0);
     let effect = |key: &super::ledger::AttemptKey, id: &str, outcome: &str| {
@@ -309,7 +308,7 @@ fn a_runs_completed_effects_add_up_across_a_handoff() {
 fn a_childs_spend_is_charged_to_its_parents_action_once() {
     use super::ledger::Spend;
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     // As a turn's first attempt inherits: nothing spent before it.
     let scope = AttemptScope { prior: Spend::zero(), ..scope_ws(None, false) };
     let a = ledger.dispatch(&run_ctx("charged", "charged"), None, decision_builtin(), scope).unwrap();
@@ -337,7 +336,7 @@ fn a_childs_spend_is_charged_to_its_parents_action_once() {
 #[test]
 fn a_childs_acceptance_for_the_session_is_kept_under_its_root_session() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let parent = ledger.dispatch(&run_ctx("root-run", "root"), None, decision_builtin(), scope_ws(None, false)).unwrap();
     assert_eq!(parent.root_session(), "root");
     let scope = AttemptScope { root_session: Some("root".into()), ..scope_ws(None, false) };
@@ -360,7 +359,7 @@ fn a_childs_acceptance_for_the_session_is_kept_under_its_root_session() {
 #[test]
 fn an_approval_takes_each_decision() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let run = run_ctx("run-decide", "sess-decide");
     let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
     let a = ledger.accepted(&a.key, None).unwrap();
@@ -418,7 +417,7 @@ fn an_approval_takes_each_decision() {
 fn the_ledger_announces_what_starts_and_stops_waiting() {
     use super::ledger::{ApprovalNotice, PendingApproval};
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let mut notices = ledger.subscribe_approvals();
     let run = run_ctx("run-notices", "sess-notices");
     let a = ledger.dispatch(&run, None, decision_builtin(), scope_ws(None, false)).unwrap();
@@ -475,83 +474,11 @@ fn an_outcome_projection_keeps_its_persisted_names() {
     assert!(serde_json::to_value(AttemptReport::default()).unwrap()["projection"].is_null());
 }
 
-const ROUND_NS: &str = "test.round_v1";
-
-/// A round owner's guards, scripted: the round authorizes its runs until the
-/// test revokes it, and every write lands in one namespace the test reads.
-#[derive(Default)]
-struct FakeGuards {
-    revoked: std::sync::atomic::AtomicBool,
-}
-
-impl FakeGuards {
-    fn revoke(&self, revoked: bool) {
-        self.revoked.store(revoked, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn authorizes(&self) -> bool {
-        !self.revoked.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn write(state: &mmdb::StateStore, key: &str, value: serde_json::Value) -> anyhow::Result<mmdb::NamespacedStateMutation> {
-        let revision = state.get(ROUND_NS, key)?.map_or(0, |row| row.revision);
-        Ok(mmdb::NamespacedStateMutation::new(
-            ROUND_NS,
-            mmdb::StateMutation::Put { key: key.as_bytes().to_vec(), value, expected_revision: Some(revision) },
-        ))
-    }
-}
-
-impl RoundGuards for FakeGuards {
-    fn dispatch_guard(&self, state: &mmdb::StateStore, _: WorkBinding, run: &str) -> anyhow::Result<mmdb::NamespacedStateMutation> {
-        anyhow::ensure!(self.authorizes(), "round no longer authorizes {run}");
-        Self::write(state, "fence", serde_json::json!(run))
-    }
-
-    fn reserve_unmetered(&self, state: &mmdb::StateStore, round: WorkBinding) -> anyhow::Result<mmdb::NamespacedStateMutation> {
-        Self::write(state, "reserved", serde_json::json!(round.work_id))
-    }
-
-    fn settle(
-        &self,
-        state: &mmdb::StateStore,
-        _: WorkBinding,
-        run: &str,
-        report: &AttemptReport,
-        unmetered: bool,
-    ) -> anyhow::Result<(Vec<mmdb::NamespacedStateMutation>, bool)> {
-        let mut writes = vec![Self::write(state, "fence", serde_json::json!(run))?];
-        if unmetered {
-            writes.push(Self::write(state, "usage", serde_json::to_value(&report.usage)?)?);
-        }
-        Ok((writes, self.authorizes()))
-    }
-}
-
-fn round_binding() -> WorkBinding {
-    WorkBinding {
-        work_id: miumiu_core::WorkId::new(),
-        cycle_no: 1,
-        assignment_id: miumiu_core::AssignmentId::new(),
-        assignment_generation: 1,
-    }
-}
-
-fn round_run(run_id: &str, binding: WorkBinding) -> RunContext {
-    let mut run = run_ctx(run_id, &format!("worker-{run_id}"));
-    run.work = Some(binding);
-    run
-}
-
-fn round_row(env: &HarnessEnv, key: &str) -> Option<(serde_json::Value, u64)> {
-    env.state.get(ROUND_NS, key).unwrap().map(|row| (row.value, row.revision))
-}
-
 /// Each pending approval keeps its session. Answering one leaves the rest waiting.
 #[test]
 fn pending_approvals_keep_their_sessions() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let expires_at_ms = chrono::Utc::now().timestamp_millis() + 60_000;
     let ask = |run: &RunContext, ids: &[&str]| {
         let a = ledger.dispatch(run, None, decision_builtin(), scope_ws(None, false)).unwrap();
@@ -581,72 +508,6 @@ fn pending_approvals_keep_their_sessions() {
     );
 }
 
-/// The ledger commits a round's guard with every write that lets an attempt
-/// act, so a round that no longer authorizes its run refuses the dispatch, the
-/// model call and the tool effect; a terminal attempt records its unmetered
-/// usage and whether the round takes its report in the same commit.
-#[test]
-fn round_guards_refuse_a_revoked_round_and_settle_usage_with_the_outcome() {
-    let env = HarnessEnv::new();
-    let guards = Arc::new(FakeGuards::default());
-    let ledger = AttemptLedger::new(env.state.clone(), Some(guards.clone()));
-    let binding = round_binding();
-    // An attempt nobody meters in process: its dispatch reserves the round's meter.
-    let unmetered = AttemptScope { unmetered: true, ..scope_ws(None, true) };
-    let a = ledger.dispatch(&round_run("round-1", binding), None, decision_builtin(), unmetered).unwrap();
-    assert_eq!(round_row(&env, "fence").unwrap().0, "round-1");
-    assert!(round_row(&env, "reserved").is_some());
-    let a = ledger.accepted(&a.key, Some(native_binding("t1"))).unwrap();
-
-    guards.revoke(true);
-    for refused in [
-        ledger.model_intent(&a.key, "model-1", serde_json::json!({}), vec![]),
-        ledger.action_started(&a.key, "act-1", "digest-1", None),
-        ledger.dispatch(&round_run("round-2", binding), None, decision_builtin(), scope_ws(None, true)).map(drop),
-    ] {
-        assert!(refused.unwrap_err().to_string().contains("no longer authorizes"));
-    }
-    let current = ledger.attempt(&a.key).unwrap().unwrap();
-    assert!(current.pending_actions.is_empty() && current.model_calls == 0);
-    assert!(ledger.snapshot("round-2").unwrap().is_none(), "a refused dispatch leaves no attempt");
-    let open: Vec<_> = ledger.unresolved().unwrap().into_iter().map(|a| a.key).collect();
-    assert_eq!(open, [a.key.clone()], "nor a lease");
-
-    guards.revoke(false);
-    let usage = crate::agent::types::TokenUsage { input_tokens: 30, output_tokens: 12, total_tokens: 42, ..Default::default() };
-    let settled = ledger
-        .finish(&a.key, AttemptPhase::Settled, AttemptReport { usage: Some(usage.clone()), ..Default::default() })
-        .unwrap();
-    assert_eq!((settled.phase, settled.work_report_applicable), (AttemptPhase::Settled, Some(true)));
-    assert_eq!(round_row(&env, "usage").unwrap().0, serde_json::to_value(&usage).unwrap());
-
-    // A metered attempt reserves nothing and leaves its usage to its meter;
-    // after a revocation the round no longer takes its report.
-    let reserved = round_row(&env, "reserved").unwrap().1;
-    let metered = ledger.dispatch(&round_run("round-3", binding), None, decision_builtin(), scope_ws(None, true)).unwrap();
-    ledger.accepted(&metered.key, None).unwrap();
-    guards.revoke(true);
-    let failed = ledger.finish(&metered.key, AttemptPhase::Failed, AttemptReport::error("stopped")).unwrap();
-    assert_eq!(failed.work_report_applicable, Some(false));
-    assert_eq!(round_row(&env, "fence").unwrap().0, "round-3");
-    assert_eq!(round_row(&env, "reserved").unwrap().1, reserved);
-    assert_eq!(round_row(&env, "usage").unwrap().0, serde_json::to_value(&usage).unwrap());
-}
-
-/// Without a round owner (a bundle that compiles no Work), a write bound to a
-/// round fails instead of skipping the owner's guard.
-#[test]
-fn a_ledger_without_round_guards_refuses_round_attempts() {
-    let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
-    let error = ledger.dispatch(&round_run("round-1", round_binding()), None, decision_builtin(), scope_ws(None, true)).unwrap_err();
-    assert!(error.to_string().contains("Work owner unavailable"));
-    assert!(ledger.snapshot("round-1").unwrap().is_none());
-    assert!(ledger.dispatch(&run_ctx("chat-1", "chat"), None, decision_builtin(), scope_ws(None, true)).is_ok());
-}
-
-/// A round owner that records what it was asked to reconcile and, like Work,
-/// acknowledges the attempt's projection once the round took the outcome.
 #[test]
 fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     let env = HarnessEnv::new();
@@ -804,7 +665,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
     std::fs::create_dir_all(&topic_ws).unwrap();
 
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let features = crate::features::standard_snapshot();
     let coord = crate::harness::AttemptCoordinator::new(
@@ -822,10 +683,7 @@ async fn harness_router_evaluates_topic_workspace_cascade_without_mutating_share
         .evaluate(
             &HarnessSelection::default(),
             crate::harness::routing::Requirements {
-                work_root: None,
                 chat_workspace_root: Some(topic_ws.as_path()),
-                is_work: false,
-                needs_work_mutation: false,
                 hard_model_budget: false,
                 external_exclusion: None,
                 recent_success: None,
@@ -897,7 +755,7 @@ fn answer_gone(ledger: &AttemptLedger, pin: &ArtifactRef) -> bool {
 #[test]
 fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     let purged = settled(&ledger, "run-purged", "purged", &["only the purged session said this"]);
     let shared = settled(&ledger, "run-purged-2", "purged", &["both sessions answered this"]);
     let kept = settled(&ledger, "run-kept", "kept", &["both sessions answered this"]);
@@ -926,7 +784,7 @@ fn forgetting_a_session_drops_its_answers_and_projections_but_not_shared_blobs()
 #[test]
 fn an_answer_sessions_shared_goes_with_the_last_of_them() {
     let env = HarnessEnv::new();
-    let ledger = AttemptLedger::new(env.state.clone(), None);
+    let ledger = AttemptLedger::new(env.state.clone());
     const SAID: &str = "No matches found.";
     let parent = settled(&ledger, "run-parent", "parent", &[SAID]);
     let first = settled(&ledger, "run-call-1", "parent/call-1", &[SAID]);
@@ -1031,12 +889,12 @@ async fn chat_sessions_with(
         .map(|tool| tools.register_scoped(crate::features::FeatureScopeId::GLOBAL, tool).unwrap())
         .collect();
     let agents = Arc::new(crate::agent::factory::AgentFactory::new(router.clone(), tools.clone(), prompts.clone(), Arc::new(features.clone()), budget, sandbox));
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     let drivers = test_drivers(&ledger, router.clone(), &features, others);
     let harness = super::AttemptCoordinator::new(store.clone(), ledger, drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router.clone(), tools.clone(), features, false);
-    harness.restore(&context, None).await.unwrap();
+    harness.restore(&context).await.unwrap();
     let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
     let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
@@ -1056,13 +914,13 @@ async fn chat_sessions_with(
 /// ledger state is restored. `f`'s sessions stay as they were.
 async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -> Arc<super::AttemptCoordinator> {
     let store = f.context.runtime.clone();
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     crate::composition::bundle::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
     let features = f.sessions.default_features();
     let drivers = test_drivers(&ledger, f.router.clone(), features, others);
     let workspace = f._dir.path().join("workspace");
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, features, false, RuntimeMode::FullAccess, String::new());
-    harness.restore(&f.context, None).await.unwrap();
+    harness.restore(&f.context).await.unwrap();
     harness
 }
 
@@ -1520,7 +1378,7 @@ fn routed_with(
     let advise = advisor.is_some();
     let model = Arc::new(advisor.unwrap_or_else(|| crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let router = capture_router(model);
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     let drivers = test_drivers(&ledger, router.clone(), &features, others);
     let harness = super::AttemptCoordinator::new(store, ledger, drivers, workspace, &features, budget, ceiling, String::new());
     harness.configure(router, Arc::new(crate::tools::registry::ToolRegistry::new()), features, advise);
@@ -1567,23 +1425,17 @@ fn traits_of(id: &str) -> super::driver::DriverTraits {
 #[derive(Clone, Copy)]
 struct Asks {
     plan: bool,
-    work: bool,
 }
 /// A call whose features let a driver outside the daemon do everything.
 const EVERY_REACH: super::permission::Reach = super::permission::Reach { write: true, shell: true, web: true };
-const CHAT: Asks = Asks { plan: false, work: false };
-const CHAT_PLAN: Asks = Asks { plan: true, work: false };
-const ROUND: Asks = Asks { plan: false, work: true };
-const ROUND_PLAN: Asks = Asks { plan: true, work: true };
+const CHAT: Asks = Asks { plan: false };
+const CHAT_PLAN: Asks = Asks { plan: true };
 
 /// The mode a candidate of a driver of `traits` records for a turn that
-/// `asks`: in a chat the builtin's default is full access, any other
-/// driver's and every driver's in a round auto-accept-edits; a driver that
-/// only plans, and in a round any driver outside the daemon, runs the turn
-/// in plan and records the fallback when the turn did not ask for it.
+/// asks for a mode. Only a plan-only driver forces the fallback to plan.
 fn mode_for(traits: &super::driver::DriverTraits, asks: Asks) -> EffectiveMode {
-    let runtime = if traits.in_process && !asks.work { RuntimeMode::FullAccess } else { RuntimeMode::AutoAcceptEdits };
-    let plan_only = traits.modes == super::driver::DriverModes::PlanOnly || !traits.in_process && asks.work;
+    let runtime = if traits.in_process { RuntimeMode::FullAccess } else { RuntimeMode::AutoAcceptEdits };
+    let plan_only = traits.modes == super::driver::DriverModes::PlanOnly;
     let interaction = if asks.plan || plan_only { InteractionMode::Plan } else { InteractionMode::Default };
     EffectiveMode { runtime, interaction, requested: None, fallback: plan_only && !asks.plan }
 }
@@ -1608,26 +1460,7 @@ fn excluded_as(id: &str, traits: super::driver::DriverTraits, asks: Asks, reason
 /// why external drivers are excluded, if they are.
 fn chat_asks(hard: bool, exclusion: Option<&str>) -> super::routing::Requirements<'_> {
     super::routing::Requirements {
-        work_root: None,
         chat_workspace_root: None,
-        is_work: false,
-        needs_work_mutation: false,
-        hard_model_budget: hard,
-        external_exclusion: exclusion,
-        recent_success: None,
-        parent_mode: None,
-        reach: EVERY_REACH,
-    }
-}
-
-/// What a Work round authorized under `root` asks of routing; `mutation` when
-/// it must change code.
-fn round_asks<'a>(root: Option<&'a Path>, mutation: bool, hard: bool, exclusion: Option<&'a str>) -> super::routing::Requirements<'a> {
-    super::routing::Requirements {
-        work_root: root,
-        chat_workspace_root: None,
-        is_work: true,
-        needs_work_mutation: mutation,
         hard_model_budget: hard,
         external_exclusion: exclusion,
         recent_success: None,
@@ -1645,7 +1478,7 @@ fn builtin_admitted(asks: Asks, approve_writes: bool, workspace: &Path) -> serde
     let mut mode = mode_for(&super::builtin::TRAITS, asks);
     mode.runtime = requested.unwrap_or(mode.runtime);
     mode.requested = requested;
-    let identity = serde_json::json!([crate::features::standard_snapshot().digest, null, model, mode.interaction, mode.runtime, workspace, null]);
+    let identity = serde_json::json!([crate::features::standard_snapshot().digest, null, model, mode.interaction, mode.runtime, workspace]);
     serde_json::json!({
         "driver": "builtin", "traits": super::builtin::TRAITS, "mode": mode,
         "checkout_revision": null, "model": model, "profile": null, "profile_id": "builtin",
@@ -1731,56 +1564,6 @@ async fn a_session_update_checks_only_the_profile_it_names() {
 }
 
 #[tokio::test]
-async fn routing_admits_each_driver_to_a_work_round_by_the_scope_it_enforces() {
-    let dir = tempfile::tempdir().unwrap();
-    let harness = routed(dir.path(), false);
-    let root = dir.path().join("workspace").canonicalize().unwrap();
-
-    let coding = "coding Work requires environment-specific evidence and scoped mutation tools";
-    let checkout = HarnessSelection { workspace: Some(root.clone()), ..Default::default() };
-    let decision = harness.registry.evaluate(&checkout, round_asks(Some(&root), true, false, Some(coding))).await;
-    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
-    let no_mutation = "a read-only reviewer cannot provide the required coding Work mutation and evidence";
-    assert_eq!(recorded(&decision), [
-        builtin_admitted(ROUND, false, &root),
-        excluded("claude", ROUND, "scope_unavailable", no_mutation),
-        excluded("codex", ROUND, "scope_unavailable", no_mutation),
-    ]);
-    let read_checkout = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..checkout };
-    let decision = harness.registry.evaluate(&read_checkout, round_asks(Some(&root), true, false, Some(coding))).await;
-    assert_eq!(recorded(&decision), ["builtin", "claude", "codex"].map(|id| excluded(id, ROUND_PLAN, "scope_unavailable", no_mutation)));
-
-    let review = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), ..Default::default() };
-    let grants = "review and artifact grants are required";
-    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, Some(grants))).await;
-    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (Some("builtin"), Some(root.as_path())));
-    assert_eq!(recorded(&decision), [
-        builtin_admitted(ROUND_PLAN, false, &root),
-        excluded("claude", ROUND_PLAN, "scope_unavailable", grants),
-        excluded("codex", ROUND_PLAN, "scope_unavailable", grants),
-    ]);
-    let unenforceable = "this adapter cannot enforce hard model limits";
-    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, true, Some(grants))).await;
-    assert_eq!(recorded(&decision), [
-        builtin_admitted(ROUND_PLAN, false, &root),
-        excluded("claude", ROUND_PLAN, "budget_unenforceable", unenforceable),
-        excluded("codex", ROUND_PLAN, "budget_unenforceable", unenforceable),
-    ]);
-    let decision = harness.registry.evaluate(&review, round_asks(Some(&root), false, false, None)).await;
-    assert_eq!(recorded(&decision), [
-        builtin_admitted(ROUND_PLAN, false, &root),
-        missing_cli(dir.path(), "claude", ROUND_PLAN),
-        missing_cli(dir.path(), "codex", ROUND_PLAN),
-    ]);
-
-    let rootless = HarnessSelection { interaction_mode: Some(InteractionMode::Plan), workspace: Some("review".into()), ..Default::default() };
-    let unresolved = "checkout does not resolve inside the authorized root";
-    let decision = harness.registry.evaluate(&rootless, round_asks(None, false, false, None)).await;
-    assert_eq!((decision.selected.as_deref(), decision.workspace.as_deref()), (None, None));
-    assert_eq!(recorded(&decision), ["builtin", "claude", "codex"].map(|id| excluded(id, ROUND_PLAN, "workspace_unavailable", unresolved)));
-}
-
-#[tokio::test]
 async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
     let dir = tempfile::tempdir().unwrap();
     let harness = routed(dir.path(), false);
@@ -1851,7 +1634,7 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
 
     // A bundle without workspace reads: the same daemon, minus the grant.
     let store = Arc::new(RuntimeStore::open(dir.path().join("unread")).unwrap());
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let reviewers = external_drivers(dir.path());
     let drivers = test_drivers(&ledger, capture_router(model), &FeatureSnapshot::default(), reviewers);
@@ -1890,7 +1673,7 @@ async fn the_ceiling_lowers_a_default_and_refuses_a_wider_request() {
     let harness = routed_capped(dir.path(), false, Vec::new(), RuntimeMode::AutoAcceptEdits);
     let decision = harness.registry.evaluate(&HarnessSelection::default(), chat_asks(false, None)).await;
     assert_eq!(decision.selected.as_deref(), Some("builtin"));
-    assert_eq!(recorded(&decision)[0]["mode"], serde_json::to_value(mode_for(&super::builtin::TRAITS, ROUND)).unwrap());
+    assert_eq!(recorded(&decision)[0]["mode"], json!(EffectiveMode { runtime: RuntimeMode::AutoAcceptEdits, ..Default::default() }));
 
     let wider = HarnessSelection { runtime_mode: Some(RuntimeMode::FullAccess), ..Default::default() };
     let decision = harness.registry.evaluate(&wider, chat_asks(false, None)).await;
@@ -2052,7 +1835,7 @@ async fn the_advisor_hands_a_writable_turn_to_no_reviewer() {
         async move {
             let mut decision = harness.registry.evaluate(&selection, chat_asks(false, None)).await;
             assert_eq!((decision.selected.as_deref(), decision.reason.as_str()), (Some("builtin"), "builtin_default"));
-            harness.registry.advise("advised", &mut decision, None, false).await.unwrap();
+            harness.registry.advise(&mut decision, false).await;
             (decision.selected, decision.reason)
         }
     };
@@ -3083,58 +2866,6 @@ async fn a_run_given_up_again_after_a_restart_keeps_its_first_notice() {
     assert_eq!(notices, 1);
 }
 
-/// A round's attempt is its round's owner's to project: the walk after a
-/// restart still ends its turn with the attempt's outcome, and handed to the
-/// projection retry it is left alone, its projection pending for the owner
-/// and its run untouched. A chat attempt decided beside it keeps its turn
-/// open for the retry, which projects it and ends the turn.
-#[tokio::test]
-async fn the_projection_retry_leaves_a_rounds_attempt_to_its_owner() {
-    use mmdb::context::{TurnMark, TurnStatus};
-    use tokio::time::{Duration, Instant};
-    let dir = tempfile::tempdir().unwrap();
-    let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
-    let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
-    let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
-    let ledger = AttemptLedger::new(store.shared_state(), Some(Arc::new(FakeGuards::default())));
-    let runs = crate::runtime::run::RunEngine::new(store.clone());
-    let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
-    let workspace = dir.path().join("workspace");
-    std::fs::create_dir_all(&workspace).unwrap();
-    let features = crate::features::standard_snapshot();
-    let drivers = test_drivers(&ledger, router, &features, Vec::new());
-    let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
-    harness.restore(&context, None).await.unwrap();
-    let decide = |run: &RunContext| {
-        let attempt = ledger.dispatch(run, None, decision_builtin(), scope_ws(None, true)).unwrap();
-        ledger.accepted(&attempt.key, None).unwrap();
-        ledger.finish(&attempt.key, AttemptPhase::Settled, AttemptReport::default()).unwrap().key
-    };
-    // A round's turn and a chat turn, each with a decided attempt not yet projected.
-    let round = round_run("round-run", round_binding());
-    let opening = TurnMark::Open { kind: crate::runtime::context::opening_kind(&round) };
-    context.append_marked(&round, opening, "round-run:open".into(), mmdb::context::HistoryKind::Notice, serde_json::Value::Null, Vec::new()).await.unwrap();
-    let round_key = decide(&round);
-    let chat = RunContext::chat("chat-beside", &features);
-    let started = runs.begin(chat.clone()).await.unwrap();
-    let record = crate::runtime::conversation::ConversationTurnRecord::new("chat-beside", &chat.run_id, RunKind::Chat, "answer me");
-    context.begin_turn(chat.clone(), vec![ChatContentPart::text("answer me")], record, None).await.unwrap();
-    let chat_key = decide(&chat);
-    drop(started);
-
-    context.recover_interrupted(&ledger).await.unwrap();
-    assert_eq!(turn_end_of(&context, &round.session_id, &round.run_id).await, Some(TurnStatus::Completed));
-    assert_eq!(turn_end_of(&context, "chat-beside", &chat.run_id).await, None);
-    harness.retry_projection(&round_key);
-    harness.retry_projection(&chat_key);
-    harness.retry_projections(Instant::now() + Duration::from_secs(31)).await;
-
-    assert_eq!(turn_end_of(&context, "chat-beside", &chat.run_id).await, Some(TurnStatus::Completed));
-    assert_eq!(runs.get_run(&chat.run_id).unwrap().unwrap().status, crate::runtime::run::RunStatus::Completed);
-    let pending: Vec<_> = ledger.pending_projections().unwrap().into_iter().map(|a| a.key).collect();
-    assert_eq!(pending, [round_key]);
-}
-
 /// A decided attempt's turn closes after its projection is acknowledged, so
 /// a close that failed leaves the turn open with nothing left to project.
 /// The next projection of the attempt still ends the turn and tells the
@@ -3149,7 +2880,7 @@ async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
     let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
     let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     let runs = crate::runtime::run::RunEngine::new(store.clone());
     let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let workspace = dir.path().join("workspace");
@@ -3157,7 +2888,7 @@ async fn a_turn_whose_close_failed_after_its_projection_still_ends() {
     let features = crate::features::standard_snapshot();
     let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
-    harness.restore(&context, None).await.unwrap();
+    harness.restore(&context).await.unwrap();
     for (session, retried) in [("observed-again", false), ("closed-by-retry", true)] {
         let chat = RunContext::chat(session, &features);
         let started = runs.begin(chat.clone()).await.unwrap();
@@ -3201,7 +2932,7 @@ async fn bare_harness() -> Bare {
     let database = Arc::new(mmdb::Database::create(dir.path().join("context")).unwrap());
     let store = Arc::new(RuntimeStore::open(dir.path().join("runtime")).unwrap());
     let context = crate::runtime::context::ContextCoordinator::new(database, store.clone()).unwrap();
-    let ledger = AttemptLedger::new(store.shared_state(), None);
+    let ledger = AttemptLedger::new(store.shared_state());
     let runs = crate::runtime::run::RunEngine::new(store.clone());
     let router = capture_router(Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new())));
     let workspace = dir.path().join("workspace");
@@ -3209,7 +2940,7 @@ async fn bare_harness() -> Bare {
     let features = crate::features::standard_snapshot();
     let drivers = test_drivers(&ledger, router, &features, Vec::new());
     let harness = super::AttemptCoordinator::new(store.clone(), ledger.clone(), drivers, workspace, &features, false, RuntimeMode::FullAccess, String::new());
-    harness.restore(&context, None).await.unwrap();
+    harness.restore(&context).await.unwrap();
     Bare { _dir: dir, store, context, ledger, runs, harness, features }
 }
 

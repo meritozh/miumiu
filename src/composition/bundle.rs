@@ -327,7 +327,7 @@ async fn start_services<B: Bundle>(
 
     // This is the only attempt ledger: every module that reads or writes
     // attempts receives it from here.
-    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state(), None);
+    let ledger = crate::harness::ledger::AttemptLedger::new(store.shared_state());
     let runs = Arc::new(RunEngine::new(store.clone()));
     // A purge the last process confirmed but did not finish first loses the
     // session's copies, so nothing below replays into the purged session.
@@ -431,7 +431,7 @@ async fn start_services<B: Bundle>(
     let evidence = tools.register_scoped(FeatureScopeId::GLOBAL, harness.evidence_tool())?;
     cleanup.harness = Some((harness.clone(), vec![evidence]));
 
-    harness.restore(&context, None).await?;
+    harness.restore(&context).await?;
     // From here on, the projections this process could not make are retried.
     let stop_projecting = tokio_util::sync::CancellationToken::new();
     cleanup.projection_retry = Some((stop_projecting.clone(), harness.spawn_projection_retry(stop_projecting)));

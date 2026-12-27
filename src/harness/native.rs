@@ -2,8 +2,8 @@
 //! the builtin gate at the attempt's mode: it runs, waits for the owner, or
 //! is refused.
 use super::ledger::{ApprovalPhase, ApprovalRequest, AttemptKey, AttemptLedger, AttemptPhase};
-use super::permission::{approval_expiry, builtin_gate, exposes, Asker, Consent, Gate};
-use crate::runtime::{context::ContextTurn, execution::ExecutionHandle};
+use super::permission::{approval_expiry, builtin_gate, exposes, Gate};
+use crate::runtime::context::ContextTurn;
 use crate::tools::registry::ToolSetSnapshot;
 use crate::tools::types::{ApprovalClass, Tool, ToolHandler, ToolOutcome};
 use anyhow::{bail, ensure, Context, Result};
@@ -19,12 +19,6 @@ pub(crate) struct NativeAttempt {
     pub ledger: AttemptLedger,
     pub key: AttemptKey,
     pub tools: Option<ToolSetSnapshot>,
-    /// What the owner consented to beyond the attempt's mode.
-    pub consent: Consent,
-    /// The lease of the round the attempt runs for, or of the round whose
-    /// graph step it runs; none for a chat turn, whose owner answers in the
-    /// chat, or for another child call.
-    pub round: Option<ExecutionHandle>,
     /// The features its turn runs with: the most its tools, and the agent
     /// calls they make, may use.
     pub features: Arc<crate::features::FeatureSnapshot>,
@@ -110,7 +104,7 @@ impl NativeAttempt {
             .to_hex()
             .to_string())
         };
-        let gate = builtin_gate(&tool.effect, &self.grant.mode, self.consent);
+        let gate = builtin_gate(&tool.effect, &self.grant.mode, false);
         if gate == Gate::Refuse {
             bail!("a plan attempt cannot run {}", tool.name);
         }
@@ -138,19 +132,12 @@ impl NativeAttempt {
         // pinned target without asking again; a child call asks under the
         // session at the root of its chain.
         let consented = ask && self.ledger.session_consents(record.root_session(), &subject)?;
-        let consent = Consent { session: consented, ..self.consent };
-        if builtin_gate(&tool.effect, &self.grant.mode, consent) == Gate::Allow {
+        if builtin_gate(&tool.effect, &self.grant.mode, consented) == Gate::Allow {
             self.with_sources(ctx, || self.ledger.action_started(&self.key, id, &digest, child.as_ref()))
                 .await?;
             return Ok(handler);
         }
-        let asker = match &self.round {
-            None => Asker::Chat,
-            Some(lease) => Asker::Round {
-                active_left_ms: lease.active_left().map(|left| i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
-            },
-        };
-        let expires = approval_expiry(chrono::Utc::now().timestamp_millis(), self.grant.deadline_ms, asker);
+        let expires = approval_expiry(chrono::Utc::now().timestamp_millis(), self.grant.deadline_ms);
         let description = description
             .chars()
             .filter(|c| !c.is_control())
@@ -265,10 +252,6 @@ impl NativeAttempt {
 }
 
 /// The harness attempt that dispatched a tool call, and the turn it runs in.
-/// A call that starts effects of its own, a Work graph's tool leaves, puts
-/// each through this attempt's gate as the turn's own calls go
-/// (`before_effect`), so their approvals, intents and receipts are this
-/// attempt's.
 #[derive(Clone)]
 pub(crate) struct DispatchAttempt {
     pub(crate) attempt: NativeAttempt,

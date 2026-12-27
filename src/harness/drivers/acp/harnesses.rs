@@ -52,7 +52,6 @@ pub(crate) fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Ar
         HarnessEntry::Codex(c) => {
             let mut spec = AgentSpec::new(id, entry, ModeHold::Launch(codex_mode));
             spec.traits.needs_shell = true;
-            spec.work_rounds = true;
             spec.fresh_plan = true;
             spec.usage = Some(thread_usage);
             let mut extra = c.env.clone();
@@ -74,7 +73,6 @@ pub(crate) fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Ar
         }
         HarnessEntry::Claude(c) => {
             let mut spec = AgentSpec::new(id, entry, ModeHold::Launch(claude_mode));
-            spec.work_rounds = true;
             spec.usage = Some(result_usage);
             let mut extra = c.env.clone();
             extra.push("CLAUDE_CONFIG_DIR".into());
@@ -252,7 +250,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn version_gate_rechecks_a_replaced_executable_and_work_requires_plan() {
+    async fn version_gate_rechecks_a_replaced_executable() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("cli");
         let install = |version: &str| {
@@ -273,11 +271,9 @@ mod tests {
         });
         let driver = driver_for("other", &entry, &env, &sandbox);
         assert!(driver.traits().needs_shell);
-        let mut target = ProbeTarget {
+        let target = ProbeTarget {
             profile: None,
             workspace: Some(dir.path()),
-            is_work: true,
-            pinned_checkout: Some("abc"),
             mode: EffectiveMode {
                 runtime: Auto,
                 interaction: InteractionMode::Plan,
@@ -289,8 +285,5 @@ mod tests {
         install("0.179.0");
         let probe = driver.probe(&target).await;
         assert!(probe.available, "{:?}", probe.reason);
-        assert_eq!(probe.checkout_rev.as_deref(), Some("abc"));
-        target.mode.interaction = InteractionMode::Default;
-        assert!(!driver.probe(&target).await.available);
     }
 }

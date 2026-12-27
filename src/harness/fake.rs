@@ -125,13 +125,13 @@ impl HarnessDriver for FakeDriver {
     }
 
     /// Available on any candidate; it reads whatever commit the host pinned.
-    async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
+    async fn probe(&self, _target: &ProbeTarget<'_>) -> Probe {
         Probe {
             available: true,
             reason: None,
             version: "fake-1".into(),
             profile_rev: format!("{}-rev", self.id),
-            checkout_rev: target.pinned_checkout.map(str::to_owned),
+            checkout_rev: None,
             model: None,
         }
     }

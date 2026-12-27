@@ -2,7 +2,7 @@
 use super::{
     builtin::resolve_model,
     driver::{DriverInputKind, DriverTraits, Drivers, ProbeTarget, WorkspaceNeed},
-    permission::{acts_unasked, resolve, Asked, Bound, Caller, Reach, Refused},
+    permission::{acts_unasked, resolve, Asked, Bound, Reach, Refused},
     AttemptCoordinator,
 };
 use crate::{
@@ -11,7 +11,6 @@ use crate::{
         router::LlmRouter,
         types::{ChatMessage, ChatRequest, TaskType},
     },
-    runtime::execution::{ExecutionHandle, ModelCallKind},
     tools::registry::ToolRegistry,
 };
 use anyhow::{ensure, Context, Result};
@@ -91,7 +90,7 @@ impl AttemptCoordinator {
             .components
             .get()
             .context("bundle components unavailable")?;
-        resolve_model(&components.model, profile.model.as_ref(), false)?;
+        resolve_model(&components.model, profile.model.as_ref())?;
         if let Some(names) = &profile.tools {
             let active = components
                 .tools
@@ -144,22 +143,14 @@ pub(super) struct HarnessRouter {
 }
 
 pub(super) struct Requirements<'a> {
-    pub work_root: Option<&'a Path>,
     pub chat_workspace_root: Option<&'a Path>,
-    /// Whether the call runs under a Work's lease: a Work round, or a step
-    /// of its graph. It works in `work_root`, which may be none.
-    pub is_work: bool,
-    pub needs_work_mutation: bool,
     pub hard_model_budget: bool,
     pub external_exclusion: Option<&'a str>,
     pub recent_success: Option<&'a str>,
     /// The mode of the attempt whose agent call this is: a child call runs
     /// within it, as within `maxRuntimeMode`.
     pub parent_mode: Option<&'a EffectiveMode>,
-    /// What the call's features let a driver outside the daemon do beyond
-    /// reading. Under a Work's lease such a driver changes nothing (a
-    /// research round only reads; a coding round runs on no such driver),
-    /// so it runs in plan there.
+    /// What this call's features allow outside the daemon beyond reading.
     pub reach: Reach,
 }
 
@@ -179,7 +170,6 @@ pub(super) struct Admission<'a> {
     /// The root the turn's workspace must resolve inside.
     pub workspace_root: &'a Path,
     pub workspace: Option<&'a Path>,
-    pub pinned_checkout: Option<&'a str>,
     /// The mode the candidate's attempt would run at.
     pub mode: EffectiveMode,
 }
@@ -222,14 +212,11 @@ impl Admission<'_> {
     pub(super) fn admits(&self, traits: &DriverTraits) -> std::result::Result<(), (&'static str, &str)> {
         let (a, req, selection) = (self, self.requirements, self.selection);
         let plan = a.mode.interaction == InteractionMode::Plan;
-        if (selection.workspace.is_some() || plan && !req.is_work) && a.workspace.is_none() {
+        if (selection.workspace.is_some() || plan) && a.workspace.is_none() {
             return Err(("workspace_unavailable", "checkout does not resolve inside the authorized root"));
         }
         if (plan || selection.workspace.is_some()) && !a.read_feature {
             return Err(("insufficient_isolation", "this bundle has no workspace read grant"));
-        }
-        if plan && req.needs_work_mutation {
-            return Err(("scope_unavailable", "a read-only reviewer cannot provide the required coding Work mutation and evidence"));
         }
         if traits.workspace == WorkspaceNeed::Directory && a.workspace.is_none() {
             return Err(("workspace_unavailable", "an external agent needs a workspace directory"));
@@ -245,13 +232,10 @@ impl Admission<'_> {
                 return Err(("scope_unavailable", reason));
             }
         }
-        if plan && req.is_work && selection.workspace.is_some() && a.pinned_checkout.is_none() {
-            return Err(("insufficient_isolation", "the requested checkout has no verifiable Git baseline"));
-        }
         // Where nothing asks before a command, the command may act outside
         // the narrower checkout: at full access, and on an agent outside the
         // daemon at auto too.
-        if acts_unasked(traits, &a.mode) && selection.workspace.is_some() && !req.is_work && a.workspace != Some(a.workspace_root) {
+        if acts_unasked(traits, &a.mode) && selection.workspace.is_some() && a.workspace != Some(a.workspace_root) {
             return Err(("insufficient_isolation", "a narrower chat checkout requires plan or a mode that asks before commands"));
         }
         Ok(())
@@ -260,14 +244,10 @@ impl Admission<'_> {
 
 impl HarnessRouter {
     pub async fn evaluate(&self, selection: &HarnessSelection, req: Requirements<'_>) -> RoutingDecision {
-        let root = if req.is_work {
-            req.work_root
-        } else {
-            req.chat_workspace_root.or(Some(self.workspace.as_path()))
-        };
-        let canonical_root = root.and_then(|r| r.canonicalize().ok());
-        let workspace = selection.workspace.as_deref().or(root).and_then(|p| {
-            let root = canonical_root.as_deref()?;
+        let root = req.chat_workspace_root.unwrap_or(&self.workspace);
+        let canonical_root = root.canonicalize().ok();
+        let workspace = canonical_root.as_deref().and_then(|root| {
+            let p = selection.workspace.as_deref().unwrap_or(root);
             let path = if p.is_absolute() { p.to_owned() } else { root.join(p) }.canonicalize().ok()?;
             (path.is_dir() && path.starts_with(root)).then_some(path)
         });
@@ -287,18 +267,6 @@ impl HarnessRouter {
                 };
             }
         };
-        // Only Work settles reports against a Git baseline. Chat uses the live directory.
-        let probe_git = req.is_work && selection.workspace.is_some()
-            && (selection.asks_plan()
-                || req.external_exclusion.is_none()
-                || profiles.iter().any(|(id, p)| {
-                    p.interaction_mode == InteractionMode::Plan && fixed.is_none_or(|f| f == id)
-                }));
-        let pinned_checkout = match (probe_git, workspace.as_deref()) {
-            (true, Some(path)) => crate::tools::pinned_checkout::Checkout::open(path).await.ok().map(|t| t.commit),
-            _ => None,
-        };
-        let outside = Reach { write: req.reach.write && !req.is_work, ..req.reach };
         let bound = match req.parent_mode {
             Some(parent) => Bound::ceiling(self.ceiling).under(parent),
             None => Bound::ceiling(self.ceiling),
@@ -311,11 +279,8 @@ impl HarnessRouter {
             let profile = profiles.get(id);
             let driver = self.drivers.for_profile(id);
             let traits = driver.traits();
-            // A child call takes the chat defaults under its parent's mode,
-            // a Work step as any other.
-            let caller = if req.is_work && req.parent_mode.is_none() { Caller::Unattended } else { Caller::Chat };
             let asked = Asked { runtime: selection.runtime_mode, interaction: selection.interaction_mode };
-            let resolved = resolve(caller, asked, bound, profile, traits, outside);
+            let resolved = resolve(asked, bound, profile, traits, req.reach);
             let mode = match &resolved {
                 Ok(mode) => *mode,
                 Err(Refused { asked, .. }) => *asked,
@@ -341,7 +306,6 @@ impl HarnessRouter {
                 read_feature: self.read_feature,
                 workspace_root: canonical_root.as_deref().unwrap_or(&self.workspace),
                 workspace: workspace.as_deref(),
-                pinned_checkout: pinned_checkout.as_deref(),
                 mode,
             };
             if let Err(Refused { reason, .. }) = resolved {
@@ -357,9 +321,7 @@ impl HarnessRouter {
                     .probe(&ProbeTarget {
                         profile,
                         workspace: workspace.as_deref(),
-                        is_work: req.is_work,
                         mode,
-                        pinned_checkout: pinned_checkout.as_deref(),
                     })
                     .await;
                 candidate.version = probe.version;
@@ -418,18 +380,12 @@ impl HarnessRouter {
         }
     }
 
-    pub(super) async fn advise(
-        &self,
-        run: &str,
-        decision: &mut RoutingDecision,
-        lease: Option<&ExecutionHandle>,
-        bounded: bool,
-    ) -> Result<()> {
+    pub(super) async fn advise(&self, decision: &mut RoutingDecision, bounded: bool) {
         let Some(c) = self.components.get().filter(|c| c.advise) else {
-            return Ok(());
+            return;
         };
         if bounded || matches!(decision.reason.as_str(), "fixed" | "user_preference") {
-            return Ok(());
+            return;
         }
         // The advisor keeps routing's pick or names one routing could have
         // picked unchosen.
@@ -440,11 +396,9 @@ impl HarnessRouter {
             .filter(|c| runs_unchosen(c) || c.available && Some(c.profile_id.as_str()) == selected)
             .collect();
         if eligible.len() < 2 {
-            return Ok(());
+            return;
         }
-        let category = if lease.is_some() {
-            "background_work"
-        } else if eligible.iter().all(|c| c.mode.interaction == InteractionMode::Plan) {
+        let category = if eligible.iter().all(|c| c.mode.interaction == InteractionMode::Plan) {
             "repository_review"
         } else {
             "conversation"
@@ -462,14 +416,7 @@ impl HarnessRouter {
             tools: vec![],
             reasoning_effort: None,
         };
-        let response = tokio::time::timeout(Duration::from_secs(8), async {
-            if let Some(lease) = lease {
-                c.model.work_chat(lease, ModelCallKind::Planner, format!("harness-advice-{run}"), request).await
-            } else {
-                c.model.suggest_harness(request).await
-            }
-        })
-        .await;
+        let response = tokio::time::timeout(Duration::from_secs(8), c.model.suggest_harness(request)).await;
         let (suggestion, usage) = match response {
             Ok(Ok(reply)) if reply.tool_calls.is_empty() => (
                 reply.content.as_deref().and_then(|s| serde_json::from_str::<Suggestion>(s).ok()),
@@ -487,6 +434,5 @@ impl HarnessRouter {
             decision.reason = "agent_suggestion".into();
         }
         decision.advice = Some(json!({ "state": "finished", "selection": selection, "usage": usage }));
-        Ok(())
     }
 }

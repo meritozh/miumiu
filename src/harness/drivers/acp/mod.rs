@@ -155,35 +155,20 @@ impl HarnessDriver for AcpDriver {
 
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
         let probed = async {
-            ensure!(!target.is_work || self.spec.work_rounds, "an ACP agent runs no Work round");
-            ensure!(
-                !target.is_work || ModeRow::of(&target.mode) == ModeRow::Plan,
-                "an external Work round requires plan"
-            );
             let ready = self.ready(target.workspace, &target.mode)?;
             let stamp = Stamp::of(vec![ready.executable.to_owned()])?;
             let revision = self.spec.revision(&ready.workspace, &stamp)?;
             let version = self.version(stamp).await?;
-            let checkout = if target.is_work {
-                Some(
-                    target
-                        .pinned_checkout
-                        .context("a Work round needs a pinned Git checkout")?
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            anyhow::Ok((revision, version, checkout))
+            anyhow::Ok((revision, version))
         }
         .await;
         match probed {
-            Ok((profile_rev, version, checkout_rev)) => Probe {
+            Ok((profile_rev, version)) => Probe {
                 available: true,
                 reason: None,
                 version,
                 profile_rev,
-                checkout_rev,
+                checkout_rev: None,
                 model: None,
             },
             Err(error) => Probe {

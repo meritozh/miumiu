@@ -5,7 +5,6 @@ use super::{
     driver::{DriverInput, DriverInputKind, DriverModes, DriverOutcome, DriverTraits, DriverTurn, HarnessDriver, Probe, ProbeTarget, WorkspaceNeed},
     ledger::{AttemptLedger, AttemptPhase, AttemptRecord, AttemptReport, OutcomeProjection},
     native::NativeAttempt,
-    permission::Consent,
     routing::BUILTIN,
     ModelBinding,
 };
@@ -52,13 +51,13 @@ pub(super) fn unprobed_revision(plan: bool) -> &'static str {
 /// The model a builtin attempt calls: the one its profile pins, or else the
 /// route for its kind of turn. Refuses one whose adapter or credentials are
 /// missing.
-pub(super) fn resolve_model(models: &LlmRouter, pinned: Option<&ModelBinding>, work: bool) -> Result<ModelBinding> {
+pub(super) fn resolve_model(models: &LlmRouter, pinned: Option<&ModelBinding>) -> Result<ModelBinding> {
     let registry = models.registry();
     let route = if let Some(binding) = pinned {
         let id = ProviderId::from_route_name(&binding.provider).context("unknown profile provider")?;
         registry.resolve_provider_model(id, &binding.model)?
     } else {
-        registry.resolve_route(if work { TaskType::General } else { TaskType::Chat })?
+        registry.resolve_route(TaskType::Chat)?
     };
     ensure!(
         models.has_provider(route.provider.id) && route.provider.is_authenticated(),
@@ -100,7 +99,7 @@ impl HarnessDriver for BuiltinDriver {
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
         let plan = target.mode.interaction == InteractionMode::Plan;
         let pinned = target.profile.and_then(|p| p.model.as_ref());
-        let model = match resolve_model(&self.models, pinned, target.is_work) {
+        let model = match resolve_model(&self.models, pinned) {
             Ok(model) => model,
             Err(error) => {
                 return Probe {
@@ -113,9 +112,6 @@ impl HarnessDriver for BuiltinDriver {
                 }
             }
         };
-        // A Work round reads its checkout at the commit it was admitted on;
-        // a chat turn reads it as it is now.
-        let checkout_rev = (plan && target.is_work).then(|| target.pinned_checkout.map(str::to_owned)).flatten();
         let identity = json!([
             self.feature_digest,
             target.profile,
@@ -123,14 +119,13 @@ impl HarnessDriver for BuiltinDriver {
             target.mode.interaction,
             target.mode.runtime,
             target.workspace,
-            checkout_rev
         ]);
         Probe {
             available: true,
             reason: None,
             version: env!("CARGO_PKG_VERSION").into(),
             profile_rev: blake3::hash(identity.to_string().as_bytes()).to_hex().to_string(),
-            checkout_rev,
+            checkout_rev: None,
             model: Some(model),
         }
     }
@@ -146,47 +141,20 @@ impl HarnessDriver for BuiltinDriver {
             .find(|c| Some(&c.profile_id) == decision.selected.as_ref())
             .context("missing selected candidate")?;
         let grant = self.ledger.attempt(key)?.context("missing attempt")?.scope;
-        // A step of a Work round's graph holds what its round does.
-        let step = req.parent.as_ref().and_then(|p| p.round.as_ref());
-        let round_shell = match (&req.round, step) {
-            (Some(round), _) => round.owner.limits().standing_shell,
-            (None, Some(step)) => step.standing_shell,
-            (None, None) => false,
+        // Read the live checkout selected for the turn, falling back to the
+        // session workspace. The native gate limits plan attempts to reads.
+        let workspace = match req.selection.workspace {
+            Some(_) => decision.workspace.as_deref(),
+            None => req.chat_workspace_root.as_deref(),
         };
-        let consent = Consent { round_shell, session: false };
-        // Only a Work round's plan attempt is admitted on a pinned checkout.
-        let pinned = decision.workspace.as_deref().zip(selected.checkout_revision.as_deref());
-        let tools = match (&req.round, pinned) {
-            (Some(round), Some((path, revision))) => {
-                let granted = req.agent.registry().execution_snapshot(&round.lease);
-                Some(round.owner.pinned_tools(granted, path, revision).await?)
-            }
-            // A Work round sees its whole grant, as its loop takes it: the
-            // gate decides what asks, for the round's own calls and its
-            // graph's tool leaves alike. A step of its graph sees what its
-            // lease grants, as its loop takes it too.
-            (Some(_), None) => None,
-            (None, _) if step.is_some() => None,
-            (None, _) => {
-                // A chat turn's tools work in the checkout it named, else in
-                // its topic's workspace, as it is now; the gate decides what
-                // asks, and in plan the turn sees only reads.
-                let workspace = match req.selection.workspace {
-                    Some(_) => decision.workspace.as_deref(),
-                    None => req.chat_workspace_root.as_deref(),
-                };
-                workspace
-                    .map(|workspace| req.agent.workspace_tools_snapshot(workspace, req.context.user_turn()))
-                    .transpose()?
-            }
-        };
+        let tools = workspace
+            .map(|workspace| req.agent.workspace_tools_snapshot(workspace, req.context.user_turn()))
+            .transpose()?;
         let native = NativeAttempt {
             grant: grant.clone(),
             key: key.clone(),
             ledger: self.ledger.clone(),
             tools,
-            consent,
-            round: req.round.as_ref().map(|r| r.lease.clone()).or_else(|| step.map(|s| s.lease.clone())),
             profile: selected.profile.clone(),
             features: req.agent.features().clone(),
             stop: turn.stop.clone(),
@@ -194,10 +162,8 @@ impl HarnessDriver for BuiltinDriver {
         let local = req.turn.attempt_turn();
         let previous_items = req.context.projected_turn().await.0.items.len();
         let mut prefixes = req.prefixes.clone();
-        if req.round.is_none() {
-            // The answer depends on the message it answers; recalled memories are no source.
-            req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
-        }
+        // The answer depends on the message it answers. Recalled memories are no source.
+        req.context.add_context_sources(vec![req.context.user.pin.clone()]).await?;
         if req.recall_memory {
             // Personal memories go only where this turn's model may take
             // session content: a profile can pin one on another provider.
@@ -243,8 +209,7 @@ impl HarnessDriver for BuiltinDriver {
         *req.context.attempt.write().unwrap_or_else(|e| e.into_inner()) = None;
         // A builtin attempt always ends in its real phase. Usage that could not be
         // confirmed stays unknown in the attempt's meter; a successor under a hard budget
-        // refuses to dispatch on unknown prior spend (`remaining_budget`), and a round's
-        // owner keeps its own uncertainty in its meter.
+        // refuses to dispatch on unknown prior spend (remaining_budget).
         let (phase, error) = match result {
             Ok(()) => (AttemptPhase::Settled, None),
             Err(e) if local.is_aborted() => (AttemptPhase::Cancelled, Some(format!("cancelled: {e}"))),

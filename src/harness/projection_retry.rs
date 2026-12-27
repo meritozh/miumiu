@@ -322,11 +322,8 @@ impl ProjectionRetry {
 }
 
 impl AttemptCoordinator {
-    /// Hands the projection retry the outcome of the decided attempt `key`
-    /// while the harness still owes its run that outcome; an attempt whose
-    /// projection was acknowledged, that is not decided, or whose round's
-    /// owner projects it, stays out. A live call closes its turn before it
-    /// acknowledges, so its acknowledged attempt has no turn left to close.
+    /// Retry only a decided attempt's unacknowledged projection. A live
+    /// call closes its turn before it acknowledges the projection.
     pub(crate) fn retry_projection(&self, key: &AttemptKey) {
         match self.ledger().owed_projection(key) {
             Ok(None) => {}
@@ -464,15 +461,8 @@ impl AttemptCoordinator {
         closed
     }
 
-    /// Leaves the decided outcome of `key` to the projection retry when the
-    /// retry holds it and projects it, the harness's to project: has the
-    /// retry try it now, at the stage it is at, and returns true. One the
-    /// retry does not hold, or holds without projecting it (a round's,
-    /// whose owner projects it; the retry lets it go at its first try), is
-    /// left to the caller. Whatever would project a decided outcome beside
-    /// the retry asks this first, under the pass lock
-    /// (`project_reconciliation`), so a run being given up is not shown
-    /// beside the retry, with nothing left owed.
+    /// Under the pass lock, hurry the retry if it already holds the decided
+    /// outcome. Projecting beside it could show an answer being given up.
     pub(super) fn leave_to_retry(&self, key: &AttemptKey, now: Instant) -> Result<bool> {
         if self.projections.held(key).is_none() || self.ledger().decided_for_harness(key)?.is_none() {
             return Ok(false);

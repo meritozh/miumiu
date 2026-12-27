@@ -12,7 +12,6 @@ pub mod ledger;
 pub(crate) mod native;
 pub(crate) mod permission;
 mod projection_retry;
-pub(crate) mod round;
 mod routing;
 
 pub(crate) use builtin::BuiltinDriver;

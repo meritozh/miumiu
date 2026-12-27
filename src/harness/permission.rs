@@ -5,7 +5,6 @@
 //! operation it means to make, and `agent_disposition` answers it.
 use crate::{
     features::FeatureSnapshot,
-    runtime::execution::is_project_shell,
     tools::types::{ApprovalClass, ToolEffectContract},
 };
 use miumiu_contracts::{
@@ -17,22 +16,6 @@ use std::{
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
-
-/// Who a call runs for, which decides the mode it runs at when it asks for
-/// none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Caller {
-    /// A chat turn: the owner is there. The builtin runs at full access, a
-    /// driver outside the daemon at auto-accept-edits. A child call, of a
-    /// chat turn or of a Work round alike, takes these defaults under its
-    /// parent's mode as its bound: the builtin then runs at its parent's
-    /// mode, any other driver at no more than auto-accept-edits.
-    Chat,
-    /// A Work round: nobody is there, so every driver runs at
-    /// auto-accept-edits. (An agent node of a graph no Work owns is a child
-    /// call bounded by auto-accept-edits, which comes to the same.)
-    Unattended,
-}
 
 /// The widest mode a call may run at: the daemon's `maxRuntimeMode`, and
 /// for a child call its parent's mode too.
@@ -55,17 +38,12 @@ impl Bound {
     }
 }
 
-/// What a call asked for, from the first source that names each mode: the
-/// call's own selection, then its session's settings (chat) or its Work's
-/// spec.
+/// The call's requested modes, including defaults from session settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Asked {
     pub runtime: Option<RuntimeMode>,
     pub interaction: Option<InteractionMode>,
 }
-
-/// What every driver runs an unattended call at when it asks for nothing.
-pub(crate) const UNATTENDED: RuntimeMode = RuntimeMode::AutoAcceptEdits;
 
 /// A call that asked for more than its bound allows does not run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,11 +57,9 @@ fn name(value: impl serde::Serialize) -> String {
     serde_json::to_value(value).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
-/// The mode a call of `caller` that `asked` runs at on a driver of `traits`,
-/// configured by `profile`, within `bound`, where the call lets a driver
-/// outside the daemon do what `outside` says. A mode the call asked for
-/// above its bound refuses the call; a default above it is lowered to it,
-/// since a default is no request. The profile's ceilings then lower the
+/// Resolve the requested mode within the parent and daemon bounds,
+/// the driver profile, and the available features. An explicit request
+/// above the bound fails. A default is lowered to the bound. The profile's ceilings then lower the
 /// mode. A driver that only plans runs it in plan, and so does any driver
 /// outside the daemon when the call grants it nothing to change. Such a
 /// driver that would act unasked (`acts_unasked`) though the call grants it
@@ -92,17 +68,13 @@ fn name(value: impl serde::Serialize) -> String {
 /// does not run the runtime mode runs approval-required instead. Each
 /// records `fallback`.
 pub(crate) fn resolve(
-    caller: Caller,
     asked: Asked,
     bound: Bound,
     profile: Option<&HarnessProfile>,
     traits: &DriverTraits,
     outside: Reach,
 ) -> Result<EffectiveMode, Refused> {
-    let default_runtime = match caller {
-        Caller::Chat if traits.in_process => RuntimeMode::FullAccess,
-        Caller::Chat | Caller::Unattended => UNATTENDED,
-    };
+    let default_runtime = if traits.in_process { RuntimeMode::FullAccess } else { RuntimeMode::AutoAcceptEdits };
     let mut mode = EffectiveMode {
         runtime: asked.runtime.unwrap_or(default_runtime),
         interaction: asked.interaction.unwrap_or_default(),
@@ -325,43 +297,14 @@ pub(crate) enum Gate {
 /// How long a chat attempt's approval waits: the owner is there, and the
 /// attempt holds its workspace lease while it waits.
 const CHAT_APPROVAL_MS: i64 = 15 * 60 * 1000;
-/// The longest a round's approval waits.
-const ROUND_APPROVAL_MS: i64 = 24 * 60 * 60 * 1000;
-
-/// Who answers an attempt's approvals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Asker {
-    /// The owner, in the chat the attempt runs for.
-    Chat,
-    /// The owner of an unattended round, which may stay active only
-    /// `active_left_ms` more, waiting included.
-    Round { active_left_ms: Option<i64> },
-}
-
-/// When an approval asked at `now_ms` expires, and is taken as declined:
-/// for a chat, 15 minutes on; for a round, when its active time runs out or
-/// 24 hours on, whichever is first; never after the attempt's deadline.
-pub(crate) fn approval_expiry(now_ms: i64, deadline_ms: Option<i64>, asker: Asker) -> i64 {
-    let waited = match asker {
-        Asker::Chat => CHAT_APPROVAL_MS,
-        Asker::Round { active_left_ms } => active_left_ms.map_or(ROUND_APPROVAL_MS, |left| left.min(ROUND_APPROVAL_MS)),
-    };
-    let expiry = now_ms.saturating_add(waited);
+/// Approvals expire after 15 minutes or at the attempt deadline, whichever comes first.
+pub(crate) fn approval_expiry(now_ms: i64, deadline_ms: Option<i64>) -> i64 {
+    let expiry = now_ms.saturating_add(CHAT_APPROVAL_MS);
     deadline_ms.map_or(expiry, |deadline| expiry.min(deadline))
 }
 
-/// What the owner consented to beyond what the attempt's mode allows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Consent {
-    /// The attempt's round grants its own project shell, which then runs
-    /// without asking.
-    pub round_shell: bool,
-    /// The owner accepted this very request for the rest of the session.
-    pub session: bool,
-}
-
 /// Whether a tool of `effect` runs at any mode without asking: it only
-/// reads, starts a child call or graph that gates its own effects, or writes
+/// reads, starts a child call that gates its own effects, or writes
 /// only what MiuMiu itself records.
 fn never_asks(effect: &ToolEffectContract) -> bool {
     matches!(effect.effect_class, EffectClass::Pure | EffectClass::ReadOnly)
@@ -370,7 +313,7 @@ fn never_asks(effect: &ToolEffectContract) -> bool {
 
 /// Whether an attempt at `mode` sees a tool of `effect` at all. A plan
 /// attempt sees only the tools that never ask: a child it starts runs in
-/// plan too, and a read-only Work round still reports.
+/// plan too.
 pub(crate) fn exposes(effect: &ToolEffectContract, mode: &EffectiveMode) -> bool {
     mode.interaction != InteractionMode::Plan || never_asks(effect)
 }
@@ -378,14 +321,14 @@ pub(crate) fn exposes(effect: &ToolEffectContract, mode: &EffectiveMode) -> bool
 /// Whether the builtin runs an effect of `effect` at `mode`, asks first, or
 /// refuses it, given what the owner already consented to; the first rule
 /// that holds decides.
-pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, consent: Consent) -> Gate {
+pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, session_consent: bool) -> Gate {
     if !exposes(effect, mode) {
         return Gate::Refuse;
     }
     if never_asks(effect) || mode.runtime == RuntimeMode::FullAccess {
         return Gate::Allow;
     }
-    if consent.round_shell && is_project_shell(effect) || consent.session {
+    if session_consent {
         return Gate::Allow;
     }
     // The jail already keeps an edit's canonical path inside the workspace.
@@ -395,11 +338,9 @@ pub(crate) fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, co
     Gate::Ask
 }
 
-/// Whether an attempt at `mode` runs a command without asking. Only such an
-/// attempt may create a Work that holds its own shell: the grant is standing
-/// consent for that shell (O1), wider than an attempt that asks.
+/// Whether an attempt at this mode runs a command without asking.
 pub(crate) fn runs_commands_unasked(mode: &EffectiveMode) -> bool {
-    builtin_gate(&ToolEffectContract::non_idempotent_write(), mode, Consent::default()) == Gate::Allow
+    builtin_gate(&ToolEffectContract::non_idempotent_write(), mode, false) == Gate::Allow
 }
 
 /// Whether an attempt on a driver of `traits` at `mode` may run a command,
@@ -451,9 +392,9 @@ mod tests {
             ("command", command, [Ask, Ask, Ask, Allow]),
         ];
         for (name, effect, expected) in rows {
-            let decided = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Default), Consent::default()));
+            let decided = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Default), false));
             assert_eq!(decided, expected, "{name}");
-            let planned = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Plan), Consent::default()));
+            let planned = [Required, Edits, Auto, Full].map(|runtime| builtin_gate(&effect, &mode(runtime, InteractionMode::Plan), false));
             let in_plan = if matches!(name, "edit" | "command") { Refuse } else { Allow };
             assert_eq!(planned, [in_plan; 4], "{name} in plan");
             assert_eq!(exposes(&effect, &mode(Full, InteractionMode::Plan)), in_plan == Allow, "{name} exposed in plan");
@@ -461,29 +402,8 @@ mod tests {
         }
     }
 
-    /// A Work round whose grant includes its shell runs that shell without
-    /// asking in any mode but plan (O1); without the grant it asks, and the
-    /// consent covers no other command.
-    #[test]
-    fn a_rounds_own_shell_runs_on_its_standing_consent() {
-        use crate::tools::types::WorkToolRole;
-        use RuntimeMode::{ApprovalRequired as Required, Auto, AutoAcceptEdits as Edits};
-        let shell = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command) };
-        let command = effect(EffectClass::NonIdempotentWrite, ApprovalClass::Command);
-        let edit = ToolEffectContract { work_role: Some(WorkToolRole::ExternalWrite), ..effect(EffectClass::IdempotentWrite, ApprovalClass::WorkspaceEdit) };
-        let granted = Consent { round_shell: true, session: false };
-        for runtime in [Required, Edits, Auto] {
-            let at = mode(runtime, InteractionMode::Default);
-            assert_eq!(builtin_gate(&shell, &at, granted), Gate::Allow, "{runtime:?}");
-            assert_eq!(builtin_gate(&shell, &at, Consent::default()), Gate::Ask, "{runtime:?}");
-            assert_eq!(builtin_gate(&command, &at, granted), Gate::Ask, "{runtime:?}");
-        }
-        assert_eq!(builtin_gate(&edit, &mode(Required, InteractionMode::Default), granted), Gate::Ask);
-        assert_eq!(builtin_gate(&shell, &mode(Edits, InteractionMode::Plan), granted), Gate::Refuse);
-    }
-
     /// Only a full-access attempt that may change things runs a command
-    /// without asking, and so only it may create a Work holding its shell.
+    /// without asking.
     #[test]
     fn only_a_full_access_attempt_runs_commands_unasked() {
         for runtime in RuntimeMode::ALL {
@@ -497,27 +417,22 @@ mod tests {
     /// asking at any mode but plan, which still refuses it.
     #[test]
     fn a_request_accepted_for_the_session_no_longer_asks() {
-        let accepted = Consent { session: true, ..Consent::default() };
+        let accepted = true;
         for approval in [ApprovalClass::Command, ApprovalClass::WorkspaceEdit] {
             let effect = effect(EffectClass::NonIdempotentWrite, approval);
             let asking = mode(RuntimeMode::ApprovalRequired, InteractionMode::Default);
-            assert_eq!(builtin_gate(&effect, &asking, Consent::default()), Gate::Ask, "{approval:?}");
+            assert_eq!(builtin_gate(&effect, &asking, false), Gate::Ask, "{approval:?}");
             assert_eq!(builtin_gate(&effect, &asking, accepted), Gate::Allow, "{approval:?}");
             assert_eq!(builtin_gate(&effect, &mode(RuntimeMode::FullAccess, InteractionMode::Plan), accepted), Gate::Refuse, "{approval:?}");
         }
     }
 
-    /// A chat's approval waits 15 minutes; a round's until its active time
-    /// runs out, at most 24 hours; neither outlives the attempt's deadline.
     #[test]
-    fn an_approval_expires_by_who_answers_it() {
-        let (now, minute, hour) = (1_000_000, 60_000, 3_600_000);
-        assert_eq!(approval_expiry(now, None, Asker::Chat), now + 15 * minute);
-        assert_eq!(approval_expiry(now, Some(now + minute), Asker::Chat), now + minute);
-        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: None }), now + 24 * hour);
-        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(2 * hour) }), now + 2 * hour);
-        assert_eq!(approval_expiry(now, None, Asker::Round { active_left_ms: Some(48 * hour) }), now + 24 * hour);
-        assert_eq!(approval_expiry(now, Some(now + hour), Asker::Round { active_left_ms: Some(2 * hour) }), now + hour);
+    fn an_approval_expires_at_the_earlier_of_fifteen_minutes_and_the_deadline() {
+        let (now, minute) = (1_000_000, 60_000);
+        assert_eq!(approval_expiry(now, None), now + 15 * minute);
+        assert_eq!(approval_expiry(now, Some(now + minute)), now + minute);
+        assert_eq!(approval_expiry(now, Some(now + 20 * minute)), now + 15 * minute);
     }
 
     /// A call whose features let a driver outside the daemon do everything.
@@ -534,26 +449,22 @@ mod tests {
         EffectiveMode { runtime, interaction, requested, fallback }
     }
 
-    /// What a call that asks for nothing runs at: in a chat the builtin runs
-    /// at full access and any other driver at auto-accept-edits; unattended,
-    /// every driver at auto-accept-edits. A mode the call asks for wins.
+    /// The builtin and external defaults apply only when the call omits a mode.
     #[test]
-    fn a_call_runs_its_request_or_its_callers_default() {
+    fn a_call_runs_its_request_or_its_drivers_default() {
         use InteractionMode::{Default as Free, Plan};
         use RuntimeMode::*;
         let builtin = crate::harness::builtin::TRAITS;
         let outside = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
         let open = Bound::ceiling(FullAccess);
         let none = Asked::default();
-        let resolved = |caller, asked, traits: &DriverTraits| resolve(caller, asked, open, None, traits, OPEN).unwrap();
-        assert_eq!(resolved(Caller::Chat, none, &builtin), ran(FullAccess, Free, None, false));
-        assert_eq!(resolved(Caller::Chat, none, &outside), ran(AutoAcceptEdits, Free, None, false));
-        assert_eq!(resolved(Caller::Unattended, none, &builtin), ran(AutoAcceptEdits, Free, None, false));
-        assert_eq!(resolved(Caller::Unattended, none, &outside), ran(AutoAcceptEdits, Free, None, false));
+        let resolved = |asked, traits: &DriverTraits| resolve(asked, open, None, traits, OPEN).unwrap();
+        assert_eq!(resolved(none, &builtin), ran(FullAccess, Free, None, false));
+        assert_eq!(resolved(none, &outside), ran(AutoAcceptEdits, Free, None, false));
         let asked = Asked { runtime: Some(ApprovalRequired), interaction: Some(Plan) };
-        assert_eq!(resolved(Caller::Chat, asked, &builtin), ran(ApprovalRequired, Plan, Some(ApprovalRequired), false));
+        assert_eq!(resolved(asked, &builtin), ran(ApprovalRequired, Plan, Some(ApprovalRequired), false));
         let wider = Asked { runtime: Some(FullAccess), interaction: None };
-        assert_eq!(resolved(Caller::Unattended, wider, &builtin), ran(FullAccess, Free, Some(FullAccess), false));
+        assert_eq!(resolved(wider, &builtin), ran(FullAccess, Free, Some(FullAccess), false));
     }
 
     /// A child call and the daemon's ceiling bound a call the same way: a
@@ -566,31 +477,29 @@ mod tests {
         let builtin = crate::harness::builtin::TRAITS;
         let outside = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
         let ceiling = Bound::ceiling(AutoAcceptEdits);
-        assert_eq!(resolve(Caller::Chat, Asked::default(), ceiling, None, &builtin, OPEN).unwrap(), ran(AutoAcceptEdits, Free, None, false));
+        assert_eq!(resolve(Asked::default(), ceiling, None, &builtin, OPEN).unwrap(), ran(AutoAcceptEdits, Free, None, false));
         let asked = Asked { runtime: Some(FullAccess), interaction: None };
-        let refused = resolve(Caller::Chat, asked, ceiling, None, &builtin, OPEN).unwrap_err();
+        let refused = resolve(asked, ceiling, None, &builtin, OPEN).unwrap_err();
         assert_eq!(refused.reason, "runtime mode full-access is above the bound auto-accept-edits");
         assert_eq!(refused.asked, ran(FullAccess, Free, Some(FullAccess), false));
         let within = Asked { runtime: Some(ApprovalRequired), interaction: None };
-        assert_eq!(resolve(Caller::Chat, within, ceiling, None, &builtin, OPEN).unwrap().runtime, ApprovalRequired);
+        assert_eq!(resolve(within, ceiling, None, &builtin, OPEN).unwrap().runtime, ApprovalRequired);
 
         // A child of a chat attempt at approval-required in plan.
         let parent = Bound { runtime: ApprovalRequired, interaction: Plan };
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin, OPEN).unwrap(), ran(ApprovalRequired, Plan, None, false));
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside, OPEN).unwrap(), ran(ApprovalRequired, Plan, None, false));
+        assert_eq!(resolve(Asked::default(), parent, None, &builtin, OPEN).unwrap(), ran(ApprovalRequired, Plan, None, false));
+        assert_eq!(resolve(Asked::default(), parent, None, &outside, OPEN).unwrap(), ran(ApprovalRequired, Plan, None, false));
         let free = Asked { runtime: None, interaction: Some(Free) };
-        let refused = resolve(Caller::Chat, free, parent, None, &builtin, OPEN).unwrap_err();
+        let refused = resolve(free, parent, None, &builtin, OPEN).unwrap_err();
         assert_eq!(refused.reason, "interaction mode default is above the bound plan");
-        // A child of a full-access attempt, a chat turn or a Work round that
-        // asked for full access: the builtin takes its parent's mode, any
-        // other driver no more than auto-accept-edits.
+        // The external default remains narrower than a full-access parent.
         let parent = Bound { runtime: FullAccess, interaction: Free };
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin, OPEN).unwrap().runtime, FullAccess);
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside, OPEN).unwrap().runtime, AutoAcceptEdits);
-        // A child of a Work round at its default: auto-accept-edits on both.
+        assert_eq!(resolve(Asked::default(), parent, None, &builtin, OPEN).unwrap().runtime, FullAccess);
+        assert_eq!(resolve(Asked::default(), parent, None, &outside, OPEN).unwrap().runtime, AutoAcceptEdits);
+        // Both drivers stay within a parent's auto-accept-edits bound.
         let parent = Bound { runtime: AutoAcceptEdits, interaction: Free };
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &builtin, OPEN).unwrap().runtime, AutoAcceptEdits);
-        assert_eq!(resolve(Caller::Chat, Asked::default(), parent, None, &outside, OPEN).unwrap().runtime, AutoAcceptEdits);
+        assert_eq!(resolve(Asked::default(), parent, None, &builtin, OPEN).unwrap().runtime, AutoAcceptEdits);
+        assert_eq!(resolve(Asked::default(), parent, None, &outside, OPEN).unwrap().runtime, AutoAcceptEdits);
     }
 
     /// A profile's ceilings lower whatever the call runs at; they refuse
@@ -601,7 +510,7 @@ mod tests {
         let builtin = crate::harness::builtin::TRAITS;
         let careful: HarnessProfile = serde_json::from_value(serde_json::json!({"id": "careful", "revision": 1, "runtime_mode": "approval-required", "interaction_mode": "plan"})).unwrap();
         let asked = Asked { runtime: Some(FullAccess), interaction: None };
-        let mode = resolve(Caller::Chat, asked, Bound::ceiling(FullAccess), Some(&careful), &builtin, OPEN).unwrap();
+        let mode = resolve(asked, Bound::ceiling(FullAccess), Some(&careful), &builtin, OPEN).unwrap();
         assert_eq!(mode, ran(ApprovalRequired, InteractionMode::Plan, Some(FullAccess), false));
     }
 
@@ -616,21 +525,21 @@ mod tests {
         let open = Bound::ceiling(FullAccess);
         let builtin = crate::harness::builtin::TRAITS;
         let auto = Asked { runtime: Some(Auto), interaction: None };
-        assert_eq!(resolve(Caller::Chat, auto, open, None, &builtin, OPEN).unwrap(), ran(ApprovalRequired, Free, Some(Auto), true));
+        assert_eq!(resolve(auto, open, None, &builtin, OPEN).unwrap(), ran(ApprovalRequired, Free, Some(Auto), true));
         let reviewer = crate::harness::fake::TRAITS;
-        assert_eq!(resolve(Caller::Chat, Asked::default(), open, None, &reviewer, OPEN).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
+        assert_eq!(resolve(Asked::default(), open, None, &reviewer, OPEN).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
         let planned = Asked { runtime: None, interaction: Some(Plan) };
-        assert_eq!(resolve(Caller::Chat, planned, open, None, &reviewer, OPEN).unwrap(), ran(AutoAcceptEdits, Plan, None, false));
+        assert_eq!(resolve(planned, open, None, &reviewer, OPEN).unwrap(), ran(AutoAcceptEdits, Plan, None, false));
         let full_only = driver(true, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&[FullAccess])));
         let asked = Asked { runtime: Some(ApprovalRequired), interaction: None };
-        let refused = resolve(Caller::Chat, asked, open, None, &full_only, OPEN).unwrap_err();
+        let refused = resolve(asked, open, None, &full_only, OPEN).unwrap_err();
         assert_eq!(refused.reason, "this driver does not run approval-required");
         let auto = Asked { runtime: Some(Auto), interaction: None };
-        assert_eq!(resolve(Caller::Chat, auto, open, None, &full_only, OPEN).unwrap_err().reason, "this driver runs neither auto nor approval-required");
+        assert_eq!(resolve(auto, open, None, &full_only, OPEN).unwrap_err().reason, "this driver runs neither auto nor approval-required");
     }
 
     /// A driver outside the daemon that the call grants nothing to change
-    /// (no workspace writes, or a Work round) runs in plan and records the
+    /// runs in plan and records the
     /// fallback unless the call asked for plan; the builtin runs as asked,
     /// its tools being its ceiling.
     #[test]
@@ -640,12 +549,11 @@ mod tests {
         let open = Bound::ceiling(FullAccess);
         let outside = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL)));
         let builtin = crate::harness::builtin::TRAITS;
-        assert_eq!(resolve(Caller::Chat, Asked::default(), open, None, &outside, NO_WRITES).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
-        assert_eq!(resolve(Caller::Unattended, Asked::default(), open, None, &outside, NO_WRITES).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
+        assert_eq!(resolve(Asked::default(), open, None, &outside, NO_WRITES).unwrap(), ran(AutoAcceptEdits, Plan, None, true));
         let planned = Asked { runtime: None, interaction: Some(Plan) };
-        assert_eq!(resolve(Caller::Unattended, planned, open, None, &outside, NO_WRITES).unwrap(), ran(AutoAcceptEdits, Plan, None, false));
-        assert_eq!(resolve(Caller::Chat, Asked::default(), open, None, &outside, OPEN).unwrap(), ran(AutoAcceptEdits, Free, None, false));
-        assert_eq!(resolve(Caller::Chat, Asked::default(), open, None, &builtin, NO_WRITES).unwrap(), ran(FullAccess, Free, None, false));
+        assert_eq!(resolve(planned, open, None, &outside, NO_WRITES).unwrap(), ran(AutoAcceptEdits, Plan, None, false));
+        assert_eq!(resolve(Asked::default(), open, None, &outside, OPEN).unwrap(), ran(AutoAcceptEdits, Free, None, false));
+        assert_eq!(resolve(Asked::default(), open, None, &builtin, NO_WRITES).unwrap(), ran(FullAccess, Free, None, false));
     }
 
     /// A driver outside the daemon acts unasked at auto and full access, so
@@ -664,19 +572,19 @@ mod tests {
         for runtime in [Auto, FullAccess] {
             let asked = Asked { runtime: Some(runtime), interaction: None };
             for reach in [no_shell, no_web] {
-                assert_eq!(resolve(Caller::Chat, asked, open, None, &outside, reach).unwrap(), ran(AutoAcceptEdits, Free, Some(runtime), true), "{runtime:?} {reach:?}");
+                assert_eq!(resolve(asked, open, None, &outside, reach).unwrap(), ran(AutoAcceptEdits, Free, Some(runtime), true), "{runtime:?} {reach:?}");
             }
-            assert_eq!(resolve(Caller::Chat, asked, open, None, &outside, OPEN).unwrap(), ran(runtime, Free, Some(runtime), false), "{runtime:?}");
+            assert_eq!(resolve(asked, open, None, &outside, OPEN).unwrap(), ran(runtime, Free, Some(runtime), false), "{runtime:?}");
             let planned = Asked { runtime: Some(runtime), interaction: Some(Plan) };
-            assert_eq!(resolve(Caller::Chat, planned, open, None, &outside, no_shell).unwrap(), ran(runtime, Plan, Some(runtime), false), "{runtime:?} in plan");
+            assert_eq!(resolve(planned, open, None, &outside, no_shell).unwrap(), ran(runtime, Plan, Some(runtime), false), "{runtime:?} in plan");
         }
         let edits = Asked { runtime: Some(AutoAcceptEdits), interaction: None };
-        assert_eq!(resolve(Caller::Chat, edits, open, None, &outside, no_shell).unwrap(), ran(AutoAcceptEdits, Free, Some(AutoAcceptEdits), false));
+        assert_eq!(resolve(edits, open, None, &outside, no_shell).unwrap(), ran(AutoAcceptEdits, Free, Some(AutoAcceptEdits), false));
         let asking = driver(false, DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&[ApprovalRequired, Auto])));
         let auto = Asked { runtime: Some(Auto), interaction: None };
-        assert_eq!(resolve(Caller::Chat, auto, open, None, &asking, no_web).unwrap(), ran(ApprovalRequired, Free, Some(Auto), true));
+        assert_eq!(resolve(auto, open, None, &asking, no_web).unwrap(), ran(ApprovalRequired, Free, Some(Auto), true));
         let full = Asked { runtime: Some(FullAccess), interaction: None };
-        assert_eq!(resolve(Caller::Chat, full, open, None, &crate::harness::builtin::TRAITS, no_shell).unwrap(), ran(FullAccess, Free, Some(FullAccess), false));
+        assert_eq!(resolve(full, open, None, &crate::harness::builtin::TRAITS, no_shell).unwrap(), ran(FullAccess, Free, Some(FullAccess), false));
     }
 
     /// The builtin acts unasked only at full access; an agent outside the

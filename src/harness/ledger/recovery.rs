@@ -1,6 +1,5 @@
 use super::*;
 use crate::agent::{core::AgentTurn, types::AgentEvent};
-use crate::harness::round::Rounds;
 use crate::runtime::context::{ContextCoordinator, ContextTurn};
 use crate::runtime::conversation::{ConversationDisposition, ConversationTurnRecord};
 use crate::runtime::run::{RunEngine, RunStatus};
@@ -75,13 +74,11 @@ impl AttemptLedger {
         })
     }
 
-    /// The run's current attempt `key` while it is decided and the harness
-    /// ends its run; `None` while it is undecided, after a later attempt
-    /// took its run, or when it is bound to a round, whose owner ends it.
+    /// The current attempt, once decided and no longer awaiting handoff.
     pub(crate) fn decided_for_harness(&self, key: &AttemptKey) -> Result<Option<AttemptRecord>> {
         Ok(self
             .current(&key.run_id)?
-            .filter(|a| a.key == *key && a.phase.is_terminal() && a.handoff.is_none() && a.work.is_none()))
+            .filter(|a| a.key == *key && a.phase.is_terminal() && a.handoff.is_none()))
     }
 
     /// `decided_for_harness`, while the harness still owes the run its
@@ -92,11 +89,9 @@ impl AttemptLedger {
         Ok(self.owes_projection(&attempt)?.then_some(attempt))
     }
 
-    /// Whether the decided attempt `a`'s projection is pending and the
-    /// harness's to make: a round's owner acknowledges its round's projections
-    /// itself (`replay_one` leaves them pending for it).
+    /// Whether the decided attempt still needs to be projected.
     fn owes_projection(&self, a: &AttemptRecord) -> Result<bool> {
-        Ok(a.work.is_none() && self.state.get(NS, format!("projection/{}", a.key.attempt_id))?.is_some())
+        Ok(self.state.get(NS, format!("projection/{}", a.key.attempt_id))?.is_some())
     }
 
     /// Legacy cleanup defers both uncertain attempts and terminal facts whose
@@ -448,26 +443,18 @@ impl AttemptLedger {
         ctx.runtime.get_conversation_turn(&run.session_id, &run.run_id).await?.context("turn projection missing")
     }
 
-    /// Brings the decided attempt `key`'s outcome into its run and ends the
-    /// run's turn: replays a projection still pending and hands a round's
-    /// attempt to its owner, then closes the turn. The close follows the
-    /// acknowledgement, so an attempt whose projection is already
-    /// acknowledged may still have its turn open (a close that failed after
-    /// it): that turn closes now too.
+    /// Replay any pending projection before closing the turn. A crash after
+    /// acknowledgement may leave only the close to retry.
     pub(crate) async fn project_control(
         &self,
         runs: &RunEngine,
         context: &ContextCoordinator,
-        rounds: Option<&dyn Rounds>,
         key: &AttemptKey,
     ) -> Result<()> {
         let current = self.current(&key.run_id)?.context("attempt missing")?;
         ensure!(current.key == *key && current.phase.is_terminal(), "attempt is not settled");
-        if self.state.get(NS, format!("projection/{}", key.attempt_id))?.is_some() {
+        if self.owes_projection(&current)? {
             self.replay_one(runs, context, &current).await?;
-            if current.work.is_some() {
-                rounds.context("Work owner unavailable; projection remains pending")?.reconcile(self, &current).await?;
-            }
         }
         context.close_ended_turn(&current.session_id, &key.run_id).await?;
         Ok(())
@@ -558,11 +545,8 @@ impl AttemptLedger {
     /// (`ContextCoordinator::recover_interrupted`); a reconciliation, an
     /// observation and the projection retry close it in
     /// [`Self::project_control`]. A replay that fails leaves the projection
-    /// pending and the turn open for the projection retry, unless the attempt
-    /// is bound to a round, whose owner takes it. A turn that has already
-    /// ended takes no more records (a restart closed a round's turn with this
-    /// attempt's decided outcome, say), so a later replay projects only the
-    /// run record.
+    /// pending and the turn open for retry. If the turn has already ended,
+    /// replay projects only the run record.
     pub(crate) async fn replay_one(
         &self,
         runs: &RunEngine,
@@ -585,10 +569,7 @@ impl AttemptLedger {
             tracing::info!(run_id = %run.run_id, "turn already ended; projecting the harness outcome into the run record only");
         }
         runs.project_harness_outcome(&run.run_id, run_status(a.phase)?, terminal_ts(a), report.error.as_deref()).await?;
-        if run.work.is_none() {
-            self.ack_projection(key)?;
-        }
-        Ok(())
+        self.ack_projection(key)
     }
 }
 

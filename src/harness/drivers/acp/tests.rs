@@ -129,20 +129,18 @@ impl Rig {
         self.workspace.path().canonicalize().unwrap()
     }
 
-    async fn probe_in(&self, workspace: &Path, is_work: bool) -> Probe {
+    async fn probe_in(&self, workspace: &Path) -> Probe {
         self.driver
             .probe(&ProbeTarget {
                 profile: None,
                 workspace: Some(workspace),
-                is_work,
                 mode: planned(),
-                pinned_checkout: None,
             })
             .await
     }
 
     async fn probe(&self) -> Probe {
-        self.probe_in(&self.workspace(), false).await
+        self.probe_in(&self.workspace()).await
     }
 
     /// The revision an attempt in the rig's workspace is bound to.
@@ -945,21 +943,20 @@ async fn replacing_the_workspace_invalidates_its_native_session() {
     let rig = Rig::new(Script::answering([]), entry(None));
     let dir = rig.workspace().join("project");
     std::fs::create_dir(&dir).unwrap();
-    let first = rig.probe_in(&dir, false).await;
+    let first = rig.probe_in(&dir).await;
     assert!(first.available);
     std::fs::write(dir.join("note"), "edit").unwrap();
-    assert_eq!(rig.probe_in(&dir, false).await.profile_rev, first.profile_rev);
+    assert_eq!(rig.probe_in(&dir).await.profile_rev, first.profile_rev);
     std::fs::rename(&dir, rig.workspace().join("old")).unwrap();
     std::fs::create_dir(&dir).unwrap();
-    let replacement = rig.probe_in(&dir, false).await;
+    let replacement = rig.probe_in(&dir).await;
     assert!(replacement.available);
     assert_ne!(replacement.profile_rev, first.profile_rev);
 }
 
 /// A probe starts no agent: it reports the name and version the executable
-/// gave at its last attempt, until the executable changes. It refuses every
-/// Work round, in plan or not and with a pinned commit or not, a protected
-/// workspace and an entry that maps no mode to plan.
+/// gave at its last attempt, until the executable changes. It refuses a
+/// protected workspace and an entry that maps no mode to plan.
 #[tokio::test]
 async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     let rig = Rig::new(Script::answering([answer(vec!["done"])]), entry(None));
@@ -976,25 +973,6 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
     let replaced = rig.probe().await;
     assert_eq!(replaced.version, "not started yet");
     assert_ne!(replaced.profile_rev, probe.profile_rev);
-
-    let unpinned = rig.probe_in(&rig.workspace(), true).await;
-    let pinned = ProbeTarget {
-        profile: None,
-        workspace: Some(&rig.workspace()),
-        is_work: true,
-        mode: planned(),
-        pinned_checkout: Some("abc123"),
-    };
-    let free = ProbeTarget {
-        mode: at(RuntimeMode::AutoAcceptEdits),
-        ..pinned
-    };
-    for work in [unpinned, rig.driver.probe(&pinned).await, rig.driver.probe(&free).await] {
-        assert_eq!(
-            (work.available, work.reason.as_deref(), work.checkout_rev.as_deref()),
-            (false, Some("an ACP agent runs no Work round"), None)
-        );
-    }
 
     let data = rig.workspace().join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -1017,9 +995,7 @@ async fn a_probe_starts_nothing_and_reports_the_version_last_given() {
         .probe(&ProbeTarget {
             profile: None,
             workspace: Some(&data),
-            is_work: false,
             mode,
-            pinned_checkout: None,
         })
         .await;
     assert!(

@@ -38,7 +38,6 @@ pub(super) struct AgentSpec {
     pub hold: ModeHold,
     pub session_model: Option<String>,
     pub traits: DriverTraits,
-    pub work_rounds: bool,
     pub fresh_plan: bool,
     pub usage: Option<UsageReader>,
     entry: String,
@@ -66,7 +65,6 @@ impl AgentSpec {
             session_model: None,
             traits,
             entry,
-            work_rounds: false,
             fresh_plan: false,
             usage: None,
         }

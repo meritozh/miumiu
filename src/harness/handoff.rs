@@ -27,7 +27,6 @@ impl AttemptScope {
         exclusion: Option<&str>,
     ) -> Self {
         let budget = req.agent.run_budget();
-        let limits = req.round.as_ref().map(|r| r.owner.limits());
         let now = chrono::Utc::now().timestamp_millis();
         let mut prior = Spend::zero();
         if let Some(usage) = decision
@@ -49,8 +48,6 @@ impl AttemptScope {
                 .map(|d| now.saturating_add(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))),
             prior,
             explicit_workspace: req.selection.workspace.is_some(),
-            work_root: limits.and_then(|l| l.root.clone()),
-            work_mutation: limits.is_some_and(|l| l.mutation),
             external_exclusion: exclusion.map(str::to_owned),
             ..Default::default()
         }
@@ -81,9 +78,6 @@ impl AttemptScope {
         self.disclose_standing_orders = req.selection.disclose_standing_orders;
         self.standing_orders_digest = standing_orders_digest;
         self.workspace = decision.workspace.clone();
-        self.work = req.run.work;
-        self.spec_revision = req.round.as_ref().map(|r| r.spec_revision);
-        self.control_revision = req.round.as_ref().map(|r| r.control_revision);
         self.input_digest = Some(blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string());
         Ok(())
     }
@@ -126,7 +120,7 @@ impl AttemptScope {
         })
     }
 
-    pub(super) fn narrow(&mut self, selected: &Candidate, driver: &DriverTraits, work_transfer: bool) -> Result<()> {
+    pub(super) fn narrow(&mut self, selected: &Candidate, driver: &DriverTraits) -> Result<()> {
         ensure!(selected.mode.interaction <= self.mode.interaction, "target does not enforce read-only access");
         ensure!(selected.mode.runtime <= self.mode.runtime, "target runs a wider runtime mode than its grant");
         self.mode = selected.mode;
@@ -141,15 +135,9 @@ impl AttemptScope {
             }
         }
         let plan = self.mode.interaction == InteractionMode::Plan;
-        let allowed = |name: &str| self.tools.as_ref().is_none_or(|s| s.contains(name));
         let unenforced = "target cannot enforce inherited budget or access scope";
         if !driver.meters_model_calls {
             ensure!(!self.hard(), unenforced);
-        }
-        // An in-process target reports Work through the host's tools; any
-        // other gives an answer its round's owner settles.
-        if driver.in_process {
-            ensure!(!work_transfer || allowed("work_report") || allowed("work_request_input"), "target has no granted Work reporting tool");
         }
         if driver.modes == DriverModes::PlanOnly {
             ensure!(plan, unenforced);
@@ -165,7 +153,7 @@ impl AttemptScope {
         scope
     }
 
-    /// A successor keeps the host, workspace and any Work baseline.
+    /// A successor keeps the host, workspace and any driver-declared revision.
     pub(super) fn check_binding(prior: &AttemptRecord, target: &RoutingDecision, candidate: &Candidate) -> Result<()> {
         ensure!(target.host == prior.scope.host && target.workspace == prior.scope.workspace, "handoff workspace or host changed");
         if let Some(rev) = prior.scope.checkout_revision.as_deref() {
@@ -292,10 +280,7 @@ impl AttemptCoordinator {
                 .evaluate(
                     &selection,
                     Requirements {
-                        work_root: grant.work_root.as_deref(),
-                        chat_workspace_root: attempt.work.is_none().then(|| attempt.scope.workspace.as_deref()).flatten(),
-                        is_work: attempt.work.is_some(),
-                        needs_work_mutation: grant.work_mutation,
+                        chat_workspace_root: attempt.scope.workspace.as_deref(),
                         hard_model_budget: grant.hard(),
                         external_exclusion: grant.external_exclusion.as_deref(),
                         recent_success: None,
@@ -306,7 +291,7 @@ impl AttemptCoordinator {
                     },
                 )
                 .await;
-            let candidate = self.admit_candidate(&route, Some(&attempt), &mut grant, Some(profile), attempt.work.is_some(), false)?;
+            let candidate = self.admit_candidate(&route, Some(&attempt), &mut grant, Some(profile), false)?;
             Ok::<_, anyhow::Error>(candidate.profile_rev.clone())
         }
         .await;
@@ -360,17 +345,17 @@ mod tests {
     fn narrow_enforces_monotonic_scope_tools_and_external_limits() {
         let mut g = grant_with(true, None, None);
         let (builtin, review) = (&crate::harness::builtin::TRAITS, &crate::harness::fake::TRAITS);
-        assert!(g.narrow(&candidate("w", false, None, None), builtin, false).is_err());
-        g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), builtin, false).unwrap();
+        assert!(g.narrow(&candidate("w", false, None, None), builtin).is_err());
+        g.narrow(&candidate("p", true, None, Some(&["read_file", "list_files", "shell"])), builtin).unwrap();
         assert_eq!(g.tools.as_ref().unwrap().len(), 2);
-        assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), review, false).is_err());
-        assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), review, false).is_err());
+        assert!(grant_with(true, Some(5), None).narrow(&candidate("codex", true, None, None), review).is_err());
+        assert!(grant_with(false, None, None).narrow(&candidate("codex", false, None, None), review).is_err());
     }
 
     #[test]
     fn a_plan_only_driver_keeps_the_inherited_tool_grant() {
         let mut grant = grant_with(true, None, None);
-        grant.narrow(&candidate("open", true, None, None), &crate::harness::fake::TRAITS, false).unwrap();
+        grant.narrow(&candidate("open", true, None, None), &crate::harness::fake::TRAITS).unwrap();
         assert_eq!(grant.tools.as_ref().unwrap().len(), 3);
     }
 

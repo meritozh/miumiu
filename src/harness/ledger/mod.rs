@@ -6,7 +6,6 @@ pub(crate) use recovery::{ActionEnd, CallResult, LiveTurn, RunAttempt, TurnWithd
 use super::{
     driver::ToolActivity,
     drivers::NativeBinding,
-    round::{OwnerReport, RoundGuards},
     routing, RoutingDecision,
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -134,8 +133,7 @@ pub struct AttemptScope {
     /// The mode the attempt runs at; a successor runs at no wider one.
     pub mode: EffectiveMode,
     pub restart: RestartPolicy,
-    /// No daemon meter counts the attempt's model calls: its round reserves
-    /// them as unknown, and a handoff counts its calls as unknown.
+    /// A handoff treats calls the daemon cannot meter as unknown.
     pub unmetered: bool,
     pub checkout_revision: Option<String>,
     pub host: String,
@@ -145,8 +143,6 @@ pub struct AttemptScope {
     pub deadline_ms: Option<i64>,
     pub prior: Spend,
     pub explicit_workspace: bool,
-    pub work_root: Option<PathBuf>,
-    pub work_mutation: bool,
     pub external_exclusion: Option<String>,
     pub disclose_history: bool,
     pub disclose_standing_orders: bool,
@@ -154,9 +150,6 @@ pub struct AttemptScope {
     pub sources: Vec<mmdb::context::RecordPin>,
     pub epoch: u64,
     pub workspace: Option<PathBuf>,
-    pub work: Option<miumiu_core::WorkBinding>,
-    pub spec_revision: Option<u64>,
-    pub control_revision: Option<u64>,
     pub input_digest: Option<String>,
     pub context_digest: Option<String>,
 }
@@ -183,8 +176,6 @@ pub struct AttemptReport {
     pub model_calls: Option<u64>,
     pub terminal: Option<crate::agent::types::AgentEvent>,
     pub sources: Option<Vec<mmdb::context::RecordPin>>,
-    /// The report the round's owner made of the attempt's answer.
-    pub(crate) owner_report: Option<OwnerReport>,
     pub not_started: bool,
     pub observed: bool,
     pub observed_result: Option<Box<AttemptReport>>,
@@ -239,8 +230,6 @@ pub struct AttemptRecord {
     pub key: AttemptKey,
     pub session_id: String,
     pub previous: Option<AttemptKey>,
-    pub work: Option<miumiu_core::WorkBinding>,
-    pub work_report_applicable: Option<bool>,
     pub phase: AttemptPhase,
     pub decision: RoutingDecision,
     pub scope: AttemptScope,
@@ -514,8 +503,6 @@ struct RecordedCommand {
 pub struct AttemptLedger {
     state: Arc<StateStore>,
     notify: Arc<tokio::sync::Notify>,
-    /// Absent when no round owner is compiled in; a write bound to a round then fails.
-    guards: Option<Arc<dyn RoundGuards>>,
     /// What starts and stops waiting for the owner, as it is committed.
     approvals: tokio::sync::broadcast::Sender<ApprovalNotice>,
 }
@@ -805,8 +792,8 @@ impl Transaction<'_> {
 }
 
 impl AttemptLedger {
-    pub(crate) fn new(state: Arc<StateStore>, guards: Option<Arc<dyn RoundGuards>>) -> Self {
-        Self { state, notify: Arc::new(tokio::sync::Notify::new()), guards, approvals: tokio::sync::broadcast::channel(64).0 }
+    pub(crate) fn new(state: Arc<StateStore>) -> Self {
+        Self { state, notify: Arc::new(tokio::sync::Notify::new()), approvals: tokio::sync::broadcast::channel(64).0 }
     }
 
     /// Follows what starts and stops waiting for the owner from now on.
@@ -844,10 +831,6 @@ impl AttemptLedger {
             // Nobody may be following; the ledger is the record.
             let _ = self.approvals.send(notice);
         }
-    }
-
-    fn guards(&self) -> Result<&dyn RoundGuards> {
-        self.guards.as_deref().context("Work owner unavailable")
     }
 
     /// The attempts up the chain of agent calls from `parent` that still
@@ -1033,13 +1016,6 @@ impl AttemptLedger {
                     tx.writes.push(del(outbox, row.revision));
                 }
             }
-            if let Some(binding) = run.work {
-                let guards = self.guards()?;
-                tx.writes.push(guards.dispatch_guard(&self.state, binding, &run.run_id)?);
-                if scope.unmetered {
-                    tx.writes.push(guards.reserve_unmetered(&self.state, binding)?);
-                }
-            }
             let key = AttemptKey {
                 run_id: run.run_id.clone(),
                 attempt_id: uuid::Uuid::new_v4().to_string(),
@@ -1051,8 +1027,6 @@ impl AttemptLedger {
                 key: key.clone(),
                 session_id: run.session_id.clone(),
                 previous: expected.cloned(),
-                work: run.work,
-                work_report_applicable: None,
                 phase: AttemptPhase::Dispatching,
                 decision: decision.clone(),
                 scope: scope.clone(),
@@ -1140,9 +1114,6 @@ impl AttemptLedger {
             let cur = tx.current(key)?;
             ensure!(cur.phase == AttemptPhase::Running && cur.pending_actions.is_empty(), "model admission closed");
             ensure!(self.state.get(NS, &name)?.is_none(), "model request already dispatched");
-            if let Some(binding) = cur.work {
-                tx.writes.push(self.guards()?.dispatch_guard(&self.state, binding, &key.run_id)?);
-            }
             let a = tx.current_mut(key)?;
             a.model_calls = a.model_calls.saturating_add(1);
             a.open_model_requests = a.open_model_requests.saturating_add(1);
@@ -1553,10 +1524,7 @@ impl AttemptLedger {
                     let Some(pin) = report.artifact.clone().or_else(|| a.artifacts.iter().find(|p| p.id == "answer").cloned()) else {
                         return Ok(ControlStatus::Blocked);
                     };
-                    if pin.key != *key
-                        || self.read_artifact(&pin)?.trim().is_empty()
-                        || (a.work.is_some() && report.owner_report.is_none())
-                    {
+                    if pin.key != *key || self.read_artifact(&pin)?.trim().is_empty() {
                         return Ok(ControlStatus::Blocked);
                     }
                     report.artifact = Some(pin);
@@ -1631,9 +1599,6 @@ impl AttemptLedger {
     fn start_action(tx: &mut Transaction<'_>, key: &AttemptKey, id: &str, digest: &str, child: Option<&ChildCall>) -> Result<()> {
         let name = action_key(key, id);
         ensure!(tx.ledger.state.get(NS, &name)?.is_none(), "action already dispatched");
-        if let Some(binding) = tx.current(key)?.work {
-            tx.writes.push(tx.ledger.guards()?.dispatch_guard(&tx.ledger.state, binding, &key.run_id)?);
-        }
         let a = tx.current_mut(key)?;
         ensure!(a.phase == AttemptPhase::Running, "action admission closed");
         ensure!(a.pending_actions.len() < 256, "too many outstanding actions");
@@ -1774,23 +1739,9 @@ impl AttemptLedger {
         phase: AttemptPhase,
         report: AttemptReport,
     ) -> Result<()> {
-        let mut applicable = None;
-        if phase.is_terminal() {
-            let (work, unmetered) = {
-                let cur = tx.current(key)?;
-                (cur.work, cur.scope.unmetered)
-            };
-            if let Some(binding) = work {
-                let (writes, current) =
-                    tx.ledger.guards()?.settle(&tx.ledger.state, binding, &key.run_id, &report, unmetered)?;
-                tx.writes.extend(writes);
-                applicable = Some(current);
-            }
-        }
         let handoff_none = tx.current(key)?.handoff.is_none();
         {
             let a = tx.current_mut(key)?;
-            a.work_report_applicable = applicable;
             a.phase = phase;
             a.report = Some(report);
             a.invalidate_approvals();

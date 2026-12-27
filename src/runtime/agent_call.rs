@@ -525,7 +525,7 @@ impl SessionRuntime {
             selection,
             opening: Opening::Child {
                 workspace: parent.workspace,
-                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session, round: None },
+                parent: crate::harness::TurnParent { mode: parent.mode, attempt: parent.attempt, root_session },
                 sources,
             },
             model_parts: task.clone(),
@@ -632,7 +632,7 @@ impl SessionRuntime {
             .commit_terminal_turn(session, &durable_run, execution_state)
             .await?;
         if let Some(attempt) = attempt {
-            if finalization.is_ok() && attempt.work.is_none() {
+            if finalization.is_ok() {
                 self.harness.ledger().ack_projection(&attempt.key)?;
             }
         }
@@ -726,7 +726,6 @@ impl SessionRuntime {
                 model_parts,
                 prefixes,
                 recall_memory: chat && session.feature_snapshot.contains_feature_id(KNOWLEDGE_MEMORY),
-                round: None,
                 parent,
             })
             .await;

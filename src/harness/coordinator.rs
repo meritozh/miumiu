@@ -6,8 +6,7 @@ use super::{
     driver::{AskedApproval, DriverEvent, DriverInput, DriverInputKind, DriverOutcome, DriverTurn, Drivers, HarnessDriver, Verdict},
     drivers::NativeBinding,
     ledger::*,
-    permission::{approval_expiry, Asker, Reach},
-    round::{OwnerReport, Round, RoundOwner, Rounds},
+    permission::{approval_expiry, Reach},
     routing::{HarnessRouter, Requirements},
     Candidate, HarnessSelection, RoutingDecision,
 };
@@ -29,7 +28,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use mmdb::Actor;
 use serde_json::json;
-use std::{path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -42,7 +41,6 @@ pub struct AttemptCoordinator {
     pub(super) drafts: super::draft::LiveDrafts,
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: std::sync::OnceLock<std::sync::Weak<ContextCoordinator>>,
-    rounds: std::sync::OnceLock<std::sync::Weak<dyn Rounds>>,
     /// The decided attempts whose outcome this process could not yet bring
     /// into their turns.
     pub(super) projections: super::projection_retry::ProjectionRetry,
@@ -59,17 +57,13 @@ pub(crate) struct TurnRequest<'a> {
     pub canonical: &'a [ChatContentPart],
     pub model_parts: Vec<ChatContentPart>,
     /// What a builtin attempt's model sees ahead of the user's words and
-    /// history never keeps, rendered by the caller. A chat turn's only:
-    /// `execute` refuses a Work round that carries any.
+    /// history never keeps, rendered by the caller.
     pub prefixes: Vec<ChatContentPart>,
     /// Whether a builtin attempt adds recalled memories after `prefixes`;
     /// whether personal ones go depends on the model of the profile chosen.
     /// A chat turn's only, like `prefixes`.
     pub recall_memory: bool,
-    /// The round this turn runs for its owning task; none for a chat turn.
-    pub round: Option<Round<'a>>,
-    /// The parent of the agent call this turn is; none for a chat turn or a
-    /// Work round.
+    /// Present only for a child call.
     pub parent: Option<TurnParent>,
 }
 
@@ -85,9 +79,6 @@ pub(crate) struct TurnParent {
     /// owner answers the turn's requests there, so what the owner accepts
     /// for the session there covers the turn's attempts.
     pub root_session: String,
-    /// The round the call runs a graph node of, when it is a Work step;
-    /// none for any other call.
-    pub round: Option<super::round::RoundStep>,
 }
 
 /// One committed attempt, as the host runs and settles it: the turn it runs
@@ -112,11 +103,6 @@ struct Asked {
 }
 
 impl Committed<'_> {
-    /// The candidate the attempt was admitted as.
-    fn candidate(&self) -> Option<&Candidate> {
-        self.decision.candidates.iter().find(|c| Some(&c.profile_id) == self.decision.selected.as_ref())
-    }
-
     /// Whether the driver is given the package's text. The package's
     /// authority then bounds the whole attempt: the pump stops the driver
     /// once the disclosure changed, and whatever the driver says it settled
@@ -178,7 +164,6 @@ impl AttemptCoordinator {
             ledger,
             store,
             context: Default::default(),
-            rounds: Default::default(),
             projections: Default::default(),
             standing_orders: orders,
         })
@@ -235,10 +220,7 @@ impl AttemptCoordinator {
             .evaluate(
                 selection,
                 Requirements {
-                    work_root: None,
                     chat_workspace_root: None,
-                    is_work: false,
-                    needs_work_mutation: false,
                     hard_model_budget: self.registry.hard_chat_budget,
                     external_exclusion: None,
                     recent_success: None,
@@ -271,7 +253,6 @@ impl AttemptCoordinator {
         previous: Option<&AttemptRecord>,
         scope: &mut AttemptScope,
         required_profile: Option<&str>,
-        work_transfer: bool,
         check_handoff_rev: bool,
     ) -> Result<&'a Candidate> {
         let target = required_profile.or(decision.selected.as_deref());
@@ -293,7 +274,7 @@ impl AttemptCoordinator {
                 );
             }
         }
-        scope.narrow(selected, self.registry.drivers.for_profile(&selected.profile_id).traits(), work_transfer)?;
+        scope.narrow(selected, self.registry.drivers.for_profile(&selected.profile_id).traits())?;
         Ok(selected)
     }
 
@@ -302,11 +283,7 @@ impl AttemptCoordinator {
     /// host wrote an answer into it; a builtin attempt writes its turn
     /// through ContextTurn as it runs.
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
-        ensure!(
-            req.round.is_none() || (req.prefixes.is_empty() && !req.recall_memory),
-            "a Work round takes no chat prefixes or recalled memories"
-        );
-        if req.round.is_none() && req.parent.is_none() {
+        if req.parent.is_none() {
             // A chat turn asks what its session asks, where it names nothing
             // itself; a topic follows its session. A child call asks only
             // what its caller named, within its parent's mode.
@@ -322,21 +299,10 @@ impl AttemptCoordinator {
         let mut refreshes = 0;
         loop {
             ensure!(!req.turn.is_aborted(), "turn cancelled before dispatch");
-            if let Some(round) = &req.round {
-                round.lease.validate_run(&req.run)?;
-            }
-            let limits = req.round.as_ref().map(|r| r.owner.limits());
-            // A Work step runs as its round does: in the round's root, and
-            // only on a driver its Work's lease meters.
-            let step = req.parent.as_ref().and_then(|p| p.round.as_ref());
-            let exclusion = limits.and_then(|l| l.external_exclusion).or_else(|| {
-                step.map(|_| "a Work step runs under its Work's lease")
-            }).or_else(|| {
-                req.canonical
-                    .iter()
-                    .any(|p| !matches!(p, ChatContentPart::Text { .. }))
-                    .then_some("unsupported input kind")
-            });
+            let exclusion = req.canonical
+                .iter()
+                .any(|p| !matches!(p, ChatContentPart::Text { .. }))
+                .then_some("unsupported input kind");
             let inherited = prior.as_ref().map(|a| AttemptScope::after(self.ledger(), a));
             if let Some(grant) = &inherited {
                 super::routing::ask_within(&mut req.selection, &grant.mode);
@@ -346,19 +312,12 @@ impl AttemptCoordinator {
                 || inherited.as_ref().is_some_and(|g| g.hard())
                 || agent_budget.max_total_tokens.is_some()
                 || agent_budget.max_model_iterations.is_some();
-            let is_work = req.round.is_some() || step.is_some();
             let mut decision = self
                 .registry
                 .evaluate(
                     &req.selection,
                     Requirements {
-                        work_root: match step {
-                            Some(_) => req.chat_workspace_root.as_deref(),
-                            None => limits.and_then(|l| l.root.as_deref()),
-                        },
                         chat_workspace_root: req.chat_workspace_root.as_deref(),
-                        is_work,
-                        needs_work_mutation: limits.is_some_and(|l| l.mutation),
                         hard_model_budget: hard_budget,
                         external_exclusion: exclusion,
                         recent_success: recent_id,
@@ -367,8 +326,7 @@ impl AttemptCoordinator {
                     },
                 )
                 .await;
-            let lease = req.round.as_ref().map(|r| &r.lease).or_else(|| step.map(|s| &s.lease));
-            self.registry.advise(&req.run.run_id, &mut decision, lease, hard_budget).await?;
+            self.registry.advise(&mut decision, hard_budget).await;
             let Some(id) = decision.selected.as_deref() else {
                 self.ledger.blocked(&req.run, decision.clone())?;
                 anyhow::bail!("harness admission blocked: {}", decision.reason);
@@ -381,12 +339,11 @@ impl AttemptCoordinator {
                 prior.as_ref(),
                 &mut scope,
                 None,
-                prior.is_some() && req.round.is_some(),
                 true,
             )?;
             let orders_digest = self.orders_digest(&req.selection);
-            let (mut package, resume) = match (traits.input, &req.round) {
-                (DriverInputKind::DisclosedText, None) => {
+            let (mut package, resume) = match traits.input {
+                DriverInputKind::DisclosedText => {
                     let continuation = recent.as_ref().filter(|last| {
                         prior.is_none()
                             && req.parent.is_none()
@@ -395,15 +352,7 @@ impl AttemptCoordinator {
                     });
                     Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical, continuation).await?
                 }
-                (DriverInputKind::DisclosedText, Some(round)) => (
-                    Package {
-                        epoch: req.context.coordinator.availability_epoch().await?,
-                        sources: round.guard_sources.clone(),
-                        prompt: round.owner.disclose().await?,
-                    },
-                    None,
-                ),
-                (DriverInputKind::SessionWindow, _) => (
+                DriverInputKind::SessionWindow => (
                     Package {
                         epoch: req.context.coordinator.availability_epoch().await?,
                         sources: vec![req.context.user.pin.clone()],
@@ -482,11 +431,8 @@ impl AttemptCoordinator {
         }
     }
 
-    /// Ends the turn with its last attempt. Its outcome goes into the turn as
-    /// a replay would project it, and a settled round's answer reaches the
-    /// round's owner first. The turn shows a builtin's terminal event however
-    /// its attempt ended, but an answer only once it settled: the run's error
-    /// ends the turn of an attempt that did not.
+    /// End the turn with the same projection as replay. The builtin's
+    /// terminal event is visible even on failure, its answer only on success.
     async fn conclude(&self, req: &TurnRequest<'_>, record: &AttemptRecord) -> Result<Option<ConversationTurnRecord>> {
         let projection = record.report.as_ref().and_then(|r| r.projection);
         let live = || LiveTurn { context: &req.context, turn: req.turn };
@@ -496,10 +442,6 @@ impl AttemptCoordinator {
             }
             let detail = record.report.as_ref().and_then(|r| r.error.as_deref()).unwrap_or("driver stopped");
             anyhow::bail!("harness {:?}: {}", record.phase, detail)
-        }
-        if let (Some(round), Some(OutcomeProjection::Answer)) = (&req.round, projection) {
-            let report = record.report.as_ref().and_then(|r| r.owner_report.as_ref()).context("missing Work proposal")?;
-            round.owner.submit(&record.key.attempt_id, report).await?;
         }
         self.ledger.project(&req.context.coordinator, &req.run, record, Some(live())).await
     }
@@ -642,13 +584,7 @@ impl AttemptCoordinator {
             let _ = answer.send(Verdict::Allow);
             return Ok(());
         }
-        let asker = match &at.req.round {
-            None => Asker::Chat,
-            Some(round) => Asker::Round {
-                active_left_ms: round.lease.active_left().map(|left| i64::try_from(left.as_millis()).unwrap_or(i64::MAX)),
-            },
-        };
-        let expires_at_ms = approval_expiry(chrono::Utc::now().timestamp_millis(), record.scope.deadline_ms, asker);
+        let expires_at_ms = approval_expiry(chrono::Utc::now().timestamp_millis(), record.scope.deadline_ms);
         let approval = ApprovalRequest {
             id: &request.id,
             digest: &request.digest,
@@ -747,7 +683,7 @@ impl AttemptCoordinator {
 
     /// Settles an answer the driver just gave, bound to its native turn: it
     /// is cancelled at once when the disclosure it was made from changed,
-    /// before the host keeps it or asks the round's owner for a report.
+    /// before the host keeps it.
     async fn settle_live_answer(
         &self,
         at: &Committed<'_>,
@@ -760,67 +696,29 @@ impl AttemptCoordinator {
         if req.context.coordinator.availability_epoch().await? != at.package.epoch {
             return Ok((AttemptPhase::Cancelled, AttemptReport { usage, ..AttemptReport::error("disclosure changed before settlement") }));
         }
-        let root = at.decision.workspace.as_ref().context("checkout missing")?;
-        let expected_commit = at.candidate().and_then(|c| c.checkout_revision.as_deref());
-        let owner = req.round.as_ref().map(|r| r.owner);
-        self.settle_external_completion(at.key, root, text, usage, false, owner, Some(expected_commit)).await
+        at.decision.workspace.as_ref().context("checkout missing")?;
+        self.settle_external_completion(at.key, text, usage, false)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn settle_external_completion(
+    fn settle_external_completion(
         &self,
         key: &AttemptKey,
-        workspace: &Path,
         text: &str,
         usage: Option<TokenUsage>,
         observed: bool,
-        owner: Option<&dyn RoundOwner>,
-        expected_commit: Option<Option<&str>>,
     ) -> Result<(AttemptPhase, AttemptReport)> {
         let artifact = self.ledger.artifact(key, "answer", text)?;
-        let prepared: Result<Option<OwnerReport>> = async {
-            let Some(owner) = owner else { return Ok(None) };
-            let checkout = crate::tools::pinned_checkout::Checkout::open(workspace).await?;
-            if let Some(expected) = expected_commit {
-                ensure!(expected == Some(checkout.commit.as_str()), "checkout changed since dispatch");
-            }
-            Ok(Some(owner.settle_answer(&key.attempt_id, text, &checkout).await?))
-        }
-        .await;
-        let owner_report = if observed {
-            prepared?
-        } else {
-            match prepared {
-                Ok(draft) => draft,
-                Err(err) => return Ok((
-                    AttemptPhase::Failed,
-                    AttemptReport { artifact: Some(artifact), ..AttemptReport::external_error(format!("invalid work report: {err}"), false, usage) },
-                )),
-            }
-        };
         Ok((
             AttemptPhase::Settled,
-            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(artifact), owner_report, usage, observed, ..Default::default() },
+            AttemptReport { projection: Some(OutcomeProjection::Answer), artifact: Some(artifact), usage, observed, ..Default::default() },
         ))
     }
 
-    /// At startup, once the context is known and, for a round's attempts,
-    /// their owner: observes each attempt the previous process left
-    /// undecided (a round's attempts wait for the call that binds their
-    /// owner), and ends the turn of each one its observation decides as a
-    /// reconciliation would, in this same start. The call without the
-    /// rounds' owner then hands the projection retry every outcome the
-    /// startup replay could not project: the walk before it left their
-    /// turns open for the retry (a round's are its owner's to project).
-    pub(crate) async fn restore(&self, context: &Arc<ContextCoordinator>, rounds: Option<Arc<dyn Rounds>>) -> Result<()> {
+    /// Observe unresolved attempts at startup and close any turns they
+    /// settle. Retry outcomes that startup replay could not project.
+    pub(crate) async fn restore(&self, context: &Arc<ContextCoordinator>) -> Result<()> {
         self.context.get_or_init(|| Arc::downgrade(context));
-        if let Some(rounds) = &rounds {
-            self.rounds.get_or_init(|| Arc::downgrade(rounds));
-        }
         for record in self.ledger().unresolved()? {
-            if record.work.is_some() != rounds.is_some() {
-                continue;
-            }
             if let Err(error) = self.observe(&record).await {
                 tracing::warn!(attempt_id=%record.key.attempt_id,%error,"could not verify prior execution");
                 continue;
@@ -834,10 +732,8 @@ impl AttemptCoordinator {
                 }
             }
         }
-        if rounds.is_none() {
-            for attempt in self.ledger().pending_projections()? {
-                self.retry_projection(&attempt.key);
-            }
+        for attempt in self.ledger().pending_projections()? {
+            self.retry_projection(&attempt.key);
         }
         Ok(())
     }
@@ -847,7 +743,6 @@ impl AttemptCoordinator {
     pub async fn refresh_observation(&self, key: &AttemptKey) -> Result<AttemptPhase> {
         let record = self.ledger().current(&key.run_id)?.filter(|a| a.key == *key).context("stale_fence")?;
         if record.phase == AttemptPhase::NeedsReconciliation {
-            ensure!(record.work.is_none() || self.rounds().is_some(), "Work scope unavailable");
             self.observe(&record).await?;
         }
         let current = self.ledger().current(&key.run_id)?.filter(|a| a.key == *key).context("stale_fence")?;
@@ -861,26 +756,14 @@ impl AttemptCoordinator {
         let driver = record.decision.selected.as_deref().map(|id| self.registry.drivers.for_profile(id));
         let Some(driver) = driver.filter(|d| d.traits().observable) else { return Ok(()) };
         let Some(binding) = record.native.clone() else { return self.unobserved(record) };
-        let workspace = record.scope.workspace.clone().context("missing workspace scope")?;
+        record.scope.workspace.as_ref().context("missing workspace scope")?;
         let observed = driver.observe(record).await;
         let (phase, report) = match observed {
             None | Some(DriverOutcome::NeedsReconciliation { .. }) => return self.unobserved(record),
             Some(DriverOutcome::Finished { phase, report }) => (phase, report),
             Some(DriverOutcome::Answered { text, binding: recovered }) => {
                 ensure!(recovered == binding, "recovered result changed native binding");
-                let owner = match record.work {
-                    Some(_) => {
-                        let owner = self.rounds().context("Work scope unavailable")?.reopen(record)?;
-                        let limits = owner.limits();
-                        ensure!(
-                            limits.root.as_deref() == Some(workspace.as_path()) && limits.external_exclusion.is_none(),
-                            "Work grant no longer covers original checkout"
-                        );
-                        Some(owner)
-                    }
-                    None => None,
-                };
-                self.settle_external_completion(&record.key, &workspace, &text, None, true, owner.as_deref(), None).await?
+                self.settle_external_completion(&record.key, &text, None, true)?
             }
             Some(DriverOutcome::Failed { reason } | DriverOutcome::ResumeRefused { reason } | DriverOutcome::NotStarted { reason }) => {
                 (AttemptPhase::Failed, AttemptReport::external_error(reason, true, None))
@@ -947,36 +830,23 @@ impl AttemptCoordinator {
         projected
     }
 
-    /// Projects the outcome of the decided attempt `key`, has its round's
-    /// owner settle the round, and ends its turn.
+    /// Project the decided outcome and close its turn.
     pub(super) async fn project_decided(&self, key: &AttemptKey) -> Result<()> {
         let context = self.context.get().and_then(std::sync::Weak::upgrade).context("context owner unavailable")?;
-        let rounds = self.rounds();
-        self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, rounds.as_deref(), key).await
-    }
-
-    /// The owner of the rounds attempts run for, once `restore` bound it.
-    pub(super) fn rounds(&self) -> Option<Arc<dyn Rounds>> {
-        self.rounds.get().and_then(std::sync::Weak::upgrade)
+        self.ledger().project_control(&RunEngine::new(self.store.clone()), &context, key).await
     }
 
     fn orders_digest(&self, select: &HarnessSelection) -> Option<String> {
         select.disclose_standing_orders.then(|| blake3::hash(self.standing_orders.as_bytes()).to_hex().to_string())
     }
 
-    /// Whether the host wants the attempt stopped: the turn was aborted, its
-    /// deadline passed, its round stopped (its Work's active time ran out,
-    /// say), or it lost its fence. An abort records the stop. The builtin's
-    /// own loop keeps the deadline and the round's limits of an attempt it
-    /// runs; for any other driver they are kept here, and a passed deadline
-    /// or a stopped round records the stop too, so an answer the driver
-    /// gives afterwards is cancelled.
+    /// The builtin loop keeps its own deadline. For external drivers, record
+    /// expiry as a stop so a late answer cannot settle the attempt.
     fn should_stop(&self, req: &TurnRequest<'_>, key: &AttemptKey) -> Result<bool> {
         let current = self.ledger.current(&key.run_id)?.context("lost dispatch authority")?;
-        let round_stopped = req.round.as_ref().and_then(|r| r.lease.stopped()).is_some();
         let past_deadline = current.scope.deadline_ms.is_some_and(|deadline| chrono::Utc::now().timestamp_millis() >= deadline);
         let outside = !current.scope.restart.in_process;
-        let stopped = req.turn.is_aborted() || outside && (past_deadline || round_stopped);
+        let stopped = req.turn.is_aborted() || outside && past_deadline;
         if stopped && matches!(current.phase, AttemptPhase::Running | AttemptPhase::Dispatching) {
             self.ledger.control(
                 key,
@@ -989,7 +859,6 @@ impl AttemptCoordinator {
         }
         Ok(stopped
             || current.key != *key
-            || !matches!(current.phase, AttemptPhase::Dispatching | AttemptPhase::Running)
-            || round_stopped)
+            || !matches!(current.phase, AttemptPhase::Dispatching | AttemptPhase::Running))
     }
 }

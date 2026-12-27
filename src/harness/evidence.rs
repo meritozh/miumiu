@@ -121,7 +121,7 @@ impl ReadEvidence {
         }
         .context("no matching review in this session")?;
         ensure!(
-            record.session_id == user.session_id() && record.work.is_none() && record.phase.is_terminal(),
+            record.session_id == user.session_id() && record.phase.is_terminal(),
             "report outside this session"
         );
         let attempt_ref = record.clone();

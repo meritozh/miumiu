@@ -52,11 +52,8 @@ fn check(id: &str, traits: &DriverTraits) -> Result<()> {
 pub(crate) struct ProbeTarget<'a> {
     pub profile: Option<&'a HarnessProfile>,
     pub workspace: Option<&'a Path>,
-    pub is_work: bool,
     /// The mode the candidate's attempt would run at.
     pub mode: EffectiveMode,
-    /// The Git baseline used to settle a Work round, if any.
-    pub pinned_checkout: Option<&'a str>,
 }
 
 /// A driver's answer to a probe: what the candidate records of it, whether

@@ -32,7 +32,6 @@ impl AttemptRecord {
         self.previous.is_none()
             && self.handoff.is_none()
             && self.pending_actions.is_empty()
-            && self.work.is_none()
             && previous.parent_run_id.is_none()
             && previous.session_id == req.run.session_id
             && previous.topic_id == req.run.topic_id
