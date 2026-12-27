@@ -4844,6 +4844,36 @@ async fn a_child_call_stops_with_its_parent() {
     assert_eq!(model.requests().len(), 1, "the parent asks nothing after its child stopped");
 }
 
+/// A driver waiting past the child's budget must stop. Its late answer
+/// cannot turn the timeout into a success or keep the child's turn open.
+#[tokio::test]
+async fn a_child_call_at_its_deadline_closes_its_turn() {
+    use super::fake::{Ending, FakeDriver, Script, Step};
+    use crate::llm::providers::mock::MockModel;
+    use crate::runtime::agent_call::{CallSession, CallStatus};
+    use std::time::Duration;
+
+    let script = Script { steps: vec![Step::Accept, Step::AwaitStop], ending: Ending::Answer("too late".into()) };
+    let fake = Arc::new(FakeDriver::new("fake", [script]));
+    let f = sessions_with_fake(&fake, MockModel::from_stream_turns(Vec::new())).await;
+    let parent = RunContext::chat("parent", f.sessions.default_features());
+    let mode = at(RuntimeMode::FullAccess, InteractionMode::Default);
+    let selection = HarnessSelection { fixed: Some("fake".into()), ..Default::default() };
+    let mut call = child_call(&f, &parent, mode, "deadline", selection);
+    let CallSession::Child(request) = &mut call.session else { unreachable!() };
+    request.parent.budget.max_duration = Some(Duration::from_secs(1));
+    let outcome = tokio::time::timeout(Duration::from_secs(15), f.sessions.run_agent_call(call))
+        .await.expect("the deadline stops the child").unwrap();
+
+    assert_eq!(outcome.status, CallStatus::Cancelled);
+    assert!(fake.runs.lock().unwrap()[0].stopped);
+    let attempt = f.harness.ledger().current(&outcome.run).unwrap().unwrap();
+    assert!(attempt.scope.deadline_ms.is_some() && attempt.stop_requested);
+    assert_eq!(attempt.phase, AttemptPhase::Cancelled);
+    assert_eq!(turn_end_of(&f.context, &outcome.session, &outcome.run).await, Some(mmdb::context::TurnStatus::Cancelled));
+    assert!(f.context.open_runs(&outcome.session).await.unwrap().is_empty());
+}
+
 /// A child call whose caller stops waiting for it is cancelled: on a task
 /// of its own it still ends its run and turn, as cancelled, and its driver
 /// is stopped.
