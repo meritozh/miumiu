@@ -1,5 +1,7 @@
 //! Exclusive mmdb-v8 store. A ReadView pins one cross-keyspace snapshot
 //! and the lease, so reopening requires dropping all views of the old era.
+mod blobs;
+mod commit;
 mod read;
 
 use crate::store_format::{
@@ -7,7 +9,7 @@ use crate::store_format::{
 };
 use fjall::{
     KeyspaceCreateOptions, PersistMode, Readable, SingleWriterTxDatabase as Engine,
-    SingleWriterTxKeyspace as Space,
+    SingleWriterTxKeyspace as Space, SingleWriterWriteTx as Tx,
 };
 use miumiu_core::{
     decide::{GateRecord, SessionState},
@@ -37,6 +39,20 @@ pub enum StoreError {
     Codec(#[from] serde_json::Error),
     #[error("corrupt mmdb-v8 store: {0}")]
     Corrupt(&'static str),
+    #[error("invalid change: {0}")]
+    Invalid(&'static str),
+    #[error("session revision changed")]
+    Stale,
+    #[error("receipt already binds another submission")]
+    ReceiptConflict,
+    #[error("session or receipt was purged")]
+    Gone,
+    #[error("gate revision or owner changed")]
+    StaleGate,
+    #[error("resource already held by another turn")]
+    ClaimConflict,
+    #[error("missing blob content")]
+    MissingBlob,
 }
 
 impl From<fjall::Error> for StoreError {
@@ -75,6 +91,13 @@ pub struct Claim {
     pub resource: ResourceClaim,
     pub session: SessionId,
     pub turn: Turn,
+}
+
+// An active turn and each unresolved ConfirmEffect gate hold independently.
+#[derive(Serialize, Deserialize)]
+struct HeldClaim {
+    holder: Claim,
+    holds: u64,
 }
 
 pub struct Store(Arc<Storage>);

@@ -145,7 +145,7 @@ impl ReadView {
     pub fn claims(&self) -> impl Iterator<Item = Result<Claim>> + '_ {
         self.snapshot
             .iter(&self.storage.spaces.claims)
-            .map(|item| decode(&item.value()?))
+            .map(|item| Ok(decode::<HeldClaim>(&item.value()?)?.holder))
     }
 
     pub fn blob(&self, key: BlobRef) -> Result<Option<Vec<u8>>> {

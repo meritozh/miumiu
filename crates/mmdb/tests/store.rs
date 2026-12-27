@@ -1,4 +1,18 @@
-use miumiu_core::session::SessionId;
+use miumiu_core::{
+    decide::{
+        decide, ChangeSet, Command, Completion, Event, Ids, Observation, ReceiptStatus, Rejection,
+        SessionView, Submission, Supplied, WhenBusy,
+    },
+    entry::{
+        Answer, Ask, Author, Entry, Execution, Intent, Outcome, Part, Resolution, ResourceClaim,
+        ToolPolicy, Usage,
+    },
+    session::{
+        AgentRef, BlobRef, CallId, GateId, Model, ReceiptId, SessionHead, SessionId, SessionKind,
+        SessionSpec,
+    },
+    EffectClass,
+};
 use mmdb::{
     store::STORE_FORMAT_ID,
     store_format::{require_managed_store, StoreFormatError, StoreManifest, STORE_MANIFEST_FILE},
@@ -76,4 +90,324 @@ fn open_rejects_legacy_incomplete_and_wrong_era_roots() {
     )
     .unwrap();
     assert!(matches!(Store::open(&other), Err(StoreError::Corrupt(_))));
+}
+
+fn head(id: SessionId) -> SessionHead {
+    SessionHead::freeze(
+        SessionSpec {
+            id,
+            session_root: id,
+            kind: SessionKind::Chat,
+            agent: AgentRef::External {
+                profile: "scripted".into(),
+            },
+            cwd: "/project".into(),
+            mode_ceiling: Default::default(),
+            features: Default::default(),
+            model: Model {
+                id: "mock".into(),
+                reasoning_effort: None,
+            },
+            project: None,
+            forked_from: None,
+            epoch: 1,
+            visible_from: 1,
+        },
+        "frozen".into(),
+        vec![],
+        Some("card".into()),
+    )
+    .unwrap()
+}
+
+fn supplied() -> Supplied {
+    Supplied {
+        now_ms: 100,
+        ids: Ids {
+            gate: Some(GateId(Uuid::from_u128(10))),
+            ..Default::default()
+        },
+    }
+}
+
+fn input(n: u128) -> Submission {
+    Submission {
+        receipt: ReceiptId(Uuid::from_u128(n)),
+        author: Author::Owner,
+        parts: vec![Part::Text(format!("task {n}"))],
+        reply_to: None,
+        when_busy: WhenBusy::Queue,
+        budget: Default::default(),
+    }
+}
+
+fn event(event: Event) -> Command {
+    Command::Observed(Observation { turn: 1, event })
+}
+
+fn apply(store: &Store, view: &mut SessionView, command: Command) -> CommitCursor {
+    let change = decide(view, command, &supplied()).unwrap();
+    let cursor = store.commit(&change).unwrap();
+    view.apply(change).unwrap();
+    cursor
+}
+
+fn start(store: &Store, id: SessionId) -> SessionView {
+    let head = head(id);
+    store.commit(&ChangeSet::open(&head)).unwrap();
+    let mut view = SessionView::new(head.record().clone());
+    apply(store, &mut view, Command::Submit(input(1)));
+    view
+}
+
+#[test]
+fn a_late_blob_failure_rolls_back_the_tree_and_cursor_then_one_snapshot_sees_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let parent = head(sid(1));
+    let mut child_spec = head(sid(2)).spec().clone();
+    child_spec.kind = SessionKind::Child {
+        parent: sid(1),
+        call: CallId(Uuid::from_u128(3)),
+    };
+    let child = SessionHead::freeze(child_spec, "frozen".into(), vec![], None).unwrap();
+    let mut actor = SessionView::new(child.record().clone());
+    let mut changes = vec![ChangeSet::open(&parent), ChangeSet::open(&child)];
+    let media = BlobRef::of(b"normalized");
+    let mut sub = input(1);
+    sub.parts.push(Part::Media {
+        mime: "image/png".into(),
+        blob: media,
+    });
+    let submit = decide(&actor, Command::Submit(sub), &supplied()).unwrap();
+    actor.apply(submit.clone()).unwrap();
+    changes.push(submit);
+    let before = store.snapshot();
+    assert!(matches!(
+        store.commit_tree(&changes),
+        Err(StoreError::MissingBlob)
+    ));
+    let failed = store.snapshot();
+    assert_eq!(failed.cursor().unwrap(), CommitCursor(0));
+    assert_eq!(failed.sessions().count(), 0);
+    assert_eq!(failed.records(sid(2), 0).count(), 0);
+    assert!(failed.turn(sid(2), 1).unwrap().is_none());
+    assert!(failed.receipt(sid(2), input(1).receipt).unwrap().is_none());
+    assert_eq!(failed.blob_refcount(parent.record().system).unwrap(), 0);
+
+    changes[2].blobs.insert(media, b"wrong".to_vec());
+    assert!(matches!(
+        store.commit_tree(&changes),
+        Err(StoreError::Invalid(_))
+    ));
+    changes[2].blobs.insert(media, b"normalized".to_vec());
+    let ask = event(Event::Gate(Ask::Question {
+        text: "proceed?".into(),
+    }));
+    let gate = decide(&actor, ask, &supplied()).unwrap();
+    actor.apply(gate.clone()).unwrap();
+    changes.push(gate);
+    assert_eq!(store.commit_tree(&changes).unwrap(), CommitCursor(1));
+    assert_eq!(before.sessions().count(), 0);
+    assert_eq!(before.cursor().unwrap(), CommitCursor(0));
+    let after = store.snapshot();
+    assert_eq!(after.head(sid(1)).unwrap().unwrap(), parent);
+    assert_eq!(after.head(sid(2)).unwrap().unwrap(), child);
+    assert_eq!(after.session(sid(2)).unwrap().unwrap(), actor);
+    assert_eq!(after.blob(media).unwrap().unwrap(), b"normalized");
+    assert_eq!(after.blob_refcount(parent.record().system).unwrap(), 2);
+    let projection = after.gate(supplied().ids.gate.unwrap()).unwrap().unwrap();
+    assert_eq!(
+        (projection.root, projection.session, projection.cursor),
+        (sid(1), sid(2), CommitCursor(1))
+    );
+    assert_eq!(after.records(sid(1), 0).count(), 0);
+    assert_eq!(
+        after.records(sid(2), 1).next().unwrap().unwrap(),
+        actor.window[1]
+    );
+    assert_eq!(after.records(sid(2), 2).count(), 0);
+}
+
+#[test]
+fn racing_gate_answers_publish_only_the_winning_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let mut view = start(&store, sid(1));
+    apply(&store, &mut view, event(Event::Draft("partial".into())));
+    apply(
+        &store,
+        &mut view,
+        event(Event::Gate(Ask::Question {
+            text: "which?".into(),
+        })),
+    );
+    let before = store.snapshot();
+    let gate = supplied().ids.gate.unwrap();
+    let answers = ["left", "right"].map(|s| {
+        decide(
+            &view,
+            Command::Answer(gate, 1, Answer::Text(s.into())),
+            &supplied(),
+        )
+        .unwrap()
+    });
+    let results = std::thread::scope(|s| {
+        let a = s.spawn(|| store.commit(&answers[0]));
+        let b = s.spawn(|| store.commit(&answers[1]));
+        [a.join().unwrap(), b.join().unwrap()]
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(StoreError::Stale)))
+            .count(),
+        1
+    );
+    let winner = results.iter().position(Result::is_ok).unwrap();
+    assert_eq!(before.session(sid(1)).unwrap(), Some(view.clone()));
+    assert_eq!(before.turn(sid(1), 1).unwrap().unwrap().draft, "partial");
+    view.apply(answers[winner].clone()).unwrap();
+    let after = store.snapshot();
+    assert_eq!(after.cursor().unwrap().0, before.cursor().unwrap().0 + 1);
+    assert_eq!(after.gate(gate).unwrap().unwrap().gate.revision, 2);
+    assert_eq!(after.session(sid(1)).unwrap().unwrap(), view);
+}
+
+#[test]
+fn receipt_replay_and_digest_conflict_do_not_advance_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::create(dir.path().join("db")).unwrap();
+    let mut view = start(&store, sid(1));
+    let receipt = input(1).receipt;
+    let replay = decide(&view, Command::Submit(input(1)), &supplied()).unwrap();
+    assert_eq!(replay.replay.unwrap().status, ReceiptStatus::Accepted(1));
+    assert!(store.commit(&replay).is_err());
+    let mut other = input(1);
+    other.parts = vec![Part::Text("different".into())];
+    assert_eq!(
+        decide(&view, Command::Submit(other.clone()), &supplied()),
+        Err(Rejection::Conflict)
+    );
+    // A caller with an incomplete receipt cache still cannot rebind the key.
+    view.receipts.clear();
+    let conflicting = decide(&view, Command::Submit(other), &supplied()).unwrap();
+    assert!(matches!(
+        store.commit(&conflicting),
+        Err(StoreError::ReceiptConflict)
+    ));
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.receipt(sid(1), receipt).unwrap(), replay.replay);
+    assert_eq!(snapshot.records(sid(1), 0).count(), 1);
+    assert_eq!(snapshot.cursor().unwrap(), CommitCursor(2));
+}
+
+fn intent() -> Intent {
+    Intent {
+        call: CallId(Uuid::from_u128(12)),
+        attempt: 1,
+        effect: EffectClass::NonIdempotentWrite,
+        key: None,
+        claim: Some(ResourceClaim::Workspace("/project".into())),
+        policy: ToolPolicy {
+            execution: Execution::Shell,
+            tool: "shell".into(),
+            args_digest: [1; 32],
+            target: "/project".into(),
+            revision: "1".into(),
+            boundary: [2; 32],
+            permitted: true,
+            receiver_guarantee: None,
+        },
+    }
+}
+
+#[test]
+fn a_durable_confirmation_holds_the_claim_across_process_exit_until_resolution() {
+    const PROBE: &str = "MMDB_V8_COMMIT_PROBE";
+    if let Some(root) = std::env::var_os(PROBE) {
+        let store = Store::create(root).unwrap();
+        let mut view = start(&store, sid(1));
+        apply(&store, &mut view, event(Event::Intent(intent())));
+        apply(
+            &store,
+            &mut view,
+            event(Event::Tool {
+                call: intent().call,
+                attempt: 1,
+                completion: Completion::EffectUnknown,
+            }),
+        );
+        apply(
+            &store,
+            &mut view,
+            event(Event::Finish(Outcome::Interrupted, Usage::default())),
+        );
+        // Exit with no drop, close or additional persist after the acknowledgement.
+        std::process::exit(0);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let exit = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_durable_confirmation_holds_the_claim_across_process_exit_until_resolution",
+        ])
+        .env(PROBE, &root)
+        .status()
+        .unwrap();
+    assert!(exit.success());
+    let store = Store::open(&root).unwrap();
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.cursor().unwrap(), CommitCursor(5));
+    let mut actor = snapshot.session(sid(1)).unwrap().unwrap();
+    assert!(actor.active().is_none());
+    let entries: Vec<_> = actor.window.iter().map(|r| &r.entry).collect();
+    assert!(matches!(
+        entries.as_slice(),
+        [
+            Entry::Input { .. },
+            Entry::Intent(_),
+            Entry::Outcome { .. },
+            Entry::Gate {
+                ask: Ask::ConfirmEffect { .. },
+                ..
+            },
+            Entry::TurnEnd {
+                outcome: Outcome::Interrupted,
+                ..
+            }
+        ]
+    ));
+    assert_eq!(
+        actor.receipts[&input(1).receipt].status,
+        ReceiptStatus::Accepted(1)
+    );
+    let gate = supplied().ids.gate.unwrap();
+    assert_eq!(
+        snapshot.gate(gate).unwrap().unwrap().cursor,
+        CommitCursor(4)
+    );
+    let held = snapshot.claims().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].resource, intent().claim.unwrap());
+    let mut second = start(&store, sid(2));
+    let acquire = decide(&second, event(Event::Intent(intent())), &supplied()).unwrap();
+    assert!(matches!(
+        store.commit(&acquire),
+        Err(StoreError::ClaimConflict)
+    ));
+    apply(
+        &store,
+        &mut actor,
+        Command::Resolve(gate, "inspected".into(), Resolution::Absent),
+    );
+    assert_eq!(store.snapshot().claims().count(), 0);
+    apply(&store, &mut second, event(Event::Intent(intent())));
+    assert_eq!(
+        store.snapshot().claims().next().unwrap().unwrap().session,
+        sid(2)
+    );
+    assert_eq!(snapshot.claims().next().unwrap().unwrap().session, sid(1));
 }
