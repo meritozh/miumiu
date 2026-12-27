@@ -98,3 +98,77 @@ fn closing_the_last_channel_joins_the_writer_without_a_drop_commit() {
         CommitCursor(0)
     );
 }
+
+#[tokio::test]
+async fn a_draft_only_commit_reaches_a_watch_resumed_at_the_tip() {
+    use crate::agents::acp::peer::{Prompted, Script};
+    use miumiu_core::entry::ExternalUpdate;
+    use tokio::time::{timeout, Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let release = Arc::new(Notify::new());
+    let (drivers, _) = external::peer(
+        dir.path(),
+        Script::answering([Prompted::Held {
+            chunk: "preview",
+            release: release.clone(),
+        }]),
+    );
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let id = kernel.open(external::expert(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("review", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let mut log = kernel.watch(id, None);
+    let tip = timeout(Duration::from_secs(10), async {
+        loop {
+            let page = log.next().await.unwrap();
+            if page.records.iter().any(|r| {
+                matches!(
+                    r.entry,
+                    Entry::External {
+                        update: ExternalUpdate::Accepted { .. },
+                        ..
+                    }
+                )
+            }) {
+                break page.through;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let mut resumed = kernel.watch(id, Some(tip));
+    let (preview, draft) = timeout(Duration::from_secs(10), resumed.next_with_drafts())
+        .await
+        .expect("draft was invisible at the current log sequence")
+        .unwrap();
+    assert_eq!(preview.previous, Some(tip));
+    assert_eq!(preview.through, tip);
+    assert!(preview.records.is_empty());
+    assert_eq!(
+        draft,
+        Some(Draft {
+            turn: 1,
+            text: "preview".into()
+        })
+    );
+    // Other sessions also advance the global cursor. Their commits cannot
+    // repeat the same preview on this session.
+    kernel.open(chat(dir.path())).await.unwrap();
+    release.notify_one();
+    let (settled, draft) = timeout(Duration::from_secs(10), resumed.next_with_drafts())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.previous, Some(tip));
+    assert_eq!(settled.records.first().unwrap().seq, tip + 1);
+    assert!(draft.is_none());
+    through_turn(&mut log, 1).await;
+    kernel.shutdown().await.unwrap();
+}

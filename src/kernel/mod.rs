@@ -31,7 +31,7 @@ use store::Reader;
 use supervisor::Supervisor;
 use tokio_util::sync::DropGuard;
 use uuid::Uuid;
-pub use watch::{Inbox, InboxPage, Page, Watch};
+pub use watch::{Draft, Inbox, InboxPage, Page, Watch};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -247,6 +247,7 @@ impl Kernel {
         Watch {
             session,
             after: from,
+            last_draft: None,
             reader: self.reader.clone(),
             published: self.writer.published.clone(),
         }
