@@ -9,9 +9,6 @@ interface StubOptions {
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
   settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
-  initialTurns?: Record<string, unknown>[];
-  initialTopics?: Record<string, unknown>[];
-  initialFocusTopicId?: string | null;
   /** The daemon refuses the message before admitting it (e.g. HTTP 503). */
   sendRejected?: boolean;
   /** Sessions listed after the default one. */
@@ -68,10 +65,7 @@ function createNativeStubs(opts: StubOptions) {
     sessionId: string;
     text: string;
     attachments?: unknown[];
-    topicId?: string;
-    replyToItemId?: string;
   }[] = [];
-  const topicPatches: { topicId: string; patch: Record<string, unknown> }[] = [];
   const purgeDigests: string[] = [];
   let waiting = [...(opts.approvals ?? [])];
   const approvalAnswers: { id: string; decision: string }[] = [];
@@ -144,8 +138,6 @@ function createNativeStubs(opts: StubOptions) {
     memories
       .filter((m) => m.state === "active")
       .sort((a, b) => (a.class === b.class ? 0 : a.class === "personal" ? -1 : 1));
-  let topics = [...(opts.initialTopics ?? [])];
-  let focusTopicId = opts.initialFocusTopicId ?? (topics[0]?.topicId as string | undefined) ?? null;
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
@@ -320,25 +312,6 @@ function createNativeStubs(opts: StubOptions) {
           : { sessionId: "sess-1", messageId, status: "idle", text: null, attachments: null },
       );
     }
-    if (method === "GET" && /^\/v1\/sessions\/[^/]+\/topics$/.test(path)) {
-      return JSON.stringify({ sessionId: "sess-1", focusTopicId, topics });
-    }
-    const patchTopicMatch = path.match(/^\/v1\/sessions\/[^/]+\/topics\/([^/]+)$/);
-    if (method === "PATCH" && patchTopicMatch) {
-      const topicId = decodeURIComponent(patchTopicMatch[1]);
-      topicPatches.push({ topicId, patch: body });
-      topics = topics.map((t) => {
-        if (t.topicId !== topicId) return t;
-        const next: Record<string, unknown> = { ...t, revision: Number(t.revision ?? 1) + 1 };
-        if (body.title !== undefined) next.title = body.title;
-        if (body.workspaceRoot !== undefined) next.workspaceRoot = body.workspaceRoot;
-        if (body.projectId !== undefined) next.projectId = body.projectId;
-        if (body.status !== undefined) next.status = body.status;
-        return next;
-      });
-      const updated = topics.find((t) => t.topicId === topicId);
-      return JSON.stringify(updated ?? { topicId });
-    }
     if (method === "GET" && path.startsWith("/v1/workspace/files")) {
       return JSON.stringify({ files: ["README.md"] });
     }
@@ -408,7 +381,7 @@ function createNativeStubs(opts: StubOptions) {
             | undefined;
           return listed?.expired_at_ts
             ? JSON.stringify({ sessionId, turns: [], expiredAtTs: listed.expired_at_ts })
-            : JSON.stringify({ sessionId, turns: opts.initialTurns ?? [] });
+            : JSON.stringify({ sessionId, turns: [] });
         },
         // NSH module stand-ins get the app's arguments as JSON values, so a callback
         // argument arrives as null and cannot be called: live events cannot be pushed here.
@@ -454,8 +427,6 @@ function createNativeStubs(opts: StubOptions) {
           const payload = JSON.parse(payloadJson) as {
             text: string;
             attachments?: unknown[];
-            topicId?: string;
-            replyToItemId?: string;
           };
           sentMessages.push({ sessionId, ...payload });
           if (opts.sendRejected) throw new Error("daemon returned HTTP 503 Service Unavailable");
@@ -466,7 +437,6 @@ function createNativeStubs(opts: StubOptions) {
     getSubmittedSetup: () => submittedSetup,
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
-    getTopicPatches: () => topicPatches,
     getPurgeDigests: () => purgeDigests,
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
@@ -620,120 +590,6 @@ test("a message the daemon refuses before admission stays in the composer", asyn
   await app.waitFor("daemon returned HTTP 503 Service Unavailable");
   expect(stubs.getSentMessages().length).toBe(1);
   await app.waitFor("Keep this draft");
-});
-
-test("displays topic badges, reply-to-topic composer pill, and inspector workspace override", async () => {
-  const topicA = "11111111-1111-4111-8111-111111111111";
-  const topicB = "22222222-2222-4222-8222-222222222222";
-  const { stubs, app } = await openApp({
-    needsSetup: false,
-    initialTopics: [
-      {
-        topicId: topicA,
-        sessionId: "sess-1",
-        revision: 1,
-        title: "Storage Refactor",
-        status: "active",
-        createdAtTs: 100,
-        updatedAtTs: 200,
-      },
-      {
-        topicId: topicB,
-        sessionId: "sess-1",
-        revision: 1,
-        title: "UI Polish",
-        status: "waiting_user",
-        createdAtTs: 150,
-        updatedAtTs: 250,
-      },
-    ],
-    initialFocusTopicId: topicA,
-    initialTurns: [
-      {
-        schemaVersion: 1,
-        sessionId: "sess-1",
-        runId: "run-a",
-        runKind: "chat",
-        topicId: topicA,
-        status: "completed",
-        disposition: "visible",
-        startedAtTs: 100,
-        completedAtTs: 110,
-        items: [
-          {
-            itemId: "item-a-user",
-            sequence: 1,
-            revision: 1,
-            status: "completed",
-            startedAtTs: 100,
-            content: { type: "user_message", text: "Refactor storage layer" },
-          },
-          {
-            itemId: "item-a-assistant",
-            sequence: 2,
-            revision: 1,
-            status: "completed",
-            startedAtTs: 105,
-            content: { type: "assistant_message", text: "Storage plan ready." },
-          },
-        ],
-        artifacts: [],
-      },
-      {
-        schemaVersion: 1,
-        sessionId: "sess-1",
-        runId: "run-b-notice",
-        runKind: "chat",
-        topicId: topicB,
-        status: "completed",
-        disposition: "visible",
-        startedAtTs: 200,
-        completedAtTs: 201,
-        items: [
-          {
-            itemId: "item-b-notice",
-            sequence: 3,
-            revision: 1,
-            status: "completed",
-            startedAtTs: 200,
-            content: { type: "notice", level: "info", text: "Please confirm theme contrast" },
-          },
-        ],
-        artifacts: [],
-      },
-    ],
-  });
-
-  await app.waitFor(`id:turn-topic-badge-run-a`);
-  expect(app.texts()).toContain("Storage Refactor");
-  expect(app.texts()).toContain("UI Polish");
-
-  // Click Reply to topic on the notice card -> populates composer reply pill
-  await app.press("id:reply-notice-item-b-notice");
-  await app.waitFor("id:composer-reply-pill");
-  expect(app.texts()).toContain("Replying to: UI Polish");
-
-  // Submit message -> sends explicit topicId + replyToItemId and clears pill
-  await app.type("id:composer-input", "Use high contrast");
-  await app.press("id:send-btn");
-  await app.waitFor("id:composer-reply-pill", { state: "gone" });
-  expect(stubs.getSentMessages().length).toBe(1);
-  expect(stubs.getSentMessages()[0].topicId).toBe(topicB);
-  expect(stubs.getSentMessages()[0].replyToItemId).toBe("item-b-notice");
-
-  // Open inspector -> filter by Topic A and set workspace override
-  await app.press("id:inspector-toggle-btn");
-  await app.waitFor("id:inspector-topics-section");
-
-  await app.press(`id:inspector-topic-ws-toggle-${topicA}`);
-  await app.waitFor(`id:inspector-topic-ws-input-${topicA}`);
-  await app.type(`id:inspector-topic-ws-input-${topicA}`, "/tmp/topic-a-ws");
-  await app.press(`id:inspector-topic-ws-save-${topicA}`);
-  await app.waitFor(`id:inspector-topic-ws-label-${topicA}`);
-  expect(stubs.getTopicPatches().length).toBe(1);
-  expect(stubs.getTopicPatches()[0].topicId).toBe(topicA);
-  expect(stubs.getTopicPatches()[0].patch.workspaceRoot).toBe("/tmp/topic-a-ws");
-
 });
 
 test("an expired session is marked, shows why it is empty, and takes no message", async () => {

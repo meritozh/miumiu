@@ -20,9 +20,6 @@ import {
   imageDataUrls,
   isStreamingActive,
   openArtifact,
-  replyToTopic,
-  selectedTopicFilterId,
-  selectTopicFilter,
   startEditTurn,
   streamingAttachments,
   streamingElapsedSec,
@@ -33,9 +30,7 @@ import {
   streamingWait,
   submitEditTurn,
   toggleWorkedRun,
-  topicById,
   turns,
-  visibleTurns,
 } from "../store";
 import type {
   ArtifactRef,
@@ -225,34 +220,8 @@ function ImageArtifactCard(props: { artifact: ArtifactRef; testID: string }) {
   );
 }
 
-function TurnTopicBadge(props: { runId: string; topicId: string }) {
-  const label = () => {
-    const t = topicById()[props.topicId];
-    return t?.title || props.topicId;
-  };
-  const active = () => selectedTopicFilterId() === props.topicId;
-  return (
-    <View
-      testID={`turn-topic-badge-${props.runId}`}
-      role="button"
-      accessibilityLabel={t("chat.turn.topicBadgeA11y", { title: label() })}
-      class={`flex-row items-center gap-1 rounded-full border px-2 py-0.5 self-start ${
-        active()
-          ? "border-primary bg-primary/15"
-          : "border-border bg-secondary/70 hover:bg-secondary"
-      }`}
-      onPress={() => selectTopicFilter(props.topicId)}
-    >
-      <Text class="text-[11px] font-medium text-foreground">{label()}</Text>
-    </View>
-  );
-}
-
 function TurnRow(props: { turn: EnrichedTurn }) {
   const user = () => userPromptOf(props.turn);
-  const userItem = () => props.turn.items.find((it) => it.content.type === "user_message");
-  const assistantItem = () =>
-    [...props.turn.items].reverse().find((it) => it.content.type === "assistant_message");
   const assistantText = () => assistantTextOf(props.turn);
   const noticeItems = () =>
     props.turn.items.filter(
@@ -278,10 +247,6 @@ function TurnRow(props: { turn: EnrichedTurn }) {
 
   return (
     <View class="gap-4">
-      <If when={props.turn.topicId}>
-        {(tid) => <TurnTopicBadge runId={props.turn.runId} topicId={tid()} />}
-      </If>
-
       <If when={user().text.length > 0 || user().attachments.length > 0}>
         <View class="items-end gap-1.5">
           <If
@@ -294,22 +259,6 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                   attachments={user().attachments}
                 />
                 <View class="flex-row items-center gap-1 pr-1">
-                  <If when={props.turn.topicId || userItem()}>
-                    <Button
-                      testID={`reply-user-${props.turn.runId}`}
-                      label={t("chat.turn.reply")}
-                      accessibilityLabel={t("chat.turn.replyA11y")}
-                      class="rounded-md px-1.5 py-0.5 hover:bg-secondary"
-                      textClass="text-[11px] text-muted-foreground"
-                      onPress={() =>
-                        replyToTopic(
-                          props.turn.topicId,
-                          userItem()?.itemId,
-                          user().text.slice(0, 32),
-                        )
-                      }
-                    />
-                  </If>
                   <IconButton
                     testID={`edit-turn-${props.turn.runId}`}
                     accessibilityLabel={t("chat.turn.edit")}
@@ -371,22 +320,6 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                 <Text class="text-[13px] leading-[1.45] text-foreground">
                   {notice().content.text}
                 </Text>
-                <View class="flex-row items-center justify-end">
-                  <Button
-                    testID={`reply-notice-${notice().itemId}`}
-                    label={t("chat.turn.replyToTopic")}
-                    accessibilityLabel={t("chat.turn.noticeReplyA11y")}
-                    class="rounded-md border border-border bg-background px-2 py-0.5 hover:bg-secondary"
-                    textClass="text-[11px] font-medium text-foreground"
-                    onPress={() =>
-                      replyToTopic(
-                        props.turn.topicId,
-                        notice().itemId,
-                        notice().content.text.slice(0, 32),
-                      )
-                    }
-                  />
-                </View>
               </View>
             )}
           </Each>
@@ -491,22 +424,6 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             >
               <ForkIcon size={14} />
             </IconButton>
-            <If when={props.turn.topicId || assistantItem()}>
-              <Button
-                testID={`reply-assistant-${props.turn.runId}`}
-                label={t("chat.turn.replyToTopic")}
-                accessibilityLabel={t("chat.turn.replyAssistantA11y")}
-                class="rounded-md px-2 py-0.5 hover:bg-secondary"
-                textClass="text-[11px] text-muted-foreground"
-                onPress={() =>
-                  replyToTopic(
-                    props.turn.topicId,
-                    assistantItem()?.itemId,
-                    assistantText().slice(0, 32),
-                  )
-                }
-              />
-            </If>
           </View>
         </View>
       </If>
@@ -573,26 +490,6 @@ export function MessageList() {
   return (
     <Scroll class="flex-1 bg-background" contentClass="px-8 py-6" scrollbar={true}>
       <View class="w-full max-w-[760px] self-center gap-6">
-        <If when={selectedTopicFilterId()}>
-          {(filterId) => (
-            <View
-              testID="topic-filter-banner"
-              class="flex-row items-center justify-between rounded-xl border border-primary/30 bg-primary/10 px-3.5 py-2"
-            >
-              <Text class="text-[12px] font-medium text-foreground">
-                {t("chat.topicFilter.viewing", { title: topicById()[filterId()]?.title ?? filterId() })}
-              </Text>
-              <Button
-                testID="clear-topic-filter-btn"
-                label={t("chat.topicFilter.showAll")}
-                class="rounded-md border border-border bg-background px-2 py-0.5 hover:bg-secondary"
-                textClass="text-[11px] text-foreground"
-                onPress={() => selectTopicFilter(null)}
-              />
-            </View>
-          )}
-        </If>
-
         <If when={activeSessionExpired()}>
           <View testID="expired-session-placeholder" class="py-20 items-center justify-center gap-2">
             <Text class="text-[16px] font-semibold text-foreground">{t("chat.expired.title")}</Text>
@@ -600,7 +497,7 @@ export function MessageList() {
           </View>
         </If>
 
-        <If when={!activeSessionExpired() && visibleTurns().length === 0 && !isStreamingActive()}>
+        <If when={!activeSessionExpired() && turns().length === 0 && !isStreamingActive()}>
           <View class="py-20 items-center justify-center gap-3">
             <MiuMiuIcon size={56} />
             <Text class="text-[18px] font-semibold text-foreground">{t("chat.empty.title")}</Text>
@@ -618,7 +515,7 @@ export function MessageList() {
         </If>
 
         <If when={!activeSessionExpired()}>
-          <Each of={visibleTurns()} key={(t) => t.runId}>
+          <Each of={turns()} key={(t) => t.runId}>
             {(turn) => <TurnRow turn={turn()} />}
           </Each>
 

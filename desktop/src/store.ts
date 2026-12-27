@@ -27,7 +27,6 @@ import type {
   ChatSessionSummary,
   ChatStreamEvent,
   DistillationState,
-  ComposerReplyTarget,
   ConversationEvent,
   DaemonBootstrap,
   EnrichedTurn,
@@ -51,10 +50,7 @@ import type {
   SettingsSnapshot,
   SetupProviderOption,
   StreamingToolEntry,
-  TopicRecord,
-  TopicUpdatedEvent,
   UpdateSettingsRequest,
-  UpdateTopicRequest,
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
@@ -144,10 +140,6 @@ export const settingsSnapshot = signal<SettingsSnapshot | null>(null);
 
 export const activeSessionId = signal<string | null>(null);
 export const turns = signal<EnrichedTurn[]>([]);
-export const sessionTopics = signal<TopicRecord[]>([]);
-export const focusTopicId = signal<string | null>(null);
-export const selectedTopicFilterId = signal<string | null>(null);
-export const replyTarget = signal<ComposerReplyTarget | null>(null);
 export const imageDataUrls = signal<Record<string, string | null>>({});
 
 // Dedicated streaming signals for fine-grained reactivity during token deltas
@@ -254,30 +246,7 @@ export const activeProject = computed<ProjectRecord | null>(() => {
   return pid ? projects().find((p) => p.id === pid) ?? null : null;
 });
 
-export const topicById = computed<Record<string, TopicRecord>>(() => {
-  const map: Record<string, TopicRecord> = {};
-  for (const t of sessionTopics()) map[t.topicId] = t;
-  return map;
-});
-
-export const activeTopic = computed<TopicRecord | null>(() => {
-  const targetId = replyTarget()?.topicId ?? selectedTopicFilterId() ?? focusTopicId();
-  return targetId ? topicById()[targetId] ?? null : null;
-});
-
-export const visibleTurns = computed<EnrichedTurn[]>(() => {
-  const filterId = selectedTopicFilterId();
-  if (!filterId) return turns();
-  return turns().filter((t) => t.topicId === filterId);
-});
-
 export const activeWorkspaceRoot = computed(() => {
-  const topic = activeTopic();
-  if (topic?.workspaceRoot) return topic.workspaceRoot;
-  if (topic?.projectId) {
-    const topicProject = projects().find((p) => p.id === topic.projectId);
-    if (topicProject?.workspaceRoot) return topicProject.workspaceRoot;
-  }
   return activeProject()?.workspaceRoot || workspaceRoot() || ".";
 });
 export const ungroupedSessions = computed(() => sessions().filter((s) => !s.project_id));
@@ -487,9 +456,6 @@ const sortSessions = (list: ChatSessionSummary[]) =>
 const sortProjects = (list: ProjectRecord[]) =>
   [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
 
-const sortTopics = (list: TopicRecord[]) =>
-  [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
-
 function upsertSorted<T>(
   sig: { update: (fn: (prev: T[]) => T[]) => void },
   item: T,
@@ -535,16 +501,6 @@ function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): v
     sessions.set(sortSessions(listed));
     const sid = activeSessionId();
     if (sid && !listed.some((s) => s.session_id === sid)) void followUnlistedSession(sid);
-  } else if (payload.event === "topic_updated" && payload.value) {
-    const ev = payload.value as TopicUpdatedEvent;
-    if (ev.sessionId === activeSessionId() && ev.topic?.topicId) {
-      upsertSorted(sessionTopics, ev.topic, (t) => t.topicId, sortTopics);
-      if (ev.focusTopicId !== undefined) {
-        focusTopicId.set(ev.focusTopicId);
-      } else if (ev.source) {
-        focusTopicId.set(ev.topic.topicId);
-      }
-    }
   } else if (payload.event === "approval_requested") {
     approvals.update((prev) => approvalRequested(prev, payload.value));
   } else if (payload.event === "approval_resolved") {
@@ -748,23 +704,8 @@ export async function withdrawQueued(queued: QueuedInput): Promise<void> {
   if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
 }
 
-async function loadSessionTopics(sessionId: string): Promise<void> {
-  try {
-    const res = await bridge.listTopics(sessionId);
-    if (activeSessionId() !== sessionId) return;
-    batch(() => {
-      sessionTopics.set(sortTopics(res.topics ?? []));
-      focusTopicId.set(res.focusTopicId ?? null);
-    });
-  } catch {
-    // Keep current view if topic snapshot fails transiently
-  }
-}
-
-/** Topics first: a turn's artifacts resolve against the workspace of the active topic. */
 async function loadSessionView(sessionId: string): Promise<void> {
   const harness = loadSessionHarness(sessionId);
-  await loadSessionTopics(sessionId);
   await loadSessionTurns(sessionId);
   await harness;
 }
@@ -899,10 +840,6 @@ export async function selectSession(sessionId: string): Promise<void> {
     editingText.set("");
     if (changed) {
       turns.set([]);
-      sessionTopics.set([]);
-      focusTopicId.set(null);
-      selectedTopicFilterId.set(null);
-      replyTarget.set(null);
       sessionHarness.set(null);
       harnessDecision.set(null);
     }
@@ -1210,52 +1147,10 @@ async function runStreamingTurn(
   }
 }
 
-export function setReplyTarget(target: ComposerReplyTarget | null): void {
-  replyTarget.set(target);
-}
-
-export function clearReplyTarget(): void {
-  replyTarget.set(null);
-}
-
-export function replyToTopic(
-  topicId?: string | null,
-  replyToItemId?: string | null,
-  fallbackLabel?: string,
-): void {
-  const topic = topicId ? topicById()[topicId] : undefined;
-  const label = topic?.title || fallbackLabel || topicId || null;
-  replyTarget.set({
-    topicId: topicId ?? undefined,
-    replyToItemId: replyToItemId ?? undefined,
-    label,
-  });
-}
-
-export function selectTopicFilter(topicId: string | null): void {
-  selectedTopicFilterId.set(selectedTopicFilterId() === topicId ? null : topicId);
-  if (inspectorOpen()) void refreshWorkspaceFiles();
-}
-
-export function updateTopic(
-  topicId: string,
-  patch: UpdateTopicRequest,
-): Promise<TopicRecord | null> {
-  const sid = activeSessionId();
-  if (!sid) return Promise.resolve(null);
-  return withErrorToast(async () => {
-    const updated = await bridge.updateTopic(sid, topicId, patch);
-    upsertSorted(sessionTopics, updated, (t) => t.topicId, sortTopics);
-    if (inspectorOpen()) await refreshWorkspaceFiles();
-    return updated;
-  });
-}
-
 export async function sendMessage(): Promise<void> {
   const sid = activeSessionId();
   const text = composerText().trim();
   const attachments = pendingAttachments();
-  const target = replyTarget();
   if (!sid || activeSessionExpired() || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
 
   const messageId = crypto.randomUUID();
@@ -1267,35 +1162,23 @@ export async function sendMessage(): Promise<void> {
     () => {
       composerText.set("");
       pendingAttachments.set([]);
-      replyTarget.set(null);
     },
     async () => {
-      const payload: {
-        text: string;
-        attachments: AttachmentRef[];
-        messageId: string;
-        topicId?: string;
-        replyToItemId?: string;
-      } = { text, attachments, messageId };
-      if (target?.topicId) payload.topicId = target.topicId;
-      if (target?.replyToItemId) payload.replyToItemId = target.replyToItemId;
-      await bridge.sendMessage(sid, payload, handleChatStreamEvent);
+      await bridge.sendMessage(sid, { text, attachments, messageId }, handleChatStreamEvent);
     },
-    () => restoreToComposer(text, attachments, target),
+    () => restoreToComposer(text, attachments),
   );
 }
 
 /**
  * Puts a message that did not go out back into the composer, so it is never lost: in place of a
- * blank draft, or after the draft the owner has written since. Its attachments join the draft's,
- * and its reply target applies when the composer has none.
+ * blank draft, or after the draft the owner has written since. Its attachments join the draft's.
  */
-function restoreToComposer(text: string, attachments: AttachmentRef[] = [], target: ComposerReplyTarget | null = null): void {
+function restoreToComposer(text: string, attachments: AttachmentRef[] = []): void {
   const draft = composerText();
   batch(() => {
     composerText.set(draft.trim() === "" ? text : text === "" ? draft : `${draft.trimEnd()}\n\n${text}`);
     attach(attachments);
-    if (!replyTarget()) replyTarget.set(target);
   });
 }
 
@@ -1453,13 +1336,11 @@ export function toggleInspector(): void {
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {
   if (queryOverride !== undefined) workspaceFileQuery.set(queryOverride);
   await withErrorToast(async () => {
-    const topic = activeTopic();
     workspaceFiles.set(
       await bridge.listWorkspaceFiles(
-        topic?.workspaceRoot ? null : activeProject()?.id ?? null,
+        activeProject()?.id ?? null,
         activeSessionId(),
         workspaceFileQuery().trim() || null,
-        topic?.topicId ?? null,
       ),
     );
   });

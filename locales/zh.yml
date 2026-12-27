@@ -185,15 +185,10 @@ chat:
     noModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
     noProvider: "还没有配置模型供应商。在设置中配置一个即可开始聊天。"
     openSettings: "打开设置"
-  topicFilter:
-    viewing: "正在查看话题：%{title}"
-    showAll: "显示全部话题"
   expired:
     title: "会话已过期"
     body: "这个会话已过期，原文已删除；从它提炼的记忆仍然保留。"
   turn:
-    reply: "回复"
-    replyA11y: "回复话题"
     edit: "编辑消息"
     copyMessage: "复制消息"
     cancelEditA11y: "取消编辑"
@@ -201,11 +196,7 @@ chat:
     resubmitA11y: "保存并重新提交"
     copyResponse: "复制回答"
     fork: "分叉对话"
-    replyToTopic: "回复话题"
-    replyAssistantA11y: "回复助手这一轮的话题"
-    noticeReplyA11y: "回复通知"
     previewImage: "预览 %{name}"
-    topicBadgeA11y: "按话题 %{title} 筛选"
   worked:
     for: "用时 %{duration}"
     details: "工作详情"
@@ -226,9 +217,6 @@ chat:
 
 composer:
   expired: "这个会话已过期，不能继续发消息。"
-  replyingTo: "回复：%{label}"
-  referencedMessage: "引用的消息"
-  clearReply: "取消回复话题"
   removeAttachment: "移除 %{name}"
   placeholder: "让 MiuMiu 帮你做点什么"
   attach: "添加附件"
@@ -246,8 +234,6 @@ composer:
 inspector:
   title: "检查器"
   project: "项目：%{name}"
-  topics: "话题"
-  noTopics: "还没有话题。"
   artifacts: "会话产物"
   noArtifacts: "还没有生成文件。"
   reveal: "显示"
@@ -259,26 +245,6 @@ inspector:
   runningTurn: "正在运行这一轮（%{duration}）"
   noActivity: "最近没有工具或命令运行。"
   activityRow: "%{tool}：%{summary}"
-  topic:
-    status:
-      active: "进行中"
-      waiting_user: "等待回复"
-      suspended: "已挂起"
-      resolved: "已解决"
-    focused: "%{status} • 焦点"
-    workspace: "工作区：%{path}"
-    filter: "筛选"
-    showAll: "全部"
-    filterA11y: "筛选话题 %{title}"
-    reply: "回复"
-    replyA11y: "回复话题 %{title}"
-    workspaceButton: "工作区"
-    workspaceA11y: "为 %{title} 设置工作区"
-    resume: "恢复"
-    resumeA11y: "恢复话题 %{title}"
-    suspend: "挂起"
-    suspendA11y: "挂起话题 %{title}"
-    workspacePlaceholder: "/path/to/workspace（留空则清除）"
 
 settings:
   title: "设置"

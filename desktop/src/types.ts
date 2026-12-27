@@ -193,8 +193,6 @@ export interface EnrichedTurn {
   sessionId: string;
   runId: string;
   runKind: string;
-  topicId?: string | null;
-  replyToItemId?: string | null;
   status: ConversationStatus;
   disposition: "visible" | "undone";
   startedAtTs: number;
@@ -203,50 +201,6 @@ export interface EnrichedTurn {
   error?: string | null;
   items: ConversationItemRecord[];
   artifacts: ArtifactRef[];
-}
-
-export type TopicStatus = "active" | "waiting_user" | "suspended" | "resolved";
-
-export interface TopicRecord {
-  topicId: string;
-  sessionId: string;
-  revision: number;
-  title: string;
-  status: TopicStatus;
-  projectId?: string | null;
-  workspaceRoot?: string | null;
-  checkpointPin?: unknown;
-  compactedThroughSeq?: number;
-  lastTurnSeq?: number;
-  createdAtTs: number;
-  updatedAtTs: number;
-}
-
-export interface SessionTopicsResponse {
-  sessionId: string;
-  focusTopicId?: string | null;
-  topics: TopicRecord[];
-}
-
-export interface UpdateTopicRequest {
-  title?: string;
-  projectId?: string | null;
-  workspaceRoot?: string | null;
-  status?: TopicStatus;
-}
-
-export interface TopicUpdatedEvent {
-  sessionId: string;
-  topic: TopicRecord;
-  source?: string | null;
-  focusTopicId?: string | null;
-}
-
-export interface ComposerReplyTarget {
-  topicId?: string;
-  replyToItemId?: string;
-  /** What the reply pill names; `null` when the target has no title or text to show. */
-  label: string | null;
 }
 
 // Memories and purge, as `miumiu-contracts` (`memory.rs`, `session.rs`) serializes them.
@@ -520,7 +474,6 @@ export interface ConversationEvent {
 
 export type DaemonEventPayload =
   | { event: "conversation"; value: ConversationEvent }
-  | { event: "topic_updated"; value: TopicUpdatedEvent }
   | { event: "projects_changed"; value: ProjectRecord[] }
   | { event: "sessions_changed"; value: ChatSessionSummary[] }
   | { event: "approval_requested"; value: ApprovalView }

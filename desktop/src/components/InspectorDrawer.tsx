@@ -1,29 +1,21 @@
-import { type JSX, Scroll, signal, Text, View } from "nsh";
+import { type JSX, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { bridge } from "../bridge";
 import {
   activeProject,
   activeWorkspaceRoot,
-  focusTopicId,
   formatSeconds,
   inspectorOpen,
   isStreamingActive,
   openArtifact,
   refreshWorkspaceFiles,
-  replyToTopic,
   type RunActivityRow,
-  selectedTopicFilterId,
-  selectTopicFilter,
   sessionArtifacts,
   sessionRunActivity,
-  sessionTopics,
   streamingElapsedSec,
-  updateTopic,
   workspaceFileQuery,
   workspaceFiles,
 } from "../store";
-import type { TopicRecord } from "../types";
 import { FileDocIcon } from "./Icons";
 import { accentBlue, Button } from "./ui";
 
@@ -46,150 +38,6 @@ function Section(props: { title: string; class?: string; children?: JSX.Element 
   );
 }
 
-function TopicInspectorCard(props: { topic: TopicRecord }) {
-  const editingWs = signal(false);
-  const wsDraft = signal(props.topic.workspaceRoot ?? "");
-  const isFocus = () => focusTopicId() === props.topic.topicId;
-  const isFiltered = () => selectedTopicFilterId() === props.topic.topicId;
-  const statusLabel = () => t(`inspector.topic.status.${props.topic.status}`);
-
-  const openWsEditor = () => {
-    wsDraft.set(props.topic.workspaceRoot ?? "");
-    editingWs.set(true);
-  };
-
-  const saveWorkspace = async (nextRoot: string | null) => {
-    const trimmed = nextRoot?.trim() || null;
-    const saved = await updateTopic(props.topic.topicId, { workspaceRoot: trimmed });
-    if (saved) editingWs.set(false);
-  };
-
-  const pickWorkspaceFolder = async () => {
-    const picked = await bridge.pickFolder();
-    if (picked) {
-      wsDraft.set(picked);
-      await saveWorkspace(picked);
-    }
-  };
-
-  const resumes = () => props.topic.status === "suspended" || props.topic.status === "resolved";
-
-  return (
-    <View
-      testID={`inspector-topic-card-${props.topic.topicId}`}
-      class={`rounded-lg border px-2.5 py-2 gap-1.5 ${
-        isFiltered()
-          ? "border-primary bg-primary/10"
-          : "border-border bg-background/70"
-      }`}
-    >
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="line-clamp-1 text-[12px] font-medium text-foreground flex-1">
-          {props.topic.title}
-        </Text>
-        <Text
-          testID={
-            isFocus()
-              ? `inspector-topic-focused-${props.topic.topicId}`
-              : `inspector-topic-unfocused-${props.topic.topicId}`
-          }
-          class="text-[10px] text-muted-foreground"
-        >
-          {isFocus() ? t("inspector.topic.focused", { status: statusLabel() }) : statusLabel()}
-        </Text>
-      </View>
-
-      <If when={props.topic.workspaceRoot}>
-        {(ws) => (
-          <Text
-            testID={`inspector-topic-ws-label-${props.topic.topicId}`}
-            class="line-clamp-1 text-[10px] text-muted-foreground"
-          >
-            {t("inspector.topic.workspace", { path: ws() })}
-          </Text>
-        )}
-      </If>
-
-      <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
-        <Button
-          testID={`inspector-topic-filter-${props.topic.topicId}`}
-          label={isFiltered() ? t("inspector.topic.showAll") : t("inspector.topic.filter")}
-          accessibilityLabel={t("inspector.topic.filterA11y", { title: props.topic.title })}
-          class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
-          textClass="text-[10px] text-foreground"
-          onPress={() => selectTopicFilter(props.topic.topicId)}
-        />
-        <Button
-          testID={`inspector-topic-reply-${props.topic.topicId}`}
-          label={t("inspector.topic.reply")}
-          accessibilityLabel={t("inspector.topic.replyA11y", { title: props.topic.title })}
-          class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
-          textClass="text-[10px] text-foreground"
-          onPress={() => replyToTopic(props.topic.topicId, null, props.topic.title)}
-        />
-        <Button
-          testID={`inspector-topic-ws-toggle-${props.topic.topicId}`}
-          label={t("inspector.topic.workspaceButton")}
-          accessibilityLabel={t("inspector.topic.workspaceA11y", { title: props.topic.title })}
-          class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
-          textClass="text-[10px] text-foreground"
-          onPress={() => (editingWs() ? editingWs.set(false) : openWsEditor())}
-        />
-        <Button
-          testID={`inspector-topic-status-${props.topic.topicId}`}
-          label={resumes() ? t("inspector.topic.resume") : t("inspector.topic.suspend")}
-          accessibilityLabel={
-            resumes()
-              ? t("inspector.topic.resumeA11y", { title: props.topic.title })
-              : t("inspector.topic.suspendA11y", { title: props.topic.title })
-          }
-          class="rounded border border-border bg-background px-1.5 py-0.5 hover:bg-secondary"
-          textClass="text-[10px] text-muted-foreground"
-          onPress={() => void updateTopic(props.topic.topicId, { status: resumes() ? "active" : "suspended" })}
-        />
-      </View>
-
-      <If when={editingWs()}>
-        <View class="gap-1.5 pt-1 border-t border-border">
-          <Input
-            testID={`inspector-topic-ws-input-${props.topic.topicId}`}
-            placeholder={t("inspector.topic.workspacePlaceholder")}
-            value={wsDraft()}
-            onChange={(e) => wsDraft.set(e.value)}
-            onSubmit={() => void saveWorkspace(wsDraft())}
-            class="rounded border border-input bg-background px-2 py-1 text-[11px] text-foreground"
-          />
-          <View class="flex-row items-center gap-1">
-            <Button
-              testID={`inspector-topic-ws-save-${props.topic.topicId}`}
-              label={t("common.save")}
-              class="rounded bg-primary px-2 py-0.5"
-              textClass="text-[10px] font-medium text-white"
-              onPress={() => void saveWorkspace(wsDraft())}
-            />
-            <Button
-              testID={`inspector-topic-ws-pick-${props.topic.topicId}`}
-              label={t("common.browse")}
-              class="rounded border border-border bg-background px-2 py-0.5 hover:bg-secondary"
-              textClass="text-[10px] text-foreground"
-              onPress={() => void pickWorkspaceFolder()}
-            />
-            <If when={Boolean(props.topic.workspaceRoot)}>
-              <Button
-                testID={`inspector-topic-ws-clear-${props.topic.topicId}`}
-                label={t("common.clear")}
-                class="rounded border border-border bg-background px-2 py-0.5 hover:bg-secondary"
-                textClass="text-[10px] text-muted-foreground"
-                onPress={() => void saveWorkspace(null)}
-              />
-            </If>
-          </View>
-        </View>
-      </If>
-    </View>
-  );
-}
-
 export function InspectorDrawer() {
   return (
     <If when={inspectorOpen()}>
@@ -206,19 +54,6 @@ export function InspectorDrawer() {
 
         <Scroll class="flex-1 px-3.5 py-3" scrollbar={true}>
           <View class="gap-5">
-            <Section title={t("inspector.topics")}>
-              <View testID="inspector-topics-section" class="gap-1.5">
-                <If
-                  when={sessionTopics().length > 0}
-                  else={<Text class="text-[12px] text-muted-foreground">{t("inspector.noTopics")}</Text>}
-                >
-                  <Each of={sessionTopics()} key={(t) => t.topicId}>
-                    {(topic) => <TopicInspectorCard topic={topic()} />}
-                  </Each>
-                </If>
-              </View>
-            </Section>
-
             <Section title={t("inspector.artifacts")}>
               <If
                 when={sessionArtifacts().length > 0}

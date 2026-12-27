@@ -27,13 +27,10 @@ import type {
   SessionHarnessView,
   SessionPurgePreview,
   SessionPurgeReceipt,
-  SessionTopicsResponse,
   StoppedWaiting,
   SubmitSetupRequest,
-  TopicRecord,
   UpdateSettingsRequest,
   UpdateSettingsResponse,
-  UpdateTopicRequest,
   WithdrawnInput,
 } from "./types";
 
@@ -175,22 +172,6 @@ export const bridge = {
     return api("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/purge`, { digest });
   },
 
-  listTopics(sessionId: string): Promise<SessionTopicsResponse> {
-    return api("GET", `/v1/sessions/${encodeURIComponent(sessionId)}/topics`);
-  },
-
-  updateTopic(
-    sessionId: string,
-    topicId: string,
-    payload: UpdateTopicRequest,
-  ): Promise<TopicRecord> {
-    return api(
-      "PATCH",
-      `/v1/sessions/${encodeURIComponent(sessionId)}/topics/${encodeURIComponent(topicId)}`,
-      payload,
-    );
-  },
-
   async sendMessage(
     sessionId: string,
     payload: {
@@ -199,8 +180,6 @@ export const bridge = {
       /** The id the message is sent with (the daemon makes one up when absent). */
       messageId?: string;
       inputKind?: string;
-      topicId?: string;
-      replyToItemId?: string;
     },
     onEvent: (event: ChatStreamEvent) => void,
   ): Promise<{ requestId: string; replay: boolean }> {
@@ -246,12 +225,10 @@ export const bridge = {
     projectId?: string | null,
     sessionId?: string | null,
     query?: string | null,
-    topicId?: string | null,
   ): Promise<string[]> {
     const params = [
       ["projectId", projectId],
       ["sessionId", sessionId],
-      ["topicId", topicId],
       ["query", query],
     ]
       .filter((entry): entry is [string, string] => Boolean(entry[1]))

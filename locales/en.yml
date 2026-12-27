@@ -185,15 +185,10 @@ chat:
     noModel: "No chat model selected yet. Pick a model below or set a default in Settings."
     noProvider: "No model provider configured yet. Set one up in Settings to start chatting."
     openSettings: "Open Settings"
-  topicFilter:
-    viewing: "Viewing topic: %{title}"
-    showAll: "Show all topics"
   expired:
     title: "Session expired"
     body: "This session expired and its original messages were deleted; the memories distilled from it remain."
   turn:
-    reply: "Reply"
-    replyA11y: "Reply to topic"
     edit: "Edit message"
     copyMessage: "Copy message"
     cancelEditA11y: "Cancel edit"
@@ -201,11 +196,7 @@ chat:
     resubmitA11y: "Save and Resubmit"
     copyResponse: "Copy response"
     fork: "Fork conversation"
-    replyToTopic: "Reply to topic"
-    replyAssistantA11y: "Reply to assistant turn topic"
-    noticeReplyA11y: "Reply to notice"
     previewImage: "Preview %{name}"
-    topicBadgeA11y: "Filter by topic %{title}"
   worked:
     for: "Worked for %{duration}"
     details: "Work details"
@@ -226,9 +217,6 @@ chat:
 
 composer:
   expired: "This session expired, so it can't take new messages."
-  replyingTo: "Replying to: %{label}"
-  referencedMessage: "Referenced message"
-  clearReply: "Clear reply topic"
   removeAttachment: "Remove %{name}"
   placeholder: "Ask MiuMiu to do something"
   attach: "Attach files"
@@ -246,8 +234,6 @@ composer:
 inspector:
   title: "Inspector"
   project: "Project: %{name}"
-  topics: "Topics"
-  noTopics: "No topics yet."
   artifacts: "Session Artifacts"
   noArtifacts: "No files generated yet."
   reveal: "Reveal"
@@ -259,26 +245,6 @@ inspector:
   runningTurn: "Running active turn (%{duration})"
   noActivity: "No recent tool or command runs."
   activityRow: "%{tool}: %{summary}"
-  topic:
-    status:
-      active: "Active"
-      waiting_user: "Needs reply"
-      suspended: "Suspended"
-      resolved: "Resolved"
-    focused: "%{status} • Focus"
-    workspace: "Workspace: %{path}"
-    filter: "Filter"
-    showAll: "All"
-    filterA11y: "Filter topic %{title}"
-    reply: "Reply"
-    replyA11y: "Reply to topic %{title}"
-    workspaceButton: "Workspace"
-    workspaceA11y: "Set workspace for %{title}"
-    resume: "Resume"
-    resumeA11y: "Resume topic %{title}"
-    suspend: "Suspend"
-    suspendA11y: "Suspend topic %{title}"
-    workspacePlaceholder: "/path/to/workspace (empty clears)"
 
 settings:
   title: "Settings"

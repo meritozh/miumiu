@@ -6,7 +6,6 @@ import {
   activeProject,
   activeSessionExpired,
   chatRoute,
-  clearReplyTarget,
   composerText,
   formatReasoningEffort,
   hasConfiguredProvider,
@@ -14,7 +13,6 @@ import {
   pendingAttachments,
   pickAttachments,
   removePendingAttachment,
-  replyTarget,
   selectableModels,
   selectedModelSummary,
   selectedModelSupportsReasoning,
@@ -67,27 +65,6 @@ export function Composer() {
             <Text testID="composer-blocked-reason" class="text-[12px] text-muted-foreground">
               {t("composer.expired")}
             </Text>
-          </If>
-
-          <If when={replyTarget()}>
-            {(target) => (
-              <View
-                testID="composer-reply-pill"
-                class="flex-row items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1.5"
-              >
-                <Text class="line-clamp-1 text-[12px] font-medium text-foreground flex-1">
-                  {t("composer.replyingTo", { label: target().label ?? t("composer.referencedMessage") })}
-                </Text>
-                <IconButton
-                  testID="composer-reply-clear-btn"
-                  accessibilityLabel={t("composer.clearReply")}
-                  class="p-0.5 rounded hover:bg-background"
-                  onPress={() => clearReplyTarget()}
-                >
-                  <CloseIcon size={12} />
-                </IconButton>
-              </View>
-            )}
           </If>
 
           <If when={pendingAttachments().length > 0}>
