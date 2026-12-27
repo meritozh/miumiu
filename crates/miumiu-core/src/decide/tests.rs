@@ -1,0 +1,495 @@
+use super::*;
+use crate::EffectClass;
+use serde_json::json;
+use uuid::Uuid;
+
+fn env() -> Supplied {
+    Supplied {
+        now_ms: 42,
+        ids: Ids {
+            gate: Some(GateId(Uuid::from_u128(10))),
+            child: Some(SessionId(Uuid::from_u128(20))),
+            effect: None,
+        },
+    }
+}
+
+fn input(id: u128, when_busy: WhenBusy) -> Submission {
+    Submission {
+        receipt: ReceiptId(Uuid::from_u128(id)),
+        author: Author::Owner,
+        parts: vec![Part::Text(format!("input {id}"))],
+        reply_to: None,
+        when_busy,
+        budget: Budget::default(),
+    }
+}
+
+fn commit(view: &mut SessionView, cmd: Command) {
+    let change = decide(view, cmd, &env()).unwrap();
+    view.apply(change).unwrap();
+}
+
+fn started() -> SessionView {
+    let mut view = SessionView::new(test_head().record().clone());
+    commit(&mut view, Command::Submit(input(1, WhenBusy::Reject)));
+    view
+}
+
+fn event(event: Event) -> Command {
+    Command::Observed(Observation { turn: 1, event })
+}
+fn finish(outcome: Outcome) -> Command {
+    event(Event::Finish(outcome, Usage::default()))
+}
+fn reserve() -> Command {
+    event(Event::ReserveModel { metered: true })
+}
+fn call(id: u128) -> CallId {
+    CallId(Uuid::from_u128(id))
+}
+
+fn propose(view: &mut SessionView, ids: &[u128]) {
+    commit(view, reserve());
+    let items = ids
+        .iter()
+        .map(|&id| ModelItem::ToolCall {
+            call: call(id),
+            id: id.to_string(),
+            call_id: None,
+            name: "a".into(),
+            arguments: json!({"id":id}),
+        })
+        .collect();
+    commit(
+        view,
+        event(Event::Model {
+            id: None,
+            items,
+            usage: Usage::default(),
+        }),
+    );
+}
+
+fn intent(id: u128) -> Intent {
+    Intent {
+        call: call(id),
+        attempt: 1,
+        effect: EffectClass::NonIdempotentWrite,
+        key: None,
+        claim: Some(ResourceClaim::Workspace("/project".into())),
+        policy: ToolPolicy {
+            execution: Execution::Shell,
+            tool: "a".into(),
+            args_digest: args_digest(&json!({"id":id})),
+            target: "/project".into(),
+            revision: "rev".into(),
+            boundary: [0; 32],
+            permitted: true,
+            receiver_guarantee: None,
+        },
+    }
+}
+
+fn tool(id: u128, completion: Completion) -> Command {
+    event(Event::Tool {
+        call: call(id),
+        attempt: 1,
+        completion,
+    })
+}
+
+#[test]
+fn decisions_have_no_side_effect_and_stale_commits_cannot_advance_the_view() {
+    let head = test_head();
+    let open = ChangeSet::open(&head);
+    assert_eq!(open.head.as_ref(), Some(head.record()));
+    assert_eq!(open.blobs.len(), 3);
+    let mut view = SessionView::new(open.head.unwrap());
+    let cmd = || Command::Submit(input(1, WhenBusy::Reject));
+    let change = decide(&view, cmd(), &env()).unwrap();
+    assert_eq!(decide(&view, cmd(), &env()).unwrap(), change);
+    assert!(view.window.is_empty() && view.active().is_none());
+    view.apply(change.clone()).unwrap();
+    assert_eq!(view.apply(change), Err(Rejection::Stale));
+    assert_eq!((view.state.seq, view.window[0].at_ms), (1, 42));
+    let replay = decide(&view, cmd(), &env()).unwrap();
+    assert_eq!(replay.replay.unwrap().status, ReceiptStatus::Accepted(1));
+    let saved = view.clone();
+    view.apply(replay).unwrap();
+    assert_eq!(view, saved);
+}
+
+#[test]
+fn receipt_identity_includes_frozen_media_anchor_mode_and_expert_and_honors_tombstones() {
+    let mut view = started();
+    let sub = input(1, WhenBusy::Reject);
+    let mut changed = sub.clone();
+    changed.parts.push(Part::Media {
+        mime: "image/png".into(),
+        blob: BlobRef::of(b"x"),
+    });
+    assert_eq!(
+        decide(&view, Command::Submit(changed.clone()), &env()),
+        Err(Rejection::Conflict)
+    );
+    let digest = changed.digest(&view.head.spec);
+    changed.parts[1] = Part::Media {
+        mime: "image/png".into(),
+        blob: BlobRef::of(b"y"),
+    };
+    assert_ne!(digest, changed.digest(&view.head.spec));
+    changed = sub.clone();
+    changed.reply_to = Some(1);
+    assert_eq!(
+        decide(&view, Command::Submit(changed), &env()),
+        Err(Rejection::Conflict)
+    );
+    let mut spec = view.head.spec.clone();
+    spec.mode_ceiling.interaction = crate::permission::InteractionMode::Plan;
+    assert_ne!(sub.digest(&spec), sub.digest(&view.head.spec));
+    spec = view.head.spec.clone();
+    spec.agent = AgentRef::External {
+        profile: "other".into(),
+    };
+    assert_ne!(sub.digest(&spec), sub.digest(&view.head.spec));
+    view.receipts.get_mut(&sub.receipt).unwrap().status = ReceiptStatus::Tombstone;
+    assert_eq!(
+        decide(&view, Command::Submit(sub), &env()),
+        Err(Rejection::Gone)
+    );
+}
+
+#[test]
+fn steers_are_consumed_in_order_without_starting_or_losing_followups() {
+    let mut view = started();
+    assert_eq!(
+        decide(&view, Command::Submit(input(2, WhenBusy::Reject)), &env()),
+        Err(Rejection::Busy)
+    );
+    for (id, when) in [
+        (2, WhenBusy::Queue),
+        (3, WhenBusy::Steer),
+        (4, WhenBusy::Queue),
+        (5, WhenBusy::Steer),
+    ] {
+        commit(&mut view, Command::Submit(input(id, when)));
+    }
+    let fourth = input(4, WhenBusy::Queue);
+    commit(&mut view, Command::Withdraw(fourth.receipt));
+    assert_eq!(
+        decide(&view, Command::Submit(fourth), &env())
+            .unwrap()
+            .replay
+            .unwrap()
+            .status,
+        ReceiptStatus::Withdrawn
+    );
+    commit(&mut view, Command::Consume);
+    commit(&mut view, Command::Consume);
+    assert_eq!(
+        decide(&view, Command::Consume, &env()),
+        Err(Rejection::NotPending)
+    );
+    commit(&mut view, finish(Outcome::Completed));
+    commit(&mut view, Command::Consume);
+    let inputs: Vec<_> = view
+        .window
+        .iter()
+        .filter_map(|r| match r.entry {
+            Entry::Input { receipt, .. } => Some((r.turn, receipt.0.as_u128())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inputs, [(1, 1), (1, 3), (1, 5), (2, 2)]);
+    assert_eq!(
+        decide(&view, event(Event::Draft("late".into())), &env()),
+        Err(Rejection::Stale)
+    );
+}
+
+#[test]
+fn gate_cas_accepts_one_compatible_answer_and_denial_blocks_dispatch() {
+    let mut view = started();
+    propose(&mut view, &[1]);
+    let id = env().ids.gate.unwrap();
+    commit(
+        &mut view,
+        event(Event::Gate(Ask::Approval {
+            call: call(1),
+            description: "command".into(),
+            subject: None,
+        })),
+    );
+    assert_eq!(
+        decide(&view, event(Event::Intent(intent(1))), &env()),
+        Err(Rejection::Denied)
+    );
+    assert_eq!(
+        decide(&view, Command::Answer(id, 2, Answer::Accept), &env()),
+        Err(Rejection::StaleGate)
+    );
+    for bad in [
+        Answer::AcceptForSession,
+        Answer::Text("x".into()),
+        Answer::Interrupted,
+    ] {
+        assert_eq!(
+            decide(&view, Command::Answer(id, 1, bad), &env()),
+            Err(Rejection::InvalidAnswer)
+        );
+    }
+    let loser = decide(&view, Command::Answer(id, 1, Answer::Accept), &env()).unwrap();
+    commit(&mut view, Command::Answer(id, 1, Answer::Decline));
+    assert_eq!(view.apply(loser), Err(Rejection::Stale));
+    assert_eq!(
+        decide(&view, Command::Answer(id, 1, Answer::Accept), &env()),
+        Err(Rejection::StaleGate)
+    );
+    assert_eq!(
+        decide(&view, event(Event::Intent(intent(1))), &env()),
+        Err(Rejection::Denied)
+    );
+    assert_eq!(view.gates[&id].answer, Some(Answer::Decline));
+}
+
+#[test]
+fn stop_rejects_late_drafts_and_closes_approval_and_unstarted_calls_with_the_turn() {
+    let mut view = started();
+    propose(&mut view, &[1]);
+    commit(
+        &mut view,
+        event(Event::Gate(Ask::Approval {
+            call: call(1),
+            description: "change".into(),
+            subject: Some([0; 32]),
+        })),
+    );
+    commit(&mut view, Command::Stop);
+    assert_eq!(
+        decide(&view, event(Event::Draft("late".into())), &env()),
+        Err(Rejection::NotRunning)
+    );
+    assert_eq!(
+        decide(&view, finish(Outcome::Completed), &env()),
+        Err(Rejection::NotRunning)
+    );
+    let end = decide(&view, finish(Outcome::Cancelled), &env()).unwrap();
+    assert!(matches!(
+        &end.entries[..],
+        [
+            Record {
+                entry: Entry::Outcome {
+                    result: ToolResult::Interrupted,
+                    ..
+                },
+                ..
+            },
+            Record {
+                entry: Entry::Verdict {
+                    answer: Answer::Interrupted,
+                    by: Actor::Kernel,
+                    ..
+                },
+                ..
+            },
+            Record {
+                entry: Entry::TurnEnd {
+                    outcome: Outcome::Cancelled,
+                    ..
+                },
+                ..
+            },
+        ]
+    ));
+    assert!(end.entries.iter().all(|r| r.entry.requires_sync()));
+    view.apply(end).unwrap();
+    assert!(view.active().is_none());
+}
+
+#[test]
+fn ordered_outcomes_require_committed_matching_intents_and_block_the_next_generation() {
+    let mut view = started();
+    propose(&mut view, &[1, 2]);
+    assert_eq!(
+        decide(&view, tool(1, Completion::Ok("premature".into())), &env()),
+        Err(Rejection::CallMismatch)
+    );
+    let mut wrong = intent(1);
+    wrong.policy.args_digest = [1; 32];
+    assert_eq!(
+        decide(&view, event(Event::Intent(wrong)), &env()),
+        Err(Rejection::CallMismatch)
+    );
+    for id in [1, 2] {
+        commit(&mut view, event(Event::Intent(intent(id))));
+    }
+    assert_eq!(
+        decide(&view, tool(2, Completion::Ok("early".into())), &env()),
+        Err(Rejection::CallMismatch)
+    );
+    let text = "漢".repeat(4096);
+    let first = decide(&view, tool(1, Completion::Err(text.clone())), &env()).unwrap();
+    assert_eq!(first.blobs[&BlobRef::of(text.as_bytes())], text.as_bytes());
+    assert!(!serde_json::to_string(&first.entries)
+        .unwrap()
+        .contains(&text));
+    view.apply(first).unwrap();
+    assert_eq!(decide(&view, reserve(), &env()), Err(Rejection::Busy));
+    assert_eq!(
+        decide(&view, finish(Outcome::Interrupted), &env()),
+        Err(Rejection::Busy)
+    );
+    commit(&mut view, tool(2, Completion::Ok("ok".into())));
+    commit(&mut view, reserve());
+    assert_eq!(decide(&view, reserve(), &env()), Err(Rejection::Busy));
+}
+
+#[test]
+fn uncertain_effect_and_gate_are_atomic_and_require_evidence_even_after_turn_end() {
+    let mut view = started();
+    propose(&mut view, &[1]);
+    let key = EffectKey(Uuid::from_u128(100));
+    let mut supplied = env();
+    supplied.ids.effect = Some(key);
+    let start = decide(&view, event(Event::Intent(intent(1))), &supplied).unwrap();
+    assert!(matches!(&start.entries[0].entry, Entry::Intent(i) if i.key == Some(key)));
+    view.apply(start).unwrap();
+    supplied.ids.gate = None;
+    assert_eq!(
+        decide(&view, tool(1, Completion::EffectUnknown), &supplied),
+        Err(Rejection::MissingId)
+    );
+    let uncertain = decide(&view, tool(1, Completion::EffectUnknown), &env()).unwrap();
+    assert_eq!(uncertain.entries.len(), 2);
+    view.apply(uncertain).unwrap();
+    commit(&mut view, finish(Outcome::Interrupted));
+    let gate = env().ids.gate.unwrap();
+    assert!(view.turn.as_ref().unwrap().claims.is_empty());
+    assert!(
+        matches!(&view.gates[&gate].ask, Ask::ConfirmEffect {claim,..} if Some(claim) == intent(1).claim.as_ref())
+    );
+    commit(&mut view, Command::Submit(input(2, WhenBusy::Queue)));
+    assert_eq!(view.active().unwrap().id, 2);
+    assert_eq!(
+        decide(
+            &view,
+            Command::Resolve(gate, String::new(), Resolution::Applied),
+            &env()
+        ),
+        Err(Rejection::InvalidAnswer)
+    );
+    commit(
+        &mut view,
+        Command::Resolve(gate, "inspected".into(), Resolution::AbandonedWithRisk),
+    );
+    assert_eq!(
+        decide(
+            &view,
+            Command::Resolve(gate, "again".into(), Resolution::Absent),
+            &env()
+        ),
+        Err(Rejection::StaleGate)
+    );
+    assert!(matches!(
+        view.gates[&gate].answer,
+        Some(Answer::Resolved {
+            resolution: Resolution::AbandonedWithRisk,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn child_brief_is_stored_before_only_the_expected_child_can_complete() {
+    let mut view = started();
+    propose(&mut view, &[1]);
+    commit(&mut view, event(Event::Intent(intent(1))));
+    let child = decide(
+        &view,
+        event(Event::Child {
+            call: call(1),
+            brief: "task".into(),
+        }),
+        &env(),
+    )
+    .unwrap();
+    assert_eq!(child.blobs[&BlobRef::of(b"task")], b"task");
+    view.apply(child).unwrap();
+    let end = |session| {
+        event(Event::ChildEnd {
+            call: call(1),
+            session,
+            outcome: Outcome::Completed,
+            summary: "done".into(),
+            artifacts: vec![],
+        })
+    };
+    assert_eq!(
+        decide(&view, end(view.head.spec.id), &env()),
+        Err(Rejection::CallMismatch)
+    );
+    commit(&mut view, end(env().ids.child.unwrap()));
+    assert!(view.active().unwrap().pending.is_empty());
+}
+
+#[test]
+fn uncertain_writes_block_only_overlapping_claims_until_review() {
+    let mut view = started();
+    commit(
+        &mut view,
+        event(Event::Gate(Ask::ConfirmEffect {
+            call: call(9),
+            claim: ResourceClaim::Workspace("/project/sub".into()),
+        })),
+    );
+    propose(&mut view, &[1]);
+    for claim in [
+        None,
+        Some(ResourceClaim::Workspace("/project".into())),
+        Some(ResourceClaim::Workspace("/project/sub/file".into())),
+    ] {
+        let mut write = intent(1);
+        write.claim = claim;
+        assert_eq!(
+            decide(&view, event(Event::Intent(write)), &env()),
+            Err(Rejection::Denied)
+        );
+    }
+    let mut sibling = intent(1);
+    sibling.claim = Some(ResourceClaim::Workspace("/project/sub-other".into()));
+    assert!(decide(&view, event(Event::Intent(sibling)), &env()).is_ok());
+    commit(
+        &mut view,
+        Command::Resolve(
+            env().ids.gate.unwrap(),
+            "verified".into(),
+            Resolution::Applied,
+        ),
+    );
+    commit(&mut view, event(Event::Intent(intent(1))));
+}
+
+#[test]
+fn a_generation_must_reserve_budget_and_an_acp_dispatch_needs_a_key() {
+    let mut view = SessionView::new(test_head().record().clone());
+    let mut sub = input(1, WhenBusy::Queue);
+    sub.budget.calls = Some(1);
+    commit(&mut view, Command::Submit(sub));
+    propose(&mut view, &[]);
+    assert_eq!(decide(&view, reserve(), &env()), Err(Rejection::Exhausted));
+    let mut acp = intent(1);
+    acp.policy.execution = Execution::AcpWritable;
+    let mut external = started();
+    external.head.spec.agent = AgentRef::External {
+        profile: "peer".into(),
+    };
+    assert_eq!(
+        decide(&external, event(Event::Intent(acp.clone())), &env()),
+        Err(Rejection::MissingId)
+    );
+    let mut supplied = env();
+    supplied.ids.effect = Some(EffectKey(Uuid::from_u128(101)));
+    let change = decide(&external, event(Event::Intent(acp)), &supplied).unwrap();
+    assert!(matches!(&change.entries[0].entry, Entry::Intent(i) if i.key == supplied.ids.effect));
+}

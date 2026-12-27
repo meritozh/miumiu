@@ -1,0 +1,443 @@
+//! One pure decision per actor command. A ChangeSet contains only the
+//! affected rows and append, never a copy of the log. The actor applies it
+//! after the store acknowledges the expected revision (including for
+//! queue, stop and draft changes which do not advance the log).
+use crate::{budget::Budget, entry::*, render::Compaction, session::*};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+mod calls;
+pub use calls::args_digest;
+mod gates;
+mod inputs;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhenBusy {
+    Queue,
+    Steer,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Submission {
+    pub receipt: ReceiptId,
+    pub author: Author,
+    pub parts: Vec<Part>,
+    pub reply_to: Option<Seq>,
+    pub when_busy: WhenBusy,
+    pub budget: Budget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiptStatus {
+    Pending,
+    Accepted(Seq),
+    Withdrawn,
+    Tombstone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub digest: Digest,
+    pub status: ReceiptStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateRecord {
+    pub turn: Turn,
+    pub revision: GateRevision,
+    pub ask: Ask,
+    pub answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnState {
+    Running,
+    Stopping,
+    Ended(Outcome),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingCall {
+    Proposed {
+        call: CallId,
+        tool: String,
+        args_digest: Digest,
+    },
+    InFlight(Intent),
+    Child {
+        call: CallId,
+        session: SessionId,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRecord {
+    pub id: Turn,
+    pub state: TurnState,
+    pub restarts: u32,
+    pub budget: Budget,
+    pub claims: BTreeSet<ResourceClaim>,
+    pub draft: String,
+    pub step: u32,
+    pub generating: bool,
+    pub pending: VecDeque<PendingCall>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionState {
+    pub version: u64,
+    pub seq: Seq,
+    pub last_turn: Turn,
+    pub queue: VecDeque<Submission>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionView {
+    pub head: HeadRecord,
+    pub state: SessionState,
+    pub turn: Option<TurnRecord>,
+    pub receipts: BTreeMap<ReceiptId, Receipt>,
+    pub gates: BTreeMap<GateId, GateRecord>,
+    pub window: Vec<Record>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ids {
+    pub gate: Option<GateId>,
+    pub child: Option<SessionId>,
+    pub effect: Option<EffectKey>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Supplied {
+    pub now_ms: u64,
+    pub ids: Ids,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Submit(Submission),
+    Withdraw(ReceiptId),
+    /// Consume the earliest steer at a safe point, or start the oldest
+    /// waiting input when idle.
+    Consume,
+    Stop,
+    Answer(GateId, GateRevision, Answer),
+    Resolve(GateId, String, Resolution),
+    Observed(Observation),
+}
+
+/// Turn identity fences late worker reports after cancellation.
+#[derive(Debug)]
+pub struct Observation {
+    pub turn: Turn,
+    pub event: Event,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Context(ContextKind, String),
+    Draft(String),
+    Gate(Ask),
+    ReserveModel {
+        metered: bool,
+    },
+    Model {
+        id: Option<String>,
+        items: Vec<ModelItem>,
+        usage: Usage,
+    },
+    Intent(Intent),
+    Tool {
+        call: CallId,
+        attempt: AttemptNo,
+        completion: Completion,
+    },
+    Child {
+        call: CallId,
+        brief: String,
+    },
+    ChildEnd {
+        call: CallId,
+        session: SessionId,
+        outcome: Outcome,
+        summary: String,
+        artifacts: Vec<BlobRef>,
+    },
+    Compact(Compaction),
+    Finish(Outcome, Usage),
+}
+
+#[derive(Debug)]
+pub enum Completion {
+    Ok(String),
+    Err(String),
+    Interrupted,
+    EffectUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeSet {
+    pub session: SessionId,
+    /// None inserts a new session. Other writes compare this atomically.
+    pub expected_version: Option<u64>,
+    pub head: Option<HeadRecord>,
+    pub state: SessionState,
+    pub turn: Option<TurnRecord>,
+    pub entries: Vec<Record>,
+    pub receipts: BTreeMap<ReceiptId, Receipt>,
+    pub gates: BTreeMap<GateId, GateRecord>,
+    pub blobs: BTreeMap<BlobRef, Vec<u8>>,
+    /// Return this receipt directly, without committing or broadcasting.
+    pub replay: Option<Receipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Rejection {
+    #[error("session revision or turn changed")]
+    Stale,
+    #[error("receipt already binds a different submission")]
+    Conflict,
+    #[error("receipt was purged")]
+    Gone,
+    #[error("invalid input or anchor")]
+    InvalidInput,
+    #[error("no pending input")]
+    NotPending,
+    #[error("session is busy")]
+    Busy,
+    #[error("turn is not running")]
+    NotRunning,
+    #[error("stale or closed gate")]
+    StaleGate,
+    #[error("answer does not satisfy this gate")]
+    InvalidAnswer,
+    #[error("a fresh id is required")]
+    MissingId,
+    #[error("tool or child does not match the pending call")]
+    CallMismatch,
+    #[error("dispatch was not authorized")]
+    Denied,
+    #[error("budget exhausted or unmetered")]
+    Exhausted,
+    #[error("stale or nonshrinking compaction")]
+    InvalidCompaction,
+    #[error("sequence exhausted")]
+    Overflow,
+}
+
+impl SessionView {
+    pub fn new(head: HeadRecord) -> Self {
+        Self {
+            head,
+            state: SessionState::default(),
+            turn: None,
+            receipts: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            window: Vec::new(),
+        }
+    }
+
+    pub fn active(&self) -> Option<&TurnRecord> {
+        self.turn
+            .as_ref()
+            .filter(|t| !matches!(t.state, TurnState::Ended(_)))
+    }
+
+    pub fn apply(&mut self, change: ChangeSet) -> Result<(), Rejection> {
+        if change.session != self.head.spec.id
+            || change.expected_version != Some(self.state.version)
+        {
+            return Err(Rejection::Stale);
+        }
+        if change.replay.is_some() {
+            return Ok(());
+        }
+        self.state = change.state;
+        self.turn = change.turn;
+        self.receipts.extend(change.receipts);
+        self.gates.extend(change.gates);
+        self.window.extend(change.entries);
+        Ok(())
+    }
+}
+
+impl ChangeSet {
+    pub fn open(head: &SessionHead) -> Self {
+        Self {
+            session: head.spec().id,
+            expected_version: None,
+            head: Some(head.record().clone()),
+            state: SessionState::default(),
+            turn: None,
+            entries: vec![],
+            receipts: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            blobs: head.blobs().into_iter().collect(),
+            replay: None,
+        }
+    }
+
+    fn pending(view: &SessionView) -> Self {
+        Self {
+            session: view.head.spec.id,
+            expected_version: Some(view.state.version),
+            head: None,
+            state: view.state.clone(),
+            turn: view.turn.clone(),
+            entries: vec![],
+            receipts: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            blobs: BTreeMap::new(),
+            replay: None,
+        }
+    }
+}
+
+pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<ChangeSet, Rejection> {
+    let mut decision = Decision {
+        view,
+        env,
+        change: ChangeSet::pending(view),
+    };
+    match cmd {
+        Command::Submit(input) => decision.submit(input)?,
+        Command::Withdraw(id) => decision.withdraw(id)?,
+        Command::Consume => decision.consume()?,
+        Command::Stop => decision.stop()?,
+        Command::Answer(id, revision, answer) => decision.answer(id, revision, answer)?,
+        Command::Resolve(id, evidence, resolution) => decision.resolve(id, evidence, resolution)?,
+        Command::Observed(obs) => decision.observe(obs)?,
+    }
+    if decision.change.replay.is_none() {
+        decision.change.state.version = view
+            .state
+            .version
+            .checked_add(1)
+            .ok_or(Rejection::Overflow)?;
+    }
+    Ok(decision.change)
+}
+
+struct Decision<'a> {
+    view: &'a SessionView,
+    env: &'a Supplied,
+    change: ChangeSet,
+}
+
+impl Decision<'_> {
+    fn append(&mut self, turn: Turn, entry: Entry) -> Result<(), Rejection> {
+        let seq = self
+            .change
+            .state
+            .seq
+            .checked_add(1)
+            .ok_or(Rejection::Overflow)?;
+        self.change.state.seq = seq;
+        self.change.entries.push(Record {
+            seq,
+            turn,
+            at_ms: self.env.now_ms,
+            entry,
+        });
+        Ok(())
+    }
+
+    fn turn(&mut self) -> Result<&mut TurnRecord, Rejection> {
+        self.change
+            .turn
+            .as_mut()
+            .filter(|t| !matches!(t.state, TurnState::Ended(_)))
+            .ok_or(Rejection::NotRunning)
+    }
+
+    fn stop(&mut self) -> Result<(), Rejection> {
+        self.turn()?.state = TurnState::Stopping;
+        Ok(())
+    }
+
+    fn observe(&mut self, obs: Observation) -> Result<(), Rejection> {
+        let turn = self.turn()?;
+        if turn.id != obs.turn {
+            return Err(Rejection::Stale);
+        }
+        if turn.state == TurnState::Stopping
+            && !matches!(
+                obs.event,
+                Event::Tool { .. } | Event::ChildEnd { .. } | Event::Finish(..)
+            )
+        {
+            return Err(Rejection::NotRunning);
+        }
+        match obs.event {
+            Event::Context(kind, text) => {
+                self.ready()?;
+                self.append(obs.turn, Entry::Context { kind, text })
+            }
+            Event::Draft(text) => {
+                turn.draft = text;
+                Ok(())
+            }
+            Event::Gate(ask) => self.open_gate(ask),
+            Event::ReserveModel { metered } => self.reserve_model(metered),
+            Event::Model { id, items, usage } => self.model(id, items, usage),
+            Event::Intent(intent) => self.intent(intent),
+            Event::Tool {
+                call,
+                attempt,
+                completion,
+            } => self.complete(call, attempt, completion),
+            Event::Child { call, brief } => self.child(call, brief),
+            Event::ChildEnd {
+                call,
+                session,
+                outcome,
+                summary,
+                artifacts,
+            } => self.child_end(call, session, outcome, summary, artifacts),
+            Event::Compact(proposal) => {
+                self.ready()?;
+                let entry = proposal
+                    .checked(&self.view.head.spec, &self.view.window)
+                    .ok_or(Rejection::InvalidCompaction)?;
+                self.append(obs.turn, entry)
+            }
+            Event::Finish(outcome, usage) => self.finish(outcome, usage),
+        }
+    }
+
+    fn ready(&self) -> Result<(), Rejection> {
+        let turn = self.view.active().ok_or(Rejection::NotRunning)?;
+        if turn.state != TurnState::Running
+            || turn.generating
+            || !turn.pending.is_empty()
+            || self.waiting()
+        {
+            return Err(Rejection::Busy);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, outcome: Outcome, usage: Usage) -> Result<(), Rejection> {
+        let turn = self.turn()?;
+        if turn.state == TurnState::Stopping && outcome == Outcome::Completed {
+            return Err(Rejection::NotRunning);
+        }
+        if outcome == Outcome::Completed {
+            self.ready()?;
+        }
+        self.close_unstarted()?;
+        self.close_gates()?;
+        let turn = self.turn()?;
+        turn.state = TurnState::Ended(outcome.clone());
+        turn.claims.clear();
+        turn.generating = false;
+        turn.draft.clear();
+        let id = turn.id;
+        self.append(id, Entry::TurnEnd { outcome, usage })
+    }
+}
+
+#[cfg(test)]
+mod tests;

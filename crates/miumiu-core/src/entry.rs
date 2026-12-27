@@ -86,6 +86,19 @@ pub enum ResourceClaim {
     Unknown,
 }
 
+impl ResourceClaim {
+    /// Workspace paths have already been resolved by the host. External
+    /// targets are canonical resource keys, not path prefixes.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => true,
+            (Self::Workspace(a), Self::Workspace(b)) => a.starts_with(b) || b.starts_with(a),
+            (Self::External(a), Self::External(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Execution {
     Builtin,

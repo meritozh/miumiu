@@ -18,3 +18,4 @@ pub mod session;
 pub mod render;
 pub mod budget;
 pub mod brief;
+pub mod decide;
