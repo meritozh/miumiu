@@ -9,11 +9,11 @@ use acp_core::{
 };
 use anyhow::{bail, Context, Result};
 use std::{future::Future, time::Duration};
-use tokio::sync::mpsc;
+mod inbox;
+pub(super) use inbox::{Inbox, LostUpdate};
 
 const SETUP_LIMIT: Duration = Duration::from_secs(30);
 pub(super) type Connection = ConnectionTo<Agent>;
-pub(super) type Inbox = mpsc::UnboundedReceiver<Inbound>;
 
 pub(super) enum Inbound {
     Update(v2::UpdateSessionNotification),
@@ -36,7 +36,7 @@ pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
     agent: impl ConnectTo<Client>,
     run: impl FnOnce(Connection, Inbox) -> F + Send,
 ) -> Result<T> {
-    let (send, inbox) = mpsc::unbounded_channel();
+    let (send, inbox) = inbox::channel();
     let updates = send.clone();
     let (client_end, agent_end) = acp::Channel::duplex();
     let client = Client
@@ -44,21 +44,23 @@ pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
         .name("miumiu")
         .on_receive_notification(
             async move |update: v2::UpdateSessionNotification, _: Connection| {
-                let _ = updates.send(Inbound::Update(update));
+                updates.send(Inbound::Update(update));
                 Ok(())
             },
             acp::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: v2::RequestPermissionRequest, responder: Responder, _: Connection| {
-                if let Err(error) = send.send(Inbound::Permission(request, responder)) {
-                    error.0.before_prompt();
-                }
+            async move |request: v2::RequestPermissionRequest,
+                        responder: Responder,
+                        _: Connection| {
+                send.send(Inbound::Permission(request, responder));
                 Ok(())
             },
             acp::on_receive_request!(),
         )
-        .connect_with(client_end, async move |cx: Connection| Ok(run(cx, inbox).await));
+        .connect_with(client_end, async move |cx: Connection| {
+            Ok(run(cx, inbox).await)
+        });
     // Closing the client drops its channel. The peer must finish shutdown
     // even if the caller drops this future midway through a turn.
     let peer = tokio::spawn(agent.connect_to(agent_end));
@@ -67,7 +69,9 @@ pub(super) async fn connect<T, F: Future<Output = Result<T>> + Send>(
     let outcome = result.context("ACP connection failed")??;
     match closed {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(error = %error, "ACP agent shutdown failed after turn completed"),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %error, "ACP agent shutdown failed after turn completed")
+        }
         Err(error) => tracing::warn!(error = %error, "ACP agent task failed after turn completed"),
     }
     Ok(outcome)
@@ -80,7 +84,9 @@ pub(super) async fn initialize(cx: &Connection, inbox: &mut Inbox) -> Result<Str
     )
     .capabilities(v2::ClientCapabilities::default());
     match opening(inbox, "initialize", cx.send_initialize(init).block_task()).await?? {
-        InitializeOutcome::Initialized(response) => Ok(format!("{} {}", response.info.name, response.info.version)),
+        InitializeOutcome::Initialized(response) => {
+            Ok(format!("{} {}", response.info.name, response.info.version))
+        }
         _ => bail!("the agent did not negotiate ACP v2"),
     }
 }
@@ -97,16 +103,24 @@ pub(super) async fn opening<T>(
     loop {
         tokio::select! {
             result = &mut reply => {
-                while let Ok(frame) = inbox.try_recv() { frame.before_prompt(); }
+                while let Some(frame) = inbox.try_recv()? { frame.before_prompt(); }
                 return result;
             }
-            Some(frame) = inbox.recv() => { frame.before_prompt(); }
+            frame = inbox.recv() => { frame?.before_prompt(); }
         }
     }
 }
 
-pub(super) async fn timed<T>(what: &str, request: impl Future<Output = acp::Result<T>>) -> Result<acp::Result<T>> {
+pub(super) async fn timed<T>(
+    what: &str,
+    request: impl Future<Output = acp::Result<T>>,
+) -> Result<acp::Result<T>> {
     tokio::time::timeout(SETUP_LIMIT, request)
         .await
-        .with_context(|| format!("the agent did not answer {what} within {} s", SETUP_LIMIT.as_secs()))
+        .with_context(|| {
+            format!(
+                "the agent did not answer {what} within {} s",
+                SETUP_LIMIT.as_secs()
+            )
+        })
 }

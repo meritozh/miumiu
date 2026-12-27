@@ -115,8 +115,8 @@ pub(super) async fn run(
         let response = match client::timed("session/prompt", cx.send_request(prompt).block_task()).await? {
             Ok(response) => response,
             Err(error) => {
-            state.prompted = acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error);
-            return Err(error).context("the agent refused session/prompt");
+                state.prompted = acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error);
+                return Err(error).context("the agent refused session/prompt");
             }
         };
         let binding = (attempt.bind)(&held.id.0);
@@ -129,6 +129,9 @@ pub(super) async fn run(
     .await;
     let outcome = match result {
         Ok(outcome) => outcome,
+        // A dropped update could have widened even a plan session.
+        Err(error) if progress.prompted && error.is::<client::LostUpdate>() =>
+            ExternalEnd::NeedsReconciliation { reason: error.to_string() },
         Err(error) if error.is::<ResumeRefused>() => ExternalEnd::ResumeRefused { reason: format!("{error:#}") },
         Err(error) => progress.failed(format!("{error:#}")),
     };
@@ -258,7 +261,7 @@ impl HeldSession<'_> {
     }
 
     fn check_pending(&self, inbox: &mut Inbox) -> Result<()> {
-        while let Ok(frame) = inbox.try_recv() {
+        while let Some(frame) = inbox.try_recv()? {
             let Some(update) = frame.before_prompt() else { continue };
             if update.session_id != self.id {
                 continue;
@@ -386,10 +389,10 @@ async fn drain(
             // Running notification acknowledges the last permission reply.
             let ack = Instant::now() + Duration::from_millis(250);
             while turn.foreground == Foreground::WaitingForPermission {
-                let Ok(Some(frame)) = tokio::time::timeout_at(ack, inbox.recv()).await else {
+                let Ok(frame) = tokio::time::timeout_at(ack, inbox.recv()).await else {
                     break;
                 };
-                if let Some(reason) = turn.take(frame, events, progress).await? {
+                if let Some(reason) = turn.take(frame?, events, progress).await? {
                     break 'draining Some(reason);
                 }
             }
@@ -402,12 +405,12 @@ async fn drain(
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => break None,
             (id, verdict) = turn.calls.verdict() => turn.calls.answer(&id, verdict),
             incoming = inbox.recv() => {
-                if let Some(reason) = turn.take(incoming.context("ACP inbox closed")?, events, progress).await? {
+                if let Some(reason) = turn.take(incoming?, events, progress).await? {
                     break Some(reason);
                 }
             }
             _ = cx.incoming_closed() => {
-                while let Ok(frame) = inbox.try_recv() {
+                while let Some(frame) = inbox.try_recv()? {
                     if let Some(reason) = turn.take(frame, events, progress).await? {
                         break 'draining Some(reason);
                     }

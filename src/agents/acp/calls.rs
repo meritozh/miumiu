@@ -290,6 +290,13 @@ impl<'a> Calls<'a> {
     }
 }
 
+// A transport error (including loss in the inbox) also ends every responder.
+impl Drop for Calls<'_> {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 /// Answers a request with the option `verdict` names: `AllowOnce` to allow
 /// (never `AllowAlways`), `RejectOnce` to refuse. When the agent offers no
 /// such option, or the turn is cancelled, the request is answered
