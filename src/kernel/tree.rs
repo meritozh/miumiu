@@ -1,15 +1,18 @@
 //! One serialized decision point per tree. Only storage can hold up its
 //! mailbox. A worker drives a turn through typed requests to that mailbox.
+mod control;
 use super::supervisor::SessionTasks;
 use super::{builtin, store::Reader, Committer, Drivers, Error, Result};
 use miumiu_core::{
     decide::{
-        decide, Command, Event, Ids, Observation, Receipt, Rejection, SessionView, Submission,
-        Supplied, WhenBusy,
+        decide, ChangeSet, Command, Event, Ids, Observation, Receipt, Rejection, SessionView,
+        Submission, Supplied, TurnState, WhenBusy,
     },
-    entry::{Entry, ModelItem, Part, Resolution},
+    entry::{Answer, Ask, Entry, ModelItem, Outcome, Part, Resolution},
     render::{render, RequestPlan},
-    session::{AgentRef, CallId, GateId, ReceiptId, SessionHead, SessionId, Turn},
+    session::{
+        AgentRef, CallId, Digest, GateId, GateRevision, ReceiptId, SessionHead, SessionId, Turn,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -20,12 +23,20 @@ use uuid::Uuid;
 
 type Reply<T> = oneshot::Sender<Result<T>>;
 
+pub(super) enum Next {
+    Invoke(builtin::Dispatch),
+    Waiting(oneshot::Receiver<()>),
+}
+
 enum Action {
+    Stop(Reply<()>),
+    Expire(Turn, Option<GateId>),
+    Answer(GateId, GateRevision, Answer, Reply<()>),
     Submit(Submission, Reply<Receipt>),
     Withdraw(ReceiptId, Reply<()>),
     Resolve(GateId, String, Resolution, Reply<()>),
     Generate(Turn, Reply<RequestPlan>),
-    Dispatch(Turn, CallId, Reply<builtin::Dispatch>),
+    Dispatch(Turn, CallId, Reply<Next>),
     Observed(Observation, Reply<()>),
 }
 
@@ -43,6 +54,15 @@ impl Mailbox {
             .await
             .map_err(|_| Error::Stopped)?;
         rx.await.map_err(|_| Error::Stopped)?
+    }
+
+    pub async fn stop(&self) -> Result<()> {
+        self.request(Action::Stop).await
+    }
+
+    pub async fn answer(&self, gate: GateId, revision: GateRevision, answer: Answer) -> Result<()> {
+        self.request(|reply| Action::Answer(gate, revision, answer, reply))
+            .await
     }
 
     pub async fn submit(&self, input: Submission) -> Result<Receipt> {
@@ -67,7 +87,7 @@ impl Mailbox {
         self.request(|reply| Action::Generate(turn, reply)).await
     }
 
-    pub async fn dispatch(&self, turn: Turn, call: CallId) -> Result<builtin::Dispatch> {
+    pub async fn dispatch(&self, turn: Turn, call: CallId) -> Result<Next> {
         self.request(|reply| Action::Dispatch(turn, call, reply))
             .await
     }
@@ -102,6 +122,7 @@ impl Trees {
         let tree = routes.entry(root).or_insert_with(|| {
             let (tx, rx) = mpsc::channel(32);
             let tree = Tree {
+                root,
                 sessions: BTreeMap::new(),
                 reader: reader.clone(),
                 writer: writer.clone(),
@@ -121,6 +142,7 @@ impl Trees {
 }
 
 struct Tree {
+    root: SessionId,
     sessions: BTreeMap<SessionId, Session>,
     reader: Reader,
     writer: Committer,
@@ -139,31 +161,52 @@ impl Tree {
                 _ = stop.cancelled() => break,
                 msg = rx.recv() => match msg { Some(msg) => msg, None => break },
             };
-            let session = self.session(id).await;
-            match (session, action) {
-                (Ok(s), Action::Submit(input, reply)) => {
+            if let Err(error) = self.session(id).await {
+                action.reject(error);
+                continue;
+            }
+            match action {
+                Action::Answer(gate, revision, answer, reply) => {
+                    let _ = reply.send(self.answer(id, gate, revision, answer).await);
+                }
+                Action::Stop(reply) => {
+                    let _ = reply.send(self.stop(id).await);
+                }
+                Action::Expire(turn, gate) => {
+                    if self.sessions[&id].still_waiting(turn, gate) {
+                        if let Err(error) = self.stop(id).await {
+                            tracing::error!(%error, "deadline stop failed");
+                            stop.cancel();
+                        }
+                    }
+                }
+                Action::Submit(input, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(s.submit(input).await);
                 }
-                (Ok(s), Action::Withdraw(id, reply)) => {
-                    let _ = reply.send(s.apply(Command::Withdraw(id)).await.map(drop));
+                Action::Withdraw(receipt, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
+                    let _ = reply.send(s.apply(Command::Withdraw(receipt)).await.map(drop));
                 }
-                (Ok(s), Action::Resolve(gate, evidence, resolution, reply)) => {
+                Action::Resolve(gate, evidence, resolution, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(
                         s.apply(Command::Resolve(gate, evidence, resolution))
                             .await
                             .map(drop),
                     );
                 }
-                (Ok(s), Action::Generate(turn, reply)) => {
+                Action::Generate(turn, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(s.generate(turn).await);
                 }
-                (Ok(s), Action::Dispatch(turn, call, reply)) => {
-                    let _ = reply.send(s.dispatch(turn, call).await);
+                Action::Dispatch(turn, call, reply) => {
+                    let _ = reply.send(self.dispatch(id, turn, call).await);
                 }
-                (Ok(s), Action::Observed(obs, reply)) => {
+                Action::Observed(obs, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(s.observed(obs).await);
                 }
-                (Err(error), action) => action.reject(error),
             }
         }
     }
@@ -191,6 +234,7 @@ impl Tree {
             writer: self.writer.clone(),
             reader: self.reader.clone(),
             drivers: self.drivers.clone(),
+            approvals: BTreeMap::new(),
             tasks: self.reader.supervisor.session(),
         }))
     }
@@ -202,7 +246,12 @@ impl Action {
             Self::Submit(_, tx) => {
                 let _ = tx.send(Err(error));
             }
-            Self::Resolve(_, _, _, tx) | Self::Withdraw(_, tx) | Self::Observed(_, tx) => {
+            Self::Expire(..) => {}
+            Self::Stop(tx)
+            | Self::Answer(_, _, _, tx)
+            | Self::Resolve(_, _, _, tx)
+            | Self::Withdraw(_, tx)
+            | Self::Observed(_, tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Generate(_, tx) => {
@@ -223,10 +272,11 @@ struct Session {
     reader: Reader,
     drivers: Drivers,
     tasks: SessionTasks,
+    approvals: BTreeMap<GateId, control::Approval>,
 }
 
 impl Session {
-    async fn apply(&mut self, command: Command) -> Result<Option<Receipt>> {
+    fn decide(&self, command: Command) -> Result<ChangeSet> {
         let env = Supplied {
             now_ms: self.drivers.clock.now_ms(),
             ids: Ids {
@@ -234,7 +284,11 @@ impl Session {
                 ..Ids::default()
             },
         };
-        let change = decide(&self.view, command, &env)?;
+        Ok(decide(&self.view, command, &env)?)
+    }
+
+    async fn apply(&mut self, command: Command) -> Result<Option<Receipt>> {
+        let change = self.decide(command)?;
         if let Some(receipt) = change.replay {
             return Ok(Some(receipt));
         }
@@ -278,15 +332,28 @@ impl Session {
             reader: self.reader.clone(),
             stop: self.tasks.begin_turn(),
         };
+        if let Some(deadline) = turn.budget.deadline_ms {
+            self.expire(turn.id, None, deadline);
+        }
         self.reader.supervisor.tasks.spawn(worker.run());
     }
 
-    async fn observed(&mut self, obs: Observation) -> Result<()> {
+    async fn observed(&mut self, mut obs: Observation) -> Result<()> {
+        if let Event::Finish(outcome, _) = &mut obs.event {
+            if self
+                .view
+                .active()
+                .is_some_and(|t| t.state == TurnState::Stopping)
+            {
+                *outcome = Outcome::Cancelled;
+            }
+        }
         let finished = matches!(obs.event, Event::Finish(..));
         self.apply(Command::Observed(obs)).await?;
         if !finished {
             return Ok(());
         }
+        self.approvals.clear();
         self.tasks.end_turn();
         if !self.view.state.queue.is_empty() {
             self.apply(Command::Consume).await?;
@@ -316,13 +383,21 @@ impl Session {
         Ok(render(&self.head, &self.view.window))
     }
 
-    async fn dispatch(&mut self, turn: Turn, call: CallId) -> Result<builtin::Dispatch> {
+    fn proposal(&self, turn: Turn, call: CallId) -> Result<builtin::Dispatch> {
         let active = self
             .view
             .active()
             .filter(|t| t.id == turn)
             .ok_or(Rejection::Stale)?;
-        if active.budget.tokens == Some(0) {
+        if active.state != TurnState::Running {
+            return Err(Error::Stopped);
+        }
+        if active.budget.tokens == Some(0)
+            || active
+                .budget
+                .deadline_ms
+                .is_some_and(|end| end <= self.drivers.clock.now_ms())
+        {
             return Err(Rejection::Exhausted.into());
         }
         let step = active.step;
@@ -348,16 +423,21 @@ impl Session {
                 _ => None,
             })
             .ok_or(Rejection::CallMismatch)?;
-        let intent = builtin::authorize(&self.head, &self.drivers, call, tool, args)?;
-        let dispatch = builtin::Dispatch {
-            intent: intent.clone(),
+        let offer = builtin::offer(&self.head, &self.drivers, tool)?;
+        Ok(builtin::Dispatch {
+            effect: offer.effect,
+            intent: builtin::authorize(&self.head, offer, call, tool, args)?,
             arguments: args.clone(),
             step,
             deadline: active.budget.deadline_ms,
-        };
+        })
+    }
+
+    async fn permit(&mut self, turn: Turn, dispatch: builtin::Dispatch) -> Result<Next> {
+        let call = dispatch.intent.call;
         self.observed(Observation {
             turn,
-            event: Event::Intent(intent),
+            event: Event::Intent(dispatch.intent.clone()),
         })
         .await?;
         // The commit made this exact attempt in-flight. Dispatch still
@@ -374,6 +454,6 @@ impl Session {
             .await?;
             return Err(error);
         }
-        Ok(dispatch)
+        Ok(Next::Invoke(dispatch))
     }
 }

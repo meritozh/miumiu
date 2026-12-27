@@ -42,13 +42,18 @@ impl Decision<'_> {
             return Err(Rejection::StaleGate);
         }
         match (&gate.ask, &answer) {
-            (Ask::Approval { .. }, Answer::Accept | Answer::Decline)
-            | (
+            (Ask::Approval { .. }, Answer::Accept | Answer::Decline) => {}
+            (
                 Ask::Approval {
-                    subject: Some(_), ..
+                    subject: Some(subject),
+                    ..
                 },
                 Answer::AcceptForSession,
-            ) => {}
+            ) => {
+                if !matches!(self.view.head.spec.kind, SessionKind::Child { .. }) {
+                    self.change.state.grants.insert(*subject);
+                }
+            }
             (Ask::Question { .. }, Answer::Text(text)) if !text.trim().is_empty() => {}
             (Ask::Question { .. } | Ask::Approval { .. }, Answer::Cancel) => self.stop()?,
             _ => return Err(Rejection::InvalidAnswer),

@@ -20,6 +20,34 @@ impl Decision<'_> {
             .reserve(now, metered)
             .ok_or(Rejection::Exhausted)?;
         turn.generating = true;
+        let id = turn.id;
+        let closing = self
+            .view
+            .active()
+            .and_then(|t| t.budget.calls)
+            .is_some_and(|n| n <= 2);
+        if closing
+            && !self
+                .view
+                .window
+                .iter()
+                .rev()
+                .take_while(|r| r.turn == id)
+                .any(|r| {
+                    matches!(
+                        r.entry,
+                        Entry::Context {
+                            kind: ContextKind::BudgetNotice,
+                            ..
+                        }
+                    )
+                })
+        {
+            self.append(id, Entry::Context {
+                kind: ContextKind::BudgetNotice,
+                text: "At most two model calls remain, including this one. Finish with the available evidence.".into(),
+            })?;
+        }
         Ok(())
     }
 

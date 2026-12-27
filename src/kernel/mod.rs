@@ -12,11 +12,11 @@ use committer::Committer;
 use miumiu_contracts::model::ModelClient;
 use miumiu_core::{
     decide::{ChangeSet, Receipt, Rejection, Submission},
-    entry::Resolution,
+    entry::{Answer, Resolution},
     permission::{exposes, EffectiveMode},
     session::{
-        AgentRef, GateId, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId, SessionKind,
-        SessionSpec,
+        AgentRef, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId,
+        SessionKind, SessionSpec,
     },
     FeatureSnapshot,
 };
@@ -148,6 +148,17 @@ impl Kernel {
 
     pub async fn withdraw(&self, session: SessionId, receipt: ReceiptId) -> Result<()> {
         self.mailbox(session).await?.withdraw(receipt).await
+    }
+
+    pub async fn stop(&self, session: SessionId) -> Result<()> {
+        self.mailbox(session).await?.stop().await
+    }
+
+    pub async fn answer(&self, gate: GateId, revision: GateRevision, answer: Answer) -> Result<()> {
+        self.gate_owner(gate)
+            .await?
+            .answer(gate, revision, answer)
+            .await
     }
 
     async fn gate_owner(&self, gate: GateId) -> Result<tree::Mailbox> {

@@ -3,7 +3,7 @@
 use super::{
     ports::{Invocation, ToolOffer},
     store::Reader,
-    tree::Mailbox,
+    tree::{Mailbox, Next},
     Drivers, Error, Result,
 };
 use futures::{FutureExt, StreamExt};
@@ -20,7 +20,7 @@ use miumiu_core::{
         Ask, Execution, Intent, ModelItem, Outcome, Part, ReasoningKind, ResourceClaim, ToolPolicy,
         Usage,
     },
-    permission::{builtin_gate, Gate},
+    permission::exposes,
     render::{Message, RequestPlan},
     session::{CallId, EffectKey, Model, ReasoningEffort, SessionHead, Turn},
     tool::ApprovalClass,
@@ -114,12 +114,23 @@ impl Worker {
     }
 
     async fn tool(&self, call: CallId) -> Result<()> {
-        let (attempt, completion) = match self.mailbox.dispatch(self.turn, call).await {
-            Ok(dispatch) => (dispatch.intent.attempt, self.invoke(dispatch).await),
-            Err(Error::Rejected(Rejection::Denied)) => {
-                (0, Completion::Err("tool dispatch not authorized".into()))
+        let (attempt, completion) = loop {
+            match self.mailbox.dispatch(self.turn, call).await {
+                Ok(Next::Invoke(dispatch)) => {
+                    break (dispatch.intent.attempt, self.invoke(dispatch).await)
+                }
+                Ok(Next::Waiting(verdict)) => {
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return Err(Error::Stopped),
+                        verdict = verdict => verdict.map_err(|_| Error::Stopped)?,
+                    }
+                }
+                Err(Error::Rejected(Rejection::Denied)) => {
+                    break (0, Completion::Err("tool dispatch not authorized".into()))
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         self.mailbox
             .report(
@@ -149,7 +160,7 @@ impl Worker {
             Ok(tool)
                 if tool.revision == intent.policy.revision
                     && tool.execution == intent.policy.execution
-                    && tool.effect.effect_class == intent.effect => {}
+                    && tool.effect == dispatch.effect => {}
             Ok(_) | Err(_) => {
                 return Completion::Err("tool binding changed before dispatch".into())
             }
@@ -179,6 +190,7 @@ impl Worker {
 pub(super) struct Dispatch {
     pub intent: Intent,
     pub arguments: Value,
+    pub effect: miumiu_core::tool::ToolEffectContract,
     pub step: u32,
     pub deadline: Option<u64>,
 }
@@ -210,7 +222,7 @@ impl Dispatch {
     }
 }
 
-fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result<ToolOffer> {
+pub(super) fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result<ToolOffer> {
     let offered = drivers
         .tools
         .snapshot(head.spec())?
@@ -218,7 +230,7 @@ fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result<ToolOffer>
         .find(|tool| tool.definition.name == name && head.tools().contains(&tool.definition))
         .ok_or(Rejection::Denied)?;
     if offered.effect.approval == ApprovalClass::Child
-        || builtin_gate(&offered.effect, &head.spec().mode_ceiling, false) != Gate::Allow
+        || !exposes(&offered.effect, &head.spec().mode_ceiling)
     {
         return Err(Rejection::Denied.into());
     }
@@ -227,13 +239,12 @@ fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result<ToolOffer>
 
 pub(super) fn authorize(
     head: &SessionHead,
-    drivers: &Drivers,
+    tool: ToolOffer,
     call: CallId,
     name: &str,
     arguments: &Value,
 ) -> Result<Intent> {
     let spec = head.spec();
-    let tool = offer(head, drivers, name)?;
     let effect = tool.effect.effect_class;
     let claim = match (tool.execution, effect) {
         (Execution::Builtin, EffectClass::Pure | EffectClass::ReadOnly) => None,
@@ -242,8 +253,14 @@ pub(super) fn authorize(
         }
         _ => Some(ResourceClaim::Unknown),
     };
-    let authority = serde_json::to_vec(&(spec.mode_ceiling, &spec.features, spec.epoch))
-        .map_err(anyhow::Error::from)?;
+    let authority = serde_json::to_vec(&(
+        spec.mode_ceiling,
+        &spec.features,
+        spec.epoch,
+        &spec.agent,
+        tool.effect,
+    ))
+    .map_err(anyhow::Error::from)?;
     Ok(Intent {
         call,
         attempt: 1,

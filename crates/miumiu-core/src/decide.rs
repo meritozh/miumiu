@@ -90,6 +90,7 @@ pub struct SessionState {
     pub seq: Seq,
     pub last_turn: Turn,
     pub queue: VecDeque<Submission>,
+    pub grants: BTreeSet<Digest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +125,7 @@ pub enum Command {
     Consume,
     Stop,
     Recover,
+    Grant(Digest),
     Answer(GateId, GateRevision, Answer),
     Resolve(GateId, String, Resolution),
     Observed(Observation),
@@ -306,6 +308,12 @@ pub fn decide(view: &SessionView, cmd: Command, env: &Supplied) -> Result<Change
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
+        Command::Grant(subject) => {
+            if matches!(view.head.spec.kind, SessionKind::Child { .. }) {
+                return Err(Rejection::Denied);
+            }
+            decision.change.state.grants.insert(subject);
+        }
         Command::Recover => decision.recover()?,
         Command::Stop => decision.stop()?,
         Command::Answer(id, revision, answer) => decision.answer(id, revision, answer)?,

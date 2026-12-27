@@ -45,6 +45,10 @@ impl SessionTasks {
         token
     }
 
+    pub fn token(&self) -> CancellationToken {
+        self.turn.clone().expect("running turn")
+    }
+
     pub fn end_turn(&mut self) {
         if let Some(token) = self.turn.take() {
             token.cancel();
