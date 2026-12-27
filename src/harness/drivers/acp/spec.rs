@@ -7,7 +7,7 @@ use crate::harness::{
 use acp_core::{schema as v2, PermissionMode};
 use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
 use plugin_config::{AcpModes, HarnessEntry};
-use std::path::Path;
+use std::{os::unix::fs::MetadataExt, path::Path};
 
 pub(super) enum ModeHold {
     Launch(fn(ModeRow) -> PermissionMode),
@@ -73,7 +73,11 @@ impl AgentSpec {
     }
 
     pub fn revision(&self, workspace: &Path, executable: &Stamp) -> anyhow::Result<String> {
-        Ok(hash(serde_json::to_vec(&(&self.entry, workspace, executable))?))
+        // Chat uses a live directory. Editing its contents keeps the binding,
+        // but replacing the directory at the same path must invalidate it.
+        let dir = workspace.metadata()?;
+        let identity = (workspace, dir.dev(), dir.ino());
+        Ok(hash(serde_json::to_vec(&(&self.entry, identity, executable))?))
     }
 }
 

@@ -149,6 +149,10 @@ impl HarnessDriver for AcpDriver {
         &self.spec.traits
     }
 
+    fn resumes_in(&self, mode: &EffectiveMode) -> bool {
+        self.spec.traits.resumes_native_thread && !(self.spec.fresh_plan && ModeRow::of(mode) == ModeRow::Plan)
+    }
+
     async fn probe(&self, target: &ProbeTarget<'_>) -> Probe {
         let probed = async {
             ensure!(!target.is_work || self.spec.work_rounds, "an ACP agent runs no Work round");
@@ -207,6 +211,9 @@ impl HarnessDriver for AcpDriver {
                 })
             }
         };
+        if resume.as_ref().is_some_and(|binding| binding.profile_rev != revision || !self.resumes_in(&turn.mode)) {
+            return Ok(DriverOutcome::NotStarted { reason: "the native session no longer matches the admitted turn".into() });
+        }
         // Verify the executable before connecting.
         if let Err(error) = self.version(stamp.clone()).await {
             return Ok(DriverOutcome::NotStarted {
@@ -222,10 +229,7 @@ impl HarnessDriver for AcpDriver {
                 })
             }
         };
-        // A session opened under another revision (another workspace) is not continued.
-        let resume = resume
-            .filter(|binding| binding.profile_rev == revision && !(self.spec.fresh_plan && row == ModeRow::Plan))
-            .map(|binding| binding.native_thread_id);
+        let resume = resume.map(|binding| binding.native_thread_id);
         let bind = |session: &str| NativeBinding {
             native_thread_id: session.to_owned(),
             turn_id: turn.key.attempt_id.clone(),

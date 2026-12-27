@@ -67,8 +67,8 @@ async fn answered(f: &ChatSessions, session: &str, run: &str) -> (Vec<String>, C
 
 /// A chat turn fixed on an ACP agent is admitted, previews the agent's text
 /// while it streams, settles with the agent's answer projected into the
-/// turn, and binds the agent's session. The session's next turn, disclosing
-/// its history, continues that session: the agent loads it, and what it
+/// turn, and binds the agent's session. The next turn continues that session
+/// without disclosing history: the agent resumes it, and what it
 /// replays of the first answer stays out of the second.
 #[tokio::test]
 async fn an_acp_agent_answers_a_chat_turn_and_continues_its_session() {
@@ -109,13 +109,64 @@ async fn an_acp_agent_answers_a_chat_turn_and_continues_its_session() {
     let binding = attempt.native.clone().expect("the agent's session is bound");
     assert_eq!((binding.native_thread_id.as_str(), binding.turn_id.as_str(), binding.storage_id.as_str()), ("session-1", attempt.key.attempt_id.as_str(), ""));
 
-    let prepared = turn_on_agy(&session, "look again", true);
+    let prepared = turn_on_agy(&session, "look again", false);
     let second = prepared.run_context().run_id.clone();
     Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text("look again")])).await.unwrap();
     assert_eq!(answered(&f, "acp", &second).await, (vec!["a second look".to_owned()], ConversationStatus::Completed));
     let seen = agent.seen.lock().unwrap();
     assert_eq!((seen.loaded.as_slice(), seen.new_sessions.len()), (["session-1".to_owned()].as_slice(), 1));
     assert!(seen.prompts[0].contains("review this change") && seen.prompts[1].contains("look again"), "{:?}", seen.prompts);
+    assert!(!seen.prompts[1].contains("review this change") && !seen.prompts[1].contains("agent's review"));
+    let next = f.harness.ledger().current(&second).unwrap().unwrap();
+    assert!(next.scope.sources.contains(&attempt.scope.sources[0]));
+    assert_eq!(next.scope.context_digest, Some(blake3::hash(seen.prompts[1].as_bytes()).to_hex().to_string()));
+}
+
+#[tokio::test]
+async fn disclosure_changes_open_fresh_threads_and_continuations_send_only_the_new_task() {
+    let agent = ScriptedConnector::new(Script::answering((0..4).map(|_| Prompted::Answer {
+        chunks: vec!["prior result"],
+        stop: v2::StopReason::EndTurn,
+    })));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::default()), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("policy").await.unwrap();
+    for (asked, disclose) in [("private task", false), ("share history", true), ("follow up", true), ("fresh task", false)] {
+        let prepared = turn_on_agy(&session, asked, disclose);
+        Box::pin(session.run_test_prepared(prepared, vec![ChatContentPart::text(asked)])).await.unwrap();
+    }
+    let seen = agent.seen.lock().unwrap();
+    assert_eq!(seen.loaded, ["session-2"]);
+    assert_eq!(seen.new_sessions.len(), 3);
+    assert!(seen.prompts[1].contains("private task"));
+    for (index, task) in [(2, "follow up"), (3, "fresh task")] {
+        let body: serde_json::Value = serde_json::from_str(&seen.prompts[index]).unwrap();
+        assert_eq!(body["task"], task);
+        assert_eq!(body["previous_visible_messages"], serde_json::json!([]));
+        assert!(body["standing_instructions"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn a_withdrawn_source_or_changed_mode_prevents_native_continuation() {
+    let agent = ScriptedConnector::new(Script::answering((0..4).map(|_| Prompted::Answer {
+        chunks: vec!["done"],
+        stop: v2::StopReason::EndTurn,
+    })));
+    let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::default()), vec![agy(&agent)]).await;
+    let session = f.sessions.try_create_session("withdraw").await.unwrap();
+    let first = turn_on_agy(&session, "withdraw this", false);
+    let run = first.run_context().run_id.clone();
+    Box::pin(session.run_test_prepared(first, vec![ChatContentPart::text("withdraw this")])).await.unwrap();
+    let next = turn_on_agy(&session, "continue", false);
+    Box::pin(session.run_test_prepared(next, vec![ChatContentPart::text("continue")])).await.unwrap();
+    assert!(f.context.runtime.commit_session_undo("withdraw", &run).await.unwrap());
+    let fresh = turn_on_agy(&session, "new request", false);
+    Box::pin(session.run_test_prepared(fresh, vec![ChatContentPart::text("new request")])).await.unwrap();
+    ask_agy_beside(&session, "change mode", async {}).await.0.unwrap();
+    let seen = agent.seen.lock().unwrap();
+    assert_eq!(seen.loaded, ["session-1"]);
+    assert_eq!(seen.new_sessions.len(), 3);
+    assert!(!seen.prompts[2].contains("withdraw this"));
 }
 
 /// A request the attempt's mode does not decide waits in the attempt's

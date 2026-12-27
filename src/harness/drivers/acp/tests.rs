@@ -311,8 +311,7 @@ async fn an_agent_answers_in_its_plan_mode_and_streams_its_draft() {
 
 /// A session the agent can load is loaded in place of a new one, and what
 /// it replays of its history before answering stays out of the answer and
-/// the preview (R21). A session bound under another revision, or an agent
-/// that cannot load one, gets a new session.
+/// the preview (R21). A delta bound to another revision cannot be sent.
 #[tokio::test]
 async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
     let script = Script {
@@ -337,10 +336,9 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
     assert_eq!(reported, ["accepted earlier as attempt-1", "draft the new answer"]);
 
     let (outcome, _) = rig.attempt(Some(earlier("another workspace".into())), Stopping::Never).await;
-    assert!(
-        matches!(&outcome, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"),
-        "{outcome:?}"
-    );
+    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    let (fresh, _) = rig.attempt(None, Stopping::Never).await;
+    assert!(matches!(&fresh, DriverOutcome::Answered { binding, .. } if binding.native_thread_id == "session-1"));
     let seen = rig.agent.seen.lock().unwrap();
     assert_eq!(
         (seen.loaded.as_slice(), seen.new_sessions.len()),
@@ -349,11 +347,10 @@ async fn a_loaded_session_leaves_its_replayed_history_out_of_the_answer() {
     drop(seen);
 }
 
-/// A session the agent refuses to load, one it no longer has, gives way to a
-/// new session in the same attempt: the answer is bound to the new session,
-/// which later turns continue, and the disclosed package carried the history.
+/// A resume carries only a delta. Refusal sends no prompt, and a separate
+/// self-contained request can still start a new session.
 #[tokio::test]
-async fn a_session_the_agent_refuses_to_load_gives_way_to_a_new_one() {
+async fn a_refused_resume_never_dispatches_the_delta_to_a_new_session() {
     let rig = Rig::new(
         Script {
             refuses_load: true,
@@ -368,6 +365,13 @@ async fn a_session_the_agent_refuses_to_load_gives_way_to_a_new_one() {
         storage_id: String::new(),
     };
     let (outcome, reported) = rig.attempt(Some(earlier), Stopping::Never).await;
+    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    assert!(reported.is_empty());
+    {
+        let seen = rig.agent.seen.lock().unwrap();
+        assert!(seen.prompts.is_empty() && seen.new_sessions.is_empty());
+    }
+    let (outcome, reported) = rig.attempt(None, Stopping::Never).await;
     let DriverOutcome::Answered { text, binding } = outcome else {
         panic!("{outcome:?}")
     };
@@ -934,6 +938,22 @@ async fn each_way_an_agent_ends_its_turn_ends_the_attempt() {
             None => assert!(matches!(outcome, DriverOutcome::Cancelled), "{outcome:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn replacing_the_workspace_invalidates_its_native_session() {
+    let rig = Rig::new(Script::answering([]), entry(None));
+    let dir = rig.workspace().join("project");
+    std::fs::create_dir(&dir).unwrap();
+    let first = rig.probe_in(&dir, false).await;
+    assert!(first.available);
+    std::fs::write(dir.join("note"), "edit").unwrap();
+    assert_eq!(rig.probe_in(&dir, false).await.profile_rev, first.profile_rev);
+    std::fs::rename(&dir, rig.workspace().join("old")).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let replacement = rig.probe_in(&dir, false).await;
+    assert!(replacement.available);
+    assert_ne!(replacement.profile_rev, first.profile_rev);
 }
 
 /// A probe starts no agent: it reports the name and version the executable

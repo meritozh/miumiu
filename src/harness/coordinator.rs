@@ -380,45 +380,6 @@ impl AttemptCoordinator {
             };
             let driver = self.registry.drivers.for_profile(id);
             let traits = *driver.traits();
-            let mut package = match traits.input {
-                DriverInputKind::DisclosedText => match &req.round {
-                    Some(round) => Package {
-                        epoch: req.context.coordinator.availability_epoch().await?,
-                        sources: round.input.guard_sources(),
-                        prompt: round.owner.disclose().await?,
-                    },
-                    None => Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical).await?,
-                },
-                DriverInputKind::SessionWindow => Package {
-                    epoch: req.context.coordinator.availability_epoch().await?,
-                    sources: vec![req.context.user.pin.clone()],
-                    prompt: String::new(),
-                },
-            };
-            if let Some(previous) = &prior {
-                let note = package.transfer(&self.ledger, previous, traits.input)?;
-                match traits.input {
-                    DriverInputKind::DisclosedText => package.prompt.push_str(&note),
-                    DriverInputKind::SessionWindow => {
-                        req.context.add_context_sources(package.sources.clone()).await?;
-                        req.model_parts.push(ChatContentPart::text(note));
-                    }
-                }
-            }
-            let mut resume = None;
-            if traits.resumes_native_thread && prior.is_none() && req.selection.disclose_history && req.round.is_none() {
-                if let Some(last) = &recent {
-                    if last.decision.selected.as_deref() == Some(id)
-                        && last.decision.profile_rev == decision.profile_rev
-                        && last.scope.epoch == package.epoch
-                        && last.scope.standing_orders_digest == self.orders_digest(&req.selection)
-                        && last.scope.disclose_standing_orders == req.selection.disclose_standing_orders
-                        && last.scope.sources.iter().all(|p| package.sources.contains(p))
-                    {
-                        resume = last.native.clone();
-                    }
-                }
-            }
             let mut scope = match inherited {
                 Some(scope) => scope,
                 None => {
@@ -435,7 +396,45 @@ impl AttemptCoordinator {
                 prior.is_some() && req.round.is_some(),
                 true,
             )?;
-            scope.bind_attempt(&req, selected, &decision, &package, &traits, self.orders_digest(&req.selection))?;
+            let orders_digest = self.orders_digest(&req.selection);
+            let (mut package, resume) = match (traits.input, &req.round) {
+                (DriverInputKind::DisclosedText, None) => {
+                    let continuation = recent.as_ref().filter(|last| {
+                        prior.is_none()
+                            && req.parent.is_none()
+                            && driver.resumes_in(&scope.mode)
+                            && last.can_continue_chat(&req, &decision, selected, orders_digest.as_deref())
+                    });
+                    Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical, continuation).await?
+                }
+                (DriverInputKind::DisclosedText, Some(round)) => (
+                    Package {
+                        epoch: req.context.coordinator.availability_epoch().await?,
+                        sources: round.input.guard_sources(),
+                        prompt: round.owner.disclose().await?,
+                    },
+                    None,
+                ),
+                (DriverInputKind::SessionWindow, _) => (
+                    Package {
+                        epoch: req.context.coordinator.availability_epoch().await?,
+                        sources: vec![req.context.user.pin.clone()],
+                        prompt: String::new(),
+                    },
+                    None,
+                ),
+            };
+            if let Some(previous) = &prior {
+                let note = package.transfer(&self.ledger, previous, traits.input)?;
+                match traits.input {
+                    DriverInputKind::DisclosedText => package.prompt.push_str(&note),
+                    DriverInputKind::SessionWindow => {
+                        req.context.add_context_sources(package.sources.clone()).await?;
+                        req.model_parts.push(ChatContentPart::text(note));
+                    }
+                }
+            }
+            scope.bind_attempt(&req, selected, &decision, &package, &traits, orders_digest)?;
             let attempt = {
                 validate_guard(&req.context.coordinator, Some(&req.run), &package.sources, Some(package.epoch))?;
                 ensure!(!req.turn.is_aborted(), "turn cancelled before dispatch");

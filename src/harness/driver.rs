@@ -98,8 +98,8 @@ pub(crate) enum DriverInput<'a> {
         request: &'a TurnRequest<'a>,
         stop_requested: &'a (dyn Fn() -> Result<bool> + Send + Sync),
     },
-    /// The disclosed package, the native thread to continue, and what the
-    /// call's features let the driver do beyond reading.
+    /// With a native binding, the package is a delta for that thread only.
+    /// A failed resume must not send it to a fresh thread.
     Disclosed {
         package: &'a Package,
         resume: Option<NativeBinding>,
@@ -199,6 +199,10 @@ pub(crate) enum DriverOutcome {
 pub(crate) trait HarnessDriver: Send + Sync {
     fn id(&self) -> &str;
     fn traits(&self) -> &DriverTraits;
+    /// Whether a continuation can use an existing thread in this mode.
+    fn resumes_in(&self, _mode: &EffectiveMode) -> bool {
+        self.traits().resumes_native_thread
+    }
     /// Whether the driver can run `target`, and what its candidate records.
     /// Asked on every routing decision, so it starts no attempt, and starts
     /// a process only to check an executable it holds no current answer

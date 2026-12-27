@@ -977,7 +977,7 @@ async fn external_package_discloses_standing_orders_only_when_granted_and_never_
     const ORDERS: &str = "Standing orders: answer in French";
     for disclose in [false, true] {
         let selection = HarnessSelection { disclose_standing_orders: disclose, ..Default::default() };
-        let package = super::disclosure::Package::chat(&turn, &selection, ORDERS, &canonical).await.unwrap();
+        let (package, _) = super::disclosure::Package::chat(&turn, &selection, ORDERS, &canonical, None).await.unwrap();
         let prompt: serde_json::Value = serde_json::from_str(&package.prompt).unwrap();
         assert_eq!(prompt["standing_instructions"].as_str(), disclose.then_some(ORDERS));
         assert!(prompt.get("personal_preferences").is_none() && !package.prompt.contains("Lyon"));

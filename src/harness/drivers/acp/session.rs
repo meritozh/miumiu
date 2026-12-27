@@ -49,7 +49,7 @@ pub(super) struct Attempt<'a> {
     pub jail: Jail<'a>,
     /// The value of the agent's model option, if the entry sets one.
     pub model: Option<&'a str>,
-    /// The session to load, if the agent can load one.
+    /// The session this prompt continues. A delta cannot start a new session.
     pub resume: Option<&'a str>,
     /// The disclosed package, sent as one text block.
     pub prompt: &'a str,
@@ -182,13 +182,10 @@ async fn restore(
 ) -> Result<(v2::SessionId, Vec<v2::SessionConfigOption>)> {
     if let Some(id) = attempt.resume {
         let resume = v2::ResumeSessionRequest::new(id.to_owned(), attempt.cwd);
-        match client::opening(inbox, "session/resume", cx.send_request(resume).block_task()).await? {
-            Ok(loaded) => return Ok((v2::SessionId::new(id.to_owned()), loaded.config_options)),
-            Err(error) if acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error) => {
-                return Err(error.into())
-            }
-            Err(error) => tracing::info!(session = id, %error, "session/resume refused, opening a new session"),
-        }
+        let loaded = client::opening(inbox, "session/resume", cx.send_request(resume).block_task())
+            .await?
+            .context("the agent refused session/resume for a continuation")?;
+        return Ok((v2::SessionId::new(id.to_owned()), loaded.config_options));
     }
     let new = v2::NewSessionRequest::new(attempt.cwd);
     let opened = client::opening(inbox, "session/new", cx.send_request(new).block_task())
