@@ -15,3 +15,4 @@ pub mod tool;
 pub mod entry;
 pub mod restart;
 pub mod session;
+pub mod render;
