@@ -13,7 +13,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。各项能力通过�
 | 准备离线测试所需依赖 | `cargo fetch --locked` |
 | 提交前检查（以修改 `miumiu-core` 为例） | `cargo test --locked --offline -p miumiu-core` |
 | 全量测试（含 macOS 桌面端，按需运行） | `cargo test --locked --offline --workspace --features desktop` |
-| 运行一个测试（示例） | `cargo test --locked --offline -p miumiu --lib composition::bundle::tests::default_bundle_profile_contains_only_compiled_features -- --exact` |
+| 运行一个测试（示例） | `cargo test --locked --offline -p miumiu --lib composition::root::tests::runtime_profile_minimal_only_offers_workspace_tools -- --exact` |
 | 启动 NSH 桌面端（标准 NSH CLI，推荐先构建 `miumiu` 二进制） | `nsh run`（或 `nsh dev`） |
 | 校验 / 构建 / 测试 NSH 桌面端（Rust + TSX） | `nsh check` / `nsh build` / `nsh test` |
 | 通过 Cargo 启动 macOS 桌面端 | `cargo run --locked --features desktop --bin miumiu-desktop` |
@@ -26,7 +26,7 @@ MiuMiu 是用 Rust 编写的高度模块化个人智能体。各项能力通过�
 
 ### Gotchas
 
-- `bundle-standard` 默认启用，且在多个 bundle 同时启用时优先。验证 Minimal 或 Research 时使用 `--no-default-features --features bundle-minimal` 或 `--no-default-features --features bundle-research`。
+- 默认构建包含所有能力实现，`desktop` 仅用于 macOS 桌面端。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 3）。运行 `tools/verify-architecture.sh profiles` 检查运行时授权与委派衰减。
 - 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
 - shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10 起的调试构建（`nsh test`、`nsh run`，0.11.0 照旧）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
 - 桌面端文案在根目录 `locales/`（NSH 要求与 `nsh.json` 同级）：新加或改动界面文字时，`en.yml` 与 `zh.yml` 同时改，TSX 用 `nsh/i18n` 的 `t`，不写字面量。`nsh check` 检查 `t` 的键与 `%{name}` 参数，但某种语言缺键只报警告，`cargo test -p miumiu-native --test desktop_locales` 才会失败；`nsh test` 默认按 `en-US` 打开应用（`open(..., { locale })` 改系统语言）。

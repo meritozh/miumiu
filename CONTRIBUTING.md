@@ -6,7 +6,7 @@
 
 ## 验证入口
 
-当前改动按影响范围运行检查。需要覆盖完整单仓库工作区和 macOS 桌面端时，运行 `cargo test --locked --offline --workspace --features desktop`；验证精简装配组合时分别运行 `--no-default-features --features bundle-minimal` 与 `--no-default-features --features bundle-research`。
+当前改动按影响范围运行检查。需要覆盖完整单仓库工作区和 macOS 桌面端时，运行 `cargo test --locked --offline --workspace --features desktop`。运行 `tools/verify-architecture.sh core profiles` 验证非桌面工作区、运行时能力授权与委派衰减。
 
 ## 1. 逻辑正确性优先于改动最小
 
