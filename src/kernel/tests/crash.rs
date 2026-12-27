@@ -1,4 +1,4 @@
-//! Stop the async runtime while the writer is between durable commit and
+//! Stop the async runtime just before or after a durable write, before
 //! acknowledgement. A dropped Kernel must not flush, dispatch or settle.
 use super::*;
 use crate::llm::providers::mock::MockStreamEvent as Mock;
@@ -20,9 +20,22 @@ pub(super) struct Cut {
     pub record: Record,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    Before(fn(&Entry) -> bool),
+    After(fn(&Entry) -> bool),
+}
+
+pub(super) struct Interrupted {
+    pub root: SessionId,
+    pub request: Submission,
+    pub receipt: Receipt,
+    pub cut: Cut,
+}
+
 struct PausedStore {
     db: mmdb::Store,
-    at: fn(&Entry) -> bool,
+    boundary: Boundary,
     reached: tokio::sync::mpsc::Sender<(Cut, mpsc::Sender<()>)>,
 }
 
@@ -36,16 +49,24 @@ impl Store for PausedStore {
     }
 
     fn commit_tree(&self, batch: &[ChangeSet]) -> Result<CommitCursor, StoreError> {
+        let (Boundary::Before(at) | Boundary::After(at)) = self.boundary;
         let Some((id, record)) = batch.iter().find_map(|c| {
             c.entries
                 .iter()
-                .find(|r| (self.at)(&r.entry))
+                .find(|r| at(&r.entry))
                 .map(|r| (c.session, r.clone()))
         }) else {
             return self.db.commit_tree(batch);
         };
-        let (_, before) = self.snapshot().session_tip(id)?.unwrap();
-        let cursor = self.db.commit_tree(batch)?;
+        let view = self.snapshot();
+        let (_, tip) = view.session_tip(id)?.unwrap();
+        let (before, cursor, record) = match self.boundary {
+            Boundary::After(_) => (tip, self.db.commit_tree(batch)?, record),
+            Boundary::Before(_) => {
+                let previous = view.records(id, tip - 1).next().unwrap()?;
+                (tip - 1, view.cursor()?, previous)
+            }
+        };
         let (release, blocked) = mpsc::channel();
         let cut = Cut {
             id,
@@ -73,38 +94,58 @@ pub(super) fn interrupt(
     open: OpenSession,
     at: fn(&Entry) -> bool,
 ) -> Cut {
+    let interrupted = interrupt_tree(path, drivers, open, Boundary::After(at));
+    assert_eq!(interrupted.root, interrupted.cut.id);
+    interrupted.cut
+}
+
+pub(super) fn interrupt_tree(
+    path: &Path,
+    drivers: Drivers,
+    open: OpenSession,
+    boundary: Boundary,
+) -> Interrupted {
+    let unpublished = u64::from(matches!(boundary, Boundary::After(_)));
     let (reached, mut waiting) = tokio::sync::mpsc::channel(1);
     let store = PausedStore {
         db: mmdb::Store::create(path).unwrap(),
-        at,
+        boundary,
         reached,
     };
-    let (cut, release, thread, published) = {
+    let (interrupted, release, thread, published) = {
         let runtime = runtime();
         let kernel = Kernel::start(store, drivers).unwrap();
-        let (cut, release) = runtime.block_on(async {
+        let (interrupted, release) = runtime.block_on(async {
             let id = kernel.open(open).await.unwrap();
-            kernel
-                .submit(id, input("inspect", WhenBusy::Reject))
-                .await
-                .unwrap();
+            let request = input("inspect", WhenBusy::Reject);
+            let receipt = kernel.submit(id, request.clone()).await.unwrap();
             let (cut, release) = tokio::time::timeout(Duration::from_secs(15), waiting.recv())
                 .await
                 .expect("writer did not reach the kill point")
                 .unwrap();
-            assert_eq!(cut.id, id);
-            assert_eq!(kernel.writer.published.borrow().0 + 1, cut.cursor.0);
-            (cut, release)
+            assert_eq!(
+                kernel.writer.published.borrow().0 + unpublished,
+                cut.cursor.0
+            );
+            (
+                Interrupted {
+                    root: id,
+                    request,
+                    receipt,
+                    cut,
+                },
+                release,
+            )
         });
         // Drop all actors and workers before releasing the blocked writer.
         // Neither Kernel::shutdown nor Kernel::reopen runs here.
         drop(runtime);
-        (cut, release, kernel.thread, kernel.writer.published)
+        (interrupted, release, kernel.thread, kernel.writer.published)
     };
     drop(release);
     thread.join().unwrap();
-    assert_eq!(published.borrow().0 + 1, cut.cursor.0);
-    cut
+    assert_eq!(published.borrow().0 + unpublished, interrupted.cut.cursor.0);
+    interrupted
 }
 
 pub(super) fn reopen(path: &Path, drivers: Drivers, cut: &Cut) -> Kernel {
@@ -274,4 +315,87 @@ fn kill_point_4_after_commit_before_broadcast_replays_once() {
         assert_eq!(model.request_count(), 2);
         kernel.shutdown().await.unwrap();
     });
+}
+
+pub(super) fn accepted(entry: &Entry) -> bool {
+    matches!(entry, Entry::External {
+        update: miumiu_core::entry::ExternalUpdate::Accepted { message_id }, ..
+    } if !message_id.is_empty())
+}
+
+fn cut_prompt(boundary: Boundary, mode: miumiu_core::permission::InteractionMode) {
+    use crate::agents::acp::peer::{Prompted, Script};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (drivers, agent) = external::peer(
+        dir.path(),
+        Script::answering([Prompted::UntilCancelled {
+            chunk: "unfinished",
+        }]),
+    );
+    let mut open = external::expert(dir.path());
+    open.mode.interaction = mode;
+    let Interrupted {
+        root,
+        request,
+        receipt,
+        cut,
+    } = interrupt_tree(&path, drivers.clone(), open, boundary);
+    assert_eq!(root, cut.id);
+    match boundary {
+        Boundary::Before(_) => assert!(matches!(cut.record.entry, Entry::ExternalPrompt { .. })),
+        Boundary::After(_) => assert!(accepted(&cut.record.entry)),
+    }
+    let kernel = reopen(&path, drivers, &cut);
+    runtime().block_on(async {
+        let writable = mode != miumiu_core::permission::InteractionMode::Plan;
+        restart::check_interrupted(&kernel, root, writable).await;
+        let page = kernel.watch(root, None).next().await.unwrap();
+        assert_eq!(page.cursor.0, cut.cursor.0 + 1);
+        let (durable, recovered) = page.records.split_at(cut.record.seq as usize);
+        assert!(!durable
+            .iter()
+            .any(|r| matches!(r.entry, Entry::Outcome { .. } | Entry::TurnEnd { .. })));
+        assert_eq!(
+            durable.iter().filter(|r| accepted(&r.entry)).count(),
+            usize::from(matches!(boundary, Boundary::After(_)))
+        );
+        let intent = durable
+            .iter()
+            .find_map(|r| match &r.entry {
+                Entry::Intent(i) => Some(i),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(recovered[0].entry,Entry::Outcome{call,..} if call==intent.call));
+        let kernel = kernel.reopen(path).await.unwrap();
+        assert_eq!(kernel.submit(root, request).await.unwrap(), receipt);
+        let replay = kernel.watch(root, None).next().await.unwrap();
+        assert_eq!(
+            (replay.cursor, &replay.records),
+            (page.cursor, &page.records)
+        );
+        kernel.shutdown().await.unwrap();
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.keys, [Some(intent.key.unwrap().0.to_string())]);
+        assert_eq!(seen.prompts.len(), 1);
+        assert_eq!(seen.new_sessions.len(), 1);
+        assert!(seen.loaded.is_empty());
+    });
+}
+
+#[test]
+fn kill_point_2_after_acp_send_before_message_id_never_resends() {
+    cut_prompt(
+        Boundary::Before(accepted),
+        miumiu_core::permission::InteractionMode::Default,
+    );
+}
+
+#[test]
+fn kill_point_3_after_message_id_before_outcome_recovers_by_mode() {
+    use miumiu_core::permission::InteractionMode;
+    for mode in [InteractionMode::Plan, InteractionMode::Default] {
+        cut_prompt(Boundary::After(accepted), mode);
+    }
 }

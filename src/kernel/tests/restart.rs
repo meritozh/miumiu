@@ -21,7 +21,7 @@ async fn claims(kernel: &Kernel) -> Vec<mmdb::store::Claim> {
         .unwrap()
 }
 
-async fn check_interrupted(kernel: &Kernel, id: SessionId, writable: bool) {
+pub(super) async fn check_interrupted(kernel: &Kernel, id: SessionId, writable: bool) {
     let rows = kernel.watch(id, None).next().await.unwrap().records;
     let intent = rows
         .iter()
