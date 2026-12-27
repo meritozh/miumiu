@@ -1,8 +1,9 @@
 //! Harness selection, driver traits and versioned profile descriptions.
 use crate::{
     llm::RouteConfig,
-    permission::{EffectiveMode, InteractionMode, RuntimeMode, RuntimeModes},
+    permission::{EffectiveMode, InteractionMode, RuntimeMode},
 };
+pub use miumiu_core::permission::DriverModes;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -192,15 +193,6 @@ pub enum WorkspaceNeed {
     Directory,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DriverModes {
-    /// Only reads: every attempt it runs is in plan.
-    PlanOnly,
-    /// Runs attempts in either interaction mode, at these runtime modes.
-    Runtime(RuntimeModes),
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
     /// The driver that runs this profile: the driver of that id, or the
@@ -299,6 +291,7 @@ pub struct NativeBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permission::RuntimeModes;
     use serde_json::json;
 
     /// A turn and a profile name their modes; the flags the modes replaced

@@ -1,5 +1,6 @@
 pub mod effect;
 pub mod feature;
+pub mod permission;
 pub mod run;
 
 pub use effect::EffectClass;
