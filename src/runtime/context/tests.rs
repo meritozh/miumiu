@@ -152,6 +152,7 @@ fn params(turn: Arc<ContextTurn>, registry: &TestRegistry, events: broadcast::Se
     AgentRunParams {
         binding: None,
         continuation: None,
+        compaction_summary: None,
         system_prompt: Some("Complete the research task. Do not repeat unknown effects.".into()),
         history: Vec::new(),
         prompt: ModelMessage::user("complete the research"),

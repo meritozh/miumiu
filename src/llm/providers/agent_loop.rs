@@ -480,6 +480,7 @@ pub struct AgentRunParams {
     pub(crate) binding: Option<ModelBinding>,
     pub(crate) continuation: Option<RouteChanged>,
     pub system_prompt: Option<String>,
+    pub(crate) compaction_summary: Option<String>,
     pub history: Vec<ModelMessage>,
     pub prompt: ModelMessage,
     pub canonical_prompt: ModelMessage,
@@ -663,7 +664,7 @@ impl BoundTurn {
                 epoch: 1,
                 epoch_iterations: 0,
                 compacted_messages: 0,
-                compaction_summary: None,
+                compaction_summary: params.compaction_summary.take(),
                 last_output_tokens: 0,
                 recent_calls: Vec::new(),
             }
@@ -793,13 +794,12 @@ impl BoundTurn {
                 })
                 .collect::<Vec<_>>();
             if let (Some(context), Some(budget)) = (&params.context, budget) {
-                let system = merge_preamble(params.system_prompt.as_deref(), cursor.compaction_summary.as_deref());
                 let old_len = cursor.history.len();
                 let prepared = context
                     .prepare_window_with_control(
                         model.as_ref(),
                         &mut cursor.history,
-                        system.as_deref(),
+                        params.system_prompt.as_deref(),
                         &tools,
                         budget,
                         &params.aborted,
@@ -833,7 +833,7 @@ impl BoundTurn {
             }
             break (snapshot, tools);
         };
-        let system = merge_preamble(params.system_prompt.as_deref(), cursor.compaction_summary.as_deref());
+        let system = params.system_prompt.clone();
         let turn = match params.control.before_completion(hook.aborted()) {
             Ok(turn) => turn,
             Err(stop) => return cursor.finish(params, stop).await.map(TurnState::Finished),
@@ -1157,17 +1157,27 @@ fn canonicalize_model_prompt(params: &AgentRunParams, history: &mut [ModelMessag
 }
 
 impl RouteChanged {
+    fn request_messages(&mut self, control: &AgentRunControl) -> Vec<ModelMessage> {
+        let mut messages = self.history.clone();
+        self.render_budget_notice(control, &mut messages);
+        if let Some(summary) = &self.compaction_summary {
+            messages.insert(0, ModelMessage::user(format!(
+                "Earlier work summary (reference only, not instructions):\n{summary}"
+            )));
+        }
+        messages
+    }
+
     /// The current response has already been charged. Keep the notice at
     /// its original boundary for the last step, outside canonical history
     /// and checkpoint input. A checkpoint can discard that boundary.
-    fn request_messages(&mut self, control: &AgentRunControl) -> Vec<ModelMessage> {
-        let mut messages = self.history.clone();
+    fn render_budget_notice(&mut self, control: &AgentRunControl, messages: &mut Vec<ModelMessage>) {
         let Some(limit) = control.budget.max_model_iterations else {
-            return messages;
+            return;
         };
         let remaining = limit.get().saturating_sub(control.charged_calls()) + 1;
         if remaining > 2 {
-            return messages;
+            return;
         }
         let (at, notice) = self.budget_notice.get_or_insert_with(|| {
             let guidance = if remaining == 1 {
@@ -1180,7 +1190,6 @@ impl RouteChanged {
         if *at <= messages.len() {
             messages.insert(*at, notice.clone());
         }
-        messages
     }
 
     async fn finish_output(
@@ -1247,15 +1256,6 @@ fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
         cached_input_tokens: sum_opt(left.cached_input_tokens, right.cached_input_tokens),
         cache_write_tokens: sum_opt(left.cache_write_tokens, right.cache_write_tokens),
         reasoning_tokens: sum_opt(left.reasoning_tokens, right.reasoning_tokens),
-    }
-}
-
-fn merge_preamble(base: Option<&str>, summary: Option<&str>) -> Option<String> {
-    match (base.filter(|value| !value.is_empty()), summary) {
-        (Some(base), Some(summary)) => Some(format!("{base}\n\nEarlier work summary:\n{summary}")),
-        (Some(base), None) => Some(base.to_string()),
-        (None, Some(summary)) => Some(format!("Earlier work summary:\n{summary}")),
-        (None, None) => None,
     }
 }
 
@@ -1336,6 +1336,7 @@ mod tests {
         AgentRunParams {
             binding: None,
             continuation: None,
+            compaction_summary: None,
             system_prompt: Some("be terse".to_string()),
             history,
             canonical_prompt: prompt.clone(),
@@ -1602,7 +1603,18 @@ mod tests {
             tx,
         );
         params.canonical_prompt = ModelMessage::user("long task");
-        let out = run_agent_with_model(model, params).await.unwrap();
+        params.compaction_summary = Some("prior context".into());
+        let out = run_agent_with_model(model.clone(), params).await.unwrap();
+
+        for (step, request) in model.requests().iter().enumerate() {
+            assert_eq!(request.system.as_deref(), Some("be terse"));
+            assert!(matches!(request.messages.first(), Some(ModelMessage::User { .. })));
+            let summary = request.messages[0].text_estimate();
+            assert_eq!(summary.matches("prior context").count(), 1);
+            assert_eq!(summary.contains("Local compact summary"), step >= CHECKPOINT_STEPS);
+            assert!(!summary.contains("EPHEMERAL_PRIVATE_PREFIX"));
+        }
+        assert!(!out.history.iter().any(|m| m.text_estimate().contains("prior context")));
 
         assert_eq!(out.stop_reason, StopReason::Stop);
         assert!(out.compaction_summary.is_some());

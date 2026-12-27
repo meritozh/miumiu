@@ -877,6 +877,7 @@ mod tests {
         AgentRunParams {
             binding: None,
             continuation: None,
+            compaction_summary: None,
             system_prompt: None,
             history: Vec::new(),
             prompt: ModelMessage::user("hi"),

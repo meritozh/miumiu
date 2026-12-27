@@ -272,19 +272,7 @@ impl Agent {
         };
         let prior_history_len = history.len();
 
-        let system_prompt = {
-            let summary = self.conversation_summary.read().await;
-            let mut prompt = self.config.system_prompt.clone();
-            if let Some(s) = summary.as_deref() {
-                if !prompt.is_empty() {
-                    prompt.push_str("\n\n");
-                }
-                prompt.push_str("Earlier conversation summary:\n");
-                prompt.push_str(s);
-            }
-            (!prompt.is_empty()).then_some(prompt)
-        };
-
+        let system_prompt = &self.config.system_prompt;
         let model_prompt_value = serde_json::to_value(&prompt)?;
         let child = run_context.as_ref().is_some_and(|run| {
             run.work.is_some() && run.kind == crate::runtime::run::RunKind::Subagent
@@ -296,7 +284,8 @@ impl Agent {
         let params = AgentRunParams {
             binding: None,
             continuation: None,
-            system_prompt,
+            system_prompt: (!system_prompt.is_empty()).then(|| system_prompt.clone()),
+            compaction_summary: self.conversation_summary.read().await.clone(),
             history,
             prompt,
             canonical_prompt: canonical_prompt.clone(),
@@ -323,15 +312,7 @@ impl Agent {
 
         match self.router.run_agent(params).await {
             Ok(output) => {
-                if let Some(epoch_summary) = output.compaction_summary.as_deref() {
-                    let mut summary = self.conversation_summary.write().await;
-                    *summary = Some(match summary.take() {
-                        Some(existing) if !existing.is_empty() => {
-                            format!("{existing}\n\n{epoch_summary}")
-                        }
-                        _ => epoch_summary.to_string(),
-                    });
-                }
+                *self.conversation_summary.write().await = output.compaction_summary;
                 {
                     let mut history = self.history.write().await;
                     *history = output.history;
