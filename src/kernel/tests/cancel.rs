@@ -14,7 +14,7 @@ use tokio::{
     time::{advance, pause, resume, timeout, Duration},
 };
 
-async fn preview(watch: &mut Watch) -> Draft {
+pub(super) async fn preview(watch: &mut Watch) -> Draft {
     timeout(Duration::from_secs(10), async {
         loop {
             let (page, draft) = watch.next_with_drafts().await.unwrap();

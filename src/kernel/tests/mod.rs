@@ -81,6 +81,7 @@ mod children;
 mod compaction;
 mod control;
 mod crash;
+mod delegation;
 mod external;
 mod history;
 mod inbox;

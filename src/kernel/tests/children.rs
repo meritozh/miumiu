@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::time::{timeout, Duration};
 
 #[derive(Default)]
-pub(super) struct Family(Echo);
+pub(super) struct Family(pub(super) Echo);
 
 #[async_trait::async_trait]
 impl ToolHost for Family {
@@ -38,7 +38,7 @@ fn delegate() -> Mock {
     Mock::tool_call("child", "delegate", json!({"task":"small task"}))
 }
 
-fn echo(text: &str) -> Mock {
+pub(super) fn echo(text: &str) -> Mock {
     Mock::tool_call("echo", "echo", json!({"text":text}))
 }
 
