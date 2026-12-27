@@ -25,9 +25,7 @@ pub(crate) enum DirectToolRecord {
     NotStarted,
     /// The operation ended; its result as recorded.
     Ended(ToolResult),
-    /// The operation id names another run in the session: one of another
-    /// kind, or a graph node's execution, whose turn is a tool's too but
-    /// runs under its graph run.
+    /// The operation id belongs to a different kind of turn or a child run.
     Taken,
 }
 

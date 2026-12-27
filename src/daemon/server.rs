@@ -3181,23 +3181,22 @@ mod tests {
         let chat = seed_completed_chat_turn(&runtime, "main", "hello", "hi", 1).await;
         assert!(matches!(execute(request(&chat)).await, Err(ApiError(StatusCode::CONFLICT, _))));
 
-        // A graph node's execution is a tool's turn too, under its graph run: an
-        // id that names one is refused whether the node runs or has ended, and
-        // the node's turn is left as it was.
-        let node_id = "graph-run:1:read:1";
-        let mut node = RunContext::external("main", node_id, runtime.feature_snapshot());
-        node.parent_run_id = Some("graph-run".into());
-        runtime.context.begin_node_turn(&node, "read", &json!({}), ToolEffectContract::read_only()).await.unwrap();
-        assert!(matches!(execute(request(node_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
-        assert!(matches!(runtime.context.turn_state("main", node_id).await.unwrap(), Some(mmdb::context::TurnState::Open(_))));
-        let read = crate::tools::types::ToolResult {
+        // A tool turn with a parent belongs to that parent. A direct retry
+        // must neither interrupt it nor return its result.
+        let child_id = "child-read";
+        let mut child = RunContext::external("main", child_id, runtime.feature_snapshot());
+        child.parent_run_id = Some(chat);
+        let turn = runtime.context.begin_direct_tool(&child, "read", &json!({}), ToolEffectContract::read_only()).await.unwrap();
+        assert!(matches!(execute(request(child_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+        assert!(matches!(runtime.context.turn_state("main", child_id).await.unwrap(), Some(mmdb::context::TurnState::Open(_))));
+        let read = ToolResult {
             context_sources: Vec::new(), success: true, output: json!({}), outcome: ToolOutcome::Succeeded, error: None,
         };
-        runtime.context.end_node_turn(&node, "read", &read).await.unwrap();
-        assert!(matches!(execute(request(node_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
-        match runtime.context.turn_state("main", node_id).await.unwrap() {
+        turn.end(&read).await.unwrap();
+        assert!(matches!(execute(request(child_id)).await, Err(ApiError(StatusCode::CONFLICT, _))));
+        match runtime.context.turn_state("main", child_id).await.unwrap() {
             Some(mmdb::context::TurnState::Closed(summary)) => assert_eq!(summary.outcome.status, mmdb::context::TurnStatus::Completed),
-            other => panic!("expected the node's turn to be closed, got {other:?}"),
+            other => panic!("expected the child's turn to be closed, got {other:?}"),
         }
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
