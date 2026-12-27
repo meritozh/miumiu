@@ -28,6 +28,10 @@ pub struct Submission {
     pub author: Author,
     pub parts: Vec<Part>,
     pub reply_to: Option<Seq>,
+    /// Explicit authorization to send this new task alone if the native
+    /// session refuses to resume. Never inferred from the wording.
+    #[serde(default)]
+    pub self_contained: bool,
     pub when_busy: WhenBusy,
     pub budget: Budget,
 }
@@ -86,6 +90,8 @@ pub struct TurnRecord {
     pub draft: String,
     pub step: u32,
     pub generating: bool,
+    #[serde(default)]
+    pub self_contained: bool,
     pub pending: VecDeque<PendingCall>,
 }
 

@@ -99,6 +99,7 @@ fn input(text: &str, when_busy: WhenBusy) -> Submission {
         author: Author::Owner,
         parts: vec![Part::Text(text.into())],
         reply_to: None,
+        self_contained: false,
         when_busy,
         budget: Default::default(),
     }

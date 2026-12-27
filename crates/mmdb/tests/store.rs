@@ -136,6 +136,7 @@ fn input(n: u128) -> Submission {
         author: Author::Owner,
         parts: vec![Part::Text(format!("task {n}"))],
         reply_to: None,
+        self_contained: false,
         when_busy: WhenBusy::Queue,
         budget: Default::default(),
     }

@@ -9,6 +9,7 @@ impl Submission {
                 self.author,
                 &self.parts,
                 self.reply_to,
+                self.self_contained,
                 self.when_busy,
                 self.budget,
                 spec.epoch,
@@ -35,6 +36,13 @@ impl Decision<'_> {
             }
             self.change.replay = Some(*receipt);
             return Ok(());
+        }
+        if input.self_contained
+            && (input.reply_to.is_some()
+                || input.author != Author::Owner
+                || !matches!(spec.agent, AgentRef::External { .. }))
+        {
+            return Err(Rejection::InvalidInput);
         }
         if input
             .parts
@@ -130,6 +138,7 @@ impl Decision<'_> {
                 draft: String::new(),
                 step: 0,
                 generating: false,
+                self_contained: input.self_contained,
                 pending: VecDeque::new(),
             });
         }

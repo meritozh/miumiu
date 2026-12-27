@@ -348,3 +348,126 @@ async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
     );
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn resume_after_reopen_sends_only_owner_delta_and_never_crosses_a_fork_or_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let mut script = Script::answering([
+        answer("first answer"),
+        answer("second answer"),
+        answer("fork answer"),
+        answer("new epoch"),
+    ]);
+    script.replay = vec!["remote replay"];
+    let (drivers, agent) = peer(dir.path(), script);
+    let kernel = Kernel::start(mmdb::Store::create(&path).unwrap(), drivers).unwrap();
+    let mut spec = expert(dir.path());
+    spec.mode.interaction = miumiu_core::permission::InteractionMode::Plan;
+    let id = kernel.open(spec).await.unwrap();
+    kernel
+        .submit(id, input("initial task", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let initial = through_turn(&mut kernel.watch(id, None), 1).await;
+    let at = initial.last().unwrap().seq;
+    let kernel = kernel.reopen(path).await.unwrap();
+    kernel
+        .submit(id, input("delta only", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let continued = through_turn(&mut kernel.watch(id, Some(at)), 2).await;
+    assert!(!format!("{continued:?}").contains("remote replay"));
+    let fork = kernel.fork(id, at).await.unwrap();
+    kernel
+        .submit(fork, input("fork task", WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(fork, Some(at)), 2).await;
+    let preview = kernel.purge(fork, None).await.unwrap();
+    kernel.purge(fork, Some(preview.digest)).await.unwrap();
+    kernel
+        .submit(id, input("fresh", WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), 3).await;
+    {
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.loaded, ["session-1"]);
+        assert_eq!(seen.mcp_counts, [0, 0, 0, 0]);
+        assert_eq!(seen.new_sessions.len(), 3);
+        let prompts: Vec<serde_json::Value> = seen
+            .prompts
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 4);
+        assert_eq!(
+            prompts[1],
+            serde_json::json!([{"seq":at+1,"text":["delta only"]}])
+        );
+        assert_eq!(prompts[2]["goal"]["text"], serde_json::json!(["fork task"]));
+        assert_eq!(prompts[3]["goal"]["text"], serde_json::json!(["fresh"]));
+        assert_ne!(seen.keys[0], seen.keys[1]);
+    }
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_resume_opens_only_for_an_explicit_self_contained_new_task() {
+    for independent in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut script = Script::answering([answer("previous"), answer("new")]);
+        script.refuses_load = true;
+        let (drivers, agent) = peer(dir.path(), script);
+        let kernel = Kernel::start(
+            mmdb::Store::create(dir.path().join("store")).unwrap(),
+            drivers,
+        )
+        .unwrap();
+        let id = kernel.open(expert(dir.path())).await.unwrap();
+        let mut watch = kernel.watch(id, None);
+        kernel
+            .submit(id, input("first", WhenBusy::Reject))
+            .await
+            .unwrap();
+        through_turn(&mut watch, 1).await;
+        let mut request = input("new task", WhenBusy::Reject);
+        request.self_contained = independent;
+        kernel.submit(id, request.clone()).await.unwrap();
+        let second = through_turn(&mut watch, 2).await;
+        request.self_contained = !independent;
+        assert!(matches!(
+            kernel.submit(id, request).await,
+            Err(Error::Rejected(Rejection::Conflict))
+        ));
+        {
+            let seen = agent.seen.lock().unwrap();
+            assert_eq!(seen.loaded, ["session-1"]);
+            assert_eq!(seen.new_sessions.len(), 1 + usize::from(independent));
+            assert_eq!(seen.prompts.len(), seen.new_sessions.len());
+            if independent {
+                let prompt: serde_json::Value = serde_json::from_str(&seen.prompts[1]).unwrap();
+                assert_eq!(prompt["goal"]["text"], serde_json::json!(["new task"]));
+                assert!(!seen.prompts[1].contains("first"));
+                assert!(matches!(
+                    second.last().unwrap().entry,
+                    Entry::TurnEnd {
+                        outcome: Outcome::Completed,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(!second.iter().any(|r| matches!(r.entry, Entry::Intent(_))));
+                assert!(matches!(
+                    second.last().unwrap().entry,
+                    Entry::TurnEnd {
+                        outcome: Outcome::Failed(_),
+                        ..
+                    }
+                ));
+            }
+        }
+        kernel.shutdown().await.unwrap();
+    }
+}

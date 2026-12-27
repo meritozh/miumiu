@@ -95,6 +95,7 @@ pub struct Probe {
     pub version: String,
     pub profile_rev: String,
     pub checkout_rev: Option<String>,
+    pub resumable: bool,
 }
 
 pub struct ExternalSpec {

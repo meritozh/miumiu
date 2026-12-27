@@ -20,6 +20,7 @@ fn input(id: u128, when_busy: WhenBusy) -> Submission {
         author: Author::Owner,
         parts: vec![Part::Text(format!("input {id}"))],
         reply_to: None,
+        self_contained: false,
         when_busy,
         budget: Budget::default(),
     }

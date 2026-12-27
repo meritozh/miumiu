@@ -63,6 +63,7 @@ pub fn delegate(
             author: Author::ChildBrief,
             parts: vec![Part::Text(brief)],
             reply_to: None,
+            self_contained: false,
             when_busy: WhenBusy::Reject,
             budget,
         }),

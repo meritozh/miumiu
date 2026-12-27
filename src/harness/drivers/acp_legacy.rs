@@ -91,6 +91,7 @@ impl HarnessDriver for AcpDriver {
                 mode: turn.mode,
             },
             probe: ports::Probe {
+                resumable: self.resumes_in(&turn.mode),
                 version: String::new(),
                 profile_rev: turn.decision.profile_rev.clone().unwrap_or_default(),
                 checkout_rev: None,

@@ -31,6 +31,8 @@ pub(super) struct Worker {
     turn: Turn,
     session: SessionSpec,
     input: Result<Disclosure>,
+    previous: Option<Continuation>,
+    self_contained: bool,
     shutdown: CancellationToken,
     agent: Arc<dyn ExternalAgent>,
     mailbox: Mailbox,
@@ -121,6 +123,69 @@ fn first_prompt(view: &SessionView) -> Result<Disclosure> {
     })
 }
 
+/// Only the immediately preceding completed turn of this audience is a
+/// candidate. An interrupted or refused attempt invalidates continuation.
+struct Continuation {
+    binding: NativeBinding,
+    boundary: Digest,
+    delta: Result<Disclosure, miumiu_core::brief::DisclosureError>,
+}
+
+impl Continuation {
+    fn from_view(view: &SessionView, epoch: CommitCursor) -> Option<Self> {
+        let spec = &view.head.spec;
+        let prior = view.active()?.id.checked_sub(1)?;
+        if prior == 0 || !matches!(spec.kind, SessionKind::Chat) {
+            return None;
+        }
+        let visible = &view.window[view.window.partition_point(|r| r.seq < spec.visible_from)..];
+        let start = visible
+            .iter()
+            .rposition(|r| r.turn == prior && matches!(r.entry, Entry::Input { .. }))?;
+        let last = &visible[start..];
+        let mut records = last.iter().filter(|r| r.turn == prior);
+        let intent = records.find_map(|r| match &r.entry {
+            Entry::Intent(intent) => Some(intent),
+            _ => None,
+        })?;
+        let Entry::ExternalPrompt {
+            call,
+            through,
+            visibility,
+            ..
+        } = records.next()?.entry
+        else {
+            return None;
+        };
+        if call != intent.call
+            || visibility != epoch.0
+            || through < spec.visible_from
+            || !matches!(&records.next()?.entry, Entry::External { call: c, update: ExternalUpdate::Accepted { .. } } if *c == call)
+            || !records.any(|r| {
+                matches!(
+                    r.entry,
+                    Entry::TurnEnd {
+                        outcome: Outcome::Completed,
+                        ..
+                    }
+                )
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            binding: NativeBinding {
+                native_thread_id: intent.policy.target.clone(),
+                turn_id: intent.key?.0.to_string(),
+                profile_rev: intent.policy.revision.clone(),
+                storage_id: String::new(),
+            },
+            boundary: intent.policy.boundary,
+            delta: miumiu_core::brief::delta(visible, through),
+        })
+    }
+}
+
 impl Worker {
     pub fn new(
         view: &SessionView,
@@ -137,6 +202,8 @@ impl Worker {
             session: view.head.spec.clone(),
             turn: turn.id,
             input: first_prompt(view),
+            previous: Continuation::from_view(view, epoch),
+            self_contained: turn.self_contained,
             agent,
             mailbox,
             visibility,
@@ -175,7 +242,6 @@ impl Worker {
         let AgentRef::External { profile } = &self.session.agent else {
             return Err(Rejection::Denied.into());
         };
-        let input = self.input.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let reach = Reach::of(&self.session.features);
         let mode = self.session.mode_ceiling;
         if !self
@@ -198,16 +264,51 @@ impl Worker {
             _ = self.visibility.changed() => return Err(Rejection::Stale.into()),
             result = self.agent.probe(&target) => result?,
         };
-        let spec = ExternalSpec {
+        let mut spec = ExternalSpec {
             target,
             reach,
             probe,
             key: EffectKey(Uuid::new_v4()),
         };
+        if let Some(previous) = &self.previous {
+            if spec.probe.resumable && previous.boundary == self.boundary(&spec)? {
+                let delta = previous
+                    .delta
+                    .as_ref()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let end = self
+                    .prompt(exchange, &spec, Some(&previous.binding), delta)
+                    .await?;
+                if !matches!(end, ExternalEnd::ResumeRefused { .. })
+                    || !self.self_contained
+                    || exchange.binding.is_some()
+                    || self.stop.is_cancelled()
+                {
+                    return Ok(end);
+                }
+                // No Prepared, no prompt. Only an explicitly independent
+                // Owner task can open a fresh thread, with a fresh key.
+                spec.key = EffectKey(Uuid::new_v4());
+            }
+        }
+        let input = self.input.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        self.prompt(exchange, &spec, None, input).await
+    }
+
+    async fn prompt(
+        &self,
+        exchange: &mut Exchange,
+        spec: &ExternalSpec,
+        binding: Option<&NativeBinding>,
+        input: &Disclosure,
+    ) -> Result<ExternalEnd> {
+        if self.stop.is_cancelled() || *self.visibility.borrow() != self.epoch {
+            return Err(Rejection::Stale.into());
+        }
         let (events, stream) = mpsc::channel(16);
         let prompt = self.agent.prompt(
-            &spec,
-            None,
+            spec,
+            binding,
             Disclosure {
                 prompt: input.prompt.clone(),
                 through: input.through,
@@ -218,7 +319,7 @@ impl Worker {
         let driver = AssertUnwindSafe(prompt).catch_unwind();
         let mut visibility = self.visibility.clone();
         let run = async {
-            let (end, observed) = tokio::join!(driver, exchange.pump(self, &spec, input, stream));
+            let (end, observed) = tokio::join!(driver, exchange.pump(self, spec, input, stream));
             observed?;
             Ok(end.map_err(|_| anyhow::anyhow!("external agent panicked"))??)
         };

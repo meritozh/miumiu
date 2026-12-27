@@ -183,6 +183,7 @@ impl ExternalAgent for AcpDriver {
             profile_rev: self.spec.revision(&ready.workspace, &stamp)?,
             version: self.version(stamp).await?,
             checkout_rev: None,
+            resumable: self.resumes_in(&target.mode),
         })
     }
 
