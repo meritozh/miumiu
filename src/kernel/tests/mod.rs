@@ -81,6 +81,7 @@ mod compaction;
 mod control;
 mod external;
 mod history;
+mod inbox;
 mod recovery;
 mod turns;
 
