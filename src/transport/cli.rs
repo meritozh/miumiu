@@ -22,12 +22,6 @@ pub enum Commands {
         /// Target session ID (defaults to the daemon's default session).
         #[arg(long)]
         session: Option<String>,
-        /// Explicit Topic ID (UUID) to pin this chat or message to.
-        #[arg(long)]
-        topic: Option<String>,
-        /// Explicit message item ID to reply to within the session.
-        #[arg(long)]
-        reply_to: Option<String>,
         /// Send a single message non-interactively and exit.
         #[arg(long)]
         message: Option<String>,
@@ -169,13 +163,6 @@ pub enum ContextCommands {
         offset: u64,
         #[arg(long, default_value = "8192")]
         limit: usize,
-    },
-    /// List active, suspended, and resolved topics for a session.
-    Topics {
-        session: String,
-        /// Emit the raw JSON response instead of a formatted summary.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -324,8 +311,6 @@ mod tests {
             parse(&["miumiu", "chat"]).command,
             Commands::Chat {
                 session: None,
-                topic: None,
-                reply_to: None,
                 message: None,
             }
         ));
@@ -335,30 +320,19 @@ mod tests {
                 "chat",
                 "--session",
                 "sess-1",
-                "--topic",
-                "11111111-1111-4111-8111-111111111111",
-                "--reply-to",
-                "item-42",
                 "--message",
-                "Continue this topic"
+                "Continue this session"
             ])
             .command,
             Commands::Chat {
                 session: Some(s),
-                topic: Some(t),
-                reply_to: Some(r),
                 message: Some(m),
             } if s == "sess-1"
-                && t == "11111111-1111-4111-8111-111111111111"
-                && r == "item-42"
-                && m == "Continue this topic"
+                && m == "Continue this session"
         ));
-        assert!(matches!(
-            parse(&["miumiu", "context", "topics", "sess-1", "--json"]).command,
-            Commands::Context {
-                subcommand: ContextCommands::Topics { session, json: true }
-            } if session == "sess-1"
-        ));
+        assert!(Cli::try_parse_from(["miumiu", "chat", "--topic", "x"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "chat", "--reply-to", "item"]).is_err());
+        assert!(Cli::try_parse_from(["miumiu", "context", "topics", "sess-1"]).is_err());
         assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
         assert!(matches!(
             parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,

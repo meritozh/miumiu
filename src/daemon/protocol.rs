@@ -18,10 +18,9 @@ use crate::runtime::store::{ChatSessionSummary, ProjectRecord};
 use crate::skills::SkillPackage;
 
 pub use miumiu_contracts::daemon::{
-    capability_matches, path_segment, read_capability, validate_request_id, SessionTopicsResponse,
-    SetupProviderOption, TopicUpdatedEvent, UpdateTopicRequest, DAEMON_API_VERSION,
+    capability_matches, path_segment, read_capability, validate_request_id,
+    SetupProviderOption, DAEMON_API_VERSION,
     DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
-    TOPIC_UPDATED_EVENT,
 };
 pub use miumiu_contracts::log::RecentLogs;
 
@@ -339,8 +338,6 @@ pub struct WorkspaceFilesQuery {
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
-    pub topic_id: Option<String>,
-    #[serde(default)]
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
@@ -407,7 +404,6 @@ pub struct LimitQuery {
 #[serde(tag = "event", content = "value", rename_all = "snake_case")]
 pub enum DaemonEventPayload {
     Conversation(ConversationEvent),
-    TopicUpdated(TopicUpdatedEvent),
     HarnessChanged(crate::daemon::harness::SessionHarnessView),
     DesktopLayoutChanged { revision: u64 },
     ProjectsChanged(Vec<ProjectRecord>),
