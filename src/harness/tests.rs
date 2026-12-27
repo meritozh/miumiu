@@ -4652,9 +4652,7 @@ async fn reconcile_from_ends_refuses_ends_that_miss_an_awaited_action() {
     assert_eq!(harness.ledger().current(&parent.run_id).unwrap().unwrap().phase, AttemptPhase::NeedsReconciliation, "the command is not sent");
 }
 
-/// A read-only tool whose calls park while `parking` is set, telling the
-/// test they got there, as a read the daemon stopped under or one its node
-/// timed out on does; once it is cleared, calls answer at once.
+/// Signals when a delegated read has parked so the test can interrupt it.
 struct ParkedRead {
     reached: Arc<tokio::sync::Notify>,
     parking: Arc<std::sync::atomic::AtomicBool>,

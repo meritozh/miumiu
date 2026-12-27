@@ -121,7 +121,7 @@ fn extract_plain_exchange(turn: &ConversationTurnRecord) -> (String, String) {
             ConversationItemContent::AssistantMessage { text } if !text.trim().is_empty() => {
                 assistant = text.trim().to_string();
             }
-            // Strictly exclude ToolCall, Command, Workflow, Reasoning, Notice payloads.
+            // Keep only the plain text of the exchange.
             _ => {}
         }
     }

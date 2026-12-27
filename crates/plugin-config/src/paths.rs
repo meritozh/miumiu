@@ -5,7 +5,7 @@ pub struct RuntimePaths {
     pub root: String,
     pub config: String,
     pub state_dir: String,
-    /// Durable operational state: conversations, runs, workflows, and queues.
+    /// Durable operational state: conversations, runs, and queues.
     pub runtime_store_dir: String,
     /// Authoritative context, including original history and reusable records.
     pub memory_store_dir: String,

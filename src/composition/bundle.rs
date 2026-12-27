@@ -1116,7 +1116,7 @@ mod tests {
 
     #[cfg(feature = "feature-mcp")]
     #[tokio::test]
-    async fn mcp_discovers_and_calls_a_tool_without_graph() {
+    async fn mcp_discovers_and_calls_a_tool_with_only_mcp_enabled() {
         use crate::features::{FeatureProfile, EXTENSION_MCP};
 
         struct McpBundle;

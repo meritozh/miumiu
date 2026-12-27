@@ -664,12 +664,12 @@ fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
     let temp = tempfile::tempdir().unwrap();
     let db = open_fresh(&temp, "turns");
     let chat = run_store(&db, Some("chat"), None);
-    let graph = run_store(&db, Some("graph"), Some("chat"));
+    let child = run_store(&db, Some("child"), Some("chat"));
     let notice = HistoryKind::Notice;
 
     // Nothing is open yet: neither the run nor its parent can be continued.
     assert_eq!(violation(write(&chat, turn_record("early", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
-    assert_eq!(violation(write(&graph, turn_record("early-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&child, turn_record("early-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
     assert!(matches!(
         write(&run_store(&db, None, None), turn_record("no-run", notice.clone(), TurnMark::Continue)),
         Err(ContextError::InvalidInput(_))
@@ -680,9 +680,9 @@ fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
 
     // The child run has no turn of its own and continues its parent's turn.
     let call = HistoryKind::ToolCall { call_id: "leaf".into(), tool_name: "search".into(), message_id: None };
-    let call_receipt = write(&graph, turn_record("graph:call", call, TurnMark::Continue)).unwrap();
+    let call_receipt = write(&child, turn_record("child:call", call, TurnMark::Continue)).unwrap();
     let result = HistoryKind::ToolResult { call_id: "leaf".into(), outcome: ToolOutcome::Succeeded };
-    let result_receipt = write(&graph, turn_record("graph:result", result, TurnMark::Continue)).unwrap();
+    let result_receipt = write(&child, turn_record("child:result", result, TurnMark::Continue)).unwrap();
     let call_header = chat.head(&call_receipt.pin.record).unwrap();
     let entry = call_header.history.unwrap();
     assert_eq!((entry.turn, entry.turn_run.as_deref()), (TurnMark::Continue, Some("chat")));
@@ -693,10 +693,10 @@ fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
         (calls.calls[0].call_id.as_str(), &calls.calls[0].call.pin, calls.calls[0].result.as_ref().map(|r| &r.pin)),
         ("leaf", &call_receipt.pin, Some(&result_receipt.pin))
     );
-    assert!(chat.turn_calls("turns", "graph", None, 10).unwrap().calls.is_empty());
+    assert!(chat.turn_calls("turns", "child", None, 10).unwrap().calls.is_empty());
 
     // Only the opening run closes its turn; afterwards nothing continues it.
-    assert_eq!(violation(write(&graph, turn_record("graph:close", notice.clone(), close(TurnStatus::Completed)))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&child, turn_record("child:close", notice.clone(), close(TurnStatus::Completed)))), TurnViolation::NoOpenTurn);
     let mut outcome = TurnOutcome::new(TurnStatus::Failed);
     outcome.error = Some("provider failed".into());
     outcome.elapsed_ms = Some(42);
@@ -710,7 +710,7 @@ fn a_record_continues_only_an_open_turn_of_its_run_or_its_parent() {
         other => panic!("expected a closed turn, got {other:?}"),
     }
     assert_eq!(violation(write(&chat, turn_record("late", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
-    assert_eq!(violation(write(&graph, turn_record("late-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
+    assert_eq!(violation(write(&child, turn_record("late-child", notice.clone(), TurnMark::Continue))), TurnViolation::NoOpenTurn);
     assert_eq!(violation(write(&chat, turn_record("reopen", notice.clone(), open(TurnKind::Chat)))), TurnViolation::AlreadyClosed);
     assert_eq!(violation(write(&chat, turn_record("reclose", notice, close(TurnStatus::Completed)))), TurnViolation::NoOpenTurn);
     assert!(chat.open_turns(Some("turns"), None, 10).unwrap().turns.is_empty());
