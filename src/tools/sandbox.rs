@@ -1,6 +1,7 @@
 use crate::rooted_file;
 use crate::tools::confinement::{Access, Confinement, ProcessPolicy, Profile};
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -207,6 +208,31 @@ impl Sandbox {
     }
 }
 
+/// Whether `path` lies inside `jail` (review R3): it must be absolute and
+/// name no `.` or `..` component (a relative path would resolve against the
+/// daemon's directory); resolved through its symbolic links, it must lie in
+/// one of the jail's roots and in no protected directory.
+#[cfg(test)]
+fn contained(jail: &miumiu_core::permission::Jail<'_>, path: &Path) -> bool {
+    canonical(path).is_some_and(|resolved| jail.contains(&resolved))
+}
+
+/// Where the absolute `path` resolves: the path itself through its symbolic
+/// links if it exists, else its nearest existing ancestor so resolved with
+/// the rest joined back on. None for a relative path, one naming `.` or
+/// `..`, or one whose nearest existing entry does not resolve (a dangling
+/// or looping link).
+pub(crate) fn canonical(path: &Path) -> Option<PathBuf> {
+    let dotted = path.as_os_str().as_bytes().split(|byte| *byte == b'/').any(|part| part == b"." || part == b"..");
+    if !path.is_absolute() || dotted {
+        return None;
+    }
+    let existing = path.ancestors().find(|entry| entry.symlink_metadata().is_ok())?;
+    let rest = path.strip_prefix(existing).ok()?;
+    let resolved = existing.canonicalize().ok()?;
+    Some(if rest.as_os_str().is_empty() { resolved } else { resolved.join(rest) })
+}
+
 impl Sandbox {
     /// Whether confined processes can run here: without a working `sandbox-exec`
     /// every confinement below is refused.
@@ -339,6 +365,47 @@ fn canonical_projection(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The workspace check of an edit (review R3): a path must be absolute,
+    /// name no `.` or `..`, and resolve, through its links, into a root and
+    /// out of every protected directory. A path that does not exist yet
+    /// resolves through its nearest existing ancestor; a dangling link does
+    /// not resolve at all.
+    #[test]
+    fn a_path_is_inside_the_jail_only_where_it_resolves_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let workspace = root.join("ws");
+        std::fs::create_dir_all(workspace.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), workspace.join("escape")).unwrap();
+        std::os::unix::fs::symlink(workspace.join("src"), root.join("outside/back")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), workspace.join("dangling")).unwrap();
+        let roots = [workspace.clone()];
+        let protects = |path: &Path| path.ends_with("guarded") || path.starts_with(root.join("ws/guarded"));
+        let jail = miumiu_core::permission::Jail { roots: &roots, protects: &protects };
+        let at = |path: PathBuf| contained(&jail, &path);
+
+        assert!(at(workspace.join("src/main.rs")), "an existing directory's new file");
+        assert!(at(workspace.join("src/new/deeper/file.rs")), "a path that does not exist yet");
+        assert!(at(root.join("outside/back/main.rs")), "a link from outside into the workspace");
+        assert!(!at(workspace.join("escape/file.rs")), "a link out of the workspace");
+        assert!(!at(workspace.join("dangling")), "a dangling link");
+        assert!(!at(workspace.join("dangling/file.rs")), "below a dangling link");
+        assert!(!at(workspace.join("guarded/file.rs")), "a protected directory in the workspace");
+        assert!(!at(workspace.join("src/../../outside/file.rs")), "a `..` component");
+        assert!(!at(workspace.join("nope/../../../etc/passwd")), "R3's example");
+        assert!(!at(workspace.join("./src/main.rs")), "a `.` component");
+        assert!(!at(workspace.join("src/.")), "a trailing `.`");
+        assert!(!at(PathBuf::from("src/main.rs")), "a relative path");
+        assert!(!at(root.join("outside/file.rs")), "outside the workspace");
+        // The temporary directory's own alias (/var for /private/var on
+        // macOS) resolves to the same canonical workspace.
+        let alias = Path::new("/var").join(workspace.strip_prefix("/private/var").unwrap_or(&workspace));
+        if alias != workspace && alias.exists() {
+            assert!(at(alias.join("src/main.rs")), "the workspace through an alias");
+        }
+    }
 
     #[test]
     fn protected_directories_are_refused_inside_the_workspace_and_carry_over_on_rebind() {

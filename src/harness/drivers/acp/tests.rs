@@ -558,6 +558,41 @@ async fn a_requests_subject_is_scoped_to_its_workspace() {
     assert!(first.starts_with("scripted:execute:"), "{first}");
 }
 
+/// Even full access asks about a dangling link. Approval follows resolved
+/// aliases, and keeps the exact names of targets that could not be resolved.
+#[tokio::test]
+async fn approval_keeps_unresolved_locations_alongside_canonical_ones() {
+    let rig = Rig::new(Script::answering([]), entry(None));
+    let workspace = rig.workspace();
+    let directory = workspace.join("src");
+    let alias = workspace.join("alias");
+    let broken = workspace.join("broken");
+    std::fs::create_dir(&directory).unwrap();
+    std::os::unix::fs::symlink(&directory, &alias).unwrap();
+    std::os::unix::fs::symlink(workspace.join("missing"), &broken).unwrap();
+    let edit = |paths: &[&Path]| Asking::about("edit", v2::ToolKind::Edit, paths);
+    rig.agent.then(Prompted::Ask(vec![
+        edit(&[&alias.join("file"), &broken.join("a")]),
+        edit(&[&broken.join("a"), &directory.join("file")]),
+        edit(&[&broken.join("b"), &directory.join("file")]),
+    ]));
+    let (outcome, reported) = rig
+        .run(Run {
+            verdicts: vec![Verdict::Allow, Verdict::Allow, Verdict::Reject],
+            ..Run::at(at(RuntimeMode::FullAccess))
+        })
+        .await;
+    assert!(matches!(outcome, DriverOutcome::Answered { .. }), "{outcome:?}");
+    let subjects: Vec<_> = reported
+        .iter()
+        .filter_map(|line| line.split_once(" subject ").map(|(_, subject)| subject))
+        .collect();
+    assert_eq!(subjects.len(), 3, "{reported:?}");
+    assert_eq!(subjects[0], subjects[1]);
+    assert_ne!(subjects[1], subjects[2]);
+    assert_eq!(rig.answered(), [picked(ALLOWED_ONCE), picked(ALLOWED_ONCE), picked(REJECTED_ONCE)]);
+}
+
 /// Each of MiuMiu's modes holds the session to the agent's mode its table
 /// maps it to (D1): plan to `plan`, approval-required and auto-accept-edits
 /// to `default` (the session's mode already), auto and full access to

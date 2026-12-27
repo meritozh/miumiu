@@ -11,14 +11,13 @@
 //! request answered so while the turn runs (the owner cancelled it, or the
 //! agent offered no option to allow or refuse it once) cancels the turn.
 use super::session::Attempt;
-use crate::harness::{
-    driver::{AskedApproval, DriverEvent, ToolActivity, Verdict},
-    permission::{agent_disposition, canonical, Disposition, ModeRow, Operation, OperationKind},
-};
+use crate::harness::driver::{AskedApproval, DriverEvent, ToolActivity, Verdict};
+use crate::tools::sandbox::canonical;
 use acp_core::{acp_v2, schema as v2};
 use anyhow::{Context, Result};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use miumiu_contracts::permission::{EffectiveMode, RequestKind};
+use miumiu_core::permission::{agent_disposition, Disposition, ModeRow, Operation, OperationKind};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf};
 use tokio::sync::mpsc;
@@ -184,9 +183,10 @@ impl<'a> Calls<'a> {
         self.update(update, events).await?;
         let call = &self.merged[&id];
         let attempt = self.attempt;
+        let locations: Vec<_> = call.locations.iter().map(|path| canonical(path)).collect();
         let operation = Operation {
             kind: kind_of(call.kind()),
-            locations: &call.locations,
+            locations: &locations,
             target: switch_target(attempt, call),
         };
         let description = describe(call);
@@ -199,10 +199,11 @@ impl<'a> Calls<'a> {
             Disposition::Ask => {
                 self.asked += 1;
                 let request_id = format!("acp-{}-{}", self.asked, &blake3::hash(id.0.as_bytes()).to_hex()[..16]);
+                let paths = approval_paths(call, locations);
                 let asked = AskedApproval {
-                    digest: digest(self.session, &id, call),
+                    digest: digest(self.session, &id, call, &paths),
                     kind: request_kind(call.kind()),
-                    subject: subject(attempt, &request_id, call),
+                    subject: subject(attempt, &request_id, call, &paths),
                     id: request_id,
                     description,
                 };
@@ -347,12 +348,13 @@ fn switch_target(attempt: &Attempt<'_>, call: &Call) -> Option<ModeRow> {
     super::spec::narrowest_row(attempt.modes?, target)
 }
 
-/// The call's locations, each as it resolves where it can, sorted.
-fn resolved(call: &Call) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = call
-        .locations
-        .iter()
-        .map(|path| canonical(path).unwrap_or_else(|| path.clone()))
+/// Bind both approval keys to the paths judged above. Keep the original
+/// name for each unresolved path, and ignore the order of locations.
+fn approval_paths(call: &Call, locations: Vec<Option<PathBuf>>) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = locations
+        .into_iter()
+        .zip(&call.locations)
+        .map(|(resolved, original)| resolved.unwrap_or_else(|| original.clone()))
         .collect();
     paths.sort();
     paths
@@ -360,8 +362,8 @@ fn resolved(call: &Call) -> Vec<PathBuf> {
 
 /// The digest of the exact operation a request releases: in this session,
 /// this tool call, of this kind, on these paths, with this input.
-fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call) -> String {
-    let fact = json!([session.0, id.0, name(call.kind()), resolved(call), call.raw_input]);
+fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call, paths: &[PathBuf]) -> String {
+    let fact = json!([session.0, id.0, name(call.kind()), paths, call.raw_input]);
     blake3::hash(fact.to_string().as_bytes()).to_hex().to_string()
 }
 
@@ -374,9 +376,9 @@ fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call) -> String {
 /// and the id the host gave the request (`request`), never by the agent's
 /// id for the call, which a later turn of the session may reuse: the
 /// owner's acceptance for the session then covers no other request.
-fn subject(attempt: &Attempt<'_>, request: &str, call: &Call) -> String {
+fn subject(attempt: &Attempt<'_>, request: &str, call: &Call, paths: &[PathBuf]) -> String {
     let fact = match identifies(call) {
-        true => json!([attempt.cwd, resolved(call), call.raw_input, call.title]),
+        true => json!([attempt.cwd, paths, call.raw_input, call.title]),
         false => json!(["itself", attempt.attempt_id, request]),
     };
     format!(
