@@ -98,7 +98,6 @@ approvals:
     command: "Run a command"
     fileChange: "Change files"
     permission: "Grant a permission"
-    graphStep: "Approve this step"
   answer:
     accept: "Accept"
     acceptForSession: "Accept for this session"

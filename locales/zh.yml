@@ -98,7 +98,6 @@ approvals:
     command: "运行命令"
     fileChange: "修改文件"
     permission: "授予权限"
-    graphStep: "确认这一步"
   answer:
     accept: "同意"
     acceptForSession: "本会话内同意"

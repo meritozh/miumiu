@@ -1004,7 +1004,7 @@ test("the open session's requests show as cards answered by their id, and the si
     extraSessions: [otherChat],
     approvals: [
       commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test"),
-      { id: "bbbbbbbbbbb2", root_session_id: "sess-1", session_id: "sess-1", description: "Ship it?", source: "graph", run_id: "g-1", node_id: "ask" },
+      { ...commandRequest("bbbbbbbbbbb2", "sess-1", "Edit notes"), kind: "file-change" },
       commandRequest("ccccccccccc3", "sess-2", "shell · rm -rf build"),
     ],
   });
@@ -1017,10 +1017,10 @@ test("the open session's requests show as cards answered by their id, and the si
   expect(app.texts()).toContain("3");
   expect(app.texts()).toContain("2 waiting");
   expect(app.texts()).toContain("1 waiting");
-  // A graph's approval step takes only accept or decline.
+  expect(app.texts()).toContain("Change files");
   expect(app.shows("id:approval-accept-bbbbbbbbbbb2")).toBe(true);
-  expect(app.shows("id:approval-acceptForSession-bbbbbbbbbbb2")).toBe(false);
-  expect(app.shows("id:approval-cancel-bbbbbbbbbbb2")).toBe(false);
+  expect(app.shows("id:approval-acceptForSession-bbbbbbbbbbb2")).toBe(true);
+  expect(app.shows("id:approval-cancel-bbbbbbbbbbb2")).toBe(true);
 
   await app.press("id:approval-acceptForSession-aaaaaaaaaaa1");
   await app.waitFor("id:approval-card-aaaaaaaaaaa1", { state: "gone" });

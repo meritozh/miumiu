@@ -464,10 +464,8 @@ fn wire_name(value: impl Serialize) -> String {
 /// One line about a waiting request: its id, the session it is answered in
 /// and what it asks.
 fn approval_line(approval: &ApprovalView) -> String {
-    let what = match &approval.source {
-        ApprovalSource::Attempt { kind, .. } => wire_name(kind),
-        ApprovalSource::Graph { run_id, .. } => format!("graph step of {}", terminal_safe_bounded(run_id, 128)),
-    };
+    let ApprovalSource::Attempt { kind, .. } = &approval.source;
+    let what = wire_name(kind);
     format!(
         "{}  session {}  {what}: {}",
         approval.id,
@@ -942,7 +940,7 @@ impl<R: tokio::io::AsyncBufRead + Unpin> ApprovalPrompt<'_, R> {
             return;
         };
         let Some(approval) = self.waiting.front().cloned() else { return };
-        let Some(decision) = approval_answer(&line, &approval.source) else {
+        let Some(decision) = approval_answer(&line) else {
             self.ask();
             return;
         };
@@ -962,10 +960,7 @@ impl<R: tokio::io::AsyncBufRead + Unpin> ApprovalPrompt<'_, R> {
     /// the model while the turn streamed or a second `y`, is dropped.
     fn ask(&mut self) {
         let Some(approval) = self.waiting.front() else { return };
-        let choices = match approval.source {
-            ApprovalSource::Attempt { .. } => "[y]es / [s]ession / [n]o / [c]ancel",
-            ApprovalSource::Graph { .. } => "[y]es / [n]o",
-        };
+        let choices = "[y]es / [s]ession / [n]o / [c]ancel";
         let question = format!("\n[approval] {}\n{choices}: ", terminal_safe_bounded(&approval.description, 512));
         self.discard_typed_ahead();
         print!("{question}");
@@ -992,15 +987,12 @@ fn approval_hint(approval: &ApprovalView) -> String {
     )
 }
 
-/// The decision a typed answer gives, if the request takes it: a graph's
-/// approval step takes only yes or no.
-fn approval_answer(answer: &str, source: &ApprovalSource) -> Option<ApprovalDecision> {
-    let attempt = matches!(source, ApprovalSource::Attempt { .. });
+fn approval_answer(answer: &str) -> Option<ApprovalDecision> {
     match answer.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Some(ApprovalDecision::Accept),
         "n" | "no" => Some(ApprovalDecision::Decline),
-        "s" | "session" if attempt => Some(ApprovalDecision::AcceptForSession),
-        "c" | "cancel" if attempt => Some(ApprovalDecision::Cancel),
+        "s" | "session" => Some(ApprovalDecision::AcceptForSession),
+        "c" | "cancel" => Some(ApprovalDecision::Cancel),
         _ => None,
     }
 }
@@ -1054,18 +1046,9 @@ mod tests {
     }
 
     /// A typed answer gives the decision it names, in either case and with
-    /// spaces around it; a graph's approval step takes only yes or no, and
-    /// anything else is no answer.
+    /// spaces around it. Anything else is no answer.
     #[test]
     fn a_typed_answer_names_its_decision() {
-        let key = miumiu_contracts::harness::AttemptKey { run_id: "r".into(), attempt_id: "a".into(), fence: 1 };
-        let attempt = ApprovalSource::Attempt {
-            key,
-            approval_id: "call".into(),
-            kind: miumiu_contracts::permission::RequestKind::Command,
-            expires_at_ms: 0,
-        };
-        let graph = ApprovalSource::Graph { run_id: "g".into(), node_id: "ask".into() };
         for (typed, decision) in [
             ("y", ApprovalDecision::Accept),
             (" Yes ", ApprovalDecision::Accept),
@@ -1076,14 +1059,10 @@ mod tests {
             ("c", ApprovalDecision::Cancel),
             ("cancel", ApprovalDecision::Cancel),
         ] {
-            assert_eq!(approval_answer(typed, &attempt), Some(decision), "{typed:?}");
-        }
-        assert_eq!((approval_answer("y", &graph), approval_answer("n", &graph)), (Some(ApprovalDecision::Accept), Some(ApprovalDecision::Decline)));
-        for typed in ["s", "c", "session", "cancel"] {
-            assert_eq!(approval_answer(typed, &graph), None, "{typed:?}");
+            assert_eq!(approval_answer(typed), Some(decision), "{typed:?}");
         }
         for typed in ["", "maybe", "yy", "always"] {
-            assert_eq!(approval_answer(typed, &attempt), None, "{typed:?}");
+            assert_eq!(approval_answer(typed), None, "{typed:?}");
         }
     }
 

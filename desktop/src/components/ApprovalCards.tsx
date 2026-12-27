@@ -2,7 +2,7 @@ import { Text, View } from "nsh";
 import { attentionTarget } from "./attention";
 import {
   approvalAnswerLabel,
-  approvalAnswers,
+  APPROVAL_ANSWERS,
   approvalKindLabel,
   approvalWaitText,
 } from "../harnessLabels";
@@ -26,7 +26,6 @@ const ANSWER_TEXT_CLASS: Record<ApprovalDecision, string> = {
 
 function ApprovalCard(props: { view: ApprovalView }) {
   const busy = () => Boolean(answeringApprovals()[props.view.id]);
-  const wait = () => approvalWaitText(props.view);
   return (
     <View
       ref={attentionTarget("approvals")}
@@ -35,13 +34,11 @@ function ApprovalCard(props: { view: ApprovalView }) {
     >
       <View class="flex-row items-center justify-between gap-2">
         <Text class="text-[12px] font-semibold text-foreground">{approvalKindLabel(props.view)}</Text>
-        <If when={wait()}>
-          {(text) => <Text class="text-[11px] text-muted-foreground">{text()}</Text>}
-        </If>
+        <Text class="text-[11px] text-muted-foreground">{approvalWaitText(props.view)}</Text>
       </View>
       <Text class="text-[13px] leading-[1.45] text-foreground">{props.view.description}</Text>
       <View class="flex-row flex-wrap items-center justify-end gap-2 pt-0.5">
-        <Each of={approvalAnswers(props.view)} key={(decision) => decision}>
+        <Each of={APPROVAL_ANSWERS} key={(decision) => decision}>
           {(decision) => (
             <Button
               testID={`approval-${decision()}-${props.view.id}`}

@@ -323,9 +323,8 @@ pub enum WaitsFor {
     RunningTurn { run_id: String },
     /// It heads the queue and a turn slot is free, but none of the above
     /// holds it: another turn of the session is open, one its queue did not
-    /// start (a tool call a client made directly, a graph's step). The view
-    /// reads no conversation, so it does not say which; an input about to
-    /// start reads so for a moment too.
+    /// start, such as a direct tool call. An input about to start also
+    /// reports this state briefly.
     OpenTurn,
     /// It heads the queue, none of the above holds it, and every one of the
     /// turns all sessions share is taken: it starts once one is free. A turn
@@ -1419,12 +1418,10 @@ mod tests {
         let listed = server.client.approvals().await.unwrap();
         let ids: Vec<_> = listed
             .iter()
-            .map(|view| match &view.source {
-                ApprovalSource::Attempt { approval_id, key: listed_key, .. } => {
-                    assert_eq!(listed_key, &key);
-                    approval_id.as_str()
-                }
-                other => panic!("unexpected approval source: {other:?}"),
+            .map(|view| {
+                let ApprovalSource::Attempt { approval_id, key: listed_key, .. } = &view.source;
+                assert_eq!(listed_key, &key);
+                approval_id.as_str()
             })
             .collect();
         let expected = ["call-soon", "call-later"];

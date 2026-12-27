@@ -24,8 +24,7 @@ pub struct ApprovalView {
     pub source: ApprovalSource,
 }
 
-/// Where a request waits. Either is answered by its id
-/// (`POST /v1/approvals/{id}`).
+/// The attempt waiting for approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ApprovalSource {
@@ -36,9 +35,6 @@ pub enum ApprovalSource {
         kind: RequestKind,
         expires_at_ms: i64,
     },
-    /// A graph run stopped at an approval node: it takes only accept or
-    /// decline.
-    Graph { run_id: String, node_id: String },
 }
 
 /// The owner's answer to a request that waits (`POST /v1/approvals/{id}`).
@@ -98,11 +94,6 @@ mod tests {
         });
         assert_eq!(serde_json::to_value(&attempt).unwrap(), wire);
         assert_eq!(serde_json::from_value::<ApprovalView>(wire).unwrap(), attempt);
-
-        let graph = json!({"id": "3c4d", "root_session_id": "s", "session_id": "s", "description": "Ship it?", "source": "graph", "run_id": "g-1", "node_id": "ask"});
-        let view: ApprovalView = serde_json::from_value(graph.clone()).unwrap();
-        assert_eq!(view.source, ApprovalSource::Graph { run_id: "g-1".into(), node_id: "ask".into() });
-        assert_eq!(serde_json::to_value(&view).unwrap(), graph);
     }
 
     /// An answer names only its decision.

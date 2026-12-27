@@ -69,29 +69,27 @@ const command = {
   kind: "command",
   expires_at_ms: 9,
 };
-const step = {
+const edit = {
+  ...command,
   id: "3c4d5e6f7a8b",
-  root_session_id: "chat-1",
-  session_id: "chat-1",
-  description: "Ship it?",
-  source: "graph",
-  run_id: "g-1",
-  node_id: "ask",
+  description: "Edit notes",
+  approval_id: "call-2",
+  kind: "file-change",
 };
 
 test("a request is listed once by its id, however many streams announce it", () => {
   let list = approvalRequested([], command);
-  list = approvalRequested(list, step);
+  list = approvalRequested(list, edit);
   list = approvalRequested(list, command);
   expect(list.map((a) => a.id)).toEqual(["1a2b3c4d5e6f", "3c4d5e6f7a8b"]);
   const unchanged: ApprovalView[] = list;
-  for (const bad of [null, "x", { ...command, id: "" }, { ...command, source: "chat" }, { ...step, node_id: 3 }]) {
+  for (const bad of [null, "x", { ...command, id: "" }, { ...command, source: "chat" }, { ...edit, approval_id: 3 }]) {
     expect(approvalRequested(list, bad)).toBe(unchanged);
   }
 });
 
 test("a resolution takes its request off the list, and one not listed changes nothing", () => {
-  const list = approvalRequested(approvalRequested([], command), step);
+  const list = approvalRequested(approvalRequested([], command), edit);
   const resolved = approvalResolved(list, { id: "1a2b3c4d5e6f", root_session_id: "chat-1", session_id: "chat-1", decision: "accept" });
   expect(resolved.map((a) => a.id)).toEqual(["3c4d5e6f7a8b"]);
   // An expired request resolves without a decision.

@@ -79,10 +79,8 @@ function approvalView(data: unknown): ApprovalView | null {
   if (!obj || !text(obj, "id") || !text(obj, "root_session_id") || !text(obj, "session_id")) return null;
   if (typeof obj.description !== "string") return null;
   const located =
-    obj.source === "attempt"
-      ? asRecord(obj.key) !== null && text(obj, "approval_id") !== null && text(obj, "kind") !== null &&
-        typeof obj.expires_at_ms === "number"
-      : obj.source === "graph" && text(obj, "run_id") !== null && text(obj, "node_id") !== null;
+    obj.source === "attempt" && asRecord(obj.key) !== null && text(obj, "approval_id") !== null &&
+    text(obj, "kind") !== null && typeof obj.expires_at_ms === "number";
   return located ? (obj as unknown as ApprovalView) : null;
 }
 

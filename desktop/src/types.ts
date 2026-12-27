@@ -342,25 +342,19 @@ export interface AttemptKey {
   fence: number;
 }
 
-/** Where a request waits: an effect of a running attempt, or a graph run at an approval node. */
-export type ApprovalSource =
-  | {
-      source: "attempt";
-      key: AttemptKey;
-      approval_id: string;
-      kind: RequestKind;
-      expires_at_ms: number;
-    }
-  | { source: "graph"; run_id: string; node_id: string };
-
 /** One request waiting for the owner, answered by its `id`. */
-export type ApprovalView = {
+export interface ApprovalView {
   id: string;
   /** The session it is answered in: its streams carry its events. */
   root_session_id: string;
   session_id: string;
   description: string;
-} & ApprovalSource;
+  source: "attempt";
+  key: AttemptKey;
+  approval_id: string;
+  kind: RequestKind;
+  expires_at_ms: number;
+}
 
 /** A request that no longer waits; `decision` is absent when it ended unanswered. */
 export interface ApprovalResolution {

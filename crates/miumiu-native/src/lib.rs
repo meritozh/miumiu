@@ -659,8 +659,13 @@ pub(crate) mod tests {
                     id: "0f9e8d7c6b5a".into(),
                     root_session_id: "s2".into(),
                     session_id: "s2".into(),
-                    description: "Ship it?".into(),
-                    source: ApprovalSource::Graph { run_id: "g1".into(), node_id: "ask".into() },
+                    description: "Edit notes".into(),
+                    source: ApprovalSource::Attempt {
+                        key: AttemptKey { run_id: "r2".into(), attempt_id: "at2".into(), fence: 1 },
+                        approval_id: "call-2".into(),
+                        kind: RequestKind::FileChange,
+                        expires_at_ms: 10_000,
+                    },
                 },
             ],
         };
