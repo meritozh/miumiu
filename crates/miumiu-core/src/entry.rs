@@ -234,6 +234,37 @@ pub enum Actor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalUpdate {
+    Accepted {
+        message_id: String,
+    },
+    Activity {
+        id: String,
+        kind: String,
+        title: String,
+        status: String,
+        locations: Vec<std::path::PathBuf>,
+    },
+    ContextUsage {
+        used: u64,
+        size: u64,
+    },
+    Usage(Usage),
+    Decided {
+        id: String,
+        description: String,
+        allowed: bool,
+    },
+    Requested {
+        id: String,
+        digest: String,
+    },
+    Widened {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Entry {
     /// Audit only. Unstarted Owner input must never enter a later prompt.
     WithdrawnOnRestart {
@@ -255,6 +286,17 @@ pub enum Entry {
         usage: Usage,
     },
     Intent(Intent),
+    /// The exact bytes disclosed, including the cursor for a later delta.
+    ExternalPrompt {
+        call: CallId,
+        package: BlobRef,
+        through: Seq,
+        visibility: u64,
+    },
+    External {
+        call: CallId,
+        update: ExternalUpdate,
+    },
     Outcome {
         call: CallId,
         attempt: AttemptNo,
@@ -298,6 +340,11 @@ impl Entry {
         matches!(
             self,
             Self::Intent(_)
+                | Self::ExternalPrompt { .. }
+                | Self::External {
+                    update: ExternalUpdate::Accepted { .. } | ExternalUpdate::Widened { .. },
+                    ..
+                }
                 | Self::Outcome { .. }
                 | Self::Gate { .. }
                 | Self::Verdict { .. }

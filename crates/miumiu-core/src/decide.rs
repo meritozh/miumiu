@@ -10,6 +10,8 @@ mod children;
 pub use children::{delegate, return_child};
 mod calls;
 pub use calls::args_digest;
+mod external;
+pub use external::ExternalResult;
 mod gates;
 mod inputs;
 
@@ -158,6 +160,13 @@ pub enum Event {
         usage: Usage,
     },
     Intent(Intent),
+    ExternalPrompt {
+        intent: Intent,
+        input: crate::brief::Disclosure,
+        visibility: u64,
+    },
+    External(ExternalUpdate),
+    ExternalEnd(ExternalResult, Usage),
     Tool {
         call: CallId,
         attempt: AttemptNo,
@@ -407,7 +416,11 @@ impl Decision<'_> {
         if turn.state == TurnState::Stopping
             && !matches!(
                 obs.event,
-                Event::Tool { .. } | Event::ChildEnd { .. } | Event::Finish(..)
+                Event::Tool { .. }
+                    | Event::ChildEnd { .. }
+                    | Event::Finish(..)
+                    | Event::ExternalEnd(..)
+                    | Event::External(_)
             )
         {
             return Err(Rejection::NotRunning);
@@ -425,6 +438,13 @@ impl Decision<'_> {
             Event::ReserveModel { metered } => self.reserve_model(metered),
             Event::Model { id, items, usage } => self.model(id, items, usage),
             Event::Intent(intent) => self.intent(intent),
+            Event::ExternalPrompt {
+                intent,
+                input,
+                visibility,
+            } => self.external_prompt(intent, input, visibility),
+            Event::External(update) => self.external_update(update),
+            Event::ExternalEnd(result, usage) => self.external_end(result, usage),
             Event::Tool {
                 call,
                 attempt,
@@ -458,7 +478,7 @@ impl Decision<'_> {
     }
 
     fn ready(&self) -> Result<(), Rejection> {
-        let turn = self.view.active().ok_or(Rejection::NotRunning)?;
+        let turn = self.change.turn.as_ref().ok_or(Rejection::NotRunning)?;
         if turn.state != TurnState::Running
             || turn.generating
             || !turn.pending.is_empty()

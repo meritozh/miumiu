@@ -46,7 +46,9 @@ impl References {
                     self.add(key, delta);
                 }
             }
-            Entry::Child { brief, .. } => self.add(*brief, delta),
+            Entry::ExternalPrompt { package: brief, .. } | Entry::Child { brief, .. } => {
+                self.add(*brief, delta)
+            }
             Entry::ChildEnd { artifacts, .. } => {
                 for key in artifacts {
                     self.add(*key, delta);
@@ -59,6 +61,7 @@ impl References {
             Entry::Context { .. }
             | Entry::Model { .. }
             | Entry::Intent(_)
+            | Entry::External { .. }
             | Entry::WithdrawnOnRestart { .. }
             | Entry::Gate { .. }
             | Entry::Verdict { .. }

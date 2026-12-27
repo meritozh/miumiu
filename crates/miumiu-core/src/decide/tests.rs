@@ -553,3 +553,59 @@ fn restart_withdraws_queue_closes_approval_and_faults_only_after_five() {
         }
     }
 }
+
+#[test]
+fn external_insertion_is_distinct_from_dispatch_and_from_a_finished_answer() {
+    use crate::brief::Disclosure;
+    let mut view = started();
+    view.head.spec.agent = AgentRef::External {
+        profile: "peer".into(),
+    };
+    let mut request = intent(1);
+    request.policy.execution = Execution::AcpWritable;
+    request.key = Some(EffectKey(Uuid::from_u128(2)));
+    let package = BlobRef::of(b"brief");
+    let prepare = |intent| {
+        event(Event::ExternalPrompt {
+            intent,
+            input: Disclosure {
+                prompt: "brief".into(),
+                through: 1,
+            },
+            visibility: 0,
+        })
+    };
+    assert_eq!(
+        decide(&view, prepare(request.clone()), &env()),
+        Err(Rejection::InvalidInput)
+    );
+    request.policy.args_digest = package.0;
+    let change = decide(&view, prepare(request), &env()).unwrap();
+    assert_eq!(change.blobs[&package], b"brief");
+    view.apply(change).unwrap();
+    let end = || {
+        event(Event::ExternalEnd(
+            ExternalResult::Answered("answer".into()),
+            Usage::default(),
+        ))
+    };
+    assert_eq!(decide(&view, end(), &env()), Err(Rejection::CallMismatch));
+    let accept = || {
+        event(Event::External(ExternalUpdate::Accepted {
+            message_id: "message".into(),
+        }))
+    };
+    commit(&mut view, accept());
+    assert_eq!(
+        decide(&view, accept(), &env()),
+        Err(Rejection::CallMismatch)
+    );
+    commit(&mut view, end());
+    assert!(matches!(
+        view.window.last().unwrap().entry,
+        Entry::TurnEnd {
+            outcome: Outcome::Completed,
+            ..
+        }
+    ));
+}

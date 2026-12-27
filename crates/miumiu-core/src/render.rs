@@ -194,6 +194,8 @@ fn message(entry: &Entry) -> Option<Message> {
             ..
         } => Message::Answer(text.clone()),
         Entry::Intent(_)
+        | Entry::ExternalPrompt { .. }
+        | Entry::External { .. }
         | Entry::Child { .. }
         | Entry::WithdrawnOnRestart { .. }
         | Entry::Gate { .. }
