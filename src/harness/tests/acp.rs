@@ -147,6 +147,40 @@ async fn disclosure_changes_open_fresh_threads_and_continuations_send_only_the_n
 }
 
 #[tokio::test]
+async fn refused_resume_rebuilds_the_authorized_chat_before_prompting_once() {
+    for disclose in [false, true] {
+        let agent = ScriptedConnector::new(Script {
+            refuses_load: true,
+            ..Script::answering(["first answer", "fresh answer"].map(|text| Prompted::Answer {
+                chunks: vec![text],
+                stop: v2::StopReason::EndTurn,
+            }))
+        });
+        let f = chat_sessions_over(Arc::new(crate::llm::providers::mock::MockModel::default()), vec![agy(&agent)]).await;
+        let session = f.sessions.try_create_session("fallback").await.unwrap();
+        let first = turn_on_agy(&session, "earlier task", disclose);
+        Box::pin(session.run_test_prepared(first, vec![ChatContentPart::text("earlier task")])).await.unwrap();
+        let next = turn_on_agy(&session, "next task", disclose);
+        let run = next.run_context().run_id.clone();
+        Box::pin(session.run_test_prepared(next, vec![ChatContentPart::text("next task")])).await.unwrap();
+        assert_eq!(answered(&f, "fallback", &run).await, (vec!["fresh answer".to_owned()], ConversationStatus::Completed));
+
+        let attempt = f.harness.ledger().current(&run).unwrap().unwrap();
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.loaded, ["session-1"]);
+        assert_eq!((seen.new_sessions.len(), seen.prompts.len()), (2, 2));
+        let prompt = &seen.prompts[1];
+        let body: serde_json::Value = serde_json::from_str(prompt).unwrap();
+        assert_eq!(body["task"], "next task");
+        assert_eq!(prompt.contains("earlier task"), disclose);
+        assert_eq!(body["previous_visible_messages"].as_array().unwrap().is_empty(), !disclose);
+        assert_eq!(attempt.scope.sources.len() > 1, disclose);
+        assert_eq!(attempt.scope.context_digest, Some(blake3::hash(prompt.as_bytes()).to_hex().to_string()));
+        assert_eq!(attempt.native.unwrap().native_thread_id, "session-2");
+    }
+}
+
+#[tokio::test]
 async fn a_withdrawn_source_or_changed_mode_prevents_native_continuation() {
     let agent = ScriptedConnector::new(Script::answering((0..4).map(|_| Prompted::Answer {
         chunks: vec!["done"],

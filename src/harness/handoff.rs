@@ -80,8 +80,7 @@ impl AttemptScope {
         self.unmetered = !driver.meters_model_calls;
         self.checkout_revision = selected.checkout_revision.clone();
         self.host = decision.host.clone();
-        self.sources = package.sources.clone();
-        self.epoch = package.epoch;
+        self.bind_package(package);
         self.disclose_history = req.selection.disclose_history;
         self.disclose_standing_orders = req.selection.disclose_standing_orders;
         self.standing_orders_digest = standing_orders_digest;
@@ -90,8 +89,13 @@ impl AttemptScope {
         self.spec_revision = req.round.as_ref().map(|r| r.input.spec_revision);
         self.control_revision = req.round.as_ref().map(|r| r.input.control_revision);
         self.input_digest = Some(blake3::hash(&serde_json::to_vec(req.canonical)?).to_hex().to_string());
-        self.context_digest = Some(blake3::hash(package.prompt.as_bytes()).to_hex().to_string());
         Ok(())
+    }
+
+    pub(super) fn bind_package(&mut self, package: &Package) {
+        self.sources = package.sources.clone();
+        self.epoch = package.epoch;
+        self.context_digest = Some(blake3::hash(package.prompt.as_bytes()).to_hex().to_string());
     }
 
     /// Whether the grant limits tokens or model calls, which only a driver

@@ -365,7 +365,7 @@ async fn a_refused_resume_never_dispatches_the_delta_to_a_new_session() {
         storage_id: String::new(),
     };
     let (outcome, reported) = rig.attempt(Some(earlier), Stopping::Never).await;
-    assert!(matches!(outcome, DriverOutcome::NotStarted { .. }), "{outcome:?}");
+    assert!(matches!(outcome, DriverOutcome::ResumeRefused { .. }), "{outcome:?}");
     assert!(reported.is_empty());
     {
         let seen = rig.agent.seen.lock().unwrap();

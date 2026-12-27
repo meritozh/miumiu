@@ -126,7 +126,11 @@ pub(super) async fn run(
         drain(&cx, &mut inbox, &held, attempt, stop, events, state).await
     })
     .await;
-    let outcome = result.unwrap_or_else(|error| progress.failed(format!("{error:#}")));
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(error) if error.is::<ResumeRefused>() => DriverOutcome::ResumeRefused { reason: format!("{error:#}") },
+        Err(error) => progress.failed(format!("{error:#}")),
+    };
     Ended {
         introduced: progress.introduced,
         outcome,
@@ -175,6 +179,10 @@ async fn open<'a>(
     Ok(held)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("the agent refused session/resume for a continuation")]
+struct ResumeRefused;
+
 async fn restore(
     cx: &Connection,
     inbox: &mut Inbox,
@@ -182,9 +190,13 @@ async fn restore(
 ) -> Result<(v2::SessionId, Vec<v2::SessionConfigOption>)> {
     if let Some(id) = attempt.resume {
         let resume = v2::ResumeSessionRequest::new(id.to_owned(), attempt.cwd);
-        let loaded = client::opening(inbox, "session/resume", cx.send_request(resume).block_task())
-            .await?
-            .context("the agent refused session/resume for a continuation")?;
+        let loaded = match client::opening(inbox, "session/resume", cx.send_request(resume).block_task()).await? {
+            Ok(loaded) => loaded,
+            Err(error) if acp::is_connection_terminated(&error) || acp::is_incoming_transport_closed(&error) => {
+                return Err(error).context("lost connection during session/resume");
+            }
+            Err(error) => return Err(error).context(ResumeRefused),
+        };
         return Ok((v2::SessionId::new(id.to_owned()), loaded.config_options));
     }
     let new = v2::NewSessionRequest::new(attempt.cwd);

@@ -189,6 +189,8 @@ pub(crate) enum DriverOutcome {
     /// A final answer for the host to persist and project, bound to the
     /// native turn that gave it.
     Answered { text: String, binding: NativeBinding },
+    /// The agent rejected the continuation before any prompt was sent.
+    ResumeRefused { reason: String },
     NotStarted { reason: String },
     Failed { reason: String },
     Cancelled,

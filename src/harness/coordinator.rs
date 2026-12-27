@@ -519,14 +519,39 @@ impl AttemptCoordinator {
     /// Runs the committed attempt on `driver`, given the turn as its `input`
     /// trait asks, and ends the attempt as its outcome settles.
     async fn run_attempt(&self, at: &Committed<'_>, driver: &dyn HarnessDriver, resume: Option<NativeBinding>) -> Result<AttemptRecord> {
+        let continuing = resume.is_some();
         let stop_requested = || self.should_stop(at.req, at.key);
         let input = match at.input {
             DriverInputKind::SessionWindow => DriverInput::Local { request: at.req, stop_requested: &stop_requested },
             DriverInputKind::DisclosedText => DriverInput::Disclosed { package: at.package, resume, reach: Reach::of(at.req.agent.features()) },
         };
         let ended = self.pump(at, driver, input).await?;
-        let (phase, report) = self.settle(at, ended).await?;
+        let (phase, report) = if continuing && matches!(ended.outcome, DriverOutcome::ResumeRefused { .. }) {
+            match self.fresh_chat_package(at).await {
+                Ok(Some(package)) => {
+                    let fresh = Committed { package: &package, ..*at };
+                    let input = DriverInput::Disclosed { package: &package, resume: None, reach: Reach::of(at.req.agent.features()) };
+                    let ended = self.pump(&fresh, driver, input).await?;
+                    self.settle(&fresh, ended).await?
+                }
+                Ok(None) => (AttemptPhase::Cancelled, AttemptReport { not_started: true, ..AttemptReport::error("cancelled before fresh chat") }),
+                Err(error) => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(error.to_string()) }),
+            }
+        } else {
+            self.settle(at, ended).await?
+        };
         self.ledger.finish(at.key, phase, report)
+    }
+
+    async fn fresh_chat_package(&self, at: &Committed<'_>) -> Result<Option<Package>> {
+        let req = at.req;
+        if self.should_stop(req, at.key)? {
+            return Ok(None);
+        }
+        let (package, _) = Package::chat(&req.context, &req.selection, &self.standing_orders, req.canonical, None).await?;
+        validate_guard(&req.context.coordinator, Some(&req.run), &package.sources, Some(package.epoch))?;
+        self.ledger.resume_refused(at.key, &package)?;
+        Ok((!self.should_stop(req, at.key)?).then_some(package))
     }
 
     /// Runs `driver` on the attempt and takes in what it reports until it
@@ -720,7 +745,7 @@ impl AttemptCoordinator {
         let (phase, report) = match outcome {
             DriverOutcome::Finished { phase, report } => (phase, report),
             DriverOutcome::Answered { text, binding } => self.settle_live_answer(at, &text, binding, usage.clone()).await?,
-            DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
+            DriverOutcome::ResumeRefused { reason } | DriverOutcome::NotStarted { reason } => (AttemptPhase::Failed, AttemptReport { not_started: true, ..AttemptReport::error(reason) }),
             DriverOutcome::Failed { reason } => (AttemptPhase::Failed, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
             DriverOutcome::Cancelled => (AttemptPhase::Cancelled, AttemptReport { usage: usage.clone(), ..AttemptReport::error("cancelled by driver") }),
             DriverOutcome::NeedsReconciliation { reason } => (AttemptPhase::NeedsReconciliation, AttemptReport { usage: usage.clone(), ..AttemptReport::error(reason) }),
@@ -869,7 +894,7 @@ impl AttemptCoordinator {
                 };
                 self.settle_external_completion(&record.key, &workspace, &text, None, true, owner.as_deref(), None).await?
             }
-            Some(DriverOutcome::Failed { reason } | DriverOutcome::NotStarted { reason }) => {
+            Some(DriverOutcome::Failed { reason } | DriverOutcome::ResumeRefused { reason } | DriverOutcome::NotStarted { reason }) => {
                 (AttemptPhase::Failed, AttemptReport::external_error(reason, true, None))
             }
             Some(DriverOutcome::Cancelled) => {

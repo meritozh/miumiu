@@ -1091,6 +1091,19 @@ impl AttemptLedger {
         })
     }
 
+    /// Replace the unsent delta under the same fence and lease before opening a fresh session.
+    pub(super) fn resume_refused(&self, key: &AttemptKey, package: &super::disclosure::Package) -> Result<()> {
+        self.transaction(&key.run_id, None, |tx| {
+            let a = tx.current_mut(key)?;
+            ensure!(a.phase == AttemptPhase::Dispatching && !a.acknowledged && !a.stop_requested, "dispatch no longer pending");
+            ensure!(a.scope.epoch == package.epoch, "disclosure authorization changed");
+            a.scope.bind_package(package);
+            tx.save_attempt()?;
+            tx.event(Some(key), "resume_refused", None, Value::Null)?;
+            Ok(())
+        })
+    }
+
     pub fn accepted(&self, key: &AttemptKey, native: Option<NativeBinding>) -> Result<AttemptRecord> {
         digest(&native)?;
         self.transaction(&key.run_id, None, |tx| {
