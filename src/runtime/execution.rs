@@ -60,7 +60,7 @@ impl ExecutionTool {
     }
     pub(crate) fn read_only(mut tool: Tool) -> anyhow::Result<Self> {
         tool.effect.work_role = None;
-        use crate::runtime::graph::model::EffectClass;
+        use miumiu_core::EffectClass;
         anyhow::ensure!(
             matches!(
                 tool.effect.effect_class,

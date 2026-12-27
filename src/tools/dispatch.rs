@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use miumiu_core::EffectClass;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::agent::types::{AgentEvent, AgentTool};
 use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::context::ContextTurn;
-use crate::runtime::graph::model::EffectClass;
 use crate::runtime::run::RunContext;
 use crate::tools::registry::{ToolRegistry, ToolSetSnapshot};
 use crate::tools::types::{Tool, ToolInvocationContext, ToolOutcome};

@@ -5,9 +5,10 @@
 
 use std::sync::Arc;
 
-use crate::features::{FeatureScopeId, FeatureSnapshot};
 #[cfg(test)]
-use crate::runtime::graph::model::EffectClass;
+use miumiu_core::EffectClass;
+
+use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::runtime::run::RunContext;
 
 pub use miumiu_core::tool::*;
