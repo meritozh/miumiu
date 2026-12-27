@@ -27,6 +27,11 @@ pub async fn run_daemon_loop(
 
     // Setup stays inside the daemon process even before credentials exist.
     let setup_listener = if let Err(reason) = super::setup::validate_runtime_configuration(&paths) {
+        // Provider setup cannot repair a capability typo in an explicit profile.
+        if matches!(reason.downcast_ref(), Some(plugin_config::ConfigError::UnknownFeature { .. })) {
+            try_remove_pid_file_if_matches(pid_path, pid);
+            return Err(reason);
+        }
         tracing::warn!("configuration is not ready, serving setup until it is: {reason:#}");
         match super::setup::serve_until_configured(&paths, &mut shutdown).await? {
             Some(listener) => Some(listener),
@@ -134,5 +139,35 @@ pub async fn run_daemon_loop(
         (Ok(()), Ok(())) => Ok(()),
         (Err(server), Err(runtime)) => Err(anyhow::anyhow!("{server}; {runtime}")),
         (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unknown_profile_features_fail_before_serving_setup() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let config = serde_json::json!({
+            "llm": { "providers": {}, "routing": {} },
+            "agents": { "defaultProfile": "reader", "profiles": {
+                "reader": { "id": "reader", "revision": 1, "features": [{ "feature": "workspace/reed" }] }
+            } }
+        });
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_daemon_loop(paths.clone(), shutdown),
+        ).await.expect("invalid grants must not wait for setup");
+        let error = outcome.unwrap_err();
+        assert!(error.to_string().contains("workspace/reed"), "{error}");
+        assert!(!Path::new(&paths.pid_file).exists());
+        assert!(!paths.memory_operator_capability().exists());
+        assert!(!Path::new(&paths.runtime_store_dir).exists());
+        assert!(!Path::new(&paths.memory_store_dir).exists());
     }
 }

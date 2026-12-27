@@ -12,6 +12,8 @@ use std::time::Duration;
 pub enum ConfigError {
     #[error("{0}")]
     Validation(String),
+    #[error("unknown feature `{feature}` in profile `{profile}`")]
+    UnknownFeature { profile: String, feature: miumiu_core::FeatureId },
     #[error("invalid JSON in {path}: {reason}")]
     InvalidJson { path: String, reason: String },
     #[error("config llm: {0}")]
@@ -335,9 +337,7 @@ impl AgentProfilesConfig {
                 .map_err(|error| ConfigError::Validation(error.to_string()))?;
             for feature in snapshot.grants.keys() {
                 if !miumiu_core::profiles::KNOWN_FEATURES.contains(&feature.as_str()) {
-                    return Err(ConfigError::Validation(format!(
-                        "unknown feature `{feature}` in profile `{id}`"
-                    )));
+                    return Err(ConfigError::UnknownFeature { profile: id.clone(), feature: feature.clone() });
                 }
             }
         }
