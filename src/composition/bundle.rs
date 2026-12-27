@@ -670,12 +670,6 @@ fn register_core_prompts(
         None,
         move |_| standing_orders.clone(),
     )?;
-    prompts.add("context/time", 0, PromptTarget::Ephemeral, None, |_| {
-        format!(
-            "Context:\n- Current time: {}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z")
-        )
-    })?;
     let default_workspace = sandbox.root().to_string_lossy().to_string();
     let workspace_store = store.clone();
     let workspace_topics = topics.clone();
@@ -726,6 +720,12 @@ fn register_core_prompts(
             }
         },
     )?;
+    prompts.add("context/time", 20, PromptTarget::Ephemeral, None, |_| {
+        format!(
+            "Context:\n- Current time: {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M %Z")
+        )
+    })?;
     Ok(())
 }
 
@@ -1116,6 +1116,29 @@ mod tests {
     use miumiu_contracts::prompt::PromptRequest;
     use miumiu_contracts::tool::ToolEffectContract;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn minute_clock_follows_workspace_and_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(RuntimeStore::open(tmp.path().join("runtime")).unwrap());
+        let db = Arc::new(crate::runtime::context::open_database(tmp.path().join("context")).unwrap());
+        let _context = ContextCoordinator::new(db, store.clone()).unwrap();
+        let project = store.create_project("Demo", None, Some("Keep it local".into())).await.unwrap();
+        store.create_session_metadata("clock", "chat", None, Some(project.id)).await.unwrap();
+        let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
+        let sandbox = crate::tools::sandbox::Sandbox::new(tmp.path().into(), Default::default()).unwrap();
+        let profile = DefaultBundle::default_profile();
+        let config = serde_json::from_value(plugin_config::stub_config_json(&profile)).unwrap();
+        let prompts = PromptRuntime::new();
+        register_core_prompts(&prompts, &config, &sandbox, &store, &topics).unwrap();
+        let request = PromptRequest { session_id: "clock".into(), topic_id: None };
+        let context = prompts.render(&profile.snapshot().unwrap(), &request).ephemeral;
+        assert!(context[0].contains("Workspace:"));
+        assert!(context[1].contains("Keep it local"));
+        let time = context[2].strip_prefix("Context:\n- Current time: ").unwrap();
+        let (minute, _) = time.rsplit_once(' ').unwrap();
+        chrono::NaiveDateTime::parse_from_str(minute, "%Y-%m-%d %H:%M").unwrap();
+    }
 
     #[cfg(feature = "feature-skills")]
     #[tokio::test]
