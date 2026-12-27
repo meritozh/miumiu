@@ -12,9 +12,8 @@ pub struct Tool<H> {
     pub name: String,
     pub description: String,
     pub input_schema: serde_json::Value,
-    /// JSON Schema for the successful handler value. Graph plans pin the
-    /// combined input/output contract hash and validate this schema after
-    /// dispatch.
+    /// JSON Schema for the successful handler value, included in the
+    /// tool contract digest of a model request.
     pub output_schema: serde_json::Value,
     pub feature: FeatureId,
     pub effect: ToolEffectContract,

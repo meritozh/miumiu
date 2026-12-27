@@ -814,9 +814,9 @@ mod tests {
     fn tool_sse_round_trip_preserves_contract_and_treats_outcome_as_truth() {
         let start = parse_agent_event(
             "tool_start",
-            r#"{"tool_name":"write","tool_call_id":"call-1","arguments":{},"effect_contract":{"effectClass":"idempotentWrite","supportsIdempotencyKey":true,"supportsReconciliation":false,"supportsCompensation":false}}"#,
+            r#"{"tool_name":"write","tool_call_id":"call-1","arguments":{},"effect_contract":{"effectClass":"idempotentWrite","cooperativeCancel":true,"maxDurationMs":3000}}"#,
         ).unwrap();
-        assert!(matches!(start, AgentEvent::ToolStart { effect_contract, .. } if effect_contract == ToolEffectContract::idempotent_write().with_idempotency_key_support()));
+        assert!(matches!(start, AgentEvent::ToolStart { effect_contract, .. } if effect_contract == ToolEffectContract::idempotent_write().with_cooperative_timeout(3000)));
         let end = parse_agent_event(
             "tool_end",
             r#"{"tool_name":"write","tool_call_id":"call-1","result":"failed","success":true,"outcome":"effectUnknown","error":"timeout"}"#,

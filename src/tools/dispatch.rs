@@ -402,7 +402,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&call_snapshot(&snap, "echo", r#"{"x":1}"#, Some(run_ctx.clone()), Some(&tx)).await).unwrap();
         assert_eq!(parsed["echoed"]["x"], 1);
         let inv = observed.lock().unwrap().clone().unwrap();
-        assert_eq!((inv.run_id(), inv.idempotency_key()), (Some(run_ctx.run_id.as_str()), inv.invocation_id.as_deref()));
+        assert_eq!(inv.run_id(), Some(run_ctx.run_id.as_str()));
+        assert_eq!(inv.invocation_id.as_deref(), Some("call-1"));
 
         let bad: serde_json::Value = serde_json::from_str(&call_snapshot(&snap, "echo", r#"{"y":2}"#, None, Some(&tx)).await).unwrap();
         assert_eq!((&bad["error"], &bad["category"]), (&serde_json::json!(true), &serde_json::json!("invalid_args")));

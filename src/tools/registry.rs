@@ -100,7 +100,7 @@ impl Drop for ToolRegistration {
     }
 }
 
-/// One immutable tool topology used for a complete agent turn or graph run.
+/// One immutable tool topology used for a complete agent turn.
 #[derive(Debug, Clone)]
 pub struct ToolSetSnapshot {
     scope: FeatureScopeId,
@@ -181,8 +181,7 @@ impl ToolSetSnapshot {
                 (Some(expected), Some(actual))
                     if expected.message_id() == actual.message_id()
                         && expected.run().run_id == actual.run().run_id
-                        && context.tool_snapshot().is_none()
-                        && context.graph.is_none() =>
+                        && context.tool_snapshot().is_none() =>
                 {
                     actual.validate(self.scope, context.run.as_ref()).await
                 }

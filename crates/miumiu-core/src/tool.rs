@@ -20,9 +20,9 @@ pub enum ApprovalClass {
 
 /// Explicit external-effect contract for a tool.
 ///
-/// `effect_class` controls retry safety. The capability flags describe which
-/// recovery operations the handler actually understands; they must not be
-/// inferred from the tool name or permission tickets.
+/// The effect class determines whether a failed dispatch leaves its
+/// effects uncertain. Handlers declare concurrency and cancellation
+/// capabilities separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ToolEffectContract {
@@ -37,7 +37,6 @@ pub struct ToolEffectContract {
     /// Maximum physical execution timeout enforced by the handler.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
-    pub supports_idempotency_key: bool,
 }
 
 impl ToolEffectContract {
@@ -48,7 +47,6 @@ impl ToolEffectContract {
             concurrent_read: false,
             cooperative_cancel: false,
             max_duration_ms: None,
-            supports_idempotency_key: false,
         }
     }
 
@@ -88,19 +86,6 @@ impl ToolEffectContract {
     pub const fn can_overlap_read(self) -> bool {
         self.concurrent_read
             && matches!(self.effect_class, EffectClass::Pure | EffectClass::ReadOnly)
-    }
-
-    pub const fn with_idempotency_key_support(mut self) -> Self {
-        self.supports_idempotency_key = true;
-        self
-    }
-
-    /// Whether a graph node's declaration is at least as conservative as the
-    /// tool's actual contract. A caller may deliberately over-declare risk
-    /// (for example, treating an unknown legacy tool as non-idempotent), but
-    /// it must never under-declare it.
-    pub const fn accepts_graph_declaration(self, declared: EffectClass) -> bool {
-        declared.risk() >= self.effect_class.risk()
     }
 }
 

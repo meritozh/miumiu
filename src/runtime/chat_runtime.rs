@@ -1463,7 +1463,7 @@ mod tests {
                                 tool_name: "calendar.create".into(),
                                 tool_call_id: "tool-outcome-1".into(),
                                 arguments: serde_json::json!({"title": "Lunch"}),
-                                effect_contract: ToolEffectContract::idempotent_write().with_idempotency_key_support(),
+                                effect_contract: ToolEffectContract::idempotent_write(),
                             },
                             AgentEvent::ToolEnd {
                                 tool_name: "calendar.create".into(),

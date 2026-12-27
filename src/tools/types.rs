@@ -39,10 +39,6 @@ pub struct ToolInvocationContext {
     pub feature_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunContext>,
-    /// Durable graph-execution metadata. This is absent for ordinary chat and
-    /// legacy workflow calls, preserving their existing invocation contract.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub graph: Option<GraphToolInvocationContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
     /// Only a successful scoped dispatch attaches this immutable topology.
@@ -70,7 +66,6 @@ impl ToolInvocationContext {
             user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
             run: None,
-            graph: None,
             invocation_id: None,
             dispatch_snapshot: None,
         }
@@ -101,11 +96,6 @@ impl ToolInvocationContext {
         self
     }
 
-    pub fn with_graph(mut self, graph: GraphToolInvocationContext) -> Self {
-        self.graph = Some(graph);
-        self
-    }
-
     pub(crate) fn stopped(&self) -> bool {
         self.attempt_abort
             .as_ref()
@@ -114,40 +104,6 @@ impl ToolInvocationContext {
 
     pub fn run_id(&self) -> Option<&str> {
         self.run.as_ref().map(|run| run.run_id.as_str())
-    }
-
-    pub fn idempotency_key(&self) -> Option<&str> {
-        self.graph
-            .as_ref()
-            .map(|graph| graph.idempotency_key.as_str())
-            .or(self.invocation_id.as_deref())
-    }
-}
-
-/// Stable execution identity supplied by the graph runtime to a tool.
-///
-/// The idempotency key remains stable across attempts of the same logical
-/// node. `attempt` identifies the current durable node attempt and is intended
-/// for observability, not for deriving a new effect identity.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphToolInvocationContext {
-    pub node_execution_id: String,
-    pub idempotency_key: String,
-    pub attempt: u32,
-}
-
-impl GraphToolInvocationContext {
-    pub fn new(
-        node_execution_id: impl Into<String>,
-        idempotency_key: impl Into<String>,
-        attempt: u32,
-    ) -> Self {
-        Self {
-            node_execution_id: node_execution_id.into(),
-            idempotency_key: idempotency_key.into(),
-            attempt,
-        }
     }
 }
 
@@ -264,16 +220,10 @@ mod tests {
     #[test]
     fn effect_contracts_enforce_invariants() {
         let effect = ToolEffectContract::default();
-        assert_eq!((effect.effect_class, effect.effect_class.is_retry_safe(), effect.supports_idempotency_key), (EffectClass::NonIdempotentWrite, false, false));
-
-        let ctx = ToolInvocationContext::global(&crate::features::standard_snapshot())
-            .with_graph(GraphToolInvocationContext::new("execution-1", "effect-1", 2));
-        assert_eq!(ctx.idempotency_key(), Some("effect-1"));
-
-        let idemp = ToolEffectContract::idempotent_write().with_idempotency_key_support();
+        assert_eq!(effect.effect_class, EffectClass::NonIdempotentWrite);
+        assert_eq!(ToolOutcome::dispatched_failure(effect), ToolOutcome::EffectUnknown);
+        let idemp = ToolEffectContract::idempotent_write();
         assert_eq!(serde_json::to_value(idemp).unwrap()["effectClass"], "idempotentWrite");
-        assert!(ToolEffectContract::read_only().accepts_graph_declaration(EffectClass::NonIdempotentWrite));
-        assert!(!ToolEffectContract::non_idempotent_write().accepts_graph_declaration(EffectClass::ReadOnly));
         assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::read_only()), ToolOutcome::FailedNoEffect);
         assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()), ToolOutcome::EffectUnknown);
     }
