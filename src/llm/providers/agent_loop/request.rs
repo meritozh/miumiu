@@ -16,6 +16,7 @@ pub(crate) struct ModelBinding {
 #[error("model configuration changed at step boundary")]
 pub(crate) struct RouteChanged {
     pub history: Vec<ModelMessage>,
+    pub(super) budget_notice: Option<(usize, ModelMessage)>,
     pub epoch: u64,
     pub epoch_iterations: usize,
     pub compacted_messages: u64,

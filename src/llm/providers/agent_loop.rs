@@ -659,6 +659,7 @@ impl BoundTurn {
             history.push(params.prompt.clone());
             RouteChanged {
                 history,
+                budget_notice: None,
                 epoch: 1,
                 epoch_iterations: 0,
                 compacted_messages: 0,
@@ -792,7 +793,7 @@ impl BoundTurn {
                 })
                 .collect::<Vec<_>>();
             if let (Some(context), Some(budget)) = (&params.context, budget) {
-                let system = model_preamble(params, cursor.compaction_summary.as_deref());
+                let system = merge_preamble(params.system_prompt.as_deref(), cursor.compaction_summary.as_deref());
                 let old_len = cursor.history.len();
                 let prepared = context
                     .prepare_window_with_control(
@@ -832,9 +833,7 @@ impl BoundTurn {
             }
             break (snapshot, tools);
         };
-        // Checkpoint generation may have consumed an iteration; refresh the
-        // remaining-response guidance before dispatching the task completion.
-        let system = model_preamble(params, cursor.compaction_summary.as_deref());
+        let system = merge_preamble(params.system_prompt.as_deref(), cursor.compaction_summary.as_deref());
         let turn = match params.control.before_completion(hook.aborted()) {
             Ok(turn) => turn,
             Err(stop) => return cursor.finish(params, stop).await.map(TurnState::Finished),
@@ -851,17 +850,20 @@ impl BoundTurn {
         {
             emit(params, AgentEvent::TurnStart { turn }).await?;
         }
+        let mut messages = cursor.request_messages(&params.control);
         if let (Some(context), Some(budget)) = (&params.context, budget) {
+            let before_inputs = messages.len();
             context.stage_step_inputs(
                 turn as u64,
-                &mut cursor.history,
+                &mut messages,
                 system.as_deref(),
                 &tools,
                 budget,
             )?;
+            cursor.history.extend_from_slice(&messages[before_inputs..]);
         }
         anyhow::ensure!(!cursor.history.is_empty(), "empty model window");
-        let estimated_input = WindowBudget::cost(&cursor.history, system.as_deref(), &tools)? as u64;
+        let estimated_input = WindowBudget::cost(&messages, system.as_deref(), &tools)? as u64;
         let output_bound = budget
             .as_ref()
             .map_or(params.model_output_limit as u64, |b| b.output_tokens as u64);
@@ -897,7 +899,7 @@ impl BoundTurn {
                         .observe_model_dispatch(
                             turn as u64,
                             system.as_deref(),
-                            &cursor.history,
+                            &messages,
                             &tools,
                             budget.input_tokens,
                         )
@@ -914,7 +916,7 @@ impl BoundTurn {
                 params.model_id.clone()
             },
             system,
-            messages: cursor.history.clone(),
+            messages,
             tools,
             max_tokens: (output_bound > 0).then_some(output_bound),
             temperature: None,
@@ -1155,6 +1157,32 @@ fn canonicalize_model_prompt(params: &AgentRunParams, history: &mut [ModelMessag
 }
 
 impl RouteChanged {
+    /// The current response has already been charged. Keep the notice at
+    /// its original boundary for the last step, outside canonical history
+    /// and checkpoint input. A checkpoint can discard that boundary.
+    fn request_messages(&mut self, control: &AgentRunControl) -> Vec<ModelMessage> {
+        let mut messages = self.history.clone();
+        let Some(limit) = control.budget.max_model_iterations else {
+            return messages;
+        };
+        let remaining = limit.get().saturating_sub(control.charged_calls()) + 1;
+        if remaining > 2 {
+            return messages;
+        }
+        let (at, notice) = self.budget_notice.get_or_insert_with(|| {
+            let guidance = if remaining == 1 {
+                "This is the final response. Give the result or an honest handoff of unfinished work."
+            } else {
+                "At most two responses remain including this one. Finish necessary tools now and reserve the final response for the result or an honest handoff."
+            };
+            (messages.len(), ModelMessage::user(guidance))
+        });
+        if *at <= messages.len() {
+            messages.insert(*at, notice.clone());
+        }
+        messages
+    }
+
     async fn finish_output(
         mut self,
         params: &AgentRunParams,
@@ -1220,21 +1248,6 @@ fn sum_usage(left: &TokenUsage, right: &TokenUsage) -> TokenUsage {
         cache_write_tokens: sum_opt(left.cache_write_tokens, right.cache_write_tokens),
         reasoning_tokens: sum_opt(left.reasoning_tokens, right.reasoning_tokens),
     }
-}
-
-fn model_preamble(params: &AgentRunParams, compaction_summary: Option<&str>) -> Option<String> {
-    let mut system = merge_preamble(params.system_prompt.as_deref(), compaction_summary);
-    if let Some(limit) = params.control.budget.max_model_iterations {
-        let remaining = limit.get().saturating_sub(params.control.charged_calls());
-        let guidance = format!(
-            "Model responses remaining in this run: {remaining} (including this response). Reserve the final response for the result or an honest handoff of unfinished work. Complete necessary tools and save reusable context before that response. Batch independent tool calls when possible; stop gathering evidence once it is sufficient."
-        );
-        system = Some(match system {
-            Some(base) => format!("{base}\n\n{guidance}"),
-            None => guidance,
-        });
-    }
-    system
 }
 
 fn merge_preamble(base: Option<&str>, summary: Option<&str>) -> Option<String> {

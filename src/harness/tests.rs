@@ -4650,8 +4650,9 @@ async fn a_child_spends_from_its_parents_limits_and_is_charged_back() {
     // The parent made its closing call, told it was its last, with its
     // children's spend charged to it: two calls and the 200 tokens of the
     // second, the one call and 2,000 tokens of the first.
-    let closing = requests[5].system.as_deref().unwrap_or_default();
-    assert!(closing.contains("Model responses remaining in this run: 1 "), "{closing}");
+    assert_eq!(requests[5].system, requests[0].system);
+    let closing = requests[5].messages.last().unwrap().text_estimate();
+    assert!(closing.contains("This is the final response"), "{closing}");
     let parent = ledger.current(&parent_run).unwrap().unwrap();
     assert_eq!(parent.phase, AttemptPhase::Settled);
     assert_eq!(parent.child_spend, super::ledger::Spend { calls: Some(3), tokens: Some(2_200) });

@@ -59,7 +59,7 @@ fn check_wire(requests: &[ModelRequest], field: &str, render: impl Fn(&ModelRequ
     }
 }
 
-async fn record(rng: &mut fastrand::Rng) -> Vec<ModelRequest> {
+async fn record(rng: &mut fastrand::Rng, bounded: bool) -> Vec<ModelRequest> {
     let history = (0..rng.usize(0..5))
         .flat_map(|i| {
             [
@@ -88,16 +88,37 @@ async fn record(rng: &mut fastrand::Rng) -> Vec<ModelRequest> {
     script.push(vec![MockStreamEvent::text("done")]);
     script.push(vec![MockStreamEvent::text("next")]);
     let model = MockModel::from_stream_turns(script);
-    let p = params(
+    let mut p = params(
         history,
         ModelMessage::user("question"),
         false,
         broadcast::channel(128).0,
     );
+    if bounded {
+        p.control = Arc::new(AgentRunControl::new(AgentRunBudget {
+            max_model_iterations: std::num::NonZeroUsize::new(steps + 1),
+            ..Default::default()
+        }));
+    }
     let output = run_agent_with_model(model.clone(), p).await.unwrap();
     assert_eq!(output.stop_reason, StopReason::Stop);
     assert_eq!(model.request_count(), steps + 1);
-    {
+    if bounded {
+        let notice = "At most two responses remain";
+        for (i, request) in model.requests().iter().enumerate() {
+            let count = request
+                .messages
+                .iter()
+                .filter(|m| m.text_estimate().contains(notice))
+                .count();
+            assert_eq!(count, usize::from(i + 1 >= steps));
+            assert_eq!(request.system.as_deref(), Some("be terse"));
+        }
+        assert!(!output
+            .history
+            .iter()
+            .any(|m| m.text_estimate().contains(notice)));
+    } else {
         let next = params(
             output.history,
             ModelMessage::user("followup"),
@@ -114,11 +135,13 @@ async fn wire_prefix_is_stable_across_tool_steps_and_plain_turns() {
     let openai = OpenAiResponsesModel::openai(None, "test".into(), "mock".into(), None).unwrap();
     let claude = AnthropicModel::new(None, "test".into(), "mock".into(), None).unwrap();
     let mut rng = fastrand::Rng::with_seed(0xcac4e);
-    for _ in 0..32 {
-        let requests = record(&mut rng).await;
-        check_wire(&requests, "input", |r| openai.build_body(r, true).unwrap());
-        check_wire(&requests, "messages", |r| {
-            claude.build_body(r, true).unwrap()
-        });
+    for bounded in [false, true] {
+        for _ in 0..32 {
+            let requests = record(&mut rng, bounded).await;
+            check_wire(&requests, "input", |r| openai.build_body(r, true).unwrap());
+            check_wire(&requests, "messages", |r| {
+                claude.build_body(r, true).unwrap()
+            });
+        }
     }
 }
