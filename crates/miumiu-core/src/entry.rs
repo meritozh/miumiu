@@ -277,6 +277,8 @@ pub enum Entry {
         artifacts: Vec<BlobRef>,
     },
     Compaction {
+        /// A summary and its opaque item inherit the source visibility.
+        epoch: HeadEpoch,
         summary: String,
         first_kept: Seq,
         provider_item: Option<BlobRef>,

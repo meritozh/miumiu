@@ -45,7 +45,7 @@ pub enum Message {
 pub fn render(head: &SessionHead, window: Window<'_>) -> RequestPlan {
     let spec = head.spec();
     let visible = &window[window.partition_point(|r| r.seq < spec.visible_from)..];
-    let (messages, history_len) = project(visible);
+    let (messages, history_len) = project(visible, spec.epoch);
     let features = &spec.features;
     let mut scope = blake3::Hasher::new();
     serde_json::to_writer(
@@ -99,10 +99,12 @@ impl Compaction {
             return None;
         }
         // Never resurrect a range hidden by a previous compaction.
-        if visible.iter().any(|r| matches!(r.entry, Entry::Compaction {first_kept, ..} if first_kept >= self.first_kept)) {
+        if checkpoint(visible, spec.epoch)
+            .is_some_and(|(_, first_kept, _)| first_kept >= self.first_kept)
+        {
             return None;
         }
-        let (before, _) = project(visible);
+        let (before, _) = project(visible, spec.epoch);
         let mut after = vec![Message::Summary {
             text: self.summary.clone(),
             provider_item: self.provider_item,
@@ -112,6 +114,7 @@ impl Compaction {
             return None;
         }
         Some(Entry::Compaction {
+            epoch: self.epoch,
             summary: self.summary,
             first_kept: self.first_kept,
             provider_item: self.provider_item,
@@ -119,21 +122,24 @@ impl Compaction {
     }
 }
 
-fn project(window: Window<'_>) -> (Vec<Message>, usize) {
+fn checkpoint(window: Window<'_>, current: HeadEpoch) -> Option<(&str, Seq, Option<BlobRef>)> {
+    window.iter().rev().find_map(|r| match &r.entry {
+        Entry::Compaction {
+            epoch,
+            summary,
+            first_kept,
+            provider_item,
+        } if *epoch == current => Some((summary.as_str(), *first_kept, *provider_item)),
+        _ => None,
+    })
+}
+
+fn project(window: Window<'_>, current: HeadEpoch) -> (Vec<Message>, usize) {
     let mut messages = Vec::new();
     let mut retained = window;
-    if let Some((summary, first_kept, provider_item)) =
-        window.iter().rev().find_map(|r| match &r.entry {
-            Entry::Compaction {
-                summary,
-                first_kept,
-                provider_item,
-            } => Some((summary, *first_kept, *provider_item)),
-            _ => None,
-        })
-    {
+    if let Some((summary, first_kept, provider_item)) = checkpoint(window, current) {
         messages.push(Message::Summary {
-            text: summary.clone(),
+            text: summary.to_owned(),
             provider_item,
         });
         retained = &window[window.partition_point(|r| r.seq < first_kept)..];

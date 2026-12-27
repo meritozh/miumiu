@@ -161,6 +161,7 @@ fn compaction_replaces_only_the_prefix_and_history_includes_the_summary() {
             3,
             2,
             Entry::Compaction {
+                epoch: 1,
                 summary: "short".into(),
                 first_kept: 2,
                 provider_item: item,
@@ -274,4 +275,35 @@ fn a_stale_nonshrinking_or_split_turn_summary_leaves_the_window_intact() {
     ] {
         assert!(bad.checked(head.spec(), &log).is_none());
     }
+}
+
+#[test]
+fn revoking_a_prefix_also_revokes_its_later_summary_and_opaque_item() {
+    let head = test_head();
+    let mut log = vec![
+        record(1, 1, input(&"private".repeat(200))),
+        record(2, 2, input("retained")),
+    ];
+    let summary = Compaction {
+        epoch: 1,
+        through: 2,
+        first_kept: 2,
+        summary: "private".into(),
+        provider_item: Some(BlobRef::of(b"private")),
+    }
+    .checked(head.spec(), &log)
+    .unwrap();
+    log.push(record(3, 2, summary));
+    let cold = head
+        .advance(head.spec().model.clone(), 2, "new".into(), vec![], None)
+        .unwrap();
+    let plan = render(&cold, &log);
+    assert_eq!(
+        plan.messages,
+        [Message::Input {
+            author: Author::Owner,
+            parts: vec![Part::Text("retained".into())]
+        }]
+    );
+    assert_eq!(plan.history_len, 0);
 }
