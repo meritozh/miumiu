@@ -135,6 +135,8 @@ pub struct ProviderSettingsView {
 pub struct SettingsSnapshot {
     pub appearance: String,
     pub language: DesktopLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<plugin_config::DesktopKeymap>,
     pub workspace_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_route: Option<RouteConfig>,
@@ -166,6 +168,8 @@ pub struct UpdateSettingsRequest {
     pub appearance: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<DesktopLanguage>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_double_option")]
+    pub keymap: Option<Option<plugin_config::DesktopKeymap>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
