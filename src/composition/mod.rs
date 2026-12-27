@@ -1,3 +1,3 @@
-pub mod bundle;
+pub mod root;
 
-pub use bundle::{CompositionCleanup, CoreComposition};
+pub use root::{CompositionCleanup, CoreComposition};

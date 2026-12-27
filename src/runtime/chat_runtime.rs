@@ -1061,7 +1061,7 @@ impl Runtime {
             .filter(|(k, _)| !current_names.contains(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if !crate::composition::bundle::connect_mcp_batch(mcp_manager, &to_connect).await.is_empty() {
+        if !crate::composition::root::connect_mcp_batch(mcp_manager, &to_connect).await.is_empty() {
             changes.push("mcp_connected");
         }
         for name in current_names.iter().filter(|n| !desired.contains_key(*n)) {

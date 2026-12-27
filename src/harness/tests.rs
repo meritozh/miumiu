@@ -870,7 +870,7 @@ async fn chat_sessions_with(
 async fn restart(f: &ChatSessions, others: Vec<Arc<dyn super::HarnessDriver>>) -> Arc<super::AttemptCoordinator> {
     let store = f.context.runtime.clone();
     let ledger = AttemptLedger::new(store.shared_state());
-    crate::composition::bundle::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
+    crate::composition::root::recover_executions(&ledger, &f.runs, &f.context).await.unwrap();
     let features = f.sessions.default_features();
     let drivers = test_drivers(&ledger, f.router.clone(), features, others);
     let workspace = f._dir.path().join("workspace");
