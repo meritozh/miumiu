@@ -899,8 +899,6 @@ pub struct Runtime {
     pub(crate) context: Arc<ContextCoordinator>,
     router: Arc<crate::llm::router::LlmRouter>,
     composition_cleanup: Mutex<Option<crate::composition::CompositionCleanup>>,
-    bundle_name: &'static str,
-    compiled_features: &'static [&'static str],
     pub(crate) store: Arc<RuntimeStore>,
     pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
@@ -945,14 +943,6 @@ impl Runtime {
         &self.control_events
     }
 
-    pub fn bundle_name(&self) -> &'static str {
-        self.bundle_name
-    }
-
-    pub(crate) fn compiled_features(&self) -> &'static [&'static str] {
-        self.compiled_features
-    }
-
     pub fn feature_snapshot(&self) -> &FeatureSnapshot {
         self.session_runtime.default_features()
     }
@@ -987,10 +977,10 @@ impl Runtime {
 
     pub async fn start<B: crate::composition::Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
         let composition = crate::composition::CoreComposition::start::<B>(paths).await?;
-        Self::attach_services::<B>(paths, composition).await
+        Self::attach_services(paths, composition).await
     }
 
-    async fn attach_services<B: crate::composition::Bundle>(
+    async fn attach_services(
         paths: &RuntimePaths,
         composition: crate::composition::CoreComposition,
     ) -> anyhow::Result<Self> {
@@ -1017,8 +1007,6 @@ impl Runtime {
 
         let runtime = Self {
             composition_cleanup: Mutex::new(Some(cleanup)),
-            bundle_name: B::name(),
-            compiled_features: B::compiled_features(),
             store,
             context,
             router: llm_router,

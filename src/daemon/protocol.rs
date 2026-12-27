@@ -227,9 +227,6 @@ pub struct ModelSummary {
 pub struct DaemonBootstrap {
     pub api_version: u32,
     pub process_id: u32,
-    pub bundle_name: String,
-    #[serde(default)]
-    pub compiled_features: Vec<String>,
     pub data_root: String,
     pub workspace_root: String,
     pub default_session_id: String,

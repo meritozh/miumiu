@@ -23,7 +23,7 @@ import {
 import {
   bootError,
   cleanupStore,
-  compiledFeatures,
+  grantedFeatures,
   memoriesOpen,
   completeOnboarding,
   dataRoot,
@@ -147,7 +147,7 @@ function OnboardingScreen() {
 
 const cx: PanelContext = {
   t,
-  memoriesEnabled: () => available("memories", compiledFeatures()),
+  memoriesEnabled: () => available("memories", grantedFeatures()),
   toggleMemories: () => dispatch(memoriesOpen() ? "miumiu::CloseMemories" : "miumiu::OpenMemories"),
   showChat: () => dispatch("miumiu::FocusChat"),
 };

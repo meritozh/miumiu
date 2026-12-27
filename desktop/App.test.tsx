@@ -4,7 +4,7 @@ interface StubOptions {
   keymap?: import("nsh").KeymapSection[];
   layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
   needsSetup: boolean;
-  compiledFeatures?: string[];
+  grants?: Record<string, { configDigest: string }>;
   unconfigured?: boolean;
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
@@ -142,8 +142,7 @@ function createNativeStubs(opts: StubOptions) {
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
 
   const bootstrap = {
-    bundleName: "standard",
-    compiledFeatures: opts.compiledFeatures ?? ["knowledge/memory"],
+    featureSnapshot: { profileId: "personal", grants: opts.grants ?? { "knowledge/memory": { configDigest: "test" } } },
     dataRoot: "/tmp/miumiu-test",
     workspaceRoot: "/tmp/miumiu-ws",
     defaultSessionId: "sess-1",
@@ -506,8 +505,8 @@ test("ready workspace renders sidebar, toggles inspector, and opens settings", a
   expect(app.shows("id:settings-back-btn")).toBe(true);
 });
 
-test("a bundle without memory has no Memories entry", async () => {
-  const { app } = await openApp({ needsSetup: false, compiledFeatures: [] });
+test("a profile without a memory grant has no Memories entry", async () => {
+  const { app } = await openApp({ needsSetup: false, grants: { "workspace/read": { configDigest: "test" } } });
   await app.waitFor("id:new-chat-btn");
   expect(app.shows("id:memories-btn")).toBe(false);
 });

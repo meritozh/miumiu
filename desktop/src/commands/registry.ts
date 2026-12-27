@@ -2,7 +2,7 @@ import { cleanup, type ViewRef, keymap, signal, untracked, type KeymapSection } 
 import { t } from "nsh/i18n";
 import { available } from "../panels/registry";
 import {
-  cancelActiveRun, compiledFeatures, createNewChat, isStreamingActive, memoriesOpen,
+  cancelActiveRun, grantedFeatures, createNewChat, isStreamingActive, memoriesOpen,
   resetLayout, saveSettingsPatch, settingsOpen, settingsSnapshot, showChat,
   showError, toggleInspector, toggleMemoriesPanel, toggleSidebar,
 } from "../store";
@@ -38,7 +38,7 @@ export const COMMANDS = [
   { id: "miumiu::ToggleInspector", titleKey: "topBar.toggleInspector", run: toggleInspector, enabled: () => !settingsOpen() },
   { id: "miumiu::FocusChat", titleKey: "commands.chat", run: focusChat },
   { id: "miumiu::OpenMemories", titleKey: "commands.memories", run: openMemories,
-    enabled: () => available("memories", compiledFeatures()) },
+    enabled: () => available("memories", grantedFeatures()) },
   { id: "miumiu::CloseMemories", titleKey: "commands.closeMemories", run: toggleMemoriesPanel,
     enabled: () => !settingsOpen() && memoriesOpen() },
   { id: "miumiu::OpenSettings", titleKey: "chat.empty.openSettings", run: () => settingsOpen.set(true), enabled: () => !settingsOpen() },

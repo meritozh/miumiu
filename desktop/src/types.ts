@@ -87,8 +87,7 @@ export interface RouteConfig {
 }
 
 export interface DaemonBootstrap {
-  bundleName: string;
-  compiledFeatures: string[];
+  featureSnapshot: { profileId: string; grants: Record<string, { configDigest: string }> };
   dataRoot: string;
   workspaceRoot: string;
   defaultSessionId: string;

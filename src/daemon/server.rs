@@ -421,8 +421,6 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
     Ok(DaemonBootstrap {
         api_version: DAEMON_API_VERSION,
         process_id: std::process::id(),
-        bundle_name: runtime.bundle_name().to_string(),
-        compiled_features: runtime.compiled_features().iter().map(|id| (*id).into()).collect(),
         data_root: runtime.paths().root.clone(),
         workspace_root: runtime.workspace_root().to_string_lossy().into_owned(),
         default_session_id: default_session.session_id().to_string(),
@@ -1437,7 +1435,6 @@ async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
         "uptimeSecs": metrics.uptime_secs,
         "version": env!("CARGO_PKG_VERSION"),
         "pid": std::process::id(),
-        "bundle": runtime.bundle_name(),
         "featureProfile": {
             "id": runtime.feature_snapshot().profile_id.as_str(),
             "revision": runtime.feature_snapshot().profile_revision,

@@ -160,7 +160,7 @@ export const pendingAttachments = signal<AttachmentRef[]>([]);
 export const editingRunId = signal<string | null>(null);
 export const editingText = signal("");
 
-export const compiledFeatures = signal<readonly string[]>([]);
+export const grantedFeatures = signal<readonly string[]>([]);
 
 // Layout & drawers
 export const layout = signal(defaultLayout([]));
@@ -170,7 +170,7 @@ export const inspectorOpen = computed(() => visible(layout(), "inspector"));
 export const memoriesOpen = computed(() => visible(layout(), "memories"));
 export const chatOpen = computed(() => visible(layout(), "chat"));
 
-const persistence = layoutPersistence(bridge, compiledFeatures, adoptLayout, showError);
+const persistence = layoutPersistence(bridge, grantedFeatures, adoptLayout, showError);
 
 export function changeLayout(next: LayoutDoc): void {
   if (JSON.stringify(next) === JSON.stringify(layout())) return;
@@ -188,17 +188,17 @@ function adoptLayout(next: LayoutDoc): void {
 
 export function resetLayout(): void {
   settingsOpen.set(false);
-  adoptLayout(defaultLayout(compiledFeatures()));
+  adoptLayout(defaultLayout(grantedFeatures()));
   persistence.reset();
 }
 
 export function showChat(): void {
   settingsOpen.set(false);
-  changeLayout(openPanel(layout(), "chat", compiledFeatures()));
+  changeLayout(openPanel(layout(), "chat", grantedFeatures()));
 }
 
 export function toggleSidebar(): void {
-  changeLayout(togglePanel(layout(), "sessions", compiledFeatures()));
+  changeLayout(togglePanel(layout(), "sessions", grantedFeatures()));
 }
 
 export const projectModal = signal<ProjectModalState>(null);
@@ -411,7 +411,7 @@ function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnap
     if (settings?.workspaceRoot || bootstrap.workspaceRoot) {
       workspaceRoot.set(settings?.workspaceRoot || bootstrap.workspaceRoot);
     }
-    compiledFeatures.set(bootstrap.compiledFeatures);
+    grantedFeatures.set(Object.keys(bootstrap.featureSnapshot.grants));
     providers.set(bootstrap.providers ?? []);
     models.set(bootstrap.models ?? []);
     chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
@@ -962,7 +962,7 @@ export async function confirmPurge(): Promise<void> {
 /** Opens the memories view with the memories as they are now, or closes it. */
 export function toggleMemoriesPanel(): void {
   if (memoriesOpen() && !chatOpen()) return showChat();
-  changeLayout(togglePanel(layout(), "memories", compiledFeatures()));
+  changeLayout(togglePanel(layout(), "memories", grantedFeatures()));
 }
 
 /** Fetches every memory not forgotten, page by page. */
@@ -1330,7 +1330,7 @@ export const openArtifact = (path: string, reveal = false) =>
   withErrorToast(() => bridge.openPath(path, reveal, activeWorkspaceRoot()));
 
 export function toggleInspector(): void {
-  changeLayout(togglePanel(layout(), "inspector", compiledFeatures()));
+  changeLayout(togglePanel(layout(), "inspector", grantedFeatures()));
 }
 
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {
