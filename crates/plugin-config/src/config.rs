@@ -126,15 +126,13 @@ pub struct AppConfig {
     #[serde(default)]
     pub skills: SkillsConfig,
     #[serde(default)]
-    pub work: WorkConfig,
-    #[serde(default)]
     pub memory: MemoryConfig,
     #[serde(default)]
     pub standing_orders: Vec<serde_json::Value>,
     #[serde(default)]
     pub daemon: DaemonConfig,
-    /// Older spellings the loader accepted and rewrote, one line each, for the
-    /// composition root to log; never written back.
+    /// Renamed or retired settings for the composition root to log.
+    /// Warnings are never written back to the config.
     #[serde(skip)]
     pub read_warnings: Vec<String>,
 }
@@ -258,17 +256,6 @@ pub struct DistillConfig {
 impl Default for DistillConfig {
     fn default() -> Self {
         Self { enabled: true, idle_minutes: 10, turns: 32 }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
-pub struct WorkConfig {
-    pub max_active_work: usize,
-}
-impl Default for WorkConfig {
-    fn default() -> Self {
-        Self { max_active_work: 1 }
     }
 }
 
@@ -542,15 +529,6 @@ fn validate_harnesses(agents: &BTreeMap<String, HarnessEntry>) -> Result<(), Con
     Ok(())
 }
 
-fn validate_work_config(work: &WorkConfig) -> Result<(), ConfigError> {
-    if !(1..=4).contains(&work.max_active_work) {
-        return Err(ConfigError::Validation(
-            "work.maxActiveWork must be an integer between 1 and 4".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Deserialization already fixed each server's transport; what remains is what
 /// serde cannot check: a streamable HTTP server needs an absolute http(s) URL
 /// and headers that are valid on the wire.
@@ -623,14 +601,6 @@ pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigEr
     let Some(parsed) = read_config_json(paths)? else {
         return Ok(DaemonConfig::default());
     };
-    let work: WorkConfig = parsed
-        .get("work")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| ConfigError::Validation(format!("work configuration: {e}")))?
-        .unwrap_or_default();
-    validate_work_config(&work)?;
     let config: DaemonConfig = parsed
         .get("daemon")
         .cloned()
@@ -679,7 +649,6 @@ pub fn stub_config_json(default_profile: &miumiu_core::profiles::FeatureProfile)
         desktop: DesktopConfig::default(),
         mcp: McpConfig::default(),
         skills: SkillsConfig::default(),
-        work: WorkConfig::default(),
         memory: MemoryConfig::default(),
         standing_orders: Vec::new(),
         daemon: DaemonConfig::default(),
@@ -737,7 +706,6 @@ struct RawAppConfig {
     desktop: DesktopConfig,
     mcp: McpConfig,
     skills: SkillsConfig,
-    work: WorkConfig,
     memory: MemoryConfig,
     standing_orders: Vec<serde_json::Value>,
     daemon: DaemonConfig,
@@ -830,7 +798,10 @@ pub fn load_config_for_profile(
             )));
         }
     }
-    let read_warnings = read_older_profile_features(&mut parsed)?;
+    let mut read_warnings = read_older_profile_features(&mut parsed)?;
+    if parsed.get("work").is_some() {
+        read_warnings.push("Work was retired. Remove the ignored `work` section from config.json.".into());
+    }
     let raw_cfg: RawAppConfig = serde_json::from_value(parsed).map_err(|e| ConfigError::InvalidJson {
         path: paths.config.clone(),
         reason: e.to_string(),
@@ -839,7 +810,6 @@ pub fn load_config_for_profile(
         .agents
         .unwrap_or_else(|| AgentProfilesConfig::from_profile(default_profile.clone()));
     agents.validate()?;
-    validate_work_config(&raw_cfg.work)?;
     validate_memory_config(&raw_cfg.memory)?;
     validate_daemon_config(&raw_cfg.daemon, true)?;
     validate_mcp_config(&raw_cfg.mcp)?;
@@ -905,7 +875,6 @@ pub fn load_config_for_profile(
         desktop: raw_cfg.desktop,
         mcp: raw_cfg.mcp,
         skills: raw_cfg.skills,
-        work: raw_cfg.work,
         memory: raw_cfg.memory,
         standing_orders: raw_cfg.standing_orders,
         daemon: raw_cfg.daemon,
@@ -1004,6 +973,7 @@ mod tests {
         match load_config(&paths).unwrap() {
             LoadConfigResult::StubWritten { path } => {
                 let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                assert!(saved.get("work").is_none());
                 let agents: AgentProfilesConfig = serde_json::from_value(saved["agents"].clone()).unwrap();
                 assert_eq!(agents.default_snapshot().unwrap(), crate::compiled_default_profile().snapshot().unwrap());
             }
@@ -1031,6 +1001,23 @@ mod tests {
             "plugins": { "paths": ["./plugins/demo", 42] },
         }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
+    }
+
+    #[test]
+    fn retired_work_settings_warn_without_blocking_startup_or_cli_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_for(&dir);
+        let config = serde_json::json!({
+            "llm": base_llm_json("testprov", "sk-test"),
+            "work": { "maxActiveWork": 0 }
+        });
+        std::fs::write(&paths.config, config.to_string()).unwrap();
+
+        load_daemon_config(&paths).unwrap();
+        let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
+        assert_eq!(cfg.read_warnings, ["Work was retired. Remove the ignored `work` section from config.json."]);
+        assert!(serde_json::to_value(cfg).unwrap().get("work").is_none());
+        assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), config.to_string());
     }
 
     #[test]
