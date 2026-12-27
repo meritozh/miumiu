@@ -4,24 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::factory::AgentFactory;
-#[cfg(feature = "feature-web")]
-use crate::agent::prompt::WEB_PROMPT_GUIDANCE;
-use crate::agent::prompt::{format_standing_orders, system_prompt, PromptRuntime, PromptTarget};
-#[cfg(feature = "feature-web")]
-use crate::features::NETWORK_WEB;
-#[cfg(feature = "feature-delegate")]
-use crate::features::ORCHESTRATION_DELEGATE;
-#[cfg(any(
-    test,
-    feature = "feature-web",
-    feature = "feature-memory",
-    feature = "feature-delegate",
-))]
-use crate::features::FeatureId;
-use crate::features::FeatureScopeId;
+use crate::agent::prompt::{
+    format_standing_orders, system_prompt, PromptRuntime, PromptTarget, WEB_PROMPT_GUIDANCE,
+};
+use crate::features::{FeatureId, FeatureScopeId, NETWORK_WEB, ORCHESTRATION_DELEGATE};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
-use crate::llm::types::{ProviderId, RouteConfig};
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
@@ -34,109 +22,6 @@ use crate::skills::SkillPackage;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::sandbox::{ProtectedPath, Protection};
 
-#[cfg(not(any(
-    feature = "bundle-standard",
-    feature = "bundle-minimal",
-    feature = "bundle-research"
-)))]
-compile_error!("select exactly one MiuMiu bundle feature");
-
-pub trait Bundle {
-    fn name() -> &'static str;
-    fn default_profile() -> crate::features::FeatureProfile;
-    fn compiled_features() -> &'static [&'static str];
-    fn compiled_providers() -> &'static [ProviderId];
-}
-
-pub struct StandardBundle;
-pub struct MinimalBundle;
-pub struct ResearchBundle;
-
-#[cfg(feature = "bundle-standard")]
-impl Bundle for StandardBundle {
-    fn name() -> &'static str {
-        "standard"
-    }
-
-    fn default_profile() -> crate::features::FeatureProfile {
-        crate::features::standard_profile()
-    }
-
-    fn compiled_features() -> &'static [&'static str] {
-        &[
-            crate::features::WORKSPACE_READ,
-            crate::features::WORKSPACE_WRITE,
-            crate::features::PROCESS_SHELL,
-            crate::features::NETWORK_WEB,
-            crate::features::KNOWLEDGE_MEMORY,
-            crate::features::EXTENSION_SKILLS,
-            crate::features::EXTENSION_MCP,
-            crate::features::ORCHESTRATION_DELEGATE,
-        ]
-    }
-
-    fn compiled_providers() -> &'static [ProviderId] {
-        crate::llm::providers::COMPILED_PROVIDERS
-    }
-}
-
-#[cfg(feature = "bundle-minimal")]
-impl Bundle for MinimalBundle {
-    fn name() -> &'static str {
-        "minimal"
-    }
-
-    fn default_profile() -> crate::features::FeatureProfile {
-        crate::features::minimal_profile()
-    }
-
-    fn compiled_features() -> &'static [&'static str] {
-        &[
-            crate::features::WORKSPACE_READ,
-            crate::features::WORKSPACE_WRITE,
-        ]
-    }
-
-    fn compiled_providers() -> &'static [ProviderId] {
-        &[ProviderId::Anthropic, ProviderId::OpenAi]
-    }
-}
-
-#[cfg(feature = "bundle-research")]
-impl Bundle for ResearchBundle {
-    fn name() -> &'static str {
-        "research"
-    }
-
-    fn default_profile() -> crate::features::FeatureProfile {
-        crate::features::research_profile()
-    }
-
-    fn compiled_features() -> &'static [&'static str] {
-        &[
-            crate::features::WORKSPACE_READ,
-            crate::features::NETWORK_WEB,
-            crate::features::KNOWLEDGE_MEMORY,
-            crate::features::EXTENSION_SKILLS,
-        ]
-    }
-
-    fn compiled_providers() -> &'static [ProviderId] {
-        &[ProviderId::Anthropic, ProviderId::OpenAi]
-    }
-}
-
-#[cfg(all(not(feature = "bundle-standard"), feature = "bundle-minimal"))]
-pub type DefaultBundle = MinimalBundle;
-#[cfg(all(
-    not(feature = "bundle-standard"),
-    not(feature = "bundle-minimal"),
-    feature = "bundle-research"
-))]
-pub type DefaultBundle = ResearchBundle;
-#[cfg(feature = "bundle-standard")]
-pub type DefaultBundle = StandardBundle;
-
 pub(crate) struct McpRuntimeServices {
     pub manager: Arc<McpClientManager>,
     pub bridge: Arc<McpToolBridge>,
@@ -145,7 +30,6 @@ pub(crate) struct McpRuntimeServices {
 /// Owned handles and tasks that must tear down in reverse startup order.
 pub struct CompositionCleanup {
     tool_registrations: Vec<ToolRegistration>,
-    #[cfg(feature = "feature-mcp")]
     mcp: Option<(Arc<McpClientManager>, tokio::task::JoinHandle<()>)>,
     harness: Option<(
         Arc<crate::harness::AttemptCoordinator>,
@@ -154,7 +38,6 @@ pub struct CompositionCleanup {
     sessions: Option<Arc<SessionRuntime>>,
     sweeper: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
     projection_retry: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
-    #[cfg(feature = "feature-memory")]
     memory_upkeep: Option<(tokio_util::sync::CancellationToken, tokio::task::JoinHandle<()>)>,
 }
 
@@ -162,24 +45,17 @@ impl CompositionCleanup {
     fn new() -> Self {
         Self {
             tool_registrations: Vec::new(),
-            #[cfg(feature = "feature-mcp")]
             mcp: None,
             harness: None,
             sessions: None,
             sweeper: None,
             projection_retry: None,
-            #[cfg(feature = "feature-memory")]
             memory_upkeep: None,
         }
     }
 
     pub async fn shutdown(mut self) -> anyhow::Result<()> {
-        #[cfg_attr(
-            not(feature = "feature-mcp"),
-            allow(unused_mut)
-        )]
         let mut errors: Vec<String> = Vec::new();
-        #[cfg(feature = "feature-memory")]
         if let Some((stop, upkeep)) = self.memory_upkeep.take() {
             stop.cancel();
             let _ = upkeep.await;
@@ -198,7 +74,6 @@ impl CompositionCleanup {
         if let Some((_harness, registrations)) = self.harness.take() {
             drop(registrations);
         }
-        #[cfg(feature = "feature-mcp")]
         if let Some((manager, reconnect)) = self.mcp.take() {
             reconnect.abort();
             let _ = reconnect.await;
@@ -226,15 +101,15 @@ pub struct CoreComposition {
     pub(crate) session_sweeper: Arc<crate::runtime::session_purge::SessionSweeper>,
     pub(crate) control_events: crate::runtime::control_events::ControlEvents,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
-    pub(crate) mcp: Option<Arc<McpRuntimeServices>>,
+    pub(crate) mcp: McpRuntimeServices,
     /// The owner's `memory.distill.enabled`, where memory upkeep runs at all.
     pub(crate) distill_enabled: bool,
     pub(crate) cleanup: CompositionCleanup,
 }
 
 impl CoreComposition {
-    pub(crate) async fn start<B: Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
-        let config = match plugin_config::load_config_for_profile(paths, &B::default_profile())? {
+    pub(crate) async fn start(paths: &RuntimePaths) -> anyhow::Result<Self> {
+        let config = match plugin_config::load_config(paths)? {
             plugin_config::LoadConfigResult::Ok(config) => Arc::new(*config),
             plugin_config::LoadConfigResult::StubWritten { path } => {
                 anyhow::bail!("config stub written at {path}; configure a provider and restart");
@@ -243,14 +118,13 @@ impl CoreComposition {
         for warning in &config.read_warnings {
             tracing::warn!("config.json: {warning}");
         }
-        validate_bundle_config::<B>(&config)?;
 
         crate::runtime::state_reset::check_store_formats(paths)?;
         let state = Arc::new(crate::runtime::store::open_state_store(&paths.runtime_store_dir)?);
         let store = Arc::new(RuntimeStore::new(state));
 
         let mut cleanup = CompositionCleanup::new();
-        let started = start_services::<B>(paths, config, store, &mut cleanup).await;
+        let started = start_services(paths, config, store, &mut cleanup).await;
         match started {
             Ok(composition) => Ok(composition),
             Err(error) => match cleanup.shutdown().await {
@@ -268,13 +142,12 @@ impl CoreComposition {
     }
 }
 
-async fn start_services<B: Bundle>(
+async fn start_services(
     paths: &RuntimePaths,
     config: Arc<AppConfig>,
     store: Arc<RuntimeStore>,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<CoreComposition> {
-    let compiled = B::compiled_features();
     let database = Arc::new(crate::runtime::context::open_database(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.set_shadow_planner(config.shadow_planner_enabled);
@@ -286,10 +159,7 @@ async fn start_services<B: Bundle>(
 
     let catalog = crate::llm::catalog::load_catalog(paths)?;
     let llm_registry = Arc::new(LlmRegistry::build(catalog, &config.llm)?);
-    let llm_providers = crate::llm::providers::PROVIDERS
-        .iter()
-        .filter(|spec| B::compiled_providers().contains(&spec.id))
-        .map(crate::llm::providers::ProviderSpec::mount);
+    let llm_providers = crate::llm::types::ProviderId::ALL.map(crate::llm::providers::mount);
     let llm_router = Arc::new(LlmRouter::new(llm_registry.clone(), llm_providers));
 
     // Without a configured workspace the tools get a dedicated directory in the data
@@ -340,48 +210,21 @@ async fn start_services<B: Bundle>(
         sandbox.clone(),
     ));
 
-    register_native_feature_tools(compiled, &sandbox, &context, &tools, cleanup)?;
+    register_native_feature_tools(&sandbox, &context, &tools, cleanup)?;
 
-    // The delegate tool reaches the
-    // session runtime once it is built below.
+    let skills = Arc::new(start_skills(paths, &config, &tools, &prompts, &sandbox, cleanup).await?);
+
+    // Bind the delegate tool once the session runtime is built below.
     let agent_calls = crate::runtime::agent_call::AgentCalls::default();
-    #[cfg(feature = "feature-skills")]
-    let skills = if compiled.contains(&crate::features::EXTENSION_SKILLS) {
-        Arc::new(
-            start_skills(paths, &config, &tools, &prompts, &sandbox, cleanup).await?,
-        )
-    } else {
-        Arc::new(Vec::new())
-    };
-    #[cfg(not(feature = "feature-skills"))]
-    let skills = Arc::new(Vec::new());
-
-    #[cfg(feature = "feature-delegate")]
-    if compiled.contains(&ORCHESTRATION_DELEGATE) {
-        let tool = crate::tools::implementations::delegate_tool::build_delegate_tool(
-            agent_calls.clone(),
-            crate::tools::implementations::delegate_tool::sub_agent_instructions(
-                &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
-            ),
-        );
-        debug_assert_eq!(
-            tool.feature,
-            FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid")
-        );
-        cleanup
-            .tool_registrations
-            .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-    }
-
-    #[cfg(feature = "feature-mcp")]
-    let mcp = if compiled.contains(&crate::features::EXTENSION_MCP) {
-        Some(start_mcp(&config, &tools, cleanup).await?)
-    } else {
-        None
-    };
-    #[cfg(not(feature = "feature-mcp"))]
-    let mcp: Option<Arc<McpRuntimeServices>> = None;
-
+    let delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(
+        agent_calls.clone(),
+        crate::tools::implementations::delegate_tool::sub_agent_instructions(
+            &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
+        ),
+    );
+    debug_assert_eq!(delegate.feature.as_str(), ORCHESTRATION_DELEGATE);
+    cleanup.tool_registrations.push(tools.register_scoped(FeatureScopeId::GLOBAL, delegate)?);
+    let mcp = start_mcp(&config, &tools, cleanup).await?;
 
     let budget = &config.agents.run_budget;
     let env = crate::harness::drivers::Env { vars: std::env::vars_os().collect(), home: dirs::home_dir() };
@@ -438,13 +281,8 @@ async fn start_services<B: Bundle>(
     sessions.default_session().await?;
     cleanup.sessions = Some(sessions.clone());
 
-    #[cfg(feature = "feature-memory")]
-    let memory_upkeep = compiled.contains(&crate::features::KNOWLEDGE_MEMORY)
-        && default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
-    #[cfg(not(feature = "feature-memory"))]
-    let memory_upkeep = false;
+    let memory_upkeep = default_features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY);
     let distill_enabled = memory_upkeep && config.memory.distill.enabled;
-    #[cfg(feature = "feature-memory")]
     if memory_upkeep {
         let guard = crate::runtime::session_purge::SessionEndGuard::new(context.clone(), store.clone());
         let expirer = crate::runtime::session_purge::SessionExpirer::new(
@@ -516,7 +354,6 @@ fn register_core_prompts(
     prompts.add("core/persona", 0, PromptTarget::System, None, |_| {
         system_prompt("")
     })?;
-    #[cfg(feature = "feature-web")]
     prompts.add(
         "feature/web-guidance",
         20,
@@ -524,7 +361,6 @@ fn register_core_prompts(
         Some(FeatureId::new(NETWORK_WEB).expect("static feature id is valid")),
         |_| WEB_PROMPT_GUIDANCE.to_string(),
     )?;
-    #[cfg(feature = "feature-memory")]
     prompts.add(
         "feature/context-guidance",
         25,
@@ -581,65 +417,29 @@ fn register_core_prompts(
 }
 
 fn register_native_feature_tools(
-    compiled: &[&str],
     sandbox: &Arc<crate::tools::sandbox::Sandbox>,
     context: &Arc<ContextCoordinator>,
     tools: &ToolRegistry,
     cleanup: &mut CompositionCleanup,
 ) -> anyhow::Result<()> {
-    #[cfg(feature = "feature-memory")]
-    if compiled.contains(&crate::features::KNOWLEDGE_MEMORY) {
-        cleanup
-            .tool_registrations
-            .push(tools.register_scoped(FeatureScopeId::GLOBAL, context.tool())?);
+    let native = std::iter::once(context.tool())
+        .chain(crate::tools::implementations::file_tools::file_tools(sandbox.clone()))
+        .chain(crate::tools::implementations::search_tools::search_tools());
+    for tool in native {
+        cleanup.tool_registrations.push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
     }
-    #[cfg(any(feature = "feature-workspace-read", feature = "feature-workspace-write"))]
-    for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
-        if compiled.contains(&tool.feature.as_str()) {
-            cleanup
-                .tool_registrations
-                .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-        }
-    }
-    // Without process confinement there is no shell to offer: it never runs
-    // unconfined.
-    #[cfg(feature = "feature-shell")]
-    if compiled.contains(&crate::features::PROCESS_SHELL) && sandbox.confines_processes() {
+    // A grant cannot replace process confinement.
+    if sandbox.confines_processes() {
         cleanup.tool_registrations.push(tools.register_scoped(
             FeatureScopeId::GLOBAL,
             crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()),
         )?);
     }
-    #[cfg(feature = "feature-web")]
-    if compiled.contains(&NETWORK_WEB) {
-        for tool in crate::tools::implementations::search_tools::search_tools() {
-            cleanup
-                .tool_registrations
-                .push(tools.register_scoped(FeatureScopeId::GLOBAL, tool)?);
-        }
-    }
-    #[cfg(not(feature = "feature-memory"))]
-    let _ = context;
-    #[cfg(not(any(
-        feature = "feature-memory",
-        feature = "feature-workspace-read",
-        feature = "feature-workspace-write",
-        feature = "feature-shell",
-        feature = "feature-web"
-    )))]
-    let _ = (compiled, tools, cleanup);
-    #[cfg(not(any(
-        feature = "feature-workspace-read",
-        feature = "feature-workspace-write",
-        feature = "feature-shell",
-    )))]
-    let _ = sandbox;
     Ok(())
 }
 
 /// The one background task that distills chat sessions into memories and
 /// expires idle ones. It runs with distillation off too, to expire them.
-#[cfg(feature = "feature-memory")]
 fn start_memory_upkeep(
     config: &AppConfig,
     store: &Arc<RuntimeStore>,
@@ -701,7 +501,6 @@ fn exempt_paths(paths: &RuntimePaths) -> Vec<PathBuf> {
     vec![PathBuf::from(&paths.default_workspace)]
 }
 
-#[cfg(feature = "feature-skills")]
 async fn start_skills(
     paths: &RuntimePaths,
     config: &AppConfig,
@@ -744,12 +543,11 @@ async fn start_skills(
     Ok(packages)
 }
 
-#[cfg(feature = "feature-mcp")]
 async fn start_mcp(
     config: &AppConfig,
     tools: &Arc<ToolRegistry>,
     cleanup: &mut CompositionCleanup,
-) -> anyhow::Result<Arc<McpRuntimeServices>> {
+) -> anyhow::Result<McpRuntimeServices> {
     let manager = Arc::new(McpClientManager::new());
     let connected = connect_mcp_batch(&manager, &config.mcp.servers).await;
     drop(connected);
@@ -774,7 +572,7 @@ async fn start_mcp(
         }
     });
     cleanup.mcp = Some((manager.clone(), reconnect));
-    Ok(Arc::new(McpRuntimeServices { manager, bridge }))
+    Ok(McpRuntimeServices { manager, bridge })
 }
 
 pub(crate) async fn connect_mcp_batch(
@@ -802,39 +600,6 @@ pub(crate) async fn connect_mcp_batch(
     connected
 }
 
-pub(crate) fn validate_bundle_config<B: Bundle>(config: &AppConfig) -> anyhow::Result<()> {
-    let compiled_features = B::compiled_features();
-    for profile in config.agents.profiles.values() {
-        let snapshot = profile.snapshot()?;
-        for feature in snapshot.grants.keys() {
-            anyhow::ensure!(
-                compiled_features.contains(&feature.as_str()),
-                "feature `{feature}` is selected by profile `{}` but not compiled into bundle `{}`",
-                snapshot.profile_id,
-                B::name()
-            );
-        }
-    }
-    for route in config.llm.routing.values() {
-        validate_route_compiled::<B>(route)?;
-    }
-    Ok(())
-}
-
-fn validate_route_compiled<B: Bundle>(route: &RouteConfig) -> anyhow::Result<()> {
-    let provider = ProviderId::from_route_name(&route.provider)
-        .ok_or_else(|| anyhow::anyhow!("unknown LLM provider `{}`", route.provider))?;
-    anyhow::ensure!(
-        B::compiled_providers().contains(&provider),
-        "LLM provider `{provider}` is configured but not compiled into bundle `{}`",
-        B::name()
-    );
-    if let Some(fallback) = &route.fallback {
-        validate_route_compiled::<B>(fallback)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,8 +622,8 @@ mod tests {
         ).await.unwrap();
         store.create_session_metadata("clock", "chat", None, Some(project.id)).await.unwrap();
         let sandbox = crate::tools::sandbox::Sandbox::new(tmp.path().into(), Default::default()).unwrap();
-        let profile = DefaultBundle::default_profile();
-        let config = serde_json::from_value(plugin_config::stub_config_json(&profile)).unwrap();
+        let profile = crate::features::standard_profile();
+        let config = serde_json::from_value(plugin_config::stub_config_json()).unwrap();
         let prompts = PromptRuntime::new();
         register_core_prompts(&prompts, &config, &sandbox).unwrap();
         let mut request = PromptRequest { session_id: "clock".into(), project: None };
@@ -874,7 +639,6 @@ mod tests {
         chrono::NaiveDateTime::parse_from_str(minute, "%Y-%m-%d %H:%M").unwrap();
     }
 
-    #[cfg(feature = "feature-skills")]
     #[tokio::test]
     async fn skills_disclose_metadata_and_read_only_loaded_instructions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1064,7 +828,6 @@ mod tests {
     }
 
     /// Without a working sandbox-exec no shell is registered; the file tools are.
-    #[cfg(feature = "feature-shell")]
     #[tokio::test]
     async fn no_shell_is_registered_without_process_confinement() {
         let temp = tempfile::tempdir().unwrap();
@@ -1072,12 +835,11 @@ mod tests {
         let database = Arc::new(crate::runtime::context::open_database(temp.path().join("context")).unwrap());
         let context = ContextCoordinator::new(database, store).unwrap();
         let features = crate::features::standard_snapshot();
-        let compiled = [crate::features::PROCESS_SHELL, crate::features::WORKSPACE_READ];
         let registered = |processes| {
             let sandbox = crate::tools::sandbox::Sandbox::protecting(temp.path().to_path_buf(), Default::default(), &[], &[], processes).unwrap();
             let tools = ToolRegistry::new();
             let mut cleanup = CompositionCleanup::new();
-            register_native_feature_tools(&compiled, &sandbox, &context, &tools, &mut cleanup).unwrap();
+            register_native_feature_tools(&sandbox, &context, &tools, &mut cleanup).unwrap();
             let names: Vec<String> = tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools().into_iter().map(|tool| tool.name).collect();
             names
         };
@@ -1088,7 +850,6 @@ mod tests {
         assert!(confined.iter().any(|name| name == "shell"), "{confined:?}");
     }
 
-    #[cfg(feature = "feature-mcp")]
     #[tokio::test]
     async fn mcp_discovers_and_calls_a_tool_with_only_mcp_enabled() {
         use crate::features::EXTENSION_MCP;
@@ -1105,8 +866,7 @@ mod tests {
             "mcp": {"servers": {"remote": {"url": server.url}}}
         }).to_string()).unwrap();
 
-        let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
-        assert!(composition.mcp.is_some());
+        let composition = CoreComposition::start(&paths).await.unwrap();
         let features = composition.sessions.default_features();
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, features);
         let name = "mcp__remote__echo";
@@ -1119,7 +879,6 @@ mod tests {
         composition.shutdown().await.unwrap();
     }
 
-    #[cfg(feature = "bundle-standard")]
     async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str], upkeep: bool) {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
@@ -1144,7 +903,7 @@ mod tests {
             "memory": {"distill": {"enabled": true}}
         }).to_string()).unwrap();
 
-        let composition = CoreComposition::start::<StandardBundle>(&paths).await.unwrap();
+        let composition = CoreComposition::start(&paths).await.unwrap();
         let scope = FeatureScopeId::GLOBAL;
         let registered = composition.tools.snapshot(scope, &crate::features::standard_snapshot());
         assert!(registered.get("mcp__remote__echo").is_some());
@@ -1159,7 +918,6 @@ mod tests {
         composition.shutdown().await.unwrap();
     }
 
-    #[cfg(feature = "bundle-standard")]
     #[tokio::test]
     async fn runtime_profile_minimal_only_offers_workspace_tools() {
         use crate::features::{WORKSPACE_READ, WORKSPACE_WRITE};
@@ -1171,7 +929,6 @@ mod tests {
         ).await;
     }
 
-    #[cfg(feature = "bundle-standard")]
     #[tokio::test]
     async fn runtime_profile_research_reads_with_web_memory_and_skills() {
         use crate::features::{EXTENSION_SKILLS, KNOWLEDGE_MEMORY, NETWORK_WEB, WORKSPACE_READ};
@@ -1181,18 +938,6 @@ mod tests {
             &["context", "glob", "grep", "read", "skill_read", "web_fetch", "web_search"],
             true,
         ).await;
-    }
-
-    #[test]
-    fn default_bundle_profile_contains_only_compiled_features() {
-        let snapshot = DefaultBundle::default_profile().snapshot().unwrap();
-        for feature in snapshot.grants.keys() {
-            assert!(
-                DefaultBundle::compiled_features().contains(&feature.as_str()),
-                "{feature} is not compiled into {}",
-                DefaultBundle::name()
-            );
-        }
     }
 
     #[tokio::test]
@@ -1212,7 +957,7 @@ mod tests {
             } }
         });
         std::fs::write(&paths.config, config.to_string()).unwrap();
-        let error = CoreComposition::start::<DefaultBundle>(&paths).await.err().expect("unknown feature");
+        let error = CoreComposition::start(&paths).await.err().expect("unknown feature");
         assert!(error.to_string().contains("orchestration/work-extra"), "{error}");
         assert!(!Path::new(&paths.runtime_store_dir).exists());
         assert!(!Path::new(&paths.memory_store_dir).exists());
@@ -1223,7 +968,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
-        let profile = DefaultBundle::default_profile();
+        let profile = crate::features::standard_profile();
         let mut agents =
             serde_json::to_value(crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
         // An older config's entry naming an instance other than its feature.
@@ -1244,7 +989,7 @@ mod tests {
             "agents": agents
         });
         std::fs::write(&paths.config, config.to_string()).unwrap();
-        let error = match CoreComposition::start::<DefaultBundle>(&paths).await {
+        let error = match CoreComposition::start(&paths).await {
             Err(error) => error,
             Ok(core) => {
                 core.shutdown().await.unwrap();
@@ -1257,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_bundle_starts_and_stops_with_its_builtin_profile() {
+    async fn standard_profile_starts_and_stops_with_native_tools() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
@@ -1277,16 +1022,16 @@ mod tests {
                     }
                 },
                 "agents": crate::runtime::config::AgentProfilesConfig::from_profile(
-                    DefaultBundle::default_profile()
+                    crate::features::standard_profile()
                 )
             })
             .to_string(),
         )
         .unwrap();
 
-        let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
-        let features = DefaultBundle::default_profile().snapshot().unwrap();
-        let memory = DefaultBundle::compiled_features().contains(&crate::features::KNOWLEDGE_MEMORY);
+        let composition = CoreComposition::start(&paths).await.unwrap();
+        let features = crate::features::standard_snapshot();
+        assert_eq!(composition.sessions.default_features().as_ref(), &features);
         let tools = composition.tools.snapshot(FeatureScopeId::GLOBAL, &features).list_tools();
         // Each tool declares what asking before its effect would be about
         // where it is registered; any other is a command.
@@ -1304,31 +1049,18 @@ mod tests {
             })
             .collect();
         assert_eq!(classes, declared);
-        for (name, feature) in [("write", crate::features::WORKSPACE_WRITE), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {
-            let granted = DefaultBundle::compiled_features().contains(&feature) && features.contains_feature_id(feature);
-            assert_eq!(tools.iter().any(|tool| tool.name == name), granted, "{name}");
+        for name in ["write", "delegate", "context"] {
+            assert!(tools.iter().any(|tool| tool.name == name), "{name}");
         }
-        // The shell is offered only where the startup probe found sandbox-exec working.
-        let shell = DefaultBundle::compiled_features().contains(&crate::features::PROCESS_SHELL)
-            && features.contains_feature_id(crate::features::PROCESS_SHELL);
-        assert_eq!(tools.iter().any(|tool| tool.name == "shell"), shell && composition.sandbox.confines_processes());
-        // The context tool comes with knowledge/memory.
-        assert_eq!(
-            tools.iter().any(|tool| tool.name == "context"),
-            memory && features.contains_feature_id(crate::features::KNOWLEDGE_MEMORY)
-        );
-        // The memory upkeep task runs where knowledge/memory is compiled and granted.
-        #[cfg(feature = "feature-memory")]
-        assert_eq!(composition.cleanup.memory_upkeep.is_some(), memory);
+        assert_eq!(tools.iter().any(|tool| tool.name == "shell"), composition.sandbox.confines_processes());
+        assert!(composition.cleanup.memory_upkeep.is_some());
         // Only reading the public web feeds the memory distiller.
         let distillable: Vec<String> = tools
             .into_iter()
             .filter(|tool| tool.distillable)
             .map(|tool| tool.name)
             .collect();
-        let web = DefaultBundle::compiled_features().contains(&crate::features::NETWORK_WEB);
-        let expected: &[&str] = if web { &["web_fetch", "web_search"] } else { &[] };
-        assert_eq!(distillable, expected);
+        assert_eq!(distillable, ["web_fetch", "web_search"]);
         composition.shutdown().await.unwrap();
     }
 
@@ -1353,12 +1085,12 @@ mod tests {
                         "general": { "provider": "openai", "model": "gpt-4o" }
                     }
                 },
-                "agents": crate::runtime::config::AgentProfilesConfig::from_profile(DefaultBundle::default_profile())
+                "agents": crate::runtime::config::AgentProfilesConfig::from_profile(crate::features::standard_profile())
             });
             config.as_object_mut().unwrap().extend(switches.as_object().unwrap().clone());
             std::fs::write(&paths.config, config.to_string()).unwrap();
 
-            let composition = CoreComposition::start::<DefaultBundle>(&paths).await.unwrap();
+            let composition = CoreComposition::start(&paths).await.unwrap();
             let harness = composition.cleanup.harness.as_ref().map(|(harness, _)| harness.clone()).unwrap();
             let decision = harness.candidates(&crate::harness::HarnessSelection::default()).await;
             let ids: Vec<String> = decision.candidates.into_iter().map(|candidate| candidate.profile_id).collect();
@@ -1369,14 +1101,13 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bundle-standard")]
     #[tokio::test]
-    async fn missing_config_rolls_back_the_bundle() {
+    async fn missing_config_writes_a_stub_before_startup() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
 
-        let error = match CoreComposition::start::<StandardBundle>(&paths).await {
+        let error = match CoreComposition::start(&paths).await {
             Ok(_) => panic!("missing config must fail startup"),
             Err(error) => error,
         };

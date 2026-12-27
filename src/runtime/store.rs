@@ -323,7 +323,6 @@ impl RuntimeStore {
 
     /// The chat sessions with a session record, each with when its record
     /// last saw activity (ms), in no particular order.
-    #[cfg(feature = "feature-memory")]
     pub(crate) fn chat_session_activity(&self) -> anyhow::Result<Vec<(String, u64)>> {
         let mut sessions = Vec::new();
         for record in self.scan_state::<ChatSessionRecord>(NS_CHAT_SESSIONS)? {
@@ -336,7 +335,6 @@ impl RuntimeStore {
 
     /// Keeps what the session list shows of a chat session before its
     /// history expires; `updated_at_ts`, which orders the list, stays.
-    #[cfg(feature = "feature-memory")]
     pub(crate) async fn freeze_chat_session(&self, session_id: &str) -> anyhow::Result<()> {
         let Some(mut record) = self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())? else {
             return Ok(());

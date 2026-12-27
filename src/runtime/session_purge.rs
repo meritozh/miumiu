@@ -11,10 +11,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::harness::ledger::AttemptLedger;
 use crate::runtime::chat_runtime::Runtime;
-#[cfg(feature = "feature-memory")]
 use crate::runtime::chat_runtime::SessionRuntime;
 use crate::runtime::context::ContextCoordinator;
-#[cfg(feature = "feature-memory")]
 use crate::runtime::control_events::ControlEvents;
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
@@ -73,7 +71,6 @@ impl SessionEndGuard {
 }
 
 /// What became of an attempt to expire a session.
-#[cfg(feature = "feature-memory")]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Expiry {
     Expired,
@@ -89,7 +86,6 @@ pub(crate) enum Expiry {
 /// session list shows, ends the session and its child sessions in mmdb,
 /// wakes the sweep of their originals and tells clients the session list
 /// changed. The memories taken from them stay.
-#[cfg(feature = "feature-memory")]
 pub(crate) struct SessionExpirer {
     guard: SessionEndGuard,
     sessions: Arc<SessionRuntime>,
@@ -97,7 +93,6 @@ pub(crate) struct SessionExpirer {
     events: ControlEvents,
 }
 
-#[cfg(feature = "feature-memory")]
 impl SessionExpirer {
     pub(crate) fn new(
         guard: SessionEndGuard,
@@ -222,7 +217,7 @@ impl SessionSweeper {
 impl Runtime {
     /// Expires idle sessions for the memory upkeep tests, as the composition
     /// root wires it.
-    #[cfg(all(test, feature = "feature-memory"))]
+    #[cfg(test)]
     pub(crate) fn session_expirer(&self) -> SessionExpirer {
         SessionExpirer::new(
             self.session_end_guard(),

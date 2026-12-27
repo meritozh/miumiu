@@ -2,11 +2,9 @@
 //! holds ephemeral execution state and caches, never a second history.
 mod direct_tool;
 pub(crate) use direct_tool::DirectToolRecord;
-#[cfg(feature = "feature-memory")]
 mod distill;
-#[cfg(feature = "feature-memory")]
 pub(crate) use distill::{DistillRecord, DistillSource, DistilledChange, DistilledWrite};
-#[cfg(all(test, feature = "feature-memory"))]
+#[cfg(test)]
 pub(crate) use distill::RECORD_TEXT_BYTES;
 mod memories;
 mod memory_prefix;

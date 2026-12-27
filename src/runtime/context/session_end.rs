@@ -96,7 +96,6 @@ impl ContextCoordinator {
     /// session's position is still that one (nothing was written since it was
     /// distilled), checked before any child expires. Whether it expired;
     /// refused with `TurnStillOpen` while a turn is open in it or in a child.
-    #[cfg(feature = "feature-memory")]
     pub(crate) async fn expire_session(&self, session: &str, covered: Option<u64>) -> anyhow::Result<bool> {
         let children = self.runtime.child_sessions_under(session)?;
         let (owned, ending) = (session.to_owned(), children.clone());

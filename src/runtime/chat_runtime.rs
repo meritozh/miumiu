@@ -900,13 +900,13 @@ pub struct Runtime {
     router: Arc<crate::llm::router::LlmRouter>,
     composition_cleanup: Mutex<Option<crate::composition::CompositionCleanup>>,
     pub(crate) store: Arc<RuntimeStore>,
-    pub(crate) mcp_manager: Option<Arc<McpClientManager>>,
+    mcp_manager: Arc<McpClientManager>,
     pub(crate) skills: Arc<Vec<SkillPackage>>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) tool_registry: Arc<ToolRegistry>,
     paths: RuntimePaths,
-    mcp_tool_bridge: Option<Arc<McpToolBridge>>,
+    mcp_tool_bridge: Arc<McpToolBridge>,
     workspace_root: PathBuf,
     pub(crate) session_runtime: Arc<SessionRuntime>,
     pub(crate) desktop_layout: crate::runtime::desktop_layout::DesktopLayoutStore,
@@ -951,10 +951,8 @@ impl Runtime {
         self.skills.as_ref()
     }
 
-    pub fn mcp_manager(&self) -> anyhow::Result<&Arc<McpClientManager>> {
-        self.mcp_manager
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("extension/mcp is not available in this bundle"))
+    pub fn mcp_manager(&self) -> &McpClientManager {
+        &self.mcp_manager
     }
 
     pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
@@ -968,22 +966,14 @@ impl Runtime {
         if !self.distill_enabled {
             return DistillationState::Disabled;
         }
-        #[cfg(feature = "feature-memory")]
         if crate::memory::distill::distill_task(self.router.registry()).is_none() {
             return DistillationState::Unrouted;
         }
         DistillationState::Active
     }
 
-    pub async fn start<B: crate::composition::Bundle>(paths: &RuntimePaths) -> anyhow::Result<Self> {
-        let composition = crate::composition::CoreComposition::start::<B>(paths).await?;
-        Self::attach_services(paths, composition).await
-    }
-
-    async fn attach_services(
-        paths: &RuntimePaths,
-        composition: crate::composition::CoreComposition,
-    ) -> anyhow::Result<Self> {
+    pub async fn start(paths: &RuntimePaths) -> anyhow::Result<Self> {
+        let composition = crate::composition::CoreComposition::start(paths).await?;
         let crate::composition::CoreComposition {
             store,
             context,
@@ -1002,15 +992,12 @@ impl Runtime {
             cleanup,
         } = composition;
         let workspace_root = sandbox.root().to_path_buf();
-        let mcp_manager = mcp.as_ref().map(|m| m.manager.clone());
-        let mcp_tool_bridge = mcp.as_ref().map(|m| m.bridge.clone());
-
-        let runtime = Self {
+        Ok(Self {
             composition_cleanup: Mutex::new(Some(cleanup)),
             store,
             context,
             router: llm_router,
-            mcp_manager,
+            mcp_manager: mcp.manager,
             skills,
             llm_registry,
             session_runtime: sessions,
@@ -1018,7 +1005,7 @@ impl Runtime {
             metrics,
             tool_registry: tools,
             paths: paths.clone(),
-            mcp_tool_bridge,
+            mcp_tool_bridge: mcp.bridge,
             workspace_root,
             turn_tasks: tokio::sync::Mutex::new(JoinSet::new()),
             queue_recovered: Default::default(),
@@ -1026,9 +1013,7 @@ impl Runtime {
             desktop_layout,
             control_events,
             distill_enabled,
-        };
-
-        Ok(runtime)
+        })
     }
 
     pub fn reload_llm_config(&self, preserve_live_chat_route: bool) -> anyhow::Result<()> {
@@ -1063,18 +1048,7 @@ impl Runtime {
             }
         };
         let mut changes: Vec<&str> = Vec::new();
-        let Some(mcp_manager) = self.mcp_manager.clone() else {
-            anyhow::ensure!(
-                config.mcp.servers.is_empty(),
-                "extension/mcp is not available in this bundle"
-            );
-            return Ok(serde_json::json!({ "status": "ok", "changes": changes }));
-        };
-        let mcp_tool_bridge = self
-            .mcp_tool_bridge
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("MCP runtime is missing its tool bridge"))?;
-
+        let mcp_manager = &self.mcp_manager;
         let current_names: std::collections::HashSet<String> = mcp_manager
             .get_statuses()
             .await
@@ -1087,7 +1061,7 @@ impl Runtime {
             .filter(|(k, _)| !current_names.contains(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if !crate::composition::bundle::connect_mcp_batch(&mcp_manager, &to_connect).await.is_empty() {
+        if !crate::composition::bundle::connect_mcp_batch(mcp_manager, &to_connect).await.is_empty() {
             changes.push("mcp_connected");
         }
         for name in current_names.iter().filter(|n| !desired.contains_key(*n)) {
@@ -1097,7 +1071,7 @@ impl Runtime {
                 changes.push("mcp_disconnected");
             }
         }
-        if mcp_tool_bridge.reconcile(&self.tool_registry).await?.changed() {
+        if self.mcp_tool_bridge.reconcile(&self.tool_registry).await?.changed() {
             changes.push("mcp_tools");
         }
         Ok(serde_json::json!({ "status": "ok", "changes": changes }))
@@ -1399,7 +1373,7 @@ mod tests {
         if !std::path::Path::new(&paths.config).exists() {
             write_test_config(&paths);
         }
-        Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap()
+        Runtime::start(&paths).await.unwrap()
     }
 
     fn test_session(runtime: &Runtime, id: &str, mode: MockMode) -> SessionAgent {
@@ -1700,7 +1674,7 @@ mod tests {
         std::fs::write(skill_dir.join("SKILL.md"), "---\nname: demo-skill\ndescription: Test skill.\n---\n").unwrap();
         write_test_config(&paths);
 
-        let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
+        let runtime = Arc::new(Runtime::start(&paths).await.unwrap());
         assert_eq!(runtime.skills.iter().any(|s| s.name == "demo-skill"), runtime.feature_snapshot().contains_feature_id(crate::features::EXTENSION_SKILLS));
         let tools: std::collections::HashSet<_> = runtime.default_session().await.unwrap().agent.tool_definitions().into_iter().map(|t| t.name).collect();
         for (name, feat) in [("read", crate::features::WORKSPACE_READ), ("write", crate::features::WORKSPACE_WRITE), ("shell", crate::features::PROCESS_SHELL), ("web_search", crate::features::NETWORK_WEB), ("delegate", crate::features::ORCHESTRATION_DELEGATE)] {
@@ -1837,7 +1811,6 @@ mod tests {
         runtime.shutdown(std::time::Duration::from_secs(5)).await.unwrap();
     }
 
-    #[cfg(feature = "feature-memory")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn provider_augmentation_never_becomes_history_or_recall_query() {
         let tmp = tempfile::tempdir().unwrap();

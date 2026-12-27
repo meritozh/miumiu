@@ -37,49 +37,7 @@ path = "src/bin/miumiu-desktop.rs"
 required-features = ["desktop"]
 
 [features]
-default = ["bundle-standard"]
-bundle-standard = [
-    "plugin-config/bundle-standard",
-    "provider-codex",
-    "provider-anthropic",
-    "provider-openai",
-    "feature-workspace-read",
-    "feature-workspace-write",
-    "feature-shell",
-    "feature-web",
-    "feature-memory",
-    "feature-skills",
-    "feature-mcp",
-    "feature-delegate",
-]
-bundle-minimal = [
-    "plugin-config/bundle-minimal",
-    "provider-anthropic",
-    "provider-openai",
-    "feature-workspace-read",
-    "feature-workspace-write",
-]
-bundle-research = [
-    "plugin-config/bundle-research",
-    "provider-anthropic",
-    "provider-openai",
-    "feature-workspace-read",
-    "feature-web",
-    "feature-memory",
-    "feature-skills",
-]
-provider-codex = []
-provider-anthropic = []
-provider-openai = []
-feature-workspace-read = []
-feature-workspace-write = []
-feature-shell = []
-feature-web = []
-feature-memory = []
-feature-skills = []
-feature-mcp = ["feature-memory"]
-feature-delegate = ["feature-memory"]
-
+default = []
 desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine", "dep:nsh-platform-macos"]
 
 [dependencies]

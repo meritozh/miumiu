@@ -133,10 +133,8 @@ fn parse_loose_frontmatter(raw: &str) -> (LooseSkillFrontmatter, &str) {
     (LooseSkillFrontmatter::default(), raw)
 }
 
-#[cfg(feature = "feature-skills")]
 const SKILL_READ_NAME: &str = "skill_read";
 
-#[cfg(feature = "feature-skills")]
 pub(crate) fn guidance(packages: &[SkillPackage]) -> String {
     const BUDGET_BYTES: usize = 4096;
     let mut text = format!("Available skills. Call {SKILL_READ_NAME}(name) for instructions before use.");
@@ -159,7 +157,6 @@ pub(crate) fn guidance(packages: &[SkillPackage]) -> String {
 pub(crate) struct SkillRead(BTreeMap<String, String>);
 
 impl SkillRead {
-    #[cfg(feature = "feature-skills")]
     pub(crate) fn tool(self) -> Tool {
         Tool {
             name: SKILL_READ_NAME.into(),

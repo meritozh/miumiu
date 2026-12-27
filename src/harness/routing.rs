@@ -89,7 +89,7 @@ impl AttemptCoordinator {
             .registry
             .components
             .get()
-            .context("bundle components unavailable")?;
+            .context("harness components unavailable")?;
         resolve_model(&components.model, profile.model.as_ref())?;
         if let Some(names) = &profile.tools {
             let active = components
@@ -134,7 +134,7 @@ pub(super) struct HarnessRouter {
     pub drivers: Drivers,
     pub workspace: PathBuf,
     pub read_feature: bool,
-    /// What the bundle's features let a driver outside the daemon do beyond
+    /// What the default profile lets a driver outside the daemon do beyond
     /// reading.
     pub reach: Reach,
     pub hard_chat_budget: bool,
@@ -165,7 +165,7 @@ struct Suggestion {
 pub(super) struct Admission<'a> {
     pub requirements: &'a Requirements<'a>,
     pub selection: &'a HarnessSelection,
-    /// Whether the bundle grants workspace reads at all.
+    /// Whether the default profile grants workspace reads at all.
     pub read_feature: bool,
     /// The root the turn's workspace must resolve inside.
     pub workspace_root: &'a Path,
@@ -216,7 +216,7 @@ impl Admission<'_> {
             return Err(("workspace_unavailable", "checkout does not resolve inside the authorized root"));
         }
         if (plan || selection.workspace.is_some()) && !a.read_feature {
-            return Err(("insufficient_isolation", "this bundle has no workspace read grant"));
+            return Err(("insufficient_isolation", "this profile has no workspace read grant"));
         }
         if traits.workspace == WorkspaceNeed::Directory && a.workspace.is_none() {
             return Err(("workspace_unavailable", "an external agent needs a workspace directory"));

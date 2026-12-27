@@ -413,10 +413,7 @@ pub(crate) async fn build_bootstrap(runtime: &Runtime) -> anyhow::Result<DaemonB
             model_count: p.model_count,
         })
         .collect();
-    let mcp = match runtime.mcp_manager() {
-        Ok(m) => m.get_statuses().await,
-        Err(_) => Vec::new(),
-    };
+    let mcp = runtime.mcp_manager().get_statuses().await;
     let default_session = runtime.default_session().await.context("open the default session")?;
     Ok(DaemonBootstrap {
         api_version: DAEMON_API_VERSION,
@@ -948,8 +945,7 @@ async fn set_chat_route_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(request): Json<ModelRouteRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let provider = ProviderId::from_route_name(&request.provider)
-        .ok_or_else(|| ApiError::bad_request(format!("unknown provider `{}`", request.provider)))?;
+    let provider = resolve_provider(&request.provider)?;
     if !runtime.router().has_provider(provider) {
         return Err(ApiError::bad_request(format!(
             "provider `{provider}` has no adapter in this runtime"
@@ -1000,7 +996,7 @@ fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
         .and_then(|cfg| cfg.routing.get(&TaskType::Chat).cloned())
         .or_else(|| runtime.llm_registry.route_for(TaskType::Chat));
 
-    let providers = super::setup::setup_providers()
+    let providers = ProviderId::ALL
         .iter()
         .map(|pid| {
             let id_str = pid.as_route_name();
@@ -1126,13 +1122,9 @@ fn apply_chat_route_update(
     Ok(())
 }
 
-fn resolve_compiled_provider(allowed: &[ProviderId], raw_id: &str) -> Result<ProviderId, ApiError> {
-    let pid = ProviderId::from_route_name(raw_id)
-        .ok_or_else(|| ApiError::bad_request(format!("unknown provider `{raw_id}`")))?;
-    if !allowed.contains(&pid) {
-        return Err(ApiError::bad_request(format!("provider `{raw_id}` is not compiled in this bundle")));
-    }
-    Ok(pid)
+fn resolve_provider(raw_id: &str) -> Result<ProviderId, ApiError> {
+    ProviderId::from_route_name(raw_id)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown provider `{raw_id}`")))
 }
 
 async fn settings_update_handler(
@@ -1154,17 +1146,16 @@ async fn settings_update_handler(
         Some(None) => Some(None),
         None => None,
     };
-    let allowed_providers = super::setup::setup_providers();
     let mut normalized_providers = Vec::with_capacity(request.providers.len());
     for (raw_id, patch) in &request.providers {
-        normalized_providers.push((resolve_compiled_provider(&allowed_providers, raw_id)?, patch.clone()));
+        normalized_providers.push((resolve_provider(raw_id)?, patch.clone()));
     }
     normalized_providers.sort_by_key(|(pid, patch)| {
         let supplied_key = patch.api_key.as_deref().is_some_and(|s| !s.trim().is_empty());
         (!supplied_key, pid.as_route_name())
     });
     if let Some(ref route) = request.chat_route {
-        resolve_compiled_provider(&allowed_providers, &route.provider)?;
+        resolve_provider(&route.provider)?;
         if route.model.trim().is_empty() {
             return Err(ApiError::bad_request("chatRoute.model must not be empty"));
         }
@@ -1407,10 +1398,7 @@ async fn event_stream_handler(
 }
 
 async fn health_handler(State(runtime): State<Arc<Runtime>>) -> Json<Value> {
-    let mcp_statuses = match runtime.mcp_manager() {
-        Ok(m) => m.get_statuses().await,
-        Err(_) => Vec::new(),
-    };
+    let mcp_statuses = runtime.mcp_manager().get_statuses().await;
     let mcp: Vec<Value> = mcp_statuses
         .iter()
         .map(|s| {
@@ -2215,11 +2203,11 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
+        let runtime = Arc::new(Runtime::start(&paths).await.unwrap());
         (temp, runtime)
     }
 
-    async fn default_bundle_runtime() -> (tempfile::TempDir, crate::memory::paths::RuntimePaths, Arc<Runtime>) {
+    async fn standard_runtime() -> (tempfile::TempDir, crate::memory::paths::RuntimePaths, Arc<Runtime>) {
         let temp = tempfile::tempdir().unwrap();
         let paths = crate::memory::paths::RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -2236,7 +2224,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
+        let runtime = Arc::new(Runtime::start(&paths).await.unwrap());
         (temp, paths, runtime)
     }
 
@@ -2749,7 +2737,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bootstrap_and_session_snapshots_expose_daemon_owned_runtime() {
-        let (_temp, paths, runtime) = default_bundle_runtime().await;
+        let (_temp, paths, runtime) = standard_runtime().await;
         let boot_resp = bootstrap_handler(State(runtime.clone())).await.unwrap();
         assert_eq!(boot_resp.status(), StatusCode::OK);
         assert_eq!(boot_resp.headers()[DAEMON_API_VERSION_HEADER].to_str().unwrap(), DAEMON_API_VERSION.to_string());
@@ -2849,7 +2837,7 @@ mod tests {
     /// and the same operation runs once that turn has ended.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_direct_tool_call_is_refused_while_another_turn_is_open() {
-        let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        let (_temp, _paths, runtime) = standard_runtime().await;
         runtime.try_create_session("main").await.unwrap();
         std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
         let request = || ToolExecuteRequest {
@@ -2979,7 +2967,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_retried_direct_tool_operation_returns_what_history_recorded() {
         use crate::tools::types::{ToolEffectContract, ToolOutcome};
-        let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        let (_temp, _paths, runtime) = standard_runtime().await;
         runtime.try_create_session("main").await.unwrap();
         std::fs::write(runtime.workspace_root().join("notes.txt"), "kept\n").unwrap();
         let request = |op: &str| ToolExecuteRequest {
@@ -3073,7 +3061,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn privileged_http_requires_capability_before_limits_and_ignores_forwarded_ip() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (_temp, _paths, runtime) = default_bundle_runtime().await;
+        let (_temp, _paths, runtime) = standard_runtime().await;
         let (_shutdown_tx, server, capability, client, test_client) = cap_server(&runtime, "a").await;
         let bootstrap_url = format!("http://127.0.0.1:{}/v1/bootstrap", server.port);
         assert_eq!(client.get(&bootstrap_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
@@ -3227,7 +3215,7 @@ mod tests {
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
         drop(runtime);
 
-        let reloaded = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
+        let reloaded = Arc::new(Runtime::start(&paths).await.unwrap());
         let server2 = TestServer::start(reloaded.clone()).await;
         let reloaded_src = server2.client.session(&src_id).await.unwrap();
         let visible_after: Vec<_> = reloaded_src.conversations.iter().filter(|t| t.disposition == ConversationDisposition::Visible).collect();
@@ -3355,7 +3343,7 @@ mod tests {
         crate::daemon::setup::persist_skip_setup(&paths).unwrap();
         assert!(crate::daemon::setup::validate_runtime_configuration(&paths).is_ok());
 
-        let runtime = Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap());
+        let runtime = Arc::new(Runtime::start(&paths).await.unwrap());
         let server = TestServer::start(runtime.clone()).await;
         assert!(!server.client.get_json::<ControlStatus>("/v1/setup/status", &[]).await.unwrap().needs_setup);
         assert!(server.client.bootstrap().await.unwrap().chat_route.is_none());

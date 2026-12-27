@@ -14,11 +14,22 @@ pub const EXTENSION_SKILLS: &str = "extension/skills";
 pub const EXTENSION_MCP: &str = "extension/mcp";
 pub const ORCHESTRATION_DELEGATE: &str = "orchestration/delegate";
 
-fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
+pub const KNOWN_FEATURES: &[&str] = &[
+    WORKSPACE_READ,
+    WORKSPACE_WRITE,
+    PROCESS_SHELL,
+    NETWORK_WEB,
+    KNOWLEDGE_MEMORY,
+    EXTENSION_SKILLS,
+    EXTENSION_MCP,
+    ORCHESTRATION_DELEGATE,
+];
+
+pub fn standard_profile() -> FeatureProfile {
     FeatureProfile {
-        id: id.to_string(),
-        revision,
-        features: features
+        id: "standard".into(),
+        revision: 3,
+        features: KNOWN_FEATURES
             .iter()
             .map(|feature| ProfileFeature {
                 feature: FeatureId::new(*feature).expect("static feature id is valid"),
@@ -26,35 +37,6 @@ fn profile(id: &str, revision: u64, features: &[&str]) -> FeatureProfile {
             })
             .collect(),
     }
-}
-
-pub fn standard_profile() -> FeatureProfile {
-    profile(
-        "standard",
-        3,
-        &[
-            WORKSPACE_READ,
-            WORKSPACE_WRITE,
-            PROCESS_SHELL,
-            NETWORK_WEB,
-            KNOWLEDGE_MEMORY,
-            EXTENSION_SKILLS,
-            EXTENSION_MCP,
-            ORCHESTRATION_DELEGATE,
-        ],
-    )
-}
-
-pub fn minimal_profile() -> FeatureProfile {
-    profile("minimal", 1, &[WORKSPACE_READ, WORKSPACE_WRITE])
-}
-
-pub fn research_profile() -> FeatureProfile {
-    profile(
-        "research",
-        2,
-        &[WORKSPACE_READ, NETWORK_WEB, KNOWLEDGE_MEMORY, EXTENSION_SKILLS],
-    )
 }
 
 pub fn standard_snapshot() -> FeatureSnapshot {

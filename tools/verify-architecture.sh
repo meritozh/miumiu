@@ -41,12 +41,8 @@ for suite in "${suites[@]}"; do
       # The core grant, digest and attenuation tests live in feature::tests.
       cargo test --locked --offline -p miumiu-core profiles -- feature::tests
       ;;
-    minimal|research)
-      echo "=== bundle-$suite ==="
-      cargo test --locked --offline --no-default-features --features "bundle-$suite" --lib composition::bundle::tests
-      ;;
     *)
-      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, profiles, minimal, research)" >&2
+      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, profiles)" >&2
       exit 2
       ;;
   esac

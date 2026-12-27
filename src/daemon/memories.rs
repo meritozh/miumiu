@@ -120,7 +120,7 @@ async fn clear(State(runtime): State<Arc<Runtime>>) -> Result<Json<ClearMemories
     Ok(Json(ClearMemoriesResponse { forgotten }))
 }
 
-#[cfg(all(test, feature = "feature-memory"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::testing::standard_runtime as runtime;
@@ -141,12 +141,12 @@ mod tests {
         let paths = crate::memory::paths::RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let route = json!({"provider":"openai","model":"gpt-4o"});
-        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(plugin_config::compiled_default_profile());
+        let agents = crate::runtime::config::AgentProfilesConfig::default();
         let mut config = json!({"workspaceRoot":dir.path(),"agents":agents,
             "llm":{"providers":{"openai":{"apiKey":"test-only","baseUrl":"http://127.0.0.1:1"}},"routing":{"chat":route,"general":route}}});
         edit(&mut config);
         std::fs::write(&paths.config, config.to_string()).unwrap();
-        Arc::new(Runtime::start::<crate::composition::DefaultBundle>(&paths).await.unwrap())
+        Arc::new(Runtime::start(&paths).await.unwrap())
     }
 
     #[tokio::test]

@@ -10,7 +10,6 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 
-use crate::composition::{Bundle, DefaultBundle};
 use crate::daemon::protocol::{
     load_or_create_capability, ControlStatus, SetupProviderOption, SetupRequest, SetupResponse,
     DAEMON_API_VERSION,
@@ -21,12 +20,8 @@ use crate::memory::paths::RuntimePaths;
 // Both the setup-only server and the live daemon use this writer.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(crate) fn setup_providers() -> &'static [ProviderId] {
-    DefaultBundle::compiled_providers()
-}
-
 pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
-    setup_providers()
+    ProviderId::ALL
         .iter()
         .map(|&pid| {
             let meta = pid.meta();
@@ -61,16 +56,12 @@ pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Re
     if !std::path::Path::new(&paths.config).exists() {
         anyhow::bail!("configuration requires setup");
     }
-    let config = match crate::runtime::config::load_config_for_profile(
-        paths,
-        &DefaultBundle::default_profile(),
-    )? {
+    let config = match crate::runtime::config::load_config(paths)? {
         crate::runtime::config::LoadConfigResult::Ok(config) => config,
         crate::runtime::config::LoadConfigResult::StubWritten { .. } => {
             anyhow::bail!("configuration requires setup")
         }
     };
-    crate::composition::bundle::validate_bundle_config::<DefaultBundle>(&config)?;
 
     let catalog_json = match std::fs::read_to_string(&paths.catalog) {
         Ok(json) => json,
@@ -143,7 +134,7 @@ where
         .as_object_mut()
         .context("configuration must be an object")?;
     if !root.contains_key("agents") {
-        let agents = crate::runtime::config::AgentProfilesConfig::from_profile(DefaultBundle::default_profile());
+        let agents = crate::runtime::config::AgentProfilesConfig::default();
         root.insert("agents".into(), serde_json::to_value(agents)?);
     }
     mutate(root, existing)?;
@@ -181,14 +172,6 @@ fn persist_choices_impl(
     request: &SetupRequest,
     validate: bool,
 ) -> anyhow::Result<()> {
-    if validate {
-        anyhow::ensure!(
-            setup_providers().contains(&request.provider),
-            "LLM provider `{}` is not compiled into bundle `{}`",
-            request.provider,
-            DefaultBundle::name()
-        );
-    }
     update_config_json(paths, validate, |root, _| {
         anyhow::ensure!(!request.model.trim().is_empty(), "model must not be empty");
         {
@@ -346,10 +329,10 @@ mod tests {
         persist_choices_impl(paths, request, false)
     }
 
-    /// The bundle's profile as an older config wrote it, with `workspace/read`
+    /// The standard profile as an older config wrote it, with `workspace/read`
     /// granted under an instance id other than its feature.
     fn agents_with_read_instance(id: &str) -> Value {
-        let profile = DefaultBundle::default_profile();
+        let profile = crate::features::standard_profile();
         let mut agents =
             serde_json::to_value(crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
         agents["profiles"][profile.id.as_str()]["features"]
@@ -383,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_fills_missing_profiles_from_the_bundle_and_keeps_explicit_ones() {
+    fn setup_uses_standard_grants_unless_profiles_are_explicit() {
         let fresh = tempfile::tempdir().unwrap();
         let old = tempfile::tempdir().unwrap();
         let fresh_paths = RuntimePaths::resolve(fresh.path().to_str().unwrap());
@@ -396,13 +379,13 @@ mod tests {
         };
         let new_config = read(&fresh_paths);
         let old_config = read(&old_paths);
-        // A config without profiles gets the bundle's, whether new or existing.
+        // A config without profiles gets the standard profile, whether new or existing.
         for config in [&new_config, &old_config] {
             let agents: crate::runtime::config::AgentProfilesConfig =
                 serde_json::from_value(config["agents"].clone()).unwrap();
             assert_eq!(
                 agents.default_snapshot().unwrap(),
-                DefaultBundle::default_profile().snapshot().unwrap()
+                crate::features::standard_profile().snapshot().unwrap()
             );
         }
         assert_eq!(old_config["customSetting"], "keep");
@@ -463,9 +446,8 @@ mod tests {
         assert!(!std::path::Path::new(&cat_paths.state_dir).exists());
     }
 
-    #[cfg(feature = "bundle-standard")]
     #[test]
-    fn bundle_standard_validates_models_overrides_and_blacklists() {
+    fn setup_validates_models_overrides_and_blacklists() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         let mut req = choices();
@@ -493,24 +475,6 @@ mod tests {
         assert!(validate_runtime_configuration(&paths).is_err());
         assert!(persist_valid_choices(&paths, &req).is_err());
         assert!(!std::path::Path::new(&paths.state_dir).exists());
-    }
-
-    #[cfg(all(
-        not(feature = "bundle-standard"),
-        any(feature = "bundle-minimal", feature = "bundle-research")
-    ))]
-    #[test]
-    fn unsupported_provider_is_rejected_before_writing_and_is_not_runtime_ready() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        let mut unsupported = choices();
-        unsupported.provider = ProviderId::Codex;
-        unsupported.model = "gpt-5.4".into();
-        assert!(persist_valid_choices(&paths, &unsupported)
-            .unwrap_err()
-            .to_string()
-            .contains("not compiled"));
-        assert!(!std::path::Path::new(&paths.config).exists());
     }
 
     #[test]
@@ -584,7 +548,7 @@ mod tests {
             assert!(!std::path::Path::new(&paths.memory_store_dir).exists());
 
             let runtime = Arc::new(
-                crate::runtime::chat_runtime::Runtime::start::<DefaultBundle>(&paths)
+                crate::runtime::chat_runtime::Runtime::start(&paths)
                     .await
                     .unwrap(),
             );

@@ -1248,11 +1248,10 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "provider-openai")]
     #[tokio::test]
     async fn registered_openai_provider_runs_an_agent_turn() {
         use crate::llm::{
-            providers::PROVIDERS,
+            providers::mount,
             registry::Registry,
             router::{LlmRouter, LlmRouterTrait},
             types::ProviderId,
@@ -1268,11 +1267,7 @@ mod tests {
             &config,
         )
         .unwrap();
-        let openai = PROVIDERS
-            .iter()
-            .find(|p| p.id == ProviderId::OpenAi)
-            .unwrap();
-        let router = LlmRouter::new(Arc::new(registry), [openai.mount()]);
+        let router = LlmRouter::new(Arc::new(registry), [mount(ProviderId::OpenAi)]);
         assert!(router.has_provider(ProviderId::OpenAi));
         let delta = json!({"type":"response.output_text.delta","sequence_number":0,"output_index":0,"content_index":0,"delta":"wire reply"});
         let done = json!({"type":"response.completed","sequence_number":1,"response":{

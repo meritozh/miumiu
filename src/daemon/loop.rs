@@ -49,10 +49,7 @@ pub async fn run_daemon_loop(
         }
     };
 
-    let runtime = Arc::new(
-        crate::runtime::chat_runtime::Runtime::start::<crate::composition::DefaultBundle>(&paths)
-            .await?,
-    );
+    let runtime = Arc::new(crate::runtime::chat_runtime::Runtime::start(&paths).await?);
     let auth_token = daemon_config.effective_auth_token();
 
     let (tx, rx) = watch::channel(false);

@@ -774,7 +774,7 @@ const PERSONAL: &str = "the owner lives in Lyon";
 /// trusted. The owner has one personal memory, `PERSONAL`.
 struct ChatSessions {
     _dir: TempDir,
-    /// The workspace's file tools (and shell, where compiled), registered
+    /// The workspace's file tools (and shell), registered
     /// as the daemon registers them.
     _tools: Vec<crate::tools::registry::ToolRegistration>,
     /// Where a test registers a tool of its own.
@@ -840,7 +840,6 @@ async fn chat_sessions_with(
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::new(workspace.clone(), Default::default()).unwrap();
     let mut registered = crate::tools::implementations::file_tools::file_tools(sandbox.clone());
-    #[cfg(feature = "feature-shell")]
     registered.push(crate::tools::implementations::shell_tools::shell_tool(sandbox.clone()));
     let registered = registered
         .into_iter()
@@ -1143,7 +1142,6 @@ async fn an_approval_required_turn_writes_once_the_owner_accepts() {
 /// turns of the session: the same command in the same workspace runs
 /// without asking, while the same command in another workspace is another
 /// subject and asks again.
-#[cfg(feature = "feature-shell")]
 #[tokio::test]
 async fn a_command_accepted_for_the_session_runs_again_without_asking() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
@@ -1227,7 +1225,6 @@ async fn cancelling_an_approval_stops_its_turn() {
 /// and asks before a command: the shell's request is a command about the
 /// shell's subject, and a declined command does not run while the turn goes
 /// on.
-#[cfg(feature = "feature-shell")]
 #[tokio::test]
 async fn an_auto_accept_edits_turn_edits_at_once_and_asks_before_a_command() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
@@ -1582,14 +1579,14 @@ async fn routing_admits_each_driver_to_a_chat_turn_by_the_scope_it_enforces() {
         excluded("codex", CHAT_PLAN, "budget_unenforceable", unenforceable),
     ]);
 
-    // A bundle without workspace reads: the same daemon, minus the grant.
+    // A profile without workspace reads: the same daemon, minus the grant.
     let store = Arc::new(RuntimeStore::open(dir.path().join("unread")).unwrap());
     let ledger = AttemptLedger::new(store.shared_state());
     let model = Arc::new(crate::llm::providers::mock::MockModel::from_stream_turns(Vec::new()));
     let reviewers = external_drivers(dir.path());
     let drivers = test_drivers(&ledger, capture_router(model), &FeatureSnapshot::default(), reviewers);
     let unread = super::AttemptCoordinator::new(store, ledger, drivers, root.clone(), &FeatureSnapshot::default(), false, RuntimeMode::FullAccess, String::new());
-    let no_reads = "this bundle has no workspace read grant";
+    let no_reads = "this profile has no workspace read grant";
     let decision = unread.registry.evaluate(&read_only, chat_asks(false, None)).await;
     assert_eq!(recorded(&decision), ids.map(|id| excluded(id, CHAT_PLAN, "insufficient_isolation", no_reads)));
 }
@@ -1718,7 +1715,7 @@ const OUTSIDE_AGENT: super::driver::DriverTraits = super::driver::DriverTraits {
 
 /// A turn fixed on an agent outside the daemon at auto runs there when the
 /// call's features reach everything; when they grant no commands and no
-/// network (the minimal bundle), the agent, which at auto would run them
+/// network, the agent, which at auto would run them
 /// without asking, runs at auto-accept-edits with the fallback recorded,
 /// still picked because the turn fixed it.
 #[tokio::test]
@@ -1900,8 +1897,7 @@ async fn routing_admits_and_describes_a_driver_by_its_declared_traits() {
     }
 }
 
-/// Each trait counts on its own, not as part of a builtin or reviewer
-/// bundle: an in-process driver that meters no model call is admitted to a
+/// Each driver trait counts on its own. An in-process driver that meters no model call is admitted to a
 /// chat turn with host-controlled writes but no hard budget, and excluded
 /// under one. A plan-only driver outside the daemon
 /// runs any turn in plan, since the host cannot gate its writes, and needs
@@ -4033,7 +4029,6 @@ async fn a_writing_child_runs_beside_its_writing_parent() {
 /// accepted a command for the rest of the session, a child the session's
 /// next turn delegates, running at the parent's approval-required, runs the
 /// same command in the same workspace without asking.
-#[cfg(feature = "feature-shell")]
 #[tokio::test]
 async fn a_child_runs_what_its_root_session_accepted_without_asking() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};

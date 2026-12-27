@@ -1005,7 +1005,7 @@ mod tests {
         });
         std::fs::write(&paths.config, cfg.to_string()).unwrap();
         let runtime = std::sync::Arc::new(
-            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await.unwrap(),
+            miumiu::runtime::chat_runtime::Runtime::start(&paths).await.unwrap(),
         );
         let cap = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
         let (shutdown, receiver) = tokio::sync::watch::channel(false);
@@ -1124,7 +1124,7 @@ mod tests {
         });
         std::fs::write(&paths.config, cfg.to_string()).unwrap();
         let runtime = std::sync::Arc::new(
-            miumiu::runtime::chat_runtime::Runtime::start::<miumiu::composition::DefaultBundle>(&paths).await.unwrap(),
+            miumiu::runtime::chat_runtime::Runtime::start(&paths).await.unwrap(),
         );
         let cap = miumiu::daemon::protocol::load_or_create_capability(&paths.memory_operator_capability()).unwrap();
         let (shutdown, receiver) = tokio::sync::watch::channel(false);

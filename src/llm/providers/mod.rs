@@ -15,7 +15,6 @@ use std::sync::Arc;
 pub type ConnectModel =
     Arc<dyn Fn(&RoutedModel, &str) -> Result<Arc<dyn ModelClient>> + Send + Sync>;
 
-#[cfg(feature = "provider-anthropic")]
 fn connect_anthropic(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
     let model = anthropic::AnthropicModel::new(
         routed.provider.base_url.as_deref(),
@@ -26,10 +25,8 @@ fn connect_anthropic(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn Mode
     Ok(Arc::new(model))
 }
 
-#[cfg(feature = "provider-openai")]
 const SESSION_ID_ENV: &str = "MIUMIU_CUSTOM_SESSION_ID";
 
-#[cfg(feature = "provider-openai")]
 fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
     let from_config = routed
         .provider
@@ -47,7 +44,6 @@ fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-#[cfg(feature = "provider-openai")]
 fn connect_openai(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
     let model = openai_responses::OpenAiResponsesModel::openai(
         routed.provider.base_url.as_deref(),
@@ -60,7 +56,6 @@ fn connect_openai(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelCl
 
 /// Reads the subscription credentials on every connect, so each attempt uses the
 /// current `codex login`.
-#[cfg(feature = "provider-codex")]
 fn connect_codex(routed: &RoutedModel, _key: &str) -> Result<Arc<dyn ModelClient>> {
     let credentials = plugin_config::codex::credentials()?;
     let model = openai_responses::OpenAiResponsesModel::codex(
@@ -72,41 +67,12 @@ fn connect_codex(routed: &RoutedModel, _key: &str) -> Result<Arc<dyn ModelClient
     Ok(Arc::new(model))
 }
 
-/// One compiled provider: its id and the function that connects a route to its wire client.
-pub struct ProviderSpec {
-    pub id: ProviderId,
-    pub connect: fn(&RoutedModel, &str) -> Result<Arc<dyn ModelClient>>,
+/// Match every supported provider to its wire adapter at startup.
+pub(crate) fn mount(id: ProviderId) -> (ProviderId, ConnectModel) {
+    let connect: ConnectModel = match id {
+        ProviderId::Codex => Arc::new(connect_codex),
+        ProviderId::Anthropic => Arc::new(connect_anthropic),
+        ProviderId::OpenAi => Arc::new(connect_openai),
+    };
+    (id, connect)
 }
-
-impl ProviderSpec {
-    /// The entry a router mounts for this provider.
-    pub fn mount(&self) -> (ProviderId, ConnectModel) {
-        (self.id, Arc::new(self.connect))
-    }
-}
-
-macro_rules! provider_table {
-    ($(($feature:literal, $id:ident, $connect:ident)),+ $(,)?) => {
-        pub const PROVIDERS: &[ProviderSpec] = &[
-            $(
-                #[cfg(feature = $feature)]
-                ProviderSpec {
-                    id: ProviderId::$id,
-                    connect: $connect,
-                },
-            )+
-        ];
-        pub const COMPILED_PROVIDERS: &[ProviderId] = &[
-            $(
-                #[cfg(feature = $feature)]
-                ProviderId::$id,
-            )+
-        ];
-    }
-}
-
-provider_table!(
-    ("provider-codex", Codex, connect_codex),
-    ("provider-anthropic", Anthropic, connect_anthropic),
-    ("provider-openai", OpenAi, connect_openai),
-);

@@ -323,7 +323,6 @@ mod tests {
     /// expiry before the session ends): not while the session has moved
     /// since it was distilled, and a child a purge cut short ended stays
     /// purged. Purged later, the expired session takes its children along.
-    #[cfg(feature = "feature-memory")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_expiry_waits_for_the_sessions_child_calls_and_ends_them_first() {
         use crate::runtime::session_purge::Expiry;

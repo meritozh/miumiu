@@ -195,7 +195,6 @@ impl Agent {
         for tool in crate::tools::implementations::file_tools::file_tools(sandbox.clone()) {
             snapshot.replace_if_present(tool);
         }
-        #[cfg(feature = "feature-shell")]
         snapshot.replace_if_present(crate::tools::implementations::shell_tools::shell_tool(
             sandbox,
         ));

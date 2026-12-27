@@ -1,5 +1,5 @@
-//! Distillation records can outlive the bundle that created them.
-//! Session purge must erase them even when the worker is compiled out.
+//! Distillation records can outlive the profile that created them.
+//! Session purge must erase them even when the worker is disabled.
 use mmdb::{StateMutation, StateStore};
 
 pub(super) const NS: &str = "memory.distill_v1";

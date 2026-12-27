@@ -1061,7 +1061,6 @@ mod tests {
     /// once it reads the command's output. Any other request gets a plain
     /// reply, so the daemon's other model calls cannot take the script's
     /// steps.
-    #[cfg(feature = "feature-shell")]
     async fn shell_running_model() -> (mockito::ServerGuard, mockito::Mock) {
         let mut server = mockito::Server::new_async().await;
         let answers = server
@@ -1092,7 +1091,6 @@ mod tests {
     /// stream carries the shell's request, the owner answers it by id, the
     /// stream carries the answer before the turn ends, and the command ran
     /// only once accepted.
-    #[cfg(feature = "feature-shell")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chat_turn_asks_on_its_stream_and_runs_the_command_once_accepted() {
         use crate::agent::types::AgentEvent;
@@ -1150,7 +1148,6 @@ mod tests {
     /// reads a call's output, and answers "the sub-agent's answer" to any
     /// other request (the sub-agent's, which is not offered `delegate`, and
     /// the daemon's other model calls). It keeps every request's body.
-    #[cfg(feature = "feature-delegate")]
     async fn delegating_model() -> (mockito::ServerGuard, mockito::Mock, Arc<std::sync::Mutex<Vec<String>>>) {
         let mut server = mockito::Server::new_async().await;
         let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1184,7 +1181,6 @@ mod tests {
     }
 
     /// Whether a Responses request offers the model the `delegate` tool.
-    #[cfg(feature = "feature-delegate")]
     fn offers_delegate(body: &str) -> bool {
         serde_json::from_str::<Value>(body).is_ok_and(|request| {
             request["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "delegate"))
@@ -1196,7 +1192,6 @@ mod tests {
     /// sub-agent through the session runtime the root bound: in a child
     /// session under the turn's, under the sub-agent instructions, not
     /// offered `delegate` itself; the turn gets its answer and ids.
-    #[cfg(feature = "feature-delegate")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_chat_turn_delegates_to_a_sub_agent() {
         use crate::agent::types::AgentEvent;
