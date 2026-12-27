@@ -33,7 +33,7 @@ use crate::runtime::config::AppConfig;
 use crate::runtime::context::ContextCoordinator;
 #[cfg(feature = "feature-work-graph")]
 use crate::runtime::graph::GraphRecoveryReport;
-use crate::runtime::graph::{GraphEngine, ToolContract};
+use crate::runtime::graph::GraphEngine;
 #[cfg(any(feature = "feature-mcp", feature = "feature-work-graph"))]
 use crate::runtime::graph::{GraphStore, RuntimeGraphExecutor};
 use crate::runtime::run::RunEngine;
@@ -1064,15 +1064,6 @@ async fn start_work(
         runtime,
         driver,
     }))
-}
-
-pub(crate) fn tool_contracts(
-    registry: &ToolRegistry,
-    features: &crate::features::FeatureSnapshot,
-) -> anyhow::Result<Vec<ToolContract>> {
-    crate::runtime::graph::runtime_executor::tool_set_contracts(
-        &registry.snapshot(FeatureScopeId::GLOBAL, features),
-    )
 }
 
 pub(crate) fn validate_bundle_config<B: Bundle>(config: &AppConfig) -> anyhow::Result<()> {

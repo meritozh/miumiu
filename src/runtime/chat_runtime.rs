@@ -1274,10 +1274,6 @@ impl Runtime {
         &self.control_events
     }
 
-    pub async fn tool_contracts(&self) -> anyhow::Result<Vec<crate::runtime::graph::ToolContract>> {
-        Ok(crate::composition::tool_contracts(&self.tool_registry, self.feature_snapshot())?)
-    }
-
     pub fn bundle_name(&self) -> &'static str {
         self.bundle_name
     }
