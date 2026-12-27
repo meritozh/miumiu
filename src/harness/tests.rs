@@ -823,7 +823,6 @@ struct ChatSessions {
     context: Arc<crate::runtime::context::ContextCoordinator>,
     harness: Arc<super::AttemptCoordinator>,
     runs: Arc<crate::runtime::run::RunEngine>,
-    topics: Arc<crate::runtime::topic::TopicRegistry>,
     sessions: Arc<crate::runtime::chat_runtime::SessionRuntime>,
     /// The router the builtin answers through, for a coordinator a restart builds.
     router: Arc<crate::llm::router::LlmRouter>,
@@ -900,12 +899,12 @@ async fn chat_sessions_with(
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
         agents,
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
-            harness: harness.clone(), store, context: context.clone(), topics: topics.clone(), topic_router,
+            harness: harness.clone(), store, context: context.clone(), topics, topic_router,
             run_engine: runs.clone(), prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()),
         },
         4,
     );
-    ChatSessions { _dir: dir, _tools: registered, tools, context, harness, runs, topics, sessions, router }
+    ChatSessions { _dir: dir, _tools: registered, tools, context, harness, runs, sessions, router }
 }
 
 /// The daemon starting again over `f`'s stores, with `others` beside the
@@ -1050,35 +1049,29 @@ impl miumiu_contracts::model::ModelClient for HoldsFirstRequest {
 
 /// When the owner hands a chat turn from one builtin attempt to another, each
 /// attempt's model request carries the session's prefixes once and the
-/// recalled memories once. The second attempt reuses the board rendered before
-/// routing (the design's §2.4): a topic opened while the first attempt ran is
-/// not on it. The successor asks for no wider a mode than its predecessor ran
-/// at, and its profile's ceiling lowers that rather than refusing it.
+/// recalled memories once. A prefix registered during the first attempt
+/// cannot change the frozen turn. The successor's profile caps its mode.
 #[tokio::test]
 async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attempt() {
     use crate::llm::providers::mock::{MockModel, MockStreamEvent};
-    use miumiu_contracts::topic::TopicRouteSource;
-    const BOARD: &str = "[Active Topics Board";
+    const PREFIX: &str = "original turn prefix";
+    const LATER: &str = "later turn prefix";
     const ASKED: &str = "where do I live?";
     let answer = vec![MockStreamEvent::text("noted"), MockStreamEvent::final_response_with_default_usage()];
     // The held first request takes the empty turn and never streams it.
     let script = MockModel::from_stream_turns([Vec::new(), answer]);
     let model = Arc::new(HoldsFirstRequest { script, held: true.into(), reached: Default::default() });
     let f = chat_sessions(model.clone()).await;
-    f.context.attach_topics(f.topics.clone());
-    let open = |title: &str| f.topics.create_topic("handoff", title.into(), None, None, TopicRouteSource::ModelRouter).unwrap();
-    let focus = open("Research A");
-    open("Research B");
+    f.sessions.prompts().add("original", 1, miumiu_contracts::prompt::PromptTarget::Ephemeral, None, |_| PREFIX.into()).unwrap();
     let second = serde_json::from_value(serde_json::json!({"id": "second", "revision": 0, "runtime_mode": "auto-accept-edits"})).unwrap();
     f.harness.save_profile(second).unwrap();
 
     let session = f.sessions.try_create_session("handoff").await.unwrap();
     let parts = vec![ChatContentPart::text(ASKED)];
-    let mut prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
-    prepared.bind_topic_id(Some(focus.topic_id), None);
+    let prepared = session.prepare_turn_with_attachments(ASKED, parts.clone(), Vec::new());
     let hand_off = async {
         model.reached.notified().await;
-        open("Research C");
+        f.sessions.prompts().add("later", 2, miumiu_contracts::prompt::PromptTarget::Ephemeral, None, |_| LATER.into()).unwrap();
         let run_id = f.runs.list_runs(1).unwrap().remove(0).run_id;
         let attempt = f.harness.ledger().current(&run_id).unwrap().unwrap();
         let command = ControlCommand {
@@ -1107,8 +1100,8 @@ async fn a_builtin_handoff_sends_the_turns_prefixes_and_memories_once_per_attemp
     let sent: Vec<String> = model.script.requests().iter().map(|r| serde_json::to_string(r).unwrap()).collect();
     assert_eq!(sent.len(), 2);
     for request in &sent {
-        assert_eq!((request.matches(BOARD).count(), request.matches(PERSONAL).count()), (1, 1), "{request}");
-        assert!(request.contains("Research B") && !request.contains("Research C"), "{request}");
+        assert!(!request.contains(LATER), "{request}");
+        assert_eq!((request.matches(PREFIX).count(), request.matches(PERSONAL).count()), (1, 1), "{request}");
     }
 }
 

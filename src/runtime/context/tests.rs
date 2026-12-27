@@ -1122,111 +1122,34 @@ async fn session_reader_cache_pagination_and_purge_invalidation() {
 }
 
 #[tokio::test]
-async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals_expandable() {
+async fn session_compaction_restores_the_checkpoint_and_keeps_originals_searchable() {
     let (_tmp, coordinator) = coordinator();
-    let topics = crate::runtime::topic::TopicRegistry::new(coordinator.runtime.shared_state());
-    coordinator.attach_topics(topics.clone());
     let features = standard_snapshot();
 
-    let topic_a = topics
-        .create_topic(
-            "multi-topic",
-            "Database migration".into(),
-            None,
-            None,
-            miumiu_contracts::topic::TopicRouteSource::ColdStart,
-        )
-        .unwrap();
-    let topic_b = topics
-        .create_topic(
-            "multi-topic",
-            "Frontend theme".into(),
-            None,
-            None,
-            miumiu_contracts::topic::TopicRouteSource::ModelRouter,
-        )
-        .unwrap();
-
-    // Turn 1 on Topic A with a distinctive original fact that will be compacted.
-    let run_a1 = RunContext::chat("multi-topic", &features).with_topic(Some(topic_a.topic_id));
-    let mut rec_a1 = ConversationTurnRecord::new(
-        "multi-topic",
-        &run_a1.run_id,
+    let run = RunContext::chat("migration", &features);
+    let record = ConversationTurnRecord::new(
+        "migration",
+        &run.run_id,
         RunKind::Chat,
-        "Topic A secret constraint: zero-downtime blue-green swap",
+        "zero-downtime blue-green swap",
     );
-    rec_a1.topic_id = Some(topic_a.topic_id);
-    let turn_a1 = coordinator
+    let active = coordinator
         .begin_turn(
-            run_a1.clone(),
-            vec![ChatContentPart::text(
-                "Topic A secret constraint: zero-downtime blue-green swap",
-            )],
-            rec_a1,
+            run.clone(),
+            vec![ChatContentPart::text("zero-downtime blue-green swap")],
+            record,
             None,
         )
         .await
         .unwrap();
-    turn_a1
+    active
         .finish_model(&ModelMessage::assistant("Understood: zero-downtime blue-green swap."))
         .await
         .unwrap();
-    close_completed(&turn_a1).await;
 
-    // Turn 2 on Topic B with a large tool payload that must stay untouched when Topic A compacts.
-    let run_b1 = RunContext::chat("multi-topic", &features).with_topic(Some(topic_b.topic_id));
-    let mut rec_b1 = ConversationTurnRecord::new(
-        "multi-topic",
-        &run_b1.run_id,
-        RunKind::Chat,
-        "Topic B constraint: preserve high-contrast palette",
-    );
-    rec_b1.topic_id = Some(topic_b.topic_id);
-    let turn_b1 = coordinator
-        .begin_turn(
-            run_b1.clone(),
-            vec![ChatContentPart::text(
-                "Topic B constraint: preserve high-contrast palette",
-            )],
-            rec_b1,
-            None,
-        )
-        .await
-        .unwrap();
-    let large_tool_payload = format!("TOPIC_B_TOOL_PAYLOAD_{}", "x".repeat(4000));
-    turn_b1
-        .emit(AgentEvent::ToolStart {
-            tool_call_id: "b-tool-1".into(),
-            tool_name: "read".into(),
-            arguments: json!({"path": "theme.json"}),
-            effect_contract: crate::tools::types::ToolEffectContract::read_only(),
-        })
-        .await
-        .unwrap();
-    turn_b1
-        .emit(AgentEvent::ToolEnd {
-            tool_call_id: "b-tool-1".into(),
-            tool_name: "read".into(),
-            success: true,
-            outcome: crate::tools::types::ToolOutcome::Succeeded,
-            result: large_tool_payload.clone(),
-            error: None,
-        })
-        .await
-        .unwrap();
-    turn_b1
-        .finish_model(&ModelMessage::assistant("Keeping high-contrast palette intact."))
-        .await
-        .unwrap();
-    close_completed(&turn_b1).await;
-
-    // Request compaction on Topic A and run prepare_window_with_control.
-    assert!(coordinator
-        .request_topic_compaction("multi-topic", Some(topic_a.topic_id))
-        .await
-        .unwrap());
-    let mut history_a = coordinator
-        .restore_turn_window_with_topic(&run_a1, None)
+    assert!(coordinator.request_compaction("migration").await.unwrap());
+    let mut window = coordinator
+        .restore_turn_window_at_epoch(&run)
         .await
         .unwrap()
         .0;
@@ -1234,10 +1157,9 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         MockStreamEvent::text(
             json!({
                 "goal": "Complete database migration",
-                "decisions_and_constraints": ["zero-downtime blue-green swap"],
+                "constraints": ["zero-downtime blue-green swap"],
                 "progress": ["initial planning done"],
-                "next_step": "draft migration script",
-                "open_question": null
+                "next_step": "draft migration script"
             })
             .to_string(),
         ),
@@ -1250,10 +1172,10 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         }),
     ]]);
     let budget = WindowBudget::resolve(8192, None, 1024, None).unwrap();
-    turn_a1
+    active
         .prepare_window_with_control(
             &model,
-            &mut history_a,
+            &mut window,
             Some("static system"),
             &[],
             &budget,
@@ -1265,58 +1187,20 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         .await
         .unwrap();
 
-    // Verify Topic A's TopicRecord advanced checkpoint_pin and compacted_through_seq,
-    // while Topic B's TopicRecord was NOT compacted.
-    let updated_a = topics
-        .get_topic("multi-topic", topic_a.topic_id)
-        .unwrap()
-        .unwrap();
-    let updated_b = topics
-        .get_topic("multi-topic", topic_b.topic_id)
-        .unwrap()
-        .unwrap();
-    assert!(updated_a.checkpoint_pin.is_some());
-    assert!(updated_a.compacted_through_seq > 0);
-    assert!(updated_b.checkpoint_pin.is_none());
-    assert_eq!(updated_b.compacted_through_seq, 0);
+    close_completed(&active).await;
+    let restored = coordinator.restore_window("migration").await.unwrap();
+    assert_eq!(restored.len(), 1);
+    assert!(serde_json::to_string(&restored).unwrap().contains("draft migration script"));
 
-    // Restoring Topic A shows the TopicCheckpoint + cross-topic Fresh Tail (WITHOUT Topic B tool payload).
-    let (restored_a, _) = coordinator
-        .restore_turn_window_with_topic(
-            &run_a1,
-            Some(&miumiu_contracts::topic::TopicRouteDecision {
-                focus_topic_id: topic_a.topic_id,
-                referenced_topic_ids: vec![topic_b.topic_id],
-                kind: miumiu_contracts::topic::TopicRouteKind::Continue,
-                source: miumiu_contracts::topic::TopicRouteSource::ModelRouter,
-            }),
-        )
-        .await
-        .unwrap();
-    let rendered_a = serde_json::to_string(&restored_a).unwrap();
-    assert!(rendered_a.contains("Complete database migration"));
-    assert!(rendered_a.contains("Frontend theme"));
-    assert!(!rendered_a.contains("TOPIC_B_TOOL_PAYLOAD_"));
-
-    // Restoring Topic B still has Topic B's full uncompacted turns and constraint.
-    let (restored_b, _) = coordinator
-        .restore_turn_window_with_topic(&run_b1, None)
-        .await
-        .unwrap();
-    let rendered_b = serde_json::to_string(&restored_b).unwrap();
-    assert!(rendered_b.contains("preserve high-contrast palette"));
-    assert!(!rendered_b.contains("Complete database migration"));
-
-    // Folded Topic A original remains losslessly searchable & readable via context search_history(topic_id=...).
     let store = coordinator
         .database
-        .context(coordinator.access(Some(&run_a1), Actor::Assistant))
+        .context(coordinator.access(Some(&run), Actor::Assistant))
         .unwrap();
     let found = store
         .search_history(HistoryQuery {
             text: "blue-green swap".into(),
-            session: Some("multi-topic".into()),
-            topic_id: Some(topic_a.topic_id.to_string()),
+            session: Some("migration".into()),
+            topic_id: None,
             cursor: None,
             max_events: 50,
             max_bytes: 256 * 1024,
@@ -1328,14 +1212,6 @@ async fn per_topic_compaction_preserves_sibling_topic_and_keeps_folded_originals
         .read_payload(&found.matches[0].header.pin, 0, 8192)
         .unwrap();
     assert!(String::from_utf8_lossy(&payload.bytes).contains("zero-downtime blue-green swap"));
-
-    // Verify shadow_planner records token delta telemetry comparing asymmetric window vs full window.
-    coordinator.set_shadow_planner(true);
-    let obs = turn_a1
-        .observe_model_dispatch(1, Some("static system"), &restored_a, &[], 8192)
-        .await
-        .unwrap();
-    assert!(obs.candidate_delta_tokens().is_some());
 }
 
 #[tokio::test]
@@ -1498,7 +1374,7 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
     let followup_run =
         RunContext::chat(&forked.session_id, &features).with_topic(Some(forked_topic.topic_id));
     let (restored, _) = coordinator
-        .restore_turn_window_with_topic(&followup_run, None)
+        .restore_turn_window_at_epoch(&followup_run)
         .await
         .unwrap();
     let rendered = serde_json::to_string(&restored).unwrap();

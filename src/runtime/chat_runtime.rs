@@ -11,7 +11,7 @@ use crate::agent::factory::AgentFactory;
 use crate::agent::types::AgentEvent;
 use crate::features::{FeatureScopeId, FeatureSnapshot};
 use crate::llm::registry::Registry as LlmRegistry;
-use crate::llm::types::{content_parts_text, ChatContentPart};
+use crate::llm::types::ChatContentPart;
 use crate::mcp::bridge::McpToolBridge;
 use crate::mcp::client::{McpClientManager, McpServerConfig};
 use crate::memory::paths::RuntimePaths;
@@ -284,7 +284,6 @@ pub struct PreparedChatTurn {
     agent_turn: AgentTurn,
     request_id: Option<String>,
     canonical_user_parts: Vec<ChatContentPart>,
-    route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
 }
 
 impl PreparedChatTurn {
@@ -316,7 +315,6 @@ impl PreparedChatTurn {
         self.context.topic_id = Some(decision.focus_topic_id);
         self.initial_turn.topic_id = Some(decision.focus_topic_id);
         self.initial_turn.reply_to_item_id = reply_to_item_id;
-        self.route_decision = Some(decision);
     }
 
     #[cfg(test)]
@@ -443,7 +441,7 @@ impl SessionAgent {
             .collect();
         let mut prepared = self.build_prepared(
             input.admission.run.clone(),
-            content_parts_text(&input.canonical),
+            crate::llm::types::content_parts_text(&input.canonical),
             input.canonical.clone(),
             attachments,
         );
@@ -481,7 +479,6 @@ impl SessionAgent {
             agent_turn: self.agent.new_turn(),
             request_id: None,
             canonical_user_parts: canonical_parts,
-            route_decision: None,
         }
     }
 
@@ -739,27 +736,12 @@ impl SessionAgent {
         let PreparedChatTurn {
             selection,
             human_input,
-            mut context,
+            context,
             mut initial_turn,
             agent_turn,
             canonical_user_parts,
-            route_decision,
             ..
         } = prepared;
-        let resolved_decision = if context.topic_id.is_none() {
-            let user_text = content_parts_text(&canonical_user_parts);
-            let decision = runtime
-                .route_topic(&self.session_id, &user_text, None, initial_turn.reply_to_item_id.clone())
-                .await?;
-            context.topic_id = Some(decision.focus_topic_id);
-            initial_turn.topic_id = Some(decision.focus_topic_id);
-            Some(decision)
-        } else {
-            if initial_turn.topic_id.is_none() {
-                initial_turn.topic_id = context.topic_id;
-            }
-            route_decision
-        };
         if let (Some(topic_id), Some(first_item)) = (initial_turn.topic_id, initial_turn.items.first()) {
             let _ = runtime
                 .topics
@@ -824,7 +806,6 @@ impl SessionAgent {
                     initial_turn,
                     canonical_user_parts,
                     human_input,
-                    route_decision: resolved_decision,
                 }),
                 selection,
                 task: parts,

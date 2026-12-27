@@ -50,7 +50,6 @@ pub(crate) struct OwnedTurn<'a> {
     /// The words the turn records; a chat turn's model may be asked more.
     pub canonical_user_parts: Vec<ChatContentPart>,
     pub human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
-    pub route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
 }
 
 /// A child call beyond its task: which call of which attempt it is, and how
@@ -400,7 +399,6 @@ enum Opening {
     /// input it was admitted on, with the chat prefixes and recalled memories.
     Chat {
         human_input: Option<crate::runtime::chat_requests::HumanInputReceipt>,
-        route_decision: Option<miumiu_contracts::topic::TopicRouteDecision>,
     },
     /// A child call: in its parent's workspace and within its parent's mode,
     /// in its own fresh session, its task sourced from `sources`.
@@ -441,7 +439,6 @@ impl SessionRuntime {
             initial_turn,
             canonical_user_parts,
             human_input,
-            route_decision,
         } = owned;
         let turn_id = run.context().run_id.clone();
         let mut execution_state = TurnExecutionState {
@@ -450,7 +447,7 @@ impl SessionRuntime {
         };
         let input = TurnExecutionInput {
             selection,
-            opening: Opening::Chat { human_input, route_decision },
+            opening: Opening::Chat { human_input },
             model_parts: task,
             canonical_user_parts,
             initial_turn,
@@ -663,19 +660,10 @@ impl SessionRuntime {
         };
         run.begin_step(RunPhase::Prepare)?;
         ensure_turn_not_aborted(agent_turn)?;
-        let (history, epoch) = match &opening {
-            Opening::Chat { route_decision, .. } if run.context().topic_id.is_some() => {
-                self.context
-                    .restore_turn_window_with_topic(run.context(), route_decision.as_ref())
-                    .await?
-            }
-            Opening::Chat { .. } | Opening::Child { .. } => {
-                self.context.restore_window_at_epoch(&session.session_id).await?
-            }
-        };
+        let (history, epoch) = self.context.restore_turn_window_at_epoch(run.context()).await?;
         session.agent.restore_model_window(history).await;
         let (context, human_input) = match &opening {
-            Opening::Chat { human_input, route_decision } => {
+            Opening::Chat { human_input } => {
                 let context = self
                     .context
                     .begin_turn(
@@ -685,7 +673,6 @@ impl SessionRuntime {
                         Some(session.conversation_tx.clone()),
                     )
                     .await?;
-                context.set_route_decision(route_decision.clone());
                 (context, human_input.as_ref())
             }
             Opening::Child { sources, .. } => {
@@ -762,8 +749,7 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// What a chat turn's model sees ahead of the user's words: the board of
-    /// the session's other topics, then the prompt runtime's ephemeral parts.
+    /// The session prefixes frozen once per turn, including across handoffs.
     fn chat_prefixes(
         &self,
         session: &SessionAgent,
@@ -774,8 +760,7 @@ impl SessionRuntime {
             &session.feature_snapshot,
             &PromptRequest { session_id: run.session_id.clone(), project },
         );
-        let board = run.topic_id.and_then(|focus| self.context.render_ephemeral_topics_board(&run.session_id, focus));
-        board.into_iter().chain(prompt.ephemeral).map(ChatContentPart::text).collect()
+        prompt.ephemeral.into_iter().map(ChatContentPart::text).collect()
     }
 
     async fn commit_terminal_turn(
