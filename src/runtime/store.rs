@@ -487,10 +487,6 @@ impl RuntimeStore {
         Ok(true)
     }
 
-    pub fn list_projects_sync(&self) -> anyhow::Result<Vec<ProjectRecord>> {
-        self.scan_state(NS_PROJECTS)
-    }
-
     pub fn session_project_sync(&self, session_id: &str) -> anyhow::Result<Option<ProjectRecord>> {
         let Some(session) = self.get_state::<ChatSessionRecord>(NS_CHAT_SESSIONS, session_id.as_bytes())? else {
             return Ok(None);

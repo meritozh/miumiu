@@ -285,7 +285,7 @@ impl AttemptCoordinator {
     pub(crate) async fn execute(&self, mut req: TurnRequest<'_>) -> Result<Option<ConversationTurnRecord>> {
         if req.parent.is_none() {
             // A chat turn asks what its session asks, where it names nothing
-            // itself; a topic follows its session. A child call asks only
+            // itself. A child call asks only
             // what its caller named, within its parent's mode.
             let session = self.session_harness(&req.run.session_id)?;
             let selection = &mut req.selection;

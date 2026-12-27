@@ -8,10 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use miumiu_core::TopicId;
 use serde::{Deserialize, Serialize};
-
-use crate::topic::{TopicRecord, TopicRouteSource};
 
 pub const DAEMON_API_VERSION: u32 = 2;
 pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
@@ -224,27 +221,6 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<T>::deserialize(deserializer).map(Some)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionTopicsResponse {
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub focus_topic_id: Option<TopicId>,
-    #[serde(default)]
-    pub topics: Vec<TopicRecord>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TopicUpdatedEvent {
-    pub session_id: String,
-    pub topic: TopicRecord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<TopicRouteSource>,
-    #[serde(default)]
-    pub focus_topic_id: Option<TopicId>,
 }
 
 /// Reads and validates the per-install local capability token from `path`.

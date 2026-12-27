@@ -43,8 +43,6 @@ pub struct InputReceipt {
     pub sequence: u64,
     pub kind: InputKind,
     pub delivery: Delivery,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<miumiu_core::TopicId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,10 +52,6 @@ pub(crate) struct InputEnvelope {
     pub canonical: Vec<ChatContentPart>,
     pub model: Vec<ChatContentPart>,
     pub selection: HarnessSelection,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<miumiu_core::TopicId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to_item_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -211,7 +205,6 @@ pub(crate) struct Admission {
     pub fresh: bool,
 }
 
-#[cfg(test)]
 pub(crate) fn enqueue(
     _origin: crate::daemon::HumanMessageOrigin,
     state: &StateStore,
@@ -220,21 +213,6 @@ pub(crate) fn enqueue(
     canonical: Vec<ChatContentPart>,
     model: Vec<ChatContentPart>,
     selection: HarnessSelection,
-) -> Result<Admission> {
-    enqueue_with_anchors(_origin, state, kind, admission, canonical, model, selection, None, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn enqueue_with_anchors(
-    _origin: crate::daemon::HumanMessageOrigin,
-    state: &StateStore,
-    kind: InputKind,
-    admission: ChatRequestReceipt,
-    canonical: Vec<ChatContentPart>,
-    model: Vec<ChatContentPart>,
-    selection: HarnessSelection,
-    topic_id: Option<miumiu_core::TopicId>,
-    reply_to_item_id: Option<String>,
 ) -> Result<Admission> {
     ensure!(
         !admission.message_id.is_empty()
@@ -254,7 +232,6 @@ pub(crate) fn enqueue_with_anchors(
     }
     let session = &admission.session_id;
     ensure!(admission.run.session_id == *session && !admission.request_id.is_empty(), "invalid human admission");
-    let resolved_topic = topic_id.or(admission.run.topic_id);
     cas_session(state, session, "input queue changed repeatedly", |q, rev| {
         if let Some((row, _)) = read(state, session, &admission.message_id)? {
             ensure!(row.admission.content_digest == admission.content_digest, "idempotency_conflict");
@@ -271,14 +248,11 @@ pub(crate) fn enqueue_with_anchors(
                 sequence,
                 kind,
                 delivery: Delivery::Pending,
-                topic_id: resolved_topic,
             },
             admission: admission.clone(),
             canonical: canonical.clone(),
             model: model.clone(),
             selection: selection.clone(),
-            topic_id: resolved_topic,
-            reply_to_item_id: reply_to_item_id.clone(),
         };
         q.last = sequence;
         q.queue.push(PendingSlot {
@@ -385,41 +359,15 @@ impl StepBatch {
     pub fn select(
         state: &StateStore,
         session: &str,
-        active_topic: Option<miumiu_core::TopicId>,
         step: u64,
     ) -> Result<Self> {
-        let mut demoted_any = false;
-        let (initial_queue, _) = read_queue(state, session)?;
-        for p in initial_queue.queue.iter().filter(|p| p.kind == InputKind::Steer) {
-            let Some((row, _)) = read(state, session, &p.message_id)? else {
-                continue;
-            };
-            if row.receipt.delivery != Delivery::Pending {
-                continue;
-            }
-            let target_topic = row.topic_id.or(row.admission.run.topic_id);
-            if active_topic.is_some() && target_topic != active_topic {
-                demote_steer_to_followup(state, session, &p.message_id)?;
-                demoted_any = true;
-            }
-        }
-        let (queue, queue_rev) = if demoted_any {
-            read_queue(state, session)?
-        } else {
-            read_queue(state, session)?
-        };
+        let (queue, queue_rev) = read_queue(state, session)?;
         let mut records = Vec::new();
         let mut bytes = 0;
         for p in queue.queue.iter().filter(|p| p.kind != InputKind::Followup).take(8) {
             let (row, rev) = read(state, session, &p.message_id)?.context("queued step input missing")?;
             if row.receipt.delivery != Delivery::Pending {
                 continue;
-            }
-            if row.receipt.kind == InputKind::Steer {
-                let target_topic = row.topic_id.or(row.admission.run.topic_id);
-                if active_topic.is_some() && target_topic != active_topic {
-                    continue;
-                }
             }
             bytes += content_parts_text(&row.model).len();
             if bytes > STEP_INPUT_BYTES {
@@ -470,39 +418,6 @@ impl Projection {
     pub(crate) fn event_id(&self) -> String {
         format!("{}:input:{}", self.run.run_id, self.input.sequence)
     }
-}
-
-pub(crate) fn demote_steer_to_followup(
-    state: &StateStore,
-    session: &str,
-    message_id: &str,
-) -> Result<bool> {
-    cas_session(state, session, "steer demotion changed repeatedly", |q, q_rev| {
-        let Some(slot) = q.queue.iter_mut().find(|p| p.message_id == message_id) else {
-            return Ok((Some(false), vec![]));
-        };
-        if slot.kind != InputKind::Steer {
-            return Ok((Some(false), vec![]));
-        }
-        let Some((mut row, rev)) = read(state, session, message_id)? else {
-            return Ok((Some(false), vec![]));
-        };
-        if row.receipt.delivery != Delivery::Pending || row.receipt.kind != InputKind::Steer {
-            return Ok((Some(false), vec![]));
-        }
-        slot.kind = InputKind::Followup;
-        row.receipt.kind = InputKind::Followup;
-        let mut writes = vec![
-            put(id_key(session, message_id), &row, rev)?,
-            put(queue_key(session), &*q, q_rev)?,
-        ];
-        if chat_requests::lookup(state, session, message_id, &row.admission.content_digest)?
-            .is_none()
-        {
-            writes.extend(chat_requests::receipt_mutations(state, &row.admission)?);
-        }
-        Ok((Some(true), writes))
-    })
 }
 
 pub(crate) fn clear_payload(state: &StateStore, r: &InputReceipt) -> Result<()> {

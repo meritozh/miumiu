@@ -216,8 +216,6 @@ impl CompositionCleanup {
 pub struct CoreComposition {
     pub(crate) store: Arc<RuntimeStore>,
     pub(crate) context: Arc<ContextCoordinator>,
-    pub(crate) topics: Arc<crate::runtime::topic::TopicRegistry>,
-    pub(crate) topic_router: Arc<crate::runtime::topic::TopicRouter>,
     pub(crate) llm_registry: Arc<LlmRegistry>,
     pub(crate) llm_router: Arc<LlmRouter>,
     pub(crate) sandbox: Arc<crate::tools::sandbox::Sandbox>,
@@ -280,8 +278,6 @@ async fn start_services<B: Bundle>(
     let database = Arc::new(crate::runtime::context::open_database(&paths.memory_store_dir)?);
     let context = ContextCoordinator::new(database, store.clone())?;
     context.set_shadow_planner(config.shadow_planner_enabled);
-    let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
-    context.attach_topics(topics.clone());
     let control_events = crate::runtime::control_events::ControlEvents::new(store.clone());
 
     let desktop_layout = crate::runtime::desktop_layout::DesktopLayoutStore::new(
@@ -295,10 +291,6 @@ async fn start_services<B: Bundle>(
         .filter(|spec| B::compiled_providers().contains(&spec.id))
         .map(crate::llm::providers::ProviderSpec::mount);
     let llm_router = Arc::new(LlmRouter::new(llm_registry.clone(), llm_providers));
-    let topic_router = crate::runtime::topic::TopicRouter::new(
-        topics.clone(),
-        Some(crate::runtime::topic::LlmTopicClassifier::new(llm_router.clone())),
-    );
 
     // Without a configured workspace the tools get a dedicated directory in the data
     // root, never the daemon's working directory (which may be `/` or the home).
@@ -328,7 +320,7 @@ async fn start_services<B: Bundle>(
     // session's copies, so nothing below replays into the purged session.
     let session_sweeper = crate::runtime::session_purge::SessionSweeper::new(
         context.clone(),
-        crate::runtime::session_purge::SessionCopies::new(store.clone(), ledger.clone(), topics.clone()),
+        crate::runtime::session_purge::SessionCopies::new(store.clone(), ledger.clone()),
     );
     session_sweeper.forget_copies_of_pending_purges().await?;
     let stop_sweeping = tokio_util::sync::CancellationToken::new();
@@ -436,8 +428,6 @@ async fn start_services<B: Bundle>(
             harness: harness.clone(),
             store: store.clone(),
             context: context.clone(),
-            topics: topics.clone(),
-            topic_router: topic_router.clone(),
             run_engine: runs.clone(),
             prompts: prompts.clone(),
             metrics: metrics.clone(),
@@ -472,8 +462,6 @@ async fn start_services<B: Bundle>(
     Ok(CoreComposition {
         store,
         context,
-        topics,
-        topic_router,
         llm_registry,
         llm_router,
         sandbox,

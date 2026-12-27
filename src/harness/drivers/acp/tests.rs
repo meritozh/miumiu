@@ -530,8 +530,7 @@ async fn in_plan_an_agent_reads_and_is_refused_the_rest() {
 
 /// What a request is about (the subject a session grant matches) stays the
 /// same for the same request in the same workspace, and differs in another
-/// workspace, so the owner's consent in one topic's workspace does not
-/// cover the same command in another's (§3.3).
+/// workspace, so a change of workspace needs fresh consent (§3.3).
 #[tokio::test]
 async fn a_requests_subject_is_scoped_to_its_workspace() {
     async fn subject_in(rig: &Rig) -> String {

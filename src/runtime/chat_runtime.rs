@@ -36,7 +36,7 @@ struct ActiveTurn {
 /// One isolated chat session with serialized prompt execution.
 pub struct SessionAgent {
     /// The runtime that built this session. Its turns run their agent calls
-    /// through it, and it owns the store, context, topics, topic router, run
+    /// through it, and it owns the store, context, run
     /// engine and metrics. The reference is weak because the runtime's pool
     /// holds the session.
     runtime: Weak<SessionRuntime>,
@@ -68,8 +68,6 @@ pub struct SessionRuntime {
     pub(super) builder: Arc<AgentFactory>,
     pub(super) store: Arc<RuntimeStore>,
     pub(super) context: Arc<ContextCoordinator>,
-    pub(super) topics: Arc<crate::runtime::topic::TopicRegistry>,
-    topic_router: Arc<crate::runtime::topic::TopicRouter>,
     pub(super) run_engine: Arc<RunEngine>,
     pub(super) prompts: Arc<PromptRuntime>,
     pub(super) metrics: Arc<Metrics>,
@@ -86,8 +84,6 @@ pub(crate) struct SessionRuntimeDependencies {
     pub harness: Arc<crate::harness::AttemptCoordinator>,
     pub store: Arc<RuntimeStore>,
     pub context: Arc<ContextCoordinator>,
-    pub topics: Arc<crate::runtime::topic::TopicRegistry>,
-    pub topic_router: Arc<crate::runtime::topic::TopicRouter>,
     pub run_engine: Arc<RunEngine>,
     pub prompts: Arc<PromptRuntime>,
     pub metrics: Arc<Metrics>,
@@ -103,8 +99,6 @@ impl SessionRuntime {
             harness,
             store,
             context,
-            topics,
-            topic_router,
             run_engine,
             prompts,
             metrics,
@@ -115,8 +109,6 @@ impl SessionRuntime {
             builder,
             store,
             context,
-            topics,
-            topic_router,
             run_engine,
             prompts,
             metrics,
@@ -241,39 +233,6 @@ impl SessionRuntime {
             last_active: std::sync::atomic::AtomicU64::new(chrono::Utc::now().timestamp() as u64),
         }
     }
-
-    /// Routes a session's inbound message to the topic it continues, switches
-    /// to or opens.
-    async fn route_topic(
-        &self,
-        session_id: &str,
-        user_text: &str,
-        explicit_topic_id: Option<miumiu_core::TopicId>,
-        reply_to_item_id: Option<String>,
-    ) -> anyhow::Result<miumiu_contracts::topic::TopicRouteDecision> {
-        let projects = self
-            .store
-            .list_projects_sync()?
-            .into_iter()
-            .map(|p| p.id)
-            .collect();
-        let recent_turns = self
-            .context
-            .recent_turn_excerpts(session_id, crate::runtime::topic::MAX_RECENT_TURNS)
-            .await
-            .unwrap_or_default();
-        self.topic_router
-            .route(crate::runtime::topic::TopicRouteRequest {
-                session_id: session_id.to_string(),
-                user_text: user_text.to_string(),
-                explicit_topic_id,
-                reply_to_item_id,
-                projects,
-                recent_turns,
-            })
-            .await
-    }
-
 }
 
 pub struct PreparedChatTurn {
@@ -305,27 +264,6 @@ impl PreparedChatTurn {
 
     pub(crate) fn bind_request_id(&mut self, request_id: String) {
         self.request_id = Some(request_id);
-    }
-
-    pub(crate) fn bind_topic(
-        &mut self,
-        decision: miumiu_contracts::topic::TopicRouteDecision,
-        reply_to_item_id: Option<String>,
-    ) {
-        self.context.topic_id = Some(decision.focus_topic_id);
-        self.initial_turn.topic_id = Some(decision.focus_topic_id);
-        self.initial_turn.reply_to_item_id = reply_to_item_id;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bind_topic_id(
-        &mut self,
-        topic_id: Option<miumiu_core::TopicId>,
-        reply_to_item_id: Option<String>,
-    ) {
-        self.context.topic_id = topic_id;
-        self.initial_turn.topic_id = topic_id;
-        self.initial_turn.reply_to_item_id = reply_to_item_id;
     }
 
     #[cfg(test)]
@@ -361,17 +299,6 @@ impl SessionAgent {
         self.runtime
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the session runtime has stopped"))
-    }
-
-    pub(crate) async fn route_inbound_topic(
-        &self,
-        user_text: &str,
-        explicit_topic_id: Option<miumiu_core::TopicId>,
-        reply_to_item_id: Option<String>,
-    ) -> anyhow::Result<miumiu_contracts::topic::TopicRouteDecision> {
-        self.runtime()?
-            .route_topic(&self.session_id, user_text, explicit_topic_id, reply_to_item_id)
-            .await
     }
 
     /// Freezes a per-call tool snapshot bound to the effective workspace for
@@ -447,10 +374,6 @@ impl SessionAgent {
         );
         prepared.bind_request_id(input.receipt.request_id.clone());
         prepared.bind_harness(input.selection.clone());
-        prepared.bind_topic_id(
-            input.topic_id.or(input.admission.run.topic_id),
-            input.reply_to_item_id.clone(),
-        );
         prepared
     }
 
@@ -463,7 +386,6 @@ impl SessionAgent {
     ) -> PreparedChatTurn {
         let mut initial_turn =
             ConversationTurnRecord::new(&self.session_id, &context.run_id, RunKind::Chat, &display_text);
-        initial_turn.topic_id = context.topic_id;
         if !attachments.is_empty() {
             if let Some(ConversationItemContent::UserMessage { attachments: slot, .. }) =
                 initial_turn.items.first_mut().map(|item| &mut item.content)
@@ -742,11 +664,6 @@ impl SessionAgent {
             canonical_user_parts,
             ..
         } = prepared;
-        if let (Some(topic_id), Some(first_item)) = (initial_turn.topic_id, initial_turn.items.first()) {
-            let _ = runtime
-                .topics
-                .bind_item(&self.session_id, &first_item.item_id, topic_id);
-        }
         let turn_id = context.run_id.clone();
         runtime.metrics.turn_started();
         let _turn_guard = TurnGuard::new(&runtime.metrics, &turn_id, &self.session_id);
@@ -980,8 +897,6 @@ async fn drain_tasks(tasks: &tokio::sync::Mutex<JoinSet<()>>, timeout: std::time
 
 pub struct Runtime {
     pub(crate) context: Arc<ContextCoordinator>,
-    pub(crate) topics: Arc<crate::runtime::topic::TopicRegistry>,
-    pub(crate) topic_router: Arc<crate::runtime::topic::TopicRouter>,
     router: Arc<crate::llm::router::LlmRouter>,
     composition_cleanup: Mutex<Option<crate::composition::CompositionCleanup>>,
     bundle_name: &'static str,
@@ -1008,14 +923,6 @@ pub struct Runtime {
 impl Runtime {
     pub fn context(&self) -> &Arc<ContextCoordinator> {
         &self.context
-    }
-
-    pub fn topics(&self) -> &Arc<crate::runtime::topic::TopicRegistry> {
-        &self.topics
-    }
-
-    pub fn topic_router(&self) -> &Arc<crate::runtime::topic::TopicRouter> {
-        &self.topic_router
     }
 
     pub fn router(&self) -> &Arc<crate::llm::router::LlmRouter> {
@@ -1061,7 +968,6 @@ impl Runtime {
     }
 
     pub async fn clear_chat_session_data(&self, session_id: &str) -> anyhow::Result<()> {
-        self.topics.clear_session(session_id)?;
         self.store.clear_chat_session_data(session_id).await
     }
 
@@ -1091,8 +997,6 @@ impl Runtime {
         let crate::composition::CoreComposition {
             store,
             context,
-            topics,
-            topic_router,
             llm_registry,
             llm_router,
             sandbox,
@@ -1117,8 +1021,6 @@ impl Runtime {
             compiled_features: B::compiled_features(),
             store,
             context,
-            topics,
-            topic_router,
             router: llm_router,
             mcp_manager,
             skills,
@@ -1846,7 +1748,6 @@ mod tests {
                 runtime.session_runtime.builder.clone(),
                 SessionRuntimeDependencies {
                     harness: runtime.harness().clone(), context: runtime.context.clone(), store: runtime.store.clone(),
-                    topics: runtime.topics.clone(), topic_router: runtime.topic_router.clone(),
                     run_engine: Arc::new(RunEngine::new(runtime.store.clone())), prompts: runtime.prompts().clone(),
                     metrics: runtime.metrics.clone(),
                 },

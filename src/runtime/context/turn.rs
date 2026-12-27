@@ -50,7 +50,6 @@ impl ContextTurn {
         let mut batch = crate::harness::inbox::StepBatch::select(
             &self.coordinator.state,
             &self.run.session_id,
-            self.run.topic_id,
             step,
         )?;
         let mut n = 0;

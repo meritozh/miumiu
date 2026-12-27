@@ -782,6 +782,10 @@ pub fn load_config_for_profile(
         }
     }
     let mut read_warnings = read_older_profile_features(&mut parsed)?;
+    let retired = miumiu_contracts::llm::RETIRED_TOPIC_ROUTE;
+    if parsed["llm"]["routing"].get(retired).is_some() {
+        read_warnings.push(format!("Topic routing was retired. Remove the ignored `llm.routing.{retired}` from config.json."));
+    }
     if parsed.get("work").is_some() {
         read_warnings.push("Work was retired. Remove the ignored `work` section from config.json.".into());
     }
@@ -1137,18 +1141,20 @@ mod tests {
     }
 
     #[test]
-    fn load_config_drops_retired_memory_routes_and_rejects_other_unknown_routes() {
+    fn load_config_drops_retired_routes_and_rejects_other_unknown_routes() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         // Configs written before the Dream/Lawyer pipeline was deleted carry both
         // retired routes; their provider has no key, so they must be dropped
         // before credential validation.
         let mut llm = base_llm_json("testprov", "sk-test");
+        llm["routing"]["topic_router"] = serde_json::json!({ "provider": "retiredprov", "model": "classify" });
         llm["routing"]["memory_dream"] = serde_json::json!({ "provider": "retiredprov", "model": "dream" });
         llm["routing"]["memory_lawyer"] = serde_json::json!({ "provider": "retiredprov", "model": "lawyer" });
         std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
         match load_config(&paths).unwrap() {
             LoadConfigResult::Ok(cfg) => {
+                assert_eq!(cfg.read_warnings, ["Topic routing was retired. Remove the ignored `llm.routing.topic_router` from config.json."]);
                 let routing = &cfg.llm.routing;
                 assert_eq!(routing.len(), 2);
                 assert!(routing.contains_key(&TaskType::Chat) && routing.contains_key(&TaskType::General));

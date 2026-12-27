@@ -563,7 +563,7 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
     assert!(matches!(inbox::claim_turn(env.state.clone(), &adm2.record, false).unwrap(), Claim::Delivered));
     assert!(!inbox::withdraw(&env.state, "s1", "req-2").unwrap());
 
-    let batch = StepBatch::select(&env.state, "s1", None, 1).unwrap();
+    let batch = StepBatch::select(&env.state, "s1", 1).unwrap();
     assert_eq!(batch.rows().count(), 1);
     env.state.apply_namespaced(batch.mutations(&run_ctx("r2", "s1")).unwrap()).unwrap();
     let (projs, _) = inbox::projection_page(&env.state, None).unwrap();
@@ -587,73 +587,32 @@ fn inbox_enqueue_replay_claim_withdraw_steps_and_recovery() {
 }
 
 #[test]
-fn cross_topic_steer_is_demoted_to_followup_while_same_topic_steer_injects() {
+fn a_step_consumes_pending_steers_in_session_order_and_leaves_followups_queued() {
     let env = HarnessEnv::new();
-    let default_sel = HarnessSelection::default();
-    let topic_a = miumiu_core::TopicId::new();
-    let topic_b = miumiu_core::TopicId::new();
+    for (id, kind) in [("first", InputKind::Steer), ("later", InputKind::Followup), ("second", InputKind::Steer)] {
+        let parts = vec![ChatContentPart::text(id)];
+        inbox::enqueue(
+            HumanMessageOrigin::for_test(),
+            &env.state,
+            kind,
+            receipt(id, "s1", id, id, id),
+            parts.clone(),
+            parts,
+            HarnessSelection::default(),
+        ).unwrap();
+    }
 
-    // Enqueue a same-topic steer (topic_a) and a cross-topic steer (topic_b).
-    let mut r_same = receipt("r-same", "s1", "m-same", "req-same", "refine topic A");
-    r_same.run.topic_id = Some(topic_a);
-    let mut r_cross = receipt("r-cross", "s1", "m-cross", "req-cross", "meanwhile in topic B");
-    r_cross.run.topic_id = Some(topic_b);
-
-    let adm_same = inbox::enqueue_with_anchors(
-        HumanMessageOrigin::for_test(),
-        &env.state,
-        InputKind::Steer,
-        r_same,
-        vec![ChatContentPart::text("refine topic A")],
-        vec![ChatContentPart::text("refine topic A")],
-        default_sel.clone(),
-        Some(topic_a),
-        None,
-    )
-    .unwrap();
-    let adm_cross = inbox::enqueue_with_anchors(
-        HumanMessageOrigin::for_test(),
-        &env.state,
-        InputKind::Steer,
-        r_cross,
-        vec![ChatContentPart::text("meanwhile in topic B")],
-        vec![ChatContentPart::text("meanwhile in topic B")],
-        default_sel,
-        Some(topic_b),
-        None,
-    )
-    .unwrap();
-    assert_eq!(adm_same.record.receipt.kind, InputKind::Steer);
-    assert_eq!(adm_cross.record.receipt.kind, InputKind::Steer);
-
-    // Active turn is running on topic_a: only m-same is consumed in StepBatch;
-    // m-cross is excluded and demoted to InputKind::Followup.
-    let batch = StepBatch::select(&env.state, "s1", Some(topic_a), 1).unwrap();
-    let selected_ids: Vec<&str> = batch
-        .rows()
-        .map(|row| row.receipt.message_id.as_str())
-        .collect();
-    assert_eq!(selected_ids, vec!["m-same"]);
-
-    let cross_receipt = inbox::receipt(&env.state, "s1", "m-cross").unwrap().unwrap();
-    assert_eq!(cross_receipt.kind, InputKind::Followup);
-    assert_eq!(cross_receipt.delivery, Delivery::Pending);
-
-    // Commit step mutations for active run on topic_a.
-    let active_run = run_ctx("r-active", "s1").with_topic(Some(topic_a));
-    env.state
-        .apply_namespaced(batch.mutations(&active_run).unwrap())
-        .unwrap();
-    assert!(matches!(
-        inbox::receipt(&env.state, "s1", "m-same").unwrap().unwrap().delivery,
-        Delivery::Step { .. }
-    ));
-
-    // After the active turn finishes, the demoted cross-topic steer is claimed as a standalone turn.
-    assert!(matches!(
-        inbox::claim_turn(env.state.clone(), &adm_cross.record, true).unwrap(),
-        Claim::Start(_)
-    ));
+    let batch = StepBatch::select(&env.state, "s1", 1).unwrap();
+    let selected: Vec<_> = batch.rows().map(|row| row.receipt.message_id.as_str()).collect();
+    assert_eq!(selected, ["first", "second"]);
+    let run = run_ctx("active", "s1");
+    env.state.apply_namespaced(batch.mutations(&run).unwrap()).unwrap();
+    for id in selected {
+        let receipt = inbox::receipt(&env.state, "s1", id).unwrap().unwrap();
+        assert!(matches!(receipt.delivery, Delivery::Step { .. }));
+    }
+    let later = inbox::receipt(&env.state, "s1", "later").unwrap().unwrap();
+    assert_eq!((later.kind, later.delivery), (InputKind::Followup, Delivery::Pending));
 }
 
 #[tokio::test]
@@ -894,12 +853,10 @@ async fn chat_sessions_with(
     let runs = Arc::new(crate::runtime::run::RunEngine::new(store.clone()));
     harness.configure(router.clone(), tools.clone(), features, false);
     harness.restore(&context).await.unwrap();
-    let topics = crate::runtime::topic::TopicRegistry::new(store.shared_state());
-    let topic_router = crate::runtime::topic::TopicRouter::new(topics.clone(), None);
     let sessions = crate::runtime::chat_runtime::SessionRuntime::new(
         agents,
         crate::runtime::chat_runtime::SessionRuntimeDependencies {
-            harness: harness.clone(), store, context: context.clone(), topics, topic_router,
+            harness: harness.clone(), store, context: context.clone(),
             run_engine: runs.clone(), prompts, metrics: Arc::new(crate::runtime::metrics::Metrics::new()),
         },
         4,

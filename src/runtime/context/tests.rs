@@ -1090,7 +1090,6 @@ async fn a_step_input_recovered_after_its_turn_closed_stays_in_the_window() {
         sequence: 7,
         kind: InputKind::Steer,
         delivery: Delivery::Step { run_id: active.run.run_id.clone(), step: 1 },
-        topic_id: None,
     };
     let projection = Projection::new(&active.run, &receipt, &[ChatContentPart::text("LATE STEER TEXT")]);
     let (written, _) = coordinator.write_step_input(&projection).await.unwrap();
@@ -1215,10 +1214,8 @@ async fn session_compaction_restores_the_checkpoint_and_keeps_originals_searchab
 }
 
 #[tokio::test]
-async fn forking_session_preserves_topic_registry_history_and_tool_results() {
+async fn forking_session_preserves_history_and_tool_results() {
     let (_tmp, coordinator) = coordinator();
-    let topics = crate::runtime::topic::TopicRegistry::new(coordinator.runtime.shared_state());
-    coordinator.attach_topics(topics.clone());
     let features = standard_snapshot();
 
     coordinator
@@ -1227,25 +1224,13 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         .await
         .unwrap();
 
-    let topic_a = topics
-        .create_topic(
-            "src-sess",
-            "Auth refactor".into(),
-            None,
-            Some("/tmp/auth-ws".into()),
-            miumiu_contracts::topic::TopicRouteSource::ColdStart,
-        )
-        .unwrap();
-
-    // Turn 1 on Topic A with a tool call + result that would be dropped if only Fresh Tail survived.
-    let run_1 = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
-    let mut rec_1 = ConversationTurnRecord::new(
+    let run_1 = RunContext::chat("src-sess", &features);
+    let rec_1 = ConversationTurnRecord::new(
         "src-sess",
         &run_1.run_id,
         RunKind::Chat,
         "Inspect token rotation config",
     );
-    rec_1.topic_id = Some(topic_a.topic_id);
     let turn_1 = coordinator
         .begin_turn(
             run_1.clone(),
@@ -1304,18 +1289,16 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         .unwrap();
     close_completed(&turn_1).await;
 
-    // Add 7 more turns on Topic A so Turn 1 falls outside the 6-turn Fresh Tail window.
-    let mut last_a_run_id = run_1.run_id.clone();
+    let mut last_run_id = run_1.run_id.clone();
     for idx in 2..=8 {
-        let run_i = RunContext::chat("src-sess", &features).with_topic(Some(topic_a.topic_id));
-        last_a_run_id = run_i.run_id.clone();
-        let mut rec_i = ConversationTurnRecord::new(
+        let run_i = RunContext::chat("src-sess", &features);
+        last_run_id = run_i.run_id.clone();
+        let rec_i = ConversationTurnRecord::new(
             "src-sess",
             &run_i.run_id,
             RunKind::Chat,
             format!("Follow-up step {idx}"),
         );
-        rec_i.topic_id = Some(topic_a.topic_id);
         let turn_i = coordinator
             .begin_turn(
                 run_i,
@@ -1332,21 +1315,12 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         close_completed(&turn_i).await;
     }
 
-    // Fork the session up to `last_a_run_id`.
+    // Fork the session up to `last_run_id`.
     let forked = coordinator
         .runtime
-        .fork_session("src-sess", Some(&last_a_run_id), Some("Forked Auth".into()))
+        .fork_session("src-sess", Some(&last_run_id), Some("Forked Auth".into()))
         .await
         .unwrap();
-    let forked_snap = topics.list_topics(&forked.session_id).unwrap();
-    assert_eq!(forked_snap.topics.len(), 1);
-    let forked_topic = &forked_snap.topics[0];
-    assert_ne!(forked_topic.topic_id, topic_a.topic_id);
-    assert_eq!(forked_topic.title, "Auth refactor");
-    assert_eq!(forked_topic.workspace_root.as_deref(), Some("/tmp/auth-ws"));
-    assert_eq!(forked_snap.focus_topic_id, Some(forked_topic.topic_id));
-
-    // Reply-to-item lookup also resolves copied turn items in the fork.
     let forked_turns = coordinator.conversation(&forked.session_id).await.unwrap();
     assert_eq!(forked_turns.len(), 8);
     // Every copied turn is closed in the fork, with its source's status.
@@ -1363,16 +1337,8 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
         }
     }
     assert_copied_one_turn_at_a_time(&coordinator, &forked.session_id, &forked_turns).await;
-    let first_item_id = &forked_turns[0].items[0].item_id;
-    assert_eq!(
-        topics.lookup_item_topic(&forked.session_id, first_item_id).unwrap(),
-        Some(forked_topic.topic_id)
-    );
 
-    // Restoring the model window for a follow-up turn on the forked topic preserves
-    // Turn 1's instruction AND its copied tool call/result (well beyond Fresh Tail).
-    let followup_run =
-        RunContext::chat(&forked.session_id, &features).with_topic(Some(forked_topic.topic_id));
+    let followup_run = RunContext::chat(&forked.session_id, &features);
     let (restored, _) = coordinator
         .restore_turn_window_at_epoch(&followup_run)
         .await
@@ -1380,11 +1346,11 @@ async fn forking_session_preserves_topic_registry_history_and_tool_results() {
     let rendered = serde_json::to_string(&restored).unwrap();
     assert!(
         rendered.contains("Inspect token rotation config"),
-        "older pre-tail user turn must survive topic-filtered restoration after fork"
+        "original user turn must survive restoration after fork"
     );
     assert!(
         rendered.contains("ROTATION_INTERVAL_HOURS=12"),
-        "copied tool call and tool result must survive topic-filtered restoration after fork"
+        "copied tool call and tool result must survive restoration after fork"
     );
 }
 
@@ -1486,7 +1452,6 @@ async fn a_fork_copies_each_turn_whole_before_opening_the_next() {
         sequence: 7,
         kind: InputKind::Steer,
         delivery: Delivery::Step { run_id: first.run.run_id.clone(), step: 1 },
-        topic_id: None,
     };
     let projection = Projection::new(&first.run, &steer, &[ChatContentPart::text("LATE STEER TEXT")]);
     coordinator.write_step_input(&projection).await.unwrap();

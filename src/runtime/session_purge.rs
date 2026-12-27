@@ -18,7 +18,6 @@ use crate::runtime::context::ContextCoordinator;
 use crate::runtime::control_events::ControlEvents;
 use crate::runtime::run::RunEngine;
 use crate::runtime::store::RuntimeStore;
-use crate::runtime::topic::TopicRegistry;
 
 /// How long a failed sweep waits before it is tried again.
 const SWEEP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
@@ -141,24 +140,22 @@ impl SessionExpirer {
 pub(crate) struct SessionCopies {
     store: Arc<RuntimeStore>,
     ledger: AttemptLedger,
-    topics: Arc<TopicRegistry>,
 }
 
 impl SessionCopies {
-    pub(crate) fn new(store: Arc<RuntimeStore>, ledger: AttemptLedger, topics: Arc<TopicRegistry>) -> Self {
-        Self { store, ledger, topics }
+    pub(crate) fn new(store: Arc<RuntimeStore>, ledger: AttemptLedger) -> Self {
+        Self { store, ledger }
     }
 
     /// Deletes a purged session's copies: its queued inputs and the ledger's
     /// projections first (a restart would replay them into the session), then
-    /// the ledger's answers, its topics, the distiller's plan and
+    /// the ledger's answers, the distiller's plan and
     /// watermark, run records and the session record.
     /// Repeating it does nothing more.
     pub(crate) fn forget(&self, session: &str) -> anyhow::Result<()> {
         let state = self.store.state();
         crate::harness::inbox::forget_session(state, session)?;
         self.ledger.forget_session(session)?;
-        self.topics.clear_session(session)?;
         crate::memory::distill_state::forget_session(state, session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
         self.store.forget_chat_session(session)

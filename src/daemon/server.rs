@@ -1573,17 +1573,9 @@ async fn chat_handler(
             return ApiError(StatusCode::CONFLICT, json!({ "code": "idempotency_conflict", "error": error.to_string() })).into_response();
         }
     }
-    let decision = match session
-        .route_inbound_topic(&display_text, None, None)
-        .await
-    {
-        Ok(decision) => decision,
-        Err(error) => return ApiError::bad_request(error.to_string()).into_response(),
-    };
     let mut prepared = session.prepare_turn_with_attachments(display_text, canonical_parts.clone(), resolved_attachments);
     prepared.bind_request_id(request_id.clone());
     prepared.bind_harness(harness.clone());
-    prepared.bind_topic(decision.clone(), None);
     let receipt = crate::runtime::chat_requests::ChatRequestReceipt {
         schema_version: 1,
         session_id: session_id.clone(),
@@ -1594,7 +1586,7 @@ async fn chat_handler(
     };
     let receipt_only = headers.get("prefer").and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.split(',').any(|p| p.trim().eq_ignore_ascii_case("respond-async")));
-    let admitted = match inbox::enqueue_with_anchors(
+    let admitted = match inbox::enqueue(
         super::HumanMessageOrigin(()),
         &state,
         kind,
@@ -1602,8 +1594,6 @@ async fn chat_handler(
         canonical_parts,
         model_parts,
         harness,
-        Some(decision.focus_topic_id),
-        None,
     ) {
         Ok(v) => v,
         Err(error) => {
@@ -2388,7 +2378,7 @@ mod tests {
 
     /// Records a non-chat turn that already ended as one standalone record presenting it.
     async fn present_ended(runtime: &Runtime, turn: &ConversationTurnRecord) {
-        let mut run = RunContext::external(&turn.session_id, &turn.run_id, runtime.feature_snapshot()).with_topic(turn.topic_id);
+        let mut run = RunContext::external(&turn.session_id, &turn.run_id, runtime.feature_snapshot());
         run.kind = turn.run_kind;
         let outcome = crate::runtime::context::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms).unwrap();
         runtime.context.close_turn(&run, outcome, Some(turn)).await.unwrap();

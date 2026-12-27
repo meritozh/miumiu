@@ -9,7 +9,6 @@ use std::collections::HashMap;
 pub enum TaskType {
     Chat,
     General,
-    TopicRouter,
     /// The memory distiller's one call per round. Optional: without a
     /// `memory` route it runs on `general`.
     Memory,
@@ -17,11 +16,9 @@ pub enum TaskType {
 
 pub const REQUIRED_TASK_TYPES: [TaskType; 2] = [TaskType::Chat, TaskType::General];
 
-/// Routing keys of the retired `memory_dream` and `memory_lawyer` task types,
-/// deleted with the Dream/Lawyer pipeline. Setup wrote both into every
-/// config.json, so they are accepted and dropped; any other unknown routing
-/// key is still an error.
-const RETIRED_ROUTING_KEYS: [&str; 2] = ["memory_dream", "memory_lawyer"];
+/// Older configs may still carry these routes. Other unknown keys remain errors.
+pub const RETIRED_TOPIC_ROUTE: &str = "topic_router";
+const RETIRED_ROUTING_KEYS: [&str; 3] = ["memory_dream", "memory_lawyer", RETIRED_TOPIC_ROUTE];
 
 fn deserialize_routing<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -114,8 +111,7 @@ pub struct LlmConfig {
     /// Providers to hide regardless of catalog content.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_providers: Vec<ProviderId>,
-    /// Provider boundary for background requests that carry conversation
-    /// content: topic routing and memory distillation.
+    /// Provider boundary for memory distillation over conversation content.
     ///
     /// The chat route's primary provider is trusted implicitly because it
     /// already receives the conversation. Any other provider a background

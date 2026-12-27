@@ -621,24 +621,10 @@ impl ContextCoordinator {
         );
 
         let fork_tag = &ulid::Ulid::generate().to_string()[..12];
-        let topics_reg = self
-            .topics()
-            .cloned()
-            .unwrap_or_else(|| crate::runtime::topic::TopicRegistry::new(self.runtime.shared_state()));
-        let topic_plan = topics_reg.fork_session_topics(
-            source_session,
-            target_session,
-            slice,
-            up_to_run_id.is_none(),
-        )?;
         let run_map: HashMap<String, String> = slice
             .iter()
             .enumerate()
             .map(|(i, t)| (t.run_id.clone(), format!("fork-{fork_tag}-{i}")))
-            .collect();
-        let run_topic_map: HashMap<String, Option<miumiu_core::TopicId>> = slice
-            .iter()
-            .map(|t| (t.run_id.clone(), topic_plan.map_topic(t.topic_id)))
             .collect();
         let source_by_run: HashMap<&str, &ConversationTurnRecord> =
             slice.iter().map(|t| (t.run_id.as_str(), *t)).collect();
@@ -656,14 +642,6 @@ impl ContextCoordinator {
             for header in records {
                 let Some(history) = &header.history else { continue };
                 let new_run = run_map[old_run].clone();
-                let header_old_topic = history
-                    .topic_id
-                    .as_deref()
-                    .and_then(|raw| raw.parse::<miumiu_core::TopicId>().ok());
-                let forked_topic_id = header_old_topic
-                    .and_then(|old| topic_plan.map_topic(Some(old)))
-                    .or_else(|| run_topic_map.get(old_run).copied().flatten())
-                    .or(topic_plan.fallback_topic_id);
                 let mut payload = match self.event_value(header).await {
                     Ok(Some(value)) => value,
                     Ok(None) => match &history.kind {
@@ -693,7 +671,6 @@ impl ContextCoordinator {
                         if let Ok(mut user) = serde_json::from_value::<UserHistory>(payload.clone()) {
                             user.turn.session_id = target_session.to_owned();
                             user.turn.run_id = new_run.clone();
-                            user.turn.topic_id = forked_topic_id;
                             payload = serde_json::to_value(user)?;
                         }
                         HistoryKind::UserMessage
@@ -703,7 +680,6 @@ impl ContextCoordinator {
                             if let Ok(mut turn) = serde_json::from_value::<ConversationTurnRecord>(p) {
                                 turn.session_id = target_session.to_owned();
                                 turn.run_id = new_run.clone();
-                                turn.topic_id = forked_topic_id;
                                 turn.items.iter_mut().for_each(|i| i.source = None);
                                 payload = serde_json::json!({ "presentation": turn });
                             }
@@ -713,7 +689,6 @@ impl ContextCoordinator {
                             {
                                 proj.run.session_id = target_session.to_owned();
                                 proj.run.run_id = new_run.clone();
-                                proj.run.topic_id = forked_topic_id;
                                 proj.input.session_id = target_session.to_owned();
                                 payload = serde_json::json!({ "step_input": proj });
                             }
@@ -764,8 +739,7 @@ impl ContextCoordinator {
                     HistoryKind::AssistantMessage => HistoryKind::AssistantMessage,
                 };
 
-                let mut run_ctx = RunContext::chat(target_session, &crate::features::FeatureSnapshot::default())
-                    .with_topic(forked_topic_id);
+                let mut run_ctx = RunContext::chat(target_session, &crate::features::FeatureSnapshot::default());
                 run_ctx.run_id = new_run;
                 run_ctx.kind = source_turn.run_kind;
                 run_ctx.parent_run_id = header
@@ -799,14 +773,7 @@ impl ContextCoordinator {
                 self.close_turn(run, outcome, None).await?;
             }
         }
-        let forked_turns = self.conversation(target_session).await?;
-        for turn in &forked_turns {
-            if let Some(tid) = turn.topic_id {
-                let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
-                topics_reg.bind_items(target_session, &item_ids, tid)?;
-            }
-        }
-        Ok(forked_turns)
+        self.conversation(target_session).await
     }
 
     /// The records a fork copies, grouped by the visible turn whose run wrote

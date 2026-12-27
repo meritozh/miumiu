@@ -797,11 +797,6 @@ impl SessionRuntime {
             ConversationStatus::Running | ConversationStatus::Interrupted => unreachable!(),
         };
         crate::runtime::conversation::finish_turn(&mut turn, status, completed_at_ts, terminal_error.clone());
-        if let Some(topic_id) = turn.topic_id.or(durable_run.topic_id) {
-            turn.topic_id = Some(topic_id);
-            let item_ids: Vec<String> = turn.items.iter().map(|i| i.item_id.clone()).collect();
-            let _ = self.topics.bind_items(&session.session_id, &item_ids, topic_id);
-        }
         let outcome = crate::runtime::context::turn_outcome(
             status,
             terminal_error.as_deref(),

@@ -19,6 +19,5 @@ pub mod run;
 mod secret;
 pub mod session;
 pub mod tool;
-pub mod topic;
 pub mod working_context;
 pub mod workspace;

@@ -368,8 +368,8 @@ fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call) -> String {
 /// What a request is about across the session, so the owner's acceptance
 /// for the session matches the same request again: the agent, the kind, the
 /// workspace it runs in, the paths, the input and the title, but neither the
-/// session nor the call. The workspace keeps one topic's consent from
-/// covering the same command in another topic's workspace (§3.3). A request
+/// session nor the call. Consent in one workspace does not cover the
+/// same command in a different workspace (§3.3). A request
 /// that does not say what it acts on is about itself alone, by the attempt
 /// and the id the host gave the request (`request`), never by the agent's
 /// id for the call, which a later turn of the session may reuse: the

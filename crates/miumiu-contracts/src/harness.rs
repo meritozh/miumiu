@@ -106,7 +106,7 @@ impl HarnessSelection {
     }
 }
 
-/// A session's own harness settings; a topic follows its session.
+/// A session's own harness settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionHarness {
