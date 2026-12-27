@@ -33,6 +33,7 @@ impl ResponsesToolDefinition {
         mut parameters: Value,
     ) -> Self {
         normalize_object_schema(&mut parameters);
+        parameters.sort_all_objects();
         let strict = is_strict_schema(&parameters);
         Self {
             name: name.into(),

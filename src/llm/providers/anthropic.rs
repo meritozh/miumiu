@@ -171,6 +171,9 @@ impl AnthropicModel {
                     })
                 })
                 .collect();
+            for tool in &mut tools {
+                tool["input_schema"].sort_all_objects();
+            }
             if let Some(last) = tools.last_mut() {
                 last["cache_control"] = json!({ "type": "ephemeral" });
             }

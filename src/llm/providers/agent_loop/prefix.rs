@@ -172,3 +172,31 @@ fn cache_scope_tracks_session_and_profile_across_runs() {
     p.run_context = Some(run("second"));
     assert_ne!(p.cache_scope().unwrap(), Some(first));
 }
+
+#[tokio::test]
+async fn nested_schema_key_order_cannot_change_the_wire_head() {
+    let mut request = record(&mut fastrand::Rng::with_seed(42), false)
+        .await
+        .remove(0);
+    let openai = OpenAiResponsesModel::openai(None, "test".into(), "mock".into(), None).unwrap();
+    let claude = AnthropicModel::new(None, "test".into(), "mock".into(), None).unwrap();
+    let render = |request: &ModelRequest| {
+        [
+            openai.build_body(request, true).unwrap(),
+            claude.build_body(request, true).unwrap(),
+        ]
+        .map(|body| serde_json::to_vec(&body).unwrap())
+    };
+    request.tools[0].parameters = json!({
+        "type":"object", "properties":{"x":{"anyOf":[{"type":"string","enum":["b","a"]}]}}
+    });
+    let first = render(&request);
+    request.tools[0].parameters = json!({
+        "properties":{"x":{"anyOf":[{"enum":["b","a"],"type":"string"}]}}, "type":"object"
+    });
+    assert_eq!(first, render(&request));
+    request.tools[0].parameters["properties"]["x"]["anyOf"][0]["enum"] = json!(["a", "b"]);
+    for (before, after) in first.iter().zip(render(&request)) {
+        assert_ne!(before, &after, "array order is significant");
+    }
+}
