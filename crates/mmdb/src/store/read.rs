@@ -38,6 +38,12 @@ impl ReadView {
         .map(Option::flatten)
     }
 
+    /// The visibility boundary and last sequence in this snapshot. A watch
+    /// can seek directly to a bounded tail without restoring the actor.
+    pub fn session_tip(&self, id: SessionId) -> Result<Option<(HeadRecord, Seq)>> {
+        Ok(self.row(id)?.map(|row| (row.head, row.state.seq)))
+    }
+
     /// Resolve and verify the frozen content, including canonical tool bytes.
     pub fn head(&self, id: SessionId) -> Result<Option<SessionHead>> {
         let Some(session) = self.row(id)? else {

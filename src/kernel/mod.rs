@@ -1,2 +1,154 @@
 //! Session-tree execution on the single MMDB commit line.
+mod committer;
 pub mod ports;
+mod store;
+mod supervisor;
+mod watch;
+
+use committer::Committer;
+use miumiu_core::{
+    decide::{ChangeSet, Rejection},
+    permission::{exposes, EffectiveMode},
+    session::{AgentRef, HeadError, Model, Seq, SessionHead, SessionId, SessionKind, SessionSpec},
+    FeatureSnapshot,
+};
+use mmdb::{store_format::StoreEraId, StoreError};
+use ports::{Store, ToolHost};
+use std::{path::PathBuf, sync::Arc, thread};
+use store::Reader;
+use supervisor::Supervisor;
+use tokio_util::sync::DropGuard;
+use uuid::Uuid;
+pub use watch::{Page, Watch};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("kernel stopped, reopen the store before continuing")]
+    Stopped,
+    #[error("unknown or retired session")]
+    NotFound,
+    #[error(transparent)]
+    Rejected(#[from] Rejection),
+    #[error(transparent)]
+    Head(#[from] HeadError),
+    #[error("store failed, reopen and check durable receipts: {0}")]
+    Store(#[from] StoreError),
+    #[error("kernel worker failed: {0}")]
+    Worker(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Host(#[from] anyhow::Error),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// Trusted host inputs, including the resolved workspace and authorization
+/// ceiling. Child and fork lineage may only be chosen inside the kernel.
+pub struct OpenSession {
+    pub agent: AgentRef,
+    pub project: Option<String>,
+    pub cwd: PathBuf,
+    pub mode: EffectiveMode,
+    pub features: FeatureSnapshot,
+    pub model: Model,
+    pub system: String,
+    pub owner_card: Option<String>,
+}
+
+pub struct Kernel {
+    _guard: DropGuard,
+    supervisor: Supervisor,
+    reader: Reader,
+    writer: Committer,
+    thread: thread::JoinHandle<()>,
+    era: StoreEraId,
+    tools: Arc<dyn ToolHost>,
+}
+
+impl Kernel {
+    /// Take exclusive ownership. No caller shares the MMDB write handle.
+    pub fn start(store: impl Store + 'static, tools: Arc<dyn ToolHost>) -> Result<Self> {
+        let store: Arc<dyn Store> = Arc::new(store);
+        let era = store.snapshot().era().clone();
+        let supervisor = Supervisor::default();
+        let reader = Reader {
+            store: Arc::downgrade(&store),
+            supervisor: supervisor.clone(),
+        };
+        let (writer, thread) = Committer::start(store, &supervisor)?;
+        Ok(Self {
+            _guard: supervisor.root.clone().drop_guard(),
+            supervisor,
+            reader,
+            writer,
+            thread,
+            era,
+            tools,
+        })
+    }
+
+    pub async fn open(&self, open: OpenSession) -> Result<SessionId> {
+        self.supervisor.running()?;
+        let id = SessionId(Uuid::now_v7());
+        let spec = SessionSpec {
+            id,
+            session_root: id,
+            kind: SessionKind::Chat,
+            agent: open.agent,
+            project: open.project,
+            cwd: open.cwd,
+            mode_ceiling: open.mode,
+            features: open.features,
+            model: open.model,
+            forked_from: None,
+            epoch: 1,
+            visible_from: 1,
+        };
+        let tools = match spec.agent {
+            AgentRef::Builtin { .. } => self
+                .tools
+                .snapshot(&spec)?
+                .into_iter()
+                .filter(|t| exposes(&t.effect, &spec.mode_ceiling))
+                .map(|t| t.definition)
+                .collect(),
+            AgentRef::External { .. } => Vec::new(),
+        };
+        let head = SessionHead::freeze(spec, open.system, tools, open.owner_card)?;
+        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
+        Ok(id)
+    }
+
+    pub fn watch(&self, session: SessionId, from: Option<Seq>) -> Watch {
+        Watch {
+            session,
+            after: from,
+            reader: self.reader.clone(),
+            published: self.writer.published.clone(),
+        }
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.supervisor.shutdown().await;
+        drop(self.writer);
+        tokio::task::spawn_blocking(move || self.thread.join())
+            .await?
+            .map_err(|_| anyhow::anyhow!("committer panicked"))?;
+        Ok(())
+    }
+
+    /// Explicit recovery boundary after an ambiguous write. Old subscriptions
+    /// cannot cross the lease. The next read consults the reopened database.
+    pub async fn reopen(self, root: PathBuf) -> Result<Self> {
+        let era = self.era.clone();
+        let tools = self.tools.clone();
+        self.shutdown().await?;
+        let store = tokio::task::spawn_blocking(move || mmdb::Store::open(root)).await??;
+        if store.snapshot().era() != &era {
+            return Err(StoreError::Corrupt("store era changed on reopen").into());
+        }
+        Self::start(store, tools)
+    }
+}
+
+#[cfg(test)]
+mod tests;
