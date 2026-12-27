@@ -6,6 +6,9 @@ license = "Apache-2.0"
 authors = ["mmdb contributors"]
 
 [dependencies]
+miumiu-core = { path = "../miumiu-core" }
+getrandom = "0.4"
+uuid = "1"
 ulid.workspace = true
 serde.workspace = true
 serde_json.workspace = true
