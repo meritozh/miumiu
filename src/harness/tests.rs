@@ -4275,6 +4275,50 @@ async fn delegate_reports_routing_refusals_without_running_the_child() {
     }
 }
 
+/// A failed child can already have written. Its ledger distinguishes the
+/// two cases even though both return a known failure to the parent.
+#[tokio::test]
+async fn delegate_keeps_the_effects_of_a_failed_child() {
+    use crate::llm::providers::mock::{MockModel, MockStreamEvent};
+    use serde_json::json;
+
+    for wrote in [false, true] {
+        let finish = MockStreamEvent::final_response_with_default_usage;
+        let mut turns = vec![vec![
+            MockStreamEvent::tool_call("delegate-call", "delegate", json!({"task": "take a note"})),
+            finish(),
+        ]];
+        if wrote {
+            let write = json!({"path": "half.txt", "content": "half done"});
+            turns.push(vec![MockStreamEvent::tool_call("write-note", "write", write), finish()]);
+        }
+        turns.push(vec![finish()]); // The child fails without an answer.
+        turns.push(vec![MockStreamEvent::text("child failed"), finish()]);
+        let model = MockModel::from_stream_turns(turns);
+        let f = chat_sessions(Arc::new(model.clone())).await;
+        let _delegate = register_delegate(&f);
+        let (parent, ended) = ask_in(&f, "failed-child", "delegate this", HarnessSelection::default()).await;
+        ended.unwrap();
+
+        let returned = last_tool_result(model.requests().last().unwrap());
+        let result = &returned["result"];
+        assert_eq!(result["status"], "failed", "{returned}");
+        let ledger = f.harness.ledger();
+        let child = ledger.current(result["childRunId"].as_str().unwrap()).unwrap().unwrap();
+        assert_eq!((child.phase, child.completed_effects), (AttemptPhase::Failed, u64::from(wrote)));
+        let path = f._dir.path().join("workspace/half.txt");
+        if wrote {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "half done");
+        } else {
+            assert!(!path.exists());
+        }
+        let parent = ledger.current(&parent).unwrap().unwrap();
+        assert_eq!(parent.phase, AttemptPhase::Settled);
+        assert!(parent.pending_actions.is_empty());
+        assert!(ledger.awaiting_reconciliation().unwrap().is_empty());
+    }
+}
+
 /// A chat turn's `delegate` makes a child call for its tool call: the child
 /// runs in plan as its parent does, its task sourced from the parent's
 /// record of the call, its own tool calls checked against that record, and
