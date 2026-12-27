@@ -34,7 +34,6 @@ impl AttemptRecord {
             && self.pending_actions.is_empty()
             && previous.parent_run_id.is_none()
             && previous.session_id == req.run.session_id
-            && previous.topic_id == req.run.topic_id
             && previous.profile_id == req.run.profile_id
             && previous.profile_revision == req.run.profile_revision
             && previous.feature_digest == req.run.feature_digest

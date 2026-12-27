@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{FeatureSnapshot, TopicId};
+use crate::FeatureSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,8 +25,6 @@ pub enum RunPhase {
 pub struct RunContext {
     pub run_id: String,
     pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<TopicId>,
     pub parent_run_id: Option<String>,
     pub step_id: u64,
     pub profile_id: String,
@@ -40,7 +38,6 @@ impl RunContext {
     fn build(
         run_id: String,
         session_id: String,
-        topic_id: Option<TopicId>,
         parent_run_id: Option<String>,
         kind: RunKind,
         features: &FeatureSnapshot,
@@ -48,7 +45,6 @@ impl RunContext {
         Self {
             run_id,
             session_id,
-            topic_id,
             parent_run_id,
             step_id: 0,
             profile_id: features.profile_id.clone(),
@@ -63,7 +59,6 @@ impl RunContext {
         Self::build(
             uuid::Uuid::new_v4().to_string(),
             session_id.into(),
-            None,
             None,
             kind,
             features,
@@ -83,7 +78,6 @@ impl RunContext {
             run_id.into(),
             session_id.into(),
             None,
-            None,
             RunKind::Task,
             features,
         )
@@ -93,14 +87,13 @@ impl RunContext {
         Self::build(
             uuid::Uuid::new_v4().to_string(),
             self.session_id.clone(),
-            self.topic_id,
             Some(self.run_id.clone()),
             kind,
             features,
         )
     }
 
-    /// A subagent runs under its caller in a separate session with no topic.
+    /// A subagent runs under its caller in a separate session.
     pub fn in_child_session(
         &self,
         session_id: impl Into<String>,
@@ -110,17 +103,10 @@ impl RunContext {
         Self::build(
             run_id.into(),
             session_id.into(),
-            None,
             Some(self.run_id.clone()),
             RunKind::Subagent,
             features,
         )
-    }
-
-    pub fn with_topic(&self, topic_id: Option<TopicId>) -> Self {
-        let mut context = self.clone();
-        context.topic_id = topic_id;
-        context
     }
 
     pub fn with_step(&self, step_id: u64) -> Self {
@@ -139,13 +125,11 @@ mod tests {
     fn child_run_carries_an_attenuated_feature_identity() {
         let parent_features = FeatureSnapshot::default();
         let child_features = parent_features.attenuate("child", &[]).unwrap();
-        let topic_id = TopicId::new();
-        let parent = RunContext::chat("session-1", &parent_features).with_topic(Some(topic_id));
+        let parent = RunContext::chat("session-1", &parent_features);
         let child = parent.child(RunKind::Subagent, &child_features);
 
         assert_eq!(child.parent_run_id.as_deref(), Some(parent.run_id.as_str()));
         assert_eq!(child.session_id, parent.session_id);
-        assert_eq!(child.topic_id, Some(topic_id));
         assert_eq!(child.profile_id, "child");
         assert_eq!(child.feature_digest, child_features.digest);
     }

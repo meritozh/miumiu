@@ -230,7 +230,7 @@ fn schema_strict_parity_for_the_read_commands_and_envelope_validation() {
     let record = json!({"era":"01M225C4A9MSCM96VQ3ZN38QN6","owner":"local-user","kind":"history","id":"01M225C64H2AD6P9Z5ZMD9YJ09"});
     let pin = json!({"record":record,"revision":1});
     let native = vec![
-        json!({"command":"search_history","query":{"text":"detail","session":null,"topic_id":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
+        json!({"command":"search_history","query":{"text":"detail","session":null,"cursor":null,"max_events":100,"max_bytes":65536,"limit":10}}),
         json!({"command":"history","session":"research","after":0,"limit":10}),
         json!({"command":"inspect","pin":pin}),
         json!({"command":"read","pin":pin,"offset":0,"limit":65536}),
@@ -239,6 +239,11 @@ fn schema_strict_parity_for_the_read_commands_and_envelope_validation() {
     let strict = crate::llm::providers::openai_responses::ResponsesToolDefinition::function("context", "", schema.clone());
     assert_eq!(strict.parameters, schema);
     let validator = jsonschema::validator_for(&strict.parameters).unwrap();
+    // A discarded filter must not silently broaden the search, including for native callers.
+    let mut unsupported = native[0].clone();
+    unsupported["query"]["unsupported_filter"] = json!("value");
+    assert!(super::tool::normalize(&json!({"request": unsupported})).is_err());
+    assert!(serde_json::from_value::<super::tool::Command>(unsupported).is_err());
     for expected in native {
         assert!(!validator.is_valid(&json!({"request":{"command":expected["command"]}})));
         let envelope = json!({"request":expected});
@@ -402,7 +407,7 @@ async fn startup_rebuilds_tool_receipts_and_interrupted_dispatch_never_reexecute
     coordinator.database.context(coordinator.access(Some(&deep_fork), Actor::System)).unwrap().append_history(
         OperationId::new(),
         HistoryInput {
-            sources: Vec::new(), session: "deep-fork-source".into(), topic_id: None, event_id: "copied:unknown".into(),
+            sources: Vec::new(), session: "deep-fork-source".into(), event_id: "copied:unknown".into(),
             scope: Scope::Personal, kind: HistoryKind::ToolResult { call_id: "copied".into(), outcome: ToolOutcome::EffectUnknown },
             turn: TurnMark::Continue, media_type: "application/json".into(), occurred_at_ms: 1, expected_sequence: None,
         },
@@ -650,7 +655,7 @@ async fn lagged_subscriber_frozen_image_non_json_and_presentation_purge() {
     let expected = serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap();
     let sys = coordinator.database.context(coordinator.access(None, Actor::System)).unwrap();
     let raw = sys.append_history(OperationId::new(), HistoryInput {
-        sources: vec![], session: "lagged".into(), topic_id: None, event_id: "raw-notice".into(), scope: Scope::Personal,
+        sources: vec![], session: "lagged".into(), event_id: "raw-notice".into(), scope: Scope::Personal,
         kind: HistoryKind::Notice, turn: TurnMark::once(TurnKind::Notice), media_type: "text/plain".into(), occurred_at_ms: 1, expected_sequence: None,
     }, br#"{"session_clear":true}"#.as_slice()).unwrap();
     assert_eq!(serde_json::to_value(coordinator.restore_window("lagged").await.unwrap()).unwrap(), expected);
@@ -903,7 +908,7 @@ async fn working_context_revisions_ring_redaction_and_dispatch_telemetry() {
     let ctx = coordinator.database.context(access.clone()).unwrap();
     for i in 1..=12 {
         let r = ctx.append_history(OperationId::new(), HistoryInput {
-            sources: vec![], session: "wc-session".into(), topic_id: None, event_id: format!("ev-{i}"),
+            sources: vec![], session: "wc-session".into(), event_id: format!("ev-{i}"),
             scope: Scope::Personal, kind: HistoryKind::Notice, turn: TurnMark::Continue, media_type: "text/plain".into(),
             occurred_at_ms: i, expected_sequence: None,
         }, b"PRIVATE PAYLOAD".as_slice()).unwrap();
@@ -1199,7 +1204,6 @@ async fn session_compaction_restores_the_checkpoint_and_keeps_originals_searchab
         .search_history(HistoryQuery {
             text: "blue-green swap".into(),
             session: Some("migration".into()),
-            topic_id: None,
             cursor: None,
             max_events: 50,
             max_bytes: 256 * 1024,

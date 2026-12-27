@@ -79,8 +79,7 @@ fn push_tool_pair(
 fn record_writer(header: &RecordHeader) -> RunContext {
     let session = header.history.as_ref().map_or("", |h| h.session.as_str());
     let run_id = header.provenance.run.as_deref().unwrap_or_default();
-    let mut run = RunContext::external(session, run_id, &crate::features::FeatureSnapshot::default())
-        .with_topic(header.topic_id().and_then(|raw| raw.parse::<miumiu_core::TopicId>().ok()));
+    let mut run = RunContext::external(session, run_id, &crate::features::FeatureSnapshot::default());
     run.parent_run_id = header.provenance.parent_run.clone();
     run.profile_id = header.provenance.agent.clone().unwrap_or_default();
     run
@@ -552,8 +551,7 @@ impl ContextCoordinator {
             &turn.session_id,
             &turn.run_id,
             &crate::features::FeatureSnapshot::default(),
-        )
-        .with_topic(turn.topic_id);
+        );
         let outcome = super::turn_outcome(turn.status, turn.error.as_deref(), None, turn.elapsed_ms)?;
         let receipt = self
             .append_marked(

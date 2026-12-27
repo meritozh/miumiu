@@ -62,7 +62,7 @@ pub(super) fn input_schema() -> Value {
     let definitions = json!({
         "RecordPin": record_pin_schema(),
         "HistoryQuery": object([
-            ("text", text.clone()), ("session", nullable(text.clone())), ("topic_id", nullable(text.clone())), ("cursor", nullable(object(history_cursor_fields))),
+            ("text", text.clone()), ("session", nullable(text.clone())), ("cursor", nullable(object(history_cursor_fields))),
             ("max_events", integer(1,4096)), ("max_bytes", integer(1,16*1024*1024)), ("limit", integer(1,100)),
         ]),
     });

@@ -30,8 +30,6 @@ pub struct RunRecord {
     pub schema_version: u32,
     pub run_id: String,
     pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<miumiu_core::TopicId>,
     pub parent_run_id: Option<String>,
     pub kind: RunKind,
     pub profile_id: String,
@@ -53,7 +51,6 @@ impl RunRecord {
         miumiu_core::RunContext {
             run_id: self.run_id.clone(),
             session_id: self.session_id.clone(),
-            topic_id: self.topic_id,
             parent_run_id: self.parent_run_id.clone(),
             step_id: 0,
             profile_id: self.profile_id.clone(),

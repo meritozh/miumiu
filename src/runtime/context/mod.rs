@@ -241,7 +241,6 @@ impl ContextCoordinator {
         let access = self.access(Some(run), Actor::System);
         let operation = operation_id(&event_id);
         let session = run.session_id.clone();
-        let topic_id = run.topic_id.map(|id| id.to_string());
         let bytes = serde_json::to_vec(&payload)?;
         let database = self.database.clone();
         let (receipt, occurred_at_ms) = self
@@ -259,7 +258,6 @@ impl ContextCoordinator {
                 let input = HistoryInput {
                     sources,
                     session,
-                    topic_id,
                     event_id,
                     scope: Scope::Personal,
                     kind,

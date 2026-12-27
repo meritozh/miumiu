@@ -115,7 +115,6 @@ fn write_call_result(
     let Some(HistoryEntry {
         kind: HistoryKind::ToolCall { call_id, tool_name, .. },
         session,
-        topic_id,
         ..
     }) = &call.history
     else {
@@ -132,7 +131,6 @@ fn write_call_result(
     let record = |event_id: &str| HistoryInput {
         sources: Vec::new(),
         session: session.clone(),
-        topic_id: topic_id.clone(),
         event_id: event_id.to_owned(),
         scope: call.scope.clone(),
         kind: HistoryKind::ToolResult { call_id: call_id.clone(), outcome: super::recovery::history_outcome(outcome) },
@@ -217,7 +215,6 @@ impl ContextCoordinator {
         let input = HistoryInput {
             sources: Vec::new(),
             session: run.session_id.clone(),
-            topic_id: run.topic_id.map(|id| id.to_string()),
             event_id,
             scope: Scope::Personal,
             kind: HistoryKind::Notice,

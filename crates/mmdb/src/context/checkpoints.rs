@@ -66,9 +66,6 @@ impl ContextStore<'_> {
     ) -> ContextResult<WriteReceipt> {
         validate_name(&input.session, "checkpoint session")?;
         validate_name(&input.run, "checkpoint run")?;
-        if let CheckpointScope::Topic { topic_id } = &input.scope {
-            validate_name(topic_id, "checkpoint topic")?;
-        }
         if self
             .access
             .session
@@ -175,21 +172,6 @@ impl ContextStore<'_> {
         self.latest_checkpoint_for(session, CheckpointScope::Run, run)
     }
 
-    pub fn latest_topic_checkpoint(
-        &self,
-        session: &str,
-        topic_id: &str,
-    ) -> ContextResult<Option<RecordHeader>> {
-        validate_name(topic_id, "topic")?;
-        self.latest_checkpoint_for(
-            session,
-            CheckpointScope::Topic {
-                topic_id: topic_id.to_string(),
-            },
-            "",
-        )
-    }
-
     fn latest_checkpoint_for(
         &self,
         session: &str,
@@ -215,10 +197,6 @@ fn checkpoint_key(owner: &str, session: &str, scope: &CheckpointScope, run: &str
         CheckpointScope::Run => {
             key.push(1);
             segment(&mut key, run.as_bytes());
-        }
-        CheckpointScope::Topic { topic_id } => {
-            key.push(2);
-            segment(&mut key, topic_id.as_bytes());
         }
     }
     key

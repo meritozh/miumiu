@@ -1102,7 +1102,7 @@ mod tests {
         store.append_history(
             OperationId::new(),
             HistoryInput {
-                sources: Vec::new(), session: "cli-source".into(), topic_id: None, event_id: "cli-original".into(),
+                sources: Vec::new(), session: "cli-source".into(), event_id: "cli-original".into(),
                 scope: Scope::Personal, kind: HistoryKind::Notice, turn: mmdb::context::TurnMark::once(mmdb::context::TurnKind::Notice), media_type: "text/plain".into(),
                 occurred_at_ms: 1, expected_sequence: None,
             },

@@ -181,12 +181,6 @@ impl ContextCoordinator {
         }
         if let Some(p) = value.as_ref().and_then(|v| v.get("presentation")) {
             let mut turn: ConversationTurnRecord = serde_json::from_value(p.clone())?;
-            if turn.topic_id.is_none() {
-                turn.topic_id = history
-                    .topic_id
-                    .as_deref()
-                    .and_then(|raw| raw.parse().ok());
-            }
             for i in &mut turn.items {
                 if i.source.is_none() {
                     i.source = Some(h.pin.clone());
@@ -209,12 +203,6 @@ impl ContextCoordinator {
                     h.temporal.observed_at_ms.max(0) as u64,
                 )
             };
-            if turn.topic_id.is_none() {
-                turn.topic_id = history
-                    .topic_id
-                    .as_deref()
-                    .and_then(|raw| raw.parse().ok());
-            }
             if let Some(item) = turn.items.first_mut() {
                 item.source = Some(h.pin.clone());
             }

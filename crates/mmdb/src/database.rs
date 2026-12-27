@@ -241,7 +241,6 @@ mod tests {
             let input = HistoryInput {
                 sources: Vec::new(),
                 session: "session".into(),
-                topic_id: None,
                 event_id: "metadata".into(),
                 scope: Scope::Personal,
                 kind: HistoryKind::UserMessage,

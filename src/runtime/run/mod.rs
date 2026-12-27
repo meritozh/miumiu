@@ -402,7 +402,6 @@ fn initial_record(context: &RunContext) -> RunRecord {
         schema_version: RUN_SCHEMA_VERSION,
         run_id: context.run_id.clone(),
         session_id: context.session_id.clone(),
-        topic_id: context.topic_id,
         parent_run_id: context.parent_run_id.clone(),
         kind: context.kind,
         profile_id: context.profile_id.clone(),

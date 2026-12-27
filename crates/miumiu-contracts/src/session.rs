@@ -150,10 +150,6 @@ pub struct ConversationTurnRecord {
     pub schema_version: u32,
     pub session_id: String,
     pub run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic_id: Option<miumiu_core::TopicId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to_item_id: Option<String>,
     pub run_kind: RunKind,
     pub status: ConversationStatus,
     pub disposition: ConversationDisposition,
@@ -194,8 +190,6 @@ impl ConversationTurnRecord {
             schema_version: CONVERSATION_SCHEMA_VERSION,
             session_id,
             run_id: run_id.clone(),
-            topic_id: None,
-            reply_to_item_id: None,
             run_kind,
             status: ConversationStatus::Running,
             disposition: ConversationDisposition::Visible,
