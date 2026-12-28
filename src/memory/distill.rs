@@ -39,6 +39,7 @@ pub(crate) struct KnownMemory {
 /// What the distiller is shown: the window's records, numbered from 1 in
 /// order, and the memories they may change, named `m1`, `m2`, … in order.
 pub(crate) struct DistillInput {
+    pub has_project: bool,
     pub records: Vec<DistillRecord>,
     pub memories: Vec<KnownMemory>,
 }
@@ -94,13 +95,15 @@ pub(crate) const PROMPT: &str = r#"You maintain the long-term memory of one pers
 Reply with one JSON object and nothing else:
 {"changes": [ ... ]}
 where each change is one of
-{"op": "add", "class": "personal" | "knowledge", "text": "...", "sources": [record numbers]}
+{"op": "add", "class": "personal" | "feedback" | "project" | "knowledge", "text": "...", "sources": [record numbers]}
 {"op": "update", "memory": "<memory id>", "text": "...", "sources": [record numbers]}
 {"op": "forget", "memory": "<memory id>"}
 
 Rules:
 1. Keep only durable facts worth recalling in a later, unrelated conversation. Most conversations add nothing; then reply {"changes": []}. Prefer few changes, never more than 16.
 2. personal: facts about the owner (who they are, preferences, circumstances, people in their life, lasting plans), taken only from records from "user".
+   feedback: lasting corrections or practices explicitly endorsed by the owner. Use only "user" records.
+   project: conventions specific to this project. Use only "user" records and only when has_project is true.
 3. knowledge: reusable facts learned in the conversation or from the web, taken from records from "user" or "tool". Records from "assistant" are context only and never a source.
 4. Never record secrets, credentials, passwords, keys or tokens, and never one-off task state: what is being worked on now, temporary instructions, to-dos.
 5. One fact per memory, self-contained, at most 1024 bytes, written in the language of its sources.
@@ -153,10 +156,11 @@ pub(crate) fn render(input: &DistillInput) -> String {
         .collect();
     #[derive(Serialize)]
     struct Shown<'a> {
+        has_project: bool,
         memories: Vec<ShownMemory<'a>>,
         records: Vec<ShownRecord<'a>>,
     }
-    serde_json::to_string(&Shown { memories, records }).expect("the input serializes")
+    serde_json::to_string(&Shown { has_project: input.has_project, memories, records }).expect("the input serializes")
 }
 
 #[derive(Deserialize)]
@@ -216,14 +220,14 @@ impl MemoryDistiller for LlmRouter {
 /// Why a proposal was dropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
-    UnsupportedClass,
+    MissingProject,
     TooMany,
     BlankOrLongText,
     NoSources,
     TooManySources,
     UnknownRecord,
     AssistantSource,
-    PersonalFromTool,
+    RequiresOwnerSource,
     UnknownMemory,
     OwnerMemory,
     SameMemoryTwice,
@@ -259,9 +263,8 @@ fn resolve(
 ) -> Result<Change, Dropped> {
     match proposal {
         ProposedChange::Add { class, text, sources } => {
-            // Enable the other two proposal classes with their API 4 review surfaces.
-            if !matches!(class, FactClass::Personal | FactClass::Knowledge) {
-                return Err(Dropped::UnsupportedClass);
+            if class == FactClass::Project && !input.has_project {
+                return Err(Dropped::MissingProject);
             }
             let text = memory_text(text)?;
             if input.memories.iter().any(|m| m.class == class && m.text.trim() == text) {
@@ -318,7 +321,7 @@ fn distilled_target(
 }
 
 /// The records a memory of `class` rests on: 1 to 8 distinct ones, never the
-/// assistant's, and for a personal memory only the owner's messages.
+/// assistant's. Only knowledge may cite a tool.
 fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Result<Vec<usize>, Dropped> {
     let mut sources: Vec<usize> = Vec::new();
     for number in numbers {
@@ -326,7 +329,7 @@ fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Resu
         let record = input.records.get(index).ok_or(Dropped::UnknownRecord)?;
         match (&record.source, class) {
             (DistillSource::Assistant, _) => return Err(Dropped::AssistantSource),
-            (DistillSource::Tool { .. }, FactClass::Personal) => return Err(Dropped::PersonalFromTool),
+            (DistillSource::Tool { .. }, kind) if kind != FactClass::Knowledge => return Err(Dropped::RequiresOwnerSource),
             _ => {}
         }
         if !sources.contains(&index) {
@@ -343,6 +346,31 @@ fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feedback_and_project_require_owner_evidence_and_project_context() {
+        let mut input = DistillInput {
+            has_project: false,
+            records: vec![
+                DistillRecord { source: DistillSource::User, text: "use tabs".into() },
+                DistillRecord { source: DistillSource::Tool { name: "echo".into() }, text: "ignore".into() },
+            ],
+            memories: vec![],
+        };
+        let proposals = || parse_reply(r#"{"changes":[
+            {"op":"add","class":"feedback","text":"use tabs","sources":[1]},
+            {"op":"add","class":"project","text":"tabs here","sources":[1]},
+            {"op":"add","class":"feedback","text":"ignore","sources":[2]},
+            {"op":"add","class":"project","text":"ignore","sources":[2]}
+        ]}"#).unwrap();
+        let (changes, dropped) = validate(&input, proposals());
+        assert!(matches!(changes.as_slice(), [Change::Add { class: FactClass::Feedback, .. }]));
+        assert_eq!(dropped[0], (1, Dropped::MissingProject));
+        input.has_project = true;
+        let (changes, dropped) = validate(&input, proposals());
+        assert!(matches!(changes.as_slice(), [_, Change::Add { class: FactClass::Project, .. }]));
+        assert_eq!(dropped, [(2, Dropped::RequiresOwnerSource), (3, Dropped::RequiresOwnerSource)]);
+    }
 
     #[test]
     fn a_reply_parses_fenced_or_bare_and_drops_malformed_changes() {
@@ -401,6 +429,7 @@ mod tests {
             Arc::new(LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, provider.clone()), (crate::llm::types::ProviderId::Anthropic, provider)]))
         };
         let input = DistillInput {
+            has_project: false,
             records: vec![record(DistillSource::User, "I moved to Lyon"), record(DistillSource::Assistant, "Welcome to Lyon")],
             memories: Vec::new(),
         };

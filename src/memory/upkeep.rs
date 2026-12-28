@@ -143,7 +143,9 @@ impl MemoryUpkeep {
             if through <= from {
                 break;
             }
-            let changes = self.propose(kernel, window).await?;
+            let changes = self
+                .propose(kernel, window, session.head.spec.project.as_deref())
+                .await?;
             kernel
                 .distill(Distillation {
                     session: id,
@@ -162,6 +164,7 @@ impl MemoryUpkeep {
         &self,
         kernel: &Kernel,
         window: Window,
+        project: Option<&str>,
     ) -> anyhow::Result<Vec<DistilledChange>> {
         if window.records.is_empty() {
             return Ok(Vec::new());
@@ -174,7 +177,16 @@ impl MemoryUpkeep {
             .collect::<Vec<_>>()
             .join("\n");
         query.truncate(query.floor_char_boundary(QUERY_BYTES));
-        let mut targets = personal(kernel).await?;
+        let mut targets = Vec::new();
+        let mut left = CLASS_BYTES;
+        let project_scope = Scope::for_source(FactClass::Project, project);
+        for class in [FactClass::Personal, FactClass::Feedback, FactClass::Project] {
+            if let Some(scope) = Scope::for_source(class, project) {
+                let items = known(kernel, class, scope, left).await?;
+                left -= items.iter().map(|m| m.text.len()).sum::<usize>();
+                targets.extend(items);
+            }
+        }
         if !query.trim().is_empty() {
             targets.extend(kernel.match_knowledge(query, CLASS_BYTES).await?);
         }
@@ -186,7 +198,11 @@ impl MemoryUpkeep {
                 text: item.text.clone(),
             })
             .collect();
-        let input = DistillInput { records, memories };
+        let input = DistillInput {
+            has_project: project_scope.is_some(),
+            records,
+            memories,
+        };
         let proposals = self.distiller.propose(&input).await?;
         let (changes, dropped) = validate(&input, proposals);
         for (index, reason) in dropped {
@@ -207,19 +223,17 @@ fn eligible(session: &SessionSummary) -> bool {
         && !session.recovery_blocked
 }
 
-async fn personal(kernel: &Kernel) -> anyhow::Result<Vec<Memory>> {
+async fn known(
+    kernel: &Kernel,
+    class: FactClass,
+    scope: Scope,
+    mut left: usize,
+) -> anyhow::Result<Vec<Memory>> {
     let mut items = Vec::new();
-    let mut left = CLASS_BYTES;
     let mut after = None;
     loop {
-        let page = kernel
-            .memories(Some(FactClass::Personal), after, 100)
-            .await?;
-        for item in page
-            .memories
-            .into_iter()
-            .filter(|m| m.scope == Scope::Global)
-        {
+        let page = kernel.memories(Some(class), after, 100).await?;
+        for item in page.memories.into_iter().filter(|m| m.scope == scope) {
             if item.text.len() > left {
                 return Ok(items);
             }

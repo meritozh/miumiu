@@ -90,7 +90,7 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
             {"op":"forget","memory":"m1"},
             {"op":"add","class":"personal","text":"unsafe","sources":[2]},
             {"op":"add","class":"knowledge","text":"forged","tier":"owner_stated","sources":[2]},
-            {"op":"add","class":"feedback","text":"premature","sources":[1]},
+            {"op":"add","class":"project","text":"no project","sources":[1]},
             {"op":"add","class":"personal","text":"assistant","sources":[3]},
             {"op":"add","class":"personal","text":"tea","sources":[1]},
             {"op":"add","class":"knowledge","text":"block","sources":[2,2]}
