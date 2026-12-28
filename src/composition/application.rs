@@ -34,7 +34,7 @@ pub use session::{SessionAgent, SessionOptions};
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
-    task::{task_tracker::TaskTrackerToken, TaskTracker},
+    task::TaskTracker,
 };
 
 pub struct Composition {
@@ -196,11 +196,6 @@ impl Composition {
 
     pub async fn shutdown(self) -> Result<()> {
         Arc::new(self).shutdown_shared().await
-    }
-
-    /// Count externally scheduled work alongside the tasks we spawn.
-    pub(crate) fn task_token(&self) -> TaskTrackerToken {
-        self.tasks.token()
     }
 
     pub(crate) async fn shutdown_shared(self: Arc<Self>) -> Result<()> {

@@ -135,7 +135,7 @@ async fn startup_refuses_legacy_or_damaged_state_without_adopting_it() {
             .err()
             .expect("must refuse existing state");
         if legacy {
-            assert!(error.to_string().contains("miumiu reset"));
+            assert!(error.to_string().contains("Confirm reset"));
             assert!(!Path::new(&paths.store_dir).exists());
         }
         assert_eq!(fs::read_to_string(prior.join("keep")).unwrap(), "untouched");

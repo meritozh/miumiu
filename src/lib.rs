@@ -1,6 +1,5 @@
 pub mod agents;
 pub mod composition;
-pub mod daemon;
 pub mod features;
 pub mod kernel;
 pub mod llm;
@@ -12,4 +11,3 @@ mod rooted_file;
 pub mod rpc;
 pub mod skills;
 pub mod tools;
-pub mod transport;

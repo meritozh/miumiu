@@ -1,5 +1,4 @@
-//! Core commands and projections shared by the private RPC connection and
-//! the transitional API 4 adapter.
+//! Private desktop RPC server, core commands and projections.
 pub(crate) mod control;
 mod error;
 mod input;

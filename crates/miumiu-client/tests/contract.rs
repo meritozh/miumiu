@@ -9,10 +9,8 @@ fn round_trip<T: DeserializeOwned + Serialize>(value: &Value) -> T {
 }
 
 #[test]
-fn desktop_and_cli_share_versioned_commands_and_frames() {
-    let wire: Value = serde_json::from_str(include_str!("../fixtures/v2.json")).unwrap();
-    assert_eq!(wire["apiVersion"], API_VERSION);
-    assert_eq!(API_VERSION, 4);
+fn desktop_command_and_frame_views_round_trip() {
+    let wire: Value = serde_json::from_str(include_str!("../fixtures/desktop.json")).unwrap();
     assert!(round_trip::<MemoryQuery>(&wire["memoryReview"]).review);
     let page = round_trip::<MemoryPage>(&wire["memoryPage"]);
     let confirm = round_trip::<ConfirmMemory>(&wire["confirmMemory"]);

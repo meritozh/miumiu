@@ -10,7 +10,6 @@ pub struct RuntimePaths {
     pub data_dir: String,
     pub agents_dir: String,
     pub run_dir: String,
-    pub pid_file: String,
     pub daemon_log: String,
     pub skills_dir: String,
     pub catalog_dir: String,
@@ -44,7 +43,6 @@ impl RuntimePaths {
             data_dir: s(&data_dir),
             agents_dir: s(&root_path.join("agents")),
             run_dir: s(&run_dir),
-            pid_file: s(&run_dir.join("miumiu.pid")),
             daemon_log: s(&run_dir.join("daemon.log")),
             skills_dir: s(&root_path.join("skills")),
             catalog_dir: s(&catalog_dir),
@@ -58,11 +56,6 @@ impl RuntimePaths {
         dirs::home_dir()
             .map(|h| h.join(".miumiu").to_string_lossy().to_string())
             .unwrap_or_else(|| ".miumiu".to_string())
-    }
-
-    /// Per-install capability required by the local memory-operator HTTP API.
-    pub fn memory_operator_capability(&self) -> std::path::PathBuf {
-        Path::new(&self.state_dir).join("memory-operator-v9.capability")
     }
 
     pub fn bootstrap_directories(&self) -> std::io::Result<()> {
@@ -92,7 +85,7 @@ mod tests {
                 paths.root.as_str(), paths.config.as_str(), paths.state_dir.as_str(), paths.store_dir.as_str(),
                 paths.data_dir.as_str(),
                 paths.agents_dir.as_str(), paths.run_dir.as_str(),
-                paths.pid_file.as_str(), paths.daemon_log.as_str(),
+                paths.daemon_log.as_str(),
                 paths.skills_dir.as_str(),
                 paths.catalog_dir.as_str(), paths.catalog.as_str(),
             ],
@@ -100,14 +93,10 @@ mod tests {
                 "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2", "/tmp/miumiu/state-v2/mmdb-v9",
                 "/tmp/miumiu/data",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
-                "/tmp/miumiu/run/miumiu.pid", "/tmp/miumiu/run/daemon.log",
+                "/tmp/miumiu/run/daemon.log",
                 "/tmp/miumiu/skills",
                 "/tmp/miumiu/catalog", "/tmp/miumiu/catalog/catalog.json",
             ]
-        );
-        assert_eq!(
-            paths.memory_operator_capability(),
-            Path::new("/tmp/miumiu/state-v2/memory-operator-v9.capability")
         );
         assert_eq!((paths.default_workspace.as_str(), paths.retired_dir.as_str()), ("/tmp/miumiu/workspace", "/tmp/miumiu/retired"));
     }

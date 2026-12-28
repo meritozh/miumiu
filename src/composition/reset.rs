@@ -1,5 +1,5 @@
-//! The daemon owns state-v2 as one unit, even during onboarding. Reset
-//! retires the directory with one rename, including the private capability.
+//! The helper owns state-v2 as one unit, even during onboarding. Reset
+//! retires the directory with one rename.
 use anyhow::{ensure, Context, Result};
 pub use mmdb::store::STORE_FORMAT_ID;
 use mmdb::store_format::{require_managed_store, StoreFormatError, StoreLease};
@@ -17,13 +17,13 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
         return Ok(());
     }
     let store = Path::new(&paths.store_dir);
-    let current = store.try_exists()? || paths.memory_operator_capability().try_exists()?;
+    let current = store.try_exists()?;
     for entry in fs::read_dir(state)? {
         let entry = entry?;
         if entry.path() == store {
             require_managed_store(store, STORE_FORMAT_ID).with_context(|| {
                 format!(
-                    "invalid {STORE_FORMAT_ID} at {}. Stop the daemon and run `miumiu reset`",
+                    "invalid {STORE_FORMAT_ID} at {}. Confirm reset in MiuMiu Desktop",
                     store.display()
                 )
             })?;
@@ -33,7 +33,7 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
             || entry.file_name() == "memory-operator-v8.capability"
         {
             return Err(StoreFormatError::Invalid("legacy state directory".into())).with_context(|| format!(
-                "legacy state at {}. Stop the daemon and run `miumiu reset` before starting {STORE_FORMAT_ID}",
+                "legacy state at {}. Confirm reset in MiuMiu Desktop before starting {STORE_FORMAT_ID}",
                 entry.path().display()
             ));
         }
@@ -42,15 +42,15 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
 }
 
 /// The lock lives beside state so it still excludes another start during
-/// a rename. The database lease alone cannot protect the setup listener.
+/// a rename. The database lease alone cannot protect the setup phase.
 pub(crate) struct StateLease<'a> {
     paths: &'a RuntimePaths,
     _guard: StoreLease,
 }
 
 pub(crate) fn state_lease(paths: &RuntimePaths) -> Result<StateLease<'_>> {
-    let guard =
-        StoreLease::acquire(&paths.state_dir).context("state is in use. Stop the daemon first")?;
+    let guard = StoreLease::acquire(&paths.state_dir)
+        .context("state is in use. Quit the other MiuMiu instance first")?;
     Ok(StateLease {
         paths,
         _guard: guard,
@@ -76,7 +76,7 @@ impl StateLease<'_> {
             if store.try_exists()? {
                 leases.push(
                     StoreLease::acquire(store)
-                        .context("kernel store is in use. Stop the daemon first")?,
+                        .context("kernel store is in use. Quit the other MiuMiu instance first")?,
                 );
             }
         }
@@ -108,7 +108,7 @@ mod tests {
         assert!(check_store_formats(&paths)
             .unwrap_err()
             .to_string()
-            .contains("miumiu reset"));
+            .contains("Confirm reset"));
         let old = retire_state(&paths).unwrap();
         assert!(old.join("content-v2").exists() && old.join("runtime-context-v1").exists());
         assert_eq!(fs::read_to_string(&paths.config).unwrap(), "keep");
@@ -117,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn a_previous_setup_capability_cannot_be_adopted_by_the_new_listener() {
+    fn legacy_setup_files_require_explicit_recovery() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
@@ -126,14 +126,13 @@ mod tests {
         assert!(check_store_formats(&paths)
             .unwrap_err()
             .to_string()
-            .contains("miumiu reset"));
+            .contains("Confirm reset"));
         let retired = retire_state(&paths).unwrap();
         assert_eq!(
             fs::read_to_string(retired.join("memory-operator.capability")).unwrap(),
             "old"
         );
         paths.bootstrap_directories().unwrap();
-        fs::write(paths.memory_operator_capability(), "new").unwrap();
         check_store_formats(&paths).unwrap();
     }
 
@@ -145,7 +144,7 @@ mod tests {
         let state = Path::new(&paths.state_dir);
         fs::write(state.join("memory-operator-v8.capability"), "legacy").unwrap();
         let err = check_store_formats(&paths).unwrap_err().to_string();
-        assert!(err.contains("mmdb-v9") && err.contains("miumiu reset"));
+        assert!(err.contains("mmdb-v9") && err.contains("Confirm reset"));
         fs::create_dir(state.join("mmdb-v8")).unwrap();
         assert!(check_store_formats(&paths).is_err());
         assert!(!Path::new(&paths.store_dir).exists());
@@ -155,7 +154,7 @@ mod tests {
         let old = retire_state(&paths).unwrap();
         assert!(old.join("mmdb-v8").is_dir());
         assert!(old.join("memory-operator-v8.capability").is_file());
-        assert!(!paths.memory_operator_capability().exists());
+        assert!(!state.exists());
         assert_eq!(Path::new(&paths.store_dir), state.join(STORE_FORMAT_ID));
     }
 

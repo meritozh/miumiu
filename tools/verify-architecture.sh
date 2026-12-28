@@ -26,9 +26,9 @@ fi
 reject_matches "Retired execution or projection dependency" \
   'crate::harness|crate::runtime|mmdb::context|StateStore|AttemptLedger|AttemptCoordinator|projection_retry|RunEngine|retryProjection|abandonProjection|ProjectionCard|miumiu[-_]contracts' \
   Cargo.toml Cargo.lock src crates desktop locales
-# Provider URLs under src/llm are upstream APIs.
-reject_matches "Local daemon routes must use /v2" '/v1/' \
-  src/daemon src/transport src/main.rs src/memory crates/miumiu-client crates/miumiu-native desktop
+reject_matches "Desktop IPC must use the private RPC protocol" \
+  '(/v[12]/|x-miumiu-api-version|MIUMIU_DAEMON_TOKEN|memory_operator_capability|pid_file|axum::|reqwest::)' \
+  src/rpc src/main.rs src/memory crates/miumiu-client crates/miumiu-native desktop
 reject_matches "Store access must go through the kernel" \
   'mmdb::Store\b|commit_setting' src --glob '!src/kernel/**' --glob '!src/composition/**'
 
@@ -36,6 +36,8 @@ reject_matches "Store access must go through the kernel" \
 core_tree=$(cargo tree --locked --offline --color never --prefix none -p miumiu-core)
 reject_matches "Core must be independent of async runtime, storage and HTTP" \
   '^(tokio|fjall|reqwest|axum) v' <<< "$core_tree"
+client_tree=$(cargo tree --locked --offline --color never --prefix none -p miumiu-client)
+reject_matches "The desktop RPC client must not use HTTP" '^(reqwest|axum) v' <<< "$client_tree"
 native_tree=$(cargo tree --locked --offline --color never --prefix none -p miumiu-native)
 reject_matches "The native bridge cannot depend on the application" '^miumiu v' <<< "$native_tree"
 if ! grep -q '^miumiu-client v' <<< "$native_tree"; then
@@ -69,10 +71,6 @@ for suite in "${suites[@]}"; do
       echo "=== workspace ==="
       cargo test --locked --offline --workspace
       ;;
-    desktop)
-      echo "=== desktop ==="
-      cargo test --locked --offline --workspace --features desktop
-      ;;
     profiles)
       echo "=== runtime profiles ==="
       cargo test --locked --offline -p miumiu --lib runtime_profile
@@ -80,7 +78,7 @@ for suite in "${suites[@]}"; do
       cargo test --locked --offline -p miumiu-core profiles -- feature::tests
       ;;
     *)
-      echo "Unknown suite: $suite (use mmdb, core, workspace, desktop, profiles)" >&2
+      echo "Unknown suite: $suite (use mmdb, core, workspace, profiles)" >&2
       exit 2
       ;;
   esac

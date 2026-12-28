@@ -27,8 +27,10 @@ pub(super) fn normalize(request: wire::rpc::Input) -> Result<Upload, RpcError> {
             wire::rpc::InputPart::File { name, path } => file_reference(&name, &path)?,
             wire::rpc::InputPart::Image(bytes) => {
                 media_bytes += bytes.len();
-                if media_bytes > wire::MAX_MEDIA_BYTES {
-                    return Err(RpcError::InvalidInput("images exceed 32 MiB".into()));
+                if media_bytes > wire::rpc::MAX_MEDIA_BYTES {
+                    return Err(RpcError::InvalidInput(
+                        "images exceed RPC media limit".into(),
+                    ));
                 }
                 let mime = infer::get(&bytes)
                     .map(|kind| kind.mime_type())

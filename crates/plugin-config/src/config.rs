@@ -407,13 +407,6 @@ pub struct SkillsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DaemonConfig {
-    /// Optional bearer token for HTTP authentication. When set, all daemon
-    /// endpoints require `Authorization: Bearer <token>`. Leave empty to
-    /// disable auth (only safe on single-user machines with no remote access).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
-    /// TCP port for the daemon HTTP server.
-    pub port: u16,
     /// Maximum number of concurrent chat sessions before eviction kicks in.
     pub max_sessions: usize,
     /// How long (seconds) a session can be idle before it's evicted by the
@@ -425,24 +418,9 @@ pub struct DaemonConfig {
     pub session_cleanup_interval_secs: u64,
 }
 
-impl DaemonConfig {
-    pub fn effective_auth_token(&self) -> Option<String> {
-        self.auth_token
-            .clone()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| {
-                std::env::var("MIUMIU_DAEMON_TOKEN")
-                    .ok()
-                    .filter(|t| !t.is_empty())
-            })
-    }
-}
-
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
-            auth_token: None,
-            port: 3141,
             max_sessions: 50,
             session_idle_timeout_secs: 3600,
             session_cleanup_interval_secs: 300,
@@ -609,54 +587,26 @@ fn validate_mcp_config(config: &McpConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_daemon_config(config: &DaemonConfig, check_bounds: bool) -> Result<(), ConfigError> {
-    if config.port == 0 {
-        return Err(ConfigError::Validation("daemon.port must be a valid port (1-65535)".into()));
+fn validate_daemon_config(config: &DaemonConfig) -> Result<(), ConfigError> {
+    if config.max_sessions == 0 || config.max_sessions > 1000 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.maxSessions must be between 1 and 1000, got {}",
+            config.max_sessions
+        )));
     }
-    if config.auth_token.as_ref().is_some_and(|t| t.trim().is_empty()) {
-        return Err(ConfigError::Validation("daemon.authToken must not be empty when set".into()));
+    if config.session_idle_timeout_secs == 0 || config.session_idle_timeout_secs > 86400 * 7 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.sessionIdleTimeoutSecs must be between 1 and 604800, got {}",
+            config.session_idle_timeout_secs
+        )));
     }
-    if check_bounds {
-        if config.max_sessions == 0 || config.max_sessions > 1000 {
-            return Err(ConfigError::Validation(format!(
-                "daemon.maxSessions must be between 1 and 1000, got {}",
-                config.max_sessions
-            )));
-        }
-        if config.session_idle_timeout_secs == 0 || config.session_idle_timeout_secs > 86400 * 7 {
-            return Err(ConfigError::Validation(format!(
-                "daemon.sessionIdleTimeoutSecs must be between 1 and 604800, got {}",
-                config.session_idle_timeout_secs
-            )));
-        }
-        if config.session_cleanup_interval_secs == 0 || config.session_cleanup_interval_secs > 3600 {
-            return Err(ConfigError::Validation(format!(
-                "daemon.sessionCleanupIntervalSecs must be between 1 and 3600, got {}",
-                config.session_cleanup_interval_secs
-            )));
-        }
+    if config.session_cleanup_interval_secs == 0 || config.session_cleanup_interval_secs > 3600 {
+        return Err(ConfigError::Validation(format!(
+            "daemon.sessionCleanupIntervalSecs must be between 1 and 3600, got {}",
+            config.session_cleanup_interval_secs
+        )));
     }
     Ok(())
-}
-
-/// Read only daemon connection settings for local CLI forwarding. This path
-/// does not validate LLM credentials or mutate a missing configuration file.
-pub fn load_daemon_config(paths: &RuntimePaths) -> Result<DaemonConfig, ConfigError> {
-    let Some(parsed) = read_config_json(paths)? else {
-        return Ok(DaemonConfig::default());
-    };
-    let config: DaemonConfig = parsed
-        .get("daemon")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|error| ConfigError::InvalidJson {
-            path: paths.config.clone(),
-            reason: format!("daemon config: {error}"),
-        })?
-        .unwrap_or_default();
-    validate_daemon_config(&config, false)?;
-    Ok(config)
 }
 
 pub fn stub_config_json() -> serde_json::Value {
@@ -824,7 +774,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
     let agents = raw_cfg.agents.unwrap_or_default();
     agents.validate()?;
     validate_memory_config(&raw_cfg.memory)?;
-    validate_daemon_config(&raw_cfg.daemon, true)?;
+    validate_daemon_config(&raw_cfg.daemon)?;
     validate_mcp_config(&raw_cfg.mcp)?;
     validate_shell_env(&raw_cfg.shell_env)?;
     validate_harnesses(&raw_cfg.harnesses)?;
@@ -1016,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn retired_work_settings_warn_without_blocking_startup_or_cli_forwarding() {
+    fn retired_work_settings_warn_without_blocking_startup() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         let config = serde_json::json!({
@@ -1025,7 +975,6 @@ mod tests {
         });
         std::fs::write(&paths.config, config.to_string()).unwrap();
 
-        load_daemon_config(&paths).unwrap();
         let LoadConfigResult::Ok(cfg) = load_config(&paths).unwrap() else { panic!("expected Ok") };
         assert_eq!(cfg.read_warnings, ["Work was retired. Remove the ignored `work` section from config.json."]);
         assert!(serde_json::to_value(cfg).unwrap().get("work").is_none());

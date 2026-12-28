@@ -124,7 +124,6 @@ pub struct UpdateSettingsResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlStatus {
-    pub api_version: u32,
     pub data_root: String,
     #[serde(default)]
     pub needs_setup: bool,

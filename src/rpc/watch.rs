@@ -1,5 +1,4 @@
-//! Pulling a page, including a process-local settings invalidation, has
-//! identical cursor semantics on both transports.
+//! Pull committed pages and process-local settings invalidations by cursor.
 use super::{view, wire, Composition};
 use crate::kernel;
 use futures::{stream, Stream};

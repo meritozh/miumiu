@@ -1,4 +1,4 @@
-import fixture from "../crates/miumiu-client/fixtures/v2.json";
+import fixture from "../crates/miumiu-client/fixtures/desktop.json";
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {

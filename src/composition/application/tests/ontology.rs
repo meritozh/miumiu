@@ -67,13 +67,11 @@ async fn standard_without_configuration_offers_no_ontology() {
 }
 
 #[tokio::test]
-async fn pending_handshake_never_blocks_start_health_chat_memory_or_acp() {
+async fn pending_handshake_never_blocks_start_bootstrap_chat_memory_or_acp() {
     let dir = tempfile::tempdir().unwrap();
     let hole = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", hole.local_addr().unwrap());
     let mut cfg = config();
-    cfg["daemon"] = json!({"port":http.local_addr().unwrap().port(),"authToken":"fixture-token"});
     cfg["ontology"] = json!(ontology::config(dir.path(), url.clone()));
     let paths = fixture(&dir, cfg);
     let peer = ScriptedConnector::new(Script::answering([Prompted::Answer {
@@ -94,17 +92,8 @@ async fn pending_handshake_never_blocks_start_health_chat_memory_or_acp() {
     let mut packet = [0; 8192];
     let n = socket.read(&mut packet).await.unwrap();
     assert!(packet[..n].starts_with(b"POST "));
-    let app = Arc::new(app);
-    let routes = crate::daemon::v2::router(app.clone()).unwrap();
-    let stop = app.cancellation();
-    let server = tokio::spawn(async move {
-        axum::serve(http, routes)
-            .with_graceful_shutdown(stop.cancelled_owned())
-            .await
-            .unwrap()
-    });
-    let client = miumiu_client::Client::connect(&paths).await.unwrap();
-    assert_eq!(client.health().await.unwrap().status, "ok");
+    let bootstrap = crate::rpc::control::bootstrap(&app).await.unwrap();
+    assert_eq!(bootstrap.data_root, paths.root);
     let kernel = app.kernel();
     let id = kernel
         .open(app.prepare_session(Default::default()).await.unwrap())
@@ -157,9 +146,7 @@ async fn pending_handshake_never_blocks_start_health_chat_memory_or_acp() {
         }
     }
     assert!(futures::poll!(Box::pin(hole.accept())).is_pending());
-    app.cancellation().cancel();
-    server.await.unwrap();
-    app.shutdown_shared().await.unwrap();
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]

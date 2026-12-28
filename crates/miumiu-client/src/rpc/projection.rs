@@ -22,7 +22,6 @@ fn language(value: Language) -> DesktopLanguage {
 
 pub(super) fn status(s: SetupStatus) -> view::ControlStatus {
     view::ControlStatus {
-        api_version: view::API_VERSION,
         data_root: s.data_root,
         needs_setup: s.needs_setup,
         appearance: s.appearance,
@@ -33,7 +32,6 @@ pub(super) fn status(s: SetupStatus) -> view::ControlStatus {
 
 pub(super) fn bootstrap(b: Bootstrap) -> view::Bootstrap {
     view::Bootstrap {
-        api_version: view::API_VERSION,
         runtime_modes: b.runtime_modes,
         process_id: b.process_id,
         data_root: b.data_root,

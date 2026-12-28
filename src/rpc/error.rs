@@ -111,7 +111,7 @@ fn redact_secret_tokens(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn daemon_errors_redact_bearer_tokens_and_paths() {
+    fn rpc_errors_redact_bearer_tokens_and_paths() {
         let redacted = super::sanitize_error(&"Bearer top-secret-token /private/path");
         assert_eq!(redacted, "Bearer <redacted> <path>");
     }

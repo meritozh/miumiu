@@ -14,7 +14,7 @@ use std::{
 };
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet};
 
-const FIXTURE: &str = include_str!("../../../miumiu-client/fixtures/v2.json");
+const FIXTURE: &str = include_str!("../../../miumiu-client/fixtures/desktop.json");
 
 pub(super) fn fixture() -> Value {
     serde_json::from_str(FIXTURE).unwrap()

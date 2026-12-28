@@ -1,26 +1,16 @@
 use crate::{Entry, Gate, Head, ModelSummary, ProviderSummary, Session, UpdateProjectRequest};
 pub use miumiu_core::alignment::{FactClass as MemoryClass, Scope, Tier};
-pub use miumiu_core::memory::DistillationState;
 use miumiu_core::llm::RouteConfig;
-pub use miumiu_core::workspace::ProjectRecord;
+pub use miumiu_core::memory::DistillationState;
 use miumiu_core::permission::DriverModes;
+pub use miumiu_core::workspace::ProjectRecord;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Health {
-    pub version: String,
-    pub api_version: u32,
-    pub status: String,
-    pub pid: u32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
     pub runtime_modes: Vec<miumiu_core::permission::RuntimeMode>,
-    pub api_version: u32,
     pub process_id: u32,
     pub data_root: String,
     pub workspace_root: String,
@@ -174,23 +164,11 @@ pub struct HistoryQuery {
     pub limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Failure {
-    pub error: String,
-    pub revision: Option<u64>,
-}
-
 /// Resume tokens are scoped to a single store and subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
     pub era: String,
     pub cursor: u64,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct WatchQuery {
-    pub era: Option<String>,
-    pub from: Option<u64>,
 }
 
 /// A null previous replaces the entire view. Otherwise append after previous.

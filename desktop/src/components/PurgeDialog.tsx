@@ -63,7 +63,7 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
   );
 }
 
-/** Confirms purging a session after showing what it does (`GET /v2/sessions/{id}/purge`). */
+/** Confirms purging a session after showing the PreviewPurge result. */
 export function PurgeDialog() {
   const canConfirm = () => {
     const pending = purgeConfirmation();

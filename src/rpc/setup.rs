@@ -6,9 +6,9 @@ use serde_json::{json, Value};
 
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
-use miumiu_client::{ControlStatus, SetupProviderOption, SetupRequest, API_VERSION};
+use miumiu_client::{ControlStatus, SetupProviderOption, SetupRequest};
 
-// Both the setup-only server and the live daemon use this writer.
+// Setup and Ready share this writer.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
@@ -33,7 +33,6 @@ pub(crate) fn read_configured_appearance(paths: &RuntimePaths) -> String {
 
 pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> ControlStatus {
     ControlStatus {
-        api_version: API_VERSION,
         data_root: paths.root.clone(),
         needs_setup,
         appearance: read_configured_appearance(paths),
@@ -42,7 +41,7 @@ pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> C
     }
 }
 
-/// Why the daemon cannot start its runtime from the current files yet, if it can't.
+/// Why the helper cannot start its runtime from the current files yet, if it can't.
 pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Result<()> {
     if !std::path::Path::new(&paths.config).exists() {
         anyhow::bail!("configuration requires setup");
@@ -285,7 +284,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
-        let original = r#"{"customSetting": "preserve", "daemon":{"port":3141}}"#;
+        let original = r#"{"customSetting": "preserve", "desktop":{"appearance":"system"}}"#;
         std::fs::write(&paths.config, original).unwrap();
         let mut invalid = choices();
         invalid.model.clear();

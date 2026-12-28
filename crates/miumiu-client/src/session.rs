@@ -3,9 +3,6 @@ use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Total decoded image bytes in a single input.
-pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRef {
@@ -82,7 +79,9 @@ pub enum ModeChange {
     Applied,
     /// The original session is unchanged. These are the resolved options
     /// for an explicit cold fork, including any omitted dimension.
-    NeedsBranch { mode: EffectiveMode },
+    NeedsBranch {
+        mode: EffectiveMode,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

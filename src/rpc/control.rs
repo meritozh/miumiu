@@ -21,7 +21,6 @@ pub(crate) async fn bootstrap(app: &Composition) -> Reply<wire::Bootstrap> {
         .collect();
     Ok(wire::Bootstrap {
         runtime_modes: miumiu_core::permission::RuntimeMode::ALL.to_vec(),
-        api_version: wire::API_VERSION,
         process_id: std::process::id(),
         data_root: app.paths().root.clone(),
         workspace_root: app.workspace().to_string_lossy().into_owned(),

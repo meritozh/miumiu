@@ -12,6 +12,34 @@ use tokio::{
 const HELPER: &str = env!("CARGO_BIN_EXE_miumiu");
 const DRAIN: Duration = Duration::from_secs(10);
 
+#[tokio::test]
+async fn only_the_private_helper_invocation_is_accepted() {
+    let (_dir, paths) = root();
+    for args in [
+        &[][..],
+        &["chat"],
+        &["service", "start"],
+        &["reset"],
+        &["--rpc-fd", "0"],
+        &["--rpc-fd", "3", "extra"],
+    ] {
+        let output = timeout(
+            DRAIN,
+            Command::new(HELPER)
+                .args(args)
+                .env("MIUMIU_DAEMON_DATA_ROOT", &paths.root)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("expected --rpc-fd <fd>"));
+    }
+    assert!(!Path::new(&paths.state_dir).exists());
+}
+
 fn root() -> (tempfile::TempDir, RuntimePaths) {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
@@ -97,8 +125,10 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
     assert_eq!(data.process_id, client.pid());
     assert_eq!(data.data_root, paths.root);
     assert!(data.chat_route.is_some() && !data.models.is_empty());
-    assert!(!Path::new(&paths.pid_file).exists());
-    assert!(!paths.memory_operator_capability().exists());
+    assert!(!Path::new(&paths.run_dir).join("miumiu.pid").exists());
+    assert!(!Path::new(&paths.state_dir)
+        .join("memory-operator-v9.capability")
+        .exists());
 
     let mut inbox = client
         .subscribe(StreamTopic::InboxWatch { from: None })

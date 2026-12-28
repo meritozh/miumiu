@@ -78,6 +78,3 @@ jobs:
         run: |
           nsh check
           nsh test
-
-      - name: Check desktop Cargo target
-        run: cargo check --locked --offline -p miumiu --features desktop --bins --tests
