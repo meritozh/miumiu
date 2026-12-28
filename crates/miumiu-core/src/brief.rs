@@ -11,7 +11,7 @@ use std::path::Path;
 
 // Same conservative framing as estimate_window_tokens, for one ACP message.
 pub const MAX_TOKENS: usize = 2048;
-pub const MAX_BYTES: usize = (MAX_TOKENS - 128 - 32) * 2;
+pub const MAX_BYTES: usize = crate::budget::message_bytes(MAX_TOKENS);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Purpose {

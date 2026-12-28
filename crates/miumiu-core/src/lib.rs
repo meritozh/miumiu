@@ -1,5 +1,6 @@
 //! Session decisions and shared domain types. Hosts supply I/O.
 pub mod agents;
+pub mod alignment;
 pub mod brief;
 pub mod budget;
 pub mod decide;

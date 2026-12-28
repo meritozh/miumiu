@@ -2,6 +2,12 @@
 //! dimension. An absent usage measurement cannot replenish a hard budget.
 use serde::{Deserialize, Serialize};
 
+/// Conservative payload for one message, after window and message framing.
+/// This is a byte ceiling, not a tokenizer or a usage measurement.
+pub const fn message_bytes(tokens: usize) -> usize {
+    tokens.saturating_sub(128 + 32).saturating_mul(2)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     pub calls: Option<u64>,
