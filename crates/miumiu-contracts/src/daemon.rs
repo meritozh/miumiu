@@ -5,21 +5,18 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_API_VERSION: u32 = 2;
 pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
-pub const DAEMON_REQUEST_ID_HEADER: &str = "x-miumiu-request-id";
 pub const DAEMON_HEALTH_NONCE_HEADER: &str = "x-miumiu-health-nonce";
 pub const DAEMON_IDENTITY_PROOF_HEADER: &str = "x-miumiu-identity-proof";
 pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-capability";
 pub const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
-pub const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
-/// Graceful stop budget accommodating the daemon's 10s HTTP server drain,
-/// event-bus teardown, and 10s runtime shutdown with headroom.
+/// Budget for graceful shutdown before reporting a timeout to the CLI.
 pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 const MAX_CAPABILITY_BYTES: u64 = 256;
@@ -70,18 +67,6 @@ pub fn capability_matches(expected: &str, presented: &str) -> bool {
     blake3::hash(expected.as_bytes()) == blake3::hash(presented.as_bytes())
 }
 
-pub fn validate_request_id(request_id: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !request_id.is_empty()
-            && request_id.len() <= 128
-            && request_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')),
-        "invalid memory operator request id"
-    );
-    Ok(())
-}
-
 pub fn path_segment(value: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
         !value.is_empty() && !matches!(value, "." | "..") && !value.chars().any(char::is_control),
@@ -105,38 +90,6 @@ pub fn path_segment(value: &str) -> anyhow::Result<String> {
         }
     }
     Ok(out)
-}
-
-#[derive(Default)]
-pub struct SseDecoder {
-    buffer: Vec<u8>,
-}
-
-impl SseDecoder {
-    /// Process even a coalesced HTTP chunk one frame at a time. No allocation
-    /// can grow with the chunk or with the cumulative stream length.
-    pub fn push(&mut self, byte: u8) -> anyhow::Result<Option<String>> {
-        anyhow::ensure!(
-            self.buffer.len() < MAX_SSE_BUFFER_BYTES,
-            "daemon SSE frame exceeded the buffer limit"
-        );
-        self.buffer.push(byte);
-        let delimiter = if self.buffer.ends_with(b"\r\n\r\n") {
-            4
-        } else if self.buffer.ends_with(b"\n\n") {
-            2
-        } else {
-            return Ok(None);
-        };
-        let frame = std::str::from_utf8(&self.buffer[..self.buffer.len() - delimiter])?
-            .replace("\r\n", "\n");
-        self.buffer.clear();
-        Ok(Some(frame))
-    }
-
-    pub fn buffer_len(&self) -> usize {
-        self.buffer.len()
-    }
 }
 
 pub fn sse_fields(frame: &str) -> (&str, Option<String>) {
@@ -283,10 +236,6 @@ impl SpawnedDaemonChild {
         Self(Some(child))
     }
 
-    pub fn id(&self) -> Option<u32> {
-        self.0.as_ref().map(Child::id)
-    }
-
     pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         let Some(child) = self.0.as_mut() else {
             return Ok(None);
@@ -296,40 +245,6 @@ impl SpawnedDaemonChild {
             self.0 = None;
         }
         Ok(status)
-    }
-
-    /// Gracefully terminates the child process (`SIGTERM` on Unix) and waits up
-    /// to `timeout` before escalating to `kill`, reaping the exit status so no
-    /// zombie remains.
-    pub fn terminate_and_reap(&mut self, timeout: Duration) {
-        let Some(mut child) = self.0.take() else {
-            return;
-        };
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            if let Ok(raw_pid) = i32::try_from(child.id()) {
-                unsafe {
-                    libc::kill(raw_pid, libc::SIGTERM);
-                }
-                let deadline = Instant::now() + timeout;
-                while Instant::now() < deadline {
-                    match child.try_wait() {
-                        Ok(Some(_)) | Err(_) => return,
-                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    }
-                }
-                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                    return;
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = timeout;
-        let _ = child.kill();
-        let _ = child.wait();
     }
 }
 
@@ -398,48 +313,6 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Sends `SIGTERM` to `pid` (if alive), polls up to `timeout` while reaping any
-/// locally spawned daemon children, and cleans up `pid_file` if it still names `pid`.
-pub fn stop_daemon_pid(pid_file: &Path, pid: u32, timeout: Duration) -> anyhow::Result<()> {
-    reap_spawned_children();
-    if !is_pid_alive(pid) {
-        try_remove_pid_file_if_matches(pid_file, pid);
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            anyhow::bail!("invalid daemon pid {pid}");
-        };
-        if unsafe { libc::kill(raw_pid, libc::SIGTERM) } != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ESRCH) {
-                return Err(err).context("failed to signal running miumiu daemon");
-            }
-        }
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            reap_spawned_children();
-            if !is_pid_alive(pid) {
-                try_remove_pid_file_if_matches(pid_file, pid);
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        reap_spawned_children();
-        if !is_pid_alive(pid) {
-            try_remove_pid_file_if_matches(pid_file, pid);
-            return Ok(());
-        }
-        anyhow::bail!("timed out waiting for miumiu daemon (pid {pid}) to exit");
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = timeout;
-        anyhow::bail!("daemon stop requires Unix signal support");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,26 +340,7 @@ mod tests {
     }
 
     #[test]
-    fn sse_decoder_bounds_each_frame_even_when_http_chunks_are_coalesced() {
-        let frame = format!(
-            "event: text_delta\ndata: {}\n\n",
-            "x".repeat(MAX_SSE_BUFFER_BYTES / 3)
-        );
-        let mut decoder = SseDecoder::default();
-        let mut seen = 0;
-        for _ in 0..6 {
-            for byte in frame.bytes() {
-                seen += usize::from(decoder.push(byte).unwrap().is_some());
-                assert!(decoder.buffer_len() <= MAX_SSE_BUFFER_BYTES);
-            }
-        }
-        assert_eq!(seen, 6);
-        let mut oversized = SseDecoder::default();
-        for _ in 0..MAX_SSE_BUFFER_BYTES {
-            assert!(oversized.push(b'x').unwrap().is_none());
-        }
-        assert!(oversized.push(b'x').is_err());
-        assert_eq!(oversized.buffer_len(), MAX_SSE_BUFFER_BYTES);
+    fn path_segments_are_encoded_without_traversal() {
         assert_eq!(path_segment("a b/c").unwrap(), "a%20b%2Fc");
         assert!(path_segment("..").is_err());
     }

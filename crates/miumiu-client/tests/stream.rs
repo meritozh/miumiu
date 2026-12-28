@@ -13,8 +13,7 @@ use std::{
 };
 use tokio::net::TcpListener;
 
-#[tokio::test]
-async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snapshots() {
+async fn serve(routes: Router) -> (tempfile::TempDir, Client, tokio::task::JoinHandle<()>) {
     let dir = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
     paths.bootstrap_directories().unwrap();
@@ -28,14 +27,7 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
     let root = paths.root.clone();
     let mut bootstrap = fixture["bootstrap"].clone();
     bootstrap["dataRoot"] = json!(root);
-    let session =
-        serde_json::from_value(fixture["snapshot"]["data"]["head"]["id"].clone()).unwrap();
-    let snapshot = fixture["snapshot"].clone();
-    let delta = fixture["delta"].clone();
-    let inbox = fixture["inbox"].clone();
-    let observed = Arc::new(Mutex::new(Vec::new()));
-    let queries = observed.clone();
-    let app = Router::new()
+    let app = routes
         .route(
             "/health",
             get(move |headers: HeaderMap| {
@@ -53,7 +45,59 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
                 }
             }),
         )
-        .route("/v2/bootstrap", get(move || async move { Json(bootstrap) }))
+        .route("/v2/bootstrap", get(move || async move { Json(bootstrap) }));
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let client = Client::connect(&paths).await.unwrap();
+    (dir, client, server)
+}
+
+#[tokio::test]
+async fn inbox_limits_each_event_even_when_one_response_holds_multiple_frames() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/v2.json")).unwrap();
+    let inbox = fixture["inbox"].to_string();
+    let app = Router::new().route(
+        "/v2/inbox/watch",
+        get(move || async move {
+            // A comment pads a valid snapshot to the exact byte limit.
+            let tail = format!("\ndata: {inbox}\n\n");
+            let mut body = String::from(":");
+            body.extend(std::iter::repeat_n('x', MAX_FRAME_BYTES - 1 - tail.len()));
+            body.push_str(&tail);
+            body.push_str(&format!("data: {inbox}\n\n"));
+            body.push(':');
+            body.extend(std::iter::repeat_n('x', MAX_FRAME_BYTES - tail.len()));
+            body.push_str(&tail);
+            body
+        }),
+    );
+    let (_dir, client, server) = serve(app).await;
+    let mut feed = client.inbox(None);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let first = feed.next().await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&first).unwrap(), fixture["inbox"]);
+        assert_eq!(feed.next().await.unwrap().unwrap(), first);
+        assert!(matches!(
+            feed.next().await,
+            Some(Err(Error::Protocol("SSE frame exceeds byte limit")))
+        ));
+    })
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snapshots() {
+    let fixture: Value = serde_json::from_str(include_str!("../fixtures/v2.json")).unwrap();
+    let session =
+        serde_json::from_value(fixture["snapshot"]["data"]["head"]["id"].clone()).unwrap();
+    let snapshot = fixture["snapshot"].clone();
+    let delta = fixture["delta"].clone();
+    let inbox = fixture["inbox"].clone();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let queries = observed.clone();
+    let app = Router::new()
         .route(
             "/v2/inbox/watch",
             get(move |Query(q): Query<WatchQuery>| {
@@ -80,8 +124,7 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
                 async move { format!(": heartbeat\r\n\r\ndata: {frame}\r\n\r\ndata: partial") }
             }),
         );
-    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
-    let client = Client::connect(&paths).await.unwrap();
+    let (_dir, client, server) = serve(app).await;
     let mut stream = client.watch(session, None);
     for cursor in [3, 3, 3, 3, 8] {
         let frame = tokio::time::timeout(Duration::from_secs(4), stream.next())
