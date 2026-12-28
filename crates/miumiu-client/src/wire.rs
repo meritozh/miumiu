@@ -1,4 +1,5 @@
 use crate::{Entry, Gate, Head, ModelSummary, ProviderSummary, Session, UpdateProjectRequest};
+pub use miumiu_contracts::memory::DistillationState;
 use miumiu_contracts::{llm::RouteConfig, session::ProjectRecord};
 use miumiu_core::permission::DriverModes;
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,10 @@ pub struct Bootstrap {
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub providers: Vec<ProviderSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp: Vec<miumiu_contracts::mcp::McpConnectionStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<miumiu_contracts::extensions::SkillPackage>,
     pub models: Vec<ModelSummary>,
     pub chat_route: Option<RouteConfig>,
 }
@@ -130,7 +135,7 @@ pub struct MemoryQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPage {
-    pub distillation: miumiu_contracts::memory::DistillationState,
+    pub distillation: DistillationState,
     pub memories: Vec<Memory>,
     pub next: Option<String>,
 }

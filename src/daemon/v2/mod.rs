@@ -29,7 +29,22 @@ use axum::http::StatusCode;
 use miumiu_core::decide::Rejection;
 use std::sync::Arc;
 
-type App = Arc<Composition>;
+// Axum can signal graceful completion just before dropping the connection's
+// router. Drop each composition reference before releasing its tracker token.
+#[derive(Clone)]
+struct App {
+    composition: Arc<Composition>,
+    _handler: tokio_util::task::task_tracker::TaskTrackerToken,
+}
+
+impl std::ops::Deref for App {
+    type Target = Composition;
+
+    fn deref(&self) -> &Composition {
+        &self.composition
+    }
+}
+
 type Reply<T> = Result<Json<T>, ApiError>;
 
 impl From<kernel::Error> for ApiError {
@@ -67,8 +82,12 @@ fn encoding(error: serde_json::Error) -> ApiError {
     ApiError::internal("setting", &error.into())
 }
 
-/// Not installed by the production loop until the coordinated cutover.
-pub fn router(app: App) -> anyhow::Result<Router> {
+/// The authenticated router for a running kernel.
+pub fn router(app: Arc<Composition>) -> anyhow::Result<Router> {
+    let app = App {
+        _handler: app.task_token(),
+        composition: app,
+    };
     let routes = Router::new()
         .merge(control::routes())
         .merge(memory::routes())

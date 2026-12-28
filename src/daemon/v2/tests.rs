@@ -93,7 +93,7 @@ use crate::llm::{
 
 struct Server {
     _dir: tempfile::TempDir,
-    app: App,
+    app: Arc<Composition>,
     http: tokio::task::JoinHandle<()>,
     a: Client,
     b: Client,
@@ -149,14 +149,30 @@ impl Server {
             .await
             .unwrap()
             .unwrap();
-        let app = Arc::try_unwrap(self.app)
-            .ok()
-            .expect("HTTP handlers released composition");
-        timeout(Duration::from_secs(10), app.shutdown())
+        timeout(Duration::from_secs(10), self.app.shutdown_shared())
             .await
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_the_last_router_after_the_server_returns() {
+    let server = Server::start([]).await;
+    let connection = router(server.app.clone()).unwrap();
+    server.app.cancellation().cancel();
+    timeout(Duration::from_secs(5), server.http)
+        .await
+        .unwrap()
+        .unwrap();
+    let shutdown = server.app.shutdown_shared();
+    tokio::pin!(shutdown);
+    assert!(futures::poll!(&mut shutdown).is_pending());
+    drop(connection);
+    timeout(Duration::from_secs(10), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

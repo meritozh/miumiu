@@ -68,7 +68,7 @@ impl RuntimePaths {
 
     /// Per-install capability required by the local memory-operator HTTP API.
     pub fn memory_operator_capability(&self) -> std::path::PathBuf {
-        Path::new(&self.state_dir).join("memory-operator.capability")
+        Path::new(&self.state_dir).join("memory-operator-v8.capability")
     }
 
     pub fn bootstrap_directories(&self) -> std::io::Result<()> {
@@ -115,7 +115,7 @@ mod tests {
         );
         assert_eq!(
             paths.memory_operator_capability(),
-            Path::new("/tmp/miumiu/state-v2/memory-operator.capability")
+            Path::new("/tmp/miumiu/state-v2/memory-operator-v8.capability")
         );
         assert_eq!((paths.default_workspace.as_str(), paths.retired_dir.as_str()), ("/tmp/miumiu/workspace", "/tmp/miumiu/retired"));
     }

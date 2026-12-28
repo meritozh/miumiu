@@ -1,39 +1,27 @@
-use crate::memory::paths::RuntimePaths;
 use miumiu_contracts::daemon::{
-    is_pid_alive, read_capability, read_pid_file, reap_spawned_children, spawn_daemon_process,
-    try_remove_pid_file_if_matches, SpawnedDaemonChild, DAEMON_STOP_TIMEOUT,
+    is_pid_alive, read_pid_file, reap_spawned_children, try_remove_pid_file_if_matches,
+    DAEMON_STOP_TIMEOUT,
 };
+use plugin_config::RuntimePaths;
 use std::path::Path;
 use std::time::{Duration, Instant};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio_util::sync::CancellationToken;
 
-const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
-const DAEMON_READY_IO_TIMEOUT: Duration = Duration::from_millis(250);
-
-/// Foreground service entry shared by both executable targets. A desktop
-/// subprocess must enter this path before creating a desktop application.
+/// Foreground service entry shared by the CLI and the desktop subprocess.
 pub async fn run_foreground(paths: RuntimePaths) -> anyhow::Result<()> {
-    paths.bootstrap_directories()?;
-    let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    let signals = tokio::spawn(async move {
-        let mut interrupt =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        if interrupt.is_none() && terminate.is_none() {
-            tracing::error!("failed to install daemon shutdown signal handlers");
-            let _ = shutdown.send(true);
-            return;
-        }
-        tokio::select! {
-            _ = async { if let Some(s) = interrupt.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-            _ = async { if let Some(s) = terminate.as_mut() { s.recv().await; } else { std::future::pending::<()>().await; } } => {}
-        }
-        let _ = shutdown.send(true);
-    });
-    let result = super::r#loop::run_daemon_loop(paths, receiver).await;
-    signals.abort();
-    let _ = signals.await;
-    result
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let shutdown = CancellationToken::new();
+    let daemon = super::r#loop::run_daemon_loop(paths, shutdown.clone());
+    tokio::pin!(daemon);
+    tokio::select! {
+        result = &mut daemon => return result,
+        _ = interrupt.recv() => {},
+        _ = terminate.recv() => {},
+    }
+    shutdown.cancel();
+    daemon.await
 }
 
 pub struct ServiceStatusResult {
@@ -88,93 +76,25 @@ pub async fn service_start(paths: &RuntimePaths) -> ServiceStartResult {
             pid: Some(pid),
             reason: None,
         },
-        Err((pid, reason)) => ServiceStartResult {
+        Err(error) => ServiceStartResult {
             started: false,
             was_running: false,
-            pid,
-            reason: Some(reason),
+            pid: service_status(paths).pid,
+            reason: Some(format!("{error:#}")),
         },
     }
 }
 
-async fn try_start(paths: &RuntimePaths) -> Result<u32, (Option<u32>, String)> {
-    // The daemon would refuse these stores too, but only its log would say why.
-    crate::runtime::state_reset::check_store_formats(paths).map_err(|e| (None, format!("{e:#}")))?;
-    let daemon_port = crate::runtime::config::load_daemon_config(paths)
-        .map_err(|e| (None, format!("cannot load daemon config: {e}")))?
-        .port;
-    let exe = std::env::current_exe()
-        .map_err(|e| (None, format!("cannot resolve current_exe: {e}")))?;
-    let child = spawn_daemon_process(&exe, &paths.root, &paths.daemon_log)
-        .map_err(|e| (None, e.to_string()))?;
-    let mut child = SpawnedDaemonChild::new(child);
-
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(DAEMON_READY_IO_TIMEOUT)
-        .build()
-        .map_err(|e| (None, e.to_string()))?;
-    let pid_path = Path::new(&paths.pid_file);
-    let deadline = tokio::time::Instant::now() + DAEMON_STARTUP_TIMEOUT;
-    let mut observed_pid = None;
-
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(Some(exit)) = child.try_wait() {
-            if let Some(pid) = read_pid_file(pid_path).filter(|p| is_pid_alive(*p)) {
-                if daemon_is_ready(&http, paths, daemon_port, pid).await {
-                    return Ok(pid);
-                }
-            }
-            return Err((
-                observed_pid,
-                format!("daemon exited before becoming ready ({exit})"),
-            ));
-        }
-        match read_pid_file(pid_path) {
-            Some(pid) if is_pid_alive(pid) => {
-                observed_pid = Some(pid);
-                if daemon_is_ready(&http, paths, daemon_port, pid).await {
-                    return Ok(pid);
-                }
-            }
-            Some(pid) if observed_pid == Some(pid) => {
-                return Err((Some(pid), "daemon exited before becoming ready".into()));
-            }
-            None if observed_pid.is_some_and(|pid| !is_pid_alive(pid)) => {
-                return Err((observed_pid, "daemon exited before becoming ready".into()));
-            }
-            _ => {}
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Err((
-        observed_pid,
-        "daemon failed to become ready within 45s".into(),
-    ))
-}
-
-async fn daemon_is_ready(
-    http: &reqwest::Client,
-    paths: &RuntimePaths,
-    port: u16,
-    expected_pid: u32,
-) -> bool {
-    if read_capability(&paths.memory_operator_capability()).is_err() {
-        return false;
-    }
-    let Ok(resp) = http.get(format!("http://127.0.0.1:{port}/health")).send().await else {
-        return false;
-    };
-    if resp.status() != reqwest::StatusCode::OK {
-        return false;
-    }
-    let Ok(health) = resp.json::<serde_json::Value>().await else {
-        return false;
-    };
-    matches!(health["status"].as_str(), Some("ok" | "setup"))
-        && health["version"].as_str() == Some(env!("CARGO_PKG_VERSION"))
-        && health["pid"].as_u64() == Some(u64::from(expected_pid))
+async fn try_start(paths: &RuntimePaths) -> anyhow::Result<u32> {
+    // Surface a format error here as well as in the child's daemon log.
+    crate::composition::reset::check_store_formats(paths)?;
+    let client = miumiu_client::Client::connect_or_start(paths, &std::env::current_exe()?).await?;
+    let pid = client.health().await?.pid;
+    anyhow::ensure!(
+        service_status(paths).pid == Some(pid),
+        "daemon PID mismatch"
+    );
+    Ok(pid)
 }
 
 pub async fn service_stop(paths: &RuntimePaths) -> ServiceStopResult {

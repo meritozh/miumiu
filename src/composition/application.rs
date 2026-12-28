@@ -21,7 +21,7 @@ use crate::{
     prompt::SessionPrompts,
     tools::{registry::ToolRegistry, sandbox::Sandbox},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 use miumiu_core::{
     permission::{DriverModes, Reach},
     profiles::{KNOWLEDGE_MEMORY, WORKSPACE_READ},
@@ -32,7 +32,7 @@ pub use session::{SessionAgent, SessionOptions};
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
-    task::TaskTracker,
+    task::{task_tracker::TaskTrackerToken, TaskTracker},
 };
 
 pub struct Composition {
@@ -48,6 +48,7 @@ pub struct Composition {
     sandbox: Arc<Sandbox>,
     features: FeatureSnapshot,
     prompts: SessionPrompts,
+    skills: Vec<crate::skills::SkillPackage>,
     external_modes: BTreeMap<String, DriverModes>,
     mcp: McpRuntimeServices,
 }
@@ -90,6 +91,7 @@ impl Composition {
             sandbox,
             features,
             prompts,
+            skills: skills.packages,
             external_modes,
             mcp,
         };
@@ -137,6 +139,14 @@ impl Composition {
         DistillationState::Active
     }
 
+    pub fn skills(&self) -> &[crate::skills::SkillPackage] {
+        &self.skills
+    }
+
+    pub async fn mcp_status(&self) -> Vec<crate::mcp::client::McpConnectionStatus> {
+        self.mcp.manager.get_statuses().await
+    }
+
     pub fn workspace(&self) -> &Path {
         self.sandbox.root()
     }
@@ -159,16 +169,27 @@ impl Composition {
     }
 
     pub async fn shutdown(self) -> Result<()> {
+        Arc::new(self).shutdown_shared().await
+    }
+
+    /// Count externally scheduled work alongside the tasks we spawn.
+    pub(crate) fn task_token(&self) -> TaskTrackerToken {
+        self.tasks.token()
+    }
+
+    pub(crate) async fn shutdown_shared(self: Arc<Self>) -> Result<()> {
         self.stop.cancel();
         self.tasks.close();
         self.tasks.wait().await;
-        let kernel_result = match Arc::try_unwrap(self.kernel) {
+        let app = Arc::try_unwrap(self)
+            .map_err(|_| anyhow::anyhow!("composition still held after draining tracked tasks"))?;
+        let kernel_result = match Arc::try_unwrap(app.kernel) {
             Ok(kernel) => kernel.shutdown().await.map_err(anyhow::Error::from),
             Err(_) => Err(anyhow::anyhow!(
                 "kernel still held after draining tracked tasks"
             )),
         };
-        let disconnect = self.mcp.manager.disconnect_all().await;
+        let disconnect = app.mcp.manager.disconnect_all().await;
         match (kernel_result, disconnect) {
             (Err(kernel), Err(mcp)) => {
                 Err(kernel.context(format!("MCP disconnect also failed: {mcp:#}")))
@@ -246,14 +267,7 @@ async fn start_kernel(
 }
 
 fn open_store(paths: &RuntimePaths) -> Result<mmdb::Store> {
-    // Guard the additive entry point as well. Never create a second store
-    // alongside a pre-cutover installation.
-    for legacy in [&paths.runtime_store_dir, &paths.memory_store_dir] {
-        ensure!(
-            !Path::new(legacy).try_exists()?,
-            "legacy state at {legacy}; stop the daemon and run miumiu reset"
-        );
-    }
+    super::reset::check_store_formats(paths)?;
     let root = Path::new(&paths.store_dir);
     let store = if root.try_exists()? {
         mmdb::Store::open(root)

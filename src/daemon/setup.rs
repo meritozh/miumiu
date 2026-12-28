@@ -1,19 +1,12 @@
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::Arc;
 
 use anyhow::Context;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, watch};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
-use crate::daemon::protocol::{
-    load_or_create_capability, ControlStatus, SetupProviderOption, SetupRequest, SetupResponse,
-    DAEMON_API_VERSION,
-};
+use crate::daemon::protocol::{ControlStatus, SetupProviderOption, SetupRequest, DAEMON_API_VERSION};
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
 
@@ -213,101 +206,20 @@ fn persist_choices_impl(
     })
 }
 
-#[derive(Clone)]
-struct SetupState {
-    paths: RuntimePaths,
-    completed: mpsc::Sender<()>,
-}
-
-async fn apply(
-    State(state): State<Arc<SetupState>>,
-    Json(request): Json<SetupRequest>,
-) -> Response {
-    if let Err(error) = persist_valid_choices(&state.paths, &request) {
-        return super::server::setup_error(&error);
-    }
-    let _ = state.completed.try_send(());
-    Json(SetupResponse {
-        saved: true,
-        restart_required: false,
-    })
-    .into_response()
-}
-
-async fn skip(State(state): State<Arc<SetupState>>) -> Response {
-    if let Err(error) = persist_skip_setup(&state.paths) {
-        return super::server::setup_error(&error);
-    }
-    let _ = state.completed.try_send(());
-    Json(SetupResponse {
-        saved: true,
-        restart_required: false,
-    })
-    .into_response()
-}
-
-/// Own the control socket while configuration is incomplete. On success keep
-/// that same socket reserved while Runtime initializes, then give it to the
-/// production server. No runtime or memory database is opened by setup.
+/// Keep the port reserved while draining onboarding and starting the kernel.
+/// Completing setup cancels only this child, while shutdown cancels both.
 pub(crate) async fn serve_until_configured(
     paths: &RuntimePaths,
-    shutdown: &mut watch::Receiver<bool>,
-) -> anyhow::Result<Option<tokio::net::TcpListener>> {
-    let config = plugin_config::load_daemon_config(paths)?;
-    let capability = load_or_create_capability(&paths.memory_operator_capability())?;
-    let auth_token = config.effective_auth_token();
-    let (completed, mut receiver) = mpsc::channel(1);
-    let state = Arc::new(SetupState {
-        paths: paths.clone(),
-        completed,
-    });
-    let app = Router::new()
-        .route(
-            "/health",
-            get(|| async {
-                Json(json!({
-                    "status":"setup", "version":env!("CARGO_PKG_VERSION"), "pid":std::process::id()
-                }))
-            }),
-        )
-        .route(
-            "/v1/setup/status",
-            get(|State(state): State<Arc<SetupState>>| async move {
-                Json(build_control_status(&state.paths, true))
-            }),
-        )
-        .route("/v1/setup", post(apply))
-        .route("/v1/setup/skip", post(skip))
-        .layer(DefaultBodyLimit::max(1024 * 1024))
-        .layer(axum::middleware::from_fn_with_state(
-            super::auth::AuthState {
-                version: DAEMON_API_VERSION,
-                general_token: auth_token,
-                memory_operator_capability: capability,
-                data_root: paths.root.clone(),
-            },
-            super::auth::auth_middleware,
-        ))
-        .with_state(state);
-    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
-        .await?
-        .into_std()?;
-    let retained = tokio::net::TcpListener::from_std(listener.try_clone()?)?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    let configured = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let completed_flag = configured.clone();
-    let mut shutdown = shutdown.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = receiver.recv() => { completed_flag.store(true, std::sync::atomic::Ordering::SeqCst); }
-                _ = shutdown.changed() => {}
-            }
-        })
+    listener: TcpListener,
+    configured: CancellationToken,
+) -> anyhow::Result<TcpListener> {
+    let router = super::v2::setup_router(paths, configured.clone())?;
+    let retained = listener.into_std()?;
+    let socket = TcpListener::from_std(retained.try_clone()?)?;
+    axum::serve(socket, router)
+        .with_graceful_shutdown(configured.cancelled_owned())
         .await?;
-    Ok(configured
-        .load(std::sync::atomic::Ordering::SeqCst)
-        .then_some(retained))
+    Ok(TcpListener::from_std(retained)?)
 }
 
 #[cfg(test)]
@@ -346,7 +258,7 @@ mod tests {
     }
 
     async fn poll_ok(port: u16) -> bool {
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
         for _ in 0..100 {
             if http
                 .get(format!("http://127.0.0.1:{port}/health"))
@@ -505,78 +417,90 @@ mod tests {
             let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
             paths.bootstrap_directories().unwrap();
             let port = free_port().await;
-            std::fs::write(&paths.config, json!({"daemon":{"port":port}}).to_string()).unwrap();
+            let peer = crate::mcp::client::testing::echo_server().await;
+            let config =
+                json!({"daemon":{"port":port}, "mcp":{"servers":{"echo":{"url":peer.url}}}});
+            std::fs::write(&paths.config, config.to_string()).unwrap();
+            let skill = std::path::Path::new(&paths.skills_dir).join("demo");
+            std::fs::create_dir(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "Demo").unwrap();
 
-            let (_tx, mut rx) = watch::channel(false);
-            let sp = paths.clone();
-            let server = tokio::spawn(async move { serve_until_configured(&sp, &mut rx).await });
+            let shutdown = CancellationToken::new();
+            let server = tokio::spawn(crate::daemon::r#loop::run_daemon_loop(
+                paths.clone(),
+                shutdown.clone(),
+            ));
             assert!(poll_ok(port).await);
-
+            assert!(!std::path::Path::new(&paths.store_dir).exists());
+            assert!(crate::composition::reset::retire_state(&paths).is_err());
+            let url = format!("http://127.0.0.1:{port}");
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let unauth = http
+                .post(format!("{url}/v2/setup"))
+                .header(
+                    miumiu_client::API_VERSION_HEADER,
+                    miumiu_client::API_VERSION,
+                )
+                .json(&choices())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let client = miumiu_client::Client::connect(&paths).await.unwrap();
+            assert!(client.setup_status().await.unwrap().needs_setup);
+            let res = if is_skip {
+                client.skip_setup().await.unwrap()
+            } else {
+                client.setup(&choices()).await.unwrap()
+            };
+            assert!(res.saved && !res.restart_required);
+            // The client command deadline covers first-open fsyncs and MCP
+            // startup while the reserved socket waits for the new router.
+            let bootstrap = client.bootstrap().await.unwrap();
+            assert_eq!(bootstrap.chat_route.is_none(), is_skip);
+            assert_eq!(bootstrap.skills[0].id, "demo");
+            assert!(bootstrap.mcp[0].connected);
+            assert_eq!(bootstrap.mcp[0].tool_count, 1);
+            assert!(!client.setup_status().await.unwrap().needs_setup);
+            assert_eq!(
+                client.health().await.unwrap().api_version,
+                miumiu_client::API_VERSION
+            );
             let capability =
-                super::super::protocol::read_capability(&paths.memory_operator_capability())
+                miumiu_contracts::daemon::read_capability(&paths.memory_operator_capability())
                     .unwrap();
-            if !is_skip {
-                let unauth = reqwest::Client::new()
-                    .post(format!("http://127.0.0.1:{port}/v1/setup"))
+            for prefix in ["v1", "v3"] {
+                let response = http
+                    .get(format!("{url}/{prefix}/bootstrap"))
                     .header(
-                        crate::daemon::protocol::DAEMON_API_VERSION_HEADER,
-                        DAEMON_API_VERSION,
+                        miumiu_contracts::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER,
+                        &capability,
                     )
-                    .json(&choices())
+                    .header(
+                        miumiu_client::API_VERSION_HEADER,
+                        miumiu_client::API_VERSION,
+                    )
                     .send()
                     .await
                     .unwrap();
-                assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+                assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
             }
-            let client =
-                crate::daemon::client::DaemonClient::connected_for_test(port, capability.clone());
-            let status: ControlStatus = client.get_json("/v1/setup/status", &[]).await.unwrap();
-            assert!(status.needs_setup && status.data_root == paths.root);
-
-            let res: SetupResponse = if is_skip {
-                client.post_json("/v1/setup/skip", &json!({})).await.unwrap()
-            } else {
-                client.post_json("/v1/setup", &choices()).await.unwrap()
-            };
-            assert!(res.saved && !res.restart_required);
-
-            let retained = tokio::time::timeout(std::time::Duration::from_secs(5), server)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .expect("configured setup must retain its listening socket");
+            assert!(std::path::Path::new(&paths.store_dir)
+                .join("version")
+                .exists());
             assert!(!std::path::Path::new(&paths.memory_store_dir).exists());
-
-            let runtime = Arc::new(
-                crate::runtime::chat_runtime::Runtime::start(&paths)
-                    .await
-                    .unwrap(),
-            );
-            let (prod_tx, prod_rx) = watch::channel(false);
-            let production = super::super::server::ChatServer::start_with_listener(
-                runtime.clone(),
-                retained,
-                None,
-                capability,
-                prod_rx,
-            )
-            .await
-            .unwrap();
-            assert_eq!(production.port, port);
-            let bootstrap = client.bootstrap().await.unwrap();
-            assert_eq!(bootstrap.chat_route.is_none(), is_skip);
-            let after: ControlStatus = client.get_json("/v1/setup/status", &[]).await.unwrap();
-            assert!(!after.needs_setup);
-            prod_tx.send(true).unwrap();
-            production
-                .wait_for_shutdown(std::time::Duration::from_secs(5))
+            assert!(!std::path::Path::new(&paths.runtime_store_dir).exists());
+            use futures::StreamExt;
+            let mut inbox = client.inbox(None);
+            assert!(inbox.next().await.unwrap().unwrap().is_snapshot());
+            shutdown.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
                 .await
+                .unwrap()
+                .unwrap()
                 .unwrap();
-            runtime
-                .shutdown(std::time::Duration::from_secs(5))
-                .await
-                .unwrap();
+            assert!(!std::path::Path::new(&paths.pid_file).exists());
+            crate::composition::reset::retire_state(&paths).unwrap();
         }
     }
 }

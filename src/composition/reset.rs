@@ -1,0 +1,136 @@
+//! The daemon owns state-v2 as one unit, even during onboarding. Reset
+//! retires the directory with one rename, including the private capability.
+use anyhow::{ensure, Context, Result};
+use mmdb::{
+    store::STORE_FORMAT_ID,
+    store_format::{require_managed_store, StoreLease},
+};
+use plugin_config::RuntimePaths;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Refuse a pre-cutover root before serving setup or opening any database.
+/// The only database allowed inside the state directory is the kernel store.
+pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
+    let state = Path::new(&paths.state_dir);
+    if !state.try_exists()? {
+        return Ok(());
+    }
+    let store = Path::new(&paths.store_dir);
+    let current = store.try_exists()? || paths.memory_operator_capability().try_exists()?;
+    for entry in fs::read_dir(state)? {
+        let entry = entry?;
+        if entry.path() == store {
+            require_managed_store(store, STORE_FORMAT_ID).with_context(|| {
+                format!(
+                    "invalid {STORE_FORMAT_ID} at {}. Stop the daemon and run `miumiu reset`",
+                    store.display()
+                )
+            })?;
+        } else if !current
+            || !entry.file_type()?.is_file()
+            || entry.file_name() == "memory-operator.capability"
+        {
+            anyhow::bail!(
+                "legacy state at {}. Stop the daemon and run `miumiu reset` before starting this build",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The lock lives beside state so it still excludes another start during
+/// a rename. The database lease alone cannot protect the setup listener.
+pub(crate) fn state_lease(paths: &RuntimePaths) -> Result<StoreLease> {
+    StoreLease::acquire(&paths.state_dir).context("state is in use. Stop the daemon first")
+}
+
+pub fn retire_state(paths: &RuntimePaths) -> Result<PathBuf> {
+    let state = Path::new(&paths.state_dir);
+    ensure!(
+        state.try_exists()?,
+        "there is no state at {} to reset",
+        state.display()
+    );
+    let _state = state_lease(paths)?;
+    let store = Path::new(&paths.store_dir);
+    let _store = store
+        .try_exists()?
+        .then(|| StoreLease::acquire(store))
+        .transpose()
+        .context("kernel store is in use. Stop the daemon first")?;
+    fs::create_dir_all(&paths.retired_dir)?;
+    let name = state
+        .file_name()
+        .context("missing state directory name")?
+        .to_string_lossy();
+    let target = Path::new(&paths.retired_dir).join(format!("{name}-{}", uuid::Uuid::now_v7()));
+    fs::rename(state, &target)
+        .with_context(|| format!("moving {} to {}", state.display(), target.display()))?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_preserves_legacy_state_and_leaves_config_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        fs::write(&paths.config, "keep").unwrap();
+        for name in ["content-v2", "runtime-context-v1"] {
+            fs::create_dir(Path::new(&paths.state_dir).join(name)).unwrap();
+        }
+        assert!(check_store_formats(&paths)
+            .unwrap_err()
+            .to_string()
+            .contains("miumiu reset"));
+        let old = retire_state(&paths).unwrap();
+        assert!(old.join("content-v2").exists() && old.join("runtime-context-v1").exists());
+        assert_eq!(fs::read_to_string(&paths.config).unwrap(), "keep");
+        assert!(!Path::new(&paths.state_dir).exists());
+        check_store_formats(&paths).unwrap();
+    }
+
+    #[test]
+    fn a_previous_setup_capability_cannot_be_adopted_by_the_new_listener() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let old = Path::new(&paths.state_dir).join("memory-operator.capability");
+        fs::write(&old, "old").unwrap();
+        assert!(check_store_formats(&paths)
+            .unwrap_err()
+            .to_string()
+            .contains("miumiu reset"));
+        let retired = retire_state(&paths).unwrap();
+        assert_eq!(
+            fs::read_to_string(retired.join("memory-operator.capability")).unwrap(),
+            "old"
+        );
+        paths.bootstrap_directories().unwrap();
+        fs::write(paths.memory_operator_capability(), "new").unwrap();
+        check_store_formats(&paths).unwrap();
+    }
+
+    #[test]
+    fn reset_excludes_onboarding_and_open_kernel_stores() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let setup = state_lease(&paths).unwrap();
+        assert!(retire_state(&paths).is_err());
+        drop(setup);
+        let store = mmdb::Store::create(&paths.store_dir).unwrap();
+        check_store_formats(&paths).unwrap();
+        assert!(retire_state(&paths).is_err());
+        drop(store);
+        let retired = retire_state(&paths).unwrap();
+        require_managed_store(retired.join("mmdb-v8"), STORE_FORMAT_ID).unwrap();
+    }
+}

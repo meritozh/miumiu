@@ -1,4 +1,8 @@
+mod chat;
+pub use chat::run_chat;
+
 use clap::{Parser, Subcommand, ValueEnum};
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(name = "miumiu", version = "0.1.0")]
@@ -10,18 +14,18 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
-    /// Select execution harnesses and follow or control durable attempts.
+    /// Inspect configured agent profiles and available drivers.
     Harness {
         #[arg(long)]
         data_root: Option<std::path::PathBuf>,
         #[command(subcommand)]
-        subcommand: super::harness::HarnessCommands,
+        subcommand: HarnessCommands,
     },
     /// Start an interactive plain-text chat session, or send a targeted turn.
     Chat {
-        /// Target session ID (defaults to the daemon's default session).
+        /// Continue this session. Omit to open a new one. Busy sessions reject the input.
         #[arg(long)]
-        session: Option<String>,
+        session: Option<Uuid>,
         /// Send a single message non-interactively and exit.
         #[arg(long)]
         message: Option<String>,
@@ -29,8 +33,7 @@ pub enum Commands {
     /// Open the native NSH desktop app.
     Desktop,
     Config,
-    /// Set all conversation, run and context state aside so the next start begins
-    /// empty, e.g. after an upgrade changed a store format. Requires a stopped daemon.
+    /// Retire all sessions, memories, projects and layout. Stop the daemon first.
     Reset,
     Service {
         #[command(subcommand)]
@@ -41,36 +44,15 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: MemoryCommands,
     },
-    /// List approvals of running turns waiting for your answer.
-    Approvals {
-        /// Emit the approvals as JSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Answer a waiting approval by the id `miumiu approvals` shows. Accepts
-    /// by default.
-    Approve {
-        id: String,
-        /// Accept, and accept the same request for the rest of the session.
-        #[arg(long, conflicts_with_all = ["decline", "cancel"])]
-        for_session: bool,
-        /// Decline: the effect does not run and the turn goes on, unless an
-        /// external agent ends it there (agy does).
-        #[arg(long, conflicts_with = "cancel")]
-        decline: bool,
-        /// Decline and stop the turn that asked.
-        #[arg(long)]
-        cancel: bool,
+    /// List open gates, answer a question or approval, or resolve an uncertain effect.
+    Inbox {
+        #[command(subcommand)]
+        subcommand: Option<InboxCommands>,
     },
     /// Manage chat sessions.
     Session {
         #[command(subcommand)]
         subcommand: SessionCommands,
-    },
-    /// Read full, source-addressed session history.
-    Context {
-        #[command(subcommand)]
-        subcommand: ContextCommands,
     },
     Mcp {
         #[command(subcommand)]
@@ -85,28 +67,77 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: CatalogCommands,
     },
-    /// View audit logs (recent chat turns).
-    Log {
-        #[command(subcommand)]
-        subcommand: LogCommands,
+}
+
+#[derive(Subcommand)]
+pub enum HarnessCommands {
+    Profiles,
+    Candidates,
+}
+
+#[derive(Subcommand)]
+pub enum InboxCommands {
+    /// Show open gates as JSON, including their IDs and current revisions.
+    List,
+    /// Answer at the displayed revision. Use --text for a question.
+    Answer {
+        gate: Uuid,
+        #[arg(long)]
+        revision: u64,
+        #[arg(value_enum, required_unless_present = "text")]
+        decision: Option<DecisionArg>,
+        #[arg(long, conflicts_with = "decision")]
+        text: Option<String>,
     },
+    /// Record the outcome of an uncertain effect with supporting evidence.
+    Resolve {
+        gate: Uuid,
+        #[arg(value_enum)]
+        resolution: ResolutionArg,
+        #[arg(long)]
+        evidence: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum DecisionArg {
+    Accept,
+    AcceptForSession,
+    Decline,
+    Cancel,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ResolutionArg {
+    Applied,
+    Absent,
+    AbandonedWithRisk,
 }
 
 #[derive(Subcommand)]
 pub enum SessionCommands {
-    /// Set the modes the session's turns run at when they name none; the
-    /// profile it prefers stays.
+    /// Show all sessions as JSON.
+    List,
+    /// Show the session and a page of entries, optionally before a sequence number.
+    Show {
+        session: Uuid,
+        #[arg(long)]
+        before: Option<u64>,
+    },
+    /// Fork through a closed turn boundary, retaining the original bindings.
+    Fork {
+        session: Uuid,
+        #[arg(long)]
+        at: u64,
+    },
+    /// Change mode within the ceiling frozen when this session was opened.
     Mode {
-        session: String,
-        /// How far a turn acts before it asks; `default` leaves it to each
-        /// harness (the builtin runs full access, an external agent
-        /// auto-accept-edits). An external agent decides which of its
-        /// actions to ask about and may edit files or run commands without
-        /// asking, in any mode; MiuMiu answers only what it asks, by this
-        /// mode.
+        session: Uuid,
+        /// How far a turn acts before it asks. Default restores the session's initial runtime mode.
+        /// An external agent may act without asking in any mode.
         #[arg(value_enum)]
         mode: SessionModeArg,
-        /// Only read and plan: MiuMiu refuses every change it is asked
+        /// Only read and plan. MiuMiu refuses every change it is asked
         /// about. An external agent may still edit files or run commands
         /// without asking, even with --plan.
         #[arg(long)]
@@ -115,7 +146,7 @@ pub enum SessionCommands {
     /// Purge a chat session: preview what goes, then confirm. Its history and
     /// every memory taken from it are erased; forks keep their copies.
     Purge {
-        session: String,
+        session: Uuid,
         /// Confirm without the prompt (still refused if the session changed).
         #[arg(long)]
         yes: bool,
@@ -133,8 +164,8 @@ pub enum SessionModeArg {
 
 impl SessionModeArg {
     /// The runtime mode the session asks for; none for `default`.
-    pub fn runtime_mode(self) -> Option<miumiu_contracts::permission::RuntimeMode> {
-        use miumiu_contracts::permission::RuntimeMode;
+    pub fn runtime_mode(self) -> Option<miumiu_core::permission::RuntimeMode> {
+        use miumiu_core::permission::RuntimeMode;
         match self {
             Self::ApprovalRequired => Some(RuntimeMode::ApprovalRequired),
             Self::AutoAcceptEdits => Some(RuntimeMode::AutoAcceptEdits),
@@ -143,37 +174,6 @@ impl SessionModeArg {
             Self::Default => None,
         }
     }
-}
-
-#[derive(Subcommand)]
-pub enum ContextCommands {
-    /// List original history headers; use source to read an entry.
-    History {
-        session: String,
-        #[arg(long, default_value = "0")]
-        after: u64,
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
-    /// Read original bytes by sequence and offset; JSON bytes are lossless across UTF-8 boundaries.
-    Source {
-        session: String,
-        sequence: u64,
-        #[arg(long, default_value = "0")]
-        offset: u64,
-        #[arg(long, default_value = "8192")]
-        limit: usize,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum LogCommands {
-    /// Show recent chat turns.
-    Turns {
-        /// Maximum number of turns to show.
-        #[arg(long, default_value = "20")]
-        limit: usize,
-    },
 }
 
 #[derive(Subcommand)]
@@ -198,7 +198,7 @@ pub enum MemoryCommands {
     },
     /// Show one memory and what became of the conversations it came from.
     Show {
-        id: String,
+        id: Uuid,
         #[arg(long)]
         json: bool,
     },
@@ -210,7 +210,7 @@ pub enum MemoryCommands {
     },
     /// Rewrite a memory: the new revision is yours and has no sources.
     Edit {
-        id: String,
+        id: Uuid,
         text: String,
         /// Refuse unless this is still the memory's latest revision.
         #[arg(long)]
@@ -218,7 +218,7 @@ pub enum MemoryCommands {
     },
     /// Forget a memory: it is no longer listed or recalled.
     Forget {
-        id: String,
+        id: Uuid,
         #[arg(long)]
         expected_revision: Option<u64>,
     },
@@ -232,13 +232,13 @@ pub enum MemoryCommands {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MemoryClassArg {
-    /// About you: put ahead of every chat.
+    /// About you. Eligible for trusted new builtin sessions.
     Personal,
-    /// About the world: recalled when it matches the conversation.
+    /// About the world.
     Knowledge,
 }
 
-impl From<MemoryClassArg> for miumiu_contracts::memory::MemoryClass {
+impl From<MemoryClassArg> for miumiu_client::MemoryClass {
     fn from(class: MemoryClassArg) -> Self {
         match class {
             MemoryClassArg::Personal => Self::Personal,
@@ -279,12 +279,17 @@ pub enum CatalogCommands {
 /// `--help` and `--version` print and exit 0; anything clap rejects (an unknown or
 /// retired subcommand, a bad flag) prints clap's error to stderr and exits 2.
 pub fn parse_args_help() -> Option<Cli> {
-    use clap::CommandFactory;
     use clap::error::ErrorKind;
+    use clap::CommandFactory;
     match Cli::try_parse() {
         Ok(cli) => Some(cli),
-        Err(e) if std::env::args_os().len() <= 1
-            && matches!(e.kind(), ErrorKind::MissingSubcommand | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand) =>
+        Err(e)
+            if std::env::args_os().len() <= 1
+                && matches!(
+                    e.kind(),
+                    ErrorKind::MissingSubcommand
+                        | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                ) =>
         {
             let mut buf = Vec::new();
             let _ = Cli::command().write_long_help(&mut buf);
@@ -299,6 +304,8 @@ pub fn parse_args_help() -> Option<Cli> {
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    const ID: &str = "01940101-0000-7000-8000-000000000001";
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).unwrap()
@@ -319,7 +326,7 @@ mod tests {
                 "miumiu",
                 "chat",
                 "--session",
-                "sess-1",
+                ID,
                 "--message",
                 "Continue this session"
             ])
@@ -327,107 +334,128 @@ mod tests {
             Commands::Chat {
                 session: Some(s),
                 message: Some(m),
-            } if s == "sess-1"
+            } if s.to_string() == ID
                 && m == "Continue this session"
         ));
         assert!(Cli::try_parse_from(["miumiu", "chat", "--topic", "x"]).is_err());
         assert!(Cli::try_parse_from(["miumiu", "chat", "--reply-to", "item"]).is_err());
         assert!(Cli::try_parse_from(["miumiu", "context", "topics", "sess-1"]).is_err());
-        assert!(matches!(parse(&["miumiu", "desktop"]).command, Commands::Desktop));
         assert!(matches!(
-            parse(&["miumiu", "context", "source", "research-session", "7", "--offset", "8191", "--limit", "8192"]).command,
-            Commands::Context { subcommand: ContextCommands::Source { session, sequence: 7, offset: 8191, limit: 8192 } } if session == "research-session"
+            parse(&["miumiu", "desktop"]).command,
+            Commands::Desktop
         ));
+        for cmd in ["approvals", "approve", "context", "log"] {
+            assert!(Cli::command().find_subcommand(cmd).is_none());
+        }
+        let cli = Cli::command();
+        let harness = cli.find_subcommand("harness").unwrap();
+        assert_eq!(
+            harness
+                .get_subcommands()
+                .map(|c| c.get_name())
+                .collect::<Vec<_>>(),
+            ["profiles", "candidates"]
+        );
+        parse(&["miumiu", "session", "list"]);
+        parse(&["miumiu", "session", "show", ID, "--before", "10"]);
+        parse(&["miumiu", "session", "fork", ID, "--at", "4"]);
     }
 
     #[test]
-    fn approval_commands_parse_one_answer() {
-        assert!(matches!(parse(&["miumiu", "approvals"]).command, Commands::Approvals { json: false }));
-        assert!(matches!(parse(&["miumiu", "approvals", "--json"]).command, Commands::Approvals { json: true }));
-        assert!(matches!(
-            parse(&["miumiu", "approve", "1a2b3c4d5e6f"]).command,
-            Commands::Approve { id, for_session: false, decline: false, cancel: false } if id == "1a2b3c4d5e6f"
-        ));
-        for (flag, expected) in [("--for-session", (true, false, false)), ("--decline", (false, true, false)), ("--cancel", (false, false, true))] {
-            let Commands::Approve { for_session, decline, cancel, .. } = parse(&["miumiu", "approve", "a", flag]).command else {
-                panic!("{flag}");
-            };
-            assert_eq!((for_session, decline, cancel), expected, "{flag}");
+    fn gate_commands_require_an_explicit_revision_or_evidence() {
+        parse(&["miumiu", "inbox"]);
+        parse(&["miumiu", "inbox", "list"]);
+        for choice in ["accept", "accept-for-session", "decline", "cancel"] {
+            parse(&["miumiu", "inbox", "answer", ID, choice, "--revision", "3"]);
         }
-        for both in [["--for-session", "--decline"], ["--decline", "--cancel"], ["--for-session", "--cancel"]] {
-            assert!(Cli::try_parse_from(["miumiu", "approve", "a", both[0], both[1]]).is_err(), "{both:?}");
-        }
-        assert!(Cli::try_parse_from(["miumiu", "approve"]).is_err());
-    }
-
-    /// The owner's exits from a reply that waits to be saved take the
-    /// attempt's key; a queued message is withdrawn by the id it was sent
-    /// with, which `submit` now takes as `--message-id`, and `receipt` too.
-    #[test]
-    fn held_reply_and_queued_message_commands_parse() {
-        use super::super::harness::{AttemptArgs, HarnessCommands};
-        let harness = |args: &[&str]| match parse(args).command {
-            Commands::Harness { subcommand, .. } => subcommand,
-            _ => panic!("{args:?}"),
-        };
-        let key = |args: &AttemptArgs| (args.run.clone(), args.attempt.clone(), args.fence);
-        let HarnessCommands::RetryProjection(args) = harness(&["miumiu", "harness", "retry-projection", "run-1", "a-1", "--fence", "2"]) else {
-            panic!("retry-projection");
-        };
-        assert_eq!(key(&args), ("run-1".into(), "a-1".into(), 2));
-        let HarnessCommands::AbandonProjection(args) = harness(&["miumiu", "harness", "abandon-projection", "run-1", "a-1", "--fence", "2"]) else {
-            panic!("abandon-projection");
-        };
-        assert_eq!(key(&args), ("run-1".into(), "a-1".into(), 2));
-        assert!(matches!(
-            harness(&["miumiu", "harness", "withdraw", "chat-1", "msg-1"]),
-            HarnessCommands::Withdraw { session, message_id } if session == "chat-1" && message_id == "msg-1"
-        ));
-        assert!(matches!(
-            harness(&["miumiu", "harness", "submit", "chat-1", "hello", "--message-id", "msg-1"]),
-            HarnessCommands::Submit { message_id: Some(id), .. } if id == "msg-1"
-        ));
-        assert!(matches!(
-            harness(&["miumiu", "harness", "receipt", "chat-1", "msg-1"]),
-            HarnessCommands::Receipt { message_id, .. } if message_id == "msg-1"
-        ));
-        for invalid in [
-            &["miumiu", "harness", "abandon-projection", "run-1", "a-1"][..],
-            &["miumiu", "harness", "retry-projection", "run-1"],
-            &["miumiu", "harness", "withdraw", "chat-1"],
-            &["miumiu", "harness", "submit", "chat-1", "hello", "--request-id", "msg-1"],
+        parse(&[
+            "miumiu",
+            "inbox",
+            "answer",
+            ID,
+            "--text",
+            "yes",
+            "--revision",
+            "2",
+        ]);
+        parse(&[
+            "miumiu",
+            "inbox",
+            "resolve",
+            ID,
+            "absent",
+            "--evidence",
+            "file missing",
+        ]);
+        for args in [
+            &["answer", ID, "accept"][..],
+            &["answer", ID, "--revision", "3"],
+            &["answer", ID, "--revision", "3", "accept", "--text", "yes"],
+            &["resolve", ID, "applied"],
         ] {
-            assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+            assert!(Cli::try_parse_from(["miumiu", "inbox"].iter().chain(args)).is_err());
         }
     }
 
     #[test]
     fn session_purge_parses() {
         assert!(matches!(
-            parse(&["miumiu", "session", "purge", "chat-1"]).command,
-            Commands::Session { subcommand: SessionCommands::Purge { session, yes: false } } if session == "chat-1"
+            parse(&["miumiu", "session", "purge", ID]).command,
+            Commands::Session { subcommand: SessionCommands::Purge { session, yes: false } } if session.to_string() == ID
         ));
         assert!(Cli::try_parse_from(["miumiu", "session", "purge"]).is_err());
     }
 
     #[test]
     fn session_mode_parses_each_runtime_mode_and_plan() {
-        use miumiu_contracts::permission::RuntimeMode;
+        use miumiu_core::permission::RuntimeMode;
         let mode = |args: &[&str]| match parse(args).command {
-            Commands::Session { subcommand: SessionCommands::Mode { session, mode, plan } } => (session, mode.runtime_mode(), plan),
+            Commands::Session {
+                subcommand:
+                    SessionCommands::Mode {
+                        session,
+                        mode,
+                        plan,
+                    },
+            } => (session, mode.runtime_mode(), plan),
             _ => panic!("{args:?}"),
         };
-        assert_eq!(mode(&["miumiu", "session", "mode", "s1", "auto-accept-edits", "--plan"]), ("s1".into(), Some(RuntimeMode::AutoAcceptEdits), true));
+        assert_eq!(
+            mode(&[
+                "miumiu",
+                "session",
+                "mode",
+                ID,
+                "auto-accept-edits",
+                "--plan"
+            ]),
+            (
+                ID.parse().unwrap(),
+                Some(RuntimeMode::AutoAcceptEdits),
+                true
+            )
+        );
         for (name, runtime) in [
             ("approval-required", Some(RuntimeMode::ApprovalRequired)),
             ("auto", Some(RuntimeMode::Auto)),
             ("full-access", Some(RuntimeMode::FullAccess)),
             ("default", None),
         ] {
-            assert_eq!(mode(&["miumiu", "session", "mode", "s1", name]), ("s1".into(), runtime, false), "{name}");
+            assert_eq!(
+                mode(&["miumiu", "session", "mode", ID, name]),
+                (ID.parse().unwrap(), runtime, false),
+                "{name}"
+            );
         }
-        for invalid in [&["miumiu", "session", "mode", "s1", "plan"][..], &["miumiu", "session", "mode", "s1"], &["miumiu", "session", "mode", "s1", "full_access"]] {
-            assert!(Cli::try_parse_from(invalid.iter().copied()).is_err(), "{invalid:?}");
+        for invalid in [
+            &["miumiu", "session", "mode", ID, "plan"][..],
+            &["miumiu", "session", "mode", ID],
+            &["miumiu", "session", "mode", ID, "full_access"],
+        ] {
+            assert!(
+                Cli::try_parse_from(invalid.iter().copied()).is_err(),
+                "{invalid:?}"
+            );
         }
     }
 
@@ -436,10 +464,21 @@ mod tests {
     #[test]
     fn session_mode_help_says_an_external_agent_may_act_without_asking() {
         let cli = Cli::command();
-        let mode = cli.find_subcommand("session").and_then(|s| s.find_subcommand("mode")).unwrap();
+        let mode = cli
+            .find_subcommand("session")
+            .and_then(|s| s.find_subcommand("mode"))
+            .unwrap();
         for id in ["mode", "plan"] {
-            let help = mode.get_arguments().find(|a| a.get_id() == id).and_then(|a| a.get_help()).unwrap().to_string();
-            assert!(help.contains("An external agent") && help.contains("without asking"), "{id}: {help}");
+            let help = mode
+                .get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_help())
+                .unwrap()
+                .to_string();
+            assert!(
+                help.contains("An external agent") && help.contains("without asking"),
+                "{id}: {help}"
+            );
         }
     }
 
@@ -451,18 +490,52 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["miumiu", "memory", "list", "--class", "knowledge", "--json"]).command,
-            Commands::Memory { subcommand: MemoryCommands::List { class: Some(MemoryClassArg::Knowledge), json: true } }
+            Commands::Memory {
+                subcommand: MemoryCommands::List {
+                    class: Some(MemoryClassArg::Knowledge),
+                    json: true
+                }
+            }
         ));
         assert!(matches!(
-            parse(&["miumiu", "memory", "edit", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "new text", "--expected-revision", "2"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Edit { expected_revision: Some(2), .. } }
+            parse(&[
+                "miumiu",
+                "memory",
+                "edit",
+                ID,
+                "new text",
+                "--expected-revision",
+                "2"
+            ])
+            .command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Edit {
+                    expected_revision: Some(2),
+                    ..
+                }
+            }
         ));
         assert!(matches!(
-            parse(&["miumiu", "memory", "forget", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Forget { expected_revision: None, .. } }
+            parse(&["miumiu", "memory", "forget", ID]).command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Forget {
+                    expected_revision: None,
+                    ..
+                }
+            }
         ));
-        assert!(matches!(parse(&["miumiu", "memory", "show", "01ARZ3NDEKTSV4RRFFQ69G5FAV"]).command, Commands::Memory { subcommand: MemoryCommands::Show { json: false, .. } }));
-        assert!(matches!(parse(&["miumiu", "memory", "clear", "--yes"]).command, Commands::Memory { subcommand: MemoryCommands::Clear { yes: true } }));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "show", ID]).command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Show { json: false, .. }
+            }
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "clear", "--yes"]).command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Clear { yes: true }
+            }
+        ));
     }
 
     #[test]

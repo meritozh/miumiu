@@ -51,6 +51,8 @@ async fn bootstrap(State(app): State<App>) -> Reply<wire::Bootstrap> {
         sessions: sessions::all(&app).await?,
         projects: projects::all(&app).await?,
         providers,
+        mcp: app.mcp_status().await,
+        skills: app.skills().to_vec(),
         models: models(&app, None),
         chat_route: app.registry().route_for(TaskType::Chat),
     }))
