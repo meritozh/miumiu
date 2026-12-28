@@ -2,7 +2,7 @@
 
 macOS 上的 MiuMiu Desktop 随 App 交付同一个 `miumiu` 二进制作为独立子进程，由 App 启动、持有、停止；不把内核嵌进 GUI 进程，也不用自重执行、XPC 或 SMAppService。
 
-- **Run：** `00bd437a37c1f7f38932f7fbb64f378e`，synthesize 节点（planner），2026-12-28。
+- **Run：** `00bd437a37c1f7f38932f7fbb64f378e`，synthesize 节点（planner）初稿 + review 节点（[review.md](/Users/gaowanqiu/.t3/flow-runs/00bd437a37c1f7f38932f7fbb64f378e/review.md)）复核修订，2026-12-28。
 - **输入：** [research-1.md](/Users/gaowanqiu/.t3/flow-runs/00bd437a37c1f7f38932f7fbb64f378e/research-1.md)（S1）、[research-2.md](/Users/gaowanqiu/.t3/flow-runs/00bd437a37c1f7f38932f7fbb64f378e/research-2.md)（S2）、[research-3.md](/Users/gaowanqiu/.t3/flow-runs/00bd437a37c1f7f38932f7fbb64f378e/research-3.md)（S3），以及 [CONTRIBUTING.md](../../CONTRIBUTING.md)、[AGENTS.md](../../AGENTS.md)。
 - **席位：** 按 `~/.t3/flow-models.json` 中 `researcher.council = ["opus", "astra", "neon"]` 的顺序，S1 = Opus，S2 = Astra，S3 = Neon。
 - **仓库：** MiuMiu `main` @ `872af387`，NSH `0.11.0 (02c8f4f)`。本节点只新增本文件，不改源码、配置或其他文档，没有运行 Cargo、NSH、打包、签名或公证。
@@ -208,7 +208,7 @@ C1 唯一的明显优势是打包成本低。apple-ship 已经提供 `pre_build`
   - `shutdownDaemon()` 在 Rust 里自带上限（§7.3 的 15 s），不依赖 JS 计时；
   - 处理器在 `finally` 里调用 `Application.quit()`，停服失败也照样退出，残留由生命线收尾；
   - 重复按 Cmd+Q 加入正在进行的停机，不另起一次。
-- **绕过 `quitRequest` 的路径：** App 内部主动调用的 `quit()`、`restart()` 与更新安装都不经过 `quitRequest`，必须先调用同一个 `shutdownDaemon()`。
+- **绕过 `quitRequest` 的路径：** App 内部主动调用的 `quit()`、`restart()` 与显式更新安装（`installAndRestart()` / `installOnQuit()`）都不经过 `quitRequest`，必须先调用同一个 `shutdownDaemon()`。注意 NSH 内置的 `promptForUpdate()`（`desktop/.nsh/types/nsh/updater.d.ts:142` [R]）会直接从原生对话框触发安装与重启，不提供 JS 预安装钩子，因此更新应由自绘 UI 显式编排（或在未来启用 `promptForUpdate()` 时允许新 App 的 `Probing` 等待旧代排空，见 §7.2）。
 - **JS 引擎卡死时：** Cmd+Q 不会有任何反应，因为监听器存在就取消了默认终止。只有 Force Quit 能结束 App，之后由生命线收尾（§11.1）。
 
 ### 5.3 已有 CLI daemon 时怎么办
@@ -271,6 +271,12 @@ S1 给 10 s，S2 给 20 + 5 s，S3 给 8 s / 15 s，都没有测过。本文取 
 - **Tauri：** S3 说 sidecar 有父死保护；S1 引用重新打开的孤儿 sidecar issue，S2 说打包声明本身不提供父死清理。本文按 S1/S2：Tauri 证明「只靠父端清理会在崩溃时泄漏」。
 - **Ollama 的 helper 位置：** S3 断言放 Resources 不合规，S1、S2 指出 Ollama 实际就放在 Resources。
 
+### 5.13 Attached 的 daemon 退出后是否自动拉起 Owned
+
+- **S1：** 连接断开后重新探测，若 `Absent` 则 spawn 自己的 helper，转为 `Owned`。
+- **S2：** 已验证的 daemon 后来拒绝连接时，只能重探或报告已停止，绝不在后台静默 spawn（`research-2.md`）。
+- **裁决：不自动 spawn（S2）。** 否则用户在终端执行 `miumiu service stop && miumiu reset` 时，开着的 Desktop 会立刻重新 spawn 并抢走 `state_lease`，导致 `retire_state` 报 `state is in use`（`src/composition/reset.rs:42-44,52` [R]），也与 `Owned` 被外部停止后进入 `StoppedExternally` 的规则自相矛盾。确认 `Absent` 后统一进入 `StoppedExternally`，由用户点击「启动」再切回 `Owned`。
+
 ---
 
 ## 6. 目标架构
@@ -318,10 +324,10 @@ miumiu daemon（helper 进程）── state_lease → setup 或 Composition →
 | 模块 | 持有的事实 | 接口与契约（提议） |
 | --- | --- | --- |
 | `crates/miumiu-client/src/daemon.rs`、`connection.rs` | spawn 契约；身份验证 | 连接与启动拆成两件事：`probe(paths)` 返回 `Ready{client, pid}`、`Absent`（连接被拒且无存活 PID）、`Starting/Draining`（PID 存活但不可连或 503），身份/版本/鉴权错误一律报错，不 spawn。`spawn(paths, exe, DaemonLifetime)` 在 `Owned` 时返回 `OwnedDaemon { child, lifeline: ChildStdin }`。CLI 的 `connect_or_start` 内部组合二者，行为不变。客户端不按调用者名字分支。 |
-| `src/daemon/service.rs::run_foreground`，标志定义在 `src/transport/cli.rs:184` 附近，分派在 `src/main.rs:181` | 停机触发源 | `--exit-on-stdin-eof`（显式标志，不从「stdin 是管道」推断）。打开后：fd 0 设 `FD_CLOEXEC`；起一个独立 OS 线程阻塞读 fd 0，读到 EOF 或出错就 `shutdown.cancel()`，与 INT/TERM 同一路径；同一线程在取消后启动单调计时的看门狗，超过上限就 `process::exit` 并写日志（S2：不依赖可能卡住的 tokio runtime）。`CancellationToken` 往下的内容不变。 |
-| `crates/miumiu-native/src/host.rs` | Desktop 与 daemon 的关系 | 用串行处理的状态机替换 `OnceCell<Client>`（§7.1）。一个任务负责启动、重启、停机与子进程退出事件，并发请求合并成同一个 future，调用方的 future 被取消也不会丢失已 spawn 的进程（S2）。解析器分两种模式，见 §8.3。 |
+| `src/daemon/service.rs::run_foreground`、`src/daemon/loop.rs`，标志定义在 `src/transport/cli.rs:184` 附近，分派在 `src/main.rs:181` | 停机触发源、租约与 PID 清理 | `--exit-on-stdin-eof`（显式标志，不从「stdin 是管道」推断）。打开后：将继承来的 fd 0 经 `F_DUPFD_CLOEXEC` 复制到独立的高位私有 fd，并把 fd 0 重定向到 `/dev/null`（避免以后有子进程继承 stdin 时踩到被关闭的 fd 0）；独立 OS 线程阻塞读该私有 fd，读到 EOF 或出错就 `shutdown.cancel()`，与 INT/TERM 同一路径；同一线程在取消后启动单调计时的看门狗，超时前先调用 `try_remove_pid_file_if_matches` 再 `process::exit` 并写日志（S2：不依赖可能卡住的 tokio runtime）。同时：`run_daemon_loop` 为 `state_lease` 的 `Busy` 竞争返回稳定、可区分的退出码（区别于配置错误、旧格式拒绝或 bind 失败）；一旦拿到独占 `state_lease`（`loop.rs:13` [R]），直接原子覆写过期的 `run/miumiu.pid`，不再因 PID 复用（`is_pid_alive` 将 `EPERM` 视为存活，`daemon.rs:226-237` [R]）而误判退出。`CancellationToken` 往下的内容不变。 |
+| `crates/miumiu-native/src/host.rs` | Desktop 与 daemon 的关系 | 用串行处理的状态机替换 `OnceCell<Client>`（§7.1）。一个任务负责启动、重启、停机与子进程退出事件，并发请求合并成同一个 future，调用方的 future 被取消也不会丢失已 spawn 的进程（S2）。在 `SIGKILL` 并回收自己的 `Child` 后，调用 `try_remove_pid_file_if_matches` 清理可能残留的 PID 文件。解析器分两种模式，见 §8.3。 |
 | `crates/miumiu-native/src/lib.rs`（`MiuMiuNative`） | TSX 可见的面 | `daemonStatus()` / `watchDaemon(cb)` 返回 `{ ownership: "owned" \| "attached" \| "none", phase, reason?, logPath? }`；`restartDaemon()` 只在 Owned 有效；`shutdownDaemon()` 幂等，Owned 时停服并回收，Attached 时只断开。TSX 不接触 PID、路径、信号或令牌。 |
-| `desktop/App.tsx`、`SettingsView.tsx`、`locales/{en,zh}.yml` | 退出意图与展示 | 根组件注册 `quitRequest` 并设置 `system: true`；`cleanup` 只释放 UI 资源（热重载不能停 daemon，S3）。`restartRequired` 在 Owned 时变成「重启服务」按钮，在 Attached 时变成说明。新增文案中英同改。 |
+| `desktop/App.tsx`、`SettingsView.tsx`、`locales/{en,zh}.yml` | 退出意图与展示 | 根组件注册 `quitRequest` 并调用 `setQuitRequestOptions({ system: true })`（热重载重建根组件时两者都需重新注册，因为替换 App 会恢复默认 quit 选项并取消未决请求，`desktop/.nsh/types/nsh/desktop.d.ts:636` [R]）；`cleanup` 只释放 UI 资源（热重载不能停 daemon，S3）。`restartRequired` 在 Owned 时变成「重启服务」按钮，在 Attached 时变成说明。新增文案中英同改。 |
 | `apple-ship.toml`（新增）+ apple-ship | 制品组装 | `pre_build_macos` 构建 `miumiu`，嵌入 helper 并签名，见 §8。 |
 
 **错误语义：**
@@ -343,13 +349,14 @@ Probing ──Absent──────────────────▶ Sp
 Probing ──Starting/Draining───────▶ Probing（等待，受启动预算约束）
 Probing ──身份/版本/鉴权错误──────▶ Failed(reason)
 Spawning(g) ──握手成功 且 pid==Child.id──▶ Owned(g, Setup|Ready)
-Spawning(g) ──Child 退出（租约竞争失败）──▶ 回收 → Probing（胜者 → Attached）
+Spawning(g) ──Child 以 Busy 退出码退出（租约竞争失败）──▶ 回收 → Probing（至多复探一次，胜者 → Attached）
+Spawning(g) ──Child 其他早期退出（配置/旧格式/启动失败）──▶ 回收 → Failed(exit, log)（不重试）
 Spawning(g) ──超时──────────────────────▶ 回收 → Failed(log)
 Owned(g) ──restartDaemon────────▶ Draining(g) ──Reaped──▶ Spawning(g+1)
 Owned(g) ──shutdownDaemon───────▶ Draining(g) ──Reaped──▶ Idle
 Owned(g) ──Child 退出码 0，非本方发起──▶ StoppedExternally（提供「启动」→ Probing）
 Owned(g) ──Child 非零退出或被信号杀──▶ Failed(exit, log)（提供「重启服务」→ Probing）
-Attached ──连接持续失败──▶ Probing（若对方已退出：Absent → Spawning，此后为 Owned）
+Attached ──连接持续失败──▶ Reprobing（仅探测，不 spawn）──Ready──▶ Attached / ──Absent──▶ StoppedExternally（提供「启动」→ Probing）
 Attached ──shutdownDaemon──▶ Idle（只断开）
 任一启动阶段收到 shutdownDaemon ──▶ 关闭启动入口 → 回收已建 Child → Idle
 ```
@@ -362,18 +369,18 @@ Attached ──shutdownDaemon──▶ Idle（只断开）
 | --- | --- |
 | **正常启动，无 daemon** | 先探测，`Absent` 后 spawn helper，握手确认 `pid == Child.id`，进入 `Owned`。启动预算沿用 45 s（C3）。 |
 | **启动时已有 CLI daemon** | 验证通过后进入 `Attached`，常驻标注（Q3）。不停止、不重启它。 |
-| **冷启动竞争**（CLI 与 Desktop 同时启动） | 由租约与 bind 仲裁。Desktop 的子进程拿不到租约就退出（`loop.rs:13-17` [R]），监督器回收它，重新探测后连到胜者，标为 `Attached`，绝不把胜者标成 `Owned`。 |
+| **冷启动竞争**（CLI 与 Desktop 同时启动） | 由租约与 bind 仲裁。Desktop 的子进程拿不到 `state_lease` 时以专用的 `Busy` 退出码退出；监督器回收它后至多复探一次并连到胜者，标为 `Attached`，绝不把胜者标成 `Owned`。其他早期非零退出（如 `UnknownFeature` 配置错误 `loop.rs:33-39` [R]、旧格式状态 `reset.rs:35-38` [R]）不复探、不重试，直接进入 `Failed(exit, log)`，保留现有 `connect_or_start` 的快速失败语义（`connection.rs:117-125` [R]）。 |
 | **Desktop 运行中，CLI 发命令** | CLI 的 `connect_or_start` 连到 Owned daemon（同根同端口），只有一个写者。CLI 退出不影响服务。 |
 | **关闭最后一个窗口** | 不是退出。`quitMode: platform` 下 App 留在 Dock，daemon 不动。 |
-| **`nsh dev` 热重载** | 只重新挂载 TSX。监督器在 native 静态宿主里，写端仍在，daemon 不动；`quitRequest` 监听器重新注册，处理器幂等。 |
+| **`nsh dev` 热重载** | 只重新挂载 TSX。监督器在 native 静态宿主里，写端仍在，daemon 不动；根组件重新挂载时必须重新注册 `quitRequest` 监听器并再次调用 `setQuitRequestOptions({ system: true })`（NSH 替换 App 会恢复默认 quit 选项并取消未决请求，`desktop/.nsh/types/nsh/desktop.d.ts:636` [R]），处理器幂等。 |
 | **Cmd+Q / 菜单退出 / 登出** | `quitRequest`：停止接收新工作，取消本代订阅，调用 `shutdownDaemon()`，即关闭写端、等待退出、超时后升级（§7.3），然后在 `finally` 里调用 `Application.quit()`。JS 引擎卡死时 Cmd+Q 无效，只能 Force Quit，见下一行。Attached 时只断开。挂在上面的 CLI 流会收到断开，下一个 CLI 命令自己 spawn `Detached` daemon（C3）。在途回合是否先确认见 Q2。 |
 | **App 崩溃、`engine_thread_lost`、Force Quit、SIGKILL** | 内核关闭进程的 fd，写端随之关闭，daemon 读到 EOF，走同一取消路径排空，看门狗兜底。S1、S2 都在本机用一次性进程验证过「父进程 SIGKILL 后子进程读到 EOF」，S2 还验证了「监听注册前父进程已死」（【实测·S1】【实测·S2】）。 |
-| **写端泄漏** | S1 第一次实验失败，原因是另一个后代继承了写端；S2 用 `dup` 复现了「多一份写端时不会有 EOF」（【实测·S1】【实测·S2】）。所以写端必须 CLOEXEC、只在 App 进程里；daemon 的 fd 0 也设 CLOEXEC，不给工具继承。 |
+| **写端泄漏** | S1 第一次实验失败，原因是另一个后代继承了写端；S2 用 `dup` 复现了「多一份写端时不会有 EOF」（【实测·S1】【实测·S2】）。所以写端必须 CLOEXEC、只在 App 进程里；daemon 侧立刻把生命线 `F_DUPFD_CLOEXEC` 到高位私有 fd 并将 fd 0 重定向到 `/dev/null`，避免任何子进程继承生命线或踩到关闭的 fd 0。 |
 | **daemon 致命停机或异常退出** | 监督器作废旧代的 `Client` 与订阅，进入 `Failed`，显示退出码和日志路径。不自动重启（Q4），不自动 reset，不重放写操作（S2）。 |
 | **终端执行 `miumiu service stop`** | Owned daemon 按 PID 文件收到 SIGTERM，排空后以 0 退出，监督器进入 `StoppedExternally`，提供「启动」。 |
 | **配置要求重启**（`restart_required`） | Owned：显示「重启服务」，走 `Draining(g) → Spawning(g+1)`，重新握手，重新 bootstrap 并读取设置。会话流按 era/cursor 续接或取快照，inbox 重连强制快照（`crates/miumiu-client/src/stream.rs:34-40` [S3]）。Attached：说明服务由外部启动，需要由所有者重启。 |
-| **Attached 的 daemon 退出** | 连接失败，重新探测，`Absent` 时 spawn 自己的 helper，此后为 `Owned`（S1）。 |
-| **App 更新** | 任何安装 API 之前先 `shutdownDaemon()` 并确认回收；旧 helper 停不下来就不安装、不重启，显示失败（S2）。nsh-updater 原子替换整个 `Contents` 并做 `codesign --verify --deep --strict`（S1、S2、S3），helper 与 App 同时换代。`nsh.json` 目前没有更新源（S2），首版不启用自动更新，只固定这条顺序。 |
+| **Attached 的 daemon 退出** | 连接失败后只做只读复探（不自动 spawn）；若确认 `Absent`，进入 `StoppedExternally` 并提供「启动」按钮，用户显式点击后才走 `Probing → Spawning` 成为 `Owned`（见 §5.13）。 |
+| **App 更新** | 显式安装路径（`checkForUpdate` → `downloadUpdate` → `shutdownDaemon()` → `installAndRestart()` / `installOnQuit()`）在安装前先停服并确认回收；旧 helper 停不下来就不安装、不重启，显示失败（S2）。禁用 NSH 原生内置的 `promptForUpdate()`（`updater.d.ts:142` [R]），因其直接触发安装与重启且无 JS 预安装钩子（若未来改用它，则需依赖生命线及新 App 在 `Probing` 中等待旧代 PID 排空）。nsh-updater 原子替换整个 `Contents` 并做 `codesign --verify --deep --strict`（S1、S2、S3），helper 与 App 同时换代。`nsh.json` 目前没有更新源（S2），首版不启用自动更新，只固定这条顺序。 |
 | **`Application.restart()`**（例如切换语言） | 与更新同一顺序：先停服，再重启。 |
 | **版本不一致的外部 daemon**（PATH 上的旧 `miumiu`） | 握手得到 `Error::Version`，进入 `Failed`，显示对方 PID 与 `miumiu service stop`。不替换、不 kill。 |
 
@@ -381,9 +388,9 @@ Attached ──shutdownDaemon──▶ Idle（只断开）
 
 | 阶段 | 初值 | 依据 |
 | --- | --- | --- |
-| daemon 看门狗：取消后到强制 `exit` | 10 s | S1。任何触发源都计时，覆盖卡住的 MCP 服务器。 |
+| daemon 看门狗：取消后到强制 `exit` | 10 s | S1。任何触发源都计时，覆盖卡住的 MCP 服务器；退出前调用 `try_remove_pid_file_if_matches` 清理自身 PID 文件。 |
 | 监督器：关闭写端后等待 | 12 s | 比看门狗长，正常情况下由 daemon 自己的收尾先完成。 |
-| 监督器：之后 SIGKILL 自己的 `Child` 并 `wait` | 共 15 s | 只对未回收的本代子进程。 |
+| 监督器：之后 SIGKILL 自己的 `Child` 并 `wait` | 共 15 s | 只对未回收的本代子进程；`wait` 回收后调用 `try_remove_pid_file_if_matches` 清理其 PID 文件。 |
 | CLI `service stop` | 25 s（不变） | `service.rs:10-11` [R]。 |
 
 `quitRequest` 期间界面要显示「正在停止服务」。上面这些预算都远低于系统请求的 110 s 自动取消。
@@ -471,10 +478,10 @@ daemon 排空时，shell、ACP、MCP 进程组由各自的关闭路径回收（C
 
 | 步 | 范围 | 依赖 | 验证 |
 | --- | --- | --- | --- |
-| 1 | `src/daemon/service.rs`、`src/transport/cli.rs`、`src/main.rs`：`--exit-on-stdin-eof`、读线程、看门狗、fd 0 CLOEXEC。进程级测试：临时根与空端口，用管道启动 daemon，杀掉父端（或关闭写端）后断言 PID 文件消失、租约可重新获取、在看门狗上限内退出。 | — | `cargo test --locked --offline -p miumiu` 相关测试 |
-| 2 【并行于 1】 | `crates/miumiu-client`：`DaemonLifetime`、`probe` / `spawn` 拆分、`OwnedDaemon`（关闭写端 → 等待 → KILL → wait）。CLI 的 `connect_or_start` 行为不变，`tests/identity.rs` 保持通过。 | 标志名与第 1 步一致 | `cargo test --locked --offline -p miumiu-client` |
+| 1 | `src/daemon/service.rs`、`src/daemon/loop.rs`、`src/transport/cli.rs`、`src/main.rs`：`--exit-on-stdin-eof`、高位 CLOEXEC 私有 fd + fd 0 重定向 `/dev/null`、读线程、看门狗（退出前清理匹配 PID 文件）、`Busy` 专用退出码、持有 `state_lease` 后覆写过期 PID 文件。进程级测试：临时根与空端口，用管道启动 daemon，杀掉父端（或关闭写端）后断言 PID 文件消失、租约可重新获取、在看门狗上限内退出；另测看门狗强退路径清理 PID 文件、持有租约时覆盖指向存活非 daemon PID 的过期 PID 文件、`Busy` 退出码可与配置错误区分。 | — | `cargo test --locked --offline -p miumiu` 相关测试 |
+| 2 【并行于 1】 | `crates/miumiu-client`：`DaemonLifetime`、`probe` / `spawn` 拆分、`OwnedDaemon`（关闭写端 → 等待 → KILL → wait → 清理匹配 PID 文件）。CLI 的 `connect_or_start` 行为不变，`tests/identity.rs` 保持通过。 | 标志名与第 1 步一致 | `cargo test --locked --offline -p miumiu-client` |
 | 3 【并行于 1、2】 | 删除旧宿主（§9），同步 AGENTS.md、CONTRIBUTING.md 的验证入口、CI 与 `tools/verify-architecture.sh`。 | — | `cargo test --locked --offline --workspace`；`tools/verify-architecture.sh core profiles` |
-| 4 | `crates/miumiu-native`：监督器状态机、bundle/开发两种解析模式、`daemonStatus` / `watchDaemon` / `restartDaemon` / `shutdownDaemon`。测试：用假 daemon 覆盖竞争失败转 Attached、身份错误不 spawn、外部停止、非零退出、重启换代后丢弃旧代回调。 | 1、2、3 | `cargo test --locked --offline -p miumiu-native`；`tools/verify-architecture.sh core profiles` |
+| 4 | `crates/miumiu-native`：监督器状态机、bundle/开发两种解析模式、`daemonStatus` / `watchDaemon` / `restartDaemon` / `shutdownDaemon`。测试：用假 daemon 覆盖 `Busy` 竞争失败转 Attached、非 `Busy` 早期退出直达 Failed 不重试、Attached 断连转 StoppedExternally 不自动 spawn、身份错误不 spawn、外部停止、非零退出、重启换代后丢弃旧代回调。 | 1、2、3 | `cargo test --locked --offline -p miumiu-native`；`tools/verify-architecture.sh core profiles` |
 | 5 | `desktop/`、`locales/`：`quitRequest` + `system: true`、服务状态标注、`restartRequired` 动作、停止中提示；同步 `docs/architectures/daemon-and-clients.md`、`docs/features/clients-and-daemon.md`。 | 4 | `mise exec -- nsh check`、`mise exec -- nsh test`、`cargo test --locked --offline -p miumiu-native --test desktop_locales`；`nsh run` 下手工验收 Cmd+Q、`kill -9` 宿主、外部 `service stop`、重启服务 |
 | 6a 【并行于 1–5】 | apple-ship：Helpers 目标（另一仓库）。 | Q1 | apple-ship 自身测试 |
 | 6b | 本仓库 `apple-ship.toml`。 | 5、6a（或走 Q1 备选） | `apple-ship ship --channel developer-id`；`codesign --verify --deep --strict --verbose=2`；`spctl --assess`；安装后冒烟：Finder 冷启动（无仓库、无 PATH 上的 CLI）、Cmd+Q 后 `pgrep miumiu` 为空、`kill -9` App 后看门狗上限内 daemon 退出、登出、Attached 场景、重启服务 |
@@ -518,7 +525,7 @@ daemon 排空时，shell、ACP、MCP 进程组由各自的关闭路径回收（C
   - `src/tools/process.rs`、`src/mcp/client.rs`
 - **旧宿主：** `src/bin/miumiu-desktop.rs`、`src/transport/desktop/mod.rs`、`src/main.rs`
 - **构建与配置：** `Cargo.toml`、`nsh.json`、`nsh.lock`、`mise.toml`、`.github/workflows/ci.yml`、`tools/verify-architecture.sh`
-- **NSH 生成物：** `.nsh/rust/macos-app/main.rs`、`desktop/.nsh/types/nsh/desktop.d.ts`
+- **NSH 生成物：** `.nsh/rust/macos-app/main.rs`、`desktop/.nsh/types/nsh/{desktop.d.ts,updater.d.ts}`
 - **文档：**
   - [daemon 与客户端](../architectures/daemon-and-clients.md)
   - [智能体基础架构](2026-12-agent-foundation-architecture.md) §4.9
