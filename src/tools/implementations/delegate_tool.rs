@@ -11,7 +11,7 @@ use crate::llm::types::ChatContentPart;
 use crate::runtime::agent_call::{
     AgentCall, AgentCalls, CallNotStarted, CallParent, CallSession, CallStatus, ChildRequest,
 };
-use crate::tools::types::{ApprovalClass, NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use crate::tools::types::{NoToolEffect, Tool, ToolHandler, ToolInvocationContext};
 use miumiu_contracts::permission::{InteractionMode, RuntimeMode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -128,37 +128,11 @@ pub fn sub_agent_instructions(system_prompt: &str) -> String {
 /// The delegate tool: its calls run through `calls`, each sub-agent under
 /// `instructions`.
 pub fn build_delegate_tool(calls: AgentCalls, instructions: String) -> Tool {
+    let definition = super::delegate::definition();
     Tool {
-        name: "delegate".into(),
-        description: "Hand one focused task to a sub-agent and get its answer. \
-            Use this for research, code exploration, or a second opinion. \
-            The sub-agent has your tools but cannot delegate, and runs \
-            within your mode."
-            .into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "The specific task for the sub-agent to perform"
-                },
-                "harness": {
-                    "type": "string",
-                    "description": "The harness profile to run the sub-agent on; routing chooses when omitted"
-                },
-                "runtimeMode": {
-                    "type": "string",
-                    "enum": ["approval-required", "auto-accept-edits", "auto", "full-access"],
-                    "description": "The runtime mode to run the sub-agent at, no wider than yours; when omitted, its harness's default within yours"
-                },
-                "plan": {
-                    "type": "boolean",
-                    "description": "Have the sub-agent only read"
-                }
-            },
-            "required": ["task"],
-            "additionalProperties": false
-        }),
+        name: definition.name,
+        description: definition.description,
+        input_schema: definition.parameters,
         output_schema: json!({
             "type": "object",
             "properties": {
@@ -170,7 +144,7 @@ pub fn build_delegate_tool(calls: AgentCalls, instructions: String) -> Tool {
             "required": ["status", "output", "childSession", "childRunId"]
         }),
         feature: FeatureId::new(ORCHESTRATION_DELEGATE).expect("static feature id is valid"),
-        effect: ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Child),
+        effect: super::delegate::effect(),
         distillable: false,
         handler: Arc::new(DelegateToolHandler { calls, instructions }),
     }
