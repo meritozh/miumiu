@@ -14,7 +14,6 @@ pub mod memory;
 pub mod model;
 pub mod permission;
 pub mod prompt;
-pub mod run;
 mod secret;
 pub mod session;
 pub mod tool;
