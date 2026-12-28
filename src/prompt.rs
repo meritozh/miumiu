@@ -1,3 +1,6 @@
+mod session;
+pub use session::SessionPrompts;
+
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
