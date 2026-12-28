@@ -13,7 +13,6 @@ test("a memory's source shows its excerpt, or what became of it", () => {
   expect(memorySourceText({ ...source, state: "available", excerpt: "I live in Lyon" })).toBe("I live in Lyon");
   expect(memorySourceText({ ...source, state: "available" })).toBe("(The original is too long to excerpt.)");
   expect(memorySourceText({ ...source, state: "expired" })).toBe("Original expired");
-  expect(memorySourceText({ ...source, state: "purged" })).toBe("Purged");
 });
 
 test("a memory's revision time is shown to the minute", () => {

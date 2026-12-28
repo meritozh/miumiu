@@ -3,13 +3,11 @@ import { dispatch } from "../commands/registry";
 import { batch, effect, signal, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
-  activeApprovals,
-  awaitingProjection,
-  awaitingReconciliation,
+  activeGates,
   isStreamingActive,
   openPendingSession,
   showChat,
-  pendingApprovalCount,
+  pendingGateCount,
   sessionQueue,
   settingsOpen,
 } from "../store";
@@ -40,18 +38,18 @@ export function AttentionStrip() {
     batch(() => {
       // Reveal the waiting card without moving keyboard focus to the composer.
       showChat();
-      if (kind === "approvals" && !activeApprovals().length) void openPendingSession();
+      if (kind === "inbox" && !activeGates().length) void openPendingSession();
       request.set({ kind });
     });
   };
 
   return (
     <View class="flex-row flex-wrap items-center gap-1 px-3 pb-1 border-b border-border">
-      <If when={pendingApprovalCount() > 0}>
+      <If when={pendingGateCount() > 0}>
         <Action
-          id="attention-approvals"
-          label={t("attention.approvals", { count: pendingApprovalCount() })}
-          onPress={() => show("approvals")}
+          id="attention-inbox"
+          label={t("attention.inbox", { count: pendingGateCount() })}
+          onPress={() => show("inbox")}
         />
       </If>
       <If when={sessionQueue().length > 0}>
@@ -59,20 +57,6 @@ export function AttentionStrip() {
           id="attention-queue"
           label={t("attention.queue", { count: sessionQueue().length })}
           onPress={() => show("queue")}
-        />
-      </If>
-      <If when={awaitingReconciliation()}>
-        <Action
-          id="attention-reconcile"
-          label={t("attention.reconcile", { count: 1 })}
-          onPress={() => show("reconcile")}
-        />
-      </If>
-      <If when={awaitingProjection()}>
-        <Action
-          id="attention-projection"
-          label={t("attention.projection", { count: 1 })}
-          onPress={() => show("projection")}
         />
       </If>
       <View class="flex-1" />

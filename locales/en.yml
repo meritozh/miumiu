@@ -38,10 +38,8 @@ errors:
   memoryChanged: "This memory was just changed. The latest version is shown; try again."
 
 attention:
-  approvals: "Approvals %{count}"
+  inbox: "Inbox %{count}"
   queue: "Queued %{count}"
-  reconcile: "Reconcile %{count}"
-  projection: "Unsaved replies %{count}"
   reset: "Reset layout"
 
 panel:
@@ -93,18 +91,19 @@ sidebar:
     newChat: "New chat in %{name}"
     edit: "Edit project %{name}"
 
+inbox:
+  approval: "Approval requested"
+  question: "Question"
+  reply: "Send answer"
+  child: "Delegated session %{id}"
+  changed: "This request changed elsewhere. The inbox has been refreshed."
+
 approvals:
-  kind:
-    command: "Run a command"
-    fileChange: "Change files"
-    permission: "Grant a permission"
   answer:
     accept: "Accept"
     acceptForSession: "Accept for this session"
     decline: "Decline"
     cancel: "Cancel this turn"
-  waitsUntil: "Waits until %{time}"
-  noLongerWaits: "This request no longer waits: it was answered elsewhere or it expired."
 
 harness:
   mode:
@@ -114,7 +113,7 @@ harness:
     auto: "Auto"
     fullAccess: "Full access"
   modeHint:
-    default: "Each harness's own: full access for MiuMiu's, auto-accept edits for an external agent."
+    default: "Restore the original permission level of this chat."
     approvalRequired: "Asks before every change, command and outside tool."
     autoAcceptEdits: "Edits inside the workspace run; commands ask first."
     auto: "Asks only before what can't be undone, where the harness has a reviewer to judge it."
@@ -125,46 +124,22 @@ harness:
   planHint: "Turns only read and change nothing."
   externalAgentsHint: "In every mode, an external agent decides which of its actions to ask about and may edit files or run commands without asking, even in Plan. MiuMiu answers only what it asks, by this mode; the rest never reaches you."
   planChip: "Plan · %{mode}"
-  harnessPicker: "Harness"
-  harnesses: "Harness"
-  automatic: "Automatic"
-  automaticHint: "Routing chooses for each turn."
+  harnessPicker: "Agent"
+  harnesses: "Agent"
+  forkHint: "Switching agents starts a branch at the last finished turn."
   available: "Available"
-  runsInstead: "Runs at %{mode} instead"
-  runsPlan: "Only reads: runs in Plan"
-  unavailable: "Unavailable: %{reason}"
-  unlisted: "disabled or no longer exists"
   notice:
     fallback: "%{harness} can't run %{requested}, so turns here run at %{runtime}."
     planOnly: "%{harness} only reads, so turns here run in Plan."
-    blocked: "No harness can run these settings: %{reason}"
-    notPreferred: "%{preferred} can't run (%{reason}), so turns here run on %{harness} at %{mode}."
 
 reconcile:
-  title: "How did this turn end?"
-  body: "MiuMiu stopped while this turn may have been changing something, so it can't tell what happened. Check, then record how it ended; the session waits until you do."
-  child:
-    title: "How did the delegated sub-agent end?"
-    body: "MiuMiu stopped while a sub-agent that a turn here delegated to may have been changing something, so it can't tell what happened. Check what the sub-agent did, then record how it ended. This is about the sub-agent only; the turn that delegated it may ask next."
-  evidencePlaceholder: "What you checked, e.g. the file is unchanged"
+  title: "Did the change to %{claim} take effect?"
+  body: "Check the result of call %{call} before recording your decision."
+  evidencePlaceholder: "Describe what you checked"
   outcome:
-    settled: "Completed"
-    failed: "Failed"
-    cancelled: "Cancelled"
-  refused: "Couldn't record this outcome: %{reason}"
-  noLongerWaits: "This turn no longer waits for you to say how it ended."
-
-projection:
-  title: "The previous reply isn't saved yet"
-  body: "MiuMiu couldn't save the previous turn's reply into the conversation: %{failed} of %{allowed} tries failed. Next try at %{time}. The next message starts once it's saved."
-  givingUp: "MiuMiu is ending the previous turn without its reply. Next try at %{time}."
-  lastError: "Last error: %{error}"
-  abandonHint: "Stop waiting ends that turn without its reply; the waiting message then starts."
-  retryNow: "Try now"
-  abandon: "Stop waiting"
-  noLongerHeld: "That reply no longer waits: it was saved, or its turn ended."
-  alreadyShown: "That reply is already in the conversation."
-  refused: "Couldn't do that: %{reason}"
+    applied: "Change applied"
+    absent: "No change"
+    abandonedWithRisk: "Leave unresolved and accept the risk"
 
 queued:
   title: "A message you sent waits to start"
@@ -178,6 +153,7 @@ topBar:
   toggleInspector: "Toggle inspector"
 
 chat:
+  older: "Load earlier messages"
   empty:
     title: "How can MiuMiu help?"
     sendBelow: "Send a message below to begin."
@@ -189,11 +165,13 @@ chat:
     title: "Session expired"
     body: "This session expired and its original messages were deleted; the memories distilled from it remain."
   turn:
+    cancelled: "Cancelled"
+    interrupted: "Interrupted"
     edit: "Edit message"
     copyMessage: "Copy message"
     cancelEditA11y: "Cancel edit"
-    resubmit: "Save & Resubmit"
-    resubmitA11y: "Save and Resubmit"
+    resubmit: "Send in a new branch"
+    resubmitA11y: "Send edit in a new branch"
     copyResponse: "Copy response"
     fork: "Fork conversation"
     previewImage: "Preview %{name}"
@@ -203,17 +181,6 @@ chat:
     completedIn: "Completed in %{duration}"
   streaming:
     working: "Working... %{duration}"
-    tool: "%{name}: %{summary}"
-    unnamedTool: "Tool"
-    failed: "%{row} (failed)"
-    progress: "Status: step %{step}"
-  waiting:
-    earlierInput: "Waiting for an earlier message to start first"
-    reconciliation: "Waiting for you to say how the previous turn ended"
-    projection: "Waiting for the previous reply to be saved"
-    runningTurn: "Waiting for the previous turn to finish"
-    openTurn: "Waiting for another open turn in this session to end"
-    turnSlot: "Waiting for a free turn: MiuMiu runs as many at once as it may"
 
 composer:
   expired: "This session expired, so it can't take new messages."
@@ -332,7 +299,6 @@ memories:
     none: "Hand-written memories have no sources."
     noExcerpt: "(The original is too long to excerpt.)"
     expired: "Original expired"
-    purged: "Purged"
   clear:
     title: "Clear all distilled memories"
     body: "Forgets every memory distilled from your chats; the ones you wrote or edited stay."
@@ -340,6 +306,7 @@ memories:
     confirm: "Forget all distilled memories? Hand-written ones stay."
 
 purge:
+  revision: "%{id} · Revision %{revision}"
   title: "Purge session “%{title}”"
   closeA11y: "Close"
   body: "Purging permanently deletes this session's original messages and invalidates the memories distilled from it; answers already given in other sessions stay as they are."

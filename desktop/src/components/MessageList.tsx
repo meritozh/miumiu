@@ -1,5 +1,5 @@
 import { dispatch } from "../commands/registry";
-import { Image, type JSX, Scroll, signal, Text, View } from "nsh";
+import { Image, type JSX, Scroll, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
@@ -21,13 +21,10 @@ import {
   isStreamingActive,
   openArtifact,
   startEditTurn,
-  streamingAttachments,
   streamingElapsedSec,
-  streamingPromptText,
-  streamingReasoning,
   streamingText,
-  streamingTools,
-  streamingWait,
+  loadOlder,
+  olderBefore,
   submitEditTurn,
   toggleWorkedRun,
   turns,
@@ -37,7 +34,6 @@ import type {
   AttachmentRef,
   ConversationItemRecord,
   EnrichedTurn,
-  StreamingToolEntry,
 } from "../types";
 import {
   CheckIcon,
@@ -49,11 +45,8 @@ import {
   ForkIcon,
   MiuMiuIcon,
 } from "./Icons";
-import { waitLabel } from "../harnessLabels";
 import { ApprovalCards } from "./ApprovalCards";
-import { ProjectionCard } from "./ProjectionCard";
 import { QueuedInputs } from "./QueuedInputs";
-import { ReconcileCard } from "./ReconcileCard";
 import { accentBlue, Button, IconButton } from "./ui";
 
 function userPromptOf(turn: EnrichedTurn): { text: string; attachments: AttachmentRef[] } {
@@ -86,7 +79,6 @@ function matchArtifactForUrl(rawUrl: string, artifacts: ArtifactRef[]): Artifact
   const wsResolved = !decoded.startsWith("/") && wsRoot && wsRoot !== "." ? `${wsRoot}/${decoded}` : null;
   return artifacts.find(
     (a) =>
-      a.exists &&
       (a.path === raw ||
         a.path === clean ||
         a.path === decoded ||
@@ -95,14 +87,6 @@ function matchArtifactForUrl(rawUrl: string, artifacts: ArtifactRef[]): Artifact
         a.name === decoded ||
         (!decoded.startsWith("/") && a.path.endsWith(`/${decoded}`))),
   );
-}
-
-/** A live "working" row: the model's step, or a tool call with what it touches. */
-function streamingRowText(row: StreamingToolEntry): string {
-  if (row.step !== undefined) return t("chat.streaming.progress", { step: row.step });
-  const name = row.name ?? t("chat.streaming.unnamedTool");
-  const text = row.summary ? t("chat.streaming.tool", { name, summary: row.summary }) : name;
-  return row.failed ? t("chat.streaming.failed", { row: text }) : text;
 }
 
 function UserPromptBubble(props: { text: string; attachments: AttachmentRef[]; testID?: string }) {
@@ -226,7 +210,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
   const noticeItems = () =>
     props.turn.items.filter(
       (it): it is ConversationItemRecord & {
-        content: { type: "notice"; level: "info" | "warning" | "error"; text: string };
+        content: { type: "notice"; text: string };
       } => it.content.type === "notice",
     );
   const processItems = () =>
@@ -262,6 +246,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
                   <IconButton
                     testID={`edit-turn-${props.turn.runId}`}
                     accessibilityLabel={t("chat.turn.edit")}
+                    disabled={props.turn.before === null || user().attachments.length > 0}
                     onPress={() => startEditTurn(props.turn, user().text)}
                   >
                     <EditIcon size={13} />
@@ -369,6 +354,9 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             </View>
           </If>
 
+          <If when={props.turn.interruption}>
+            {(reason) => <Text class="text-[12px] text-muted-foreground">{t(`chat.turn.${reason()}`)}</Text>}
+          </If>
           <If when={props.turn.error}>
             {(err) => (
               <View class="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2">
@@ -420,6 +408,7 @@ function TurnRow(props: { turn: EnrichedTurn }) {
             <IconButton
               testID={`fork-turn-${props.turn.runId}`}
               accessibilityLabel={t("chat.turn.fork")}
+              disabled={props.turn.end === null}
               onPress={() => void forkFromTurn(props.turn)}
             >
               <ForkIcon size={14} />
@@ -432,42 +421,13 @@ function TurnRow(props: { turn: EnrichedTurn }) {
 }
 
 function LiveStreamingTurn() {
-  const detailsExpanded = signal(false);
-  // While the session's queue holds the message, the label says what it waits for.
-  const label = () => {
-    const waits = streamingWait();
-    return waits ? waitLabel(waits) : t("chat.streaming.working", { duration: formatSeconds(streamingElapsedSec()) });
-  };
   return (
-    <If when={isStreamingActive()}>
+    <If when={isStreamingActive() || streamingText().length > 0}>
       <View class="gap-4">
-        <View class="items-end">
-          <View class="max-w-[80%]">
-            <UserPromptBubble text={streamingPromptText()} attachments={streamingAttachments()} />
-          </View>
-        </View>
-
         <View class="items-start gap-2.5 w-full">
-          <WorkedSection
-            toggleTestID="worked-streaming-toggle"
-            label={label()}
-            expanded={detailsExpanded()}
-            onToggle={() => detailsExpanded.update((v) => !v)}
-          >
-            <If when={streamingReasoning().length > 0}>
-              <Text class="text-[12px] text-muted-foreground leading-[1.45]">
-                {streamingReasoning()}
-              </Text>
-            </If>
-            <Each of={streamingTools()} key={(t, idx) => `${t.id}-${idx}`}>
-              {(tool) => (
-                <Text class={tool().failed ? "text-[12px] text-destructive" : "text-[12px] text-foreground"}>
-                  {streamingRowText(tool())}
-                </Text>
-              )}
-            </Each>
-          </WorkedSection>
-
+          <Text class="text-[12px] text-muted-foreground">
+            {t("chat.streaming.working", { duration: formatSeconds(streamingElapsedSec()) })}
+          </Text>
           <If when={streamingText().length > 0}>
             <View class="w-full">
               <TextView markdown={streamingText()} options={{ streaming: true }} selectable={true} />
@@ -515,6 +475,9 @@ export function MessageList() {
         </If>
 
         <If when={!activeSessionExpired()}>
+          <If when={olderBefore() !== null}>
+            <Button testID="load-older" label={t("chat.older")} onPress={() => void loadOlder()} />
+          </If>
           <Each of={turns()} key={(t) => t.runId}>
             {(turn) => <TurnRow turn={turn()} />}
           </Each>
@@ -522,8 +485,6 @@ export function MessageList() {
           <LiveStreamingTurn />
           <QueuedInputs />
           <ApprovalCards />
-          <ReconcileCard />
-          <ProjectionCard />
         </If>
       </View>
     </Scroll>

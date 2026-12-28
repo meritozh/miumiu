@@ -44,7 +44,7 @@ export function ProjectModal() {
       if (state.mode === "create") {
         await createProject(payload);
       } else {
-        await updateProject(state.project.id, payload);
+        await updateProject(state.project, payload);
       }
     });
   };
@@ -52,7 +52,7 @@ export function ProjectModal() {
   const handleDelete = () => {
     const state = projectModal();
     if (!state || state.mode !== "edit") return;
-    return withSaving(() => deleteProject(state.project.id));
+    return withSaving(() => deleteProject(state.project));
   };
 
   const close = () => projectModal.set(null);

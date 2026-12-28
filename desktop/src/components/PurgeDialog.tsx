@@ -1,7 +1,6 @@
 import { Overlay, Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { memoryClassLabel } from "../memoryLabels";
-import { closePurgeConfirmation, confirmPurge, purgeConfirmation } from "../store";
+import { closePurgeConfirmation, confirmPurge, purgeConfirmation, sessions } from "../store";
 import type { PurgeConfirmation } from "../store";
 import { CloseIcon } from "./Icons";
 import { Button, IconButton } from "./ui";
@@ -20,24 +19,18 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
       {(p) => (
         <View class="gap-3">
           <View class="gap-1.5">
-            <SectionTitle text={t("purge.memories", { count: p().memories.length })} />
+            <SectionTitle text={t("purge.memories", { count: Object.keys(p().memories).length })} />
             <If
-              when={p().memories.length > 0}
+              when={Object.keys(p().memories).length > 0}
               else={<Text class="text-[13px] text-foreground">{t("purge.noMemories")}</Text>}
             >
               <Scroll class="max-h-[180px]" scrollbar={true}>
                 <View class="gap-1">
-                  <Each of={p().memories} key={(m) => m.id}>
-                    {(m) => (
-                      <View
-                        testID={`purge-memory-${m().id}`}
-                        class="flex-row gap-2 rounded-lg bg-secondary px-2.5 py-1.5"
-                      >
-                        <Text class="text-[11px] text-muted-foreground">
-                          {memoryClassLabel(m().class)}
-                        </Text>
-                        <Text class="text-[13px] text-foreground flex-1">{m().text}</Text>
-                      </View>
+                  <Each of={Object.keys(p().memories)} key={(id) => id}>
+                    {(id) => (
+                      <Text testID={`purge-memory-${id()}`} class="text-[12px] text-foreground">
+                        {t("purge.revision", { id: id(), revision: p().memories[id()] })}
+                      </Text>
                     )}
                   </Each>
                 </View>
@@ -48,17 +41,17 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
           <If when={p().forks.length > 0}>
             <View class="gap-1.5">
               <SectionTitle text={t("purge.forks")} />
-              <Each of={p().forks} key={(f) => f.sessionId}>
+              <Each of={p().forks} key={(f) => f}>
                 {(f) => (
-                  <Text testID={`purge-fork-${f().sessionId}`} class="text-[13px] text-foreground">
-                    {f().title || f().sessionId}
+                  <Text testID={`purge-fork-${f()}`} class="text-[13px] text-foreground">
+                    {sessions().find(s => s.head.id === f())?.title || f()}
                   </Text>
                 )}
               </Each>
             </View>
           </If>
 
-          <If when={p().blockers.length > 0}>
+          <If when={p().blocked.length > 0}>
             <View testID="purge-blockers" class="gap-1 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2">
               <Text class="text-[12px] font-medium text-destructive">{t("purge.blocked")}</Text>
               <Text class="text-[12px] text-destructive">{t("purge.blocker.openTurn")}</Text>
@@ -70,11 +63,11 @@ function PurgePreviewBody(props: { pending: PurgeConfirmation }) {
   );
 }
 
-/** Confirms purging a session after showing what it does (`GET /v1/sessions/{id}/purge`). */
+/** Confirms purging a session after showing what it does (`GET /v2/sessions/{id}/purge`). */
 export function PurgeDialog() {
   const canConfirm = () => {
     const pending = purgeConfirmation();
-    return Boolean(pending?.preview && !pending.busy && pending.preview.blockers.length === 0);
+    return Boolean(pending?.preview && !pending.busy && pending.preview.blocked.length === 0);
   };
 
   return (

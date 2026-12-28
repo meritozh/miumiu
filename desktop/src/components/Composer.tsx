@@ -17,6 +17,7 @@ import {
   selectedModelSummary,
   selectedModelSupportsReasoning,
   sendMessage,
+  sending,
   setModelAndEffort,
 } from "../store";
 import type { ModelSummary, ReasoningEffort } from "../types";
@@ -145,7 +146,7 @@ export function Composer() {
                     class={`w-8 h-8 rounded-full items-center justify-center ${
                       hasPayload() && !activeSessionExpired() ? "bg-primary" : "bg-[#93B4FA] dark:bg-[#1E3A5F]"
                     }`}
-                    disabled={activeSessionExpired()}
+                    disabled={activeSessionExpired() || sending()}
                     onPress={() => void sendMessage()}
                   >
                     <ArrowUpIcon size={15} color="#ffffff" />

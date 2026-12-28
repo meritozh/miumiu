@@ -27,7 +27,7 @@ function memoryListErrorText(error: MemoryListError): string {
 }
 
 function sessionTitle(sessionId: string): string {
-  return sessions().find((s) => s.session_id === sessionId)?.title || sessionId;
+  return sessions().find((s) => s.head.id === sessionId)?.title || sessionId;
 }
 
 function MemorySources(props: { memoryId: string; sources: MemorySourceView[] }) {

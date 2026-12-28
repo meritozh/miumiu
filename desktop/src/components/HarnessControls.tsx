@@ -1,22 +1,8 @@
 import { Overlay, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
-import {
-  candidateStatus,
-  harnessChipLabel,
-  modeChipLabel,
-  modeHint,
-  modeLabel,
-  modeNotice,
-  RUNTIME_MODES,
-} from "../harnessLabels";
-import {
-  activeSessionExpired,
-  changeSessionHarness,
-  harnessDecision,
-  refreshHarnessDecision,
-  sessionHarness,
-} from "../store";
-import type { RuntimeMode } from "../types";
+import { modeChipLabel, modeHint, modeLabel, modeNotice, RUNTIME_MODES } from "../harnessLabels";
+import { activeSession, activeSessionExpired, candidates, changeAgent, changeMode, refreshCandidates } from "../store";
+import type { RuntimeMode } from "../watch";
 import { CheckIcon } from "./Icons";
 import { accentBlue } from "./ui";
 
@@ -26,7 +12,7 @@ const MODE_CHOICES: readonly (RuntimeMode | null)[] = [null, ...RUNTIME_MODES];
 const CHIP_CLASS =
   "flex-row items-center rounded-full border border-border bg-background px-3 py-1.5 hover:bg-secondary active:bg-secondary disabled:opacity-50";
 
-const settings = () => sessionHarness()?.settings ?? null;
+const settings = () => activeSession()?.mode;
 
 function OptionRow(props: {
   testID: string;
@@ -64,10 +50,10 @@ export function ModePicker() {
   let anchor: ViewRef | undefined;
   const choose = (mode: RuntimeMode | null) => {
     open.set(false);
-    void changeSessionHarness({ runtime_mode: mode });
+    void changeMode({ runtime: mode ?? activeSession()?.head.ceiling.runtime });
   };
   const togglePlan = () =>
-    void changeSessionHarness({ interaction_mode: settings()?.interaction_mode === "plan" ? null : "plan" });
+    void changeMode({ interaction: settings()?.interaction === "plan" ? "default" : "plan" });
 
   return (
     <View>
@@ -107,7 +93,7 @@ export function ModePicker() {
                   testID={`mode-option-${mode() ?? "default"}`}
                   title={modeLabel(mode())}
                   hint={modeHint(mode())}
-                  current={(settings()?.runtime_mode ?? null) === mode()}
+                  current={(settings()?.runtime ?? null) === mode()}
                   onPress={() => choose(mode())}
                 />
               )}
@@ -117,7 +103,7 @@ export function ModePicker() {
                 testID="mode-plan-toggle"
                 title={t("harness.plan")}
                 hint={t("harness.planHint")}
-                current={settings()?.interaction_mode === "plan"}
+                current={settings()?.interaction === "plan"}
                 onPress={togglePlan}
               />
             </View>
@@ -131,18 +117,17 @@ export function ModePicker() {
   );
 }
 
-/** The harness the session prefers, among those routing can choose and why one cannot run. */
 export function HarnessPicker() {
   const open = signal(false);
   let anchor: ViewRef | undefined;
   const toggle = () => {
     const next = !open();
     open.set(next);
-    if (next) refreshHarnessDecision();
+    if (next) void refreshCandidates();
   };
-  const choose = (preference: string | null) => {
+  const choose = (id: string) => {
     open.set(false);
-    void changeSessionHarness({ preference });
+    void changeAgent(id);
   };
 
   return (
@@ -158,7 +143,7 @@ export function HarnessPicker() {
         disabled={activeSessionExpired()}
         onPress={toggle}
       >
-        <Text class="text-[12px] font-medium text-foreground">{harnessChipLabel(settings())}</Text>
+        <Text class="text-[12px] font-medium text-foreground">{activeSession()?.head.agent ?? "builtin"}</Text>
       </View>
       <If when={open()}>
         <Overlay
@@ -177,22 +162,15 @@ export function HarnessPicker() {
             <Text class="text-[11px] font-medium text-muted-foreground px-1 pb-1">
               {t("harness.harnesses")}
             </Text>
-            <OptionRow
-              testID="harness-option-auto"
-              title={t("harness.automatic")}
-              hint={t("harness.automaticHint")}
-              current={!settings()?.preference}
-              onPress={() => choose(null)}
-            />
-            <Each of={harnessDecision()?.candidates ?? []} key={(c) => c.profile_id}>
+            <Text class="text-[11px] text-muted-foreground px-1">{t("harness.forkHint")}</Text>
+            <Each of={candidates()} key={(c) => c.id}>
               {(candidate) => (
                 <OptionRow
-                  testID={`harness-option-${candidate().profile_id}`}
-                  title={candidate().profile_id}
-                  hint={candidateStatus(candidate())}
-                  current={settings()?.preference === candidate().profile_id}
-                  disabled={!candidate().available}
-                  onPress={() => choose(candidate().profile_id)}
+                  testID={`harness-option-${candidate().id}`}
+                  title={candidate().id}
+                  hint={t("harness.available")}
+                  current={activeSession()?.head.agent === candidate().id}
+                  onPress={() => choose(candidate().id)}
                 />
               )}
             </Each>
@@ -206,7 +184,7 @@ export function HarnessPicker() {
 /** Why the session's turns will not run as its settings ask, when they will not. */
 export function ModeNotice() {
   return (
-    <If when={modeNotice(harnessDecision(), settings())}>
+    <If when={modeNotice(activeSession())}>
       {(text) => (
         <Text testID="composer-mode-notice" class="text-[11px] text-muted-foreground flex-1 pr-3">
           {text()}

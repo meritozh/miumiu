@@ -3,54 +3,16 @@ import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
-import { httpStatus, refusalReason } from "./daemonError";
+import { httpStatus } from "./daemonError";
 import {
-  approvalRequested,
-  approvalResolved,
-  harnessView,
-  progressed,
-  queuedInputs,
-  sameSettings,
-  toolEnded,
-  toolStarted,
-  waitingForProjection,
-  waitingForReconciliation,
-  waitOfSent,
-} from "./streamEvents";
+  displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
+  type Mode, type Session, type SessionFrame,
+} from "./watch";
 import type {
-  AppearanceMode,
-  ApprovalDecision,
-  ApprovalView,
-  ArtifactRef,
-  AttachmentRef,
-  AttemptKey,
-  ChatSessionSummary,
-  ChatStreamEvent,
-  DistillationState,
-  ConversationEvent,
-  DaemonBootstrap,
-  EnrichedTurn,
-  LanguageSetting,
-  MemoryClass,
-  MemoryDetail,
-  MemoryView,
-  ModelSummary,
-  ProjectRecord,
-  ProviderSummary,
-  QueuedInput,
-  ReasoningEffort,
-  ReconcileOutcome,
-  RouteConfig,
-  RoutingDecision,
-  RuntimeBridgeEvent,
-  SessionHarness,
-  SessionHarnessUpdate,
-  SessionHarnessView,
-  SessionPurgePreview,
-  SettingsSnapshot,
-  SetupProviderOption,
-  StreamingToolEntry,
-  UpdateSettingsRequest,
+  AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationState, EnrichedTurn,
+  LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelSummary, ProjectRecord,
+  ProviderSummary, ReasoningEffort, RouteConfig, SessionPurgePreview, SettingsSnapshot,
+  SetupProviderOption, UpdateSettingsRequest,
 } from "./types";
 
 export type AppPhase = "loading" | "onboarding" | "ready" | "error";
@@ -88,19 +50,6 @@ function normalizeLanguage(raw?: string | null): LanguageSetting {
     : "system";
 }
 
-function asRecord(val: unknown): Record<string, unknown> | null {
-  return val !== null && typeof val === "object" ? (val as Record<string, unknown>) : null;
-}
-
-function extractString(obj: Record<string, unknown> | null, ...keys: string[]): string | null {
-  if (!obj) return null;
-  for (const key of keys) {
-    const v = obj[key];
-    if (typeof v === "string" && v.length > 0) return v;
-  }
-  return null;
-}
-
 export function formatReasoningEffort(effort?: ReasoningEffort | null): string {
   return t(`effort.${effort ?? "auto"}`);
 }
@@ -132,7 +81,7 @@ export const language = signal<LanguageSetting>("system");
 export const setupProviders = signal<SetupProviderOption[]>([]);
 
 export const projects = signal<ProjectRecord[]>([]);
-export const sessions = signal<ChatSessionSummary[]>([]);
+export const sessions = signal<Session[]>([]);
 export const providers = signal<ProviderSummary[]>([]);
 export const models = signal<ModelSummary[]>([]);
 export const chatRoute = signal<RouteConfig | null>(null);
@@ -142,17 +91,10 @@ export const activeSessionId = signal<string | null>(null);
 export const turns = signal<EnrichedTurn[]>([]);
 export const imageDataUrls = signal<Record<string, string | null>>({});
 
-// Dedicated streaming signals for fine-grained reactivity during token deltas
-export const streamingSessionId = signal<string | null>(null);
-export const activeRequestId = signal<string | null>(null);
-/** The id the streaming message was sent with: the daemon's view names it while it is queued. */
-export const streamingMessageId = signal<string | null>(null);
-export const streamingPromptText = signal("");
-export const streamingAttachments = signal<AttachmentRef[]>([]);
 export const streamingText = signal("");
-export const streamingReasoning = signal("");
-export const streamingTools = signal<StreamingToolEntry[]>([]);
 export const streamingElapsedSec = signal(0);
+export const olderBefore = signal<number | null>(null);
+export const sending = signal(false);
 
 // Composer & inline edit state
 export const composerText = signal("");
@@ -217,39 +159,28 @@ export const copiedId = signal<string | null>(null);
 export const workspaceFiles = signal<string[]>([]);
 export const workspaceFileQuery = signal("");
 
-// Requests that wait for the owner, in every session: as `/v1/approvals` last listed them,
-// with the approval events since applied.
-export const approvals = signal<ApprovalView[]>([]);
-/** Requests whose answer is on its way, by id. */
-export const answeringApprovals = signal<Record<string, boolean>>({});
-
-/** The open session's harness view: its own settings and its latest attempt. */
-export const sessionHarness = signal<SessionHarnessView | null>(null);
-/** What routing chooses for the open session's settings: each harness, its mode, why one cannot run. */
-export const harnessDecision = signal<RoutingDecision | null>(null);
-/** Whether the owner's account of the open session's turn is on its way. */
-export const reconciling = signal(false);
-/** Whether the owner's "Try now" or "Stop waiting" for a held reply is on its way. */
-export const projectionActing = signal(false);
+const gates = signal<Gate[]>([]);
+export const answering = signal<Record<string, boolean>>({});
+export const candidates = signal<{ id: string }[]>([]);
 
 // Derived selectors
-export const activeSession = computed<ChatSessionSummary | null>(() => {
+export const activeSession = computed<Session | null>(() => {
   const sid = activeSessionId();
-  return sid ? sessions().find((s) => s.session_id === sid) ?? null : null;
+  return sid ? sessions().find((s) => s.head.id === sid) ?? null : null;
 });
 
 /** The open session expired: its originals are gone, so it shows no turns and takes no message. */
-export const activeSessionExpired = computed(() => Boolean(activeSession()?.expired_at_ts));
+export const activeSessionExpired = computed(() => Boolean(activeSession()?.expiredAtMs));
 
 export const activeProject = computed<ProjectRecord | null>(() => {
-  const pid = activeSession()?.project_id;
+  const pid = activeSession()?.head.projectId;
   return pid ? projects().find((p) => p.id === pid) ?? null : null;
 });
 
 export const activeWorkspaceRoot = computed(() => {
-  return activeProject()?.workspaceRoot || workspaceRoot() || ".";
+  return activeSession()?.head.workspaceRoot || activeProject()?.workspaceRoot || workspaceRoot() || ".";
 });
-export const ungroupedSessions = computed(() => sessions().filter((s) => !s.project_id));
+export const ungroupedSessions = computed(() => sessions().filter((s) => !projects().some(p => p.id === s.head.projectId)));
 export const selectableModels = computed(() => models().filter((m) => m.selectable));
 
 export const hasConfiguredProvider = computed(
@@ -264,7 +195,7 @@ export const selectedModelSummary = computed<ModelSummary | null>(() => {
 });
 
 export function missingChatRouteError(): string | null {
-  if (chatRoute()) return null;
+  if (chatRoute() || (activeSession() && activeSession()?.head.agent !== "builtin")) return null;
   return hasConfiguredProvider() ? t("errors.noChatModel") : t("errors.noProvider");
 }
 
@@ -272,47 +203,17 @@ export const selectedModelSupportsReasoning = computed(() =>
   Boolean(selectedModelSummary()?.info.capabilities.reasoning),
 );
 
-export const isStreamingActive = computed(
-  () => streamingSessionId() !== null && streamingSessionId() === activeSessionId(),
-);
-
-/** The waiting requests the open session answers: its own and its child sessions'. */
-export const activeApprovals = computed(() =>
-  approvals().filter((waiting) => waiting.root_session_id === activeSessionId()),
-);
-
-/** The open session's attempt that waits for the owner to say how it ended. */
-export const awaitingReconciliation = computed(() => waitingForReconciliation(sessionHarness()));
-
-/** The open session's previous turn whose reply waits to be saved, while a message waits behind it. */
-export const awaitingProjection = computed(() => waitingForProjection(sessionHarness()));
-
-/** The open session's messages that wait to start a turn, in queue order. */
-export const sessionQueue = computed(() => queuedInputs(sessionHarness()));
-
-/** What the message this window streams waits for while the open session's queue holds it. */
-export const streamingWait = computed(() =>
-  isStreamingActive() ? waitOfSent(sessionQueue(), streamingMessageId()) : null,
-);
-
-/**
- * The open session's queued messages this window is not streaming: sent before the app was
- * relaunched, or from elsewhere (`miumiu chat`). Each shows as a row the owner can withdraw.
- */
-export const queuedElsewhere = computed(() => {
-  const sent = isStreamingActive() ? streamingMessageId() : null;
-  return sessionQueue().filter((queued) => queued.receipt.messageId !== sent);
+export const isStreamingActive = computed(() => {
+  const state = activeSession()?.state;
+  return state === "running" || state === "stopping";
 });
 
-/** How many requests wait for the owner, in every session. */
-export const pendingApprovalCount = computed(() => approvals().length);
-
-/** How many waiting requests each session answers, by session id. */
-export const pendingBySession = computed<Record<string, number>>(() => {
+export const activeGates = computed(() => gates().filter(g => g.root === activeSessionId()));
+export const sessionQueue = computed(() => activeSession()?.pending ?? []);
+export const pendingGateCount = computed(() => gates().length);
+export const pendingBySession = computed(() => {
   const counts: Record<string, number> = {};
-  for (const waiting of approvals()) {
-    counts[waiting.root_session_id] = (counts[waiting.root_session_id] ?? 0) + 1;
-  }
+  for (const gate of gates()) counts[gate.root] = (counts[gate.root] ?? 0) + 1;
   return counts;
 });
 
@@ -357,10 +258,17 @@ export const sessionRunActivity = computed<RunActivityRow[]>(() => {
 });
 
 // Internal non-reactive tracking
-let sessionLoadSeq = 0;
-let approvalsLoadSeq = 0;
-let harnessDecisionSeq = 0;
-let stopEventStream: (() => void) | null = null;
+let stopInbox: (() => void) | undefined;
+let stopSession: (() => void) | undefined;
+let sessionGeneration = 0;
+let inboxGeneration = 0;
+let sessionRead = 0;
+let projectRead = 0;
+let memoryRead = 0;
+let settingsRead = 0;
+let history: Entry[] = [];
+let historyGeneration = 0;
+let tickerSession: string | null = null;
 let elapsedTimer: number | null = null;
 let copyResetTimer: number | null = null;
 let toastTimer: number | null = null;
@@ -411,10 +319,10 @@ function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnap
     if (settings?.workspaceRoot || bootstrap.workspaceRoot) {
       workspaceRoot.set(settings?.workspaceRoot || bootstrap.workspaceRoot);
     }
-    grantedFeatures.set(Object.keys(bootstrap.featureSnapshot.grants));
+    grantedFeatures.set(bootstrap.features ?? []);
     providers.set(bootstrap.providers ?? []);
     models.set(bootstrap.models ?? []);
-    chatRoute.set(bootstrap.chatRoute ?? settings?.chatRoute ?? null);
+    chatRoute.set(bootstrap.chatRoute);
     settingsSnapshot.set(settings);
   });
 }
@@ -435,23 +343,13 @@ function startElapsedTicker(): void {
   }, 1000);
 }
 
-function resetStreamingState(): void {
-  stopElapsedTicker();
-  batch(() => {
-    streamingSessionId.set(null);
-    activeRequestId.set(null);
-    streamingMessageId.set(null);
-    streamingPromptText.set("");
-    streamingAttachments.set([]);
-    streamingText.set("");
-    streamingReasoning.set("");
-    streamingTools.set([]);
-    streamingElapsedSec.set(0);
-  });
+function syncTicker() {
+  const id = isStreamingActive() ? activeSessionId() : null;
+  if (id === tickerSession) return;
+  tickerSession = id;
+  if (id) startElapsedTicker();
+  else stopElapsedTicker();
 }
-
-const sortSessions = (list: ChatSessionSummary[]) =>
-  [...list].sort((a, b) => (b.updated_at_ts || 0) - (a.updated_at_ts || 0));
 
 const sortProjects = (list: ProjectRecord[]) =>
   [...list].sort((a, b) => (b.updatedAtTs || 0) - (a.updatedAtTs || 0));
@@ -467,293 +365,202 @@ function upsertSorted<T>(
 }
 
 function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[], wsRoot: string): void {
+  const generation = sessionGeneration;
   const cache = imageDataUrls();
   for (const turn of turnList) {
     for (const art of turn.artifacts ?? []) {
-      if (!art.isImage || !art.exists || art.path in cache || imageLoadingPaths.has(art.path)) {
+      if (!art.isImage || art.path in cache || imageLoadingPaths.has(art.path)) {
         continue;
       }
       imageLoadingPaths.add(art.path);
       bridge
         .readImageDataUrl(art.path, wsRoot)
-        .then((url) => imageDataUrls.update((prev) => ({ ...prev, [art.path]: url })))
-        .catch(() => imageDataUrls.update((prev) => ({ ...prev, [art.path]: null })))
+        .then((url) => generation === sessionGeneration && imageDataUrls.update((prev) => ({ ...prev, [art.path]: url })))
+        .catch(() => generation === sessionGeneration && imageDataUrls.update((prev) => ({ ...prev, [art.path]: null })))
         .finally(() => imageLoadingPaths.delete(art.path));
     }
   }
 }
 
-/** Applies an event of the stream that follows `sessionId`. */
-function handleRuntimeBridgeEvent(sessionId: string, msg: RuntimeBridgeEvent): void {
-  if (msg.type !== "runtime") return;
-  const payload = msg.data?.payload;
-  if (!payload) return;
-
-  if (payload.event === "desktop_layout_changed") {
-    const value = payload.value;
-    const revision = value && typeof value === "object" && "revision" in value
-      ? value.revision : undefined;
-    void persistence.read(typeof revision === "number" ? revision : undefined);
-  } else if (payload.event === "projects_changed" && Array.isArray(payload.value)) {
-    projects.set(sortProjects(payload.value as ProjectRecord[]));
-  } else if (payload.event === "sessions_changed" && Array.isArray(payload.value)) {
-    const listed = payload.value as ChatSessionSummary[];
-    sessions.set(sortSessions(listed));
-    const sid = activeSessionId();
-    if (sid && !listed.some((s) => s.session_id === sid)) void followUnlistedSession(sid);
-  } else if (payload.event === "approval_requested") {
-    approvals.update((prev) => approvalRequested(prev, payload.value));
-  } else if (payload.event === "approval_resolved") {
-    approvals.update((prev) => approvalResolved(prev, payload.value));
-  } else if (payload.event === "approvals_changed") {
-    void loadApprovals();
-  } else if (payload.event === "harness_changed") {
-    const view = harnessView(payload.value);
-    if (view && sessionId === activeSessionId()) applySessionHarness(sessionId, view);
-  } else if (payload.event === "resync_required") {
-    void persistence.read();
-    // A stream that fell behind may have missed approval events too.
-    void loadApprovals();
-    const sid = activeSessionId();
-    if (sid) {
-      void loadSessionView(sid);
-    }
-  } else if (payload.event === "conversation" && payload.value) {
-    const conv = payload.value as ConversationEvent;
-    if (conv.session_id === activeSessionId() && conv.event === "turn_completed" && streamingSessionId() !== conv.session_id) {
-      void loadSessionView(conv.session_id);
-    }
-  }
+function renderHistory() {
+  const next = displayTurns(history);
+  turns.set(next);
+  ensureImageDataUrlsForTurns(next, activeWorkspaceRoot());
 }
 
-/** Lists what waits for the owner now; only the latest read applies. */
-async function loadApprovals(): Promise<void> {
-  const seq = ++approvalsLoadSeq;
-  try {
-    const listed = await bridge.listApprovals();
-    if (seq === approvalsLoadSeq) approvals.set(listed.approvals ?? []);
-  } catch (err) {
-    if (seq === approvalsLoadSeq) showError(err);
-  }
-}
-
-/**
- * Answers a waiting request by its id. One that no longer waits (answered elsewhere,
- * expired, or its turn moved on) leaves the list, which is read again.
- */
-export async function answerApproval(view: ApprovalView, decision: ApprovalDecision): Promise<void> {
-  if (answeringApprovals()[view.id]) return;
-  answeringApprovals.update((prev) => ({ ...prev, [view.id]: true }));
-  try {
-    const resolution = await bridge.answerApproval(view.id, decision);
-    approvals.update((prev) => approvalResolved(prev, resolution));
-  } catch (err) {
-    if (httpStatus(err) === 404) {
-      approvals.update((prev) => approvalResolved(prev, { id: view.id }));
-      showError(t("approvals.noLongerWaits"));
-      void loadApprovals();
-    } else {
-      showError(err);
-    }
-  } finally {
-    answeringApprovals.update((prev) => {
-      const { [view.id]: _done, ...rest } = prev;
-      return rest;
-    });
-  }
-}
-
-/** Opens a listed session with a request waiting in it, another than the open one first. */
-export async function openPendingSession(): Promise<void> {
-  const listed = new Set(sessions().map((s) => s.session_id));
-  const waiting = approvals().filter((a) => listed.has(a.root_session_id));
-  const next = waiting.find((a) => a.root_session_id !== activeSessionId()) ?? waiting[0];
-  if (next) await selectSession(next.root_session_id);
-}
-
-/** Shows the open session's harness view; what routing chooses is read again when its settings changed. */
-function applySessionHarness(sessionId: string, view: SessionHarnessView): void {
-  const before = sessionHarness();
-  sessionHarness.set(view);
-  if (!before || !sameSettings(before.settings, view.settings)) {
-    void loadHarnessDecision(sessionId, view.settings);
-  }
-}
-
-async function loadSessionHarness(sessionId: string): Promise<void> {
-  try {
-    const view = await bridge.sessionHarness(sessionId);
-    if (activeSessionId() === sessionId) applySessionHarness(sessionId, view);
-  } catch (err) {
-    if (activeSessionId() === sessionId) showError(err);
-  }
-}
-
-/** Reads what routing chooses for a turn of the session that asks what its settings say. */
-async function loadHarnessDecision(sessionId: string, settings: SessionHarness): Promise<void> {
-  const seq = ++harnessDecisionSeq;
-  try {
-    const decision = await bridge.harnessCandidates(settings);
-    if (seq === harnessDecisionSeq && activeSessionId() === sessionId) harnessDecision.set(decision);
-  } catch (err) {
-    if (seq === harnessDecisionSeq) showError(err);
-  }
-}
-
-/** Reads again what routing chooses for the open session (each harness probes as it is now). */
-export function refreshHarnessDecision(): void {
-  const sid = activeSessionId();
-  const settings = sessionHarness()?.settings;
-  if (sid && settings) void loadHarnessDecision(sid, settings);
-}
-
-/**
- * Changes the open session's harness settings the update names (`null` clears one: the turns
- * then take each harness's default). What routing chooses is read again: a mode the daemon
- * saves may still be one no harness runs (above `maxRuntimeMode`, say).
- */
-export async function changeSessionHarness(update: SessionHarnessUpdate): Promise<void> {
-  const sid = activeSessionId();
-  if (!sid) return;
+export async function loadOlder(): Promise<void> {
+  const id = activeSessionId();
+  const before = olderBefore();
+  if (!id || !before) return;
+  const generation = historyGeneration;
   await withErrorToast(async () => {
-    const settings = await bridge.updateSessionHarness(sid, update);
-    if (activeSessionId() !== sid) return;
-    sessionHarness.update((prev) => ({ ...prev, settings }));
-    await loadHarnessDecision(sid, settings);
+    const page = await bridge.history(id, before);
+    if (generation !== historyGeneration || before !== olderBefore()) return;
+    history = [...page.entries, ...history];
+    olderBefore.set(page.before);
+    renderHistory();
   });
 }
 
-/**
- * Records how `key`, an attempt of the open session that waits for reconciliation, ended, with
- * what the owner checked of it; the session's view is read again either way. The daemon refuses
- * an attempt that no longer waits, and `settled` for one that left no answer to keep.
- */
-export async function reconcileAttempt(key: AttemptKey, outcome: ReconcileOutcome, evidence: string): Promise<void> {
-  const sid = activeSessionId();
-  const checked = evidence.trim();
-  if (!sid || !checked || reconciling()) return;
-  reconciling.set(true);
-  try {
-    await bridge.reconcileAttempt({ key, outcome, evidence: checked });
-  } catch (err) {
-    showError(
-      httpStatus(err) === 404
-        ? t("reconcile.noLongerWaits")
-        : t("reconcile.refused", { reason: refusalReason(err) }),
-    );
-  } finally {
-    reconciling.set(false);
+function applyFrame(frame: SessionFrame) {
+  const { entries, draft, head } = frame.data;
+  if (frame.previous === null) {
+    historyGeneration++;
+    history = entries;
+    const first = entries[0]?.seq;
+    olderBefore.set(first && head && first > head.visibleFrom ? first : null);
+  } else {
+    history.push(...entries);
   }
-  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
+  batch(() => {
+    if (frame.previous === null || entries.length) renderHistory();
+    streamingText.set(draft?.text ?? "");
+  });
+  if (inspectorOpen() && entries.some(e => e.kind === "turnEnd")) void refreshWorkspaceFiles();
 }
 
-/**
- * The owner's exit from the open session's previous turn whose reply waits to be saved (`key`):
- * `act` sends "Try now" or "Stop waiting", and the session's view is read again either way. The
- * daemon refuses a reply that no longer waits (404: saved or given up meanwhile), and "Stop
- * waiting" for a turn that already shows its reply (409).
- */
-async function actOnHeldReply(act: (key: AttemptKey) => Promise<unknown>, key: AttemptKey): Promise<void> {
-  const sid = activeSessionId();
-  if (!sid || projectionActing()) return;
-  projectionActing.set(true);
-  try {
-    await act(key);
-  } catch (err) {
-    const status = httpStatus(err);
-    showError(
-      status === 404
-        ? t("projection.noLongerHeld")
-        : status === 409
-          ? t("projection.alreadyShown")
-          : t("projection.refused", { reason: refusalReason(err) }),
-    );
-  } finally {
-    projectionActing.set(false);
-  }
-  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
-}
-
-/** "Try now": the held reply of `key` is tried at once (no sooner than five seconds after the last try). */
-export const retryProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.retryProjection(held), key);
-
-/**
- * "Stop waiting": the held reply of `key` is given up without another try when the retry is already
- * giving it up; any other is tried once more, and its turn ends without it if that fails.
- */
-export const abandonProjection = (key: AttemptKey) => actOnHeldReply((held) => bridge.abandonProjection(held), key);
-
-/**
- * Withdraws `queued`, a message of the open session that waits to start a turn: what was typed
- * and attached comes back into the composer, after any draft written since. One that no longer
- * waits (it started, or was withdrawn) is said so.
- */
-export async function withdrawQueued(queued: QueuedInput): Promise<void> {
-  const sid = activeSessionId();
-  if (!sid) return;
-  try {
-    const withdrawn = await bridge.withdrawInput(sid, queued.receipt.messageId);
-    if (withdrawn.status !== "withdrawn") {
-      showError(t("queued.noLongerQueued"));
-    } else {
-      restoreToComposer(withdrawn.text ?? "", withdrawn.attachments ?? []);
+function follow(id: string | null) {
+  const generation = ++sessionGeneration;
+  stopSession?.();
+  stopSession = undefined;
+  historyGeneration++;
+  history = [];
+  imageLoadingPaths.clear();
+  batch(() => {
+    activeSessionId.set(id);
+    turns.set([]);
+    olderBefore.set(null);
+    streamingText.set("");
+    expandedWorkedRuns.set({});
+    imageDataUrls.set({});
+    workspaceFiles.set([]);
+    cancelEditTurn();
+  });
+  syncTicker();
+  if (!id || activeSessionExpired()) return;
+  stopSession = bridge.watchSession(id, frame => {
+    if (sessionGeneration !== generation) return;
+    if ("type" in frame) {
+      void withErrorToast(async () => {
+        await refreshSessions();
+        if (generation === sessionGeneration) showError(frame.message);
+      });
+      return;
     }
-  } catch (err) {
-    showError(httpStatus(err) === 404 ? t("queued.noLongerQueued") : err);
+    applyFrame(frame);
+  });
+  if (inspectorOpen()) void refreshWorkspaceFiles();
+}
+
+function roots(rows: Session[]) {
+  return rows.filter(s => !s.head.parent).sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+}
+
+function adoptSessions(rows: Session[], initial = false) {
+  const current = activeSessionId();
+  const wasExpired = activeSessionExpired();
+  sessions.set(roots(rows));
+  if (initial || (current && !activeSession())) {
+    follow(sessions().find(s => !s.expiredAtMs)?.head.id ?? null);
+  } else if (wasExpired !== activeSessionExpired()) {
+    follow(current);
   }
-  if (activeSessionId() === sid) await withErrorToast(() => loadSessionView(sid));
-}
-
-async function loadSessionView(sessionId: string): Promise<void> {
-  const harness = loadSessionHarness(sessionId);
-  await loadSessionTurns(sessionId);
-  await harness;
-}
-
-async function loadSessionTurns(sessionId: string): Promise<void> {
-  const seq = ++sessionLoadSeq;
-  const wsRoot = activeWorkspaceRoot();
-  const res = await bridge.loadSession(sessionId, wsRoot);
-  if (seq !== sessionLoadSeq || activeSessionId() !== sessionId) return;
-  const expiredAt = res.expiredAtTs;
-  if (expiredAt) {
-    sessions.update((prev) =>
-      prev.map((s) => (s.session_id === sessionId ? { ...s, expired_at_ts: expiredAt } : s)),
-    );
+  syncTicker();
+  for (const id of queuedDrafts.keys()) {
+    if (!rows.some(row => row.pending?.includes(id))) queuedDrafts.delete(id);
   }
-  turns.set(res.turns ?? []);
-  ensureImageDataUrlsForTurns(res.turns ?? [], wsRoot);
 }
 
-/**
- * Opens the daemon's default session. Once the default session ended (purged or
- * expired) the daemon hands out a fresh one, which the session list then includes.
- */
-async function openDefaultSession(): Promise<void> {
-  const boot = await bridge.bootstrap();
-  sessions.set(sortSessions(boot.sessions ?? []));
-  await selectSession(boot.defaultSessionId);
+async function refreshSessions() {
+  const read = ++sessionRead;
+  const rows = await bridge.listSessions();
+  if (read === sessionRead) adoptSessions(rows);
 }
 
-/** The open session left the session list: reload it, and leave it for the default once it is gone. */
-async function followUnlistedSession(sessionId: string): Promise<void> {
-  try {
-    await loadSessionView(sessionId);
-  } catch (err) {
-    if (activeSessionId() !== sessionId) return;
-    if (httpStatus(err) === 404) {
-      await withErrorToast(openDefaultSession);
-    } else {
-      showError(err);
+async function refreshProjects() {
+  const read = ++projectRead;
+  const rows = await bridge.listProjects();
+  if (read === projectRead) projects.set(sortProjects(rows));
+}
+
+async function refreshSettings() {
+  const read = ++settingsRead;
+  const { bootstrap, settings } = await bridge.connectBootstrap();
+  if (read === settingsRead) applySharedBootstrap(bootstrap, settings);
+}
+
+// miumiu-client validates continuity and reconnects. Every reset invalidates
+// command views even when the new process reuses the settings revision.
+async function refreshHints(frame: InboxFrame, previous: Hints | undefined) {
+  const hints = frame.data.hints;
+  const changed = (key: keyof Hints) => frame.previous === null || previous?.[key] !== hints[key];
+  const jobs: Promise<unknown>[] = [];
+  if (changed("sessions")) jobs.push(refreshSessions());
+  if (changed("projects")) jobs.push(refreshProjects());
+  if (changed("settings")) jobs.push(refreshSettings());
+  if (changed("ui")) jobs.push(persistence.read());
+  if (changed("memory") && memoriesOpen()) jobs.push(loadMemories());
+  await Promise.all(jobs);
+}
+
+function watchInbox() {
+  const generation = ++inboxGeneration;
+  stopInbox?.();
+  let previous: Hints | undefined;
+  stopInbox = bridge.watchInbox(async frame => {
+    if (generation !== inboxGeneration) return;
+    if ("type" in frame) return showError(frame.message);
+    gates.update(current => openGates(current, frame));
+    try {
+      await refreshHints(frame, previous);
+      previous = frame.data.hints;
+    } catch (err) {
+      previous = undefined;
+      if (generation === inboxGeneration) showError(err);
     }
+  });
+}
+
+export function openPendingSession() {
+  const gate = gates().find(g => g.root !== activeSessionId()) ?? gates()[0];
+  if (gate) selectSession(gate.root);
+}
+
+export async function submitGate(gate: Gate, command: GateCommand) {
+  if (answering()[gate.id]) return;
+  answering.update(prev => ({ ...prev, [gate.id]: true }));
+  try {
+    await bridge.submitGate(gate.id, command);
+  } catch (error) {
+    const status = httpStatus(error);
+    if (status !== 404 && status !== 409) return showError(error);
+    showError(t("inbox.changed"));
+    // A different owner won. Ask for a new authoritative snapshot, never
+    // retry the old choice against a new revision.
+    gates.set([]);
+    watchInbox();
+  } finally {
+    answering.update(prev => {
+      const next = { ...prev };
+      delete next[gate.id];
+      return next;
+    });
   }
 }
 
 export function cleanupStore(): void {
   persistence.dispose();
   stopElapsedTicker();
-  stopEventStream?.();
-  stopEventStream = null;
+  inboxGeneration++;
+  sessionGeneration++;
+  historyGeneration++;
+  sessionRead++;
+  projectRead++;
+  settingsRead++;
+  memoryRead++;
+  stopInbox?.();
+  stopSession?.();
+  queuedDrafts.clear();
 }
 
 export async function initApp(): Promise<void> {
@@ -780,86 +587,61 @@ export async function initApp(): Promise<void> {
 
 export async function connectAndLoadWorkspace(): Promise<void> {
   const { bootstrap, settings } = await bridge.connectBootstrap();
-  const sortedProjects = sortProjects(bootstrap.projects ?? []);
-  const sortedSessions = sortSessions(bootstrap.sessions ?? []);
-  const initialSessionId =
-    sortedSessions.find((s) => s.session_id === bootstrap.defaultSessionId)?.session_id ??
-    sortedSessions[0]?.session_id ??
-    bootstrap.defaultSessionId;
-
-  applySharedBootstrap(bootstrap, settings ?? null);
-  batch(() => {
-    dataRoot.set(bootstrap.dataRoot);
-    projects.set(sortedProjects);
-    sessions.set(sortedSessions);
-    activeSessionId.set(initialSessionId);
-    settingsOpen.set(false);
-  });
-
-  if (initialSessionId) {
-    stopEventStream?.();
-    stopEventStream = bridge.subscribeEvents(initialSessionId, (msg) =>
-      handleRuntimeBridgeEvent(initialSessionId, msg),
-    );
-  }
-  await persistence.read();
+  applySharedBootstrap(bootstrap, settings);
+  dataRoot.set(bootstrap.dataRoot);
+  projects.set(sortProjects(bootstrap.projects));
+  adoptSessions(bootstrap.sessions, true);
+  settingsOpen.set(false);
+  watchInbox();
   phase.set("ready");
-  void loadApprovals();
-  if (initialSessionId) await loadSessionView(initialSessionId);
 }
 
-async function finishOnboarding(action: () => Promise<void>): Promise<void> {
+async function finishOnboarding(action: () => Promise<unknown>): Promise<void> {
   try {
     phase.set("loading");
-    bootError.set(null);
     toastError.set(null);
     await action();
-    await connectAndLoadWorkspace();
   } catch (err) {
     showError(err);
     phase.set("onboarding");
+    return;
+  }
+  try {
+    await connectAndLoadWorkspace();
+  } catch (err) {
+    bootError.set(String(err));
+    phase.set("error");
   }
 }
 
-export const completeOnboarding = (input: {
-  provider: string;
-  apiKey: string;
-  baseUrl: string;
-  model: string;
-}) => finishOnboarding(() => bridge.submitSetup(input));
+export const completeOnboarding = (input: { provider: string; apiKey: string; baseUrl: string; model: string }) =>
+  finishOnboarding(() => bridge.submitSetup(input));
+export const skipOnboarding = () => finishOnboarding(bridge.skipSetup);
 
-export const skipOnboarding = () => finishOnboarding(() => bridge.skipSetup());
+export function selectSession(id: string) {
+  showChat();
+  follow(id);
+}
 
-export async function selectSession(sessionId: string): Promise<void> {
-  if (!sessionId) return;
-  const changed = activeSessionId() !== sessionId;
-  batch(() => {
-    activeSessionId.set(sessionId);
-    showChat();
-    editingRunId.set(null);
-    editingText.set("");
-    if (changed) {
-      turns.set([]);
-      sessionHarness.set(null);
-      harnessDecision.set(null);
-    }
-  });
-  if (changed) {
-    stopEventStream?.();
-    stopEventStream = bridge.subscribeEvents(sessionId, (msg) => handleRuntimeBridgeEvent(sessionId, msg));
-  }
-  await withErrorToast(async () => {
-    await loadSessionView(sessionId);
-    if (inspectorOpen()) await refreshWorkspaceFiles();
-  });
+async function openChat(...args: Parameters<typeof bridge.openSession>) {
+  const generation = sessionGeneration;
+  const session = await bridge.openSession(...args);
+  sessionRead++;
+  upsertSorted(sessions, session, s => s.head.id, roots);
+  if (generation !== sessionGeneration) return null;
+  selectSession(session.head.id);
+  return session;
 }
 
 export async function createNewChat(projectId?: string | null): Promise<void> {
+  if (!chatRoute() && !projectId) {
+    showChat();
+    follow(null);
+    return;
+  }
   await withErrorToast(async () => {
-    const res = await bridge.createSession({ projectId: projectId ?? null });
-    if (projectId) expandedProjects.update((prev) => ({ ...prev, [projectId]: true }));
-    upsertSorted(sessions, res.session, (s) => s.session_id, sortSessions);
-    await selectSession(res.session.session_id);
+    await openChat({ projectId: projectId ?? null });
+    if (projectId) expandedProjects.update(prev => ({ ...prev, [projectId]: true }));
   });
 }
 
@@ -874,6 +656,7 @@ export function createProject(input: {
       workspaceRoot: input.workspaceRoot?.trim() || null,
       instructions: input.instructions?.trim() || null,
     });
+    projectRead++;
     upsertSorted(projects, created, (p) => p.id, sortProjects);
     expandedProjects.update((prev) => ({ ...prev, [created.id]: true }));
     projectModal.set(null);
@@ -882,27 +665,28 @@ export function createProject(input: {
 }
 
 export function updateProject(
-  projectId: string,
+  project: ProjectRecord,
   input: { name?: string; workspaceRoot?: string | null; instructions?: string | null },
 ): Promise<ProjectRecord | null> {
   return withErrorToast(async () => {
-    const updated = await bridge.updateProject(projectId, {
+    const updated = await bridge.updateProject(project, {
       name: input.name?.trim(),
       workspaceRoot: input.workspaceRoot !== undefined ? input.workspaceRoot?.trim() || null : undefined,
       instructions: input.instructions !== undefined ? input.instructions?.trim() || null : undefined,
     });
+    projectRead++;
     upsertSorted(projects, updated, (p) => p.id, sortProjects);
     projectModal.set(null);
-    if (inspectorOpen() && activeProject()?.id === projectId) await refreshWorkspaceFiles();
+    if (inspectorOpen() && activeProject()?.id === project.id) await refreshWorkspaceFiles();
     return updated;
   });
 }
 
-export async function deleteProject(projectId: string): Promise<void> {
+export async function deleteProject(project: ProjectRecord): Promise<void> {
   await withErrorToast(async () => {
-    await bridge.deleteProject(projectId);
-    projects.update((prev) => prev.filter((p) => p.id !== projectId));
-    sessions.update((prev) => prev.map((s) => (s.project_id === projectId ? { ...s, project_id: null } : s)));
+    await bridge.deleteProject(project);
+    projectRead++;
+    projects.update(prev => prev.filter(p => p.id !== project.id));
     projectModal.set(null);
   });
 }
@@ -929,12 +713,11 @@ export function closePurgeConfirmation(): void {
 /**
  * Purges the session with the digest of the preview shown. The daemon refuses
  * (409) once the session or its memories changed since: the preview is fetched
- * again for the owner to look over. After the purge the session leaves the list;
- * when it was open, the default session (a fresh one if it was the default) opens.
+ * again for the owner to look over. The list then chooses a surviving chat.
  */
 export async function confirmPurge(): Promise<void> {
   const pending = purgeConfirmation();
-  if (!pending?.preview || pending.busy || pending.preview.blockers.length > 0) return;
+  if (!pending?.preview || pending.busy || pending.preview.blocked.length > 0) return;
   const { sessionId, preview } = pending;
   updatePurgeConfirmation(sessionId, { busy: true });
   try {
@@ -955,8 +738,7 @@ export async function confirmPurge(): Promise<void> {
     return;
   }
   closePurgeConfirmation();
-  sessions.update((prev) => prev.filter((s) => s.session_id !== sessionId));
-  if (activeSessionId() === sessionId) await withErrorToast(openDefaultSession);
+  await withErrorToast(refreshSessions);
 }
 
 /** Opens the memories view with the memories as they are now, or closes it. */
@@ -967,6 +749,7 @@ export function toggleMemoriesPanel(): void {
 
 /** Fetches every memory not forgotten, page by page. */
 export async function loadMemories(): Promise<void> {
+  const read = ++memoryRead;
   memoryListLoading.set(true);
   try {
     const all: MemoryView[] = [];
@@ -975,6 +758,7 @@ export async function loadMemories(): Promise<void> {
     let distillation: DistillationState | null = null;
     do {
       const page = await bridge.listMemories(cursor);
+      if (read !== memoryRead) return;
       distillation ??= page.distillation ?? null;
       all.push(...page.memories);
       cursor = page.next ?? null;
@@ -987,13 +771,14 @@ export async function loadMemories(): Promise<void> {
       memoryListError.set(null);
     });
   } catch (err) {
+    if (read !== memoryRead) return;
     memoryListError.set(
       httpStatus(err) === 503
         ? { kind: "disabled" }
         : { kind: "failed", message: err instanceof Error ? err.message : String(err) },
     );
   } finally {
-    memoryListLoading.set(false);
+    if (read === memoryRead) memoryListLoading.set(false);
   }
 }
 
@@ -1026,7 +811,7 @@ export const forgetMemory = (memory: MemoryView) =>
 /** Forgets every distilled memory and returns how many; the owner's own stay. */
 export function clearDistilledMemories(): Promise<number | null> {
   return withErrorToast(async () => {
-    const { forgotten } = await bridge.clearDistilledMemories();
+    const forgotten = await bridge.clearDistilledMemories();
     await loadMemories();
     return forgotten;
   });
@@ -1044,130 +829,58 @@ export const isProjectExpanded = (projectId: string) => expandedProjects()[proje
 export const toggleWorkedRun = (runId: string) =>
   expandedWorkedRuns.update((prev) => ({ ...prev, [runId]: !prev[runId] }));
 
-function handleChatStreamEvent(ev: ChatStreamEvent): void {
-  if (ev.sessionId !== streamingSessionId()) return;
-  const obj = asRecord(ev.data);
-  switch (ev.type) {
-    case "request_started":
-      activeRequestId.set(ev.requestId);
-      streamAdmitted = true;
-      break;
-    case "replay":
-      streamAdmitted = true;
-      break;
-    case "text_delta":
-      if (typeof ev.data === "string") streamingText.update((t) => t + ev.data);
-      break;
-    case "reasoning":
-      if (typeof ev.data === "string") streamingReasoning.update((r) => r + ev.data);
-      break;
-    case "tool_start":
-      streamingTools.update((prev) => toolStarted(prev, ev.data));
-      break;
-    case "tool_end":
-      streamingTools.update((prev) => toolEnded(prev, ev.data));
-      break;
-    case "progress":
-      streamingTools.update((prev) => progressed(prev, ev.data));
-      break;
-    case "approval_requested":
-      approvals.update((prev) => approvalRequested(prev, ev.data));
-      break;
-    case "approval_resolved":
-      approvals.update((prev) => approvalResolved(prev, ev.data));
-      break;
-    case "error": {
-      const message =
-        typeof ev.data === "string" ? ev.data : extractString(obj, "error", "message") ?? t("errors.streamFailed");
-      // Once the owner stopped the message, what the stop did decides at the stream's end.
-      if (stopping) stoppedError = message;
-      else showError(message);
-      break;
-    }
-  }
+interface Draft {
+  text: string;
+  attachments: AttachmentRef[];
 }
 
-// Set once the daemon has accepted the current turn (request_started or replay); until
-// then a failure leaves the user's draft in place.
-let streamAdmitted = false;
-// Set when the owner stops the streaming message: whether any press withdrew it before its turn
-// started. A withdrawn message comes back into the composer, and its stream's end (the
-// daemon's "cancelled before queued input started") is no error.
-let stopping: Promise<boolean> | null = null;
-// The stream's error while a stop is on its way, shown at the stream's end unless it withdrew.
-let stoppedError: string | null = null;
+// Only the sender can restore local file selections. Other clients get
+// receipt ids, never the contents of an uncommitted input.
+const queuedDrafts = new Map<string, Draft>();
 
-async function runStreamingTurn(
-  sid: string,
-  text: string,
-  attachments: AttachmentRef[],
-  messageId: string,
-  beforeStart: () => void,
-  run: () => Promise<void>,
-  restoreDraft: () => void,
-): Promise<void> {
-  const routeError = missingChatRouteError();
-  if (routeError) {
-    showError(routeError);
-    return;
-  }
-  streamAdmitted = false;
-  stopping = null;
-  stoppedError = null;
-  batch(() => {
-    beforeStart();
-    streamingSessionId.set(sid);
-    streamingMessageId.set(messageId);
-    streamingPromptText.set(text);
-    streamingAttachments.set(attachments);
-    streamingText.set("");
-    streamingReasoning.set("");
-    streamingTools.set([]);
-  });
-  startElapsedTicker();
-  let failure: { error: unknown } | null = null;
-  try {
-    try {
-      await run();
-    } catch (error) {
-      failure = { error };
-    }
-    const withdrawn = (await stopping) === true;
-    if (withdrawn || (failure && !streamAdmitted)) restoreDraft();
-    if (!withdrawn && failure) showError(failure.error);
-    else if (!withdrawn && stoppedError) showError(stoppedError);
-  } finally {
-    resetStreamingState();
-    if (activeSessionId() === sid) {
-      await withErrorToast(async () => {
-        await loadSessionView(sid);
-        if (inspectorOpen()) await refreshWorkspaceFiles();
-      });
-    }
+async function submit(id: string, draft: Draft) {
+  const receiptId = crypto.randomUUID();
+  const receipt = await bridge.sendInput(id, receiptId, draft.text, draft.attachments, activeWorkspaceRoot());
+  if (receipt.status === "pending") {
+    queuedDrafts.set(receiptId, draft);
+    void withErrorToast(refreshSessions);
+  } else if (receipt.status !== "accepted") {
+    throw new Error(t("queued.noLongerQueued"));
   }
 }
 
 export async function sendMessage(): Promise<void> {
-  const sid = activeSessionId();
   const text = composerText().trim();
   const attachments = pendingAttachments();
-  if (!sid || activeSessionExpired() || (!text && attachments.length === 0) || streamingSessionId() !== null) return;
+  if (sending() || activeSessionExpired() || (!text && !attachments.length)) return;
+  const error = missingChatRouteError();
+  if (error) return showError(error);
+  sending.set(true);
+  try {
+    const session = activeSession() ?? await openChat();
+    if (!session) return;
+    await submit(session.head.id, { text, attachments });
+    if (composerText().trim() === text) composerText.set("");
+    pendingAttachments.update(prev => prev.filter(a => !attachments.includes(a)));
+  } catch (err) {
+    showError(err);
+  } finally {
+    sending.set(false);
+  }
+}
 
-  const messageId = crypto.randomUUID();
-  await runStreamingTurn(
-    sid,
-    text,
-    attachments,
-    messageId,
-    () => {
-      composerText.set("");
-      pendingAttachments.set([]);
-    },
-    async () => {
-      await bridge.sendMessage(sid, { text, attachments, messageId }, handleChatStreamEvent);
-    },
-    () => restoreToComposer(text, attachments),
-  );
+export async function withdrawQueued(receipt: string) {
+  const sid = activeSessionId();
+  if (!sid) return;
+  try {
+    const draft = queuedDrafts.get(receipt);
+    await bridge.withdraw(sid, receipt);
+    queuedDrafts.delete(receipt);
+    if (draft) restoreToComposer(draft.text, draft.attachments);
+  } catch (err) {
+    showError([404, 409].includes(httpStatus(err) ?? 0) ? t("queued.noLongerQueued") : err);
+  }
+  await withErrorToast(refreshSessions);
 }
 
 /**
@@ -1190,23 +903,9 @@ function attach(items: AttachmentRef[]): void {
   });
 }
 
-/**
- * Stops the streaming message: cancels its turn, or withdraws it while it still waits in the
- * session's queue, which puts its text back in the composer. Every press sends its cancel; once
- * one withdrew the message, a later press (answered "idle", since nothing waits any more) does
- * not undo that.
- */
 export async function cancelActiveRun(): Promise<void> {
-  const sid = streamingSessionId();
-  if (!sid) return;
-  const cancel = bridge.cancelTurn(sid, activeRequestId());
-  const withdrew = cancel.then(
-    (status) => status === "withdrawn",
-    () => false,
-  );
-  const earlier = stopping;
-  stopping = earlier ? Promise.all([earlier, withdrew]).then(([before, now]) => before || now) : withdrew;
-  await withErrorToast(() => cancel);
+  const id = activeSessionId();
+  if (id && isStreamingActive()) await withErrorToast(() => bridge.stop(id));
 }
 
 export function startEditTurn(turn: EnrichedTurn, existingText: string): void {
@@ -1219,88 +918,75 @@ export function cancelEditTurn(): void {
   editingText.set("");
 }
 
+// History is immutable. Editing branches at the preceding closed turn.
 export async function submitEditTurn(turn: EnrichedTurn): Promise<void> {
-  const sid = activeSessionId();
-  const nextText = editingText().trim();
-  if (!sid || !nextText || streamingSessionId() !== null) return;
-
-  const userItem = turn.items.find((it) => it.content.type === "user_message");
-  const attachments =
-    userItem?.content.type === "user_message" ? userItem.content.attachments ?? [] : [];
-
-  const messageId = crypto.randomUUID();
-  // Whether the truncate went through: from then on the edited turn is gone.
-  let truncated = false;
-  await runStreamingTurn(
-    sid,
-    nextText,
-    attachments,
-    messageId,
-    () => {
-      cancelEditTurn();
-      turns.update((prev) => {
-        const idx = prev.findIndex((t) => t.runId === turn.runId);
-        return idx >= 0 ? prev.slice(0, idx) : prev;
-      });
-    },
-    async () => {
-      await bridge.truncateSession(sid, turn.runId);
-      truncated = true;
-      await bridge.sendMessage(sid, { text: nextText, attachments, messageId }, handleChatStreamEvent);
-    },
-    () => {
-      // The edit did not go out. While its turn is still there (the truncate failed; reloading
-      // brings the turn back), the editor reopens with the text; once the truncate removed it,
-      // the text and the turn's attachments go to the composer, which sends them as a new turn.
-      if (truncated) {
-        restoreToComposer(nextText, attachments);
-      } else {
-        editingRunId.set(turn.runId);
-        editingText.set(nextText);
-      }
-    },
-  );
+  const session = activeSessionId();
+  const text = editingText().trim();
+  if (!session || !text || turn.before === null || sending()) return;
+  sending.set(true);
+  try {
+    const fork = await openChat(undefined, { session, at: turn.before });
+    if (!fork) return;
+    try {
+      await submit(fork.head.id, { text, attachments: [] });
+    } catch (err) {
+      restoreToComposer(text);
+      throw err;
+    }
+  } catch (err) {
+    showError(err);
+  } finally {
+    sending.set(false);
+  }
 }
 
 export async function forkFromTurn(turn: EnrichedTurn): Promise<void> {
-  const sid = activeSessionId();
-  if (!sid || streamingSessionId() !== null) return;
+  const session = activeSessionId();
+  const at = turn.end;
+  if (session && at !== null) await withErrorToast(() => openChat(undefined, { session, at }));
+}
+
+function branchPoint() {
+  const session = activeSessionId();
+  if (!session) return undefined;
+  return { session, at: turns().findLast(t => t.end !== null)?.end ?? 0 };
+}
+
+export async function changeMode(mode: Partial<Mode>) {
   await withErrorToast(async () => {
-    const forked = await bridge.forkSession(sid, { upToRunId: turn.runId });
-    upsertSorted(sessions, forked, (s) => s.session_id, sortSessions);
-    await selectSession(forked.session_id);
+    const session = activeSession();
+    if (!session) return openChat({ projectId: null, mode });
+    await bridge.changeMode(session.head.id, mode);
+    await refreshSessions();
   });
+}
+
+export async function refreshCandidates() {
+  await withErrorToast(async () => candidates.set(await bridge.candidates()));
+}
+
+export async function changeAgent(id: string) {
+  if (activeSession()?.head.agent === id) return;
+  await withErrorToast(() => openChat({
+    projectId: activeSession()?.head.projectId ?? null,
+    agent: id === "builtin" ? { kind: "builtin" } : { kind: "external", profile: id },
+  }, branchPoint()));
 }
 
 export async function setModelAndEffort(
   provider: string,
-  modelId: string,
-  effort: ReasoningEffort | null | undefined,
-): Promise<void> {
-  const model = models().find((m) => m.info.provider === provider && m.info.id === modelId);
-  const supportsReasoning = Boolean(model?.info.capabilities.reasoning);
-  const nextEffort: ReasoningEffort | null = supportsReasoning
-    ? effort ?? chatRoute()?.reasoningEffort ?? "high"
-    : null;
-  const previous = chatRoute();
-  chatRoute.set({
-    provider,
-    model: modelId,
-    fallback: previous?.fallback ?? null,
-    reasoningEffort: nextEffort,
+  model: string,
+  reasoningEffort: ReasoningEffort | null | undefined,
+) {
+  const fork = branchPoint();
+  const projectId = activeSession()?.head.projectId ?? null;
+  const generation = sessionGeneration;
+  await withErrorToast(async () => {
+    const route = await bridge.setChatRoute({ provider, model, reasoningEffort });
+    settingsRead++;
+    chatRoute.set(route);
+    if (generation === sessionGeneration && fork) await openChat({ projectId }, fork);
   });
-
-  try {
-    const payload =
-      supportsReasoning && nextEffort
-        ? { provider, model: modelId, reasoningEffort: nextEffort }
-        : { provider, model: modelId };
-    const res = await bridge.setChatRoute(payload);
-    if (res.route) chatRoute.set(res.route);
-  } catch (err) {
-    chatRoute.set(previous);
-    showError(err);
-  }
 }
 
 export async function pickAttachments(): Promise<void> {
@@ -1336,13 +1022,14 @@ export function toggleInspector(): void {
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {
   if (queryOverride !== undefined) workspaceFileQuery.set(queryOverride);
   await withErrorToast(async () => {
-    workspaceFiles.set(
-      await bridge.listWorkspaceFiles(
+    const generation = sessionGeneration;
+    const query = workspaceFileQuery();
+    const files = await bridge.listWorkspaceFiles(
         activeProject()?.id ?? null,
         activeSessionId(),
-        workspaceFileQuery().trim() || null,
-      ),
-    );
+        query.trim() || null,
+      );
+    if (generation === sessionGeneration && query === workspaceFileQuery()) workspaceFiles.set(files);
   });
 }
 
@@ -1351,6 +1038,7 @@ export async function updateLanguage(choice: LanguageSetting): Promise<void> {
   applyLanguage(choice);
   try {
     const res = await bridge.updateSettings({ language: choice });
+    settingsRead++;
     settingsSnapshot.set(res.settings);
     applyLanguage(res.settings.language);
   } catch (err) {
@@ -1364,6 +1052,7 @@ export async function updateAppearance(mode: AppearanceMode): Promise<void> {
   applyAppearance(mode);
   try {
     const res = await bridge.updateSettings({ appearance: mode });
+    settingsRead++;
     settingsSnapshot.set(res.settings);
     applyAppearance(res.settings.appearance);
   } catch (err) {
@@ -1384,6 +1073,7 @@ export function saveSettingsPatch(
       const { bootstrap, settings } = await bridge.connectBootstrap();
       applySharedBootstrap(bootstrap, settings ?? res.settings);
     } else {
+      settingsRead++;
       settingsSnapshot.set(res.settings);
       if (res.settings.appearance) applyAppearance(res.settings.appearance);
       if (res.settings.language) applyLanguage(res.settings.language);

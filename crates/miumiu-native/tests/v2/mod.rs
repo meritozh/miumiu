@@ -23,15 +23,12 @@ use std::{
 const FIXTURE: &str = include_str!("../../../miumiu-client/fixtures/v2.json");
 const CAPABILITY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-fn fixture() -> Value {
+pub(super) fn fixture() -> Value {
     serde_json::from_str(FIXTURE).unwrap()
 }
 
 fn authenticated(routes: Router, root: String) -> Router {
-    let mut bootstrap = fixture()["bootstrap"].clone();
-    bootstrap["dataRoot"] = json!(root);
     routes
-        .route("/v2/bootstrap", get(move || async move { Json(bootstrap) }))
         .layer(middleware::from_fn(|req: Request, next: Next| async move {
             assert_eq!(req.headers()[API_VERSION_HEADER], API_VERSION.to_string());
             assert_eq!(req.headers()[MEMORY_OPERATOR_CAPABILITY_HEADER], CAPABILITY);
@@ -52,10 +49,9 @@ fn authenticated(routes: Router, root: String) -> Router {
         }))
 }
 
-/// Run through the generated NSH bindings and QuickJS, including promise
-/// rejections and subscription cleanup. No app or user data is involved.
-fn exercise(routes: Router, script: &str, check: impl FnOnce(&mut Headless)) {
-    let _guard = super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+pub(super) fn serve(
+    make_routes: impl FnOnce(&RuntimePaths) -> Router,
+) -> (tempfile::TempDir, tokio::runtime::Runtime) {
     let temp = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
     paths.bootstrap_directories().unwrap();
@@ -69,10 +65,22 @@ fn exercise(routes: Router, script: &str, check: impl FnOnce(&mut Headless)) {
     let port = socket.local_addr().unwrap().port();
     let config = json!({"daemon":{"port":port,"authToken":"fake-daemon"}});
     std::fs::write(&paths.config, config.to_string()).unwrap();
-    let routes = authenticated(routes, paths.root.clone());
+    let routes = authenticated(make_routes(&paths), paths.root.clone());
     runtime.spawn(async move { axum::serve(socket, routes).await.unwrap() });
     miumiu_native::install_host(Arc::new(LocalDaemonHost::with_paths(paths)));
 
+    (temp, runtime)
+}
+
+/// Run through the generated NSH bindings and QuickJS, including promise
+/// rejections and subscription cleanup. No app or user data is involved.
+fn exercise(routes: Router, script: &str, check: impl FnOnce(&mut Headless)) {
+    let _guard = super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (temp, _runtime) = serve(|paths| {
+        let mut bootstrap = fixture()["bootstrap"].clone();
+        bootstrap["dataRoot"] = json!(paths.root);
+        routes.route("/v2/bootstrap", get(move || async move { Json(bootstrap) }))
+    });
     let entry = temp.path().join("App.tsx");
     std::fs::write(
         &entry,

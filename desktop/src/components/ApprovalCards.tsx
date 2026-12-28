@@ -1,69 +1,65 @@
-import { Text, View } from "nsh";
+import { signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
+import { t } from "nsh/i18n";
 import { attentionTarget } from "./attention";
-import {
-  approvalAnswerLabel,
-  APPROVAL_ANSWERS,
-  approvalKindLabel,
-  approvalWaitText,
-} from "../harnessLabels";
-import { activeApprovals, answerApproval, answeringApprovals } from "../store";
-import type { ApprovalDecision, ApprovalView } from "../types";
-import { Button } from "./ui";
+import { activeGates, answering, submitGate } from "../store";
+import type { ApprovalDecision, Gate } from "../watch";
+import { ReconcileCard } from "./ReconcileCard";
+import { Button, INPUT_CLASS } from "./ui";
 
-const ANSWER_CLASS: Record<ApprovalDecision, string> = {
-  accept: "rounded-lg bg-primary px-3 py-1.5 disabled:opacity-50",
-  acceptForSession: "rounded-lg border border-primary/50 bg-background px-3 py-1.5 hover:bg-secondary disabled:opacity-50",
-  decline: "rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-secondary disabled:opacity-50",
-  cancel: "rounded-lg border border-destructive/40 bg-background px-3 py-1.5 hover:bg-destructive/10 disabled:opacity-50",
-};
+const choices: ApprovalDecision[] = ["accept", "acceptForSession", "decline", "cancel"];
 
-const ANSWER_TEXT_CLASS: Record<ApprovalDecision, string> = {
-  accept: "text-[12px] font-medium text-white",
-  acceptForSession: "text-[12px] font-medium text-foreground",
-  decline: "text-[12px] font-medium text-foreground",
-  cancel: "text-[12px] font-medium text-destructive",
-};
-
-function ApprovalCard(props: { view: ApprovalView }) {
-  const busy = () => Boolean(answeringApprovals()[props.view.id]);
+function GateCard(props: { gate: Gate }) {
+  const gate = props.gate;
+  const busy = () => !!answering()[gate.id];
+  const ask = gate.ask;
+  const reply = signal("");
+  const answer = (answer: ApprovalDecision | { text: string }) =>
+    void submitGate(gate, { kind: "answer", revision: gate.revision, answer });
+  if (ask.kind === "confirmEffect") return <ReconcileCard gate={gate} claim={ask.claim} call={ask.call} />;
   return (
-    <View
-      ref={attentionTarget("approvals")}
-      testID={`approval-card-${props.view.id}`}
-      class="rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-3 gap-2"
-    >
-      <View class="flex-row items-center justify-between gap-2">
-        <Text class="text-[12px] font-semibold text-foreground">{approvalKindLabel(props.view)}</Text>
-        <Text class="text-[11px] text-muted-foreground">{approvalWaitText(props.view)}</Text>
-      </View>
-      <Text class="text-[13px] leading-[1.45] text-foreground">{props.view.description}</Text>
-      <View class="flex-row flex-wrap items-center justify-end gap-2 pt-0.5">
-        <Each of={APPROVAL_ANSWERS} key={(decision) => decision}>
-          {(decision) => (
-            <Button
-              testID={`approval-${decision()}-${props.view.id}`}
-              label={approvalAnswerLabel(decision())}
-              class={ANSWER_CLASS[decision()]}
-              textClass={ANSWER_TEXT_CLASS[decision()]}
-              disabled={busy()}
-              onPress={() => void answerApproval(props.view, decision())}
-            />
-          )}
-        </Each>
-      </View>
+    <View testID={`approval-card-${gate.id}`} class="rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-3 gap-2">
+      <Text class="text-[12px] font-semibold text-foreground">{t(`inbox.${ask.kind}`)}</Text>
+      <Text class="text-[13px] leading-[1.45] text-foreground">
+        {ask.kind === "approval" ? ask.description : ask.text}
+      </Text>
+      <If when={ask.kind === "question"} else={
+        <View class="flex-row flex-wrap items-center justify-end gap-2">
+          <Each of={choices} key={(choice) => choice}>
+            {(choice) => (
+              <Button
+                testID={`approval-${choice()}-${gate.id}`}
+                label={t(`approvals.answer.${choice()}`)}
+                class="rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-secondary disabled:opacity-50"
+                textClass={choice() === "cancel" ? "text-[12px] text-destructive" : "text-[12px] text-foreground"}
+                disabled={busy()}
+                onPress={() => answer(choice())}
+              />
+            )}
+          </Each>
+        </View>
+      }>
+        <View class="gap-2">
+          <Input testID={`question-${gate.id}`} value={reply()} onChange={e => reply.set(e.value)} class={INPUT_CLASS} />
+          <Button testID={`reply-${gate.id}`} label={t("inbox.reply")} disabled={busy() || !reply().trim()}
+            onPress={() => answer({ text: reply().trim() })} />
+        </View>
+      </If>
     </View>
   );
 }
 
-/** The requests the open session waits on the owner for, each answered where it is shown. */
 export function ApprovalCards() {
   return (
-    <If when={activeApprovals().length > 0}>
-      <View testID="approval-cards" class="gap-2.5 w-full">
-        <Each of={activeApprovals()} key={(view) => view.id}>
-          {(view) => <ApprovalCard view={view()} />}
-        </Each>
-      </View>
-    </If>
+    <Each of={activeGates()} key={g => `${g.id}:${g.revision}`}>
+      {gate => (
+        <View ref={attentionTarget("inbox")} class="gap-1 w-full">
+          <If when={gate().root !== gate().session}>
+            <Text class="text-[12px] text-muted-foreground">{t("inbox.child", { id: gate().session })}</Text>
+          </If>
+          <GateCard gate={gate()} />
+        </View>
+      )}
+    </Each>
   );
 }

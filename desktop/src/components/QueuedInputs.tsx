@@ -1,18 +1,12 @@
 import { Text, View } from "nsh";
 import { attentionTarget } from "./attention";
 import { t } from "nsh/i18n";
-import { waitLabel } from "../harnessLabels";
-import { queuedElsewhere, withdrawQueued } from "../store";
+import { sessionQueue, withdrawQueued } from "../store";
 import { Button } from "./ui";
 
-/**
- * The open session's messages that wait to start a turn and that this window is not streaming:
- * sent before the app was relaunched, or from `miumiu chat`. Each says what it waits for and can
- * be withdrawn; a withdrawn message's text comes back into the composer.
- */
 export function QueuedInputs() {
   return (
-    <Each of={queuedElsewhere()} key={(queued) => queued.receipt.messageId}>
+    <Each of={sessionQueue()} key={(queued) => queued}>
       {(queued) => (
         <View
           ref={attentionTarget("queue")}
@@ -22,7 +16,7 @@ export function QueuedInputs() {
           <View class="flex-1 gap-0.5">
             <Text class="text-[13px] font-medium text-foreground">{t("queued.title")}</Text>
             <Text testID="queued-input-wait" class="text-[12px] text-muted-foreground">
-              {waitLabel(queued().waits_for)}
+              {queued()}
             </Text>
           </View>
           <Button

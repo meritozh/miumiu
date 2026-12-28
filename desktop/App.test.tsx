@@ -1,3 +1,4 @@
+import fixture from "../crates/miumiu-client/fixtures/v2.json";
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
@@ -11,32 +12,16 @@ interface StubOptions {
   settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
   /** The daemon refuses the message before admitting it (e.g. HTTP 503). */
   sendRejected?: boolean;
-  /** Sessions listed after the default one. */
-  extraSessions?: Record<string, unknown>[];
-  /** What keeps the default session from being purged. */
-  purgeBlockers?: Record<string, unknown>[];
-  /** What `/v1/memories` says about distillation (default "active"). */
+  extraSessions?: ReturnType<typeof session>[];
+  purgeBlockers?: string[];
   distillation?: "active" | "disabled" | "unrouted";
-  /** The `desktop.language` the daemon has saved (default "system"). */
   language?: "system" | "zh" | "en";
-  /** The system's locale the app opens in (default `en-US`, as `nsh test` opens it). */
   locale?: string;
-  /** What `/v1/approvals` lists, as miumiu-contracts' `ApprovalView` serializes it. */
-  approvals?: Record<string, unknown>[];
-  /** The session's own harness settings (`SessionHarness`); unset by default. */
-  harnessSettings?: Record<string, unknown>;
-  /**
-   * The attempts the session waits on to be reconciled (`AwaitingReconciliation`: a key and
-   * whether it is a child call's), in the order its view names them, one at a time: a child
-   * call's ahead of its parent's; none by default.
-   */
-  awaitingReconciliation?: Record<string, unknown>[];
-  /** The session's previous turn whose reply waits to be saved (`AwaitingProjection`); none by default. */
-  awaitingProjection?: Record<string, unknown>;
-  /** The session's queued messages its view lists (`QueuedInputView`), sent before the app opened. */
-  queued?: Record<string, unknown>[];
-  /** "Stop waiting" finds the reply already in the conversation (HTTP 409). */
-  replyAlreadyShown?: boolean;
+  approvals?: ReturnType<typeof commandRequest>[];
+  changedPurge?: boolean;
+  gateConflict?: boolean;
+  queueInput?: boolean;
+  pending?: string[];
 }
 
 const makeModel = (id: string, name: string, selectable: boolean) => ({
@@ -57,115 +42,58 @@ const makeModel = (id: string, name: string, selectable: boolean) => ({
   selectable,
 });
 
+const mode = { runtime: "approval-required", interaction: "default", fallback: false };
+const session = (id: string, title: string, lastActivityMs = 0) => ({
+  head: { ...fixture.snapshot.data.head, id }, title, mode: { ...mode },
+  lastActivityMs, expiredAtMs: null as number | null, pending: [] as string[], state: null as null | string,
+});
+const commandRequest = (id: string, root: string, description: string) => ({
+  ...fixture.inbox.data.gates[0], id, root, session: root, ask: { kind: "approval", description },
+});
+const otherChat = session("sess-2", "Trip");
+function inbox(gates: unknown[], previous: number | null = null, sessions = 1) {
+  return {
+    ...fixture.inbox, previous, cursor: (previous ?? 0) + 1,
+    data: { gates, hints: { ...fixture.inbox.data.hints, sessions } },
+  };
+}
+
 function createNativeStubs(opts: StubOptions) {
   let needsSetup = opts.needsSetup;
   let skippedSetup = false;
   let submittedSetup: Record<string, unknown> | null = null;
-  const sentMessages: {
-    sessionId: string;
-    text: string;
-    attachments?: unknown[];
-  }[] = [];
+  const sentMessages: { sessionId: string; text: string; receiptId: string; whenBusy: string }[] = [];
   const purgeDigests: string[] = [];
   let waiting = [...(opts.approvals ?? [])];
-  const approvalAnswers: { id: string; decision: string }[] = [];
-  let harnessSettings: Record<string, unknown> = {
-    preference: null,
-    runtime_mode: null,
-    interaction_mode: null,
-    ...(opts.harnessSettings ?? {}),
-  };
-  const harnessUpdates: Record<string, unknown>[] = [];
-  let awaitingReconciliation: Record<string, unknown>[] = [...(opts.awaitingReconciliation ?? [])];
-  const reconciliations: Record<string, unknown>[] = [];
-  let awaitingProjection: Record<string, unknown> | null = opts.awaitingProjection ?? null;
-  let queued: Record<string, unknown>[] = [...(opts.queued ?? [])];
-  // The owner's "Try now" and "Stop waiting", each with the key it posted.
-  const projectionActions: { action: string; key: unknown }[] = [];
+  const answers: unknown[] = [];
+  const opened: unknown[] = [];
+  const stopped: string[] = [];
   const withdrawals: string[] = [];
-  const candidateSelections: Record<string, unknown>[] = [];
-  // What routing chooses for a selection, as `RoutingDecision` serializes it: MiuMiu's own
-  // harness runs `auto` as approval-required. The owner configured Claude,
-  // an outdated Codex and a custom agent with only a plan mapping.
-  const decisionFor = (selection: Record<string, unknown>) => {
-    const requested = (selection.runtime_mode as string | null) ?? null;
-    const asksPlan = selection.interaction_mode === "plan";
-    const candidate = (profile_id: string, available: boolean, mode: Record<string, unknown>, detail: string | null = null) => ({
-      profile_id,
-      driver: profile_id,
-      available,
-      reason: available ? null : "unavailable",
-      detail,
-      mode: { requested, ...mode },
-    });
-    const candidates = [
-      candidate("builtin", true, {
-        runtime: requested === "auto" ? "approval-required" : requested ?? "full-access",
-        interaction: asksPlan ? "plan" : "default",
-        fallback: requested === "auto",
-      }),
-      candidate("claude", true, { runtime: requested ?? "auto-accept-edits", interaction: asksPlan ? "plan" : "default", fallback: false }),
-      candidate("reviewer", true, { runtime: requested ?? "auto-accept-edits", interaction: "plan", fallback: !asksPlan }),
-      candidate(
-        "codex",
-        false,
-        { runtime: requested ?? "auto-accept-edits", interaction: asksPlan ? "plan" : "default", fallback: false },
-        "Codex 0.179.0 or later is required, got 0.178.0",
-      ),
-    ];
-    const preferred = candidates.find((c) => c.available && c.profile_id === selection.preference);
-    return { selected: preferred?.profile_id ?? "builtin", reason: preferred ? "user_preference" : "builtin_default", candidates };
-  };
+  const modes: unknown[] = [];
+  let inboxReads = 0;
   const loadedSessions: string[] = [];
-  const memoryRequests: { method: string; path: string; body: Record<string, unknown> }[] = [];
+  const memoryRequests: { method: string; id: string; body: Record<string, unknown> }[] = [];
   const memory = (id: string, memoryClass: string, origin: string, text: string, revision: number) => ({
-    id,
-    revision,
-    class: memoryClass,
-    origin,
-    state: "active",
-    text,
+    id, revision, class: memoryClass, origin, text, forgotten: false,
     revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
-    sourceCount: origin === "owner" ? 0 : 1,
+    sources: origin === "owner" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
   });
   let memories = [
     memory("m1", "personal", "distilled", "Lives in Lyon", 1),
     memory("m2", "personal", "owner", "Allergic to peanuts", 3),
     memory("m3", "knowledge", "distilled", "Rust 2024 edition shipped in 1.85", 1),
   ];
-  // As the daemon pages `/v1/memories`: personal first, two to a page here.
-  const listedMemories = () =>
-    memories
-      .filter((m) => m.state === "active")
-      .sort((a, b) => (a.class === b.class ? 0 : a.class === "personal" ? -1 : 1));
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
-
+  const first = session("sess-1", "New Chat", 1);
+  first.pending = opts.pending ?? [];
   const bootstrap = {
-    featureSnapshot: { profileId: "personal", grants: opts.grants ?? { "knowledge/memory": { configDigest: "test" } } },
-    dataRoot: "/tmp/miumiu-test",
-    workspaceRoot: "/tmp/miumiu-ws",
-    defaultSessionId: "sess-1",
-    projects: [],
-    sessions: [
-      {
-        session_id: "sess-1",
-        title: "New Chat",
-        preview: "",
-        source: "chat",
-        status: "idle",
-        turn_count: 0,
-        created_at_ts: 1,
-        updated_at_ts: 1,
-        project_id: null,
-      },
-      ...(opts.extraSessions ?? []),
-    ],
+    ...fixture.bootstrap, features: Object.keys(opts.grants ?? { "knowledge/memory": {} }),
+    sessions: [first, ...(opts.extraSessions ?? [])],
     providers: [{ id: "openai", keySource: authenticated ? "Config" : "None", enabled: true, authenticated, modelCount: 2 }],
     models: [makeModel("gpt-4o", "GPT-4o", authenticated), makeModel("gpt-4.1", "GPT-4.1", authenticated)],
     chatRoute: opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route,
   };
-
   const settingsUpdates: Record<string, unknown>[] = [];
   const settings = {
     keymap: opts.keymap,
@@ -191,136 +119,27 @@ function createNativeStubs(opts: StubOptions) {
     dataRoot: "/tmp/miumiu-test",
   };
 
-  const daemonRequest = (method: string, path: string, payloadJson?: string | null) => {
-    const body = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {};
-    if (path.startsWith("/v1/desktop/layout")) {
-      if (opts.layoutRequest) return opts.layoutRequest(method, path, body);
-      throw new Error("HTTP 404: layout absent");
-    }
-    if (method === "GET" && path === "/v1/bootstrap") {
-      return JSON.stringify(bootstrap);
-    }
-    if (path.startsWith("/v1/memories")) {
-      memoryRequests.push({ method, path, body });
-    }
-    if (method === "GET" && path.startsWith("/v1/memories?")) {
-      const second = path.includes("cursor=page-2");
-      const listed = listedMemories();
-      return JSON.stringify({
-        memories: second ? listed.slice(2) : listed.slice(0, 2),
-        next: !second && listed.length > 2 ? "page-2" : null,
-        distillation: opts.distillation ?? "active",
-      });
-    }
-    if (method === "POST" && path === "/v1/memories") {
-      const added = memory(`m${memories.length + 1}`, body.class as string, "owner", body.text as string, 1);
-      memories = [added, ...memories];
+  const layout = (method: string, body = "{}") => {
+    const data = JSON.parse(body);
+    if (!opts.layoutRequest) throw new Error("HTTP 404: layout absent");
+    return opts.layoutRequest(method, String(data.expectedRevision), data);
+  };
+  const writeMemory = (method: string, id: string, raw: string) => {
+    const body = JSON.parse(raw);
+    memoryRequests.push({ method, id, body });
+    if (method === "POST") {
+      const added = memory(`m${memories.length + 1}`, body.class, "owner", body.text, 1);
+      memories.unshift(added);
       return JSON.stringify(added);
     }
-    if (method === "POST" && path === "/v1/memories/clear") {
-      const distilled = memories.filter((m) => m.state === "active" && m.origin === "distilled");
-      for (const m of distilled) m.state = "forgotten";
-      return JSON.stringify({ forgotten: distilled.length });
-    }
-    const memoryPath = path.match(/^\/v1\/memories\/([^/?]+)(?:\?expectedRevision=(\d+))?$/);
-    if (memoryPath) {
-      const target = memories.find((m) => m.id === memoryPath[1]);
-      if (!target) throw new Error("HTTP 404: unknown memory");
-      if (method === "GET") {
-        return JSON.stringify({
-          memory: target,
-          sources: [
-            { sessionId: "sess-1", sequence: 2, state: "available", excerpt: "I moved to Lyon last year" },
-            { sessionId: "sess-gone", sequence: 5, state: "expired" },
-            { sessionId: "sess-purged", sequence: 1, state: "purged" },
-          ],
-        });
-      }
-      const expected = method === "PATCH" ? body.expectedRevision : Number(memoryPath[2]);
-      if (expected !== target.revision) throw new Error("HTTP 409: the memory has a newer revision");
-      if (method === "PATCH") {
-        Object.assign(target, { text: body.text, origin: "owner", revision: target.revision + 1 });
-      } else if (method === "DELETE") {
-        target.state = "forgotten";
-      }
-      return JSON.stringify(target);
-    }
-    if (method === "GET" && path === "/v1/sessions/sess-1/purge") {
-      return JSON.stringify({
-        sessionId: "sess-1",
-        memories: [
-          { id: "m1", revision: 2, class: "personal", origin: "distilled", state: "active", text: "Lives in Lyon", revisedAtMs: 1, sourceCount: 1 },
-        ],
-        forks: [{ sessionId: "sess-fork", title: "Fork of the trip" }],
-        blockers: opts.purgeBlockers ?? [],
-        digest: "digest-1",
-      });
-    }
-    if (method === "POST" && path === "/v1/sessions/sess-1/purge") {
-      purgeDigests.push(body.digest as string);
-      // The daemon purges it and hands out a fresh default session from now on.
-      bootstrap.sessions = [
-        ...bootstrap.sessions.filter((s) => s.session_id !== "sess-1"),
-        { ...bootstrap.sessions[0], session_id: "sess-2", title: "Fresh chat", created_at_ts: 9, updated_at_ts: 9 },
-      ];
-      bootstrap.defaultSessionId = "sess-2";
-      return JSON.stringify({ sessionId: "sess-1", memoriesErased: 1 });
-    }
-    if (method === "GET" && /^\/v1\/sessions\/[^/]+\/harness$/.test(path)) {
-      // The latest turn is a later message, refused while an attempt waits to be reconciled.
-      const latest = awaitingReconciliation.length > 0 ? { run_id: "run-later", phase: "blocked" } : null;
-      return JSON.stringify({
-        settings: harnessSettings,
-        latest,
-        queued,
-        awaiting_reconciliation: awaitingReconciliation[0] ?? null,
-        awaiting_projection: awaitingProjection,
-      });
-    }
-    // As the daemon answers the owner's exits from a held reply, by the attempt's key.
-    const heldKey = (awaitingProjection?.key ?? null) as Record<string, unknown> | null;
-    const holds = () => heldKey !== null && ["run_id", "attempt_id", "fence"].every((part) => heldKey[part] === body[part]);
-    if (method === "POST" && path === "/v1/harness/attempts/retry-projection") {
-      projectionActions.push({ action: "retry", key: body });
-      if (!holds()) throw new Error("HTTP 404: no reply of this attempt waits to be saved");
-      return JSON.stringify({ key: body });
-    }
-    if (method === "POST" && path === "/v1/harness/attempts/abandon-projection") {
-      projectionActions.push({ action: "abandon", key: body });
-      if (!holds()) throw new Error("HTTP 404: no reply of this attempt waits to be saved");
-      if (opts.replyAlreadyShown) throw new Error("HTTP 409: the reply is already in the conversation");
-      awaitingProjection = null;
-      queued = [];
-      return JSON.stringify({ key: body, outcome: "given_up" });
-    }
-    const withdrawPath = path.match(/^\/v1\/sessions\/[^/]+\/receipts\/([^/]+)\/withdraw$/);
-    if (method === "POST" && withdrawPath) {
-      const messageId = decodeURIComponent(withdrawPath[1]);
-      withdrawals.push(messageId);
-      const waiting = queued.find((q) => (q.receipt as Record<string, unknown>).messageId === messageId);
-      queued = queued.filter((q) => q !== waiting);
-      return JSON.stringify(
-        waiting
-          ? {
-              sessionId: "sess-1",
-              messageId,
-              status: "withdrawn",
-              text: (waiting.text as string | undefined) ?? "",
-              attachments: (waiting.attachments as unknown[] | undefined) ?? [],
-            }
-          : { sessionId: "sess-1", messageId, status: "idle", text: null, attachments: null },
-      );
-    }
-    if (method === "GET" && path.startsWith("/v1/workspace/files")) {
-      return JSON.stringify({ files: ["README.md"] });
-    }
-    if (method === "POST" && path === "/v1/models/chat-route") {
-      const nextRoute = body as { provider: string; model: string; reasoningEffort?: string | null };
-      bootstrap.chatRoute = nextRoute;
-      settings.chatRoute = nextRoute;
-      return JSON.stringify({ ok: true, route: nextRoute });
-    }
-    if (method === "POST" && path === "/v1/settings") {
+    const target = memories.find(m => m.id === id)!;
+    if (target.revision !== body.expectedRevision) throw new Error("HTTP 409: stale");
+    if (method === "PATCH") Object.assign(target, { text: body.text, revision: target.revision + 1, origin: "owner" });
+    else target.forgotten = true;
+    return JSON.stringify(target);
+  };
+  const updateSettings = (raw: string) => {
+    const body = JSON.parse(raw);
       settingsUpdates.push(body);
       if (body.keymap === null) delete settings.keymap;
       const req = body as {
@@ -346,14 +165,11 @@ function createNativeStubs(opts: StubOptions) {
         restartRequired: Boolean(req.workspaceRoot && req.workspaceRoot !== settings.workspaceRoot),
         settings,
       });
-    }
-    throw new Error(`unexpected daemonRequest: ${method} ${path}`);
   };
-
   return {
     modules: {
       "miumiu/native": {
-        "MiuMiuNative.getLaunchState": () =>
+        "MiuMiuNative.setupStatus": () =>
           JSON.stringify({
             needsSetup,
             appearance: "system",
@@ -361,78 +177,113 @@ function createNativeStubs(opts: StubOptions) {
             dataRoot: "/tmp/miumiu-test",
             setupProviders: [{ id: "openai", label: "OpenAI", usesSubscription: false, defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }],
           }),
-        "MiuMiuNative.submitSetup": (payloadJson: string) => {
+        "MiuMiuNative.applySetup": (payloadJson: string) => {
           submittedSetup = JSON.parse(payloadJson) as Record<string, unknown>;
           needsSetup = false;
           return JSON.stringify({ saved: true, restartRequired: false });
         },
-        "MiuMiuNative.skipSetup": () => {
+        "MiuMiuNative.skipOnboarding": () => {
           skippedSetup = true;
           needsSetup = false;
           return JSON.stringify({ saved: true, restartRequired: false });
         },
-        "MiuMiuNative.connectBootstrap": () => JSON.stringify({ bootstrap, settings }),
-        "MiuMiuNative.daemonRequest": daemonRequest,
-        "MiuMiuNative.loadSession": (sessionId: string) => {
-          loadedSessions.push(sessionId);
-          const listed = bootstrap.sessions.find((s) => s.session_id === sessionId) as
-            | { expired_at_ts?: number }
-            | undefined;
-          return listed?.expired_at_ts
-            ? JSON.stringify({ sessionId, turns: [], expiredAtTs: listed.expired_at_ts })
-            : JSON.stringify({ sessionId, turns: [] });
+        "MiuMiuNative.watchInbox": () => {
+          inboxReads++;
+          return inbox(waiting);
         },
-        // NSH module stand-ins get the app's arguments as JSON values, so a callback
-        // argument arrives as null and cannot be called: live events cannot be pushed here.
-        "MiuMiuNative.subscribeEvents": () => null,
-        "MiuMiuNative.readImageDataUrl": () => null,
-        "MiuMiuNative.listApprovals": () => JSON.stringify({ approvals: waiting }),
-        "MiuMiuNative.updateSessionHarness": (_sessionId: string, updateJson: string) => {
-          const update = JSON.parse(updateJson) as Record<string, unknown>;
-          harnessUpdates.push(update);
-          harnessSettings = { ...harnessSettings, ...update };
-          return JSON.stringify(harnessSettings);
+        "MiuMiuNative.watchSession": (id: string) => {
+          loadedSessions.push(id);
+          return { ...fixture.snapshot, cursor: 0, data: { head: { ...fixture.snapshot.data.head, id }, entries: [], draft: null } };
         },
-        "MiuMiuNative.reconcileAttempt": (requestJson: string) => {
-          const request = JSON.parse(requestJson) as { key: Record<string, unknown>; outcome: string; evidence: string };
-          reconciliations.push(request);
-          // As the daemon refuses them: an attempt the view no longer names, and `settled` for
-          // a turn that left no answer to keep.
-          const named = awaitingReconciliation[0]?.key as Record<string, unknown> | undefined;
-          if (!named || ["run_id", "attempt_id", "fence"].some((part) => named[part] !== request.key[part])) {
-            throw new Error("HTTP 404: the attempt no longer waits for reconciliation");
-          }
-          if (request.outcome === "settled") {
-            throw new Error("HTTP 409: the attempt has no answer to keep, so it cannot be reconciled as settled");
-          }
-          awaitingReconciliation = awaitingReconciliation.slice(1);
-          return JSON.stringify({ key: request.key, phase: request.outcome });
+        "MiuMiuNative.bootstrap": () => JSON.stringify(bootstrap),
+        "MiuMiuNative.settings": () => JSON.stringify(settings),
+        "MiuMiuNative.updateSettings": updateSettings,
+        "MiuMiuNative.readLayout": () => layout("GET"),
+        "MiuMiuNative.deleteLayout": (raw: string) => layout("DELETE", raw),
+        "MiuMiuNative.putLayout": (raw: string) => layout("PUT", raw),
+        "MiuMiuNative.workspaceFiles": () => JSON.stringify({ files: ["README.md"] }),
+        "MiuMiuNative.listProjects": () => "[]",
+        "MiuMiuNative.setChatRoute": (raw: string) => {
+          bootstrap.chatRoute = JSON.parse(raw);
+          return raw;
         },
-        "MiuMiuNative.harnessCandidates": (selectionJson: string) => {
-          const selection = JSON.parse(selectionJson) as Record<string, unknown>;
-          candidateSelections.push(selection);
-          return JSON.stringify(decisionFor(selection));
+        "MiuMiuNative.listMemories": (raw: string) => {
+          const body = JSON.parse(raw);
+          memoryRequests.push({ method: "GET", id: "", body });
+          const listed = memories.filter(m => !m.forgotten);
+          const second = body.after === "page-2";
+          return JSON.stringify({
+            memories: second ? listed.slice(2) : listed.slice(0, 2),
+            next: !second && listed.length > 2 ? "page-2" : null,
+            distillation: opts.distillation ?? "active",
+          });
         },
-        "MiuMiuNative.answerApproval": (id: string, answerJson: string) => {
-          const { decision } = JSON.parse(answerJson) as { decision: string };
-          approvalAnswers.push({ id, decision });
-          const answered = waiting.find((a) => a.id === id);
-          if (!answered) throw new Error(`HTTP 404: approval ${id} no longer waits`);
-          waiting = waiting.filter((a) => a.id !== id);
-          const { root_session_id, session_id } = answered;
-          return JSON.stringify({ id, root_session_id, session_id, decision });
+        "MiuMiuNative.remember": (raw: string) => writeMemory("POST", "", raw),
+        "MiuMiuNative.reviseMemory": (id: string, raw: string) => writeMemory("PATCH", id, raw),
+        "MiuMiuNative.forgetMemory": (id: string, raw: string) => writeMemory("DELETE", id, raw),
+        "MiuMiuNative.clearMemory": () => {
+          memoryRequests.push({ method: "clear", id: "", body: {} });
+          const distilled = memories.filter(m => !m.forgotten && m.origin === "distilled");
+          for (const item of distilled) item.forgotten = true;
+          return JSON.stringify(distilled.length);
         },
-        "MiuMiuNative.sendMessage": (sessionId: string, payloadJson: string) => {
-          const payload = JSON.parse(payloadJson) as {
-            text: string;
-            attachments?: unknown[];
-          };
-          sentMessages.push({ sessionId, ...payload });
+        "MiuMiuNative.memory": (id: string) => JSON.stringify({
+          memory: memories.find(m => m.id === id),
+          evidence: [{ available: { kind: "input", parts: [{ kind: "text", text: "I moved to Lyon last year" }] } }, { expired: 1 }],
+        }),
+        "MiuMiuNative.previewPurge": () => JSON.stringify({
+          sessions: ["sess-1"], memories: { m1: 2 }, forks: ["sess-fork"],
+          blocked: opts.purgeBlockers ?? [], digest: `digest-${purgeDigests.length + 1}`,
+        }),
+        "MiuMiuNative.purgeSession": (_id: string, digest: string) => {
+          purgeDigests.push(digest);
+          if (opts.changedPurge && purgeDigests.length === 1) throw new Error("HTTP 409: stale");
+          bootstrap.sessions = [session("sess-2", "Fresh chat")];
+          return "null";
+        },
+        "MiuMiuNative.listSessions": () => JSON.stringify(bootstrap.sessions),
+        "MiuMiuNative.session": (id: string) => JSON.stringify(bootstrap.sessions.find(s => s.head.id === id)),
+        "MiuMiuNative.openSession": (raw: string) => {
+          const request = JSON.parse(raw);
+          opened.push(request);
+          const branch = session(`fork-${opened.length}`, "New branch", 4);
+          branch.head.agent = request.options?.agent?.profile ?? "builtin";
+          bootstrap.sessions.push(branch);
+          return JSON.stringify(branch.head.id);
+        },
+        "MiuMiuNative.listCandidates": () => JSON.stringify([{ id: "builtin" }, { id: "reviewer" }]),
+        "MiuMiuNative.changeMode": (_id: string, raw: string) => {
+          const patch = JSON.parse(raw);
+          modes.push(patch);
+          Object.assign(first.mode, patch);
+          return "null";
+        },
+        "MiuMiuNative.sendInput": (sessionId: string, raw: string) => {
+          const { receiptId, parts, whenBusy } = JSON.parse(raw);
+          sentMessages.push({ sessionId, text: parts[0].text, receiptId, whenBusy });
           if (opts.sendRejected) throw new Error("daemon returned HTTP 503 Service Unavailable");
-          return JSON.stringify({ requestId: "req-1", replay: false });
+          if (opts.queueInput) first.pending.push(receiptId);
+          return JSON.stringify(opts.queueInput ? { status: "pending" } : { status: "accepted", seq: 1 });
+        },
+        "MiuMiuNative.withdrawInput": (_id: string, id: string) => {
+          withdrawals.push(id);
+          first.pending = first.pending.filter(x => x !== id);
+          return "null";
+        },
+        "MiuMiuNative.stopTurn": (id: string) => { stopped.push(id); return "null"; },
+        "MiuMiuNative.submitGate": (id: string, raw: string) => {
+          const command = JSON.parse(raw);
+          answers.push({ id, ...command });
+          if (opts.gateConflict) {
+            waiting = [commandRequest("new-gate", "sess-1", "Another request")];
+            throw new Error("HTTP 409: stale gate");
+          }
+          return "null";
         },
       },
     },
+    first, stopped, answers, opened, modes, withdrawals,
+    inboxReads: () => inboxReads,
     getSubmittedSetup: () => submittedSetup,
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
@@ -440,19 +291,8 @@ function createNativeStubs(opts: StubOptions) {
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
     getSettingsUpdates: () => settingsUpdates,
-    getApprovalAnswers: () => approvalAnswers,
-    getHarnessUpdates: () => harnessUpdates,
-    getCandidateSelections: () => candidateSelections,
-    getReconciliations: () => reconciliations,
-    getProjectionActions: () => projectionActions,
-    getWithdrawals: () => withdrawals,
-    /** The request is answered elsewhere (the CLI): it no longer waits. */
-    answerElsewhere: (id: string) => {
-      waiting = waiting.filter((a) => a.id !== id);
-    },
-    /** Someone else rewrites a memory: the revision the app holds is stale. */
     reviseMemoryElsewhere: (id: string) => {
-      const target = memories.find((m) => m.id === id);
+      const target = memories.find(m => m.id === id);
       if (target) target.revision += 1;
     },
   };
@@ -460,13 +300,10 @@ function createNativeStubs(opts: StubOptions) {
 
 async function openApp(opts: StubOptions) {
   const stubs = createNativeStubs(opts);
-  const app = await open("./App.tsx", {
+  const app = await open("./WatchApp.tsx", {
     clock: opts.layoutRequest ? {} : undefined,
-    width: 1280,
-    height: 800,
-    platform: "macos",
-    locale: opts.locale,
-    modules: stubs.modules,
+    width: 1280, height: 800, platform: "macos", locale: opts.locale,
+    modules: stubs.modules, host: {},
   });
   return { stubs, app };
 }
@@ -594,20 +431,7 @@ test("a message the daemon refuses before admission stays in the composer", asyn
 test("an expired session is marked, shows why it is empty, and takes no message", async () => {
   const { stubs, app } = await openApp({
     needsSetup: false,
-    extraSessions: [
-      {
-        session_id: "sess-old",
-        title: "Old trip",
-        preview: "",
-        source: "chat",
-        status: "completed",
-        turn_count: 3,
-        created_at_ts: 0,
-        updated_at_ts: 0,
-        project_id: null,
-        expired_at_ts: 5,
-      },
-    ],
+    extraSessions: [{ ...session("sess-old", "Old trip"), expiredAtMs: 5 }],
   });
   await app.waitFor("id:session-expired-sess-old");
   expect(app.shows("id:session-expired-sess-1")).toBe(false);
@@ -629,12 +453,12 @@ test("an expired session is marked, shows why it is empty, and takes no message"
   expect(app.shows("id:composer-blocked-reason")).toBe(false);
 });
 
-test("purging the open session shows what it erases, then opens the default session the daemon hands out", async () => {
+test("purging the open session shows what it erases, then follows the surviving session", async () => {
   const { stubs, app } = await openApp({ needsSetup: false });
   await app.press("id:purge-session-btn");
   await app.waitFor("id:purge-dialog");
-  expect(app.texts()).toContain("Lives in Lyon");
-  expect(app.texts()).toContain("Fork of the trip");
+  expect(app.shows("id:purge-memory-m1")).toBe(true);
+  expect(app.shows("id:purge-fork-sess-fork")).toBe(true);
   expect(app.shows("id:purge-blockers")).toBe(false);
 
   await app.press("id:purge-confirm-btn");
@@ -648,7 +472,7 @@ test("purging the open session shows what it erases, then opens the default sess
 test("a session that cannot be purged yet says why and offers no confirmation", async () => {
   const { stubs, app } = await openApp({
     needsSetup: false,
-    purgeBlockers: [{ kind: "open_turn", run_id: "run-live" }],
+    purgeBlockers: ["sess-1"],
   });
   await app.press("id:purge-session-btn");
   await app.waitFor("id:purge-blockers");
@@ -665,7 +489,7 @@ test("open turns in a session and its children share one purge warning in Chines
   const { app } = await openApp({
     needsSetup: false,
     locale: "zh-CN",
-    purgeBlockers: [{ kind: "open_turn", run_id: "run-live" }, { kind: "open_turn", run_id: "run-child" }],
+    purgeBlockers: ["sess-1", "child"],
   });
   await app.press("id:purge-session-btn");
   await app.waitFor("id:purge-blockers");
@@ -692,7 +516,9 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.press("id:memory-add-btn");
   await app.waitFor("The Seine is 777 km long");
   expect(app.texts()).toContain("Knowledge (2)");
+  expect(typeof stubs.getMemoryRequests().find(r => r.method === "POST")?.body.operation).toBe("string");
   expect(stubs.getMemoryRequests().find((r) => r.method === "POST")?.body).toEqual({
+    operation: stubs.getMemoryRequests().find(r => r.method === "POST")?.body.operation,
     class: "knowledge",
     text: "The Seine is 777 km long",
   });
@@ -705,6 +531,7 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.waitFor("Lives in Paris");
   expect(stubs.getMemoryRequests().find((r) => r.method === "PATCH")?.body).toEqual({
     text: "Lives in Paris",
+    operation: stubs.getMemoryRequests().find(r => r.method === "PATCH")?.body.operation,
     expectedRevision: 1,
   });
 
@@ -713,7 +540,6 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.waitFor("id:memory-sources-m3");
   expect(app.texts()).toContain("I moved to Lyon last year");
   expect(app.texts()).toContain("Original expired");
-  expect(app.texts()).toContain("Purged");
 
   // Forgetting a memory rewritten meanwhile is refused; the fresh list lets it go next time.
   stubs.reviseMemoryElsewhere("m2");
@@ -722,8 +548,8 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   expect(app.shows("id:memory-m2")).toBe(true);
   await app.press("id:memory-forget-btn-m2");
   await app.waitFor("id:memory-m2", { state: "gone" });
-  const forgets = stubs.getMemoryRequests().filter((r) => r.method === "DELETE").map((r) => r.path);
-  expect(forgets).toEqual(["/v1/memories/m2?expectedRevision=3", "/v1/memories/m2?expectedRevision=4"]);
+  const forgets = stubs.getMemoryRequests().filter((r) => r.method === "DELETE").map((r) => r.body.expectedRevision);
+  expect(forgets).toEqual([3, 4]);
 
   await app.press("id:memories-back-btn");
   await app.waitFor("id:composer-input");
@@ -752,7 +578,7 @@ test("clearing the distilled memories asks first and keeps the hand-written ones
   await app.waitFor("id:memory-m3");
   await app.press("id:memories-clear-btn");
   await app.waitFor("Forget all distilled memories? Hand-written ones stay.");
-  expect(stubs.getMemoryRequests().some((r) => r.path === "/v1/memories/clear")).toBe(false);
+  expect(stubs.getMemoryRequests().some((r) => r.method === "clear")).toBe(false);
 
   await app.press("id:memories-clear-confirm-btn");
   await app.waitFor("Distilled memories forgotten: 2.");
@@ -821,363 +647,154 @@ test("a language chosen in English stays English on a Chinese system", async () 
   expect(app.texts()).not.toContain("设置");
 });
 
-// Requests as miumiu-contracts' `ApprovalView` serializes them (approval.rs).
-const commandRequest = (id: string, session: string, description: string) => ({
-  id,
-  root_session_id: session,
-  session_id: session,
-  description,
-  source: "attempt",
-  key: { run_id: `run-${id}`, attempt_id: "a-1", fence: 1 },
-  approval_id: `call-${id}`,
-  kind: "command",
-  expires_at_ms: new Date(2026, 11, 20, 14, 7).getTime(),
-});
-const otherChat = {
-  session_id: "sess-2",
-  title: "Trip",
-  preview: "",
-  source: "chat",
-  status: "idle",
-  turn_count: 1,
-  created_at_ts: 0,
-  updated_at_ts: 0,
-  project_id: null,
-};
-
 test("host approvals reach the waiting chat from Settings with the sidebar hidden", async () => {
   const { app } = await openApp({
     needsSetup: false,
     extraSessions: [otherChat],
     approvals: [commandRequest("ccccccccccc3", "sess-2", "shell · cargo test")],
   });
-  await app.waitFor("id:attention-approvals");
+  await app.waitFor("id:attention-inbox");
   await app.press("id:sidebar-collapse-btn");
   await app.press("id:settings-btn");
   await app.waitFor("id:settings-back-btn");
   expect(app.shows("id:composer-input")).toBe(false);
-  expect(app.texts()).toContain("Approvals 1");
-  await app.press("id:attention-approvals");
+  expect(app.texts()).toContain("Inbox 1");
+  await app.press("id:attention-inbox");
   await app.waitFor("id:approval-card-ccccccccccc3");
   expect(app.shows("id:settings-back-btn")).toBe(false);
   await app.press("id:approval-decline-ccccccccccc3");
-  await app.waitFor("id:attention-approvals", { state: "gone" });
+  await app.host.send("inbox", inbox([{ ...commandRequest("ccccccccccc3", "sess-1", ""), closed: true }], 1));
+  await app.waitFor("id:attention-inbox", { state: "gone" });
   await app.press("id:reset-layout-btn");
   await app.waitFor("id:sidebar-collapse-btn");
 });
 
-test("the open session's requests show as cards answered by their id, and the sidebar counts them all", async () => {
-  const { stubs, app } = await openApp({
-    needsSetup: false,
-    extraSessions: [otherChat],
-    approvals: [
-      commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test"),
-      { ...commandRequest("bbbbbbbbbbb2", "sess-1", "Edit notes"), kind: "file-change" },
-      commandRequest("ccccccccccc3", "sess-2", "shell · rm -rf build"),
-    ],
+test("session watch replaces previews and a stale cursor snapshot replaces history", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:composer-input");
+  await app.type("id:composer-input", "Write a note");
+  await app.press("id:send-btn");
+  expect(stubs.getSentMessages()[0].whenBusy).toBe("queue");
+  stubs.first.state = "running";
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.waitFor("id:stop-btn");
+  await app.host.send("watch-sess-1", fixture.snapshot);
+  await app.waitFor("Write a note");
+  const preview = (text: string) => ({
+    ...fixture.snapshot, previous: 3, data: { head: null, entries: [], draft: { turn: 1, text } },
   });
-  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
-  expect(app.texts()).toContain("Run a command");
-  expect(app.texts()).toContain("shell · cargo test");
-  expect(app.texts()).toContain("Waits until 2:07 PM");
-  expect(app.shows("id:approval-card-ccccccccccc3")).toBe(false);
-  // The count is the only text that is a bare number.
-  expect(app.texts()).toContain("3");
-  expect(app.texts()).toContain("2 waiting");
-  expect(app.texts()).toContain("1 waiting");
-  expect(app.texts()).toContain("Change files");
-  expect(app.shows("id:approval-accept-bbbbbbbbbbb2")).toBe(true);
-  expect(app.shows("id:approval-acceptForSession-bbbbbbbbbbb2")).toBe(true);
-  expect(app.shows("id:approval-cancel-bbbbbbbbbbb2")).toBe(true);
+  await app.host.send("watch-sess-1", preview("First preview"));
+  await app.waitFor("First preview");
+  await app.host.send("watch-sess-1", preview("Replaced preview"));
+  await app.waitFor("Replaced preview");
+  expect(app.shows("First preview")).toBe(false);
+  await app.press("id:stop-btn");
+  expect(stubs.stopped).toEqual(["sess-1"]);
+  await app.host.send("watch-sess-1", fixture.delta);
+  await app.waitFor("Done");
+  expect(app.shows("Replaced preview")).toBe(false);
+  await app.host.send("watch-sess-1", { ...fixture.snapshot, era: "new-store" });
+  await app.waitFor("Done", { state: "gone" });
+  expect(app.texts().filter(text => text === "Write a note")).toEqual(["Write a note"]);
+});
 
-  await app.press("id:approval-acceptForSession-aaaaaaaaaaa1");
-  await app.waitFor("id:approval-card-aaaaaaaaaaa1", { state: "gone" });
-  await app.press("id:approval-decline-bbbbbbbbbbb2");
-  await app.waitFor("id:approval-cards", { state: "gone" });
-  expect(stubs.getApprovalAnswers()).toEqual([
-    { id: "aaaaaaaaaaa1", decision: "acceptForSession" },
-    { id: "bbbbbbbbbbb2", decision: "decline" },
+test("fork and edit use closed entry sequences and never truncate the original", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.host.send("watch-sess-1", fixture.snapshot);
+  await app.host.send("watch-sess-1", fixture.delta);
+  await app.waitFor("id:fork-turn-1");
+  await app.press("id:fork-turn-1");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened[0]).toEqual({ fork: { session: "sess-1", at: 8 } });
+  await app.press("id:session-row-sess-1");
+  await app.host.send("watch-sess-1", fixture.snapshot);
+  await app.host.send("watch-sess-1", fixture.delta);
+  await app.press("id:edit-turn-1");
+  await app.clear("id:edit-turn-input");
+  await app.type("id:edit-turn-input", "Different note");
+  await app.press("id:edit-resubmit-btn");
+  await app.waitFor("id:session-row-fork-2");
+  expect(stubs.opened[1]).toEqual({ fork: { session: "sess-1", at: 0 } });
+  expect(stubs.getSentMessages()[0].sessionId).toBe("fork-2");
+});
+
+test("a lost inbox CAS resubscribes and never retries a different revision", async () => {
+  const request = { ...commandRequest("old", "sess-1", "Write note.txt"), revision: 9 };
+  const { app, stubs } = await openApp({ needsSetup: false, approvals: [request], gateConflict: true });
+  await app.waitFor("id:approval-accept-old");
+  await app.press("id:approval-accept-old");
+  await app.waitFor("Another request");
+  expect(stubs.inboxReads()).toBe(2);
+  expect(stubs.answers).toEqual([{ id: "old", kind: "answer", revision: 9, answer: "accept" }]);
+  expect(app.shows("id:approval-card-old")).toBe(false);
+});
+
+test("question and effect gates share the root inbox and clear evidence by gate", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  const question = { ...commandRequest("q", "sess-1", ""), ask: { kind: "question", text: "Which file?" } };
+  const effect = { ...commandRequest("e", "sess-1", ""), session: "child", ask: { kind: "confirmEffect", claim: "notes", call: "c" } };
+  await app.host.send("inbox", inbox([question, effect], 1));
+  await app.waitFor("Delegated session child");
+  await app.type("id:question-q", "notes");
+  await app.press("id:reply-q");
+  expect(app.enabled("id:reconcile-absent-e")).toBe(false);
+  await app.type("id:reconcile-evidence-e", "File missing");
+  await app.press("id:reconcile-absent-e");
+  expect(stubs.answers).toEqual([
+    { id: "q", kind: "answer", answer: { text: "notes" }, revision: 1 },
+    { id: "e", kind: "resolve", evidence: "File missing", resolution: "absent" },
   ]);
-  expect(app.texts()).toContain("1");
-  expect(app.texts()).not.toContain("3");
-  expect(app.shows("id:session-pending-sess-1")).toBe(false);
-
-  // The sidebar's pending row opens the session the last one waits in.
-  await app.press("id:sidebar-pending");
-  await app.waitFor("id:approval-card-ccccccccccc3");
-  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-2");
-
-  // Answered elsewhere meanwhile: the card goes, and the app says why.
-  stubs.answerElsewhere("ccccccccccc3");
-  await app.press("id:approval-cancel-ccccccccccc3");
-  await app.waitFor("This request no longer waits: it was answered elsewhere or it expired.");
-  expect(app.shows("id:approval-card-ccccccccccc3")).toBe(false);
-  expect(app.shows("id:sidebar-pending")).toBe(false);
+  await app.host.send("inbox", inbox([{ ...effect, id: "other" }]));
+  await app.waitFor("id:reconcile-card-other");
+  expect(app.enabled("id:reconcile-absent-other")).toBe(false);
+  expect(app.shows("Which file?")).toBe(false);
 });
 
-test("on a Chinese system a request's card and the pending count are in Chinese", async () => {
-  const { app } = await openApp({
-    needsSetup: false,
-    locale: "zh-CN",
-    approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
-  });
-  await app.waitFor("id:approval-card-aaaaaaaaaaa1");
-  for (const text of ["运行命令", "等到 14:07", "同意", "本会话内同意", "拒绝", "取消本轮", "待处理", "1 待处理"]) {
-    expect(app.texts()).toContain(text);
-  }
-});
-
-test("the mode picker sets what the session's turns ask for, and says why a harness runs another", async () => {
-  const { stubs, app } = await openApp({ needsSetup: false });
-  await app.waitFor("id:mode-picker-btn");
-  expect(app.texts()).toContain("Default");
-  expect(app.texts()).toContain("Automatic");
-  expect(app.shows("id:composer-mode-notice")).toBe(false);
-
-  // Opening the picker changes nothing.
-  await app.press("id:mode-picker-btn");
-  await app.waitFor("id:mode-picker-popover");
-  expect(stubs.getHarnessUpdates()).toEqual([]);
-  for (const text of [
-    "Approval required",
-    "Auto-accept edits",
-    "Full access",
-    "Edits inside the workspace run; commands ask first.",
-    "In every mode, an external agent decides which of its actions to ask about and may edit files or run commands without asking, even in Plan. MiuMiu answers only what it asks, by this mode; the rest never reaches you.",
-  ]) {
-    expect(app.texts()).toContain(text);
-  }
-  expect(app.shows("id:mode-picker-agents")).toBe(true);
-
-  await app.press("id:mode-option-auto");
-  await app.waitFor("builtin can't run Auto, so turns here run at Approval required.");
-  expect(stubs.getHarnessUpdates()).toEqual([{ runtime_mode: "auto" }]);
-  expect(stubs.getCandidateSelections().at(-1)).toEqual({ preference: null, runtime_mode: "auto", interaction_mode: null });
-
+test("a mode edit stays in the chat and an agent selection starts a branch", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
   await app.press("id:mode-picker-btn");
   await app.press("id:mode-plan-toggle");
-  await app.waitFor("Plan · Auto");
-  // Back to each harness's own default: the setting is cleared, not set to full access.
-  await app.press("id:mode-option-default");
-  await app.waitFor("id:composer-mode-notice", { state: "gone" });
-  expect(app.texts()).toContain("Plan · Default");
-  expect(stubs.getHarnessUpdates()).toEqual([{ runtime_mode: "auto" }, { interaction_mode: "plan" }, { runtime_mode: null }]);
-});
-
-test("the harness picker lists each harness and why one cannot run, and sets the session's preference", async () => {
-  const { stubs, app } = await openApp({ needsSetup: false });
-  await app.press("id:harness-picker-btn");
-  await app.waitFor("id:harness-picker-popover");
-  for (const text of [
-    "Routing chooses for each turn.",
-    "builtin",
-    "Available",
-    "claude",
-    "reviewer",
-    "Only reads: runs in Plan",
-    "codex",
-    "Unavailable: Codex 0.179.0 or later is required, got 0.178.0",
-  ]) {
-    expect(app.texts()).toContain(text);
-  }
-  expect(app.enabled("id:harness-option-codex")).toBe(false);
-  expect(stubs.getHarnessUpdates()).toEqual([]);
-
-  await app.press("id:harness-option-reviewer");
-  await app.waitFor("reviewer only reads, so turns here run in Plan.");
-  expect(stubs.getHarnessUpdates()).toEqual([{ preference: "reviewer" }]);
-  expect(app.shows("id:harness-picker-popover")).toBe(false);
-
-  await app.press("id:harness-picker-btn");
-  await app.press("id:harness-option-auto");
-  await app.waitFor("id:composer-mode-notice", { state: "gone" });
-  expect(app.texts()).toContain("Automatic");
-  expect(stubs.getHarnessUpdates().at(-1)).toEqual({ preference: null });
-});
-
-test("on a Chinese system the session's mode and why it falls back are in Chinese", async () => {
-  const { app } = await openApp({ needsSetup: false, locale: "zh-CN", harnessSettings: { runtime_mode: "auto" } });
-  await app.waitFor("builtin 跑不了「自动」，这里的轮次按「需要审批」运行。");
-  expect(app.texts()).toContain("自动选择");
+  await app.waitFor("Plan · Approval required");
+  expect(stubs.modes).toEqual([{ interaction: "plan" }]);
   await app.press("id:mode-picker-btn");
-  for (const text of [
-    "运行模式",
-    "默认",
-    "需要审批",
-    "自动接受编辑",
-    "完全访问",
-    "计划",
-    "在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样。MiuMiu 只回答它问的，按这里选的模式；其余的不会到你这里。",
-  ]) {
-    expect(app.texts()).toContain(text);
-  }
-});
-
-test("a turn waiting for reconciliation shows a card that records how the owner says it ended", async () => {
-  const key = { run_id: "run-doubt", attempt_id: "a-1", fence: 1 };
-  const { stubs, app } = await openApp({
-    needsSetup: false,
-    awaitingReconciliation: [{ key, child: false }],
+  await app.press("id:harness-picker-btn");
+  await app.waitFor("id:harness-option-reviewer");
+  await app.press("id:harness-option-reviewer");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened[0]).toEqual({
+    fork: { session: "sess-1", at: 0 },
+    options: { projectId: null, agent: { kind: "external", profile: "reviewer" } },
   });
-  await app.waitFor("id:reconcile-card");
-  expect(app.texts()).toContain("Reconcile 1");
-  expect(app.texts()).toContain("How did this turn end?");
-  // Nothing is recorded without what the owner checked.
-  expect(app.enabled("id:reconcile-failed")).toBe(false);
-  await app.type("id:reconcile-evidence-input", "The file is unchanged");
-  expect(app.enabled("id:reconcile-failed")).toBe(true);
-
-  await app.press("id:reconcile-settled");
-  await app.waitFor("Couldn't record this outcome: the attempt has no answer to keep, so it cannot be reconciled as settled");
-  expect(app.shows("id:reconcile-card")).toBe(true);
-  await app.press("id:reconcile-failed");
-  await app.waitFor("id:reconcile-card", { state: "gone" });
-  expect(stubs.getReconciliations()).toEqual([
-    { key, outcome: "settled", evidence: "The file is unchanged" },
-    { key, outcome: "failed", evidence: "The file is unchanged" },
-  ]);
 });
 
-test("the card for the next attempt waiting starts without what was written for the one before", async () => {
-  // A delegated child's attempt waits ahead of the turn that delegated it, and the card says
-  // so: once the owner reconciles the child, the view names the turn, and the card is about
-  // the turn alone.
-  const child = { run_id: "child-run-1", attempt_id: "a-child", fence: 1 };
-  const parent = { run_id: "run-parent", attempt_id: "a-parent", fence: 1 };
-  const { stubs, app } = await openApp({
-    needsSetup: false,
-    awaitingReconciliation: [
-      { key: child, child: true },
-      { key: parent, child: false },
-    ],
-  });
-  await app.waitFor("How did the delegated sub-agent end?");
-  expect(app.texts()).not.toContain("How did this turn end?");
-  await app.type("id:reconcile-evidence-input", "The sub-agent wrote nothing");
-  await app.press("id:reconcile-failed");
-
-  await app.waitFor("How did this turn end?");
-  expect(app.texts()).not.toContain("How did the delegated sub-agent end?");
-  expect(app.value("id:reconcile-evidence-input")).toBe("");
-  expect(app.enabled("id:reconcile-failed")).toBe(false);
-  await app.type("id:reconcile-evidence-input", "The turn changed nothing either");
-  await app.press("id:reconcile-failed");
-  await app.waitFor("id:reconcile-card", { state: "gone" });
-  expect(stubs.getReconciliations()).toEqual([
-    { key: child, outcome: "failed", evidence: "The sub-agent wrote nothing" },
-    { key: parent, outcome: "failed", evidence: "The turn changed nothing either" },
-  ]);
-});
-
-test("a session that waits on no attempt shows no reconciliation card", async () => {
-  const { app } = await openApp({ needsSetup: false });
-  await app.waitFor("id:mode-picker-btn");
-  expect(app.shows("id:reconcile-card")).toBe(false);
-});
-
-test("on a Chinese system the reconciliation card is in Chinese", async () => {
-  const { app } = await openApp({
-    needsSetup: false,
-    locale: "zh-CN",
-    awaitingReconciliation: [{ key: { run_id: "run-doubt", attempt_id: "a-1", fence: 1 }, child: false }],
-  });
-  await app.waitFor("id:reconcile-card");
-  for (const text of ["这一轮最后怎样了？", "已完成", "已失败", "已取消"]) {
-    expect(app.texts()).toContain(text);
-  }
-});
-
-// A held reply as src/daemon/harness.rs serializes `awaiting_projection`, and a message queued
-// behind it before the app opened (`queued[]`, with what the daemon gives back on withdraw: the
-// typed text and its attachments).
-const heldReply = {
-  key: { run_id: "run-held", attempt_id: "attempt-1", fence: 2 },
-  failed: 3,
-  allowed: 12,
-  next_try_at_ms: Date.now() + 90_000,
-  tried_at_ms: Date.now() - 5_000,
-  abandoning: false,
-  last_error: "harness run record missing at <path>",
-};
-const queuedBefore = {
-  receipt: { sessionId: "sess-1", messageId: "msg-earlier", requestId: "req-earlier", sequence: 4, kind: "followup", delivery: { phase: "pending" } },
-  waits_for: { kind: "projection", ...heldReply },
-  text: "What about the second file?",
-};
-
-test("a previous reply that waits to be saved shows a card that tries it now or stops waiting by its key", async () => {
-  const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
-  await app.waitFor("id:projection-card");
-  expect(app.texts()).toContain("Unsaved replies 1");
-  expect(app.texts()).toContain("Queued 1");
-  expect(app.texts()).toContain("The previous reply isn't saved yet");
-  expect(app.texts().some((text) => text.includes("3 of 12 tries failed"))).toBe(true);
-  expect(app.texts()).toContain("Last error: harness run record missing at <path>");
-  expect(app.texts()).toContain("Stop waiting ends that turn without its reply; the waiting message then starts.");
-
-  await app.press("id:projection-retry-now");
-  await app.waitUntil(() => stubs.getProjectionActions().length === 1);
-  expect(app.shows("id:projection-card")).toBe(true);
-  await app.press("id:projection-abandon");
-  await app.waitFor("id:projection-card", { state: "gone" });
-  expect(stubs.getProjectionActions()).toEqual([
-    { action: "retry", key: heldReply.key },
-    { action: "abandon", key: heldReply.key },
-  ]);
-});
-
-test("stopping the wait for a reply already in the conversation says so", async () => {
-  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore], replyAlreadyShown: true });
-  await app.waitFor("id:projection-card");
-  await app.press("id:projection-abandon");
-  await app.waitFor("That reply is already in the conversation.");
-});
-
-test("a message queued before a relaunch shows as a row, and withdrawing it puts its text back", async () => {
-  const { stubs, app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
-  await app.waitFor("id:queued-input");
-  expect(app.texts()).toContain("A message you sent waits to start");
-  expect(app.texts()).toContain("Waiting for the previous reply to be saved");
+test("withdraw uses a queued receipt from another client", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, pending: ["remote-id"] });
+  await app.waitFor("id:queued-input-withdraw");
   await app.press("id:queued-input-withdraw");
   await app.waitFor("id:queued-input", { state: "gone" });
-  expect(stubs.getWithdrawals()).toEqual(["msg-earlier"]);
-  expect(app.value("id:composer-input")).toBe("What about the second file?");
+  expect(stubs.withdrawals).toEqual(["remote-id"]);
 });
 
-// Attachments as the daemon gives them back on withdraw: by the path it resolved, with their names.
-const queuedAttachments = [
-  { path: "/Users/me/Downloads/q3 (final).pdf", name: "q3 (final).pdf", mimeType: "application/pdf", isImage: false },
-  { path: "/Users/me/Downloads/chart.png", name: "chart.png", mimeType: "image/png", isImage: true },
-];
-
-test("withdrawing a message puts its attachments back with its text", async () => {
-  const withAttachments = { ...queuedBefore, text: "compare these", attachments: queuedAttachments };
-  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [withAttachments] });
-  await app.waitFor("id:queued-input");
+test("withdrawing a local submission keeps text written since", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, queueInput: true });
+  await app.type("id:composer-input", "Later");
+  await app.press("id:send-btn");
+  await app.waitFor("id:queued-input-withdraw");
+  await app.type("id:composer-input", "Draft");
   await app.press("id:queued-input-withdraw");
-  await app.waitFor("id:queued-input", { state: "gone" });
-  expect(app.value("id:composer-input")).toBe("compare these");
-  expect(app.shows("id:pending-attachment-q3 (final).pdf")).toBe(true);
-  expect(app.shows("id:pending-attachment-chart.png")).toBe(true);
+  await app.waitFor("Draft\n\nLater");
+  expect(stubs.withdrawals).toEqual([stubs.getSentMessages()[0].receiptId]);
 });
 
-test("withdrawing a message that was only attachments puts them back with no text", async () => {
-  const onlyAttachments = { ...queuedBefore, text: "", attachments: queuedAttachments.slice(0, 1) };
-  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [onlyAttachments] });
-  await app.waitFor("id:queued-input");
-  await app.press("id:queued-input-withdraw");
-  await app.waitFor("id:queued-input", { state: "gone" });
-  expect(app.value("id:composer-input")).toBe("");
-  expect(app.shows("id:pending-attachment-q3 (final).pdf")).toBe(true);
-});
-
-test("a message withdrawn while a draft is in the composer comes back after the draft", async () => {
-  const { app } = await openApp({ needsSetup: false, awaitingProjection: heldReply, queued: [queuedBefore] });
-  await app.waitFor("id:queued-input");
-  await app.type("id:composer-input", "A new thought");
-  await app.press("id:queued-input-withdraw");
-  await app.waitFor("id:queued-input", { state: "gone" });
-  expect(app.value("id:composer-input")).toBe("A new thought\n\nWhat about the second file?");
+test("purge requires a fresh confirmation after a digest conflict", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, changedPurge: true });
+  await app.press("id:purge-session-btn");
+  await app.press("id:purge-confirm-btn");
+  await app.waitFor("id:purge-notice");
+  expect(stubs.getPurgeDigests()).toEqual(["digest-1"]);
+  await app.press("id:purge-confirm-btn");
+  await app.waitFor("id:session-row-sess-2");
+  expect(stubs.getPurgeDigests()).toEqual(["digest-1", "digest-2"]);
 });
 
 test("the command palette runs a command and clears custom shortcuts through settings", async () => {
@@ -1222,17 +839,17 @@ test("reset overrides a null binding, drops user shortcuts and preserves a waiti
       "mod+shift+0": null, "mod+k": null, "mod+j": "miumiu::OpenMemories",
     } }],
   });
-  await app.waitFor("id:attention-approvals");
+  await app.waitFor("id:attention-inbox");
   await app.keyboard.press("mod+k");
   expect(app.shows("id:command-palette")).toBe(false);
   await app.keyboard.press("mod+j");
   await app.waitFor("id:memories-back-btn");
   expect(app.shows("id:composer-input")).toBe(false);
-  expect(app.shows("id:attention-approvals")).toBe(true);
+  expect(app.shows("id:attention-inbox")).toBe(true);
   await app.wait(600);
   await app.keyboard.press("mod+shift+0");
   await app.waitFor("id:composer-input");
-  expect(deletes).toEqual(["/v1/desktop/layout?expectedRevision=1"]);
+  expect(deletes).toEqual(["1"]);
   await app.keyboard.press("mod+j");
   expect(app.shows("id:memories-back-btn")).toBe(false);
   await app.keyboard.press("mod+k");
@@ -1241,11 +858,12 @@ test("reset overrides a null binding, drops user shortcuts and preserves a waiti
   expect(stubs.getSettingsUpdates()).toEqual([]);
   await app.press("id:memories-btn");
   await app.waitFor("id:memories-back-btn");
-  await app.press("id:attention-approvals");
+  await app.press("id:attention-inbox");
   await app.waitFor("id:approval-card-aaaaaaaaaaa1");
   await app.press("id:approval-accept-aaaaaaaaaaa1");
-  await app.waitFor("id:attention-approvals", { state: "gone" });
-  expect(stubs.getApprovalAnswers()).toEqual([{ id: "aaaaaaaaaaa1", decision: "accept" }]);
+  await app.host.send("inbox", inbox([{ ...commandRequest("aaaaaaaaaaa1", "sess-1", ""), closed: true }], 1));
+  await app.waitFor("id:attention-inbox", { state: "gone" });
+  expect(stubs.answers).toEqual([{ id: "aaaaaaaaaaa1", ...fixture.answer }]);
 });
 
 test("the approval strip selects chat behind the memories tab", async () => {
@@ -1253,11 +871,11 @@ test("the approval strip selects chat behind the memories tab", async () => {
     needsSetup: false,
     approvals: [commandRequest("aaaaaaaaaaa1", "sess-1", "shell · cargo test")],
   });
-  await app.waitFor("id:attention-approvals");
+  await app.waitFor("id:attention-inbox");
   await app.press("id:memories-btn");
   await app.waitFor("id:memories-back-btn");
   expect(app.shows("id:composer-input")).toBe(false);
-  await app.press("id:attention-approvals");
+  await app.press("id:attention-inbox");
   await app.waitFor("id:approval-card-aaaaaaaaaaa1");
   await app.press("id:tab-memories");
   await app.waitFor("id:memories-back-btn");
@@ -1276,7 +894,7 @@ test("layout 404 stays unwritten, restart restores the edit, and conflict adopts
         return JSON.stringify(record);
       }
       if (method === "DELETE") {
-        expect(path).toBe("/v1/desktop/layout?expectedRevision=2");
+        expect(path).toBe("2");
         record = null;
         return JSON.stringify({ revision: 3 });
       }

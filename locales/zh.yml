@@ -38,10 +38,8 @@ errors:
   memoryChanged: "这条记忆刚刚被改过，已显示最新的内容，请再试一次。"
 
 attention:
-  approvals: "待审批 %{count}"
+  inbox: "收件箱 %{count}"
   queue: "排队中 %{count}"
-  reconcile: "待核实 %{count}"
-  projection: "待保存回复 %{count}"
   reset: "重置布局"
 
 panel:
@@ -93,18 +91,19 @@ sidebar:
     newChat: "在 %{name} 中新建对话"
     edit: "编辑项目 %{name}"
 
+inbox:
+  approval: "请求审批"
+  question: "提问"
+  reply: "发送回答"
+  child: "委派会话 %{id}"
+  changed: "此请求已在别处变更，收件箱已刷新。"
+
 approvals:
-  kind:
-    command: "运行命令"
-    fileChange: "修改文件"
-    permission: "授予权限"
   answer:
     accept: "同意"
     acceptForSession: "本会话内同意"
     decline: "拒绝"
     cancel: "取消本轮"
-  waitsUntil: "等到 %{time}"
-  noLongerWaits: "这个请求已不再等待：在别处回答过，或者已经过期。"
 
 harness:
   mode:
@@ -114,7 +113,7 @@ harness:
     auto: "自动"
     fullAccess: "完全访问"
   modeHint:
-    default: "各 harness 自己的默认：MiuMiu 自己的完全访问，外部 agent 自动接受编辑。"
+    default: "恢复此对话最初的权限级别。"
     approvalRequired: "每次修改、运行命令、调用外部工具之前都问。"
     autoAcceptEdits: "工作区里的编辑直接执行，命令先问。"
     auto: "只在不可撤销的操作之前问，要 harness 有替你判断的审阅者。"
@@ -125,46 +124,22 @@ harness:
   planHint: "轮次只读，不做任何修改。"
   externalAgentsHint: "在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样。MiuMiu 只回答它问的，按这里选的模式；其余的不会到你这里。"
   planChip: "计划 · %{mode}"
-  harnessPicker: "Harness"
-  harnesses: "Harness"
-  automatic: "自动选择"
-  automaticHint: "每一轮由路由选择。"
+  harnessPicker: "智能体"
+  harnesses: "智能体"
+  forkHint: "切换智能体会从最近完成的轮次创建分支。"
   available: "可用"
-  runsInstead: "改按「%{mode}」运行"
-  runsPlan: "只读：在计划模式下运行"
-  unavailable: "不可用：%{reason}"
-  unlisted: "已停用或不存在"
   notice:
     fallback: "%{harness} 跑不了「%{requested}」，这里的轮次按「%{runtime}」运行。"
     planOnly: "%{harness} 只读，这里的轮次在计划模式下运行。"
-    blocked: "没有 harness 能按这些设置运行：%{reason}"
-    notPreferred: "%{preferred} 无法运行（%{reason}），这里的轮次改由 %{harness} 按「%{mode}」运行。"
 
 reconcile:
-  title: "这一轮最后怎样了？"
-  body: "MiuMiu 停下时这一轮可能正在修改东西，它说不清发生了什么。请核对之后记下结果；在你记下之前，会话一直等着。"
-  child:
-    title: "委派的子 Agent 最后怎样了？"
-    body: "MiuMiu 停下时，这里一轮委派出去的子 Agent 可能正在修改东西，它说不清发生了什么。请核对子 Agent 做了什么，再记下结果。这只是对子 Agent 的核对，委派它的那一轮可能随后再问你。"
-  evidencePlaceholder: "你核对了什么，例如文件没有变"
+  title: "对 %{claim} 的更改是否已生效？"
+  body: "请核实调用 %{call} 的结果，再记录你的判断。"
+  evidencePlaceholder: "说明你检查了什么"
   outcome:
-    settled: "已完成"
-    failed: "已失败"
-    cancelled: "已取消"
-  refused: "没能记下这个结果：%{reason}"
-  noLongerWaits: "这一轮已不再等你记下结果。"
-
-projection:
-  title: "上一轮的回答还没写进对话"
-  body: "MiuMiu 没能把上一轮的回答写进对话：已失败 %{failed} 次，最多 %{allowed} 次。下次重试在 %{time}。写进去之后，下一条消息才开始。"
-  givingUp: "MiuMiu 正在结束上一轮，不带它的回答。下次尝试在 %{time}。"
-  lastError: "最近的错误：%{error}"
-  abandonHint: "不等了会结束那一轮，不带它的回答；等着的消息随后开始。"
-  retryNow: "现在重试"
-  abandon: "不等了"
-  noLongerHeld: "那一轮的回答已不在等：已经写进去，或那一轮已结束。"
-  alreadyShown: "那一轮的回答已经在对话里了。"
-  refused: "没能这样做：%{reason}"
+    applied: "已生效"
+    absent: "未生效"
+    abandonedWithRisk: "放弃核实并承担风险"
 
 queued:
   title: "你发出的一条消息在等着开始"
@@ -178,6 +153,7 @@ topBar:
   toggleInspector: "展开或收起检查器"
 
 chat:
+  older: "加载更早的消息"
   empty:
     title: "MiuMiu 能帮你做什么？"
     sendBelow: "在下方发送一条消息开始。"
@@ -189,11 +165,13 @@ chat:
     title: "会话已过期"
     body: "这个会话已过期，原文已删除；从它提炼的记忆仍然保留。"
   turn:
+    cancelled: "已取消"
+    interrupted: "已中断"
     edit: "编辑消息"
     copyMessage: "复制消息"
     cancelEditA11y: "取消编辑"
-    resubmit: "保存并重新提交"
-    resubmitA11y: "保存并重新提交"
+    resubmit: "在新分支中发送"
+    resubmitA11y: "在新分支中发送修改后的消息"
     copyResponse: "复制回答"
     fork: "分叉对话"
     previewImage: "预览 %{name}"
@@ -203,17 +181,6 @@ chat:
     completedIn: "%{duration}完成"
   streaming:
     working: "正在处理… %{duration}"
-    tool: "%{name}：%{summary}"
-    unnamedTool: "工具"
-    failed: "%{row}（失败）"
-    progress: "状态：第 %{step} 步"
-  waiting:
-    earlierInput: "等前面的消息先开始"
-    reconciliation: "等你说明上一轮最后怎样了"
-    projection: "等上一轮的回答写进对话"
-    runningTurn: "等上一轮跑完"
-    openTurn: "等这个会话里另一轮还开着的结束"
-    turnSlot: "等一个空的轮次：MiuMiu 同时跑的轮次已到上限"
 
 composer:
   expired: "这个会话已过期，不能继续发消息。"
@@ -332,7 +299,6 @@ memories:
     none: "手写的记忆没有来源。"
     noExcerpt: "（原文太长，没有摘录）"
     expired: "原文已过期"
-    purged: "已清除"
   clear:
     title: "清除全部提炼的记忆"
     body: "遗忘所有从聊天中提炼的记忆；你手写或改写过的记忆保留。"
@@ -340,6 +306,7 @@ memories:
     confirm: "确定遗忘全部提炼的记忆吗？手写的记忆会保留。"
 
 purge:
+  revision: "%{id} · 版本 %{revision}"
   title: "清除会话「%{title}」"
   closeA11y: "关闭"
   body: "清除后，这个会话的原文永久删除，从它提炼的记忆一起失效；其它会话里已经给出的回答保持不变。"

@@ -1,14 +1,12 @@
 import { cleanup, type ViewRef } from "nsh";
 
-export type AttentionTarget = "approvals" | "queue" | "reconcile" | "projection";
+export type AttentionTarget = "inbox" | "queue";
 
 // Chat can already be open, or mount during navigation. Keep only mounted
 // targets and reveal the first waiting item after NSH applies the route.
 const targets: Record<AttentionTarget, Set<ViewRef>> = {
-  approvals: new Set(),
+  inbox: new Set(),
   queue: new Set(),
-  reconcile: new Set(),
-  projection: new Set(),
 };
 
 export function attentionTarget(kind: AttentionTarget) {

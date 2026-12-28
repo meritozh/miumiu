@@ -75,7 +75,7 @@ export function TopBar() {
               accessibilityLabel={t("topBar.purgeSession")}
               tooltip={t("topBar.purgeSession")}
               class="p-1.5 rounded-md hover:bg-secondary active:bg-secondary"
-              onPress={() => void openPurgeConfirmation(session().session_id, session().title || t("session.untitled"))}
+              onPress={() => void openPurgeConfirmation(session().head.id, session().title || t("session.untitled"))}
             >
               <TrashIcon size={16} />
             </View>

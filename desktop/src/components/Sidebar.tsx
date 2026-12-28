@@ -7,7 +7,7 @@ import {
   isProjectExpanded,
   openPendingSession,
   pendingBySession,
-  pendingApprovalCount,
+  pendingGateCount,
   projectModal,
   projects,
   chatOpen,
@@ -17,7 +17,8 @@ import {
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
-import type { ChatSessionSummary, ProjectRecord } from "../types";
+import type { Session } from "../watch";
+import type { ProjectRecord } from "../types";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -30,11 +31,11 @@ import {
 } from "./Icons";
 import { IconButton } from "./ui";
 
-function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) {
-  const isSelected = () => chatOpen() && activeSessionId() === props.session.session_id;
+function SessionRow(props: { session: Session; indented?: boolean }) {
+  const isSelected = () => chatOpen() && activeSessionId() === props.session.head.id;
   return (
     <View
-      testID={`session-row-${props.session.session_id}`}
+      testID={`session-row-${props.session.head.id}`}
       role="button"
       accessibilityLabel={props.session.title || t("sidebar.untitledChatA11y")}
       class={`flex-row items-center rounded-lg px-2.5 py-1.5 ${
@@ -42,7 +43,7 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       } ${
         isSelected() ? "bg-primary" : "hover:bg-sidebar-accent active:bg-sidebar-accent"
       }`}
-      onPress={() => void selectSession(props.session.session_id)}
+      onPress={() => void selectSession(props.session.head.id)}
     >
       <Text
         class={`line-clamp-1 text-[13px] flex-1 ${
@@ -51,19 +52,19 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
       >
         {props.session.title || t("session.untitled")}
       </Text>
-      <If when={pendingBySession()[props.session.session_id]}>
+      <If when={pendingBySession()[props.session.head.id]}>
         {(count) => (
           <Text
-            testID={`session-pending-${props.session.session_id}`}
+            testID={`session-pending-${props.session.head.id}`}
             class={`text-[11px] font-semibold pl-2 ${isSelected() ? "text-white" : "text-primary"}`}
           >
             {t("sidebar.sessionPending", { count: count() })}
           </Text>
         )}
       </If>
-      <If when={Boolean(props.session.expired_at_ts)}>
+      <If when={Boolean(props.session.expiredAtMs)}>
         <Text
-          testID={`session-expired-${props.session.session_id}`}
+          testID={`session-expired-${props.session.head.id}`}
           class={`text-[11px] pl-2 ${isSelected() ? "text-white/80" : "text-muted-foreground"}`}
         >
           {t("sidebar.expired")}
@@ -74,7 +75,7 @@ function SessionRow(props: { session: ChatSessionSummary; indented?: boolean }) 
 }
 
 function ProjectGroup(props: { project: ProjectRecord }) {
-  const projectSessions = () => sessions().filter((s) => s.project_id === props.project.id);
+  const projectSessions = () => sessions().filter((s) => s.head.projectId === props.project.id);
   const btnCls = "p-1 rounded hover:bg-background/60";
   return (
     <View class="gap-0.5 mb-2">
@@ -110,7 +111,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
       </View>
       <If when={isProjectExpanded(props.project.id)}>
         <View class="gap-0.5">
-          <Each of={projectSessions()} key={(s) => s.session_id}>
+          <Each of={projectSessions()} key={(s) => s.head.id}>
             {(sess) => <SessionRow session={sess()} indented />}
           </Each>
         </View>
@@ -188,7 +189,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
                 <ComposeIcon size={14} />
                 <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>
               </View>
-              <Each of={ungroupedSessions()} key={(s) => s.session_id}>
+              <Each of={ungroupedSessions()} key={(s) => s.head.id}>
                 {(sess) => <SessionRow session={sess()} />}
               </Each>
             </View>
@@ -197,17 +198,17 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
       </Scroll>
 
       <View class="px-2.5 py-3 border-t border-sidebar-border/60 gap-0.5">
-        <If when={pendingApprovalCount() > 0}>
+        <If when={pendingGateCount() > 0}>
           <View
             testID="sidebar-pending"
             role="button"
-            accessibilityLabel={t("sidebar.pendingA11y", { count: pendingApprovalCount() })}
+            accessibilityLabel={t("sidebar.pendingA11y", { count: pendingGateCount() })}
             class="flex-row items-center justify-between rounded-lg px-2.5 py-2 hover:bg-sidebar-accent active:bg-sidebar-accent"
             onPress={() => void openPendingSession()}
           >
             <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.pending")}</Text>
             <Text testID="sidebar-pending-count" class="text-[12px] font-semibold text-primary">
-              {String(pendingApprovalCount())}
+              {String(pendingGateCount())}
             </Text>
           </View>
         </If>

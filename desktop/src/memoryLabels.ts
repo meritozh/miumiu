@@ -16,8 +16,6 @@ export function memorySourceText(source: MemorySourceView): string {
       return source.excerpt || t("memories.sources.noExcerpt");
     case "expired":
       return t("memories.sources.expired");
-    case "purged":
-      return t("memories.sources.purged");
   }
 }
 
