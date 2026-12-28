@@ -166,124 +166,148 @@ pub fn native(registry: &mut Registry) {
 }
 
 /// Native daemon & desktop helpers exposed to MiuMiu TSX (`import { MiuMiuNative } from "miumiu/native"`).
+/// API 3 command results are JSON strings. HTTP rejections expose status and revision.
 #[module]
 pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
-    /// API 3 commands return the JSON encoding of the shared client response.
+    /// Connect to API 3 and read ControlStatus, including onboarding choices.
     pub fn setup_status() -> Later<String> {
         v2::command(async { v2::client().await?.setup_status().await })
     }
 
+    /// Save a SetupRequest and return SetupResponse with the restart requirement.
     pub fn apply_setup(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move { client.setup(&body).await })
     }
 
+    /// Defer provider setup and return SetupResponse.
     pub fn skip_onboarding() -> Later<String> {
         v2::command(async { v2::client().await?.skip_setup().await })
     }
 
+    /// Read the active route, workspace, projects, sessions and available models as Bootstrap.
     pub fn bootstrap() -> Later<String> {
         v2::command(async { v2::client().await?.bootstrap().await })
     }
 
+    /// Read persisted settings and masked provider details as SettingsSnapshot.
     pub fn settings() -> Later<String> {
         v2::command(async { v2::client().await?.settings().await })
     }
 
+    /// Apply an UpdateSettingsRequest and return UpdateSettingsResponse.
     pub fn update_settings(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.update_settings(&body).await
         })
     }
 
+    /// Select the live chat route with ModelRouteRequest. Returns RouteConfig.
     pub fn set_chat_route(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.set_chat_route(&body).await
         })
     }
 
+    /// List ModelSummary records, optionally filtered by provider.
     pub fn catalog(provider: Option<String>) -> Later<String> {
         v2::command(async move { v2::client().await?.catalog(provider.as_deref()).await })
     }
 
+    /// Refresh the catalog and return CatalogDiff.
     pub fn refresh_catalog() -> Later<String> {
         v2::command(async { v2::client().await?.refresh_catalog().await })
     }
 
+    /// Compare the local and remote catalogs without applying the diff.
     pub fn diff_catalog() -> Later<String> {
         v2::command(async { v2::client().await?.diff_catalog().await })
     }
 
+    /// Reset the local model catalog.
     pub fn reset_catalog() -> Later<String> {
         v2::command(async { v2::client().await?.reset_catalog().await })
     }
 
+    /// Read projects with their current revisions.
     pub fn list_projects() -> Later<String> {
         v2::command(async { v2::client().await?.projects().await })
     }
 
+    /// Create a Project from CreateProjectRequest.
     pub fn create_project(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.create_project(&body).await
         })
     }
 
+    /// Apply PatchProject with its expectedRevision and return the saved Project.
     pub fn update_project(project_id: String, patch_json: String) -> Later<String> {
         v2::request(patch_json, move |client, patch| async move {
             client.update_project(&project_id, &patch).await
         })
     }
 
+    /// Delete the project with Expected JSON {expectedRevision} and return Revision.
     pub fn delete_project(project_id: String, expected_json: String) -> Later<String> {
         v2::request(expected_json, move |client, body: miumiu_client::Expected| async move {
             client.delete_project(&project_id, body.expected_revision).await
         })
     }
 
+    /// Read the saved DesktopLayout including its format and revision.
     pub fn read_layout() -> Later<String> {
         v2::command(async { v2::client().await?.layout().await })
     }
 
+    /// Save PutDesktopLayout against its expectedRevision and return Revision.
     pub fn put_layout(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.put_layout(&body).await
         })
     }
 
+    /// Clear the layout with Expected JSON {expectedRevision} and return Revision.
     pub fn delete_layout(expected_json: String) -> Later<String> {
         v2::request(expected_json, |client, body: miumiu_client::Expected| async move {
             client.delete_layout(body.expected_revision).await
         })
     }
 
+    /// List WorkspaceFiles scoped by WorkspaceFilesQuery.
     pub fn workspace_files(query_json: String) -> Later<String> {
         v2::request(query_json, |client, query| async move {
             client.workspace_files(&query).await
         })
     }
 
+    /// List saved external agent profiles, including those awaiting restart.
     pub fn list_profiles() -> Later<String> {
         v2::command(async { v2::client().await?.profiles().await })
     }
 
+    /// Persist a Profile and return SetupResponse with the restart requirement.
     pub fn save_profile(profile_json: String) -> Later<String> {
         v2::request(profile_json, |client, profile| async move {
             client.save_profile(&profile).await
         })
     }
 
+    /// List eligible agents and the modes they support.
     pub fn list_candidates() -> Later<String> {
         v2::command(async { v2::client().await?.candidates().await })
     }
 
+    /// Read a MemoryPage using MemoryQuery filters and pagination.
     pub fn list_memories(query_json: String) -> Later<String> {
         v2::request(query_json, |client, query| async move {
             client.memories(&query).await
         })
     }
 
+    /// Read MemoryDetail with the available evidence for a memory.
     pub fn memory(memory_id: String) -> Later<String> {
         v2::command(async move {
             let id = v2::id(&memory_id)?;
@@ -291,28 +315,33 @@ impl MiuMiuNative {
         })
     }
 
+    /// Save an owner memory using Remember with a unique operation UUID.
     pub fn remember(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.remember(&body).await
         })
     }
 
+    /// Apply Revise with operation and expectedRevision and return the saved Memory.
     pub fn revise_memory(memory_id: String, request_json: String) -> Later<String> {
         v2::request_by_id(memory_id, request_json, |client, id, body| async move {
             client.revise(id, &body).await
         })
     }
 
+    /// Apply Forget with operation and expectedRevision and return the retired Memory.
     pub fn forget_memory(memory_id: String, request_json: String) -> Later<String> {
         v2::request_by_id(memory_id, request_json, |client, id, body| async move {
             client.forget(id, &body).await
         })
     }
 
+    /// Clear distilled memories and return the count. Owner entries remain.
     pub fn clear_memory() -> Later<String> {
         v2::command(async { v2::client().await?.clear_memory().await })
     }
 
+    /// List current Session summaries across projects.
     pub fn list_sessions() -> Later<String> {
         v2::command(async { v2::client().await?.sessions().await })
     }
@@ -322,6 +351,7 @@ impl MiuMiuNative {
         v2::request(request_json, |client, body| async move { client.open(&body).await })
     }
 
+    /// Read a Session with its frozen head and current turn state.
     pub fn session(session_id: String) -> Later<String> {
         v2::command(async move {
             let id = v2::id(&session_id)?;
@@ -329,12 +359,14 @@ impl MiuMiuNative {
         })
     }
 
+    /// Apply Title JSON. Only an explicit null title clears the current title.
     pub fn set_session_title(session_id: String, title_json: String) -> Later<String> {
         v2::request_by_id(session_id, title_json, |client, id, body: miumiu_client::Title| async move {
             client.set_title(id, body.title).await
         })
     }
 
+    /// Read a History page using HistoryQuery with an exclusive before sequence.
     pub fn session_history(session_id: String, query_json: String) -> Later<String> {
         v2::request_by_id(session_id, query_json, |client, id, query| async move {
             client.history(id, &query).await
@@ -348,6 +380,7 @@ impl MiuMiuNative {
         })
     }
 
+    /// Withdraw a queued input by its receipt UUID.
     pub fn withdraw_input(session_id: String, receipt_id: String) -> Later<String> {
         v2::command(async move {
             let session = v2::id(&session_id)?;
@@ -356,6 +389,7 @@ impl MiuMiuNative {
         })
     }
 
+    /// Request cancellation of the active turn in this session.
     pub fn stop_turn(session_id: String) -> Later<String> {
         v2::command(async move {
             let id = v2::id(&session_id)?;
@@ -363,12 +397,14 @@ impl MiuMiuNative {
         })
     }
 
+    /// Apply Mode within the current session ceiling.
     pub fn change_mode(session_id: String, mode_json: String) -> Later<String> {
         v2::request_by_id(session_id, mode_json, |client, id, mode| async move {
             client.change_mode(id, &mode).await
         })
     }
 
+    /// Read the Purge preview and confirmation digest for the session tree.
     pub fn preview_purge(session_id: String) -> Later<String> {
         v2::command(async move {
             let id = v2::id(&session_id)?;
@@ -376,6 +412,7 @@ impl MiuMiuNative {
         })
     }
 
+    /// Confirm a purge with the preview digest. A stale digest requires a new preview.
     pub fn purge_session(session_id: String, digest: String) -> Later<String> {
         v2::command(async move {
             let id = v2::id(&session_id)?;
