@@ -11,3 +11,7 @@ pub use session::*;
 pub use wire::*;
 
 pub const API_VERSION: u32 = 3;
+
+mod commands;
+mod connection;
+pub use connection::{Client, Error, Result};

@@ -12,3 +12,12 @@ serde.workspace = true
 serde_json.workspace = true
 miumiu-core = { path = "../miumiu-core" }
 uuid = { version = "1", features = ["v4", "serde"] }
+anyhow.workspace = true
+thiserror = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream"] }
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }

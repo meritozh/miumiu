@@ -3590,11 +3590,17 @@ dependencies = [
 name = "miumiu-client"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "axum",
  "miumiu-contracts",
  "miumiu-core",
  "plugin-config",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
  "uuid",
 ]
 
