@@ -3553,6 +3553,7 @@ dependencies = [
  "http",
  "jsonschema",
  "libc",
+ "miumiu-client",
  "miumiu-contracts",
  "miumiu-core",
  "miumiu-native",
@@ -3583,6 +3584,15 @@ dependencies = [
  "tracing-subscriber",
  "ulid",
  "uuid",
+]
+
+[[package]]
+name = "miumiu-client"
+version = "0.1.0"
+dependencies = [
+ "miumiu-contracts",
+ "plugin-config",
+ "serde",
 ]
 
 [[package]]

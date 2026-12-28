@@ -1,0 +1,11 @@
+[package]
+name = "miumiu-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared local MiuMiu protocol and daemon client"
+
+[dependencies]
+miumiu-contracts = { path = "../miumiu-contracts" }
+plugin-config = { path = "../plugin-config" }
+serde.workspace = true
