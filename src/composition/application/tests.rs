@@ -11,6 +11,7 @@ use tokio::time::timeout;
 use uuid::Uuid;
 
 mod memory;
+mod ontology;
 mod wire;
 
 fn config() -> Value {

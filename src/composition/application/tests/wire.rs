@@ -193,6 +193,7 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
         &paths,
         [(ProviderId::OpenAi, connect)],
         Arc::new(Alternative),
+        |_, _| {},
     )
     .await
     .unwrap();

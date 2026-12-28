@@ -26,7 +26,7 @@ use crate::{
 use anyhow::{Context, Result};
 use miumiu_core::{
     permission::{Bound, DriverModes, Reach, RuntimeMode, RuntimeModes},
-    profiles::{KNOWLEDGE_MEMORY, WORKSPACE_READ},
+    profiles::{KNOWLEDGE_MEMORY, KNOWLEDGE_ONTOLOGY, WORKSPACE_READ},
     FeatureSnapshot,
 };
 use plugin_config::{AppConfig, RuntimePaths};
@@ -64,13 +64,20 @@ impl Composition {
         paths: &RuntimePaths,
         providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
     ) -> Result<Self> {
-        Self::start_with_alignment(paths, providers, Arc::new(crate::memory::FactCard)).await
+        Self::start_with_alignment(
+            paths,
+            providers,
+            Arc::new(crate::memory::FactCard),
+            #[cfg(test)]
+            |_, _| {},
+        ).await
     }
 
     async fn start_with_alignment(
         paths: &RuntimePaths,
         providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
         alignment: Arc<dyn miumiu_core::alignment::AlignmentProvider>,
+        #[cfg(test)] configure: impl FnOnce(&mut Drivers, &Arc<ToolRegistry>),
     ) -> Result<Self> {
         paths.bootstrap_directories()?;
         let config = host::config(paths)?;
@@ -84,6 +91,12 @@ impl Composition {
         host::report_diagnostics(&skills);
         let prompts = SessionPrompts::new(&config.standing_orders, &skills.packages)?;
         let drivers = bindings(&config, &features, &sandbox, &router, tool_host, alignment);
+        #[cfg(test)]
+        let drivers = {
+            let mut drivers = drivers;
+            configure(&mut drivers, &tools);
+            drivers
+        };
         let (kernel, mcp) = start_kernel(paths, &config, &tools, drivers).await?;
         let stop = kernel.host_token();
         let app = Self {
@@ -116,6 +129,12 @@ impl Composition {
                 _ = mcp.reconnect(registry) => {}
             }
         });
+        if let Some(config) = self.config.ontology.clone().filter(|_| {
+            self.features.contains_feature_id(KNOWLEDGE_ONTOLOGY)
+        }) {
+            let registry = tools.clone();
+            self.spawn(move |stop| crate::ontology::run(config, registry, stop));
+        }
         if self.features.contains_feature_id(KNOWLEDGE_MEMORY) {
             let upkeep = MemoryUpkeep::new(self.router.clone(), tools, self.config.memory.clone());
             let kernel = self.kernel.clone();

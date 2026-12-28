@@ -67,9 +67,9 @@ pub(crate) struct BoundedMcpHttpClient {
 }
 
 impl BoundedMcpHttpClient {
-    pub(crate) fn new() -> Result<Self> {
+    pub(crate) fn new(builder: impl Fn() -> reqwest::ClientBuilder) -> Result<Self> {
         let base_client = || {
-            reqwest::Client::builder()
+            builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(
                     MCP_HTTP_CONNECT_TIMEOUT_SECS,
@@ -343,7 +343,7 @@ impl McpClientManager {
                     .context(format!("failed to connect to MCP server '{name}'"))
             }
             McpServerConfig::StreamableHttp(config) => {
-                let client = BoundedMcpHttpClient::new()?;
+                let client = BoundedMcpHttpClient::new(reqwest::Client::builder)?;
                 let mut headers = HashMap::new();
                 for (name, value) in &config.headers {
                     headers.insert(

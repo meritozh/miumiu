@@ -6,6 +6,7 @@ pub mod kernel;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+mod ontology;
 pub mod prompt;
 mod rooted_file;
 pub mod skills;

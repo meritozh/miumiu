@@ -47,10 +47,14 @@ pub(super) async fn sandbox(
             dir
         }
     };
+    let mut protected = protected_paths(paths, dirs::home_dir().as_deref());
+    if let Some(binding) = &config.ontology {
+        protected.push(ProtectedPath::new(&binding.token_file, Protection::DaemonOwned));
+    }
     Sandbox::protecting(
         sandbox_root,
         SandboxLimits::default(),
-        &protected_paths(paths, dirs::home_dir().as_deref()),
+        &protected,
         &exempt_paths(paths),
         process_policy(config).await,
     )
