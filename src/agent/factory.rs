@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::agent::core::Agent;
-use crate::agent::prompt::{PromptRequest, PromptRuntime};
+use crate::prompt::{PromptRequest, PromptRuntime};
 use crate::agent::types::{AgentConfig, AgentRunBudget};
 use crate::features::FeatureSnapshot;
 use crate::llm::router::LlmRouter;

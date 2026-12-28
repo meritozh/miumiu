@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::factory::AgentFactory;
-use crate::agent::prompt::{
+use crate::prompt::{
     format_standing_orders, system_prompt, PromptRuntime, PromptTarget, WEB_PROMPT_GUIDANCE,
 };
 use crate::features::{FeatureId, FeatureScopeId, NETWORK_WEB, ORCHESTRATION_DELEGATE};
@@ -219,7 +219,7 @@ async fn start_services(
     let delegate = crate::tools::implementations::delegate_tool::build_delegate_tool(
         agent_calls.clone(),
         crate::tools::implementations::delegate_tool::sub_agent_instructions(
-            &crate::agent::prompt::configured_system_prompt(&config.standing_orders),
+            &crate::prompt::configured_system_prompt(&config.standing_orders),
         ),
     );
     debug_assert_eq!(delegate.feature.as_str(), ORCHESTRATION_DELEGATE);
@@ -366,7 +366,7 @@ fn register_core_prompts(
         25,
         PromptTarget::System,
         Some(FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id")),
-        |_| crate::agent::prompt::CONTEXT_PROMPT_GUIDANCE.to_string(),
+        |_| crate::prompt::CONTEXT_PROMPT_GUIDANCE.to_string(),
     )?;
     let standing_orders = format_standing_orders(&config.standing_orders);
     prompts.add(

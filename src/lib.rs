@@ -8,6 +8,7 @@ pub mod kernel;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
+pub mod prompt;
 mod rooted_file;
 pub mod runtime;
 pub mod skills;

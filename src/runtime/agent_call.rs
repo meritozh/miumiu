@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
 use crate::agent::core::AgentTurn;
-use crate::agent::prompt::PromptRequest;
+use crate::prompt::PromptRequest;
 use crate::agent::types::AgentRunBudget;
 use crate::features::{FeatureSnapshot, KNOWLEDGE_MEMORY, ORCHESTRATION_DELEGATE};
 use crate::harness::ledger::{

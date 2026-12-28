@@ -26,7 +26,7 @@ use crate::runtime::run::{RunContext, RunEngine, RunKind};
 use crate::runtime::store::RuntimeStore;
 use crate::skills::SkillPackage;
 use crate::tools::registry::ToolRegistry;
-use crate::agent::prompt::PromptRuntime;
+use crate::prompt::PromptRuntime;
 
 struct ActiveTurn {
     request_id: Option<String>,

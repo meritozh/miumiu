@@ -835,7 +835,7 @@ async fn chat_sessions_with(
 
     let router = capture_router(model);
     let tools = Arc::new(crate::tools::registry::ToolRegistry::new());
-    let prompts = Arc::new(crate::agent::prompt::PromptRuntime::new());
+    let prompts = Arc::new(crate::prompt::PromptRuntime::new());
     let workspace = dir.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let sandbox = crate::tools::sandbox::Sandbox::new(workspace.clone(), Default::default()).unwrap();
