@@ -65,7 +65,7 @@ fn open_rejects_legacy_incomplete_and_wrong_era_roots() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     std::fs::create_dir(&root).unwrap();
-    StoreManifest::new(mmdb::DATABASE_FORMAT_ID, Default::default())
+    StoreManifest::new("mmdb-content-v7", Default::default())
         .unwrap()
         .write_new(&root)
         .unwrap();

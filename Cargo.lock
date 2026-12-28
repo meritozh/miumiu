@@ -3667,7 +3667,6 @@ dependencies = [
  "fjall",
  "getrandom 0.4.4",
  "miumiu-core",
- "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tempfile",

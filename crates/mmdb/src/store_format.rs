@@ -77,28 +77,6 @@ impl FromStr for StoreEraId {
     }
 }
 
-/// Caller-owned identity for one exact on-disk store contract.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct StoreFormatDescriptor {
-    format_id: String,
-}
-
-impl StoreFormatDescriptor {
-    pub fn new(format_id: impl Into<String>) -> StoreFormatResult<Self> {
-        let format_id = format_id.into();
-        validate_format_id(&format_id)?;
-        Ok(Self { format_id })
-    }
-
-    pub fn format_id(&self) -> &str {
-        &self.format_id
-    }
-
-    pub(crate) fn new_manifest(&self) -> StoreFormatResult<StoreManifest> {
-        StoreManifest::new(self.format_id.clone(), StoreEraId::new())
-    }
-}
-
 /// Marker that makes a non-empty root recognizable as managed.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -372,8 +350,8 @@ mod tests {
     fn manifest_and_format_recognition() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(matches!(inspect_store_root(tmp.path()).unwrap().state(), StoreRootState::Empty));
-        assert!(StoreFormatDescriptor::new("").is_err());
-        assert!(StoreFormatDescriptor::new("bad space").is_err());
+        assert!(StoreManifest::new("", StoreEraId::new()).is_err());
+        assert!(StoreManifest::new("bad space", StoreEraId::new()).is_err());
         assert!(StoreEraId::parse("8ZZZZZZZZZZZZZZZZZZZZZZZZZ").is_err());
         assert!(StoreEraId::parse("01arz3ndektsv4rrffq69g5fav").is_err());
 
