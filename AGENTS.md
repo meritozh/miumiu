@@ -21,15 +21,17 @@ MiuMiu 是用 Rust 编写的模块化个人智能体。各项能力在编译期�
 ### Layout
 
 - `crates/miumiu-core/` 定义会话、条目、权限和模型等领域类型及纯决策逻辑，不依赖异步运行时、数据库或 HTTP 客户端。
-- `src/kernel/` 驱动会话树、审批、取消和恢复。Committer 将持久化变更串行提交到 `crates/mmdb/` 的单个 v8 数据库。
+- `src/kernel/` 驱动会话树、审批、取消和恢复。Committer 将持久化变更串行提交到 `crates/mmdb/` 的单个 v9 数据库（格式见 `crates/mmdb/src/store/mod.rs`）。
+- `crates/miumiu-core/src/alignment.rs` 定义分级与 `AlignmentProvider`。内核在 `src/kernel/mod.rs` 冻结卡片，在 `src/kernel/tree/memory.rs` 发布增量。`src/memory/` 提供默认 FactCard、蒸馏与过期维护。
+- `src/ontology/` 在内核启动后通过 Streamable HTTP 发现可选的本体 MCP 工具。需配置 `ontology` 并授予 `knowledge/ontology`，见 `src/composition/application.rs`。
 - `src/composition/` 在编译期静态装配内核、模型、工具和外部 ACP 智能体，管理后台任务与有序停机。
-- `src/daemon/v2/` 提供本地 HTTP 与 SSE 接口（API 版本 3）。CLI 与桌面原生模块共用 `crates/miumiu-client/` 的协议类型和命令接口，订阅会话与收件箱更新。
+- `src/daemon/v2/` 提供本地 HTTP 与 SSE 接口（API 版本 4，见 `crates/miumiu-client/src/lib.rs`）。CLI 与桌面原生模块共用 `crates/miumiu-client/` 的协议类型和命令接口，订阅会话与收件箱更新。
 - 根目录的 `nsh.json` 与 `nsh.lock` 定义 NSH 0.11.0 应用。TSX 前端入口为 `desktop/App.tsx`，主题为 `desktop/theme.json`，类型检查配置为 `desktop/tsconfig.json`。
 - `crates/miumiu-native/` 提供原生模块 `"miumiu/native"`。默认的 `LocalDaemonHost` 通过共享客户端连接或拉起本地 `miumiu` daemon。`src/transport/desktop/mod.rs` 是 Cargo 和 CLI 启动 macOS 桌面宿主的入口。
 
 ### Gotchas
 
-- 默认构建包含所有能力实现，`desktop` 仅用于 macOS 桌面端。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 3）。运行 `tools/verify-architecture.sh profiles` 检查模块依赖、运行时授权与委派衰减。
+- 默认构建包含所有能力实现，`desktop` 仅用于 macOS 桌面端。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 4，见 `crates/miumiu-core/src/profiles.rs`）。运行 `tools/verify-architecture.sh profiles` 检查模块依赖、运行时授权与委派衰减。
 - 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
 - shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10 起的调试构建（`nsh test`、`nsh run`，0.11.0 照旧）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
 - 桌面端文案在根目录 `locales/`（NSH 要求与 `nsh.json` 同级）：新加或改动界面文字时，`en.yml` 与 `zh.yml` 同时改，TSX 用 `nsh/i18n` 的 `t`，不写字面量。`nsh check` 检查 `t` 的键与 `%{name}` 参数，但某种语言缺键只报警告，`cargo test -p miumiu-native --test desktop_locales` 才会失败；`nsh test` 默认按 `en-US` 打开应用（`open(..., { locale })` 改系统语言）。

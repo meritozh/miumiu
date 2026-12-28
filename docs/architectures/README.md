@@ -1,70 +1,13 @@
-# Architectures
+# MiuMiu 架构
 
-MiuMiu 是单仓库 Cargo 工作区构建的本地个人智能体系统，采用**控制面与数据面分离**、**编译期静态组合（无 WASM / 无运行时动态加载）**与**内嵌 MMDB 双存储**架构。
+一次输入沿共享客户端、本地 daemon、会话内核到达纯决策函数。内核负责执行和提交，客户端通过快照与增量观察结果。入口依次见 `crates/miumiu-client/src/commands.rs`、`src/daemon/v2/sessions.rs`、`src/kernel/tree.rs`、`crates/miumiu-core/src/decide.rs`。
 
-## 架构文档目录
-
-| 文档 | 内容 |
+| 开发问题 | 负责模块 |
 | --- | --- |
-| [扩展指南](extending.md) | 配置、编译期接口、面板隔离与 hook 前提 |
-| [组合根与契约边界](composition-and-contracts.md) | `CoreComposition` 启停生命周期、`miumiu-core` / `miumiu-contracts` 契约、`FeatureSnapshot`、`ToolRegistry`、`PromptRuntime`、`AgentFactory` |
-| [Daemon 协议与客户端架构](daemon-and-clients.md) | 控制面 HTTP/SSE 路由、鉴权与能力令牌、引导与热重载、macOS NSH 桌面端与 `miumiu-native` 桥接 |
-| [运行时与存储架构](runtime-and-storage.md) | 磁盘目录与 MMDB 双存储、会话上下文、`SessionRuntime`、`RunEngine`与记忆的提炼和过期 |
-| [执行引擎与模型层](execution-and-llm.md) | `AttemptCoordinator` 与 Harness 驱动、`LlmRouter` 与原生 Provider 协议适配、内置执行循环与沙箱隔离 |
+| 谁选择实现、冻结能力、回收任务？ | [组合根](composition-and-contracts.md) |
+| 输入、工具调用和外部智能体怎样运行？ | [执行与模型](execution-and-llm.md) |
+| 谁持有会话、记忆和恢复依据？ | [内核与存储](runtime-and-storage.md) |
+| 客户端如何鉴权、续接、处理冲突？ | [daemon 与客户端](daemon-and-clients.md) |
+| 如何接入工具、本体和对齐实现？ | [扩展边界](extending.md) |
 
-## 分层总览
-
-```text
-+-------------------------------------------------------------------+
-| Clients: macOS Desktop (NSH TSX + miumiu-native) | CLI (clap)     |
-+-------------------------------------------------------------------+
-                 |  versioned HTTP commands + SSE events
-                 |  (nonce health proof + 0600 local capability)
-                 v
-+-------------------------------------------------------------------+
-| Local Daemon (`src/daemon/`, one process per data root)           |
-|   - Setup server -> live production Axum server (same socket)     |
-|   - Sole production owner of `Runtime` facade                     |
-+-------------------------------------------------------------------+
-                 |
-                 v
-+-------------------------------------------------------------------+
-| Composition Root (`src/composition/`)                             |
-|   - Configuration and runtime profile validation                  |
-|   - Topological service assembly & `CompositionCleanup` teardown  |
-+-------------------------------------------------------------------+
-                 |
-                 v
-+-------------------------------------------------------------------+
-| Domain Runtimes (`src/runtime/`, `src/agent/`,                    |
-|   `src/harness/`, `src/memory/`, `src/llm/`,                      |
-|   `src/tools/`, `src/mcp/`, `src/skills/`)                        |
-+-------------------------------------------------------------------+
-                 |
-                 v
-+-------------------------------------------------------------------+
-| Embedded MMDB (`crates/mmdb`) & External Adapters                 |
-|   - `state-v2/runtime-context-v1` (`StateStore`, execution state) |
-|   - `state-v2/content-v2` (`Database`, context & memories)        |
-|   - Native LLM HTTP/SSE, ACP v2 harnesses, MCP transports         |
-+-------------------------------------------------------------------+
-```
-
-## 工作区包布局
-
-| 包 / 目录 | 职责 |
-| --- | --- |
-| `crates/mmdb/` | 内嵌存储引擎，提供 `StateStore`（命名空间 JSON KV + 乐观 CAS + 批量提交）、`Database`（上下文账本、会话状态与清扫、记忆记录与知识记忆的词项索引）及 `store_format`（格式校验与独占租约）。 |
-| `crates/miumiu-core/` | 核心领域身份与值类型：`RunContext`、`RunKind`、`RunPhase`、`EffectClass`、`FeatureProfile` / `FeatureSnapshot` / `FeatureScopeId`、内置模板与工具基础类型。 |
-| `crates/miumiu-contracts/` | 能力模块与宿主之间共享的 Rust trait 接口与持久化数据契约。 |
-| `crates/plugin-config/` | 配置解析、校验、路径解析（`RuntimePaths`）、LLM 路由加载与 Codex 凭据读取。 |
-| `crates/miumiu-native/` | NSH 原生模块 `"miumiu/native"`，实现 `DaemonHost` trait、默认 `LocalDaemonHost`（自动发现或拉起本地 `miumiu` daemon）、HTTP/SSE 桥接、附件读取与 macOS 桌面辅助能力。 |
-| `desktop/` | NSH (`0.11.0`) TSX 桌面端界面（`desktop/App.tsx`、`desktop/theme.json`、`desktop/src/`）。 |
-| `locales/` | 桌面端界面文案（`en.yml`、`zh.yml`，rust-i18n 格式），NSH 要求它与 `nsh.json` 同级；`crates/miumiu-native/tests/desktop_locales.rs` 检查两种语言的键与 `%{name}` 参数一致。 |
-| `src/`（root `miumiu`） | 二进制入口（`miumiu`、`miumiu-desktop`）、组合根、daemon HTTP/SSE 服务、CLI/Desktop 传输层以及全部领域运行时实现。 |
-
-## 静态装配和运行时授权
-
-默认构建包含 Codex、Anthropic 和 OpenAI 适配器。macOS 的 `desktop` feature 加入原生宿主。组合根在启动时装配工具与服务。MCP 按服务器配置连接，Skills 按发现的包注册，shell 依赖进程约束探测成功。
-
-省略 `agents` 时使用 `standard` 修订 3。要缩小权限，在 `agents.profiles` 中声明特性和配置，用 `agents.defaultProfile` 选择。模型能看见和使用的工具由本次执行的 `FeatureSnapshot` 决定。子调用只能收窄授权。配置示例见[客户端与本地服务](../features/clients-and-daemon.md)。
+`crates/miumiu-core/Cargo.toml` 给出纯领域层的依赖边界。`crates/mmdb/src/store/mod.rs` 封装数据库，`src/kernel/ports.rs` 定义宿主能力，`src/composition/application.rs` 将适配器组装成应用。依赖与授权检查见 `tools/verify-architecture.sh`。
