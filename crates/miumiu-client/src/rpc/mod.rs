@@ -2,6 +2,12 @@
 //! Postcard is positional. Even an optional field must occupy its slot.
 mod client;
 mod codec;
+mod commands;
+pub mod convert;
+mod projection;
+mod watch;
+
+pub type Reply<T> = Result<T, RpcError>;
 mod dto;
 
 pub use crate::MAX_FRAME_BYTES;

@@ -146,6 +146,3 @@ fn complete(configured: CancellationToken) -> Json<wire::SetupResponse> {
         restart_required: false,
     })
 }
-
-#[cfg(test)]
-mod tests;

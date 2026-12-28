@@ -3,7 +3,7 @@ use futures::{stream::BoxStream, StreamExt};
 use miumiu_core::permission::RuntimeMode;
 use wire::{Answer, Ask, Content, GateCommand, Outcome};
 
-type Feed<T> = BoxStream<'static, wire::Result<T>>;
+type Feed<T> = BoxStream<'static, Reply<T>>;
 
 async fn next<T>(stream: &mut Feed<T>) -> T {
     timeout(Duration::from_secs(8), stream.next())
@@ -75,7 +75,7 @@ async fn two_clients_share_ordered_entries_and_the_inbox_winner_alone_releases_t
     assert_eq!((initial.previous, initial.cursor), (None, 0));
     assert!(next(&mut inbox).await.data.gates.is_empty());
     let msg = input("Write a note");
-    a.input(id, &msg).await.unwrap();
+    a.input(id, msg.clone()).await.unwrap();
     let offered = gate(&mut inbox).await;
     assert!(matches!(offered.ask, Ask::Approval { .. }));
     assert_eq!((offered.root, offered.session), (id, id));
@@ -134,11 +134,14 @@ async fn dropping_watch_does_not_stop_a_turn_and_withdraw_is_bound_to_the_receip
     let id = requiring_approval(a).await;
     let mut stream = a.watch(id, None);
     next(&mut stream).await;
-    a.input(id, &input("write")).await.unwrap();
+    a.input(id, input("write")).await.unwrap();
     let offered = gate(&mut b.inbox(None)).await;
     drop(stream);
     let queued = input("later");
-    assert_eq!(b.input(id, &queued).await.unwrap(), wire::Receipt::Pending);
+    assert_eq!(
+        b.input(id, queued.clone()).await.unwrap(),
+        wire::Receipt::Pending
+    );
     assert_eq!(a.session(id).await.unwrap().queued, 1);
     let rows = a.sessions().await.unwrap();
     let summary = rows.iter().find(|s| s.head.id == id).unwrap();
@@ -146,7 +149,7 @@ async fn dropping_watch_does_not_stop_a_turn_and_withdraw_is_bound_to_the_receip
     b.withdraw(id, summary.pending[0]).await.unwrap();
     assert!(a.session(id).await.unwrap().pending.is_empty());
     assert_eq!(
-        a.input(id, &queued).await.unwrap(),
+        a.input(id, queued.clone()).await.unwrap(),
         wire::Receipt::Withdrawn
     );
     b.stop(id).await.unwrap();
@@ -187,7 +190,7 @@ async fn dispatched_edit_failure_requires_owner_evidence_before_resolution() {
     let (a, b) = (&server.a, &server.b);
     let id = a.open(&wire::Open::default()).await.unwrap();
     let mut inbox = b.inbox(None);
-    a.input(id, &input("edit")).await.unwrap();
+    a.input(id, input("edit")).await.unwrap();
     let review = gate(&mut inbox).await;
     assert!(matches!(review.ask, Ask::ConfirmEffect { .. }));
     let resolve = |evidence: &str| GateCommand::Resolve {
@@ -196,7 +199,7 @@ async fn dispatched_edit_failure_requires_owner_evidence_before_resolution() {
     };
     assert!(matches!(
         b.gate(review.id, &resolve(" ")).await,
-        Err(wire::Error::Http { status: 400, .. })
+        Err(RpcError::InvalidInput(_))
     ));
     b.gate(review.id, &resolve("target still absent"))
         .await
@@ -368,11 +371,11 @@ async fn runtime_profile_without_memory_denies_both_read_and_write() {
     }).await;
     assert!(matches!(
         server.a.memories(&wire::MemoryQuery::default()).await,
-        Err(wire::Error::Http { status: 503, .. })
+        Err(RpcError::Unavailable(_))
     ));
     assert!(matches!(
         server.b.clear_memory().await,
-        Err(wire::Error::Http { status: 503, .. })
+        Err(RpcError::Unavailable(_))
     ));
     server.shutdown().await;
 }
@@ -405,16 +408,16 @@ async fn configured_turn_limits_apply_without_changing_receipt_identity() {
     };
     assert!(matches!(
         server.b.open(&unmetered).await,
-        Err(wire::Error::Http { status: 400, .. })
+        Err(RpcError::InvalidInput(_))
     ));
     let id = server.a.open(&wire::Open::default()).await.unwrap();
     let message = input("read");
-    let receipt = server.a.input(id, &message).await.unwrap();
+    let receipt = server.a.input(id, message.clone()).await.unwrap();
     let log = through_end(&mut server.b.watch(id, None)).await;
     assert!(
         matches!(&log.last().unwrap().content,Content::TurnEnd{outcome:Outcome::Failed(error),..} if error.contains("budget exhausted"))
     );
-    assert_eq!(server.b.input(id, &message).await.unwrap(), receipt);
+    assert_eq!(server.b.input(id, message.clone()).await.unwrap(), receipt);
     server.shutdown().await;
 }
 
@@ -451,17 +454,26 @@ async fn mode_reply_and_latest_fork_use_committed_state_even_during_a_gate() {
     let server = Server::start([vec![Mock::text("first")], vec![write()]]).await;
     let (a, b) = (&server.a, &server.b);
     let id = requiring_approval(a).await;
-    let latest = wire::ForkRequest { session: id, at: None };
-    let empty = b.open(&wire::Open {
-        fork: Some(latest.clone()),
-        options: None,
-    }).await.unwrap();
-    assert_eq!(b.session(empty).await.unwrap().head.forked_from.unwrap().at, 0);
+    let latest = wire::ForkRequest {
+        session: id,
+        at: None,
+    };
+    let empty = b
+        .open(&wire::Open {
+            fork: Some(latest.clone()),
+            options: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        b.session(empty).await.unwrap().head.forked_from.unwrap().at,
+        0
+    );
 
-    a.input(id, &input("first")).await.unwrap();
+    a.input(id, input("first")).await.unwrap();
     let prefix = through_end(&mut b.watch(id, None)).await;
     let end = prefix.last().unwrap().seq;
-    a.input(id, &input("write")).await.unwrap();
+    a.input(id, input("write")).await.unwrap();
     let _pending = gate(&mut b.inbox(None)).await;
     let wider = wire::Mode {
         runtime: Some(RuntimeMode::FullAccess),
@@ -472,13 +484,28 @@ async fn mode_reply_and_latest_fork_use_committed_state_even_during_a_gate() {
     };
     assert_eq!(mode.interaction, InteractionMode::Default);
     assert_eq!(mode.runtime, RuntimeMode::FullAccess);
-    assert_eq!(a.session(id).await.unwrap().mode.runtime, RuntimeMode::ApprovalRequired);
-    let fork = b.open(&wire::Open {
-        fork: Some(latest),
-        options: Some(wire::Options { mode: wider, ..Default::default() }),
-    }).await.unwrap();
+    assert_eq!(
+        a.session(id).await.unwrap().mode.runtime,
+        RuntimeMode::ApprovalRequired
+    );
+    let fork = b
+        .open(&wire::Open {
+            fork: Some(latest),
+            options: Some(wire::Options {
+                mode: wider,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
     let branch = b.session(fork).await.unwrap();
-    assert_eq!(branch.head.forked_from, Some(wire::Fork { session: id, at: end }));
+    assert_eq!(
+        branch.head.forked_from,
+        Some(wire::Fork {
+            session: id,
+            at: end
+        })
+    );
     assert_eq!(branch.mode, mode);
     assert_eq!(through_end(&mut b.watch(fork, None)).await, prefix);
     a.stop(id).await.unwrap();
@@ -507,7 +534,7 @@ async fn review_confirms_the_displayed_revision_and_forget_fences_new_proposals(
         ..Default::default()
     };
     let id = a.open(&wire::Open::default()).await.unwrap();
-    a.input(id, &input("remember my preference")).await.unwrap();
+    a.input(id, input("remember my preference")).await.unwrap();
     through_end(&mut a.watch(id, None)).await;
     let page = b.memories(&review).await.unwrap();
     assert_eq!(page.memories.len(), 1);
@@ -550,7 +577,7 @@ async fn review_confirms_the_displayed_revision_and_forget_fences_new_proposals(
     .await
     .unwrap();
     let other = a.open(&wire::Open::default()).await.unwrap();
-    a.input(other, &input("remember my preference"))
+    a.input(other, input("remember my preference"))
         .await
         .unwrap();
     through_end(&mut a.watch(other, None)).await;
@@ -574,7 +601,7 @@ async fn project_memories_require_scope_and_stay_out_of_review_when_owner_writte
     };
     assert!(matches!(
         server.a.remember(&add).await,
-        Err(wire::Error::Http { status: 400, .. })
+        Err(RpcError::InvalidInput(_))
     ));
     add.scope = wire::Scope::Project("notes".into());
     let saved = server.a.remember(&add).await.unwrap();

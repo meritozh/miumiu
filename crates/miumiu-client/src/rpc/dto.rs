@@ -242,7 +242,7 @@ pub struct Session {
     pub recovery_blocked: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Input {
     pub receipt_id: Uuid,
     pub parts: Vec<InputPart>,
@@ -251,7 +251,7 @@ pub struct Input {
     pub self_contained: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum InputPart {
     Text(String),
     Image(Vec<u8>),

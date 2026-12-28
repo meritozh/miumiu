@@ -1,5 +1,5 @@
 //! Take ownership before constructing Tokio or launching any tools.
-use super::server;
+use super::{phase::Core, server};
 use crate::composition::reset;
 use anyhow::{ensure, Context, Result};
 use miumiu_client::rpc::EXIT_LEASE_BUSY;
@@ -83,7 +83,7 @@ pub fn run_helper(fd: OwnedFd) -> Result<i32> {
             }
             signal_stop.cancel();
         });
-        server::serve(stream, &paths, &lease, stop).await
+        server::serve(stream, &paths, &lease, stop, Core::start(&paths)).await
     })?;
     Ok(0)
 }

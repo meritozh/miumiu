@@ -21,6 +21,7 @@ pub(super) async fn serve<S>(
     paths: &RuntimePaths,
     lease: &StateLease<'_>,
     stop: CancellationToken,
+    start: impl std::future::Future<Output = Result<Core>>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -55,7 +56,7 @@ where
     let (control, replies) = mpsc::channel(MAX_ACTIVE);
     let (events, items) = mpsc::channel(1);
     let writer = tokio::spawn(write_loop(writer, replies, items, stop.clone()));
-    let mut core = Core::start(paths).await?;
+    let mut core = start.await?;
     let mut session = Session::new(control.clone(), events);
     let served = session
         .run(&mut core, paths, lease, &mut frames, &stop)

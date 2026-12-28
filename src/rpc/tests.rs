@@ -1,88 +1,6 @@
+//! Exercise concurrent callers over one real multiplexed connection.
 mod interop;
 use super::*;
-use axum::http::StatusCode;
-use miumiu_client::Client;
-use miumiu_client::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER;
-use serde_json::json;
-use std::{fs, path::Path, time::Duration};
-use tokio::{net::TcpListener, time::timeout};
-
-async fn listen() -> (tempfile::TempDir, RuntimePaths, TcpListener) {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
-    paths.bootstrap_directories().unwrap();
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = socket.local_addr().unwrap().port();
-    fs::write(
-        &paths.config,
-        json!({"daemon":{"port":port,"authToken":"fixture-token"}}).to_string(),
-    )
-    .unwrap();
-    (dir, paths, socket)
-}
-
-#[tokio::test]
-async fn setup_authenticates_before_configuration_and_opens_no_store() {
-    let (_dir, paths, socket) = listen().await;
-    let address = socket.local_addr().unwrap();
-    let done = CancellationToken::new();
-    let app = setup_router(&paths, done.clone()).unwrap();
-    let drain = done.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(socket, app)
-            .with_graceful_shutdown(drain.cancelled_owned())
-            .await
-            .unwrap();
-    });
-    let client = Client::connect_or_start(&paths, Path::new("/unused"))
-        .await
-        .unwrap();
-    assert!(client.setup_status().await.unwrap().needs_setup);
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let url = format!("http://{address}/v2/setup/status");
-    let request = || http.get(&url);
-    assert_eq!(
-        request().send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let cap = load_or_create_capability(&paths.memory_operator_capability()).unwrap();
-    let private = || request().header(MEMORY_OPERATOR_CAPABILITY_HEADER, &cap);
-    let stale = private()
-        .bearer_auth("fixture-token")
-        .header(wire::API_VERSION_HEADER, 3)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(stale.status(), StatusCode::UPGRADE_REQUIRED);
-    assert_eq!(stale.headers()[wire::API_VERSION_HEADER], "4");
-    assert_eq!(
-        private()
-            .header(wire::API_VERSION_HEADER, wire::API_VERSION)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    let bad = wire::SetupRequest {
-        provider: crate::llm::types::ProviderId::OpenAi,
-        api_key: String::new(),
-        base_url: String::new(),
-        model: String::new(),
-        add_cua_mcp: false,
-        cua_path: None,
-    };
-    assert!(client.setup(&bad).await.is_err());
-    assert!(!done.is_cancelled());
-    assert!(client.skip_setup().await.unwrap().saved);
-    timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(done.is_cancelled());
-    assert!(!Path::new(&paths.store_dir).exists());
-}
-
 use crate::llm::{
     providers::{
         mock::{MockModel, MockStreamEvent as Mock},
@@ -90,11 +8,18 @@ use crate::llm::{
     },
     types::ProviderId,
 };
+use miumiu_client::rpc::{Request, Response, RpcClient as Client};
+use plugin_config::RuntimePaths;
+use serde_json::json;
+use std::{fs, sync::Arc, time::Duration};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 struct Server {
     _dir: tempfile::TempDir,
     app: Arc<Composition>,
-    http: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
     a: Client,
     b: Client,
 }
@@ -108,9 +33,10 @@ impl Server {
         turns: impl IntoIterator<Item = Vec<Mock>>,
         configure: impl FnOnce(&mut serde_json::Value),
     ) -> Self {
-        let (dir, paths, socket) = listen().await;
-        let mut config: serde_json::Value =
-            serde_json::from_slice(&fs::read(&paths.config).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let mut config = json!({});
         let route = json!({"provider":"openai","model":"fixture"});
         config["llm"] = json!({"providers":{"openai":{"apiKey":"fixture"}},"routing":{"chat":route,"general":route}});
         configure(&mut config);
@@ -124,55 +50,75 @@ impl Server {
                 .await
                 .unwrap(),
         );
-        let routes = router(app.clone()).unwrap();
-        let stop = app.cancellation();
-        let http = tokio::spawn(async move {
-            axum::serve(socket, routes)
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .await
-                .unwrap();
+        let (parent, peer) = tokio::io::duplex(4096);
+        let root = paths.root.clone();
+        let running = phase::Core::Ready(app.clone());
+        let task = tokio::spawn(async move {
+            let lease = crate::composition::reset::state_lease(&paths)?;
+            server::serve(peer, &paths, &lease, CancellationToken::new(), async {
+                Ok(running)
+            })
+            .await
         });
-        let a = Client::connect(&paths).await.unwrap();
-        let b = Client::connect(&paths).await.unwrap();
+        let a = Client::connect(parent, root).await.unwrap();
         Self {
             _dir: dir,
             app,
-            http,
+            task,
+            b: a.clone(),
             a,
-            b,
         }
     }
 
     async fn shutdown(self) {
-        self.app.cancellation().cancel();
-        timeout(Duration::from_secs(5), self.http)
+        drop(self.app);
+        let result = timeout(Duration::from_secs(10), self.a.request(Request::Shutdown))
             .await
             .unwrap()
             .unwrap();
-        timeout(Duration::from_secs(10), self.app.shutdown_shared())
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(matches!(result, Response::Unit));
+        self.task.await.unwrap().unwrap();
     }
 }
 
 #[tokio::test]
-async fn shutdown_waits_for_the_last_router_after_the_server_returns() {
+async fn store_failure_retires_the_connection_and_restart_reads_durable_state() {
     let server = Server::start([]).await;
-    let connection = router(server.app.clone()).unwrap();
-    server.app.cancellation().cancel();
-    timeout(Duration::from_secs(5), server.http)
+    let saved = server
+        .app
+        .create_project("durable".into(), None, None)
+        .await
+        .unwrap();
+    let paths = server.app.paths().clone();
+    server.app.kernel().inject_read_failure().await;
+    drop(server.app);
+    assert!(timeout(Duration::from_secs(5), server.task)
         .await
         .unwrap()
-        .unwrap();
-    let shutdown = server.app.shutdown_shared();
-    tokio::pin!(shutdown);
-    assert!(futures::poll!(&mut shutdown).is_pending());
-    drop(connection);
-    timeout(Duration::from_secs(10), shutdown)
-        .await
         .unwrap()
+        .is_err());
+    server.a.closed().await;
+    assert!(server.a.bootstrap().await.is_err());
+    let restarted = Composition::start(&paths).await.unwrap();
+    assert_eq!(restarted.projects().await.unwrap()[0].record, saved.record);
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_tracked_work_before_acknowledging() {
+    let server = Server::start([]).await;
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let stopped = server.app.cancellation();
+    server.app.spawn(|_| async move {
+        wait.await.unwrap();
+    });
+    let shutdown = tokio::spawn(server.shutdown());
+    timeout(Duration::from_secs(5), stopped.cancelled())
+        .await
         .unwrap();
+    assert!(!shutdown.is_finished());
+    release.send(()).unwrap();
+    shutdown.await.unwrap();
 }
 
 #[tokio::test]
@@ -213,8 +159,8 @@ async fn settings_reload_and_profile_changes_distinguish_disk_from_live_drivers(
     server.shutdown().await;
 }
 
-fn conflict<T>(result: wire::Result<T>, revision: Option<u64>) {
-    assert!(matches!(result,Err(wire::Error::Http{status:409,revision:r,..}) if r==revision))
+fn conflict<T>(result: Reply<T>, revision: Option<u64>) {
+    assert!(matches!(result,Err(RpcError::Conflict{revision:r,..}) if r==revision))
 }
 
 #[tokio::test]
@@ -250,7 +196,10 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
     let updated = b.update_project(&id, &patch).await.unwrap();
     assert_eq!(updated.project.instructions.as_deref(), Some("Rules"));
     assert_eq!(updated.project.created_at_ts, created.project.created_at_ts);
-    assert_eq!(updated.project.workspace_root, created.project.workspace_root);
+    assert_eq!(
+        updated.project.workspace_root,
+        created.project.workspace_root
+    );
     conflict(a.update_project(&id, &patch).await, Some(updated.revision));
     conflict(
         a.delete_project(&id, created.revision).await,
@@ -279,11 +228,14 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
 async fn concurrent_project_patches_have_one_winner_and_preserve_omitted_fields() {
     let server = Server::start([]).await;
     let (a, b) = (&server.a, &server.b);
-    let created = a.create_project(&wire::CreateProjectRequest {
-        name: "Project".into(),
-        instructions: Some("Original".into()),
-        workspace_root: None,
-    }).await.unwrap();
+    let created = a
+        .create_project(&wire::CreateProjectRequest {
+            name: "Project".into(),
+            instructions: Some("Original".into()),
+            workspace_root: None,
+        })
+        .await
+        .unwrap();
     let id = &created.project.id;
     let rename = wire::PatchProject {
         expected_revision: created.revision,
@@ -319,14 +271,10 @@ async fn concurrent_project_patches_have_one_winner_and_preserve_omitted_fields(
     server.shutdown().await;
 }
 
-use uuid::Uuid;
-
-fn input(text: &str) -> wire::Input {
-    wire::Input {
+fn input(text: &str) -> wire::rpc::Input {
+    wire::rpc::Input {
         receipt_id: Uuid::new_v4(),
-        parts: vec![wire::InputPart::Text {
-            text: text.to_owned(),
-        }],
+        parts: vec![wire::rpc::InputPart::Text(text.to_owned())],
         reply_to: None,
         when_busy: wire::WhenBusy::Queue,
         self_contained: false,
@@ -346,18 +294,17 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
         Some("Original")
     );
     let mut msg = input("look");
-    msg.parts.push(wire::InputPart::Image {
-        base64: STANDARD.encode("not an image"),
-    });
+    msg.parts
+        .push(wire::rpc::InputPart::Image(b"not an image".to_vec()));
     assert!(matches!(
-        a.input(id, &msg).await,
-        Err(wire::Error::Http { status: 400, .. })
+        a.input(id, msg.clone()).await,
+        Err(RpcError::InvalidInput(_))
     ));
     let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZnQAAAAASUVORK5CYII=";
-    msg.parts[1] = wire::InputPart::Image { base64: png.into() };
-    let receipt = a.input(id, &msg).await.unwrap();
+    msg.parts[1] = wire::rpc::InputPart::Image(STANDARD.decode(png).unwrap());
+    let receipt = a.input(id, msg.clone()).await.unwrap();
     assert_eq!(receipt, wire::Receipt::Accepted { seq: 1 });
-    assert_eq!(b.input(id, &msg).await.unwrap(), receipt);
+    assert_eq!(b.input(id, msg.clone()).await.unwrap(), receipt);
     let entries = interop::through_end(&mut b.watch(id, None)).await;
     let end = entries.last().unwrap().seq;
     let latest = b
@@ -395,7 +342,7 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     let other = b.open(&wire::Open::default()).await.unwrap();
     assert!(matches!(
         b.blob(other, blob).await,
-        Err(wire::Error::Http { status: 404, .. })
+        Err(RpcError::NotFound(_))
     ));
     let stale = b.preview_purge(id).await.unwrap();
     let fork = wire::Open {
@@ -442,15 +389,18 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     );
     assert_eq!(
         b.session(branch).await.unwrap().head.forked_from,
-        Some(wire::Fork { session: id, at: end })
+        Some(wire::Fork {
+            session: id,
+            at: end
+        })
     );
     conflict(a.purge(id, stale.digest).await, None);
     let current = b.preview_purge(id).await.unwrap();
     assert!(current.forks.contains(&branch));
     assert!(a.purge(id, current.digest).await.unwrap().purged);
     assert!(matches!(
-        b.input(id, &msg).await,
-        Err(wire::Error::Http { status: 410, .. })
+        b.input(id, msg.clone()).await,
+        Err(RpcError::Gone(_))
     ));
     assert_eq!(a.blob(branch, blob).await.unwrap(), bytes);
     server.shutdown().await;

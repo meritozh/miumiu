@@ -1,16 +1,18 @@
 //! The command layer's public projections contain JSON-specific types.
 //! Only open content is encoded as JSON. All other fields stay typed.
-use super::{encoding, invalid, wire, Reply};
-use miumiu_client::rpc::*;
+use super::*;
+use crate as wire;
 use miumiu_core::{llm::RouteConfig, permission};
 use plugin_config::{self as config, DesktopLanguage, HarnessEntry};
 use serde::Serialize;
 
-pub(super) fn json(value: &impl Serialize) -> Reply<RawJson> {
-    serde_json::to_vec(value).map(RawJson).map_err(encoding)
+pub fn json(value: &impl Serialize) -> Reply<RawJson> {
+    serde_json::to_vec(value)
+        .map(RawJson)
+        .map_err(|_| RpcError::Internal("cannot encode JSON content".into()))
 }
 
-fn language(value: DesktopLanguage) -> Language {
+pub(super) fn language(value: DesktopLanguage) -> Language {
     match value {
         DesktopLanguage::System => Language::System,
         DesktopLanguage::En => Language::En,
@@ -18,7 +20,7 @@ fn language(value: DesktopLanguage) -> Language {
     }
 }
 
-pub(super) fn status(data: wire::ControlStatus) -> SetupStatus {
+pub fn status(data: wire::ControlStatus) -> SetupStatus {
     SetupStatus {
         data_root: data.data_root,
         needs_setup: data.needs_setup,
@@ -28,7 +30,7 @@ pub(super) fn status(data: wire::ControlStatus) -> SetupStatus {
     }
 }
 
-pub(super) fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
+pub fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
     Bootstrap {
         runtime_modes: data.runtime_modes,
         process_id: data.process_id,
@@ -45,7 +47,7 @@ pub(super) fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
     }
 }
 
-pub(super) fn route(mut value: RouteConfig) -> Route {
+pub fn route(mut value: RouteConfig) -> Route {
     fn step(value: RouteConfig) -> ModelRoute {
         ModelRoute {
             provider: value.provider,
@@ -65,7 +67,7 @@ pub(super) fn route(mut value: RouteConfig) -> Route {
     }
 }
 
-pub(super) fn model(data: wire::ModelSummary) -> Model {
+pub fn model(data: wire::ModelSummary) -> Model {
     let info = data.info;
     Model {
         id: info.id,
@@ -82,7 +84,7 @@ pub(super) fn model(data: wire::ModelSummary) -> Model {
     }
 }
 
-pub(super) fn settings(data: wire::SettingsSnapshot) -> Reply<Settings> {
+pub fn settings(data: wire::SettingsSnapshot) -> Reply<Settings> {
     let providers = data
         .providers
         .into_iter()
@@ -111,7 +113,7 @@ pub(super) fn settings(data: wire::SettingsSnapshot) -> Reply<Settings> {
     })
 }
 
-pub(super) fn route_request(value: ModelRoute) -> wire::ModelRouteRequest {
+pub fn route_request(value: ModelRoute) -> wire::ModelRouteRequest {
     wire::ModelRouteRequest {
         provider: value.provider,
         model: value.model,
@@ -119,7 +121,7 @@ pub(super) fn route_request(value: ModelRoute) -> wire::ModelRouteRequest {
     }
 }
 
-pub(super) fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> {
+pub fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> {
     let providers = value
         .providers
         .into_iter()
@@ -136,7 +138,11 @@ pub(super) fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> 
         })
         .collect();
     let keymap = match value.keymap {
-        Some(Some(raw)) => Some(Some(serde_json::from_slice(&raw.0).map_err(invalid)?)),
+        Some(Some(raw)) => {
+            Some(Some(serde_json::from_slice(&raw.0).map_err(|_| {
+                RpcError::InvalidInput("invalid keymap".into())
+            })?))
+        }
         Some(None) => Some(None),
         None => None,
     };
@@ -154,7 +160,7 @@ pub(super) fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> 
     })
 }
 
-pub(super) fn candidate(data: wire::Candidate) -> Candidate {
+pub fn candidate(data: wire::Candidate) -> Candidate {
     let modes = match data.modes {
         permission::DriverModes::PlanOnly => DriverModes::PlanOnly,
         permission::DriverModes::Runtime(modes) => DriverModes::Runtime(modes.iter().collect()),
@@ -162,7 +168,7 @@ pub(super) fn candidate(data: wire::Candidate) -> Candidate {
     Candidate { id: data.id, modes }
 }
 
-pub(super) fn profile(data: wire::Profile) -> Profile {
+pub fn profile(data: wire::Profile) -> Profile {
     fn launch(data: config::LaunchHeld) -> Launch {
         Launch {
             command: data.command,
@@ -211,7 +217,7 @@ pub(super) fn profile(data: wire::Profile) -> Profile {
     }
 }
 
-pub(super) fn profile_request(value: Profile) -> wire::Profile {
+pub fn profile_request(value: Profile) -> wire::Profile {
     fn launch(data: Launch) -> config::LaunchHeld {
         config::LaunchHeld {
             command: data.command,
@@ -261,7 +267,7 @@ pub(super) fn profile_request(value: Profile) -> wire::Profile {
     }
 }
 
-pub(super) fn project(data: wire::Project) -> Project {
+pub fn project(data: wire::Project) -> Project {
     let p = data.project;
     Project {
         revision: data.revision,
@@ -274,7 +280,7 @@ pub(super) fn project(data: wire::Project) -> Project {
     }
 }
 
-pub(super) fn open(data: Open) -> wire::Open {
+pub fn open(data: Open) -> wire::Open {
     let options = data.options.map(|o| wire::Options {
         project_id: o.project_id,
         mode: o.mode,
@@ -290,7 +296,7 @@ pub(super) fn open(data: Open) -> wire::Open {
     }
 }
 
-pub(super) fn session(data: wire::Session) -> Session {
+pub fn session(data: wire::Session) -> Session {
     Session {
         head: data.head,
         root: data.root,
@@ -306,7 +312,7 @@ pub(super) fn session(data: wire::Session) -> Session {
     }
 }
 
-pub(super) fn entry(data: wire::Entry) -> Reply<Entry> {
+pub fn entry(data: wire::Entry) -> Reply<Entry> {
     Ok(Entry {
         seq: data.seq,
         turn: data.turn,
@@ -315,7 +321,7 @@ pub(super) fn entry(data: wire::Entry) -> Reply<Entry> {
     })
 }
 
-pub(super) fn session_event(frame: wire::SessionFrame) -> Reply<StreamEvent> {
+pub fn session_event(frame: wire::SessionFrame) -> Reply<StreamEvent> {
     let data = SessionUpdate {
         head: frame.data.head,
         entries: frame
@@ -334,7 +340,7 @@ pub(super) fn session_event(frame: wire::SessionFrame) -> Reply<StreamEvent> {
     }))
 }
 
-pub(super) fn inbox_event(frame: wire::InboxFrame) -> StreamEvent {
+pub fn inbox_event(frame: wire::InboxFrame) -> StreamEvent {
     let gates = frame
         .data
         .gates
