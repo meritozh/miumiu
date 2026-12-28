@@ -149,6 +149,29 @@ async fn failed_calls_are_not_replayed_and_only_compatible_changes_preserve_sess
     };
     assert!(publish(report.clone()));
     assert_eq!(router.input_tokens(&chat).unwrap(), 6000);
+    report.url = Some(plugin_config::GatewayUrl::parse("localhost:9999").unwrap());
+    assert!(publish(report.clone()));
+    assert_eq!(router.input_tokens(&chat).unwrap(), 6000);
+
+    let mut moved_host = report.clone();
+    moved_host.url = Some(plugin_config::GatewayUrl::parse("192.168.1.5:3425").unwrap());
+    assert!(publish(moved_host));
+    assert!(router.input_tokens(&chat).is_err());
+    assert!(router.stream(request(&chat)).await.is_err());
+
+    let mut moved_path = report.clone();
+    moved_path.url = Some(plugin_config::GatewayUrl::parse("127.0.0.1:2/other").unwrap());
+    assert!(publish(moved_path));
+    assert!(router.input_tokens(&chat).is_err());
+
+    let mut moved_owner = report.clone();
+    moved_owner.models[0].owner = "c".into();
+    assert!(publish(moved_owner));
+    assert!(router.input_tokens(&chat).is_err());
+
+    assert!(publish(report.clone()));
+    assert_eq!(router.input_tokens(&chat).unwrap(), 6000);
+
     report.models[0].reasoning.clear();
     assert!(publish(report.clone()));
     assert!(router.session_model(None).is_err());

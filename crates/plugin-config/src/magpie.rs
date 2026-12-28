@@ -68,6 +68,26 @@ impl GatewayUrl {
             prefix
         )))
     }
+
+    /// Canonical destination identity for session continuity: loopback hosts
+    /// (`localhost`, `127.0.0.1`, `[::1]`) collapse to a port-agnostic loopback
+    /// identity so local Magpie port restarts preserve open sessions, while any
+    /// scheme, path prefix, or non-loopback host/port change is distinct.
+    pub fn session_identity(&self) -> String {
+        let parsed = Url::parse(&self.0).expect("GatewayUrl is always a valid HTTP(S) URL");
+        let loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+            None => false,
+        };
+        if loopback {
+            let path = parsed.path().trim_end_matches('/');
+            format!("{}://loopback{path}", parsed.scheme())
+        } else {
+            self.0.clone()
+        }
+    }
 }
 
 impl TryFrom<String> for GatewayUrl {
@@ -209,6 +229,24 @@ mod tests {
             assert!(GatewayUrl::parse(raw).is_err(), "{raw}");
         }
         assert!(serde_json::from_str::<MagpieConfig>(r#"{"secret":"bad"}"#).is_err());
+    }
+
+    #[test]
+    fn session_identity_ignores_loopback_ports_but_distinguishes_hosts_and_paths() {
+        let id = |raw| GatewayUrl::parse(raw).unwrap().session_identity();
+        assert_eq!(id("127.0.0.1:3425"), "http://loopback");
+        assert_eq!(id("127.0.0.1:4100"), id("127.0.0.1:3425"));
+        assert_eq!(id("localhost:9999"), id("127.0.0.1:3425"));
+        assert_eq!(id("[::1]:3425"), id("127.0.0.1:3425"));
+
+        assert_ne!(id("https://127.0.0.1:3425"), id("127.0.0.1:3425"));
+        assert_ne!(id("127.0.0.1:3425/proxy"), id("127.0.0.1:3425"));
+        assert_ne!(id("192.168.1.5:3425"), id("127.0.0.1:3425"));
+        assert_ne!(id("192.168.1.5:3426"), id("192.168.1.5:3425"));
+        assert_ne!(
+            id("https://gateway.example/a"),
+            id("https://gateway.example/b")
+        );
     }
 
     #[test]

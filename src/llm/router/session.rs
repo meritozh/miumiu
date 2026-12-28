@@ -30,8 +30,14 @@ impl Route {
             info.effort_for(routed.route.reasoning_effort) == routed.route.reasoning_effort,
             "model does not support the requested reasoning effort"
         );
-        // A gateway move or limit correction preserves an open session.
-        let stamp = blake3::hash(&serde_json::to_vec(&(info.wire, trusted))?);
+        // A local Magpie port change or limit correction preserves an open session;
+        // moving to another gateway destination, upstream owner, wire, or trust boundary does not.
+        let stamp = blake3::hash(&serde_json::to_vec(&(
+            routed.gateway.url.session_identity(),
+            info.owner.as_str(),
+            info.wire,
+            trusted,
+        ))?);
         let scope = if pinned.is_some() { "pinned" } else { "chat" };
         let model = Model {
             id: format!("{scope}/{stamp}/{}", routed.route.model),
