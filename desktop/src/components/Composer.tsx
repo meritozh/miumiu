@@ -33,7 +33,7 @@ import {
 import { HarnessPicker, ModeNotice, ModePicker } from "./HarnessControls";
 import { accentBlue, Button, IconButton, PillOption } from "./ui";
 
-const EFFORT_VALUES: ReasoningEffort[] = ["low", "medium", "high", "max"];
+const EFFORT_VALUES: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
 export function Composer() {
   const pickerOpen = signal(false);

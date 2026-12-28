@@ -243,11 +243,7 @@ impl OpenAiResponsesModel {
         }
 
         let reasoning_wire = if request.supports_reasoning {
-            request.reasoning_effort.map(|effort| match effort {
-                ReasoningEffort::Low => "low",
-                ReasoningEffort::Medium => "medium",
-                ReasoningEffort::High | ReasoningEffort::Max => "high",
-            })
+            request.reasoning_effort.map(ReasoningEffort::as_str)
         } else {
             None
         };
@@ -1267,7 +1263,7 @@ mod tests {
                     "model": "gpt-5.4",
                     "store": false,
                     "stream": true,
-                    "reasoning": { "effort": "medium" },
+                    "reasoning": { "effort": "xhigh" },
                     "include": ["reasoning.encrypted_content"]
                 })),
                 mockito::Matcher::Regex(r#""strict"\s*:\s*false"#.into()),
@@ -1327,7 +1323,7 @@ mod tests {
                 }],
                 max_tokens: Some(4096),
                 temperature: Some(0.7),
-                reasoning_effort: Some(ReasoningEffort::Medium),
+                reasoning_effort: Some(ReasoningEffort::XHigh),
                 model_output_limit: Some(4096),
                 supports_reasoning: true,
             })

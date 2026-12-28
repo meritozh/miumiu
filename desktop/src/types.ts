@@ -3,7 +3,7 @@ export type AppearanceMode = "system" | "light" | "dark";
 /** The language the desktop shows (`desktop.language`): the system's, or a locale of `locales/`. */
 export type LanguageSetting = "system" | "zh" | "en";
 
-export type ReasoningEffort = "low" | "medium" | "high" | "max";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface SetupProviderOption {
   id: string;

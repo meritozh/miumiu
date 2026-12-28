@@ -335,6 +335,7 @@ fn thinking_budget(effort: ReasoningEffort, max_tokens: u64) -> Option<u64> {
         ReasoningEffort::Low => 2_048_u64,
         ReasoningEffort::Medium => 8_192_u64,
         ReasoningEffort::High => 16_384_u64,
+        ReasoningEffort::XHigh => 24_576_u64,
         ReasoningEffort::Max => 32_768_u64,
     };
     if max_tokens > 2_048 {
@@ -919,6 +920,12 @@ impl AnthropicStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xhigh_reserves_room_for_the_visible_answer() {
+        assert_eq!(thinking_budget(ReasoningEffort::XHigh, 32_768), Some(24_576));
+        assert_eq!(thinking_budget(ReasoningEffort::XHigh, 8_192), Some(7_168));
+    }
     use miumiu_core::model::ModelToolDefinition;
 
     #[test]
