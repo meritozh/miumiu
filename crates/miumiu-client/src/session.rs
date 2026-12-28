@@ -51,6 +51,8 @@ pub struct Mode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Title {
+    /// Only an explicit null clears a title. A missing field is not an edit.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub title: Option<String>,
 }
 

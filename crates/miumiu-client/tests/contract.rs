@@ -26,6 +26,8 @@ fn desktop_and_cli_share_versioned_commands_and_frames() {
     assert_eq!(inbox.data.gates[0].session, snapshot.data.head.unwrap().id);
     assert!(serde_json::from_value::<InputPart>(json!({"kind":"media","blob":"private"})).is_err());
     assert!(serde_json::from_value::<Title>(json!({"projectId":"move"})).is_err());
+    assert!(serde_json::from_value::<Title>(json!({})).is_err());
+    assert!(round_trip::<Title>(&json!({"title":null})).title.is_none());
     assert!(
         serde_json::from_value::<GateCommand>(json!({"kind":"answer","answer":"accept"})).is_err()
     );
