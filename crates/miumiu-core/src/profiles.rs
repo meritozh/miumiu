@@ -9,6 +9,7 @@ pub const WORKSPACE_READ: &str = "workspace/read";
 pub const WORKSPACE_WRITE: &str = "workspace/write";
 pub const PROCESS_SHELL: &str = "process/shell";
 pub const NETWORK_WEB: &str = "network/web";
+pub const KNOWLEDGE_ONTOLOGY: &str = "knowledge/ontology";
 pub const KNOWLEDGE_MEMORY: &str = "knowledge/memory";
 pub const EXTENSION_SKILLS: &str = "extension/skills";
 pub const EXTENSION_MCP: &str = "extension/mcp";
@@ -20,6 +21,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     PROCESS_SHELL,
     NETWORK_WEB,
     KNOWLEDGE_MEMORY,
+    KNOWLEDGE_ONTOLOGY,
     EXTENSION_SKILLS,
     EXTENSION_MCP,
     ORCHESTRATION_DELEGATE,
@@ -28,7 +30,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
 pub fn standard_profile() -> FeatureProfile {
     FeatureProfile {
         id: "standard".into(),
-        revision: 3,
+        revision: 4,
         features: KNOWN_FEATURES
             .iter()
             .map(|feature| ProfileFeature {

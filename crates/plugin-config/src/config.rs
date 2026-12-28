@@ -125,6 +125,8 @@ pub struct AppConfig {
     pub desktop: DesktopConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ontology: Option<OntologyConfig>,
     #[serde(default)]
     pub skills: SkillsConfig,
     #[serde(default)]
@@ -137,6 +139,43 @@ pub struct AppConfig {
     /// Warnings are never written back to the config.
     #[serde(skip)]
     pub read_warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OntologyConfig {
+    #[serde(deserialize_with = "ontology_url")]
+    pub url: String,
+    #[serde(deserialize_with = "absolute_token_file")]
+    pub token_file: std::path::PathBuf,
+    #[serde(default)]
+    pub drafts: bool,
+}
+
+fn ontology_url<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    use serde::de::Error;
+    let url = url::Url::parse(&String::deserialize(de)?)
+        .map_err(|_| D::Error::custom("invalid ontology.url"))?;
+    let loopback = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    if !url.username().is_empty() || url.password().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+    {
+        return Err(D::Error::custom("ontology.url requires HTTPS or loopback HTTP without userinfo"));
+    }
+    Ok(url.into())
+}
+
+fn absolute_token_file<'de, D: serde::Deserializer<'de>>(de: D) -> Result<std::path::PathBuf, D::Error> {
+    let path = std::path::PathBuf::deserialize(de)?;
+    if !path.is_absolute() {
+        return Err(serde::de::Error::custom("ontology.tokenFile must be absolute"));
+    }
+    Ok(path)
 }
 
 fn widest_runtime_mode() -> RuntimeMode {
@@ -653,6 +692,7 @@ pub fn stub_config_json() -> serde_json::Value {
         workspace_root: None,
         desktop: DesktopConfig::default(),
         mcp: McpConfig::default(),
+        ontology: None,
         skills: SkillsConfig::default(),
         memory: MemoryConfig::default(),
         standing_orders: Vec::new(),
@@ -696,6 +736,7 @@ struct RawAppConfig {
     workspace_root: Option<String>,
     desktop: DesktopConfig,
     mcp: McpConfig,
+    ontology: Option<OntologyConfig>,
     skills: SkillsConfig,
     memory: MemoryConfig,
     standing_orders: Vec<serde_json::Value>,
@@ -844,6 +885,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         workspace_root: raw_cfg.workspace_root,
         desktop: raw_cfg.desktop,
         mcp: raw_cfg.mcp,
+        ontology: raw_cfg.ontology,
         skills: raw_cfg.skills,
         memory: raw_cfg.memory,
         standing_orders: raw_cfg.standing_orders,
@@ -1029,10 +1071,10 @@ mod tests {
     }
 
     #[test]
-    fn standard_stub_uses_revision_three_without_retired_grants() {
+    fn standard_stub_uses_revision_four_without_retired_grants() {
         let stub = stub_config_json();
         let standard = &stub["agents"]["profiles"]["standard"];
-        assert_eq!(standard["revision"], 3);
+        assert_eq!(standard["revision"], 4);
         assert!(standard["features"].as_array().unwrap().iter().all(|grant| {
             !grant["feature"].as_str().unwrap().starts_with("orchestration/work")
         }));
@@ -1075,6 +1117,20 @@ mod tests {
         write(serde_json::json!([{ "id": "orchestration/workflow", "feature": "workspace/read" }]));
         let error = load_config(&paths).unwrap_err().to_string();
         assert!(error.contains("\"orchestration/workflow\"") && error.contains("instance ids were removed"), "{error}");
+    }
+
+    #[test]
+    fn ontology_requires_a_safe_endpoint_and_absolute_token_path() {
+        let parse = |url: &str, file: &str| serde_json::from_value::<OntologyConfig>(
+            serde_json::json!({"url":url,"tokenFile":file})
+        );
+        for url in ["https://example.org", "http://localhost", "http://127.1.2.3", "http://[::1]"] {
+            assert!(!parse(url, "/token").unwrap().drafts);
+        }
+        for url in ["http://localhost.example", "http://[::]", "https://user:password@example.org", "file:///tmp"] {
+            assert!(parse(url, "/token").is_err());
+        }
+        assert!(parse("https://example.org", "token").is_err());
     }
 
     #[test]
