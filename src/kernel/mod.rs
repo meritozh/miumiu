@@ -4,6 +4,7 @@ mod committer;
 mod compaction;
 mod external;
 mod history;
+pub mod memory;
 pub mod ports;
 mod recovery;
 mod store;
@@ -48,6 +49,8 @@ pub enum Error {
     Rejected(#[from] Rejection),
     #[error(transparent)]
     Head(#[from] HeadError),
+    #[error("memory revision changed to {current}")]
+    MemoryConflict { current: u64 },
     #[error("setting revision changed to {current}")]
     SettingConflict { current: u64 },
     #[error("store failed, reopen and check durable receipts: {0}")]
@@ -64,6 +67,8 @@ impl Error {
     fn request(error: StoreError) -> Self {
         match error {
             StoreError::Invalid(_) => Rejection::InvalidInput.into(),
+            StoreError::MemoryConflict { current } => Self::MemoryConflict { current },
+            StoreError::ReceiptConflict => Rejection::Conflict.into(),
             StoreError::SettingConflict { current } => Self::SettingConflict { current },
             StoreError::Stale => Rejection::Stale.into(),
             StoreError::Gone => Self::NotFound,

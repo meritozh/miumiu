@@ -6,6 +6,13 @@ use std::path::Path;
 // Fault injectors intercept session batches only.
 macro_rules! auxiliary_writes {
     ($store:ident) => {
+        fn commit_memory(
+            &self,
+            mutation: &mmdb::store::memory::Mutation,
+            now_ms: u64,
+        ) -> Result<(Option<CommitCursor>, mmdb::store::memory::Applied), StoreError> {
+            self.$store.commit_memory(mutation, now_ms)
+        }
         fn commit_title(
             &self,
             id: miumiu_core::session::SessionId,
@@ -110,6 +117,7 @@ mod delegation;
 mod external;
 mod history;
 mod inbox;
+mod memory;
 mod recovery;
 mod restart;
 mod results;

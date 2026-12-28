@@ -20,6 +20,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub trait Store: Send + Sync {
+    fn commit_memory(
+        &self,
+        mutation: &mmdb::store::memory::Mutation,
+        now_ms: u64,
+    ) -> Result<(Option<CommitCursor>, mmdb::store::memory::Applied), StoreError>;
     fn commit_title(
         &self,
         id: miumiu_core::session::SessionId,
@@ -40,6 +45,14 @@ pub trait Store: Send + Sync {
 }
 
 impl Store for mmdb::Store {
+    fn commit_memory(
+        &self,
+        mutation: &mmdb::store::memory::Mutation,
+        now_ms: u64,
+    ) -> Result<(Option<CommitCursor>, mmdb::store::memory::Applied), StoreError> {
+        self.commit_memory(mutation, now_ms)
+    }
+
     fn commit_title(
         &self,
         id: miumiu_core::session::SessionId,

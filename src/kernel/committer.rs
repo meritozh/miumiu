@@ -3,7 +3,10 @@
 //! advance the published frontier, even if a racing reader sees new data.
 use super::{ports::Store, supervisor::Supervisor, Error, Result};
 use miumiu_core::decide::{ChangeSet, Rejection};
-use mmdb::{CommitCursor, StoreError};
+use mmdb::{
+    store::memory::{Applied, Mutation},
+    CommitCursor, StoreError,
+};
 use std::{sync::Arc, thread};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -11,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{history, PreviewDigest, PurgeReport, SessionId};
 
 enum Write {
+    Memory(Mutation, u64, oneshot::Sender<Result<Applied>>),
     Title(SessionId, Option<String>, oneshot::Sender<Result<()>>),
     Setting(
         super::SettingKey,
@@ -103,6 +107,11 @@ impl Committer {
             .await
     }
 
+    pub async fn memory(&self, mutation: Mutation, now_ms: u64) -> Result<Applied> {
+        self.request(|reply| Write::Memory(mutation, now_ms, reply))
+            .await
+    }
+
     pub async fn set_title(&self, id: SessionId, title: Option<String>) -> Result<()> {
         self.request(|reply| Write::Title(id, title, reply)).await
     }
@@ -165,6 +174,12 @@ fn write_loop(
                     Err(StoreError::ClaimConflict) => Err(Rejection::Denied.into()),
                     Err(error) => Err(error.into()),
                 };
+                publish(result, reply, &notify, &stop);
+            }
+            Write::Memory(mutation, now_ms, reply) => {
+                let result = store
+                    .commit_memory(&mutation, now_ms)
+                    .map_err(Error::request);
                 publish(result, reply, &notify, &stop);
             }
             Write::Title(id, title, reply) => {

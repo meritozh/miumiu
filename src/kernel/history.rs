@@ -19,6 +19,8 @@ pub struct PurgeReport {
     pub root: SessionId,
     pub sessions: Vec<SessionId>,
     pub forks: Vec<SessionId>,
+    /// All sourced revisions in the confirmation scope, including retired facts.
+    pub memories: BTreeMap<Uuid, u64>,
     pub blocked: Vec<SessionId>,
     pub digest: PreviewDigest,
     pub visibility_epoch: CommitCursor,
@@ -64,15 +66,26 @@ pub(super) fn purge(
         .into_iter()
         .filter_map(|(source, id)| versions.contains_key(&source).then_some(id))
         .collect::<Vec<_>>();
+    let mut memories = BTreeMap::new();
+    for &session in versions.keys() {
+        for id in db.memories_from_session(session) {
+            let id = id?;
+            let item = db
+                .memory(id)?
+                .ok_or(StoreError::Corrupt("missing sourced fact"))?;
+            memories.insert(id, item.revision);
+        }
+    }
     let sessions = versions.keys().copied().collect();
     let versions = versions.into_iter().collect::<Vec<_>>();
-    let bytes =
-        serde_json::to_vec(&(db.era(), root, &versions, &forks)).map_err(anyhow::Error::from)?;
+    let bytes = serde_json::to_vec(&(db.era(), root, &versions, &forks, &memories))
+        .map_err(anyhow::Error::from)?;
     let digest = PreviewDigest(*blake3::hash(&bytes).as_bytes());
     let mut report = PurgeReport {
         root,
         sessions,
         forks,
+        memories,
         digest,
         visibility_epoch: db.visibility_epoch()?,
         blocked: blocked.into_iter().collect(),
