@@ -2,7 +2,6 @@
 //! The composition root selects implementations.
 pub mod agent_event;
 pub mod approval;
-pub mod context;
 pub mod daemon;
 pub mod desktop_layout;
 pub mod execution;
@@ -19,5 +18,4 @@ pub mod run;
 mod secret;
 pub mod session;
 pub mod tool;
-pub mod working_context;
 pub mod workspace;

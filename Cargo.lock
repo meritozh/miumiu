@@ -3614,13 +3614,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
- "chrono",
  "futures-core",
  "libc",
  "miumiu-core",
- "mmdb",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
 ]
 
