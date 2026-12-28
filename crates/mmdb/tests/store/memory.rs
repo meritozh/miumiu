@@ -444,3 +444,218 @@ fn expiration_retires_originals_but_preserves_source_identity_until_purge() {
     assert!(db.snapshot().title(id).unwrap().is_none());
     assert_eq!(db.snapshot().distilled_through(id).unwrap(), 0);
 }
+
+fn settled(db: &Store, n: u128) -> SessionView {
+    let mut view = start(db, sid(n));
+    apply(
+        db,
+        &mut view,
+        event(Event::Finish(Outcome::Completed, Usage::default())),
+    );
+    view
+}
+
+#[test]
+fn only_an_owner_add_releases_a_fence_across_purge_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Store::create(&path).unwrap();
+    let a = settled(&db, 1);
+    let proposed = round(&a, vec![source(Personal, "Tea\t清淡", vec![1])]);
+    db.commit_memory(&proposed, 1).unwrap();
+    let fact = db
+        .snapshot()
+        .memories(None, None, 1)
+        .unwrap()
+        .memories
+        .remove(0);
+    let forget = OwnerEdit::Forget {
+        id: fact.id,
+        expected: Some(fact.revision),
+    };
+    save(&db, 1, forget);
+    db.purge(&[(sid(1), a.state.version)]).unwrap();
+    drop(db);
+    assert_no_statement(&path, "清淡".as_bytes());
+    let db = Store::open(&path).unwrap();
+    let b = settled(&db, 2);
+    let before = db.snapshot().cursor().unwrap();
+    let again = source(Knowledge, " tea \n 清淡  ", vec![1]);
+    let changes = round(
+        &b,
+        vec![again.clone(), source(Personal, "unrelated", vec![1])],
+    );
+    let (_, result) = db.commit_memory(&changes, 2).unwrap();
+    let view = db.snapshot();
+    assert_eq!(view.distilled_through(sid(2)).unwrap(), b.state.seq);
+    let active = view.memories(None, None, 10).unwrap().memories;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].text, "unrelated");
+    let batch = view.events_after(before).next().unwrap().unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(batch.events[0].fact(), active[0].id);
+    let Applied::Proposals(result) = result else {
+        panic!()
+    };
+    assert_eq!(result.fenced, 1);
+    assert_eq!(result.changed, [active[0].id]);
+    let restored = save(&db, 2, add(Personal, "TEA 清淡"));
+    assert_eq!(restored.tier, Tier::OwnerStated);
+    let c = settled(&db, 3);
+    db.commit_memory(&round(&c, vec![again]), 3).unwrap();
+    let active = db
+        .snapshot()
+        .memories(Some(Knowledge), None, 10)
+        .unwrap()
+        .memories;
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].tier, Tier::Observed);
+}
+
+#[test]
+fn clear_and_retraction_record_distinct_reasons_without_fencing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let proposal = source(Personal, "relearnable", vec![1]);
+    let a = settled(&db, 1);
+    db.commit_memory(&round(&a, vec![proposal.clone()]), 1)
+        .unwrap();
+    let active = || {
+        db.snapshot()
+            .memories(None, None, 1)
+            .unwrap()
+            .memories
+            .remove(0)
+    };
+    let first = active();
+    let before = db.snapshot().cursor().unwrap();
+    db.commit_memory(&Mutation::ClearDistilled, 2).unwrap();
+    let clear = db.snapshot().events_after(before).next().unwrap().unwrap();
+    assert_eq!(
+        clear.events,
+        [MemoryEvent::Invalidated {
+            fact: first.id,
+            why: Why::Cleared
+        }]
+    );
+
+    let b = settled(&db, 2);
+    db.commit_memory(&round(&b, vec![proposal.clone()]), 3)
+        .unwrap();
+    let second = active();
+    let c = settled(&db, 3);
+    let before = db.snapshot().cursor().unwrap();
+    let retract = DistilledChange::Forget {
+        id: second.id,
+        expected: second.revision,
+    };
+    db.commit_memory(&round(&c, vec![retract, proposal]), 4)
+        .unwrap();
+    let batch = db.snapshot().events_after(before).next().unwrap().unwrap();
+    assert_eq!(
+        batch.events[0],
+        MemoryEvent::Invalidated {
+            fact: second.id,
+            why: Why::Retracted
+        }
+    );
+    let third = active();
+    assert_ne!(second.id, third.id);
+    assert_eq!(batch.events[1].fact(), third.id);
+    assert_eq!(third.text, "relearnable");
+}
+
+#[test]
+fn model_proposals_are_inferred_and_cannot_replay_a_forgotten_statement() {
+    use mmdb::store::memory::Source;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let mut chat = start(&db, sid(1));
+    let source = Source {
+        session: sid(1),
+        seq: 1,
+    };
+    let propose = |text: &str| Mutation::Remember {
+        source,
+        class: Personal,
+        text: text.into(),
+    };
+    let (_, Applied::Proposals(first)) = db.commit_memory(&propose("tea"), 1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(first.fenced, 0);
+    let item = db.snapshot().memory(first.changed[0]).unwrap().unwrap();
+    assert_eq!(item.tier, Tier::Inferred);
+    assert_eq!(item.sources, [source]);
+    save(
+        &db,
+        1,
+        OwnerEdit::Forget {
+            id: item.id,
+            expected: Some(1),
+        },
+    );
+    let before = db.snapshot().cursor().unwrap();
+    let (_, Applied::Proposals(skipped)) = db.commit_memory(&propose(" Tea "), 2).unwrap() else {
+        panic!()
+    };
+    assert_eq!(skipped.fenced, 1);
+    assert!(skipped.changed.is_empty());
+    assert_eq!(db.snapshot().events_after(before).count(), 0);
+    assert_eq!(db.snapshot().cursor().unwrap(), before);
+    assert_eq!(db.snapshot().distilled_through(sid(1)).unwrap(), 0);
+    apply(
+        &db,
+        &mut chat,
+        event(Event::Finish(Outcome::Completed, Usage::default())),
+    );
+    assert!(matches!(
+        db.commit_memory(&propose("late"), 3),
+        Err(StoreError::Stale)
+    ));
+}
+
+#[test]
+fn a_fenced_rewrite_leaves_the_target_and_its_lineage_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let owner_item = save(&db, 1, add(Personal, "forgotten"));
+    save(
+        &db,
+        2,
+        OwnerEdit::Forget {
+            id: owner_item.id,
+            expected: Some(1),
+        },
+    );
+    // A retry of the original owner Add is a receipt read, not a new consent.
+    assert!(save(&db, 1, add(Personal, "forgotten")).forgotten);
+    let a = settled(&db, 1);
+    db.commit_memory(&round(&a, vec![source(Personal, "unchanged", vec![1])]), 1)
+        .unwrap();
+    let item = db
+        .snapshot()
+        .memories(None, None, 1)
+        .unwrap()
+        .memories
+        .remove(0);
+    let b = settled(&db, 2);
+    let revision = DistilledChange::Revise {
+        id: item.id,
+        expected: item.revision,
+        text: "forgotten".into(),
+        sources: vec![1],
+    };
+    let (_, Applied::Proposals(skipped)) = db.commit_memory(&round(&b, vec![revision]), 2).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(skipped.fenced, 1);
+    assert!(skipped.changed.is_empty());
+    assert_eq!(db.snapshot().memory(item.id).unwrap(), Some(item));
+    assert_eq!(db.snapshot().memories_from_session(sid(2)).count(), 0);
+    assert_eq!(
+        db.snapshot().distilled_through(sid(2)).unwrap(),
+        b.state.seq
+    );
+}

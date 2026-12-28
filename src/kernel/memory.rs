@@ -7,8 +7,8 @@ use mmdb::store::memory::{Applied, Mutation, OwnerEdit};
 use uuid::Uuid;
 
 pub use mmdb::store::memory::{
-    Distillation, DistilledChange, EventBatch, Memory, MemoryCursor, MemoryPage, Source,
-    MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
+    Distillation, DistilledChange, EventBatch, Memory, MemoryCursor, MemoryPage, ProposalResult,
+    Source, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
 };
 
 #[derive(Debug)]
@@ -188,7 +188,9 @@ impl Kernel {
             .await?
         {
             Applied::Item(item) => Ok(item),
-            Applied::Count(_) => Err(mmdb::StoreError::Corrupt("missing owner receipt").into()),
+            Applied::Count(_) | Applied::Proposals(_) => {
+                Err(mmdb::StoreError::Corrupt("missing owner receipt").into())
+            }
         }
     }
 
@@ -200,7 +202,9 @@ impl Kernel {
             .await?
         {
             Applied::Count(count) => Ok(count),
-            Applied::Item(_) => Err(mmdb::StoreError::Corrupt("missing clear count").into()),
+            Applied::Item(_) | Applied::Proposals(_) => {
+                Err(mmdb::StoreError::Corrupt("missing clear count").into())
+            }
         }
     }
 
@@ -215,10 +219,16 @@ impl Kernel {
 
     /// A stale watermark or revision rejects the entire batch. Reread the
     /// committed position before retrying, including after a lost ack.
-    pub async fn distill(&self, round: Distillation) -> Result<()> {
-        self.writer
+    pub async fn distill(&self, round: Distillation) -> Result<ProposalResult> {
+        match self
+            .writer
             .memory(Mutation::Distill(round), self.drivers.clock.now_ms())
-            .await
-            .map(drop)
+            .await?
+        {
+            Applied::Proposals(result) => Ok(result),
+            Applied::Item(_) | Applied::Count(_) => {
+                Err(mmdb::StoreError::Corrupt("missing distillation result").into())
+            }
+        }
     }
 }

@@ -3,7 +3,7 @@ use crate::kernel::memory::{Distillation, DistilledChange};
 use crate::llm::providers::mock::MockStreamEvent as Mock;
 use miumiu_core::alignment::{
     FactClass::{Knowledge, Personal},
-    Scope, Tier,
+    MemoryEvent, Scope, Tier, Why,
 };
 use tokio::time::{timeout, Duration};
 
@@ -113,12 +113,25 @@ async fn a_purge_confirms_the_current_facts_and_stale_distillation_cannot_revive
         .unwrap();
     let rows = through_turn(&mut kernel.watch(id, None), 1).await;
     let through = rows.last().unwrap().seq;
+    let rejected = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "declined".into())
+        .await
+        .unwrap();
+    kernel
+        .forget(Uuid::now_v7(), rejected.id, Some(1))
+        .await
+        .unwrap();
     let empty = kernel.purge(id, None).await.unwrap();
     let round = Distillation {
         session: id,
         from: 0,
         through,
         changes: vec![
+            DistilledChange::Add {
+                class: Personal,
+                text: "DECLINED".into(),
+                sources: vec![1],
+            },
             DistilledChange::Add {
                 class: Knowledge,
                 text: "derived".into(),
@@ -131,7 +144,9 @@ async fn a_purge_confirms_the_current_facts_and_stale_distillation_cannot_revive
             },
         ],
     };
-    kernel.distill(round.clone()).await.unwrap();
+    let result = kernel.distill(round.clone()).await.unwrap();
+    assert_eq!(result.fenced, 1);
+    assert_eq!(result.changed.len(), 2);
     assert_eq!(kernel.distilled_through(id).await.unwrap(), through);
     assert!(matches!(
         kernel.purge(id, Some(empty.digest)).await,
@@ -164,6 +179,19 @@ async fn a_purge_confirms_the_current_facts_and_stale_distillation_cannot_revive
     assert_eq!(page.previous, None);
     assert_eq!(page.hints.sessions, purged.visibility_epoch);
     assert_eq!(page.hints.memory, purged.visibility_epoch);
+    let batch = kernel.events_after(before.0).await.unwrap().remove(0);
+    assert_eq!(batch.cursor, purged.visibility_epoch);
+    assert_eq!(batch.events.len(), 2);
+    for event in batch.events {
+        assert!(result.changed.contains(&event.fact()));
+        assert!(matches!(
+            event,
+            MemoryEvent::Invalidated {
+                why: Why::SourcePurged,
+                ..
+            }
+        ));
+    }
     assert!(matches!(kernel.distill(round).await, Err(Error::NotFound)));
     assert!(matches!(kernel.memory(fact.id).await, Err(Error::NotFound)));
     assert!(kernel
@@ -266,7 +294,7 @@ async fn confirmation_pins_the_revision_and_exposes_only_scoped_owner_facts() {
     use miumiu_core::alignment::{
         CardScope,
         FactClass::{Feedback, Project},
-        MemoryEvent, OwnerTier, Why,
+        OwnerTier,
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");

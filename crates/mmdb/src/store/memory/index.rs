@@ -31,11 +31,7 @@ impl Storage {
             prefix[32..].copy_from_slice(digest(&[&[kind], token.as_bytes()].concat()).as_bytes());
             prefix
         };
-        let phrase = text
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase();
+        let phrase = normalized_statement(text);
         let mut terms = vec![term(1, &phrase)];
         let tokens = tokenize(text).into_iter().collect::<BTreeSet<_>>();
         terms.extend(tokens.iter().map(|word| term(0, word)));

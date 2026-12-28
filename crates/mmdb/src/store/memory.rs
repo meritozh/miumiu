@@ -94,15 +94,32 @@ pub struct Distillation {
 
 #[derive(Debug, Clone)]
 pub enum Mutation {
-    Owner { operation: Uuid, edit: OwnerEdit },
+    Owner {
+        operation: Uuid,
+        edit: OwnerEdit,
+    },
     ClearDistilled,
     Distill(Distillation),
+    /// A model proposal during the current turn. It cannot name a tier,
+    /// an existing fact, a different scope or a distillation watermark.
+    Remember {
+        source: Source,
+        class: FactClass,
+        text: String,
+    },
 }
 
 #[derive(Debug)]
 pub enum Applied {
     Item(Memory),
     Count(usize),
+    Proposals(ProposalResult),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProposalResult {
+    pub changed: Vec<Uuid>,
+    pub fenced: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -117,6 +134,23 @@ pub struct MemoryCursor {
 pub struct MemoryPage {
     pub memories: Vec<Memory>,
     pub next: Option<MemoryCursor>,
+}
+
+fn normalized_statement(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+impl Storage {
+    fn fence_key(&self, text: &str) -> Vec<u8> {
+        let digest = blake3::keyed_hash(
+            &self.identity.digest_key,
+            normalized_statement(text).as_bytes(),
+        );
+        [b"fence/".as_slice(), digest.as_bytes()].concat()
+    }
 }
 
 fn watermark_key(id: SessionId) -> Vec<u8> {
@@ -254,6 +288,7 @@ impl Store {
         let cursor = spaces.reserve_cursor(&mut tx)?;
         let mut write = Writer {
             events: Vec::new(),
+            fenced: 0,
             storage,
             cursor,
             now_ms,
@@ -288,7 +323,19 @@ impl Store {
             }
             Mutation::Distill(round) => {
                 write.distill(&mut tx, round)?;
-                Applied::Count(round.changes.len())
+                write.proposals()
+            }
+            Mutation::Remember {
+                source,
+                class,
+                text,
+            } => {
+                write.remember(&mut tx, *source, *class, text)?;
+                // A skipped model proposal has no watermark to advance.
+                if write.fenced != 0 {
+                    return Ok((None, write.proposals()));
+                }
+                write.proposals()
             }
         };
         spaces.append_events(&mut tx, cursor, &write.events)?;
@@ -299,6 +346,7 @@ impl Store {
 }
 
 struct Writer<'a> {
+    fenced: usize,
     events: Vec<MemoryEvent>,
     storage: &'a Storage,
     cursor: CommitCursor,
@@ -306,6 +354,13 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    fn proposals(&self) -> Applied {
+        Applied::Proposals(ProposalResult {
+            changed: self.events.iter().map(MemoryEvent::fact).collect(),
+            fenced: self.fenced,
+        })
+    }
+
     fn current(&self, tx: &Tx<'_>, id: Uuid, expected: Option<u64>) -> Result<Fact> {
         let fact: Fact =
             get(tx, &self.storage.spaces.facts, id.as_bytes())?.ok_or(StoreError::Gone)?;
@@ -326,6 +381,8 @@ impl Writer<'_> {
                 if !scope.valid_for(*class) {
                     return Err(StoreError::Invalid("invalid memory scope"));
                 }
+                let text = statement(text)?;
+                tx.remove(&self.storage.spaces.meta, self.storage.fence_key(&text));
                 self.save(
                     tx,
                     Target::Add(*class, scope.clone()),
@@ -339,7 +396,7 @@ impl Writer<'_> {
                 self.save(
                     tx,
                     Target::Revise(fact),
-                    text,
+                    statement(text)?,
                     vec![],
                     Provenance::OwnerEdit,
                 )
@@ -413,11 +470,7 @@ impl Writer<'_> {
                 class,
                 text,
                 sources,
-            } => {
-                let scope = Scope::for_source(*class, project)
-                    .ok_or(StoreError::Invalid("project memory requires a project"))?;
-                (Target::Add(*class, scope), text, sources)
-            }
+            } => (Target::proposed(*class, project)?, text, sources),
             DistilledChange::Revise {
                 id,
                 expected,
@@ -431,7 +484,7 @@ impl Writer<'_> {
         };
         let (sources, provenance) =
             self.citations(tx, round, spec.visible_from, target.class(), seqs)?;
-        self.save(tx, target, text, sources, provenance).map(drop)
+        self.propose(tx, target, text, sources, provenance)
     }
 
     fn citations(
@@ -476,15 +529,71 @@ impl Writer<'_> {
         Ok((sources, Provenance::Distilled { includes_tool }))
     }
 
-    fn save(
+    fn remember(
+        &mut self,
+        tx: &mut Tx<'_>,
+        source: Source,
+        class: FactClass,
+        text: &str,
+    ) -> Result<()> {
+        let spaces = &self.storage.spaces;
+        let session = spaces
+            .session(tx, source.session)?
+            .ok_or(StoreError::Gone)?;
+        let spec = &session.head.spec;
+        if source.seq < spec.visible_from || source.seq > session.state.seq || source.seq == 0 {
+            return Err(StoreError::Invalid("invisible memory source"));
+        }
+        let input: Record = get(tx, &spaces.log, numbered(source.session, source.seq))?
+            .ok_or(StoreError::Corrupt("missing memory input"))?;
+        if input.turn != session.state.last_turn
+            || !matches!(
+                input.entry,
+                Entry::Input {
+                    author: Author::Owner,
+                    ..
+                }
+            )
+        {
+            return Err(StoreError::Invalid(
+                "remember requires the current Owner input",
+            ));
+        }
+        let turn: TurnRecord = get(tx, &spaces.turns, numbered(source.session, input.turn))?
+            .ok_or(StoreError::Corrupt("missing memory turn"))?;
+        if turn.state != TurnState::Running {
+            return Err(StoreError::Stale);
+        }
+        let target = Target::proposed(class, spec.project.as_deref())?;
+        self.propose(tx, target, text, vec![source], Provenance::Remember)
+    }
+
+    /// An automated rewrite must not bypass the same fence as an add.
+    /// Skipping the change still lets the rest of a round commit.
+    fn propose(
         &mut self,
         tx: &mut Tx<'_>,
         target: Target,
         text: &str,
         sources: Vec<Source>,
         provenance: Provenance,
-    ) -> Result<Memory> {
+    ) -> Result<()> {
         let text = statement(text)?;
+        if tx.contains_key(&self.storage.spaces.meta, self.storage.fence_key(&text))? {
+            self.fenced += 1;
+            return Ok(());
+        }
+        self.save(tx, target, text, sources, provenance).map(drop)
+    }
+
+    fn save(
+        &mut self,
+        tx: &mut Tx<'_>,
+        target: Target,
+        text: String,
+        sources: Vec<Source>,
+        provenance: Provenance,
+    ) -> Result<Memory> {
         let tier = assign_tier(provenance);
         let mut fact = match target {
             Target::Add(class, scope) => Fact::new(class, scope, tier),
@@ -524,6 +633,13 @@ impl Writer<'_> {
 
     fn forget(&mut self, tx: &mut Tx<'_>, mut fact: Fact, why: Why) -> Result<Memory> {
         self.storage.unindex(tx, &fact);
+        if why == Why::OwnerForgot {
+            tx.insert(
+                &self.storage.spaces.meta,
+                self.storage.fence_key(&fact.item.text),
+                [],
+            );
+        }
         fact.item.forgotten = true;
         self.events.push(MemoryEvent::Invalidated {
             fact: fact.item.id,
@@ -565,6 +681,12 @@ enum Target {
 }
 
 impl Target {
+    fn proposed(class: FactClass, project: Option<&str>) -> Result<Self> {
+        let scope = Scope::for_source(class, project)
+            .ok_or(StoreError::Invalid("project memory requires a project"))?;
+        Ok(Self::Add(class, scope))
+    }
+
     fn class(&self) -> FactClass {
         match self {
             Self::Add(class, _) => *class,
