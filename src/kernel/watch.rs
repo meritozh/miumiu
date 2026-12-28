@@ -170,12 +170,22 @@ pub struct Inbox {
 
 impl Inbox {
     pub async fn next(&mut self) -> Result<InboxPage> {
+        self.read(false).await
+    }
+
+    /// Refresh a subscriber after a process-local invalidation even if
+    /// the durable frontier is unchanged. Never mint a store cursor.
+    pub async fn current(&mut self) -> Result<InboxPage> {
+        self.read(true).await
+    }
+
+    async fn read(&mut self, current: bool) -> Result<InboxPage> {
         loop {
             let frontier = *self.published.borrow_and_update();
             let after = self.after;
             let update = self
                 .reader
-                .read(move |view| inbox(view, frontier, after))
+                .read(move |view| inbox(view, frontier, after, current))
                 .await?;
             self.reader.supervisor.running()?;
             if let Some(page) = update {
@@ -194,6 +204,7 @@ fn inbox(
     view: &ReadView,
     frontier: CommitCursor,
     after: Option<CommitCursor>,
+    current: bool,
 ) -> Result<Option<InboxPage>> {
     if view.cursor()? > frontier {
         return Ok(None);
@@ -202,12 +213,12 @@ fn inbox(
     // cursors that were synced with the underlying facts.
     let hints = view.change_hints()?;
     let cursor = hints.cursor();
-    if after == Some(cursor) {
+    if !current && after == Some(cursor) {
         return Ok(None);
     }
     let floor = view.visibility_epoch()?;
     let previous =
-        after.filter(|from| *from >= floor && *from < cursor && cursor.0 - from.0 <= MAX_REPLAY);
+        after.filter(|from| *from >= floor && *from <= cursor && cursor.0 - from.0 <= MAX_REPLAY);
     let mut gates = Vec::new();
     for gate in view.gates() {
         let (id, row) = gate?;

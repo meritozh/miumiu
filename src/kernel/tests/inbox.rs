@@ -457,6 +457,11 @@ async fn settings_and_sessions_coalesce_without_losing_resumable_cursors() {
     let empty = inbox.next().await.unwrap();
     assert_eq!(empty.previous, None);
     assert_eq!(empty.cursor, CommitCursor(0));
+    let refresh = inbox.current().await.unwrap();
+    assert_eq!(refresh.previous, Some(empty.cursor));
+    assert_eq!(refresh.cursor, empty.cursor);
+    assert_eq!(refresh.hints, empty.hints);
+    assert!(refresh.gates.is_empty());
     assert!(matches!(
         kernel.setting(SettingKey::Project(String::new())).await,
         Err(Error::Rejected(Rejection::InvalidInput))
