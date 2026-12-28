@@ -2,12 +2,12 @@
 // language the app shows (call these where the text is shown).
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
-import type { MemoryClass, MemoryOrigin, MemorySourceView } from "./types";
+import type { MemoryClass, MemoryTier, MemorySourceView } from "./types";
 
 export const memoryClassLabel = (memoryClass: MemoryClass): string =>
   t(`memories.class.${memoryClass}`);
 
-export const memoryOriginLabel = (origin: MemoryOrigin): string => t(`memories.origin.${origin}`);
+export const memoryTierLabel = (tier: MemoryTier): string => t(`memories.tier.${tier}`);
 
 /** What is left of the record a memory came from. */
 export function memorySourceText(source: MemorySourceView): string {

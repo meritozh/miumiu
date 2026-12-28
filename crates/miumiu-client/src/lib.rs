@@ -14,6 +14,6 @@ pub use session::*;
 pub use settings::*;
 pub use wire::*;
 
-pub const API_VERSION: u32 = 3;
+pub const API_VERSION: u32 = 4;
 pub const API_VERSION_HEADER: &str = "x-miumiu-api-version";
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

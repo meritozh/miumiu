@@ -175,16 +175,15 @@ export interface EnrichedTurn {
   artifacts: ArtifactRef[];
 }
 
-export type MemoryClass = "personal" | "knowledge";
-
-/** Who wrote a memory's latest revision: distilled from chats, or written by the owner. */
-export type MemoryOrigin = "distilled" | "owner";
+export type MemoryClass = "personal" | "feedback" | "project" | "knowledge";
+export type MemoryTier = "observed" | "inferred" | "owner_stated" | "owner_confirmed";
 
 export interface MemoryView {
   id: string;
   revision: number;
   class: MemoryClass;
-  origin: MemoryOrigin;
+  tier: MemoryTier;
+  scope: "Global" | { Project: string };
   text: string;
   revisedAtMs: number;
   sources: { session: string; seq: number }[];

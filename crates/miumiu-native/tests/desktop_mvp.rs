@@ -110,7 +110,7 @@ impl Peer {
             "chatRoute":route,"providers":[],"dataRoot":root
         });
         let memory = vec![json!({
-            "id":RECEIPT,"class":"personal","origin":"owner","revision":7,
+            "id":RECEIPT,"class":"personal","tier":"owner_stated","scope":"Global","revision":7,
             "text":"Paris","forgotten":false,"sources":[],"revisedAtMs":1000
         })];
         Self {
@@ -260,7 +260,7 @@ async fn gate(State(peer): State<Shared>, Id(id): Id<String>, Json(body): Json<V
 async fn setup_status(State(peer): State<Shared>) -> Json<Value> {
     let p = peer.lock().unwrap();
     Json(json!({
-        "apiVersion": 3,
+        "apiVersion": miumiu_client::API_VERSION,
         "dataRoot": p.bootstrap["dataRoot"],
         "needsSetup": p.setup,
         "setupProviders": [{

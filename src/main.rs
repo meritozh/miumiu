@@ -12,7 +12,7 @@ use miumiu::transport::cli::{
 };
 use miumiu_client::{
     Answer, Client, Evidence, Forget, ForkRequest, GateCommand, HistoryQuery, Memory, MemoryClass,
-    MemoryQuery, Mode, Open, Origin, Remember, Resolution, Revise,
+    MemoryQuery, Mode, Open, Remember, Resolution, Revise, Scope, Tier,
 };
 use miumiu_core::permission::InteractionMode;
 use plugin_config::RuntimePaths;
@@ -222,6 +222,7 @@ async fn run_memory(client: &Client, subcommand: MemoryCommands) -> Result<()> {
         MemoryCommands::Add { class, text } => {
             let request = Remember {
                 class: class.into(),
+                scope: Scope::Global,
                 text,
                 operation: Uuid::new_v4(),
             };
@@ -276,6 +277,7 @@ async fn list_memories(client: &Client, class: Option<MemoryClass>, json: bool) 
     use miumiu_client::DistillationState;
     use serde::ser::{SerializeSeq, Serializer};
     let mut query = MemoryQuery {
+        review: false,
         class,
         after: None,
         limit: Some(100),
@@ -343,13 +345,24 @@ fn print_memory(memory: &Memory) {
     let class = match memory.class {
         MemoryClass::Personal => "personal",
         MemoryClass::Knowledge => "knowledge",
+        MemoryClass::Feedback => "feedback",
+        MemoryClass::Project => "project",
     };
-    let origin = match memory.origin {
-        Origin::Owner => "yours",
-        Origin::Distilled => "distilled",
+    let tier = match memory.tier {
+        Tier::OwnerStated => "owner_stated",
+        Tier::OwnerConfirmed => "owner_confirmed",
+        Tier::Observed => "observed",
+        Tier::Inferred => "inferred",
+    };
+    let scope = match &memory.scope {
+        Scope::Global => "global".to_owned(),
+        Scope::Project(id) => format!(
+            "project {}",
+            terminal_safe_bounded(id, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)
+        ),
     };
     println!(
-        "{}@{} [{class}, {origin}] {}",
+        "{}@{} [{class}, {tier}, {scope}] {}",
         memory.id,
         memory.revision,
         terminal_safe_bounded(&memory.text, MAX_MEMORY_TERMINAL_EXCERPT_CHARS)

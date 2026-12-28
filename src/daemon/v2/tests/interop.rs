@@ -292,6 +292,7 @@ async fn memory_operations_publish_inbox_hints_and_preserve_revision_conflicts()
     let add = wire::Remember {
         operation: Uuid::new_v4(),
         class: MemoryClass::Personal,
+        scope: wire::Scope::Global,
         text: "short answers".into(),
     };
     let first = a.remember(&add).await.unwrap();
@@ -303,6 +304,7 @@ async fn memory_operations_publish_inbox_hints_and_preserve_revision_conflicts()
         .remember(&wire::Remember {
             operation: Uuid::new_v4(),
             class: MemoryClass::Knowledge,
+            scope: wire::Scope::Global,
             text: "fixture".into(),
         })
         .await
@@ -480,5 +482,110 @@ async fn mode_reply_and_latest_fork_use_committed_state_even_during_a_gate() {
     assert_eq!(branch.mode, mode);
     assert_eq!(through_end(&mut b.watch(fork, None)).await, prefix);
     a.stop(id).await.unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn review_confirms_the_displayed_revision_and_forget_fences_new_proposals() {
+    let proposal = |statement: &str| {
+        vec![Mock::tool_call(
+            "proposal",
+            "remember",
+            json!({"statement":statement,"class":"feedback"}),
+        )]
+    };
+    let server = Server::start([
+        proposal("prefer samples"),
+        vec![Mock::text("done")],
+        proposal("prefer examples"),
+        vec![Mock::text("done")],
+    ])
+    .await;
+    let (a, b) = (&server.a, &server.b);
+    let review = wire::MemoryQuery {
+        review: true,
+        ..Default::default()
+    };
+    let id = a.open(&wire::Open::default()).await.unwrap();
+    a.input(id, &input("remember my preference")).await.unwrap();
+    through_end(&mut a.watch(id, None)).await;
+    let page = b.memories(&review).await.unwrap();
+    assert_eq!(page.memories.len(), 1);
+    let item = &page.memories[0];
+    assert_eq!(item.class, wire::MemoryClass::Feedback);
+    assert_eq!(item.tier, wire::Tier::Inferred);
+    let confirm = wire::ConfirmMemory {
+        operation: Uuid::new_v4(),
+        expected_revision: item.revision,
+        text: Some("prefer examples".into()),
+    };
+    let saved = a.confirm_memory(item.id, &confirm).await.unwrap();
+    assert_eq!(saved.tier, wire::Tier::OwnerConfirmed);
+    assert_eq!(saved.text, "prefer examples");
+    assert_eq!(saved.sources.len(), 1);
+    assert_eq!(
+        b.confirm_memory(item.id, &confirm).await.unwrap().revision,
+        saved.revision
+    );
+    conflict(
+        b.confirm_memory(
+            item.id,
+            &wire::ConfirmMemory {
+                operation: Uuid::new_v4(),
+                text: None,
+                ..confirm
+            },
+        )
+        .await,
+        Some(saved.revision),
+    );
+    assert!(b.memories(&review).await.unwrap().memories.is_empty());
+    b.forget(
+        saved.id,
+        &wire::Forget {
+            operation: Uuid::new_v4(),
+            expected_revision: saved.revision,
+        },
+    )
+    .await
+    .unwrap();
+    let other = a.open(&wire::Open::default()).await.unwrap();
+    a.input(other, &input("remember my preference"))
+        .await
+        .unwrap();
+    through_end(&mut a.watch(other, None)).await;
+    assert!(a
+        .memories(&wire::MemoryQuery::default())
+        .await
+        .unwrap()
+        .memories
+        .is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn project_memories_require_scope_and_stay_out_of_review_when_owner_written() {
+    let server = Server::start([]).await;
+    let mut add = wire::Remember {
+        operation: Uuid::new_v4(),
+        class: wire::MemoryClass::Project,
+        scope: wire::Scope::Global,
+        text: "Use Markdown".into(),
+    };
+    assert!(matches!(
+        server.a.remember(&add).await,
+        Err(wire::Error::Http { status: 400, .. })
+    ));
+    add.scope = wire::Scope::Project("notes".into());
+    let saved = server.a.remember(&add).await.unwrap();
+    assert_eq!(saved.scope, add.scope);
+    assert_eq!(saved.class, add.class);
+    assert_eq!(saved.tier, wire::Tier::OwnerStated);
+    let query = wire::MemoryQuery {
+        class: Some(add.class),
+        review: true,
+        ..Default::default()
+    };
+    assert!(server.b.memories(&query).await.unwrap().memories.is_empty());
     server.shutdown().await;
 }

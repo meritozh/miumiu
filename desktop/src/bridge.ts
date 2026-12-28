@@ -89,7 +89,7 @@ export const bridge = {
   purgePreview: (id: string) => decode<SessionPurgePreview>(api.previewPurge(id)),
   purgeSession: (id: string, digest: string) => api.purgeSession(id, digest),
 
-  listMemories: (after: string | null) => decode<MemoryPage>(api.listMemories(JSON.stringify({ limit: 100, after }))),
+  listMemories: (after: string | null, review = false) => decode<MemoryPage>(api.listMemories(JSON.stringify({ limit: 100, after, review }))),
   async memory(id: string): Promise<MemoryDetail> {
     const { memory, evidence } = await decode<{
       memory: MemoryView;
@@ -106,8 +106,10 @@ export const bridge = {
       }),
     };
   },
-  addMemory: (kind: MemoryClass, text: string) =>
-    api.remember(JSON.stringify({ operation: crypto.randomUUID(), class: kind, text })),
+  addMemory: (kind: MemoryClass, text: string, scope: MemoryView["scope"]) =>
+    api.remember(JSON.stringify({ operation: crypto.randomUUID(), class: kind, text, scope })),
+  confirmMemory: (id: string, expectedRevision: number, text?: string) =>
+    api.confirmMemory(id, JSON.stringify({ operation: crypto.randomUUID(), expectedRevision, text })),
   editMemory: (id: string, text: string, expectedRevision: number) =>
     api.reviseMemory(id, JSON.stringify({ operation: crypto.randomUUID(), text, expectedRevision })),
   forgetMemory: (id: string, expectedRevision: number) =>

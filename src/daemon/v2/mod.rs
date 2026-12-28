@@ -1,4 +1,4 @@
-//! API 3. Router construction is separate from the listener and lifecycle.
+//! API 4. Router construction is separate from the listener and lifecycle.
 //! Only the setup router is valid before acquiring the kernel lease.
 mod control;
 mod input;

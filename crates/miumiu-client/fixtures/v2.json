@@ -1,7 +1,32 @@
 {
-  "apiVersion": 3,
+  "apiVersion": 4,
+  "memoryReview": {
+    "class": null, "review": true, "after": null, "limit": 10
+  },
+  "memoryPage": {
+    "distillation": "active",
+    "next": null,
+    "memories": [
+      {
+        "id": "00000000-0000-4000-8000-000000000011",
+        "class": "project", "scope": { "Project": "notes" }, "tier": "inferred",
+        "revision": 2, "text": "Use Markdown", "forgotten": false, "revisedAtMs": 200,
+        "sources": [{ "session": "00000000-0000-4000-8000-000000000001", "seq": 1 }]
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000012",
+        "class": "feedback", "scope": "Global", "tier": "observed",
+        "revision": 1, "text": "Prefer examples", "forgotten": false, "revisedAtMs": 100,
+        "sources": [{ "session": "00000000-0000-4000-8000-000000000001", "seq": 1 }]
+      }
+    ]
+  },
+  "confirmMemory": {
+    "operation": "00000000-0000-4000-8000-000000000013",
+    "expectedRevision": 2, "text": "Use plain Markdown"
+  },
   "bootstrap": {
-    "apiVersion": 3,
+    "apiVersion": 4,
     "dataRoot": "/data",
     "workspaceRoot": "/workspace",
     "processId": 123,

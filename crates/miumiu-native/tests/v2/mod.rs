@@ -184,7 +184,7 @@ fn layout_and_memory_edits_preserve_the_displayed_revisions() {
             })
         );
         Json(json!({
-            "id":id, "class":"personal", "revision":8, "origin":"owner",
+            "id":id, "class":"personal", "revision":8, "tier":"owner_stated","scope":"Global",
             "text":body["text"], "forgotten":false, "revisedAtMs":100, "sources":[]
         }))
     }
@@ -231,3 +231,33 @@ fn layout_and_memory_edits_preserve_the_displayed_revisions() {
 }
 
 mod watch;
+
+#[test]
+fn review_and_confirm_share_the_wire_fixture() {
+    let routes = Router::new()
+        .route("/v2/memory", get(|Query(q): Query<miumiu_client::MemoryQuery>| async move {
+            assert!(q.review);
+            Json(fixture()["memoryPage"].clone())
+        }))
+        .route("/v2/memory/{id}/confirm", post(|Path(id): Path<String>, Json(body): Json<Value>| async move {
+            let mut item = fixture()["memoryPage"]["memories"][0].clone();
+            assert_eq!(item["id"], id);
+            assert_eq!(body, fixture()["confirmMemory"]);
+            item["tier"] = json!("owner_confirmed");
+            item["revision"] = json!(3);
+            item["text"] = body["text"].clone();
+            Json(item)
+        }));
+    exercise(
+        routes,
+        r#"
+        const page = JSON.parse(await api.listMemories(JSON.stringify({review: true})));
+        const first = page.memories[0];
+        const saved = JSON.parse(await api.confirmMemory(first.id, JSON.stringify(fixture.confirmMemory)));
+        result.set([first.scope.Project, first.tier, saved.tier, saved.text].join(" "));
+    "#,
+        |app| {
+            app.wait_for("notes inferred owner_confirmed Use plain Markdown").unwrap();
+        },
+    );
+}

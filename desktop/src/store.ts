@@ -801,8 +801,11 @@ async function changeMemory(change: () => Promise<unknown>): Promise<boolean> {
   return true;
 }
 
-export const addMemory = (memoryClass: MemoryClass, text: string) =>
-  changeMemory(() => bridge.addMemory(memoryClass, text.trim()));
+export const addMemory = (memoryClass: MemoryClass, text: string, scope: MemoryView["scope"]) =>
+  changeMemory(() => bridge.addMemory(memoryClass, text.trim(), scope));
+
+export const confirmMemory = (memory: MemoryView, text?: string) =>
+  changeMemory(() => bridge.confirmMemory(memory.id, memory.revision, text?.trim()));
 
 export const editMemory = (memory: MemoryView, text: string) =>
   changeMemory(() => bridge.editMemory(memory.id, text.trim(), memory.revision));

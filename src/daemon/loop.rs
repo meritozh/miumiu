@@ -82,7 +82,7 @@ async fn serve_kernel(
     loop {
         tokio::select! {
             result = &mut serving => {
-                result.context("serving API 3")?;
+                result.context("serving API 4")?;
                 anyhow::ensure!(!app.kernel().is_stopped(), crate::kernel::Error::Stopped);
                 return Ok(());
             }

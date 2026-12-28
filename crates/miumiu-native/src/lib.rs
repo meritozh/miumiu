@@ -50,13 +50,13 @@ pub fn native(registry: &mut Registry) {
 }
 
 /// Native daemon & desktop helpers exposed to MiuMiu TSX (`import { MiuMiuNative } from "miumiu/native"`).
-/// API 3 command results are JSON strings. HTTP rejections expose status and revision.
+/// API 4 command results are JSON strings. HTTP rejections expose status and revision.
 #[module]
 pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
-    /// Connect to API 3 and read ControlStatus, including onboarding choices.
+    /// Connect to API 4 and read ControlStatus, including onboarding choices.
     pub fn setup_status() -> Later<String> {
         v2::command(async { v2::client().await?.setup_status().await })
     }
@@ -213,6 +213,13 @@ impl MiuMiuNative {
     pub fn remember(request_json: String) -> Later<String> {
         v2::request(request_json, |client, body| async move {
             client.remember(&body).await
+        })
+    }
+
+    /// Confirm the displayed proposal, optionally replacing its text.
+    pub fn confirm_memory(memory_id: String, request_json: String) -> Later<String> {
+        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+            client.confirm_memory(id, &body).await
         })
     }
 

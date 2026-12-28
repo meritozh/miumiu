@@ -272,20 +272,28 @@ project:
 
 memories:
   title: "Memories"
-  subtitle: "Distilled from your chats or written by you. Personal memories come along in every conversation; knowledge memories when they are relevant."
+  subtitle: "Check suggested memories before confirming them. Project memories apply only to their project."
   distillation:
     disabled: "Distillation is off (memory.distill.enabled is false), so no new memories are added from chats."
     unrouted: "Distillation is not running: no model route is trusted with conversation content. Route memory or general to your chat provider, or list the provider in llm.memoryInference.trustedProviders."
-  forgotten: "Distilled memories forgotten: %{count}."
+  forgotten: "Suggestions cleared: %{count}."
   loading: "Loading memories…"
   section: "%{label} (%{count})"
   class:
     personal: "Personal"
     knowledge: "Knowledge"
-  origin:
-    distilled: "Distilled"
-    owner: "Hand-written"
+    feedback: "Feedback"
+    project: "Project"
+  review: "Review"
+  tier:
+    observed: "Observed"
+    inferred: "Inferred"
+    owner_stated: "Hand-written"
+    owner_confirmed: "Confirmed"
   empty:
+    review: "Nothing to review."
+    feedback: "No feedback yet."
+    project: "No project memories yet."
     personal: "No personal memories yet."
     knowledge: "No knowledge memories yet."
   add:
@@ -293,7 +301,9 @@ memories:
     placeholder: "e.g. I'm allergic to peanuts"
     button: "Add"
   row:
-    meta: "%{origin} · %{time}"
+    confirm: "Confirm"
+    editConfirm: "Edit and confirm"
+    project: "Project: %{id}"
     sources: "Sources"
     hideSources: "Hide sources"
     latest: "This memory changed while you were editing. The latest text is “%{text}”. Cancel to reopen it."
@@ -304,10 +314,10 @@ memories:
     noExcerpt: "(The original is too long to excerpt.)"
     expired: "Original expired"
   clear:
-    title: "Clear all distilled memories"
-    body: "Forgets every memory distilled from your chats; the ones you wrote or edited stay."
-    button: "Clear all distilled memories"
-    confirm: "Forget all distilled memories? Hand-written ones stay."
+    title: "Clear suggestions"
+    body: "Removes all pending suggestions. Memories you wrote or confirmed stay. Cleared suggestions may appear again."
+    button: "Clear suggestions"
+    confirm: "Clear all suggestions? Confirmed and hand-written memories stay."
 
 purge:
   revision: "%{id} · Revision %{revision}"

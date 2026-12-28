@@ -1,9 +1,11 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { formatMemoryTime, memoryClassLabel, memoryOriginLabel, memorySourceText } from "../memoryLabels";
+import { formatMemoryTime, memoryClassLabel, memoryTierLabel, memorySourceText } from "../memoryLabels";
 import {
+  activeProject,
   addMemory,
+  confirmMemory,
   clearDistilledMemories,
   editMemory,
   forgetMemory,
@@ -18,7 +20,7 @@ import {
 import type { MemoryClass, MemorySourceView, MemoryView } from "../types";
 import { Button, INPUT_CLASS, PillOption } from "./ui";
 
-const CLASSES: MemoryClass[] = ["personal", "knowledge"];
+const CLASSES: MemoryClass[] = ["personal", "feedback", "project", "knowledge"];
 const ROW_ACTION = "rounded-md px-2 py-0.5 hover:bg-secondary";
 const ROW_ACTION_TEXT = "text-[12px] text-muted-foreground";
 
@@ -50,6 +52,8 @@ function MemorySources(props: { memoryId: string; sources: MemorySourceView[] })
   );
 }
 
+const pending = (m: MemoryView) => m.tier === "observed" || m.tier === "inferred";
+
 function MemoryRow(props: { memory: MemoryView }) {
   // An inbox hint may replace the row while the owner is typing.
   const editBase = signal<MemoryView | null>(null);
@@ -65,7 +69,10 @@ function MemoryRow(props: { memory: MemoryView }) {
     const text = draft().trim();
     const base = editBase();
     if (!text || !base) return;
-    if (text === base.text || (await editMemory(base, text))) editBase.set(null);
+    const saved = pending(base)
+      ? await confirmMemory(base, text)
+      : text === base.text || await editMemory(base, text);
+    if (saved) editBase.set(null);
   };
   const toggleSources = async () => {
     if (sources()) {
@@ -93,13 +100,19 @@ function MemoryRow(props: { memory: MemoryView }) {
       <If when={editBase() !== null && editBase()?.revision !== props.memory.revision}>
         <Text class="text-[12px] text-muted-foreground">{t("memories.row.latest", { text: props.memory.text })}</Text>
       </If>
-      <View class="flex-row items-center justify-between">
-        <Text class="text-[11px] text-muted-foreground">
-          {t("memories.row.meta", {
-            origin: memoryOriginLabel(props.memory.origin),
-            time: formatMemoryTime(props.memory.revisedAtMs),
-          })}
+      <View class="flex-row items-center gap-2">
+        <View class="rounded-md bg-secondary px-2 py-0.5">
+          <Text class="text-[11px] font-medium text-foreground">{memoryTierLabel(props.memory.tier)}</Text>
+        </View>
+        <Text class="text-[11px] text-muted-foreground">{memoryClassLabel(props.memory.class)}</Text>
+        <Text class="text-[11px] text-muted-foreground">{formatMemoryTime(props.memory.revisedAtMs)}</Text>
+      </View>
+      <If when={props.memory.scope !== "Global"}>
+        <Text class="text-[12px] text-muted-foreground">
+          {t("memories.row.project", { id: props.memory.scope === "Global" ? "" : props.memory.scope.Project })}
         </Text>
+      </If>
+      <View class="flex-row justify-end">
         <If
           when={editBase() !== null}
           else={
@@ -111,9 +124,18 @@ function MemoryRow(props: { memory: MemoryView }) {
                 textClass={ROW_ACTION_TEXT}
                 onPress={() => void toggleSources()}
               />
+              <If when={pending(props.memory)}>
+                <Button
+                  testID={`memory-confirm-btn-${id()}`}
+                  label={t("memories.row.confirm")}
+                  class="rounded-md bg-primary px-2 py-0.5"
+                  textClass="text-[12px] font-medium text-white"
+                  onPress={() => void confirmMemory(props.memory)}
+                />
+              </If>
               <Button
                 testID={`memory-edit-btn-${id()}`}
-                label={t("memories.row.edit")}
+                label={pending(props.memory) ? t("memories.row.editConfirm") : t("memories.row.edit")}
                 class={ROW_ACTION}
                 textClass={ROW_ACTION_TEXT}
                 onPress={startEdit}
@@ -138,7 +160,7 @@ function MemoryRow(props: { memory: MemoryView }) {
             />
             <Button
               testID={`memory-save-btn-${id()}`}
-              label={t("common.save")}
+              label={pending(props.memory) ? t("memories.row.confirm") : t("common.save")}
               class="rounded-md bg-primary px-2.5 py-0.5"
               textClass="text-[12px] font-medium text-white"
               onPress={() => void saveEdit()}
@@ -153,12 +175,14 @@ function MemoryRow(props: { memory: MemoryView }) {
   );
 }
 
-function MemorySection(props: { memoryClass: MemoryClass }) {
-  const items = () => memoryList().filter((m) => m.class === props.memoryClass);
+function MemorySection(props: { memoryClass: MemoryClass | "review" }) {
+  const items = () => props.memoryClass === "review"
+    ? memoryList().filter(pending).sort((a, b) => b.revisedAtMs - a.revisedAtMs)
+    : memoryList().filter((m) => !pending(m) && m.class === props.memoryClass);
   return (
     <View testID={`memory-section-${props.memoryClass}`} class="rounded-2xl border border-border bg-card p-4 gap-3">
       <Text class="text-[14px] font-semibold text-foreground">
-        {t("memories.section", { label: memoryClassLabel(props.memoryClass), count: items().length })}
+        {t("memories.section", { label: props.memoryClass === "review" ? t("memories.review") : memoryClassLabel(props.memoryClass), count: items().length })}
       </Text>
       <If
         when={items().length > 0}
@@ -176,7 +200,7 @@ function MemorySection(props: { memoryClass: MemoryClass }) {
   );
 }
 
-/** The owner's personal and knowledge memories, distilled or hand-written. */
+/** Proposals stay in Review until the owner confirms or forgets them. */
 export function MemoriesView(props: { showChat: () => void }) {
   const newClass = signal<MemoryClass>("personal");
   const newText = signal("");
@@ -187,7 +211,10 @@ export function MemoriesView(props: { showChat: () => void }) {
   const handleAdd = async () => {
     const text = newText().trim();
     if (!text) return;
-    if (await addMemory(newClass(), text)) newText.set("");
+    const project = activeProject();
+    if (newClass() === "project" && !project) return;
+    const scope = newClass() === "project" && project ? { Project: project.id } : "Global";
+    if (await addMemory(newClass(), text, scope)) newText.set("");
   };
   const handleClear = async () => {
     confirmingClear.set(false);
@@ -237,7 +264,7 @@ export function MemoriesView(props: { showChat: () => void }) {
         <View class="rounded-2xl border border-border bg-card p-4 gap-3">
           <Text class="text-[14px] font-semibold text-foreground">{t("memories.add.title")}</Text>
           <View class="flex-row items-center gap-1.5">
-            <Each of={CLASSES} key={(c) => c}>
+            <Each of={CLASSES.filter(c => c !== "project" || activeProject() !== null)} key={(c) => c}>
               {(c) => (
                 <PillOption
                   testID={`memory-add-class-${c()}`}
@@ -248,6 +275,9 @@ export function MemoriesView(props: { showChat: () => void }) {
               )}
             </Each>
           </View>
+          <If when={newClass() === "project"}>
+            <Text class="text-[12px] text-muted-foreground">{t("memories.row.project", { id: activeProject()?.name ?? "" })}</Text>
+          </If>
           <Input
             testID="memory-add-input"
             multiline={true}
@@ -271,8 +301,10 @@ export function MemoriesView(props: { showChat: () => void }) {
           <Text class="text-[12px] text-muted-foreground">{t("memories.loading")}</Text>
         </If>
 
-        <MemorySection memoryClass="personal" />
-        <MemorySection memoryClass="knowledge" />
+        <MemorySection memoryClass="review" />
+        <Each of={CLASSES} key={(c) => c}>
+          {(c) => <MemorySection memoryClass={c()} />}
+        </Each>
 
         <View class="rounded-2xl border border-border bg-card p-4 gap-3 mb-4">
           <Text class="text-[14px] font-semibold text-foreground">{t("memories.clear.title")}</Text>

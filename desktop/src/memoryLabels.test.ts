@@ -3,7 +3,7 @@ import { expect, test } from "nsh/test";
 import {
   formatMemoryTime,
   memoryClassLabel,
-  memoryOriginLabel,
+  memoryTierLabel,
   memorySourceText,
 } from "./memoryLabels";
 
@@ -25,7 +25,7 @@ test("in Chinese the labels and the time follow the language", () => {
   setLocale("zh");
   try {
     expect(memoryClassLabel("personal")).toBe("个人");
-    expect(memoryOriginLabel("owner")).toBe("手写");
+    expect(memoryTierLabel("owner_stated")).toBe("手写");
     expect(memorySourceText({ sessionId: "s1", sequence: 3, state: "expired" })).toBe("原文已过期");
     expect(formatMemoryTime(new Date(2026, 11, 3, 9, 5, 42).getTime())).toBe("2026年12月3日 09:05");
   } finally {

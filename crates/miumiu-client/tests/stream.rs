@@ -40,7 +40,7 @@ async fn serve(routes: Router) -> (tempfile::TempDir, Client, tokio::task::JoinH
                 async move {
                     (
                         [(DAEMON_IDENTITY_PROOF_HEADER, proof)],
-                        Json(json!({"apiVersion":3,"pid":123,"version":"test","status":"ok"})),
+                        Json(json!({"apiVersion":API_VERSION,"pid":123,"version":"test","status":"ok"})),
                     )
                 }
             }),

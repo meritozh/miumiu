@@ -9,16 +9,14 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use miumiu_core::{
-    alignment::{FactClass, Scope},
-    profiles::KNOWLEDGE_MEMORY,
-};
+use miumiu_core::profiles::KNOWLEDGE_MEMORY;
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v2/memory", get(list).post(remember))
         .route("/v2/memory/clear", post(clear))
+        .route("/v2/memory/{id}/confirm", post(confirm))
         .route("/v2/memory/{id}", get(detail).patch(revise).delete(forget))
 }
 
@@ -30,13 +28,6 @@ fn granted(app: &App) -> Result<&Kernel, ApiError> {
         ));
     }
     Ok(app.kernel())
-}
-
-fn class(kind: wire::MemoryClass) -> FactClass {
-    match kind {
-        wire::MemoryClass::Personal => FactClass::Personal,
-        wire::MemoryClass::Knowledge => FactClass::Knowledge,
-    }
 }
 
 async fn list(
@@ -52,7 +43,7 @@ async fn list(
         })
         .transpose()?;
     let page = kernel
-        .memories(query.class.map(class), after, query.limit.unwrap_or(50))
+        .memory_page(query.class, query.review, after, query.limit.unwrap_or(50))
         .await?;
     let next = page
         .next
@@ -73,7 +64,18 @@ async fn detail(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Mem
 
 async fn remember(State(app): State<App>, Json(body): Json<wire::Remember>) -> Reply<wire::Memory> {
     let memory = granted(&app)?
-        .remember(body.operation, class(body.class), Scope::Global, body.text)
+        .remember(body.operation, body.class, body.scope, body.text)
+        .await?;
+    Ok(Json(view::memory(memory)))
+}
+
+async fn confirm(
+    State(app): State<App>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<wire::ConfirmMemory>,
+) -> Reply<wire::Memory> {
+    let memory = granted(&app)?
+        .confirm(body.operation, id, body.expected_revision, body.text)
         .await?;
     Ok(Json(view::memory(memory)))
 }

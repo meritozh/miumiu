@@ -178,6 +178,13 @@ impl Client {
     pub async fn remember(&self, request: &Remember) -> Result<Memory> {
         command(self.request(Method::POST, "/v2/memory").json(request)).await
     }
+    pub async fn confirm_memory(&self, id: Uuid, request: &ConfirmMemory) -> Result<Memory> {
+        command(
+            self.request(Method::POST, &format!("/v2/memory/{id}/confirm"))
+                .json(request),
+        )
+        .await
+    }
     pub async fn revise(&self, id: Uuid, request: &Revise) -> Result<Memory> {
         command(
             self.request(Method::PATCH, &format!("/v2/memory/{id}"))

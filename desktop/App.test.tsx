@@ -74,15 +74,15 @@ function createNativeStubs(opts: StubOptions) {
   let inboxReads = 0;
   const loadedSessions: string[] = [];
   const memoryRequests: { method: string; id: string; body: Record<string, unknown> }[] = [];
-  const memory = (id: string, memoryClass: string, origin: string, text: string, revision: number) => ({
-    id, revision, class: memoryClass, origin, text, forgotten: false,
+  const memory = (id: string, memoryClass: string, tier: string, text: string, revision: number) => ({
+    id, revision, class: memoryClass, tier, scope: "Global", text, forgotten: false,
     revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
-    sources: origin === "owner" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
+    sources: tier === "owner_stated" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
   });
   let memories = [
-    memory("m1", "personal", "distilled", "Lives in Lyon", 1),
-    memory("m2", "personal", "owner", "Allergic to peanuts", 3),
-    memory("m3", "knowledge", "distilled", "Rust 2024 edition shipped in 1.85", 1),
+    memory("m1", "personal", "observed", "Lives in Lyon", 1),
+    memory("m2", "personal", "owner_stated", "Allergic to peanuts", 3),
+    memory("m3", "knowledge", "inferred", "Rust 2024 edition shipped in 1.85", 1),
   ];
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
@@ -129,13 +129,14 @@ function createNativeStubs(opts: StubOptions) {
     const body = JSON.parse(raw);
     memoryRequests.push({ method, id, body });
     if (method === "POST") {
-      const added = memory(`m${memories.length + 1}`, body.class, "owner", body.text, 1);
+      const added = memory(`m${memories.length + 1}`, body.class, "owner_stated", body.text, 1);
       memories.unshift(added);
       return JSON.stringify(added);
     }
     const target = memories.find(m => m.id === id)!;
     if (target.revision !== body.expectedRevision) throw new Error("HTTP 409: stale");
-    if (method === "PATCH") Object.assign(target, { text: body.text, revision: target.revision + 1, origin: "owner" });
+    if (method === "PATCH") Object.assign(target, { text: body.text, revision: target.revision + 1, tier: "owner_stated" });
+    else if (method === "confirm") Object.assign(target, { text: body.text ?? target.text, revision: target.revision + 1, tier: "owner_confirmed" });
     else target.forgotten = true;
     return JSON.stringify(target);
   };
@@ -221,11 +222,12 @@ function createNativeStubs(opts: StubOptions) {
           });
         },
         "MiuMiuNative.remember": (raw: string) => writeMemory("POST", "", raw),
+        "MiuMiuNative.confirmMemory": (id: string, raw: string) => writeMemory("confirm", id, raw),
         "MiuMiuNative.reviseMemory": (id: string, raw: string) => writeMemory("PATCH", id, raw),
         "MiuMiuNative.forgetMemory": (id: string, raw: string) => writeMemory("DELETE", id, raw),
         "MiuMiuNative.clearMemory": () => {
           memoryRequests.push({ method: "clear", id: "", body: {} });
-          const distilled = memories.filter(m => !m.forgotten && m.origin === "distilled");
+          const distilled = memories.filter(m => !m.forgotten && ["observed", "inferred"].includes(m.tier));
           for (const item of distilled) item.forgotten = true;
           return JSON.stringify(distilled.length);
         },
@@ -509,35 +511,39 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.waitFor("id:memory-m3");
   expect(app.texts()).toContain("Lives in Lyon");
   expect(app.texts()).toContain("Allergic to peanuts");
-  expect(app.texts()).toContain("Distilled · Dec 3, 2026, 9:05 AM");
-  expect(app.texts()).toContain("Hand-written · Dec 3, 2026, 9:05 AM");
-  expect(app.texts()).toContain("Personal (2)");
-  expect(app.texts()).toContain("Knowledge (1)");
+  expect(app.texts()).toContain("Observed");
+  expect(app.texts()).toContain("Hand-written");
+  expect(app.texts()).toContain("Personal (1)");
+  expect(app.texts()).toContain("Knowledge (0)");
 
   // Add a knowledge memory.
   await app.press("id:memory-add-class-knowledge");
   await app.type("id:memory-add-input", "The Seine is 777 km long");
   await app.press("id:memory-add-btn");
   await app.waitFor("The Seine is 777 km long");
-  expect(app.texts()).toContain("Knowledge (2)");
+  expect(app.texts()).toContain("Knowledge (1)");
   expect(typeof stubs.getMemoryRequests().find(r => r.method === "POST")?.body.operation).toBe("string");
   expect(stubs.getMemoryRequests().find((r) => r.method === "POST")?.body).toEqual({
     operation: stubs.getMemoryRequests().find(r => r.method === "POST")?.body.operation,
     class: "knowledge",
+    scope: "Global",
     text: "The Seine is 777 km long",
   });
 
-  // Edit one inline: a new revision, now the owner's.
+  // An edited proposal is confirmed with its original revision.
   await app.press("id:memory-edit-btn-m1");
   await app.clear("id:memory-edit-input-m1");
   await app.type("id:memory-edit-input-m1", "Lives in Paris");
   await app.press("id:memory-save-btn-m1");
   await app.waitFor("Lives in Paris");
-  expect(stubs.getMemoryRequests().find((r) => r.method === "PATCH")?.body).toEqual({
+  expect(stubs.getMemoryRequests().find((r) => r.method === "confirm")?.body).toEqual({
     text: "Lives in Paris",
-    operation: stubs.getMemoryRequests().find(r => r.method === "PATCH")?.body.operation,
+    operation: stubs.getMemoryRequests().find(r => r.method === "confirm")?.body.operation,
     expectedRevision: 1,
   });
+
+  await app.waitFor("Confirmed");
+  expect(app.texts()).toContain("Review (1)");
 
   // Sources on demand: an excerpt, or what became of the original.
   await app.press("id:memory-sources-btn-m3");
@@ -559,6 +565,32 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
   await app.waitFor("id:composer-input");
 });
 
+test("review confirms unchanged text, edits an owner fact and forgets another proposal", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.press("id:memories-btn");
+  await app.waitFor("Review (2)");
+  expect(app.texts()).toContain("Inferred");
+  expect(app.texts()).toContain("Feedback (0)");
+  expect(app.texts()).toContain("Project (0)");
+  expect(app.shows("id:memory-confirm-btn-m2")).toBe(false);
+  await app.press("id:memory-confirm-btn-m3");
+  await app.waitFor("Confirmed");
+  const confirmation = stubs.getMemoryRequests().find(r => r.method === "confirm");
+  expect(confirmation?.id).toBe("m3");
+  expect(confirmation?.body).toEqual({ operation: confirmation?.body.operation, expectedRevision: 1 });
+  expect(app.texts()).toContain("Knowledge (1)");
+  await app.press("id:memory-edit-btn-m2");
+  await app.clear("id:memory-edit-input-m2");
+  await app.type("id:memory-edit-input-m2", "Avoid peanuts");
+  await app.press("id:memory-save-btn-m2");
+  await app.waitFor("Avoid peanuts");
+  expect(stubs.getMemoryRequests().find(r => r.method === "PATCH")?.body.expectedRevision).toBe(3);
+  await app.press("id:memory-forget-btn-m1");
+  await app.waitFor("Nothing to review.");
+  expect(app.shows("id:memory-m1")).toBe(false);
+  expect(stubs.getMemoryRequests().find(r => r.method === "DELETE")?.body.expectedRevision).toBe(1);
+});
+
 test("a memory refresh during an edit cannot advance the revision of the draft", async () => {
   const { app, stubs } = await openApp({ needsSetup: false });
   await app.press("id:memories-btn");
@@ -573,7 +605,7 @@ test("a memory refresh during an edit cannot advance the revision of the draft",
   await app.waitFor("This memory changed while you were editing. The latest text is “Remote edit”. Cancel to reopen it.");
   await app.press("id:memory-save-btn-m1");
   await app.waitFor("This memory was just changed. The latest version is shown; try again.");
-  const patch = stubs.getMemoryRequests().find(r => r.method === "PATCH");
+  const patch = stubs.getMemoryRequests().find(r => r.method === "confirm");
   expect(patch?.body.expectedRevision).toBe(1);
   expect(patch?.body.text).toBe("My draft");
   await app.press("id:memory-cancel-btn-m1");
@@ -602,11 +634,11 @@ test("clearing the distilled memories asks first and keeps the hand-written ones
   await app.press("id:memories-btn");
   await app.waitFor("id:memory-m3");
   await app.press("id:memories-clear-btn");
-  await app.waitFor("Forget all distilled memories? Hand-written ones stay.");
+  await app.waitFor("Clear all suggestions? Confirmed and hand-written memories stay.");
   expect(stubs.getMemoryRequests().some((r) => r.method === "clear")).toBe(false);
 
   await app.press("id:memories-clear-confirm-btn");
-  await app.waitFor("Distilled memories forgotten: 2.");
+  await app.waitFor("Suggestions cleared: 2.");
   expect(app.shows("id:memory-m1")).toBe(false);
   expect(app.shows("id:memory-m3")).toBe(false);
   expect(app.texts()).toContain("Allergic to peanuts");
@@ -629,8 +661,8 @@ test("on a Chinese system the desktop is in Chinese: sidebar, settings, memories
   await app.press("id:settings-back-btn");
   await app.press("id:memories-btn");
   await app.waitFor("id:memory-m3");
-  expect(app.texts()).toContain("个人（2）");
-  expect(app.texts()).toContain("提炼 · 2026年12月3日 09:05");
+  expect(app.texts()).toContain("待复核（2）");
+  expect(app.texts()).toContain("观察所得");
   expect(app.texts()).toContain("手写一条");
 
   await app.press("id:memories-back-btn");

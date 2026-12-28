@@ -1,4 +1,5 @@
 use crate::{Entry, Gate, Head, ModelSummary, ProviderSummary, Session, UpdateProjectRequest};
+pub use miumiu_core::alignment::{FactClass as MemoryClass, Scope, Tier};
 pub use miumiu_core::memory::DistillationState;
 use miumiu_core::llm::RouteConfig;
 pub use miumiu_core::workspace::ProjectRecord;
@@ -85,27 +86,14 @@ pub struct CatalogDiff {
     pub total: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum MemoryClass {
-    Personal,
-    Knowledge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Origin {
-    Owner,
-    Distilled,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Memory {
     pub id: Uuid,
     pub class: MemoryClass,
     pub revision: u64,
-    pub origin: Origin,
+    pub tier: Tier,
+    pub scope: Scope,
     pub text: String,
     pub forgotten: bool,
     pub revised_at_ms: u64,
@@ -133,6 +121,8 @@ pub enum Evidence {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoryQuery {
+    #[serde(default)]
+    pub review: bool,
     pub class: Option<MemoryClass>,
     pub after: Option<String>,
     pub limit: Option<usize>,
@@ -148,9 +138,19 @@ pub struct MemoryPage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Remember {
+    pub scope: Scope,
     pub operation: Uuid,
     pub class: MemoryClass,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmMemory {
+    pub operation: Uuid,
+    pub expected_revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
