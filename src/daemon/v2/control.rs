@@ -48,6 +48,12 @@ async fn bootstrap(State(app): State<App>) -> Reply<wire::Bootstrap> {
         process_id: std::process::id(),
         data_root: app.paths().root.clone(),
         workspace_root: app.workspace().to_string_lossy().into_owned(),
+        features: app
+            .features()
+            .grants
+            .keys()
+            .map(ToString::to_string)
+            .collect(),
         sessions: sessions::all(&app).await?,
         projects: projects::all(&app).await?,
         providers,

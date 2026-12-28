@@ -4,7 +4,7 @@ use super::{Error, Kernel, Result};
 use miumiu_core::{
     decide::{Rejection, TurnState},
     entry::Record,
-    session::{BlobRef, GateId, HeadRecord, Seq, SessionId, Turn},
+    session::{BlobRef, GateId, HeadRecord, ReceiptId, Seq, SessionId, Turn},
 };
 use mmdb::{store::GateProjection, ReadView, StoreError};
 
@@ -20,7 +20,7 @@ pub struct SessionSummary {
     pub through: Seq,
     pub last_turn: Turn,
     pub state: Option<TurnState>,
-    pub queued: usize,
+    pub pending: Vec<ReceiptId>,
     pub last_activity_ms: u64,
     pub recovery_blocked: bool,
 }
@@ -141,7 +141,7 @@ fn summary(
         through: state.seq,
         last_turn: state.last_turn,
         state: turn,
-        queued: state.queue.len(),
+        pending: state.queue.iter().map(|input| input.receipt).collect(),
         last_activity_ms,
         recovery_blocked: fenced.contains(&root),
     })

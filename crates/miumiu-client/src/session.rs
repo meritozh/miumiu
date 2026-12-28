@@ -82,6 +82,10 @@ pub struct Session {
     pub last_turn: u64,
     pub state: Option<TurnState>,
     pub queued: usize,
+    /// In queue order, so a second client can withdraw by receipt without
+    /// copying the contents of pending submissions into every summary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<Uuid>,
     pub last_activity_ms: u64,
     pub expired_at_ms: Option<u64>,
     pub recovery_blocked: bool,

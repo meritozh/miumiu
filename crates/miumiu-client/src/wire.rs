@@ -21,6 +21,9 @@ pub struct Bootstrap {
     pub process_id: u32,
     pub data_root: String,
     pub workspace_root: String,
+    /// Public feature names for panel availability, without configuration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub providers: Vec<ProviderSummary>,

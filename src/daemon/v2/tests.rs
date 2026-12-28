@@ -254,7 +254,9 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
         Some(updated.revision),
     );
     b.delete_project(&id, updated.revision).await.unwrap();
-    assert!(a.bootstrap().await.unwrap().projects.is_empty());
+    let bootstrap = a.bootstrap().await.unwrap();
+    assert!(bootstrap.projects.is_empty());
+    assert!(bootstrap.features.iter().any(|id| id == "knowledge/memory"));
     let layout = wire::PutDesktopLayout {
         format: wire::LayoutFormat::try_from("layout.v2".to_string()).unwrap(),
         value: json!({"nested":[null,"漢"]}),

@@ -140,7 +140,11 @@ async fn dropping_watch_does_not_stop_a_turn_and_withdraw_is_bound_to_the_receip
     let queued = input("later");
     assert_eq!(b.input(id, &queued).await.unwrap(), wire::Receipt::Pending);
     assert_eq!(a.session(id).await.unwrap().queued, 1);
-    b.withdraw(id, queued.receipt_id).await.unwrap();
+    let rows = a.sessions().await.unwrap();
+    let summary = rows.iter().find(|s| s.head.id == id).unwrap();
+    assert_eq!(summary.pending, [queued.receipt_id]);
+    b.withdraw(id, summary.pending[0]).await.unwrap();
+    assert!(a.session(id).await.unwrap().pending.is_empty());
     assert_eq!(
         a.input(id, &queued).await.unwrap(),
         wire::Receipt::Withdrawn
