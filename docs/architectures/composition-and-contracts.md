@@ -12,4 +12,4 @@
 
 ## 停机
 
-`shutdown_shared` 取消宿主令牌，关闭并等待任务跟踪器，检查组合根与内核是否仍被持有，再关闭内核、断开通用 MCP。若后两项均失败，保留两份错误。HTTP 处理器持有跟踪令牌，释放顺序见 `src/daemon/v2/mod.rs`。停机实现见 `src/composition/application.rs`。
+`shutdown_shared` 取消宿主令牌，关闭并等待任务跟踪器，检查组合根与内核是否仍被持有，再关闭内核、断开通用 MCP。若后两项均失败，保留两份错误。RPC 服务先停止接收请求并回收任务，释放顺序见 `src/rpc/server.rs`。停机实现见 `src/composition/application.rs`。

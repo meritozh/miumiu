@@ -6,7 +6,7 @@
 
 ## 验证入口
 
-当前改动按影响范围运行检查。需要覆盖完整单仓库工作区和 macOS 桌面端时，运行 `cargo test --locked --offline --workspace --features desktop`。运行 `tools/verify-architecture.sh core profiles` 验证非桌面工作区、运行时能力授权与委派衰减。
+按改动范围选择检查。`cargo test --locked --offline --workspace` 覆盖整个 Rust 工作区，包括真实核心子进程和原生模块的内存 RPC 测试。`tools/verify-architecture.sh core profiles` 验证依赖边界、非桌面工作区、运行时授权与委派衰减。桌面改动运行 `mise exec -- nsh check` 与 `mise exec -- nsh test`，文案改动另跑 `cargo test --locked --offline -p miumiu-native --test desktop_locales`。
 
 ## 1. 逻辑正确性优先于改动最小
 

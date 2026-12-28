@@ -1,19 +1,21 @@
-# 客户端与本地服务
+# 桌面端与核心服务
 
-用 `miumiu service status` 检查服务，`miumiu service start --foreground` 在前台运行，`miumiu service stop` 停止服务。macOS 使用 `miumiu desktop`。命令见 `src/transport/cli.rs`，桌面宿主与共享连接逻辑见 `src/transport/desktop/mod.rs`、`crates/miumiu-client/src/daemon.rs`。
+打开 MiuMiu 后，桌面端自动启动核心服务。首次使用时可配置模型，也可跳过引导，稍后从设置中补充。若设置页提示需要重启，先确认当前任务可以中断，再点「重启服务」。窗口会保留，重启后重新加载会话与待办。按 ⌘Q 会停止服务并退出应用。
 
-## 处理收件箱
+## 处理待办
 
-`miumiu inbox list` 显示待处理事项的 ID 与修订号。先核对会话和请求，再选择操作（`src/transport/cli.rs`、`src/kernel/tree/control.rs`）。
+在侧边栏打开「待处理」，核对所属会话与请求内容。需要权限时可以拒绝或仅允许这一次，确定愿意扩大权限后再选择会话内允许。需要补充信息时直接回答问题。若请求已被修改，请先查看最新内容。
 
-- 单次放行用 `miumiu inbox answer <gate> --revision <版本> accept`。拒绝用 `decline`，仅在愿意扩大授权时选 `accept-for-session`。
-- 回答问题用 `miumiu inbox answer <gate> --revision <版本> --text "答复"`。版本冲突时先刷新。
-- 写入结果未知时，先检查外部结果，再用 `miumiu inbox resolve <gate> applied --evidence "核对依据"`。也可按实情选择 `absent` 或 `abandoned-with-risk`。记忆提议另见[记忆复核](context-and-memory.md)。
+如果操作中断且写入结果不明，先核对外部结果，再记录已执行、未执行或接受风险放弃，并附上核对依据。不要直接重复写入。记忆提议见[记忆复核](context-and-memory.md)。
 
-## 接入本地服务
+切换对话会切换进度订阅。要中止正在运行的轮次，请使用停止操作。服务重启后会重新获取快照，不会自动重发上一条命令。
 
-路径使用 `/v2`，客户端协议常量为 API 4。优先使用共享客户端完成身份校验和版本协商。首次配置通过 `/v2/setup/status` 和 `/v2/setup`，运行后从 `/v2/bootstrap` 取得初始视图。见 `crates/miumiu-client/src/lib.rs`、`src/daemon/auth.rs`、`src/daemon/v2/mod.rs`、`src/daemon/v2/control.rs`。
+## 启动失败与恢复
 
-会话进度订阅 `GET /v2/sessions/{id}/watch`，全局待办订阅 `GET /v2/inbox/watch`。会话流断线后尝试按游标续接，收件箱重连时重新取快照。关闭订阅只停止接收更新，取消轮次要显式调用 `stop`。见 `src/daemon/v2/streams.rs`、`crates/miumiu-client/src/stream.rs` 与 `desktop/WatchApp.tsx`。
+- **数据目录被占用**时，先退出正在使用同一目录的另一份 MiuMiu，再点「重启服务」。
+- **进程异常退出**时，界面会显示退出原因和日志路径。默认日志在 `~/.miumiu/run/daemon.log`。排查后手动重启服务。
+- **存储格式不兼容**时，可以取消重置并退出，先备份数据。确认重置会把整个 `state-v2` 移至数据目录内的 `retired/state-v2-<UUID>`。旧会话、项目、布局与记忆将不再出现在应用中。配置和工作区文件保留，程序回到引导页。旧状态不会自动迁移或删除。
 
-**重置会移走会话、项目、布局和记忆。** 仅在接受丢弃旧数据时停服后执行 `miumiu reset`。当前存储格式为 `mmdb-v9`，路径和重置逻辑见 `crates/plugin-config/src/paths.rs`、`src/composition/reset.rs`。
+默认数据目录是 `~/.miumiu`。开发时可以通过 `MIUMIU_DESKTOP_DATA_ROOT` 指定独立目录，未设置时也会读取 `MIUMIU_DAEMON_DATA_ROOT`。从 Finder 启动时，PATH 可能不包含终端中的工具路径，请为使用标准输入输出的 MCP 服务配置可执行文件的绝对路径。
+
+开发启动方式见[构建与运行](../../README.md#构建与运行)，进程和连接契约见[桌面端与核心](../architectures/daemon-and-clients.md)。

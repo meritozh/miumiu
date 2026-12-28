@@ -1,15 +1,6 @@
 # 上下文与记忆
 
-要跨会话保留一条约定，可直接写入记忆。要核实自动提议，先看来源，再确认当前版本。CLI 参数见 `src/transport/cli.rs`，桌面操作见 `desktop/src/components/MemoriesView.tsx`。
-
-```sh
-miumiu memory add --class feedback "评审时先列出可复现的问题"
-miumiu memory review --json
-miumiu memory show <ID>
-miumiu memory confirm <ID> --expected-revision <版本>
-```
-
-确认时加 `--text "修订后的内容"` 可编辑后确认。遇到 409 应重新读取并核对。API 客户端用 `GET /v2/memory?review=true` 分页查询，向 `POST /v2/memory/{id}/confirm` 提交操作 ID、预期修订号及可选文本。见 `src/daemon/v2/memory.rs`、`src/daemon/v2/mod.rs`。
+要跨会话保留一条约定，可直接写入记忆。要核实自动提议，先看来源，再确认当前版本。在桌面端的记忆面板中，可编辑提议后再确认。遇到版本冲突时，重新读取并核对当前内容。操作会携带操作 ID、预期修订号及可选文本。见 `desktop/src/components/MemoriesView.tsx`、`src/rpc/memory.rs`。
 
 ## 谁说的，在哪里生效
 
@@ -20,7 +11,7 @@ miumiu memory confirm <ID> --expected-revision <版本>
 | Observed | 蒸馏仅引用你的输入 |
 | Inferred | 蒸馏引用了工具结果，或模型调用了 `remember` |
 
-分类为 Personal（个人）、Feedback（纠正与做法）、Project（项目约定）、Knowledge（知识）。作用域可以是全局或指定项目，Project 必须给 `--project <项目ID>`。分级与范围规则见 `crates/miumiu-core/src/alignment.rs`，写入校验见 `crates/mmdb/src/store/memory.rs`。
+分类为 Personal（个人）、Feedback（纠正与做法）、Project（项目约定）、Knowledge（知识）。作用域可以是全局或指定项目，Project 必须选择项目。分级与范围规则见 `crates/miumiu-core/src/alignment.rs`，写入校验见 `crates/mmdb/src/store/memory.rs`。
 
 ## 模型何时能看到
 
@@ -34,5 +25,5 @@ miumiu memory confirm <ID> --expected-revision <版本>
 
 ## 遗忘、过期和清除有什么区别
 
-- `memory forget <ID>` 让事实退出列表和召回，并阻止自动提议再次写入忽略大小写、折叠空白后相同的文本。改写成别的说法仍可能出现。`memory clear` 批量清理未确认提议，允许以后再提议。见 `crates/mmdb/src/store/memory.rs`。
+- 遗忘 让事实退出列表和召回，并阻止自动提议再次写入忽略大小写、折叠空白后相同的文本。改写成别的说法仍可能出现。批量清理未确认提议，允许以后再提议。见 `crates/mmdb/src/store/memory.rs`。
 - 会话自然过期保留事实，召回标出来源过期。主动清除会话时，只要事实曾引用该会话就整条删除，同时撤下引用它的整张卡片。其他会话里已经复制的历史条目仍可能包含原文。见 `crates/mmdb/src/store/purge.rs`、`src/kernel/memory/model.rs` 和 `src/kernel/history.rs`。

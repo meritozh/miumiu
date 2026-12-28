@@ -6,17 +6,17 @@ MiuMiu 是用 Rust 编写的模块化个人智能体。各项能力在编译期�
 
 ### Commands
 
-本仓库自包含 MMDB (`crates/mmdb`) 源码，无需额外检出外部仓库。Rust 版本由 `rust-toolchain.toml` 指定；桌面端 (`--features desktop`) 仅支持 macOS。
+本仓库自包含 MMDB (`crates/mmdb`) 源码，无需额外检出外部仓库。Rust 版本由 `rust-toolchain.toml` 指定；桌面端仅支持 macOS。
 
 | 用途 | 命令 |
 | --- | --- |
 | 准备离线测试所需依赖 | `cargo fetch --locked` |
 | 提交前检查（以修改 `miumiu-core` 为例） | `cargo test --locked --offline -p miumiu-core` |
-| 全量测试（含 macOS 桌面端，按需运行） | `cargo test --locked --offline --workspace --features desktop` |
+| 全量 Rust 测试（含桌面原生模块） | `cargo test --locked --offline --workspace` |
 | 运行一个测试（示例） | `cargo test --locked --offline -p miumiu --lib composition::application::tests::profiles::runtime_profile_minimal_only_offers_workspace_tools -- --exact` |
-| 启动 NSH 桌面端（标准 NSH CLI，推荐先构建 `miumiu` 二进制） | `nsh run`（或 `nsh dev`） |
-| 校验 / 构建 / 测试 NSH 桌面端（Rust + TSX） | `nsh check` / `nsh build` / `nsh test` |
-| 通过 Cargo 启动 macOS 桌面端 | `cargo run --locked --features desktop --bin miumiu-desktop` |
+| 构建核心子进程 | `cargo build --locked --offline --bin miumiu` |
+| 校验 / 构建 / 测试 NSH 桌面端（Rust + TSX） | `mise exec -- nsh check` / `mise exec -- nsh build` / `mise exec -- nsh test` |
+| 启动 NSH 桌面端 | `mise exec -- nsh run`（自定义 Cargo 目标目录时设置 `MIUMIU_BIN`，见 [README](README.md)） |
 
 ### Layout
 
@@ -25,14 +25,14 @@ MiuMiu 是用 Rust 编写的模块化个人智能体。各项能力在编译期�
 - `crates/miumiu-core/src/alignment.rs` 定义分级与 `AlignmentProvider`。内核在 `src/kernel/mod.rs` 冻结卡片，在 `src/kernel/tree/memory.rs` 发布增量。`src/memory/` 提供默认 FactCard、蒸馏与过期维护。
 - `src/ontology/` 在内核启动后通过 Streamable HTTP 发现可选的本体 MCP 工具。需配置 `ontology` 并授予 `knowledge/ontology`，见 `src/composition/application.rs`。
 - `src/composition/` 在编译期静态装配内核、模型、工具和外部 ACP 智能体，管理后台任务与有序停机。
-- `src/daemon/v2/` 提供本地 HTTP 与 SSE 接口（API 版本 4，见 `crates/miumiu-client/src/lib.rs`）。CLI 与桌面原生模块共用 `crates/miumiu-client/` 的协议类型和命令接口，订阅会话与收件箱更新。
+- `src/main.rs` 仅接受私有参数 `--rpc-fd <fd>`。`src/rpc/` 在继承的匿名 Unix socket 上处理命令和订阅。`crates/miumiu-client/src/rpc/` 定义 postcard 帧、类型化客户端和子进程启动逻辑。
 - 根目录的 `nsh.json` 与 `nsh.lock` 定义 NSH 0.11.0 应用。TSX 前端入口为 `desktop/App.tsx`，主题为 `desktop/theme.json`，类型检查配置为 `desktop/tsconfig.json`。
-- `crates/miumiu-native/` 提供原生模块 `"miumiu/native"`。默认的 `LocalDaemonHost` 通过共享客户端连接或拉起本地 `miumiu` daemon。`src/transport/desktop/mod.rs` 是 Cargo 和 CLI 启动 macOS 桌面宿主的入口。
+- `crates/miumiu-native/` 提供原生模块 `"miumiu/native"`。`LocalDaemonHost` 串行管理子进程的启动、重启和退出。桌面端是唯一宿主，生命周期见[桌面端与核心](docs/architectures/daemon-and-clients.md)。
 
 ### Gotchas
 
-- 默认构建包含所有能力实现，`desktop` 仅用于 macOS 桌面端。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 4，见 `crates/miumiu-core/src/profiles.rs`）。运行 `tools/verify-architecture.sh profiles` 检查模块依赖、运行时授权与委派衰减。
-- 桌面端依赖 `nsh-platform-macos`，仅支持 macOS 目标平台；`nsh check` / `nsh build` / `nsh test` / `nsh run` 在根目录与 `desktop/` 下生成已忽略的 `.nsh/` 目录；通过 `nsh` CLI 启动时，`crates/miumiu-native` 按 `MIUMIU_BIN` 或当前可执行的 `miumiu` / `target/{debug,release}/miumiu` 拉起本地 daemon（不依赖 Cargo 宿主进程）。
+- 核心默认构建包含所有能力实现。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 4，见 `crates/miumiu-core/src/profiles.rs`）。运行 `tools/verify-architecture.sh profiles` 检查模块依赖、运行时授权与委派衰减。
+- NSH 在根目录和 `desktop/` 下生成已忽略的 `.nsh/`。应用包只启动包内 `Contents/Helpers/miumiu`。包外优先使用 `MIUMIU_BIN`，仅调试构建可回退到仓库的 `target/{debug,release}/miumiu`。测试真实进程时用独立的 `MIUMIU_DESKTOP_DATA_ROOT`。
 - shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10 起的调试构建（`nsh test`、`nsh run`，0.11.0 照旧）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
 - 桌面端文案在根目录 `locales/`（NSH 要求与 `nsh.json` 同级）：新加或改动界面文字时，`en.yml` 与 `zh.yml` 同时改，TSX 用 `nsh/i18n` 的 `t`，不写字面量。`nsh check` 检查 `t` 的键与 `%{name}` 参数，但某种语言缺键只报警告，`cargo test -p miumiu-native --test desktop_locales` 才会失败；`nsh test` 默认按 `en-US` 打开应用（`open(..., { locale })` 改系统语言）。
 
