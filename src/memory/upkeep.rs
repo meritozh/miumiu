@@ -2,12 +2,12 @@
 //! kernel commits all revisions and the watermark in one transaction.
 //! After interruption a fresh worker resumes at the committed sequence.
 use super::{
-    distill::{validate, Change, Class, DistillInput, DistillSource, KnownMemory, MemoryDistiller},
+    distill::{validate, Change, DistillInput, DistillSource, KnownMemory, MemoryDistiller},
     window::Window,
 };
 use crate::{
     kernel::{
-        memory::{Distillation, DistilledChange, Memory, MemoryClass, Origin},
+        memory::{Distillation, DistilledChange, Memory},
         ports::{Clock, SystemClock},
         Kernel, SessionSummary,
     },
@@ -15,6 +15,7 @@ use crate::{
     tools::registry::ToolRegistry,
 };
 use miumiu_core::{
+    alignment::{FactClass, Scope},
     profiles::KNOWLEDGE_MEMORY,
     session::{Seq, SessionId, SessionKind},
 };
@@ -180,11 +181,8 @@ impl MemoryUpkeep {
         let memories = targets
             .iter()
             .map(|item| KnownMemory {
-                class: match item.class {
-                    MemoryClass::Personal => Class::Personal,
-                    MemoryClass::Knowledge => Class::Knowledge,
-                },
-                owner: item.origin == Origin::Owner,
+                class: item.class,
+                tier: item.tier,
                 text: item.text.clone(),
             })
             .collect();
@@ -215,9 +213,13 @@ async fn personal(kernel: &Kernel) -> anyhow::Result<Vec<Memory>> {
     let mut after = None;
     loop {
         let page = kernel
-            .memories(Some(MemoryClass::Personal), after, 100)
+            .memories(Some(FactClass::Personal), after, 100)
             .await?;
-        for item in page.memories {
+        for item in page
+            .memories
+            .into_iter()
+            .filter(|m| m.scope == Scope::Global)
+        {
             if item.text.len() > left {
                 return Ok(items);
             }
@@ -239,10 +241,7 @@ fn resolve(change: Change, pins: &[Seq], targets: &[Memory]) -> DistilledChange 
             text,
             sources,
         } => DistilledChange::Add {
-            class: match class {
-                Class::Personal => MemoryClass::Personal,
-                Class::Knowledge => MemoryClass::Knowledge,
-            },
+            class,
             text,
             sources: cite(sources),
         },

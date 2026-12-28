@@ -154,7 +154,7 @@ async fn the_data_root_but_its_default_workspace_is_out_of_every_confined_proces
     // Were it swapped anyway (by the owner, or while no confinement held it), a
     // startup over the symlink exempts its own path, not where it points.
     std::fs::write(
-        root.join("state-v2/memory-operator-v8.capability"),
+        root.join("state-v2/memory-operator-v9.capability"),
         "sk-capability",
     )
     .unwrap();
@@ -171,7 +171,7 @@ async fn the_data_root_but_its_default_workspace_is_out_of_every_confined_proces
             processes,
         )
         .unwrap();
-        for name in ["config.json", "memory-operator-v8.capability", "notes.txt"] {
+        for name in ["config.json", "memory-operator-v9.capability", "notes.txt"] {
             assert!(
                 swapped
                     .jail(name)
@@ -185,7 +185,7 @@ async fn the_data_root_but_its_default_workspace_is_out_of_every_confined_proces
         let (ok, output) = run(
             swapped.shell_confinement(None).unwrap(),
             target.clone(),
-            "cat config.json || cat memory-operator-v8.capability".into(),
+            "cat config.json || cat memory-operator-v9.capability".into(),
         )
         .await;
         assert!(

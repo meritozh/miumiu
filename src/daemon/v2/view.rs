@@ -1,8 +1,9 @@
 //! Explicit public projections. Provider reasoning, signatures, policy keys
 //! and private system/card references are never fields of a client view.
-use crate::kernel::{self, memory, memory::MemoryClass, SessionSummary};
+use crate::kernel::{self, memory, SessionSummary};
 use miumiu_client as wire;
 use miumiu_core::{
+    alignment::FactClass,
     decide::{ReceiptStatus, TurnState},
     entry as log,
     session::{AgentRef, HeadRecord, SessionId, SessionKind},
@@ -364,13 +365,18 @@ pub(super) fn inbox(page: kernel::InboxPage, settings: u64) -> wire::InboxFrame 
 }
 
 pub(super) fn memory(m: memory::Memory) -> wire::Memory {
+    // API 3 only produces Personal and Knowledge. Keep private classes
+    // private until API 4 carries the complete projection.
     let class = match m.class {
-        MemoryClass::Personal => wire::MemoryClass::Personal,
-        MemoryClass::Knowledge => wire::MemoryClass::Knowledge,
+        FactClass::Personal | FactClass::Feedback | FactClass::Project => {
+            wire::MemoryClass::Personal
+        }
+        FactClass::Knowledge => wire::MemoryClass::Knowledge,
     };
-    let origin = match m.origin {
-        memory::Origin::Owner => wire::Origin::Owner,
-        memory::Origin::Distilled => wire::Origin::Distilled,
+    let origin = if m.tier.owner().is_some() {
+        wire::Origin::Owner
+    } else {
+        wire::Origin::Distilled
     };
     wire::Memory {
         id: m.id,

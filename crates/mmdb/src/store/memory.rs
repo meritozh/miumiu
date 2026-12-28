@@ -4,27 +4,16 @@
 mod index;
 use super::*;
 use miumiu_core::{
+    alignment::{assign_tier, FactClass, MemoryEvent, Provenance, Scope, Tier, Why},
     decide::{TurnRecord, TurnState},
     entry::{Author, Entry, Record, ToolResult},
-    session::Seq,
+    session::{Seq, SessionSpec},
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub const MAX_MEMORY_TEXT_BYTES: usize = 1024;
 pub const MAX_MEMORY_SOURCES: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MemoryClass {
-    Personal,
-    Knowledge,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Origin {
-    Owner,
-    Distilled,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -35,9 +24,10 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
     pub id: Uuid,
-    pub class: MemoryClass,
+    pub class: FactClass,
     pub revision: u64,
-    pub origin: Origin,
+    pub tier: Tier,
+    pub scope: Scope,
     pub text: String,
     pub sources: Vec<Source>,
     pub forgotten: bool,
@@ -54,13 +44,19 @@ struct Fact {
 #[derive(Debug, Clone, Serialize)]
 pub enum OwnerEdit {
     Add {
-        class: MemoryClass,
+        class: FactClass,
+        scope: Scope,
         text: String,
     },
     Revise {
         id: Uuid,
         expected: Option<u64>,
         text: String,
+    },
+    Confirm {
+        id: Uuid,
+        expected: u64,
+        text: Option<String>,
     },
     Forget {
         id: Uuid,
@@ -71,7 +67,7 @@ pub enum OwnerEdit {
 #[derive(Debug, Clone)]
 pub enum DistilledChange {
     Add {
-        class: MemoryClass,
+        class: FactClass,
         text: String,
         sources: Vec<Seq>,
     },
@@ -111,8 +107,8 @@ pub enum Applied {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MemoryCursor {
-    only: Option<MemoryClass>,
-    class: MemoryClass,
+    only: Option<FactClass>,
+    class: FactClass,
     cursor: CommitCursor,
     id: Uuid,
 }
@@ -135,7 +131,52 @@ fn source_key(session: SessionId, id: Uuid) -> Vec<u8> {
     [source_prefix(session).as_slice(), id.as_bytes()].concat()
 }
 
+/// A cursor covers the whole transaction. A consumer can resume without
+/// splitting a distillation, a clear or an any-source purge across pages.
+#[derive(Debug, PartialEq, Eq)]
+pub struct EventBatch {
+    pub cursor: CommitCursor,
+    pub events: Vec<MemoryEvent>,
+}
+
+impl Spaces {
+    fn append_events(
+        &self,
+        tx: &mut Tx<'_>,
+        cursor: CommitCursor,
+        events: &[MemoryEvent],
+    ) -> Result<()> {
+        if !events.is_empty() {
+            tx.insert(
+                &self.memory_events,
+                cursor.0.to_be_bytes(),
+                serde_json::to_vec(events)?,
+            );
+        }
+        Ok(())
+    }
+}
+
 impl ReadView {
+    pub fn events_after(
+        &self,
+        after: CommitCursor,
+    ) -> impl Iterator<Item = Result<EventBatch>> + '_ {
+        use std::ops::Bound::{Excluded, Unbounded};
+        self.snapshot
+            .range(
+                &self.storage.spaces.memory_events,
+                (Excluded(after.0.to_be_bytes()), Unbounded),
+            )
+            .map(|row| {
+                let (key, bytes) = row.into_inner()?;
+                Ok(EventBatch {
+                    cursor: CommitCursor(u64::from_be_bytes(fixed(&key)?)),
+                    events: decode(&bytes)?,
+                })
+            })
+    }
+
     pub fn distilled_through(&self, session: SessionId) -> Result<Seq> {
         Ok(get(
             &self.snapshot,
@@ -167,6 +208,7 @@ impl ReadView {
         &self,
         tx: &mut Tx<'_>,
         sessions: &BTreeSet<SessionId>,
+        cursor: CommitCursor,
     ) -> Result<bool> {
         let spaces = &self.storage.spaces;
         let mut ids = BTreeSet::new();
@@ -176,16 +218,22 @@ impl ReadView {
                 ids.insert(id?);
             }
         }
-        for &id in &ids {
+        let mut events = Vec::with_capacity(ids.len());
+        for id in ids {
             let fact: Fact = get(tx, &spaces.facts, id.as_bytes())?
                 .ok_or(StoreError::Corrupt("missing sourced fact"))?;
             self.storage.unindex(tx, &fact);
             tx.remove(&spaces.facts, id.as_bytes());
+            events.push(MemoryEvent::Invalidated {
+                fact: id,
+                why: Why::SourcePurged,
+            });
             for session in fact.lineage {
                 tx.remove(&spaces.meta, source_key(session, id));
             }
         }
-        Ok(!ids.is_empty())
+        spaces.append_events(tx, cursor, &events)?;
+        Ok(!events.is_empty())
     }
 }
 
@@ -204,7 +252,8 @@ impl Store {
             .write_tx()
             .durability(Some(PersistMode::SyncAll));
         let cursor = spaces.reserve_cursor(&mut tx)?;
-        let write = Writer {
+        let mut write = Writer {
+            events: Vec::new(),
             storage,
             cursor,
             now_ms,
@@ -230,8 +279,8 @@ impl Store {
                 let mut count = 0;
                 for row in storage.engine.read_tx().iter(&spaces.facts) {
                     let fact: Fact = decode(&row.value()?)?;
-                    if fact.item.origin == Origin::Distilled && !fact.item.forgotten {
-                        write.forget(&mut tx, fact)?;
+                    if fact.item.tier.owner().is_none() && !fact.item.forgotten {
+                        write.forget(&mut tx, fact, Why::Cleared)?;
                         count += 1;
                     }
                 }
@@ -242,6 +291,7 @@ impl Store {
                 Applied::Count(round.changes.len())
             }
         };
+        spaces.append_events(&mut tx, cursor, &write.events)?;
         spaces.update_hints(&mut tx, |h| h.memory = cursor)?;
         tx.commit()?;
         Ok((Some(cursor), result))
@@ -249,6 +299,7 @@ impl Store {
 }
 
 struct Writer<'a> {
+    events: Vec<MemoryEvent>,
     storage: &'a Storage,
     cursor: CommitCursor,
     now_ms: u64,
@@ -269,21 +320,51 @@ impl Writer<'_> {
         Ok(fact)
     }
 
-    fn owner(&self, tx: &mut Tx<'_>, edit: &OwnerEdit) -> Result<Memory> {
+    fn owner(&mut self, tx: &mut Tx<'_>, edit: &OwnerEdit) -> Result<Memory> {
         match edit {
-            OwnerEdit::Add { class, text } => self.save(tx, Fact::new(*class), text, vec![]),
+            OwnerEdit::Add { class, scope, text } => {
+                if !scope.valid_for(*class) {
+                    return Err(StoreError::Invalid("invalid memory scope"));
+                }
+                self.save(
+                    tx,
+                    Target::Add(*class, scope.clone()),
+                    text,
+                    vec![],
+                    Provenance::OwnerEdit,
+                )
+            }
             OwnerEdit::Revise { id, expected, text } => {
                 let fact = self.current(tx, *id, *expected)?;
-                self.save(tx, fact, text, vec![])
+                self.save(
+                    tx,
+                    Target::Revise(fact),
+                    text,
+                    vec![],
+                    Provenance::OwnerEdit,
+                )
+            }
+            OwnerEdit::Confirm { id, expected, text } => {
+                let mut fact = self.current(tx, *id, Some(*expected))?;
+                if fact.item.tier.owner().is_some() {
+                    return Err(StoreError::Invalid("only a proposal can be confirmed"));
+                }
+                self.storage.unindex(tx, &fact);
+                if let Some(text) = text {
+                    fact.item.text = statement(text)?;
+                }
+                fact.item.tier = assign_tier(Provenance::Confirm);
+                self.events.push(MemoryEvent::Confirmed { fact: *id });
+                self.persist(tx, fact)
             }
             OwnerEdit::Forget { id, expected } => {
                 let fact = self.current(tx, *id, *expected)?;
-                self.forget(tx, fact)
+                self.forget(tx, fact, Why::OwnerForgot)
             }
         }
     }
 
-    fn distill(&self, tx: &mut Tx<'_>, round: &Distillation) -> Result<()> {
+    fn distill(&mut self, tx: &mut Tx<'_>, round: &Distillation) -> Result<()> {
         let spaces = &self.storage.spaces;
         let row = spaces.session(tx, round.session)?.ok_or(StoreError::Gone)?;
         let key = watermark_key(round.session);
@@ -301,48 +382,71 @@ impl Writer<'_> {
             }
         }
         for change in &round.changes {
-            self.distilled_change(tx, round, row.head.spec.visible_from, change)?;
+            self.distilled_change(tx, round, &row.head.spec, change)?;
         }
         tx.insert(&spaces.meta, key, serde_json::to_vec(&round.through)?);
         Ok(())
     }
 
     fn distilled_change(
-        &self,
+        &mut self,
         tx: &mut Tx<'_>,
         round: &Distillation,
-        floor: Seq,
+        spec: &SessionSpec,
         change: &DistilledChange,
     ) -> Result<()> {
+        let project = spec.project.as_deref();
         let target = |id, expected| {
             let fact = self.current(tx, id, Some(expected))?;
-            if fact.item.origin != Origin::Distilled || fact.cursor == self.cursor {
+            if fact.item.tier.owner().is_some()
+                || fact.cursor == self.cursor
+                || !fact.item.scope.visible_in(project)
+            {
                 return Err(StoreError::Invalid(
                     "distillation cannot change this memory",
                 ));
             }
             Ok(fact)
         };
-        let (fact, text, seqs) = match change {
+        let (target, text, seqs) = match change {
             DistilledChange::Add {
                 class,
                 text,
                 sources,
-            } => (Fact::new(*class), text, sources),
+            } => {
+                let scope = Scope::for_source(*class, project)
+                    .ok_or(StoreError::Invalid("project memory requires a project"))?;
+                (Target::Add(*class, scope), text, sources)
+            }
             DistilledChange::Revise {
                 id,
                 expected,
                 text,
                 sources,
-            } => (target(*id, *expected)?, text, sources),
+            } => (Target::Revise(target(*id, *expected)?), text, sources),
             DistilledChange::Forget { id, expected } => {
-                return self.forget(tx, target(*id, *expected)?).map(drop)
+                let fact = target(*id, *expected)?;
+                return self.forget(tx, fact, Why::Retracted).map(drop);
             }
         };
+        let (sources, provenance) =
+            self.citations(tx, round, spec.visible_from, target.class(), seqs)?;
+        self.save(tx, target, text, sources, provenance).map(drop)
+    }
+
+    fn citations(
+        &self,
+        tx: &Tx<'_>,
+        round: &Distillation,
+        floor: Seq,
+        class: FactClass,
+        seqs: &[Seq],
+    ) -> Result<(Vec<Source>, Provenance)> {
         if !(1..=MAX_MEMORY_SOURCES).contains(&seqs.len()) {
             return Err(StoreError::Invalid("invalid source count"));
         }
         let mut sources = vec![];
+        let mut includes_tool = false;
         for &seq in seqs {
             let source = Source {
                 session: round.session,
@@ -362,33 +466,35 @@ impl Writer<'_> {
                 Entry::Outcome {
                     result: ToolResult::Ok(_),
                     ..
-                } if fact.item.class == MemoryClass::Knowledge => {}
+                } if class == FactClass::Knowledge => {
+                    includes_tool = true;
+                }
                 _ => return Err(StoreError::Invalid("ineligible memory source")),
             }
             sources.push(source);
         }
-        self.save(tx, fact, text, sources).map(drop)
+        Ok((sources, Provenance::Distilled { includes_tool }))
     }
 
     fn save(
-        &self,
+        &mut self,
         tx: &mut Tx<'_>,
-        mut fact: Fact,
+        target: Target,
         text: &str,
         sources: Vec<Source>,
+        provenance: Provenance,
     ) -> Result<Memory> {
-        if text.trim().is_empty() || text.len() > MAX_MEMORY_TEXT_BYTES {
-            return Err(StoreError::Invalid("blank or oversized memory"));
-        }
-        if fact.item.revision != 0 {
-            self.storage.unindex(tx, &fact);
-        }
-        fact.item.text = text.to_owned();
-        fact.item.origin = if sources.is_empty() {
-            Origin::Owner
-        } else {
-            Origin::Distilled
+        let text = statement(text)?;
+        let tier = assign_tier(provenance);
+        let mut fact = match target {
+            Target::Add(class, scope) => Fact::new(class, scope, tier),
+            Target::Revise(mut fact) => {
+                self.storage.unindex(tx, &fact);
+                fact.item.tier = tier;
+                fact
+            }
         };
+        fact.item.text = text;
         for source in &sources {
             if fact.lineage.insert(source.session) {
                 tx.insert(
@@ -399,12 +505,30 @@ impl Writer<'_> {
             }
         }
         fact.item.sources = sources;
-        self.persist(tx, fact)
+        let item = self.persist(tx, fact)?;
+        self.events.push(if item.revision == 1 {
+            MemoryEvent::Asserted {
+                fact: item.id,
+                class: item.class,
+                tier,
+                scope: item.scope.clone(),
+            }
+        } else {
+            MemoryEvent::Revised {
+                fact: item.id,
+                revision: item.revision,
+            }
+        });
+        Ok(item)
     }
 
-    fn forget(&self, tx: &mut Tx<'_>, mut fact: Fact) -> Result<Memory> {
+    fn forget(&mut self, tx: &mut Tx<'_>, mut fact: Fact, why: Why) -> Result<Memory> {
         self.storage.unindex(tx, &fact);
         fact.item.forgotten = true;
+        self.events.push(MemoryEvent::Invalidated {
+            fact: fact.item.id,
+            why,
+        });
         self.persist(tx, fact)
     }
 
@@ -428,14 +552,36 @@ impl Writer<'_> {
     }
 }
 
+fn statement(text: &str) -> Result<String> {
+    if text.trim().is_empty() || text.len() > MAX_MEMORY_TEXT_BYTES {
+        return Err(StoreError::Invalid("blank or oversized memory"));
+    }
+    Ok(text.to_owned())
+}
+
+enum Target {
+    Add(FactClass, Scope),
+    Revise(Fact),
+}
+
+impl Target {
+    fn class(&self) -> FactClass {
+        match self {
+            Self::Add(class, _) => *class,
+            Self::Revise(fact) => fact.item.class,
+        }
+    }
+}
+
 impl Fact {
-    fn new(class: MemoryClass) -> Self {
+    fn new(class: FactClass, scope: Scope, tier: Tier) -> Self {
         Self {
             item: Memory {
                 id: Uuid::new_v4(),
                 class,
                 revision: 0,
-                origin: Origin::Owner,
+                scope,
+                tier,
                 text: String::new(),
                 sources: vec![],
                 forgotten: false,

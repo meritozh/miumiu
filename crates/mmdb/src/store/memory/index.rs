@@ -9,10 +9,12 @@ const MAX_QUERY_BYTES: usize = 4096;
 const MAX_MATCH_BYTES: usize = 64 * 1024;
 const ORDER: &[u8] = b"memory-order/";
 
-fn order(class: MemoryClass, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
+fn order(class: FactClass, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
     let tag = match class {
-        MemoryClass::Personal => 0,
-        MemoryClass::Knowledge => 1,
+        FactClass::Personal => 0,
+        FactClass::Feedback => 1,
+        FactClass::Project => 2,
+        FactClass::Knowledge => 3,
     };
     [ORDER, &[tag], &(!cursor.0).to_be_bytes(), id.as_bytes()].concat()
 }
@@ -43,7 +45,7 @@ impl Storage {
     fn keys(&self, fact: &Fact, mut visit: impl FnMut(&Space, Vec<u8>)) {
         let item = &fact.item;
         visit(&self.spaces.meta, order(item.class, fact.cursor, item.id));
-        if item.class == MemoryClass::Knowledge {
+        if item.class == FactClass::Knowledge && item.scope == Scope::Global {
             for prefix in self.terms(&item.text) {
                 visit(
                     &self.spaces.postings,
@@ -68,7 +70,7 @@ impl ReadView {
     /// Active personal memories first, newest revision first within class.
     pub fn memories(
         &self,
-        only: Option<MemoryClass>,
+        only: Option<FactClass>,
         after: Option<MemoryCursor>,
         limit: usize,
     ) -> Result<MemoryPage> {
@@ -77,8 +79,8 @@ impl ReadView {
         {
             return Err(StoreError::Invalid("invalid memory page"));
         }
-        let first = only.unwrap_or(MemoryClass::Personal);
-        let last = only.unwrap_or(MemoryClass::Knowledge);
+        let first = only.unwrap_or(FactClass::Personal);
+        let last = only.unwrap_or(FactClass::Knowledge);
         let lower = match after {
             None => Bound::Included(order(first, CommitCursor(u64::MAX), Uuid::nil())),
             Some(c) => Bound::Excluded(order(c.class, c.cursor, c.id)),
@@ -164,7 +166,7 @@ impl ReadView {
         let mut ranked = Vec::new();
         for (id, score) in hits {
             let fact = self.indexed_fact(id)?;
-            if fact.item.class != MemoryClass::Knowledge {
+            if fact.item.class != FactClass::Knowledge {
                 return Err(StoreError::Corrupt("personal fact in knowledge index"));
             }
             ranked.push(((score, fact.cursor, id), fact.item.text.len()));

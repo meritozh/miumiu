@@ -72,7 +72,7 @@ impl Store {
         refs.apply(&mut tx, &spaces.blobs, &Default::default())?;
         let cursor = spaces.reserve_cursor(&mut tx)?;
         let memory_changed = match retirement {
-            Retirement::Purge => view.purge_memories(&mut tx, &ids)?,
+            Retirement::Purge => view.purge_memories(&mut tx, &ids, cursor)?,
             Retirement::Expire(_) => {
                 // Source availability changed even though facts remain.
                 let mut sourced = false;

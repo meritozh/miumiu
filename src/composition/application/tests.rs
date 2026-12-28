@@ -1,8 +1,7 @@
 use super::*;
-use crate::{
-    kernel::memory::MemoryClass, llm::providers::mock::MockModel, mcp::client::testing::echo_server,
-};
+use crate::{llm::providers::mock::MockModel, mcp::client::testing::echo_server};
 use miumiu_core::{
+    alignment::{FactClass, Scope},
     permission::{Asked, InteractionMode, RuntimeMode},
     session::BlobRef,
 };
@@ -154,7 +153,8 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         .kernel()
         .remember(
             Uuid::now_v7(),
-            MemoryClass::Personal,
+            FactClass::Personal,
+            Scope::Global,
             "private owner text".into(),
         )
         .await
@@ -162,7 +162,8 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
     app.kernel()
         .remember(
             Uuid::now_v7(),
-            MemoryClass::Knowledge,
+            FactClass::Knowledge,
+            Scope::Global,
             "unrelated knowledge".into(),
         )
         .await

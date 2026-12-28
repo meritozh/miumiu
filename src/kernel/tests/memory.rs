@@ -1,10 +1,10 @@
 use super::*;
-use crate::kernel::memory::{
-    Distillation, DistilledChange,
-    MemoryClass::{Knowledge, Personal},
-    Origin,
-};
+use crate::kernel::memory::{Distillation, DistilledChange};
 use crate::llm::providers::mock::MockStreamEvent as Mock;
+use miumiu_core::alignment::{
+    FactClass::{Knowledge, Personal},
+    Scope, Tier,
+};
 use tokio::time::{timeout, Duration};
 
 #[tokio::test]
@@ -18,17 +18,27 @@ async fn concurrent_memory_updates_share_the_commit_line_and_resume_after_reopen
     .unwrap();
     let start = kernel.inbox(None).next().await.unwrap();
     let op = Uuid::now_v7();
-    let new = kernel.remember(op, Personal, "tea".into()).await.unwrap();
+    let new = kernel
+        .remember(op, Personal, Scope::Global, "tea".into())
+        .await
+        .unwrap();
     assert_eq!(
         new,
-        kernel.remember(op, Personal, "tea".into()).await.unwrap()
+        kernel
+            .remember(op, Personal, Scope::Global, "tea".into())
+            .await
+            .unwrap()
     );
     assert!(matches!(
-        kernel.remember(op, Personal, "changed".into()).await,
+        kernel
+            .remember(op, Personal, Scope::Global, "changed".into())
+            .await,
         Err(Error::Rejected(Rejection::Conflict))
     ));
     assert!(matches!(
-        kernel.remember(Uuid::now_v7(), Knowledge, " ".into()).await,
+        kernel
+            .remember(Uuid::now_v7(), Knowledge, Scope::Global, " ".into())
+            .await,
         Err(Error::Rejected(Rejection::InvalidInput))
     ));
     assert!(matches!(
@@ -46,7 +56,7 @@ async fn concurrent_memory_updates_share_the_commit_line_and_resume_after_reopen
     ));
     let (session, fact) = tokio::join!(
         kernel.open(chat(dir.path())),
-        kernel.remember(Uuid::now_v7(), Knowledge, "日历".into())
+        kernel.remember(Uuid::now_v7(), Knowledge, Scope::Global, "日历".into())
     );
     session.unwrap();
     let fact = fact.unwrap();
@@ -67,7 +77,7 @@ async fn concurrent_memory_updates_share_the_commit_line_and_resume_after_reopen
     );
     let current = kernel.memory(new.id).await.unwrap();
     assert_eq!(current.revision, 2);
-    assert_eq!(current.origin, Origin::Owner);
+    assert_eq!(current.tier, Tier::OwnerStated);
     assert_eq!(
         kernel
             .memories(Some(Personal), None, 10)
@@ -207,6 +217,12 @@ async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
         .unwrap()
         .memories
         .remove(0);
+    let item = kernel
+        .confirm(Uuid::now_v7(), item.id, item.revision, None)
+        .await
+        .unwrap();
+    assert_eq!(item.tier, Tier::OwnerConfirmed);
+    assert_eq!(item.text, "tea");
     assert!(matches!(
         kernel.memory_detail(item.id).await.unwrap().1.as_slice(),
         [SourceContent::Available(Record {
@@ -235,13 +251,149 @@ async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
         [SourceContent::Expired { at_ms: 500 }]
     ));
     let preview = kernel.purge(id, None).await.unwrap();
-    assert_eq!(preview.memories.get(&item.id), Some(&1));
+    assert_eq!(preview.memories.get(&item.id), Some(&item.revision));
     kernel.purge(id, Some(preview.digest)).await.unwrap();
     assert!(matches!(
         kernel.memory_detail(item.id).await,
         Err(Error::NotFound)
     ));
     assert!(kernel.sessions().await.unwrap().is_empty());
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmation_pins_the_revision_and_exposes_only_scoped_owner_facts() {
+    use miumiu_core::alignment::{
+        CardScope,
+        FactClass::{Feedback, Project},
+        MemoryEvent, OwnerTier, Why,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        drivers(
+            dir.path(),
+            MockModel::from_stream_turns([vec![Mock::text("ok")]]),
+        ),
+    )
+    .unwrap();
+    let scope = CardScope {
+        project: Some("alpha".into()),
+    };
+    let mut open = chat(dir.path());
+    open.project.clone_from(&scope.project);
+    let id = kernel.open(open).await.unwrap();
+    kernel
+        .submit(id, input("owner", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let through = through_turn(&mut kernel.watch(id, None), 1)
+        .await
+        .last()
+        .unwrap()
+        .seq;
+    assert!(matches!(
+        kernel
+            .remember(Uuid::now_v7(), Project, Scope::Global, "invalid".into())
+            .await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let other = kernel
+        .remember(
+            Uuid::now_v7(),
+            Personal,
+            Scope::Project("beta".into()),
+            "other".into(),
+        )
+        .await
+        .unwrap();
+    let feedback = kernel
+        .remember(Uuid::now_v7(), Feedback, Scope::Global, "correction".into())
+        .await
+        .unwrap();
+    kernel
+        .remember(Uuid::now_v7(), Knowledge, Scope::Global, "knowledge".into())
+        .await
+        .unwrap();
+    kernel
+        .distill(Distillation {
+            session: id,
+            from: 0,
+            through,
+            changes: vec![DistilledChange::Add {
+                class: Project,
+                text: "pending".into(),
+                sources: vec![1],
+            }],
+        })
+        .await
+        .unwrap();
+    let pending = kernel
+        .memories(Some(Project), None, 1)
+        .await
+        .unwrap()
+        .memories
+        .remove(0);
+    assert_eq!(pending.scope, Scope::Project("alpha".into()));
+    assert_eq!(pending.tier, Tier::Observed);
+    let (before, basis) = kernel.card_facts(scope.clone()).await.unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, feedback.id);
+    assert_eq!(before[0].tier, OwnerTier::Stated);
+    assert!(matches!(
+        kernel.confirm(Uuid::now_v7(), pending.id, 0, None).await,
+        Err(Error::MemoryConflict { current: 1 })
+    ));
+    let op = Uuid::now_v7();
+    let confirmed = kernel
+        .confirm(op, pending.id, 1, Some("reviewed".into()))
+        .await
+        .unwrap();
+    assert_eq!(confirmed.tier, Tier::OwnerConfirmed);
+    assert_eq!(confirmed.revision, 2);
+    assert_eq!(confirmed.sources, pending.sources);
+    assert_eq!(kernel.clear_memory().await.unwrap(), 0);
+    let kernel = kernel.reopen(path).await.unwrap();
+    assert_eq!(
+        kernel
+            .confirm(op, pending.id, 1, Some("reviewed".into()))
+            .await
+            .unwrap(),
+        confirmed
+    );
+    assert!(matches!(
+        kernel.confirm(Uuid::now_v7(), pending.id, 2, None).await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let batches = kernel.events_after(basis).await.unwrap();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0].events,
+        [MemoryEvent::Confirmed { fact: pending.id }]
+    );
+    let (facts, next) = kernel.card_facts(scope.clone()).await.unwrap();
+    assert_eq!(
+        next,
+        kernel.inbox(None).next().await.unwrap().hints.memory.0
+    );
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0], before[0]);
+    assert_eq!(facts[1].tier, OwnerTier::Confirmed);
+    assert_eq!(facts[1].statement, "reviewed");
+    let (global, _) = kernel.card_facts(CardScope::default()).await.unwrap();
+    assert_eq!(global, before);
+    assert!(facts.iter().all(|f| f.id != other.id));
+    let preview = kernel.purge(id, None).await.unwrap();
+    kernel.purge(id, Some(preview.digest)).await.unwrap();
+    assert_eq!(kernel.card_facts(scope).await.unwrap().0, before);
+    assert_eq!(
+        kernel.events_after(next).await.unwrap()[0].events,
+        [MemoryEvent::Invalidated {
+            fact: pending.id,
+            why: Why::SourcePurged
+        }]
+    );
     kernel.shutdown().await.unwrap();
 }
 

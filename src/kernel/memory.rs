@@ -2,11 +2,12 @@
 //! Only host code can submit a validated distillation round. No model or
 //! tool receives the store, an unbounded query, or the writer handle.
 use super::{Error, Kernel, Result, SessionId};
+use miumiu_core::alignment::{CardFact, CardScope, FactClass, Scope};
 use mmdb::store::memory::{Applied, Mutation, OwnerEdit};
 use uuid::Uuid;
 
 pub use mmdb::store::memory::{
-    Distillation, DistilledChange, Memory, MemoryClass, MemoryCursor, MemoryPage, Origin, Source,
+    Distillation, DistilledChange, EventBatch, Memory, MemoryCursor, MemoryPage, Source,
     MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
 };
 
@@ -48,12 +49,53 @@ impl Kernel {
 
     pub async fn memories(
         &self,
-        class: Option<MemoryClass>,
+        class: Option<FactClass>,
         after: Option<MemoryCursor>,
         limit: usize,
     ) -> Result<MemoryPage> {
         self.reader
             .read(move |db| db.memories(class, after, limit).map_err(Error::request))
+            .await
+    }
+
+    /// Return whole commits in cursor order. Resume after the last batch.
+    pub async fn events_after(&self, after: u64) -> Result<Vec<EventBatch>> {
+        self.reader
+            .read(move |db| {
+                Ok(db
+                    .events_after(mmdb::CommitCursor(after))
+                    .take(100)
+                    .collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    /// Only active Owner-tier statements in this session's scope can reach
+    /// a provider. Freeze the basis in the same snapshot as the projection.
+    pub async fn card_facts(&self, scope: CardScope) -> Result<(Vec<CardFact>, u64)> {
+        self.reader
+            .read(move |db| {
+                let mut facts = Vec::new();
+                let mut after = None;
+                loop {
+                    let page = db.memories(None, after, 100)?;
+                    facts.extend(page.memories.into_iter().filter_map(|item| {
+                        let tier = item.tier.owner()?;
+                        scope.includes(item.class, &item.scope).then_some(CardFact {
+                            id: item.id,
+                            class: item.class,
+                            tier,
+                            scope: item.scope,
+                            statement: item.text,
+                            since_ms: item.revised_at_ms,
+                        })
+                    }));
+                    let Some(next) = page.next else { break };
+                    after = Some(next);
+                }
+                facts.sort_unstable_by_key(|f| (f.class, f.id));
+                Ok((facts, db.change_hints()?.memory.0))
+            })
             .await
     }
 
@@ -66,12 +108,14 @@ impl Kernel {
                 let mut after = None;
                 let mut statements = std::collections::BTreeMap::new();
                 loop {
-                    let page = db.memories(Some(MemoryClass::Personal), after, 100)?;
+                    let page = db.memories(Some(FactClass::Personal), after, 100)?;
                     let remaining = 100 - statements.len();
                     statements.extend(
                         page.memories
                             .into_iter()
-                            .filter(|item| item.origin == Origin::Owner)
+                            .filter(|item| {
+                                item.tier.owner().is_some() && item.scope == Scope::Global
+                            })
                             .take(remaining)
                             .map(|item| (item.id, item.text)),
                     );
@@ -99,10 +143,11 @@ impl Kernel {
     pub async fn remember(
         &self,
         operation: Uuid,
-        class: MemoryClass,
+        class: FactClass,
+        scope: Scope,
         text: String,
     ) -> Result<Memory> {
-        self.owner_edit(operation, OwnerEdit::Add { class, text })
+        self.owner_edit(operation, OwnerEdit::Add { class, scope, text })
             .await
     }
 
@@ -114,6 +159,17 @@ impl Kernel {
         text: String,
     ) -> Result<Memory> {
         self.owner_edit(operation, OwnerEdit::Revise { id, expected, text })
+            .await
+    }
+
+    pub async fn confirm(
+        &self,
+        operation: Uuid,
+        id: Uuid,
+        expected: u64,
+        text: Option<String>,
+    ) -> Result<Memory> {
+        self.owner_edit(operation, OwnerEdit::Confirm { id, expected, text })
             .await
     }
 

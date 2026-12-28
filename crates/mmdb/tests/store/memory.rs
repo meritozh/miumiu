@@ -1,8 +1,11 @@
 use super::*;
+use miumiu_core::alignment::{
+    FactClass::{self, Knowledge, Personal},
+    MemoryEvent, Scope, Tier, Why,
+};
 use mmdb::store::memory::{
-    Applied, Distillation, DistilledChange, Memory,
-    MemoryClass::{self, Knowledge, Personal},
-    Mutation, Origin, OwnerEdit, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
+    Applied, Distillation, DistilledChange, Memory, Mutation, OwnerEdit, MAX_MEMORY_SOURCES,
+    MAX_MEMORY_TEXT_BYTES,
 };
 
 fn owner(operation: u128, edit: OwnerEdit) -> Mutation {
@@ -19,9 +22,10 @@ fn save(db: &Store, op: u128, edit: OwnerEdit) -> Memory {
     item
 }
 
-fn add(class: MemoryClass, text: &str) -> OwnerEdit {
+fn add(class: FactClass, text: &str) -> OwnerEdit {
     OwnerEdit::Add {
         class,
+        scope: Scope::Global,
         text: text.into(),
     }
 }
@@ -35,7 +39,7 @@ fn round(view: &SessionView, changes: Vec<DistilledChange>) -> Mutation {
     })
 }
 
-fn source(class: MemoryClass, text: &str, sources: Vec<u64>) -> DistilledChange {
+fn source(class: FactClass, text: &str, sources: Vec<u64>) -> DistilledChange {
     DistilledChange::Add {
         class,
         text: text.into(),
@@ -102,6 +106,26 @@ fn owner_edits_replay_check_revisions_and_page_the_latest_active_facts() {
     );
     assert_eq!(view.visibility_epoch().unwrap(), CommitCursor(0));
     assert_eq!(view.change_hints().unwrap().memory, CommitCursor(4));
+    let tail = view
+        .events_after(CommitCursor(2))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].cursor, CommitCursor(3));
+    assert_eq!(
+        tail[0].events,
+        [MemoryEvent::Revised {
+            fact: first.id,
+            revision: 2
+        }]
+    );
+    assert_eq!(
+        tail[1].events,
+        [MemoryEvent::Invalidated {
+            fact: first.id,
+            why: Why::OwnerForgot
+        }]
+    );
 }
 
 #[test]
@@ -183,6 +207,7 @@ fn only_settled_history_can_source_a_round_and_a_bad_change_rolls_back_every_row
         source(Personal, "duplicate", vec![1, 1]),
         source(Personal, "out of window", vec![100]),
         source(Personal, "missing", vec![]),
+        source(FactClass::Project, "missing project", vec![1]),
         source(Personal, "many", vec![1; MAX_MEMORY_SOURCES + 1]),
         DistilledChange::Forget {
             id: owner.id,
@@ -196,11 +221,12 @@ fn only_settled_history_can_source_a_round_and_a_bad_change_rolls_back_every_row
         ));
         let db = db.snapshot();
         assert_eq!(db.cursor().unwrap(), before);
+        assert_eq!(db.events_after(before).count(), 0);
         assert_eq!(db.distilled_through(sid(1)).unwrap(), 0);
         assert!(db.match_knowledge("rollback", 100).unwrap().is_empty());
         assert_eq!(db.memories_from_session(sid(1)).count(), 0);
     }
-    let changes = round(&chat, vec![user, source(Knowledge, "page", vec![3])]);
+    let changes = round(&chat, vec![user, source(Knowledge, "page", vec![3, 1])]);
     db.commit_memory(&changes, 3).unwrap();
     assert_eq!(
         db.snapshot().distilled_through(sid(1)).unwrap(),
@@ -210,6 +236,36 @@ fn only_settled_history_can_source_a_round_and_a_bad_change_rolls_back_every_row
         db.commit_memory(&changes, 4),
         Err(StoreError::Stale)
     ));
+    let batch = db.snapshot().events_after(before).next().unwrap().unwrap();
+    assert_eq!(batch.cursor, db.snapshot().change_hints().unwrap().memory);
+    assert!(matches!(
+        batch.events.as_slice(),
+        [
+            MemoryEvent::Asserted {
+                tier: Tier::Observed,
+                class: Personal,
+                scope: Scope::Global,
+                ..
+            },
+            MemoryEvent::Asserted {
+                tier: Tier::Inferred,
+                class: Knowledge,
+                scope: Scope::Global,
+                ..
+            }
+        ]
+    ));
+    for event in &batch.events {
+        let current = db.snapshot().memory(event.fact()).unwrap().unwrap();
+        assert_eq!(
+            current.tier,
+            if current.class == Personal {
+                Tier::Observed
+            } else {
+                Tier::Inferred
+            }
+        );
+    }
     let (_, Applied::Count(2)) = db.commit_memory(&Mutation::ClearDistilled, 5).unwrap() else {
         panic!()
     };
@@ -240,7 +296,7 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
     };
     let a = finish(sid(1));
     let b = finish(sid(2));
-    let old = round(&a, vec![source(Knowledge, "old", vec![1])]);
+    let old = round(&a, vec![source(Knowledge, "old-statement-547", vec![1])]);
     db.commit_memory(&old, 1).unwrap();
     let id = db.snapshot().match_knowledge("old", 100).unwrap()[0].id;
     db.commit_memory(
@@ -250,7 +306,7 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
                 DistilledChange::Revise {
                     id,
                     expected: 1,
-                    text: "new".into(),
+                    text: "revised-statement-547".into(),
                     sources: vec![1],
                 },
                 source(Knowledge, "independent", vec![1]),
@@ -267,19 +323,32 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
     let edit = OwnerEdit::Revise {
         id,
         expected: Some(2),
-        text: "edited".into(),
+        text: "edited-statement-547".into(),
     };
     let item = save(&db, 3, edit.clone());
     assert!(item.sources.is_empty());
-    assert_eq!(item.origin, Origin::Owner);
+    assert_eq!(item.tier, Tier::OwnerStated);
     let before = db.snapshot();
+    let after = before.cursor().unwrap();
     let cursor = db.purge(&[(sid(1), a.state.version)]).unwrap();
+    assert_eq!(before.events_after(after).count(), 0);
     assert_eq!(before.match_knowledge("edited", 100).unwrap(), [item]);
     drop(before);
     drop(db);
     let db = Store::open(&path).unwrap();
     let view = db.snapshot();
     assert_eq!(view.memory(id).unwrap(), None);
+    let purge = view.events_after(after).next().unwrap().unwrap();
+    assert_eq!(purge.cursor, cursor);
+    assert_eq!(
+        purge.events,
+        [MemoryEvent::Invalidated {
+            fact: id,
+            why: Why::SourcePurged
+        }]
+    );
+    assert_eq!(view.events_after(cursor).count(), 0);
+    assert_eq!(view.events_after(CommitCursor(0)).count(), 4);
     assert_eq!(view.memories_from_session(sid(1)).count(), 0);
     assert_eq!(view.memories_from_session(sid(2)).count(), 1);
     assert_eq!(view.distilled_through(sid(1)).unwrap(), 0);
@@ -292,6 +361,32 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
         db.commit_memory(&owner(3, edit), 6),
         Err(StoreError::Gone)
     ));
+    drop(view);
+    drop(db);
+    assert_no_statement(&path, b"statement-547");
+}
+
+// Inspect every live key and value, including receipts and the append-only
+// journal. A stale payload could otherwise hide behind a missing index.
+fn assert_no_statement(path: &std::path::Path, marker: &[u8]) {
+    use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase};
+    let engine = SingleWriterTxDatabase::builder(path).open().unwrap();
+    let snapshot = engine.read_tx();
+    assert!(engine.keyspace_exists("memory_events"));
+    for name in engine.list_keyspace_names() {
+        let space = engine
+            .keyspace(&name, KeyspaceCreateOptions::default)
+            .unwrap();
+        for row in snapshot.iter(&space) {
+            let (key, value) = row.into_inner().unwrap();
+            for bytes in [key.as_ref(), value.as_ref()] {
+                assert!(
+                    !bytes.windows(marker.len()).any(|w| w == marker),
+                    "statement in {name}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -311,6 +406,7 @@ fn expiration_retires_originals_but_preserves_source_identity_until_purge() {
     let change = round(&view, vec![source(Knowledge, "survives", vec![1])]);
     db.commit_memory(&change, 1).unwrap();
     let before = db.snapshot();
+    let before_expiry = before.cursor().unwrap();
     let at = db.expire(&[(id, view.state.version)], 123).unwrap();
     assert_eq!(before.records(id, 0).count(), 2);
     assert!(before.head(id).unwrap().is_some());
@@ -326,6 +422,7 @@ fn expiration_retires_originals_but_preserves_source_identity_until_purge() {
     assert!(now.session(id).unwrap().is_none());
     assert_eq!(now.blob_refcount(view.head.system).unwrap(), 0);
     assert_eq!(now.change_hints().unwrap().memory, at);
+    assert_eq!(now.events_after(before_expiry).count(), 0);
     let item = now.match_knowledge("survives", 100).unwrap().remove(0);
     assert_eq!(item.sources[0].session, id);
     assert!(matches!(

@@ -513,8 +513,8 @@ fn run_reset() -> Result<()> {
         );
     }
     println!(
-        "This moves all sessions, memories, projects and layout state from {} to {}.\nThe next start begins empty. Config, skills and workspace files stay.",
-        paths.state_dir, paths.retired_dir
+        "This moves all sessions, memories, projects and layout state from {} to {}.\nThe next start begins with an empty {} store. Config, skills and workspace files stay.",
+        paths.state_dir, paths.retired_dir, reset::STORE_FORMAT_ID
     );
     print!("Type `reset` to continue: ");
     io::stdout().flush()?;

@@ -80,7 +80,7 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
     .unwrap();
     let id = kernel.open(chat(dir.path())).await.unwrap();
     kernel
-        .remember(Uuid::now_v7(), Personal, "owner fact".into())
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "owner fact".into())
         .await
         .unwrap();
     let failed = turn(&kernel, id, "failed input").await;
@@ -89,6 +89,8 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
             r#"{"changes":[
             {"op":"forget","memory":"m1"},
             {"op":"add","class":"personal","text":"unsafe","sources":[2]},
+            {"op":"add","class":"knowledge","text":"forged","tier":"owner_stated","sources":[2]},
+            {"op":"add","class":"feedback","text":"premature","sources":[1]},
             {"op":"add","class":"personal","text":"assistant","sources":[3]},
             {"op":"add","class":"personal","text":"tea","sources":[1]},
             {"op":"add","class":"knowledge","text":"block","sources":[2,2]}
@@ -146,7 +148,9 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
         (items[0].text.as_str(), items[0].sources[0].seq),
         ("tea", failed + 1)
     );
-    assert_eq!(items[1].origin, Origin::Owner);
+    assert_eq!(items[0].tier, Tier::Observed);
+    assert_eq!(items[1].tier, Tier::OwnerStated);
+    assert_eq!(items[2].tier, Tier::Inferred);
     assert_eq!(items[2].sources.len(), 1);
     assert!(rows
         .iter()
@@ -164,6 +168,9 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
     assert_eq!(second["records"].as_array().unwrap().len(), 2);
     assert!(!second.to_string().contains("private"));
     assert_eq!(second["memories"][2]["text"], "block");
+    assert_eq!(second["memories"][0]["tier"], "observed");
+    assert_eq!(second["memories"][1]["tier"], "owner_stated");
+    assert_eq!(second["memories"][2]["tier"], "inferred");
     let edited = kernel.memory(items[0].id).await.unwrap();
     assert_eq!((edited.revision, edited.text.as_str()), (2, "coffee"));
     assert!(kernel.memory(items[2].id).await.unwrap().forgotten);

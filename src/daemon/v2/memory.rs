@@ -1,7 +1,7 @@
 //! Only the composition's granted memory feature may expose owner controls.
 //! Operations, expected revisions and citations are interpreted by Kernel.
 use super::{invalid, view, wire, ApiError, App, Reply};
-use crate::kernel::{memory::MemoryClass, Kernel};
+use crate::kernel::Kernel;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -9,7 +9,10 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use miumiu_core::profiles::KNOWLEDGE_MEMORY;
+use miumiu_core::{
+    alignment::{FactClass, Scope},
+    profiles::KNOWLEDGE_MEMORY,
+};
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<App> {
@@ -29,10 +32,10 @@ fn granted(app: &App) -> Result<&Kernel, ApiError> {
     Ok(app.kernel())
 }
 
-fn class(kind: wire::MemoryClass) -> MemoryClass {
+fn class(kind: wire::MemoryClass) -> FactClass {
     match kind {
-        wire::MemoryClass::Personal => MemoryClass::Personal,
-        wire::MemoryClass::Knowledge => MemoryClass::Knowledge,
+        wire::MemoryClass::Personal => FactClass::Personal,
+        wire::MemoryClass::Knowledge => FactClass::Knowledge,
     }
 }
 
@@ -70,7 +73,7 @@ async fn detail(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Mem
 
 async fn remember(State(app): State<App>, Json(body): Json<wire::Remember>) -> Reply<wire::Memory> {
     let memory = granted(&app)?
-        .remember(body.operation, class(body.class), body.text)
+        .remember(body.operation, class(body.class), Scope::Global, body.text)
         .await?;
     Ok(Json(view::memory(memory)))
 }

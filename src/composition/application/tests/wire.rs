@@ -52,7 +52,7 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
     fs::write(&note, "first file contents").unwrap();
     let fact = app
         .kernel()
-        .remember(Uuid::now_v7(), MemoryClass::Personal, "原始偏好".into())
+        .remember(Uuid::now_v7(), FactClass::Personal, Scope::Global, "原始偏好".into())
         .await
         .unwrap();
     let open = app.prepare_session(Default::default()).await.unwrap();

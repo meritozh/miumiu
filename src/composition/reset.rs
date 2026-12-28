@@ -1,10 +1,8 @@
 //! The daemon owns state-v2 as one unit, even during onboarding. Reset
 //! retires the directory with one rename, including the private capability.
 use anyhow::{ensure, Context, Result};
-use mmdb::{
-    store::STORE_FORMAT_ID,
-    store_format::{require_managed_store, StoreLease},
-};
+pub use mmdb::store::STORE_FORMAT_ID;
+use mmdb::store_format::{require_managed_store, StoreLease};
 use plugin_config::RuntimePaths;
 use std::{
     fs,
@@ -32,9 +30,10 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
         } else if !current
             || !entry.file_type()?.is_file()
             || entry.file_name() == "memory-operator.capability"
+            || entry.file_name() == "memory-operator-v8.capability"
         {
             anyhow::bail!(
-                "legacy state at {}. Stop the daemon and run `miumiu reset` before starting this build",
+                "legacy state at {}. Stop the daemon and run `miumiu reset` before starting {STORE_FORMAT_ID}",
                 entry.path().display()
             );
         }
@@ -56,12 +55,15 @@ pub fn retire_state(paths: &RuntimePaths) -> Result<PathBuf> {
         state.display()
     );
     let _state = state_lease(paths)?;
-    let store = Path::new(&paths.store_dir);
-    let _store = store
-        .try_exists()?
-        .then(|| StoreLease::acquire(store))
-        .transpose()
-        .context("kernel store is in use. Stop the daemon first")?;
+    let mut leases = Vec::new();
+    for store in [PathBuf::from(&paths.store_dir), state.join("mmdb-v8")] {
+        if store.try_exists()? {
+            leases.push(
+                StoreLease::acquire(store)
+                    .context("kernel store is in use. Stop the daemon first")?,
+            );
+        }
+    }
     fs::create_dir_all(&paths.retired_dir)?;
     let name = state
         .file_name()
@@ -119,6 +121,28 @@ mod tests {
     }
 
     #[test]
+    fn v8_store_and_capability_require_an_explicit_reset_to_v9() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let state = Path::new(&paths.state_dir);
+        fs::write(state.join("memory-operator-v8.capability"), "legacy").unwrap();
+        let err = check_store_formats(&paths).unwrap_err().to_string();
+        assert!(err.contains("mmdb-v9") && err.contains("miumiu reset"));
+        fs::create_dir(state.join("mmdb-v8")).unwrap();
+        assert!(check_store_formats(&paths).is_err());
+        assert!(!Path::new(&paths.store_dir).exists());
+        let lease = StoreLease::acquire(state.join("mmdb-v8")).unwrap();
+        assert!(retire_state(&paths).is_err());
+        drop(lease);
+        let old = retire_state(&paths).unwrap();
+        assert!(old.join("mmdb-v8").is_dir());
+        assert!(old.join("memory-operator-v8.capability").is_file());
+        assert!(!paths.memory_operator_capability().exists());
+        assert_eq!(Path::new(&paths.store_dir), state.join(STORE_FORMAT_ID));
+    }
+
+    #[test]
     fn reset_excludes_onboarding_and_open_kernel_stores() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
@@ -131,6 +155,6 @@ mod tests {
         assert!(retire_state(&paths).is_err());
         drop(store);
         let retired = retire_state(&paths).unwrap();
-        require_managed_store(retired.join("mmdb-v8"), STORE_FORMAT_ID).unwrap();
+        require_managed_store(retired.join(STORE_FORMAT_ID), STORE_FORMAT_ID).unwrap();
     }
 }
