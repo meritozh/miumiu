@@ -61,9 +61,30 @@ const MCP_CANCEL_TIMEOUT_SECS: u64 = 5;
 /// DELETE requests receive a total deadline, while a healthy SSE body is not
 /// forcibly expired every request-timeout interval.
 #[derive(Clone)]
-struct BoundedMcpHttpClient {
+pub(crate) struct BoundedMcpHttpClient {
     request_client: reqwest::Client,
     stream_client: reqwest::Client,
+}
+
+impl BoundedMcpHttpClient {
+    pub(crate) fn new() -> Result<Self> {
+        let base_client = || {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(
+                    MCP_HTTP_CONNECT_TIMEOUT_SECS,
+                ))
+        };
+        Ok(Self {
+            request_client: base_client()
+                .timeout(std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS))
+                .build()
+                .context("failed to build bounded MCP request client")?,
+            stream_client: base_client()
+                .build()
+                .context("failed to build redirect-safe MCP streaming client")?,
+        })
+    }
 }
 
 impl StreamableHttpClient for BoundedMcpHttpClient {
@@ -322,22 +343,7 @@ impl McpClientManager {
                     .context(format!("failed to connect to MCP server '{name}'"))
             }
             McpServerConfig::StreamableHttp(config) => {
-                let base_client = || {
-                    reqwest::Client::builder()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .connect_timeout(std::time::Duration::from_secs(
-                            MCP_HTTP_CONNECT_TIMEOUT_SECS,
-                        ))
-                };
-                let client = BoundedMcpHttpClient {
-                    request_client: base_client()
-                        .timeout(std::time::Duration::from_secs(MCP_REQUEST_TIMEOUT_SECS))
-                        .build()
-                        .context("failed to build bounded MCP request client")?,
-                    stream_client: base_client()
-                        .build()
-                        .context("failed to build redirect-safe MCP streaming client")?,
-                };
+                let client = BoundedMcpHttpClient::new()?;
                 let mut headers = HashMap::new();
                 for (name, value) in &config.headers {
                     headers.insert(
