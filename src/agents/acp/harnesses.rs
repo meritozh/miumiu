@@ -15,7 +15,8 @@ use anyhow::{ensure, Context, Result};
 use futures::future::BoxFuture;
 use miumiu_contracts::permission::RuntimeMode::*;
 use plugin_config::{CustomAgent, HarnessEntry};
-use std::{path::Path, sync::Arc};
+use crate::kernel::ports::ExternalAgent;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 type Build = Box<dyn Fn(HarnessConfig, ModeRow) -> Agent + Send + Sync>;
 
@@ -38,6 +39,22 @@ impl Connect for Adapter {
         let config = self.command.config.clone().with_cwd(cwd).with_permission_mode(permission);
         Ok((self.build)(config, row))
     }
+}
+
+/// Only validated, configured entries may receive a kernel disclosure.
+/// Availability and mode checks stay lazy and local to the selected agent.
+pub fn external_drivers(
+    entries: &BTreeMap<String, HarnessEntry>,
+    env: &Env,
+    sandbox: &Arc<Sandbox>,
+) -> BTreeMap<String, Arc<dyn ExternalAgent>> {
+    entries
+        .iter()
+        .map(|(id, entry)| {
+            let driver: Arc<dyn ExternalAgent> = driver_for(id, entry, env, sandbox);
+            (id.clone(), driver)
+        })
+        .collect()
 }
 
 pub fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Arc<Sandbox>) -> Arc<AcpDriver> {
@@ -213,7 +230,7 @@ fn result_usage(meta: &Meta, _: bool) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernel::ports::{ExternalAgent, ExternalTarget};
+    use crate::kernel::ports::ExternalTarget;
     use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
     use std::os::unix::fs::PermissionsExt;
 
@@ -245,6 +262,47 @@ mod tests {
         assert_eq!(thread_usage(&meta, false), Some((120, 7)));
         assert_eq!(thread_usage(&meta, true), None);
         assert_eq!(result_usage(&meta, true), Some((11, 8)));
+    }
+
+    #[tokio::test]
+    async fn saved_profiles_bind_only_their_own_driver_and_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = plugin_config::RuntimePaths::resolve(tmp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let exe = tmp.path().join("scripted");
+        std::fs::write(&exe, "#!/bin/sh\n[ \"$1\" = --version ] && echo codex-cli 0.179.0\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved = serde_json::json!({
+            "llm": {"providers": {}, "routing": {}},
+            "harnesses": {
+                "review": {"kind":"acp","command":exe,"modes":{"plan":"plan"}},
+                "code": {"kind":"codex","command":exe},
+                "absent": {"kind":"claude","command":tmp.path().join("missing")}
+            }
+        });
+        std::fs::write(&paths.config, saved.to_string()).unwrap();
+        let plugin_config::LoadConfigResult::Ok(config) = plugin_config::load_config(&paths).unwrap()
+        else {
+            panic!("saved config was not loaded")
+        };
+        let sandbox = Sandbox::new(tmp.path().to_owned(), Default::default()).unwrap();
+        let env = Env { vars: vec![], home: None };
+        let drivers = external_drivers(&config.harnesses, &env, &sandbox);
+        assert_eq!(drivers.keys().collect::<Vec<_>>(), ["absent", "code", "review"]);
+        let mut target = ExternalTarget {
+            profile: "review".into(),
+            cwd: sandbox.root().to_owned(),
+            mode: EffectiveMode { interaction: InteractionMode::Plan, ..Default::default() },
+        };
+        assert!(drivers["review"].probe(&target).await.unwrap().resumable);
+        assert!(drivers["code"].probe(&target).await.is_err());
+        target.profile = "code".into();
+        assert!(!drivers["code"].probe(&target).await.unwrap().resumable);
+        target.mode.interaction = InteractionMode::Default;
+        target.profile = "review".into();
+        assert!(drivers["review"].probe(&target).await.is_err());
+        target.profile = "absent".into();
+        assert!(drivers["absent"].probe(&target).await.is_err());
     }
 
     #[tokio::test]

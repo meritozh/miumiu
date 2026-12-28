@@ -15,7 +15,7 @@ use crate::kernel::ports::{
 };
 use crate::tools::sandbox::Sandbox;
 use anyhow::{ensure, Context, Result};
-pub use harnesses::driver_for;
+pub use harnesses::{driver_for, external_drivers};
 use launch::Connect;
 pub use launch::Env;
 use miumiu_contracts::harness::{DriverTraits, NativeBinding};
