@@ -370,3 +370,66 @@ async fn zoom_pages_redact_before_splitting_and_recheck_expiry_and_purge() {
     ));
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untrusted_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call("look", "recall", json!({"query":"orchid"}))],
+        vec![Mock::text("done")],
+        vec![Mock::text("ok")],
+        vec![Mock::text("ok")],
+    ]);
+    let app = start(&paths, &model).await;
+    let kernel = app.kernel();
+    let mut open = app.prepare_session(Default::default()).await.unwrap();
+    open.project = Some("garden".into());
+    let parent = kernel.open(open).await.unwrap();
+    kernel
+        .remember(
+            Uuid::now_v7(),
+            FactClass::Project,
+            Scope::Project("garden".into()),
+            "orchid-marker".into(),
+        )
+        .await
+        .unwrap();
+    let through = turn(kernel, parent, 0, "check").await;
+    let other = app.prepare_session(Default::default()).await.unwrap();
+    let mut untrusted = app
+        .prepare_session(SessionOptions {
+            agent: SessionAgent::Pinned {
+                provider: ProviderId::Anthropic,
+                model: "fixture",
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    untrusted.project = Some("garden".into());
+    for next in [untrusted, other] {
+        let fork = kernel.fork_with(parent, through, next).await.unwrap();
+        turn(kernel, fork, through, "continue").await;
+        // Owner audit history remains intact even where the route cannot see it.
+        assert!(results(kernel, fork, 1).await[0]
+            .text()
+            .contains("orchid-marker"));
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[1]
+        .messages
+        .last()
+        .unwrap()
+        .text_estimate()
+        .contains("orchid-marker"));
+    for request in &requests[2..] {
+        assert!(!request.system.as_deref().unwrap().contains("orchid-marker"));
+        assert!(request
+            .messages
+            .iter()
+            .all(|m| !m.text_estimate().contains("orchid-marker")));
+    }
+    app.shutdown().await.unwrap();
+}

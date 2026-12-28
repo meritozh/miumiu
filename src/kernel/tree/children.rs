@@ -61,6 +61,7 @@ impl Tree {
             .map_err(|_| Rejection::Denied)?;
         spec.id = id;
         spec.disclose_memory = false;
+        spec.memory_visible_from = 1;
         spec.kind = SessionKind::Child {
             parent,
             call: dispatch.intent.call,

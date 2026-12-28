@@ -203,8 +203,18 @@ impl Kernel {
             Some((parent, _)) => parent.epoch.checked_add(1).ok_or(HeadError::InvalidEpoch)?,
             None => 1,
         };
+        // A cold fork retains its audit trail. Do not reauthorize memory
+        // disclosures copied across a project or route boundary.
+        let memory_visible_from = match source {
+            None => 1,
+            Some((parent, at)) if parent.disclose_memory && parent.project == open.project => {
+                parent.memory_visible_from.min(at.saturating_add(1))
+            }
+            Some((_, at)) => at.saturating_add(1),
+        };
         let spec = SessionSpec {
             id,
+            memory_visible_from,
             session_root: id,
             kind: SessionKind::Chat,
             disclose_memory: open.disclose_memory && matches!(open.agent, AgentRef::Builtin { .. }),

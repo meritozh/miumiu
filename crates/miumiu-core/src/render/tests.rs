@@ -179,8 +179,8 @@ fn compaction_replaces_only_the_prefix_and_history_includes_the_summary() {
                 text: "short".into(),
                 provider_item: item
             },
-            message(&input("keep"), head.spec()).unwrap(),
-            message(&input("steer"), head.spec()).unwrap(),
+            message(&input("keep"), true).unwrap(),
+            message(&input("steer"), true).unwrap(),
         ]
     );
     let next = head
@@ -188,10 +188,7 @@ fn compaction_replaces_only_the_prefix_and_history_includes_the_summary() {
         .unwrap();
     let cold = render(&next, &log);
     assert_ne!(cold.cache_scope, plan.cache_scope);
-    assert_eq!(
-        cold.messages,
-        [message(&input("steer"), next.spec()).unwrap()]
-    );
+    assert_eq!(cold.messages, [message(&input("steer"), true).unwrap()]);
 }
 
 #[test]

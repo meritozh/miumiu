@@ -98,6 +98,7 @@ fn head(id: SessionId) -> SessionHead {
             id,
             session_root: id,
             disclose_memory: false,
+            memory_visible_from: 1,
             kind: SessionKind::Chat,
             agent: AgentRef::External {
                 profile: "scripted".into(),

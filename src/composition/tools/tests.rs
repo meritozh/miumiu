@@ -33,6 +33,7 @@ fn session(cwd: &Path) -> SessionSpec {
         id,
         session_root: id,
         disclose_memory: false,
+        memory_visible_from: 1,
         kind: SessionKind::Chat,
         agent: AgentRef::Builtin {
             route: "builtin".into(),

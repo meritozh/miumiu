@@ -109,11 +109,7 @@ impl Compaction {
             text: self.summary.clone(),
             provider_item: self.provider_item,
         }];
-        after.extend(
-            visible[cut..]
-                .iter()
-                .filter_map(|r| message(&r.entry, spec)),
-        );
+        after.extend(projected(&visible[cut..], spec).map(|(_, message)| message));
         if serde_json::to_vec(&after).ok()?.len() >= serde_json::to_vec(&before).ok()?.len() {
             return None;
         }
@@ -151,20 +147,51 @@ fn project(window: Window<'_>, spec: &SessionSpec) -> (Vec<Message>, usize) {
 
     let mut history_len = messages.len();
     let mut turn = None;
-    for record in retained {
-        let Some(message) = message(&record.entry, spec) else {
-            continue;
-        };
-        if turn != Some(record.turn) {
+    for (number, message) in projected(retained, spec) {
+        if turn != Some(number) {
             history_len = messages.len();
-            turn = Some(record.turn);
+            turn = Some(number);
         }
         messages.push(message);
     }
     (messages, history_len)
 }
 
-fn message(entry: &Entry, spec: &SessionSpec) -> Option<Message> {
+/// A copied tool call and its result are one disclosure. Omit the pair
+/// together so the provider never sees a dangling call or an orphan result.
+/// Only a closed fork prefix can contain out-of-scope memory intents.
+fn projected<'a>(
+    window: Window<'a>,
+    spec: &'a SessionSpec,
+) -> impl Iterator<Item = (Turn, Message)> + 'a {
+    let hidden = window
+        .iter()
+        .take_while(|record| !spec.disclose_memory || record.seq < spec.memory_visible_from)
+        .filter_map(|record| match &record.entry {
+            Entry::Intent(intent) if intent.policy.execution == Execution::Memory => {
+                Some(intent.call)
+            }
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    window.iter().filter_map(move |record| {
+        let disclose = spec.disclose_memory && record.seq >= spec.memory_visible_from;
+        let mut item = message(&record.entry, disclose)?;
+        match &mut item {
+            Message::Tool { call, .. } if hidden.contains(call) => return None,
+            Message::Assistant { items, .. } if !hidden.is_empty() => {
+                items.retain(|item| !matches!(item, ModelItem::ToolCall { call, .. } if hidden.contains(call)));
+                if items.is_empty() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some((record.turn, item))
+    })
+}
+
+fn message(entry: &Entry, disclose_memory: bool) -> Option<Message> {
     Some(match entry {
         Entry::Input { author, parts, .. } => Message::Input {
             author: *author,
@@ -174,7 +201,7 @@ fn message(entry: &Entry, spec: &SessionSpec) -> Option<Message> {
             kind: ContextKind::MemoryDelta,
             text,
         } => {
-            if !spec.disclose_memory {
+            if !disclose_memory {
                 return None;
             }
             Message::Context {

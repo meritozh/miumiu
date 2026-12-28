@@ -66,6 +66,8 @@ pub struct SessionSpec {
     pub features: FeatureSnapshot,
     /// Frozen host authorization to disclose personal memory to this route.
     pub disclose_memory: bool,
+    /// Earliest log position whose memory disclosures belong to this scope.
+    pub memory_visible_from: Seq,
     pub model: Model,
     pub forked_from: Option<(SessionId, Seq)>,
     pub epoch: HeadEpoch,
@@ -210,6 +212,7 @@ impl SessionHead {
         let mut head = self.clone();
         let spec = &mut head.record.spec;
         spec.forked_from = Some((spec.id, at));
+        spec.memory_visible_from = spec.memory_visible_from.min(at.saturating_add(1));
         spec.id = id;
         spec.kind = SessionKind::Chat;
         head
@@ -253,6 +256,7 @@ pub(crate) fn test_head() -> SessionHead {
         cwd: "/project".into(),
         mode_ceiling: EffectiveMode::default(),
         disclose_memory: true,
+        memory_visible_from: 1,
         features: FeatureSnapshot::default(),
         model: Model {
             id: "mock".into(),
