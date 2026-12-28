@@ -11,6 +11,8 @@ use std::{fs, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+mod wire;
+
 fn config() -> Value {
     let route = json!({"provider":"openai","model":"fixture"});
     json!({
