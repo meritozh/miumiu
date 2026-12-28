@@ -1,4 +1,3 @@
-use crate::rooted_file;
 use crate::tools::confinement::{Access, Confinement, ProcessPolicy, Profile};
 use std::collections::BTreeSet;
 use std::os::unix::ffi::OsStrExt;
@@ -159,11 +158,6 @@ impl Sandbox {
     }
     pub fn replace(&self, resolved: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         crate::rooted_file::replace(&self.directory, resolved.strip_prefix(&self.root)?, bytes)
-    }
-
-    pub fn pin_target(&self, candidate: &str) -> anyhow::Result<crate::rooted_file::PinnedTarget> {
-        let resolved = self.jail(candidate)?;
-        rooted_file::PinnedTarget::capture(&self.directory, resolved.strip_prefix(&self.root)?)
     }
 
     pub fn limits(&self) -> SandboxLimits {

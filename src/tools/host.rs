@@ -15,13 +15,7 @@ use miumiu_core::{
     session::{SessionKind, SessionSpec, ToolDefinition},
     tool::ApprovalClass,
 };
-use std::{
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-};
+use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
 pub struct SnapshotHost {
@@ -139,22 +133,12 @@ impl ToolHost for SnapshotHost {
             Ok(tools) => tools,
             Err(err) => return Completion::Err(err.to_string()),
         };
-        let abort = Arc::new(AtomicBool::new(stop.is_cancelled()));
-        let mut context = ToolInvocationContext::new(tools.scope(), &call.session.features)
-            .with_invocation_id(call.intent.call.0.to_string());
-        context.attempt_abort = Some(abort.clone());
-        let execute = tools.execute(&call.intent.policy.tool, call.arguments, &context);
-        tokio::pin!(execute);
-        // Don't infer absence of effects from cancellation. Cooperative
-        // handlers observe the flag. Drain to the handler's actual result.
-        let result = tokio::select! {
-            biased;
-            _ = stop.cancelled() => {
-                abort.store(true, Ordering::SeqCst);
-                execute.await
-            }
-            result = &mut execute => result,
-        };
+        // A cooperative handler observes the kernel token directly. Always
+        // drain its actual result, since cancellation cannot rule out a write.
+        let context = ToolInvocationContext::for_call(tools.scope(), &call.session.features, stop);
+        let result = tools
+            .execute(&call.intent.policy.tool, call.arguments, &context)
+            .await;
         match result.outcome {
             ToolOutcome::Succeeded => Completion::Ok(result.output.to_string()),
             ToolOutcome::EffectUnknown => Completion::EffectUnknown,

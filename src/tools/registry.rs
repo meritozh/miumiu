@@ -165,7 +165,7 @@ impl ToolSetSnapshot {
         context: &ToolInvocationContext,
     ) -> ToolResult {
         if context.feature_scope != self.scope
-            || context.feature_digest.as_deref() != Some(self.feature_digest())
+            || context.feature_digest != self.feature_digest()
         {
             return ToolResult::rejected("tool snapshot belongs to a different feature scope");
         }

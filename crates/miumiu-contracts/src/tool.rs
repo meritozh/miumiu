@@ -35,11 +35,3 @@ impl<H> std::fmt::Debug for Tool<H> {
             .finish()
     }
 }
-
-/// An immutable invocation prepared by its real handler for human approval.
-/// Effective identity is hashed by the host. Only the preview is displayed.
-pub struct PreparedEffect<H> {
-    pub effective_input: serde_json::Value,
-    pub description: String,
-    pub handler: H,
-}

@@ -15,11 +15,6 @@ struct ShellHandler {
 
 #[async_trait::async_trait]
 impl ToolHandler for ShellHandler {
-    fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
-        let (command, _) = shell_arguments(input)?;
-        Ok(serde_json::json!({"command":command,"workspace":self.sandbox.root()}))
-    }
-
     async fn execute(
         &self,
         input: &serde_json::Value,
@@ -108,7 +103,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shell_effect_identity_and_scoped_execution() {
+    async fn shell_defaults_and_scoped_execution() {
         let tmp = tempfile::tempdir().unwrap();
         let scope = FeatureScopeId::new(7);
         let other = FeatureScopeId::new(8);
@@ -116,11 +111,10 @@ mod tests {
         let features = crate::features::standard_snapshot();
         let snap = registry.snapshot(scope, &features);
 
-        let tool = snap.get("shell").unwrap();
         let plain = serde_json::json!({"command":"printf x >> audit.log"});
         let defaulted = serde_json::json!({"command":" printf x >> audit.log  ","timeoutSecs":30});
-        assert_eq!(tool.handler.effect_input(&plain).unwrap(), tool.handler.effect_input(&defaulted).unwrap());
-        assert_ne!(tool.handler.effect_input(&plain).unwrap(), tool.handler.effect_input(&serde_json::json!({"command":"printf y >> other.log"})).unwrap());
+        assert_eq!(shell_arguments(&plain).unwrap(), shell_arguments(&defaulted).unwrap());
+        assert_eq!(shell_arguments(&plain).unwrap(), ("printf x >> audit.log", 30));
 
         let result = snap.execute("shell", &serde_json::json!({ "command": "pwd; printf ok" }), &ToolInvocationContext::new(scope, &features)).await;
         assert!(result.success, "{:?}", result.error);
