@@ -413,7 +413,7 @@ fn start_memory_upkeep(
     expirer: crate::runtime::session_purge::SessionExpirer,
     cleanup: &mut CompositionCleanup,
 ) {
-    let upkeep = crate::memory::upkeep::MemoryUpkeep::new(
+    let upkeep = crate::runtime::upkeep::MemoryUpkeep::new(
         context.clone(),
         store.clone(),
         Arc::new(crate::memory::distill::LlmDistiller::new(router.clone())),

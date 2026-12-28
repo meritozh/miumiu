@@ -151,7 +151,7 @@ impl SessionCopies {
         let state = self.store.state();
         crate::harness::inbox::forget_session(state, session)?;
         self.ledger.forget_session(session)?;
-        crate::memory::distill_state::forget_session(state, session)?;
+        crate::runtime::distill_state::forget_session(state, session)?;
         RunEngine::new(self.store.clone()).forget_session(session)?;
         self.store.forget_chat_session(session)
     }

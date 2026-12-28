@@ -18,7 +18,7 @@ use mmdb::StateMutation;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use super::distill::{validate, DistillError, DistillInput, MemoryDistiller};
+use crate::memory::distill::{validate, DistillError, DistillInput, MemoryDistiller};
 use crate::runtime::config::MemoryConfig;
 use crate::runtime::context::{
     operation_id, ContextCoordinator, DistillRecord, DistillSource, DistilledChange, DistilledWrite,
