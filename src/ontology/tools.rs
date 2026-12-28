@@ -144,10 +144,13 @@ impl ToolHandler for Binding {
         let (args, expected) = prepare(self.name, input.clone())?;
         let params = CallToolRequestParams::new(self.name)
             .with_arguments(args.as_object().context("expected object")?.clone());
-        let Ok(Ok(reply)) = timeout(Duration::from_secs(30), self.peer.call_tool(params)).await
-        else {
-            self.disconnected.cancel();
-            anyhow::bail!("ontology request failed");
+        let reply = match timeout(Duration::from_secs(30), self.peer.call_tool(params)).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(rmcp::ServiceError::McpError(_))) => anyhow::bail!("ontology refused request"),
+            _ => {
+                self.disconnected.cancel();
+                anyhow::bail!("ontology request failed");
+            }
         };
         ensure!(reply.is_error != Some(true), "ontology refused request");
         let data = reply

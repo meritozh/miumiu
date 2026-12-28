@@ -63,9 +63,8 @@ impl SessionToolHost {
         let metadata = cwd.metadata()?;
         ensure!(metadata.is_dir(), "workspace is not a directory");
         let identity = (metadata.dev(), metadata.ino());
-        let revision = |generation| format!("{generation}:{}:{}", identity.0, identity.1);
-        let current = revision(self.registry.generation());
-        if let Some(host) = self.cached(session, &current) {
+        let workspace_revision = format!("{}:{}", identity.0, identity.1);
+        if let Some(host) = self.cached(session, &workspace_revision, self.registry.generation()) {
             return Ok(host);
         }
 
@@ -83,7 +82,7 @@ impl SessionToolHost {
         }
         let host = Arc::new(SnapshotHost {
             cwd: cwd.clone(),
-            revision: revision(tools.generation()),
+            workspace_revision,
             tools,
         });
         let mut cache = self.cache.lock().expect("tool cache poisoned");
@@ -92,11 +91,17 @@ impl SessionToolHost {
         Ok(host)
     }
 
-    fn cached(&self, session: &SessionSpec, revision: &str) -> Option<Arc<SnapshotHost>> {
+    fn cached(
+        &self,
+        session: &SessionSpec,
+        workspace_revision: &str,
+        generation: u64,
+    ) -> Option<Arc<SnapshotHost>> {
         let mut cache = self.cache.lock().expect("tool cache poisoned");
         let index = cache.iter().position(|host| {
             host.cwd == session.cwd
-                && host.revision == revision
+                && host.workspace_revision == workspace_revision
+                && host.tools.generation() == generation
                 && host.tools.matches_features(&session.features)
         })?;
         let hit = cache.remove(index)?;
@@ -127,7 +132,7 @@ impl ToolHost for SessionToolHost {
                 definition: delegate::definition(),
                 effect: delegate::effect(),
                 execution: Execution::Builtin,
-                revision: host.revision.clone(),
+                revision: host.workspace_revision.clone(),
             });
         }
         if session.disclose_memory {
@@ -136,7 +141,7 @@ impl ToolHost for SessionToolHost {
                     definition,
                     effect,
                     execution: Execution::Memory,
-                    revision: host.revision.clone(),
+                    revision: host.workspace_revision.clone(),
                 }),
             );
         }

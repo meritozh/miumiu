@@ -34,6 +34,7 @@ pub(crate) async fn run(
 }
 
 async fn maintain(config: OntologyConfig, registry: Arc<ToolRegistry>) {
+    const MAX_RETRY_SECS: u64 = 60;
     let mut delay = 1;
     loop {
         if let Ok(Some((service, listed))) =
@@ -53,15 +54,19 @@ async fn maintain(config: OntologyConfig, registry: Arc<ToolRegistry>) {
                 tracing::warn!("ontology disabled: conflicting tool registration");
                 return;
             };
-            delay = 1;
+            let connected = tokio::time::Instant::now();
             tokio::select! {
                 _ = disconnected.cancelled() => {}
                 _ = service.waiting() => {}
             }
+            // Discovery alone does not establish that a flapping peer recovered.
+            if connected.elapsed() >= Duration::from_secs(MAX_RETRY_SECS) {
+                delay = 1;
+            }
         }
         tracing::warn!(delay, "ontology unavailable; retrying in background");
         sleep(Duration::from_secs(delay)).await;
-        delay = (delay * 2).min(60);
+        delay = (delay * 2).min(MAX_RETRY_SECS);
     }
 }
 

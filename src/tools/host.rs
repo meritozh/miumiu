@@ -21,14 +21,14 @@ use tokio_util::sync::CancellationToken;
 pub struct SnapshotHost {
     cwd: PathBuf,
     tools: ToolSetSnapshot,
-    revision: String,
+    workspace_revision: String,
 }
 
 impl SnapshotHost {
     pub fn new(cwd: PathBuf, tools: ToolSetSnapshot) -> Self {
         Self {
             cwd,
-            revision: tools.generation().to_string(),
+            workspace_revision: "fixed".into(),
             tools,
         }
     }
@@ -57,6 +57,10 @@ impl SnapshotHost {
     }
 
     fn offer(&self, tool: Tool) -> ToolOffer {
+        let generation = self
+            .tools
+            .binding_generation(&tool.name)
+            .expect("offers are drawn from this snapshot");
         let execution = match tool.feature.as_str() {
             PROCESS_SHELL => Execution::Shell,
             EXTENSION_MCP => Execution::Mcp,
@@ -70,7 +74,7 @@ impl SnapshotHost {
             },
             effect: tool.effect,
             execution,
-            revision: self.revision.clone(),
+            revision: format!("{generation}:{}", self.workspace_revision),
         }
     }
 
@@ -256,6 +260,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&text).unwrap()["content"],
             "checked in the sandbox"
+        );
+        let _replacement = registry
+            .register_scoped(scope, host.tools.get("read").unwrap())
+            .unwrap();
+        let rebound = SnapshotHost::new(
+            session.cwd.clone(),
+            registry.snapshot(scope, &session.features),
+        );
+        assert!(
+            matches!(rebound.invoke(invoke(&args), CancellationToken::new()).await,
+            Completion::Err(e) if e.contains("authorized attempt"))
         );
         let changed = json!({"path":"other"});
         assert!(

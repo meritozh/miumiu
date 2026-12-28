@@ -147,6 +147,12 @@ impl ToolSetSnapshot {
         Ok(scoped)
     }
 
+    /// Approvals pin the selected registration. The snapshot generation
+    /// invalidates caches even when only unrelated registrations change.
+    pub(crate) fn binding_generation(&self, name: &str) -> Option<u64> {
+        self.tools.get(name).map(|entry| entry.generation)
+    }
+
     pub fn get(&self, name: &str) -> Option<Tool> {
         self.tools.get(name).map(|entry| entry.tool.clone())
     }

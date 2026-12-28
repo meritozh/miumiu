@@ -278,3 +278,78 @@ async fn frozen_offers_live_plan_checks_and_distillation_keep_evidence_scoped() 
     assert!(!format!("{:?}", model.requests()).contains(SECRET));
     app.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn pending_write_approval_survives_ontology_reconnect() {
+    use crate::tools::types::ToolInvocationContext;
+    use miumiu_core::entry::Answer;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake = ontology::fake(false, false).await;
+    let mut cfg = config();
+    cfg["ontology"] = json!(ontology::config(dir.path(), fake.url.clone()));
+    let paths = fixture(&dir, cfg);
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call(
+            "write-note",
+            "write",
+            json!({"path":"note.txt","content":"approved"}),
+        )],
+        vec![Mock::text("done")],
+    ]);
+    let (app, tools) = composed(&paths, &model, None).await;
+    let offers = || tools.snapshot(FeatureScopeId::GLOBAL, app.features());
+    let kernel = app.kernel();
+    let mut open = app.prepare_session(Default::default()).await.unwrap();
+    open.mode.runtime = RuntimeMode::ApprovalRequired;
+    let id = kernel.open(open).await.unwrap();
+    let mut inbox = kernel.inbox(None);
+    let approve = async {
+        let (gate, row) = loop {
+            if let Some(pending) = inbox
+                .next()
+                .await
+                .unwrap()
+                .gates
+                .into_iter()
+                .find(|(_, row)| row.gate.answer.is_none())
+            {
+                break pending;
+            }
+        };
+        while offers().get(SEARCH).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let hold = fake.discovery.acquire().await.unwrap();
+        let ctx = ToolInvocationContext::global(app.features());
+        assert!(
+            !offers()
+                .execute(SEARCH, &json!({"search_query":"reflect"}), &ctx)
+                .await
+                .success
+        );
+        while offers().get(SEARCH).is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(hold);
+        while offers().get(SEARCH).is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!app.workspace().join("note.txt").exists());
+        kernel
+            .answer(gate, row.gate.revision, Answer::Accept)
+            .await
+            .unwrap();
+    };
+    tokio::join!(
+        turn(kernel, id, 0, "write a note"),
+        timeout(Duration::from_secs(12), approve)
+    )
+    .1
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(app.workspace().join("note.txt")).unwrap(),
+        "approved"
+    );
+    app.shutdown().await.unwrap();
+}

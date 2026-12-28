@@ -72,6 +72,11 @@ async fn handle(
             let params = &message["params"];
             state.calls.lock().unwrap().push(params.clone());
             let data = match params["arguments"]["search_query"].as_str() {
+                Some("refuse") => {
+                    return Json(json!({"jsonrpc":"2.0","id":id,
+                    "error":{"code":-32602,"message":"private server details"}}))
+                    .into_response()
+                }
                 Some("reflect") => json!({"error":SECRET}),
                 _ => {
                     json!({"revision_id":"r2","body_slice":"PRIVATE-EVIDENCE","provenance":"reviewer"})
@@ -270,6 +275,14 @@ async fn failed_call_withdraws_offers_until_fresh_discovery() {
         }
         let hold = server.discovery.acquire().await.unwrap();
         let ctx = ToolInvocationContext::global(&features);
+        let refused = offers()
+            .execute(SEARCH, &json!({"search_query":"refuse"}), &ctx)
+            .await;
+        assert!(!refused.success);
+        assert!(!format!("{refused:?}").contains("private server details"));
+        tokio::task::yield_now().await;
+        let first = offers();
+        assert!(first.get(SEARCH).is_some());
         let failed = offers()
             .execute(SEARCH, &json!({"search_query":"reflect"}), &ctx)
             .await;
@@ -285,7 +298,11 @@ async fn failed_call_withdraws_offers_until_fresh_discovery() {
             .execute(SEARCH, &json!({"search_query":"fresh"}), &ctx)
             .await;
         assert!(ok.success);
-        assert_eq!(server.calls.lock().unwrap().len(), 2);
+        assert_ne!(
+            first.binding_generation(SEARCH),
+            offers().binding_generation(SEARCH)
+        );
+        assert_eq!(server.calls.lock().unwrap().len(), 3);
     })
     .await
     .unwrap();
