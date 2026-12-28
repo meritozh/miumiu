@@ -25,7 +25,8 @@ mod user_turn;
 pub(crate) use user_turn::HumanTurnLease;
 pub(crate) use user_turn::UserTurnHandle;
 mod window;
-pub use window::{bounded_tool_output, WindowBudget};
+pub use window::bounded_tool_output;
+pub use crate::llm::window::WindowBudget;
 pub(crate) mod working;
 
 use crate::llm::types::{ChatContentPart, ImageSource};
